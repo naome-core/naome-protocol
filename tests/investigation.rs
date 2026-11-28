@@ -294,6 +294,22 @@ fn finite_observation_value_uses_posterior_best_decisions() -> Result<()> {
 }
 
 #[test]
+fn observation_value_reduces_equivalent_masses_when_raw_losses_overflow() -> Result<()> {
+    use naome_protocol::investigation::ObservationModel;
+    let base = 5_000_000_000_000_000_000;
+    let model = |weight| ObservationModel {
+        losses: vec![vec![base, base + 6], vec![base + 6, base]],
+        joint_masses: vec![vec![weight, 0], vec![0, weight]],
+        loss_unit: "points".into(),
+        acquisition_cost: 1,
+    };
+    let expected = model(1).evaluate()?;
+    assert_eq!((expected.net_gain_numerator, expected.denominator), (4, 2));
+    assert_eq!(model(u64::MAX).evaluate()?, expected);
+    Ok(())
+}
+
+#[test]
 fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
     use naome_protocol::investigation::Selection;
     let a = Archive::memory()?;
@@ -351,20 +367,20 @@ fn planner_compares_large_gains_under_the_same_prior() -> Result<()> {
         json!({"losses":losses,"prior_masses":[mass,mass]}),
         vec![],
     )?;
-    let plan = |cost| {
+    let plan = |weight, cost| {
         put(
             &archive,
             Kind::Plan,
             "choice",
             "test",
             json!({"action_type":"observation","objective":"loss","costs":{"samples":1},
-               "observation_model":{"losses":losses,"joint_masses":[[mass,0],[0,mass]],
+               "observation_model":{"losses":losses,"joint_masses":[[weight,0],[0,weight]],
                "loss_unit":"points","acquisition_cost":cost}}),
             vec![link("question", question)],
         )
     };
-    let lower = plan(1)?;
-    let higher = plan(0)?;
+    let lower = plan(2 * mass, 1)?;
+    let higher = plan(mass, 0)?;
     let snapshot = archive.snapshot("options", Default::default())?;
     let result = archive.select(
         &snapshot,
@@ -381,5 +397,86 @@ fn planner_compares_large_gains_under_the_same_prior() -> Result<()> {
         archive.read(&after, result, "read")?.one("selected")?,
         higher
     );
+    Ok(())
+}
+
+#[test]
+fn scaled_probability_tables_preserve_plan_choice_and_question_history() -> Result<()> {
+    use naome_protocol::investigation::Selection;
+    let archive = Archive::memory()?;
+    let losses = [[0, 10, 7], [10, 0, 7]];
+    let question = put(
+        &archive,
+        Kind::Question,
+        "optics",
+        "inspection",
+        json!({"losses": losses, "prior_masses":[4,4,0]}),
+        vec![],
+    )?;
+    let plan = |weights: [[u64; 3]; 2], cost| {
+        put(
+            &archive,
+            Kind::Plan,
+            "optics",
+            "inspection",
+            json!({"action_type":"observation","objective":"decision loss","costs":{"samples":1},
+                "observation_model":{"losses":losses,"joint_masses":weights,
+                    "loss_unit":"points","acquisition_cost":cost}}),
+            vec![link("question", question)],
+        )
+    };
+    let noisy = plan([[3, 1, 0], [1, 3, 0]], 1)?;
+    let scaled = plan([[6, 2, 0], [2, 6, 0]], 1)?;
+    let precise = plan([[4, 0, 0], [0, 4, 0]], 4)?;
+    let different = plan([[3, 1, 0], [0, 3, 1]], 0)?;
+    let snapshot = archive.snapshot("plans", Default::default())?;
+    let mut decisions = Vec::new();
+    for (proposals, expected) in [
+        (vec![noisy, precise, different], Some(noisy)),
+        (vec![scaled, precise, different], Some(scaled)),
+        (vec![noisy, scaled], Some(noisy.min(scaled))),
+        (vec![different], None),
+    ] {
+        let selection = archive.select(
+            &snapshot,
+            &Selection {
+                question,
+                proposals: proposals.into_iter().collect(),
+                ceilings: [("samples".into(), 1)].into(),
+                objective: "decision loss".into(),
+                loss_unit: "points".into(),
+            },
+        )?;
+        decisions.push((selection, expected));
+    }
+    let head = archive.snapshot("selections", [snapshot.id()?].into())?;
+    let mut peer = Archive::memory()?;
+    peer.import(&archive.export(&head, "read")?)?;
+    for db in [&archive, &peer] {
+        let view = db.question_view(&db.head(head.id()?)?, question, 1000)?;
+        assert!(!view.limited_coverage);
+        for &(id, expected) in &decisions {
+            let entry = view
+                .records
+                .iter()
+                .find(|r| r.id == id)
+                .expect("visible selection");
+            assert_eq!(entry.kind, Kind::Selection);
+            let status = if expected.is_some() {
+                "selected"
+            } else {
+                "abstained"
+            };
+            assert_eq!(entry.selection_status.as_deref(), Some(status));
+            assert_eq!(
+                entry
+                    .links
+                    .iter()
+                    .find(|e| e.role == "selected")
+                    .map(|e| e.target),
+                expected
+            );
+        }
+    }
     Ok(())
 }

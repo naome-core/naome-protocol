@@ -127,7 +127,7 @@ pub enum ArchiveCommand {
         #[arg(long, default_value = "read")]
         purpose: String,
     },
-    /// Inspect a question and the evidence, claims and assessments linked to it.
+    /// Inspect a question and its linked plans, selections, evidence, claims and assessments.
     Question(DeferredArgs<research::QuestionArguments>),
     /// Write verified, permitted bytes. The output path must be new.
     Resolve {

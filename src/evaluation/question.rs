@@ -30,13 +30,15 @@ pub struct QuestionRecord {
     pub scope: String,
     pub text: Option<String>,
     pub links: Vec<Link>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_status: Option<String>,
     pub reported_standing: Option<Standing>,
     pub open_checks: BTreeSet<String>,
 }
 
 fn anchors(document: &Document, role: &str) -> bool {
     match document.kind {
-        Kind::Plan => role == "question",
+        Kind::Plan | Kind::Selection => role == "question",
         Kind::Claim => matches!(role, "question" | "plan"),
         Kind::Occurrence | Kind::Derivation => {
             matches!(role, "question" | "plan" | "context" | "occurrence")
@@ -350,6 +352,11 @@ fn question_report(
                 .into_iter()
                 .find_map(|key| document.field(key).ok());
             QuestionRecord {
+                selection_status: if document.kind == Kind::Selection {
+                    document.field("status").ok()
+                } else {
+                    None
+                },
                 id: *id,
                 kind: document.kind,
                 subject: document.subject,
