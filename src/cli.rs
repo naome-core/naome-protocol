@@ -190,7 +190,13 @@ pub enum ArchiveCommand {
     ///
     /// The query accepts a step budget up to 100,000 and a notice-scan byte limit up to 64 MiB.
     /// The evaluator applies that step budget to notice discovery and to each argument separately.
-    Assess { head: Id, query: PathBuf },
+    Assess {
+        head: Id,
+        query: PathBuf,
+        /// Include readable warrant profiles and reviewer explanations in the output, keyed by ID.
+        #[arg(long)]
+        explain_warrants: bool,
+    },
     /// Re-run the recorded evaluator and compare the result with the saved receipt.
     Replay(DeferredArgs<research::ReplayArguments>),
     /// Re-evaluate a saved query at the given snapshot and save a linked successor receipt.
@@ -415,7 +421,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
                 "scope": evaluation::notice_coverage::SCOPE,
             },
             "replay_evaluators": evaluation::replay_evaluator_ids().collect::<Vec<_>>(),
-            "evaluators": ["simultaneous-bounds","certified-hull","signed-tests","typed-outcome","delegated","recorded-difference","least-zero","domain-inclusion","source-independence","sample-description","survey-identification","unit-grid-map"],
+            "evaluators": ["simultaneous-bounds","certified-hull","signed-tests","reviewed-warrant-v1","typed-outcome","delegated","recorded-difference","least-zero","domain-inclusion","source-independence","sample-description","survey-identification","unit-grid-map"],
         })),
         ArchiveCommand::Kit { file, sha256 } => {
             let cases = kit::test(&load(&file, MAX_BYTES)?, &sha256)?;
@@ -654,12 +660,28 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             };
             print(report)
         }
-        ArchiveCommand::Assess { head, query } => {
+        ArchiveCommand::Assess {
+            head,
+            query,
+            explain_warrants,
+        } => {
             let q = input(&query)?;
             evaluation::check_receipt_budget(&q)?;
             let db = open()?;
             let (id, r) = db.assess_and_deposit(head, &q, f)?;
-            print(json!({"id":id,"receipt":r}))
+            let mut output = json!({"id":id,"receipt":r});
+            if explain_warrants {
+                let mut details = std::collections::BTreeMap::new();
+                for review in &r.warrant_reviews {
+                    for record in [review.profile, review.review] {
+                        details
+                            .entry(record)
+                            .or_insert_with(|| db.read_head(head, record, "read").ok());
+                    }
+                }
+                output["warrant_records"] = json!(details);
+            }
+            print(output)
         }
         ArchiveCommand::Replay(DeferredArgs(research::ReplayArguments {
             receipt,

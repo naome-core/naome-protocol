@@ -55,6 +55,7 @@ Each deployment supplies its scientific profiles, trust anchors, access rules an
 {\small\setlength{\parskip}{0pt}\tableofcontents}
 
 \topic{Key terms}
+{\small\renewcommand{\arraystretch}{1.05}
 \begin{tabularx}{\linewidth}{@{}L{.19\linewidth}Y@{}}
 Claim & A proposition about a specified subject within a stated scope. \\
 Argument & The evidence, assumptions and rule offered in support of a conclusion. \\
@@ -62,7 +63,7 @@ Warrant & The reason that particular evidence justifies an inference within its 
 Profile & A versioned definition of how to interpret records and evaluate particular predicates. \\
 Snapshot & An identified view of the evidence and notices visible to a query. \\
 Receipt & A verifier's record of the query, checks, result, dependencies and outstanding questions. \\
-\end{tabularx}
+\end{tabularx}}
 
 \partpage{What the protocol guarantees}\label{sec:guarantee}
 An assessment records a claim's scientific standing for a specified evidence snapshot and policy. It identifies the claim, the assumptions on which its justification depends, the evidence examined and the objections still open. Recording a claim and assessing the arguments for and against it are separate operations.
@@ -230,7 +231,7 @@ For a claim query, the scientific result is \emph{supported}, \emph{refuted}, \e
 \topic{Evaluating an argument}
 Resolve the profile and follow its required input references, including their dependencies, under the query policy. Verify sizes, digests, binding of attestations and access rights. Type-check roles, subject and scope. Inspect applicable notices visible at the snapshot. Inspect exposure order, selection, common causes, permissions and missing data where required. Then run the scientific test using pinned semantics and input versions. Return which checks were rerun, which were accepted from other issuers, and which could not be inspected. Imported receipts retain their issuers and trust chains. Execution of a supplied checker requires a bounded environment with explicitly granted capabilities.
 
-An argument is admissible when each required check passes or has a justified exemption, and at least one applicable scientific test passes. A failed required check defeats that argument. If no required check fails, a missing result or unresolved exemption leaves the argument inconclusive. A profile specifies how the scientific tests warrant the conclusion. The receipt records the rule and its assumptions.
+An argument is admissible when each required check passes or has a justified exemption, and at least one applicable scientific test passes. A failed required check defeats that argument. If no required check fails, a missing result or unresolved exemption leaves the argument inconclusive. The profile defines the inference. The receipt identifies its rule and assumptions, as in Appendix~\ref{app:reviewedwarrant}.
 
 \small
 \begin{tabularx}{\linewidth}{@{}YYl@{}}
@@ -646,6 +647,21 @@ Each packet contains \texttt{id}, \texttt{access}, and the exact payload bytes i
 Stage verified packets and advance the cursor atomically. Reject local ACL conflicts before acknowledging a new page. If a local admission conflicts with a staged packet, complete the transfer with that member unavailable at the pinned head. Repeated pages can add verified witnesses while preserving the acknowledged cursor and completed coverage count. Limits are 1,024 examined members per page, 16 MiB per payload and 72 MiB per page.
 
 Version 1 carries inventory witnesses and packets. A recipient must select this compatibility mode explicitly and trust the sender for packet ACLs. If a repeated page establishes a conflicting sender ACL, the member remains unavailable at that head.
+
+\partpage{Assessing a claim from a reviewed source}\label{app:reviewedwarrant}
+A recipient can recognise a disciplinary standard by admitting a versioned profile. Under \texttt{reviewed-warrant-v1}, an investigator states what a source shows, how that observation bears on a specific claim and where the inference ends. Each reviewer signs their own assessment. An independent reader can inspect the same evidence, challenge an assumption or submit a competing argument.
+
+\topic{Profile, argument and review}
+A \texttt{profile} record with scope \texttt{reviewed-warrant-v1} declares the claim's \texttt{predicate}, the argument's \texttt{polarity} (\texttt{pro} or \texttt{con}), the \texttt{reviewer\_role}, and a nonempty \texttt{criteria} object mapping criterion names to their definitions. The recipient's policy admits the exact profile by a \texttt{warrant-profile} edge and identifies the signing keys for that role. Revising a criterion produces a new profile identifier requiring its own admission.
+
+An \texttt{argument} with method \texttt{reviewed-warrant-v1} links the \texttt{claim}, the \texttt{warrant-profile} and one \texttt{review} per required criterion. A review is an \texttt{assessment} with the claim's subject and scope, links to the same claim and profile, and one or more \texttt{source-input} links to exact source versions. An empty qualifier cites the whole source. A qualifier can name a folio, timecode or another locator understood by the reader. Machine comparison with a correction requires compatible selector semantics (Section~\ref{sec:inputcorrections}).
+
+The reviewer records the \texttt{criterion} and its \texttt{status}, the \texttt{observation} they drew from the cited material, their \texttt{reason} for the judgement and its \texttt{limits}. The \texttt{assumptions} array lists explicit premises and may be empty. Allowed statuses are \texttt{pass}, \texttt{fail} and \texttt{unknown}. The review signature binds these texts, the cited versions and their locators. A recipient checks the bindings, readability and authority, and records which judgement came from the reviewer. All required criteria must pass for this argument to contribute its stated polarity. A failed criterion defeats the argument. An unknown or missing criterion leaves it incomplete. Independently admitted arguments on both sides yield contested standing.
+
+\topic{A decision and its execution}
+Suppose council minutes order a bridge opened on 1 June. The dated resolution supports a claim about the council's decision. Establishing execution calls for additional evidence. A watch register recording the opening can ground a separate argument for that claim. If a subsequent correction changes the date in the register, the recipient reassesses the execution argument. The minutes still establish the council's decision within their original scope.
+
+A receipt records the profile, argument, criterion, review, signature and cited source identifiers for each accepted review, alongside its status and polarity. The observation, locators, reasons and limitations remain in the signed review under its access policy. Replaying the receipt reproduces the recipient's checks and its reliance on the recorded judgements. A second scholarly reading can produce a different review of the same source.
 
 \partpage{Sources and design lineage}
 \small

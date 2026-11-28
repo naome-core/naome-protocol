@@ -129,7 +129,11 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
     let query = serde_json::from_value(json!({
         "arguments": [argument], "target": claim, "policy": policy, "budget": 1000
     }))?;
-    for (evaluator, expected_mm) in [("rep-rust-rules-9", "0.125"), (EVALUATOR_ID, "-0.125")] {
+    for (evaluator, expected_mm) in [
+        ("rep-rust-rules-9", "0.125"),
+        ("rep-rust-rules-10", "-0.125"),
+        (EVALUATOR_ID, "-0.125"),
+    ] {
         let transcript = assess_for_evaluator(&archive, &head, &query, evaluator)?;
         assert_eq!(transcript.result, Some(Standing::Refuted));
         assert_eq!(
@@ -151,6 +155,13 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
             assert_eq!(
                 id.to_string(),
                 "1:0:93933f7b9a30974e3856d33a41604e4ea4e3e332130ef5dc10011c242ad0ea2a"
+            );
+        }
+        if evaluator == "rep-rust-rules-10" {
+            // Receipt issued by the release-branch binary before reviewed warrants.
+            assert_eq!(
+                id.to_string(),
+                "1:0:d65c81ea19ef0eac4b039a4f5b46eda5cb1f882f7d6660bff85c07d24930c0d4"
             );
         }
         assert!(archive.replay_local_assessment(id)?.matches);

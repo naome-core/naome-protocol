@@ -9,6 +9,7 @@ mod measurement;
 pub(crate) mod notice_coverage;
 mod question;
 mod replay;
+mod reviewed_warrant;
 mod rules;
 mod science;
 use calibration_identity::CalibrationIdentities;
@@ -24,6 +25,7 @@ use measurement::Predicate;
 pub use question::{QuestionRecord, QuestionView};
 pub(crate) use replay::rebuild_receipt;
 pub use replay::{Reassessment, ReceiptReplay};
+pub use reviewed_warrant::WarrantReview;
 use rules::EvaluatorRules;
 #[cfg(feature = "cli")]
 pub(crate) use rules::replay_evaluator_ids;
@@ -113,6 +115,8 @@ pub struct Receipt {
     pub result: Option<Standing>,
     pub horizon_complete: bool,
     pub branches: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warrant_reviews: Vec<WarrantReview>,
     pub obligations: BTreeSet<String>,
     pub dependencies: BTreeSet<Id>,
     pub visible_notices: BTreeSet<Id>,
@@ -376,6 +380,9 @@ impl<'db> EvaluationContext<'_, 'db> {
         match a.field::<String>("method")?.as_str() {
             "simultaneous-bounds" => self.measurement(c, a, out, withdrawals),
             "signed-tests" => self.signed_tests(c, a, out),
+            reviewed_warrant::METHOD if self.rules.reviewed_warrants => {
+                self.reviewed_warrant(c, a, id, out)
+            }
             "typed-outcome" => {
                 ensure!(
                     c.field::<String>("predicate")? == "training-target",

@@ -82,6 +82,8 @@ fn capabilities_advertise_the_receipt_writer_and_replay_ids() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let capabilities: Value = serde_json::from_slice(&output.stdout)?;
+    let methods: BTreeSet<String> = serde_json::from_value(capabilities["evaluators"].clone())?;
+    assert!(methods.contains("reviewed-warrant-v1"));
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive, Format::A)?;
     let receipt = archive.read(&archive.head(case.published)?, case.receipts[2], "read")?;
@@ -109,9 +111,10 @@ fn capabilities_advertise_the_receipt_writer_and_replay_ids() -> Result<()> {
         let after = archive.snapshot("correction receipt", [head.id()?].into())?;
         let stored = archive.read(&after, id, "read")?;
         assert_eq!(capabilities[capability], stored.fields["evaluator"]);
-        assert_eq!(capabilities[capability], "rep-rust-rules-10");
+        assert_eq!(capabilities[capability], "rep-rust-rules-11");
     }
     let expected = [
+        "rep-rust-rules-11",
         "rep-rust-rules-10",
         "rep-rust-rules-9",
         "rep-rust-rules-8",

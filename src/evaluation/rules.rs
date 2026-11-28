@@ -7,7 +7,7 @@ pub(crate) const FIXTURE_EVALUATOR_ID: &str = "rep-rust-rules-1";
 const RECORD_BUDGET_EVALUATOR_ID: &str = "rep-rust-rules-5";
 
 // The current writer selects one immutable replay policy by ID.
-pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules-10";
+pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules-11";
 
 #[derive(PartialEq, Eq)]
 pub(super) enum NoticeBudget {
@@ -57,6 +57,7 @@ pub(super) struct EvaluatorRules {
     pub(super) withdrawal: WithdrawalRules,
     pub(super) resolve_required_withdrawals: bool,
     pub(super) physical_identity: bool,
+    pub(super) reviewed_warrants: bool,
     pub(super) corrections: CorrectionRules,
 }
 
@@ -70,6 +71,19 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: true,
+        reviewed_warrants: true,
+        corrections: CorrectionRules::ScopedWhenConfigured,
+    },
+    EvaluatorRules {
+        ids: &["rep-rust-rules-10"],
+        manifests: ManifestEncoding::Canonical,
+        millimetres: MillimetreFormat::Signed,
+        notice_budget: NoticeBudget::CompactRecords,
+        notice_coverage: Some(Exclusion::Record),
+        withdrawal: WithdrawalRules::Scoped,
+        resolve_required_withdrawals: true,
+        physical_identity: true,
+        reviewed_warrants: false,
         corrections: CorrectionRules::ScopedWhenConfigured,
     },
     EvaluatorRules {
@@ -81,6 +95,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: true,
+        reviewed_warrants: false,
         corrections: CorrectionRules::ScopedWhenConfigured,
     },
     EvaluatorRules {
@@ -92,6 +107,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: true,
+        reviewed_warrants: false,
         corrections: CorrectionRules::ScopedWhenConfigured,
     },
     EvaluatorRules {
@@ -103,6 +119,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: true,
+        reviewed_warrants: false,
         corrections: CorrectionRules::ScopedWhenConfigured,
     },
     EvaluatorRules {
@@ -114,6 +131,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: true,
+        reviewed_warrants: false,
         corrections: CorrectionRules::ScopedWhenConfigured,
     },
     EvaluatorRules {
@@ -125,6 +143,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: true,
+        reviewed_warrants: false,
         corrections: CorrectionRules::ScopedWhenConfigured,
     },
     EvaluatorRules {
@@ -136,6 +155,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: true,
+        reviewed_warrants: false,
         corrections: CorrectionRules::AlwaysScoped,
     },
     EvaluatorRules {
@@ -147,6 +167,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: true,
+        reviewed_warrants: false,
         corrections: CorrectionRules::InputVersions,
     },
     EvaluatorRules {
@@ -158,6 +179,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: true,
+        reviewed_warrants: false,
         corrections: CorrectionRules::Disabled,
     },
     EvaluatorRules {
@@ -169,6 +191,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: true,
         physical_identity: false,
+        reviewed_warrants: false,
         corrections: CorrectionRules::Disabled,
     },
     EvaluatorRules {
@@ -180,6 +203,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::Scoped,
         resolve_required_withdrawals: false,
         physical_identity: false,
+        reviewed_warrants: false,
         corrections: CorrectionRules::Disabled,
     },
     EvaluatorRules {
@@ -191,6 +215,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::FirstScoped,
         resolve_required_withdrawals: false,
         physical_identity: false,
+        reviewed_warrants: false,
         corrections: CorrectionRules::Disabled,
     },
     EvaluatorRules {
@@ -202,6 +227,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
         withdrawal: WithdrawalRules::ScopeOnly,
         resolve_required_withdrawals: false,
         physical_identity: false,
+        reviewed_warrants: false,
         corrections: CorrectionRules::Disabled,
     },
 ];
