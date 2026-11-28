@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use naome_protocol::{
     profile::{Document, Kind, PUBLIC},
-    search::{EmbeddingGemma, SearchMode, SearchOptions},
+    search::{EmbeddingGemma, SearchInput, SearchMode, SearchOptions},
     store::Archive,
     wire::{Format, Id},
 };
@@ -37,6 +37,29 @@ impl Score {
             self.found += 1;
             self.ndcg += 1.0 / (rank as f64 + 1.0).log2();
         }
+    }
+
+    fn require_bounded_quality(
+        &self,
+        full: &Self,
+        count: usize,
+        minimum_percent: usize,
+    ) -> Result<()> {
+        ensure!(
+            self.found * 100 >= minimum_percent * count,
+            "bounded Recall@10 below {minimum_percent}%: {}/{}",
+            self.found,
+            count
+        );
+        ensure!(
+            (full.found.saturating_sub(self.found)) * 10 <= count,
+            "bounded Recall@10 lost over ten percentage points against full search"
+        );
+        ensure!(
+            full.ndcg - self.ndcg <= 0.10 * count as f64,
+            "bounded nDCG@10 lost over 0.10 against full search"
+        );
+        Ok(())
     }
 }
 
@@ -187,6 +210,9 @@ fn archive_retrieval_in_both_language_directions() -> Result<()> {
             );
         }
     }
+    for (bounded, full) in bounded_scores.iter().zip(&results[2]) {
+        bounded.require_bounded_quality(full, cases.len(), 90)?;
+    }
     let supported = coverage
         .values()
         .filter(|checks| checks.iter().all(|&passed| passed))
@@ -267,5 +293,125 @@ fn archive_retrieval_in_both_language_directions() -> Result<()> {
         supported * 10 >= cases.len() * 9,
         "hybrid must cover 90% of the trial language set"
     );
-    Ok(())
+    confusable_measurements(&mut model)
+}
+
+fn confusable_measurements(model: &mut EmbeddingGemma) -> Result<()> {
+    // Both the instrument and the operating condition distinguish the relevant record.
+    let instruments = [
+        (
+            "the vibration frequency of the turbine",
+            "how fast the turbine oscillated",
+        ),
+        (
+            "the electrical resistance of the copper coil",
+            "opposition to current through the copper winding",
+        ),
+        (
+            "the surface temperature of the steel panel",
+            "how hot the metal plate became",
+        ),
+        (
+            "the optical transmission of the glass lens",
+            "how much light passed through the lens",
+        ),
+        (
+            "the rotational speed of the flywheel",
+            "how quickly the wheel revolved",
+        ),
+        (
+            "the bending displacement of the aluminium beam",
+            "how far the metal beam deflected",
+        ),
+        (
+            "the hydraulic pressure in the pump",
+            "fluid pressure at the pump",
+        ),
+        (
+            "the acoustic intensity of the fan",
+            "the loudness of the ventilation fan",
+        ),
+    ];
+    let conditions = [
+        ("during startup", "as the equipment was switched on"),
+        (
+            "following emergency shutdown",
+            "just after an emergency stop",
+        ),
+        (
+            "under maximum rated load",
+            "while carrying its heaviest permitted load",
+        ),
+        ("in the unloaded state", "without an applied load"),
+        ("after overnight cooling", "after cooling all night"),
+        (
+            "after a one-hour warmup",
+            "once the system had warmed for sixty minutes",
+        ),
+        (
+            "during scheduled maintenance",
+            "while technicians serviced the machine",
+        ),
+        (
+            "at the end of a durability test",
+            "after the endurance trial finished",
+        ),
+    ];
+    let archive = Archive::memory()?;
+    let mut queries = Vec::new();
+    for (measurement, paraphrase) in instruments {
+        for (condition, context) in conditions {
+            let text = format!("Engineers recorded {measurement} {condition}.");
+            let record = Document::new(
+                Kind::Claim,
+                "Measurement",
+                "Bench trial",
+                json!({"text":text}),
+                vec![],
+            )?;
+            let id = archive.document(&record, Format::A, Id::blob(PUBLIC))?;
+            queries.push((
+                id,
+                format!("Which reading describes {paraphrase} {context}?"),
+            ));
+        }
+    }
+    let head = archive.snapshot("confusable measurement reports", Default::default())?;
+    let prepared = archive.prepare_search(&head, 4096, Some(model))?;
+    ensure!(prepared.index_complete && prepared.semantic_index_complete == Some(true));
+    let mut reference = Score::default();
+    let mut bounded = Score::default();
+    for (id, question) in &queries {
+        for (budget, score) in [(50_000, &mut reference), (16, &mut bounded)] {
+            let report = archive.search_prepared(
+                &head,
+                SearchInput::Text(question),
+                SearchOptions {
+                    mode: SearchMode::Hybrid,
+                    vector_budget: budget,
+                    ..Default::default()
+                },
+                Some(model),
+            )?;
+            ensure!(report.vector_budget_exhausted == (budget == 16));
+            ensure!(report.vector_products <= budget * 768);
+            score.add(
+                report
+                    .hits
+                    .iter()
+                    .position(|hit| hit.id == *id)
+                    .map(|i| i + 1),
+            );
+        }
+    }
+    println!(
+        "Confusable measurements: full {}/{}, bounded {}/{}, nDCG@10 {:.3}/{:.3}",
+        reference.found,
+        queries.len(),
+        bounded.found,
+        queries.len(),
+        reference.ndcg / queries.len() as f64,
+        bounded.ndcg / queries.len() as f64
+    );
+    bounded.require_bounded_quality(&reference, queries.len(), 75)
 }
