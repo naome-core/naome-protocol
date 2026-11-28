@@ -154,7 +154,8 @@ impl Archive {
         self.store_blob(bytes, access).map(|(id, _)| id)
     }
 
-    pub(crate) fn store_blob(&self, bytes: &[u8], access: Id) -> Result<(Id, ObjectAvailability)> {
+    /// Deposit bytes and report whether the archive can supply them under their original access policy.
+    pub fn store_blob(&self, bytes: &[u8], access: Id) -> Result<(Id, ObjectAvailability)> {
         check_object_bounds(bytes, access)?;
         let id = Id::blob(bytes);
         Ok((id, insert(&self.db, id, bytes, access)?))
@@ -580,8 +581,9 @@ fn validate(id: Id, b: &[u8], access: Id) -> Result<Option<Record>> {
     }
     Ok(None)
 }
-#[derive(PartialEq, Eq)]
-pub(crate) enum ObjectAvailability {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectAvailability {
     Available,
     Withdrawn,
 }

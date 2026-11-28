@@ -93,9 +93,12 @@ pub enum ArchiveCommand {
         public_key: String,
         witness_key: PathBuf,
     },
-    /// Deposit exact payload bytes.
+    /// Deposit exact payload bytes. Print their ID on success or report a prior withdrawal.
     Blob {
         file: PathBuf,
+        /// Return the ID and local availability as JSON, including for a withdrawn blob.
+        #[arg(long)]
+        status: bool,
         #[arg(long)]
         access: Option<Id>,
     },
@@ -523,8 +526,22 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             print(head)
         }
         ArchiveCommand::Heads => print(reader()?.releases()?),
-        ArchiveCommand::Blob { file, access } => {
-            print(open()?.blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?)
+        ArchiveCommand::Blob {
+            file,
+            access,
+            status,
+        } => {
+            let (id, availability) =
+                open()?.store_blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?;
+            if status {
+                print(json!({"id": id, "availability": availability}))
+            } else {
+                ensure!(
+                    availability == crate::store::ObjectAvailability::Available,
+                    "blob {id} was withdrawn locally"
+                );
+                print(id)
+            }
         }
         ArchiveCommand::Wire { file } => {
             let db = open()?;

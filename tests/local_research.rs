@@ -1237,6 +1237,46 @@ fn replay_and_reassess_a_migrated_receipt_using_its_separate_mapping() -> Result
 }
 
 #[test]
+fn blob_reports_withdrawal_for_inline_and_extent_payloads_after_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("archive.sqlite");
+    for size in [32, naome_protocol::store::custody::BLOCK + 1] {
+        let data = vec![21; size];
+        fs::write(root.join("bytes"), &data)?;
+        let id = run(&path, root, &["blob", "bytes"])?;
+        let reported = |availability| json!({"id": id, "availability": availability});
+        assert_eq!(
+            run(&path, root, &["blob", "bytes", "--status"])?,
+            reported("available")
+        );
+        assert!(
+            invoke(&path, root, &["withdraw", identifier(&id)])?
+                .status
+                .success()
+        );
+        let failed = invoke(&path, root, &["blob", "bytes"])?;
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains(identifier(&id)));
+        assert_eq!(
+            run(&path, root, &["blob", "bytes", "--status"])?,
+            reported("withdrawn")
+        );
+        let wrong_access = Id::blob(READ_ONLY).to_string();
+        assert!(
+            !invoke(
+                &path,
+                root,
+                &["blob", "bytes", "--status", "--access", &wrong_access]
+            )?
+            .status
+            .success()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_parent() -> Result<()>
 {
     use naome_protocol::store::custody::BLOCK;
