@@ -2,7 +2,7 @@
 
 use anyhow::{Result, ensure};
 use naome_protocol::{
-    evaluation::{Query, Standing, assess},
+    evaluation::{Query, Standing, Status, assess},
     fixture::{self, fixture_key, put, sign},
     profile::{Document, Kind, Link, PUBLIC, link},
     store::Archive,
@@ -459,6 +459,7 @@ fn bridge_ledger_preserves_planned_and_completed_readings_after_exchange() -> Re
         (
             "The column records planned events.",
             "A plan leaves the execution date open.",
+            Status::Unknown,
         ),
     )
 }
@@ -476,6 +477,7 @@ fn graph_connectivity_depends_on_the_missing_legend_after_exchange() -> Result<(
         (
             "X means the pair has not been inspected.",
             "BC may be absent, leaving C isolated.",
+            Status::Unknown,
         ),
     )
 }
@@ -490,6 +492,22 @@ fn survey_majority_depends_on_the_eligibility_of_blank_forms_after_exchange() ->
         (
             "Blank forms are eligible nonresponses.",
             "Six to eleven of fifteen may favour the proposal.",
+            Status::Unknown,
+        ),
+    )
+}
+
+#[test]
+fn an_incomplete_review_does_not_dispute_a_documented_rate_within_a_stratum() -> Result<()> {
+    check_interpretations_after_exchange(
+        "Charig et al., BMJ 1986, tables I and II",
+        "The observed success proportion for open procedures exceeds that for percutaneous treatment in the selected group.",
+        "Group 1: 81/87 and 234/270. Group 2: 192/263 and 55/80.",
+        ("Group 2", "192 times 80 exceeds 55 times 263."),
+        (
+            "Group 1",
+            "81 times 270 exceeds 234 times 87.",
+            Status::Pass,
         ),
     )
 }
@@ -499,7 +517,7 @@ fn check_interpretations_after_exchange(
     proposition: &str,
     evidence: &str,
     (a, reason_a): (&str, &str),
-    (b, reason_b): (&str, &str),
+    (b, reason_b, second_status): (&str, &str, Status),
 ) -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = Archive::open(root.path().join("trial.sqlite"))?;
@@ -567,7 +585,7 @@ fn check_interpretations_after_exchange(
         sign(&db, id, scope, "reviewer", 10)?;
         Ok(id)
     };
-    let yes = signed_review(first, "pass", reason_a)?;
+    let yes = signed_review(first, Status::Pass, reason_a)?;
     let make = |reviews: &[Id]| -> Result<Id> {
         let mut inputs = vec![link("claim", claim), link("warrant-profile", profile)];
         inputs.extend(reviews.iter().map(|id| link("review", *id)));
@@ -584,43 +602,64 @@ fn check_interpretations_after_exchange(
     };
     let subset = make(&[yes])?;
     let partial = db.snapshot("first review only", Default::default())?;
-    let open = signed_review(second, "unknown", reason_b)?;
-    let full = make(&[yes, open])?;
+    let second_review = signed_review(second, second_status, reason_b)?;
+    let full = make(&[yes, second_review])?;
     let complete = db.snapshot("both reviews", [partial.id()?].into())?;
 
-    for (head, arg) in [(partial, subset), (complete, full)] {
+    let full_result = if second_status == Status::Pass {
+        "supported"
+    } else {
+        "unresolved"
+    };
+    for (head, args, expected) in [
+        (&partial, vec![subset], "unresolved"),
+        (&complete, vec![full], full_result),
+        (&complete, vec![full, subset], full_result),
+        (&complete, vec![subset, full], full_result),
+    ] {
         let peer = tempfile::tempdir()?;
         let mut recipient = Archive::open(peer.path().join("trial.sqlite"))?;
-        recipient.import(&db.export(&head, "read")?)?;
-        assert_eq!(recipient.read(&head, open, "read").is_ok(), arg == full);
-        let q = query(claim, policy, &[arg])?;
+        recipient.import(&db.export(head, "read")?)?;
+        assert_eq!(
+            recipient.read(head, second_review, "read").is_ok(),
+            args.contains(&full)
+        );
+        let q = query(claim, policy, &args)?;
         let result = assess_cli(peer.path(), head.id()?, &q, true)?;
         assert_eq!(result, assess_cli(root.path(), head.id()?, &q, true)?);
         let details = &result["warrant_records"];
         assert_eq!(details[first.to_string()]["fields"]["proposition"], a);
         assert_eq!(details[second.to_string()]["fields"]["proposition"], b);
         let receipt = &result["receipt"];
-        assert_eq!(receipt["result"], "unresolved", "{receipt}");
+        assert_eq!(receipt["result"], expected, "{receipt}");
+        for proof in receipt["argument_evidence"].as_array().unwrap() {
+            let reviews = proof["reviews"].as_array().unwrap();
+            let complete = proof["argument"] == json!(full);
+            assert_eq!(reviews.len(), if complete { 2 } else { 1 });
+            assert_eq!(
+                proof["conditional_result"].as_str(),
+                if !complete || second_status == Status::Unknown {
+                    Some("supported")
+                } else {
+                    None
+                }
+            );
+            assert!(
+                reviews
+                    .iter()
+                    .any(|r| r["review"] == json!(yes) && r["condition"] == json!(first))
+            );
+        }
         assert_eq!(
-            receipt["argument_evidence"][0]["conditional_result"],
-            "supported"
+            receipt["branches"].as_array().unwrap().len(),
+            2 * args.len()
         );
-        let reviews = receipt["argument_evidence"][0]["reviews"]
-            .as_array()
-            .unwrap();
-        assert_eq!(reviews.len(), if arg == full { 2 } else { 1 });
-        assert!(
-            reviews
-                .iter()
-                .any(|r| r["review"] == json!(yes) && r["condition"] == json!(first))
-        );
-        assert_eq!(receipt["branches"].as_array().unwrap().len(), 2);
         let id = result["id"].as_str().unwrap().parse()?;
         let assessed = recipient.snapshot("assessed", [head.id()?].into())?;
         for (condition, expected) in [
-            (None, "unresolved"),
+            (None, expected),
             (Some(first), "supported"),
-            (Some(second), "unresolved"),
+            (Some(second), expected),
         ] {
             let label = recipient.label(&assessed, id, "synthetic", None, condition)?;
             let labels = recipient.snapshot("labels", [assessed.id()?].into())?;

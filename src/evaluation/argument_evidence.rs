@@ -131,6 +131,45 @@ impl ArgumentEvidence {
         }
     }
 
+    fn check_unconditional_branches(&self, branches: &[Value]) -> Result<()> {
+        if let Some(side @ (Standing::Supported | Standing::Refuted)) = self.result {
+            for outcome in branches.iter().filter_map(branch_claim_result) {
+                ensure!(
+                    serde_json::from_value::<Standing>(outcome.clone())? == side,
+                    "recorded argument depends on a branch; reassess before reusing its verdict"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn at_condition(&self, receipt: &Receipt, condition: &Value) -> Result<Option<Standing>> {
+        let branches = receipt
+            .branches
+            .get(self.branches.clone())
+            .context("invalid argument branch range")?;
+        let mut cases = branches
+            .iter()
+            .filter(|b| b.get("condition").or_else(|| b.get("notice")) == Some(condition));
+        let Some(branch) = cases.next() else {
+            // An unrelated condition cannot turn a historical overclaim into a valid warrant.
+            self.check_unconditional_branches(branches)?;
+            return Ok(None);
+        };
+        ensure!(
+            cases.next().is_none(),
+            "ambiguous condition within one argument"
+        );
+        // A failed method can leave diagnostic branches without an admitted warrant.
+        if self.result.unwrap_or(Standing::Unresolved) == Standing::Unresolved
+            && self.conditional_result.is_none()
+        {
+            return Ok(Some(Standing::Unresolved));
+        }
+        let value = branch_claim_result(branch).context("missing conditional outcome")?;
+        Ok(Some(serde_json::from_value(value.clone())?))
+    }
+
     pub(super) fn cite(&mut self, record: Id, source: Id) {
         self.sources.insert(SourceUse { record, source });
     }
@@ -170,24 +209,43 @@ impl ArgumentEvidence {
 }
 
 /// Measurement branches retain their physical verdict. Review branches carry the general result.
-pub(crate) fn branch_claim_result(branch: &Value) -> Option<&Value> {
+fn branch_claim_result(branch: &Value) -> Option<&Value> {
     branch.get("result").or_else(|| branch.get("physical"))
 }
 
 impl Receipt {
-    pub(super) fn claim_standing(&self) -> Standing {
-        let warranted = self
-            .argument_evidence
-            .iter()
-            .filter_map(|arg| arg.result)
-            .fold(Standing::Unresolved, Standing::combine_evidence);
-        let conditional = self.conditional_evidence();
-        // A live counterargument matters even if its conclusion depends on a branch.
-        if warranted.combine_evidence(conditional) == Standing::Contested {
-            Standing::Contested
+    /// Restrict each argument to the selected case before combining independent warrants.
+    pub(crate) fn claim_standing(&self, condition: Option<Id>) -> Result<Standing> {
+        use Standing::{Contested, Unresolved};
+        let condition = condition.map(serde_json::to_value).transpose()?;
+        let mut matched = false;
+        let mut warranted = Unresolved;
+        let mut conditional = Unresolved;
+        for argument in &self.argument_evidence {
+            if let Some(condition) = &condition
+                && let Some(standing) = argument.at_condition(self, condition)?
+            {
+                matched = true;
+                warranted = warranted.combine_evidence(standing);
+                continue;
+            }
+            warranted = warranted.combine_evidence(argument.result.unwrap_or(Unresolved));
+            conditional =
+                conditional.combine_evidence(argument.conditional_result.unwrap_or(Unresolved));
+        }
+        if condition.is_some() {
+            ensure!(
+                !self.argument_evidence.is_empty() || self.branches.is_empty(),
+                "receipt lacks argument attribution; reassess before selecting a condition"
+            );
+            ensure!(matched, "unknown branch condition");
+        }
+        // A live counterargument matters even if its conclusion depends on another open case.
+        Ok(if warranted.combine_evidence(conditional) == Contested {
+            Contested
         } else {
             warranted
-        }
+        })
     }
 
     fn conditional_evidence(&self) -> Standing {
@@ -210,21 +268,12 @@ impl Receipt {
 
     /// A stored claim-level warrant can be reused only with the scope its branches establish.
     pub(crate) fn check_branch_warrants(&self) -> Result<()> {
-        use Standing::{Refuted, Supported};
         for argument in &self.argument_evidence {
-            let Some(side @ (Supported | Refuted)) = argument.result else {
-                continue;
-            };
             let branches = self
                 .branches
                 .get(argument.branches.clone())
                 .context("invalid argument branch range")?;
-            for outcome in branches.iter().filter_map(branch_claim_result) {
-                ensure!(
-                    serde_json::from_value::<Standing>(outcome.clone())? == side,
-                    "recorded argument depends on a branch; reassess before reusing its verdict"
-                );
-            }
+            argument.check_unconditional_branches(branches)?;
         }
         Ok(())
     }

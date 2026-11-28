@@ -91,17 +91,15 @@ fn label_value(
             );
         }
     } else if let Some(id) = condition {
+        if receipt.result.is_some() {
+            return Ok(serde_json::to_value(receipt.claim_standing(Some(id))?)?);
+        }
         let condition = json!(id);
         for branch in &receipt.branches {
-            if branch.get("condition").or_else(|| branch.get("notice")) == Some(&condition) {
-                let value = if receipt.result.is_some() {
-                    crate::evaluation::branch_claim_result(branch)
-                } else {
-                    branch.get("score")
-                };
+            if branch.get("notice") == Some(&condition) {
                 values.insert(
-                    value
-                        .and_then(Value::as_str)
+                    branch["score"]
+                        .as_str()
                         .context("missing conditional outcome")?
                         .to_owned(),
                 );

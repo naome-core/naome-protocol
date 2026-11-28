@@ -364,8 +364,8 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
         .fields
         .insert("source_required_for".into(), json!(["above"]));
     q.policy = archive.document(&policy, Id::blob(PUBLIC))?;
-    fixture::notice(&archive, case.calibration, 10, 1)?;
-    fixture::notice(&archive, case.calibration, 40, 2)?;
+    let decisive = fixture::notice(&archive, case.calibration, 10, 1)?;
+    let open = fixture::notice(&archive, case.calibration, 40, 2)?;
     let claim = archive.read_head(case.published, q.target, "read")?;
     let independent_source = archive.blob(b"separate optical measurement", Id::blob(PUBLIC))?;
     let observation = archive.snapshot("optical observation", [case.published].into())?;
@@ -400,9 +400,10 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
             Kind::Argument,
             &claim.subject,
             &claim.scope,
-            json!({"method":"delegated"}),
+            json!({"method":"delegated","origin":"synthetic"}),
             vec![link("claim", q.target), link("receipt", attestation)],
         )?;
+        fixture::sign(&archive, second, &claim.scope, "data-origin", 7)?;
         let snapshot = archive.snapshot("independent evidence", [case.published].into())?;
         for arguments in [
             vec![q.arguments[0], second],
@@ -424,6 +425,16 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
             assert_eq!(receipt.result, Some(expected), "{:?}", receipt.obligations);
             let id = evaluation::deposit_receipt(&archive, &snapshot, &query, &receipt)?;
             let assessed = archive.snapshot("witnesses", [snapshot.id()?].into())?;
+            if query.arguments.contains(&q.arguments[0]) {
+                for (condition, standing) in [(decisive, expected), (open, side)] {
+                    let label = archive.label(&assessed, id, "synthetic", None, Some(condition))?;
+                    let labels = archive.snapshot("conditional claim", [assessed.id()?].into())?;
+                    assert_eq!(
+                        archive.read(&labels, label, "read")?.fields["value"],
+                        json!(standing)
+                    );
+                }
+            }
             let witnesses = archive.read(&assessed, id, "read")?;
             let sources: BTreeSet<_> = witnesses.roles("source-witness").collect();
             assert!(sources.contains(&attestation));
@@ -650,6 +661,90 @@ fn transcription_locators_do_not_multiply_witnesses() -> Result<()> {
         )?;
         assert_eq!(receipt.result, Some(Standing::Unresolved));
         assert!(receipt.obligations.contains("need more witnesses"));
+    }
+    Ok(())
+}
+
+#[test]
+fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
+    let author = Archive::memory()?;
+    let policy = fixture::policy(&author)?;
+    let record = |kind, name, inputs| {
+        put(
+            &author,
+            kind,
+            "Parzival",
+            "textual descent",
+            json!({"name":name}),
+            inputs,
+        )
+    };
+    let claim = put(
+        &author,
+        Kind::Claim,
+        "Parzival",
+        "textual descent",
+        json!({"predicate":"independent-witnesses"}),
+        vec![],
+    )?;
+    let original = record(Kind::Occurrence, "p9", vec![])?;
+    let other = record(Kind::Occurrence, "p8", vec![])?;
+    let copy = |name, parent| record(Kind::Derivation, name, vec![link("manuscript", parent)]);
+    let p7 = copy("p7", original)?;
+    let p3 = copy("p3", p7)?;
+    let p14 = copy("p14", other)?;
+    let p6 = copy("p6", other)?;
+    // Extend the published example to separate remote shared descent from ambiguous descent.
+    let cousin_parent = copy("another copy of p9", original)?;
+    let cousin = copy("a later copy", cousin_parent)?;
+    let ambiguous = record(
+        Kind::Derivation,
+        "mixed copy",
+        vec![link("manuscript", p14), link("manuscript", p7)],
+    )?;
+    let uncertain = copy("copy with an ambiguous earlier exemplar", ambiguous)?;
+    // Bibliographic citations do not establish textual descent.
+    let cites = record(
+        Kind::Derivation,
+        "citation",
+        vec![link("manuscript", other), link("source-input", p7)],
+    )?;
+    let mut cases = Vec::new();
+    for (a, b, expected) in [
+        (p7, p3, Standing::Refuted),
+        (p3, p7, Standing::Refuted),
+        (p14, p6, Standing::Refuted),
+        (p3, cousin, Standing::Refuted),
+        (p3, uncertain, Standing::Unresolved),
+        (p3, p14, Standing::Unresolved),
+        (p3, cites, Standing::Unresolved),
+    ] {
+        let argument = put(
+            &author,
+            Kind::Argument,
+            "Parzival",
+            "textual descent",
+            json!({"method":"source-independence"}),
+            vec![
+                link("claim", claim),
+                link("transcription", a),
+                link("transcription", b),
+            ],
+        )?;
+        cases.push((argument, expected));
+    }
+    let head = author.snapshot("witnesses", Default::default())?;
+    let mut peer = Archive::memory()?;
+    peer.import(&author.export(&head, "read")?)?;
+    for (arg, expected) in cases {
+        let q: Query = serde_json::from_value(
+            json!({"target":claim,"policy":policy,"arguments":[arg],"budget":1000}),
+        )?;
+        let receipt = evaluation::assess(&peer, &head, &q)?;
+        assert!(receipt.horizon_complete && receipt.frontier.is_empty());
+        assert_eq!(receipt.result, Some(expected));
+        let id = evaluation::deposit_receipt(&peer, &head, &q, &receipt)?;
+        assert!(peer.replay_local_assessment(id)?.matches);
     }
     Ok(())
 }

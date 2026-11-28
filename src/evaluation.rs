@@ -15,7 +15,6 @@ mod reviewed_warrant;
 mod science;
 #[cfg(feature = "cli")]
 pub(crate) use argument_evidence::argument_methods;
-pub(crate) use argument_evidence::branch_claim_result;
 pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
 use calibration_identity::CalibrationIdentities;
 use correction::{MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks};
@@ -521,7 +520,6 @@ impl<'db> EvaluationContext<'_, 'db> {
                     self.inventory
                         .documents
                         .get(&id)
-                        .cloned()
                         .context("missing scientific input")
                 },
                 out,
@@ -882,7 +880,7 @@ fn assess_in(
         }
         out.horizon_complete = true;
         if !score {
-            let result = out.claim_standing();
+            let result = out.claim_standing(None)?;
             out.result = Some(result);
             if result == Standing::Contested {
                 out.obligations

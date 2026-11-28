@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn format_micrometres(value: i64) -> String {
     let magnitude = value.unsigned_abs();
@@ -13,22 +13,90 @@ fn format_micrometres(value: i64) -> String {
     format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
 }
 
-pub(super) fn evaluate(
+/// A manuscript reachable from two submitted witnesses establishes shared textual descent.
+fn source_independence<'a>(
+    claim: &Document,
+    argument: &Document,
+    argument_id: Id,
+    mut source: impl FnMut(Id, Id) -> Result<&'a Document>,
+    out: &mut Receipt,
+) -> Result<Standing> {
+    let witnesses: BTreeSet<_> = argument.roles("transcription").collect();
+    let mut owners: BTreeMap<_, _> = witnesses.iter().map(|&id| (id, id)).collect();
+    let mut immediate = BTreeSet::new();
+    let mut shared = None;
+    for &witness in &witnesses {
+        let doc = source(argument_id, witness)?;
+        ensure!(
+            doc.kind == Kind::Derivation
+                && doc.subject == claim.subject
+                && doc.scope == claim.scope,
+            "wrong transcription scope"
+        );
+        let mut child = witness;
+        let mut parent = doc.one("manuscript")?;
+        immediate.insert(parent);
+        loop {
+            let exemplar = source(child, parent)?;
+            if let Some(owner) = owners.get(&parent) {
+                if *owner != witness {
+                    shared.get_or_insert(parent);
+                }
+                break;
+            }
+            owners.insert(parent, witness);
+            if exemplar.kind != Kind::Derivation {
+                break;
+            }
+            let mut parents = exemplar.roles("manuscript");
+            let Some(next) = parents.next() else { break };
+            if parents.next().is_some() {
+                out.unknown(
+                    "manuscript descent",
+                    "earlier exemplar is ambiguous",
+                    &[parent],
+                );
+                break;
+            }
+            child = parent;
+            parent = next;
+        }
+    }
+    ensure!(witnesses.len() >= 2, "need more witnesses");
+
+    let mut branch =
+        json!({"documents": witnesses.len(), "distinct_source_records": immediate.len()});
+    if let Some(id) = shared {
+        if immediate.len() >= witnesses.len() {
+            // The immediate-source counts alone do not show this intersection.
+            branch["shared_manuscript"] = json!(id);
+        }
+        out.branches.push(branch);
+        Ok(Standing::Refuted)
+    } else {
+        out.branches.push(branch);
+        out.obligations
+            .insert("independent custody and acquisition unknown".into());
+        Ok(Standing::Unresolved)
+    }
+}
+
+pub(super) fn evaluate<'a>(
     method: &str,
     c: &Document,
     a: &Document,
-    read: impl Fn(Id) -> Result<Document>,
+    read: impl Fn(Id) -> Result<&'a Document>,
     out: &mut Receipt,
     proof: &mut ArgumentEvidence,
 ) -> Result<Vec<Standing>> {
     let pred: String = c.field("predicate")?;
     let argument = proof.argument;
-    let mut source = |record, id| -> Result<Document> {
+    let mut source = |record, id| -> Result<&'a Document> {
         let doc = read(id)?;
         proof.cite(record, id);
         Ok(doc)
     };
-    let mut evidence = |role: &str, kind: Kind| -> Result<Document> {
+    let mut evidence = |role: &str, kind: Kind| -> Result<&'a Document> {
         let d = source(argument, a.one(role)?)?;
         ensure!(d.kind == kind, "wrong evidence kind");
         Ok(d)
@@ -83,32 +151,7 @@ pub(super) fn evaluate(
             Standing::Refuted
         }
         ("source-independence", "independent-witnesses") => {
-            let mut manuscripts = BTreeSet::new();
-            let mut transcriptions = BTreeSet::new();
-            for id in a.roles("transcription") {
-                if !transcriptions.insert(id) {
-                    continue;
-                }
-                let d = source(argument, id)?;
-                ensure!(
-                    d.kind == Kind::Derivation && d.subject == c.subject && d.scope == c.scope,
-                    "wrong transcription scope"
-                );
-                let ancestor = d.one("manuscript")?;
-                source(id, ancestor)?;
-                manuscripts.insert(ancestor);
-            }
-            let copies = transcriptions.len();
-            ensure!(copies >= 2, "need more witnesses");
-            out.branches
-                .push(json!({"documents":copies,"distinct_source_records":manuscripts.len()}));
-            if manuscripts.len() < copies {
-                Standing::Refuted
-            } else {
-                out.obligations
-                    .insert("independent custody and acquisition unknown".into());
-                Standing::Unresolved
-            }
+            source_independence(c, a, argument, source, out)?
         }
         ("sample-description", "sample-reports")
         | ("survey-identification", "population-effect") => {
