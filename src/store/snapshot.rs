@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
 };
@@ -218,7 +219,7 @@ enum InventoryView<'a> {
 pub(crate) struct InventoryReader<'a> {
     archive: &'a Archive,
     view: InventoryView<'a>,
-    pub(super) tree: Tree<'a>,
+    pub(super) tree: RefCell<Tree<'a>>,
 }
 
 #[derive(Debug)]
@@ -262,7 +263,7 @@ impl<'a> InventoryReader<'a> {
         Self {
             archive,
             view: InventoryView::Materialized(snapshot),
-            tree: Tree::new(&archive.db),
+            tree: RefCell::new(Tree::new(&archive.db)),
         }
     }
 
@@ -270,7 +271,7 @@ impl<'a> InventoryReader<'a> {
         Self {
             archive,
             view: InventoryView::Paged(manifest),
-            tree: Tree::new(&archive.db),
+            tree: RefCell::new(Tree::new(&archive.db)),
         }
     }
 
@@ -281,6 +282,46 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
+    pub(crate) fn member_count(&self) -> usize {
+        match &self.view {
+            InventoryView::Materialized(snapshot) => snapshot.objects.len(),
+            InventoryView::Paged(manifest) => usize::try_from(manifest.count).unwrap_or(usize::MAX),
+        }
+    }
+
+    pub(crate) fn deposit_manifest(&self) -> Result<Id> {
+        match &self.view {
+            InventoryView::Materialized(snapshot) => self.archive.deposit_manifest(snapshot),
+            InventoryView::Paged(manifest) => {
+                self.archive.blob(&manifest.bytes()?, Id::blob(PUBLIC))
+            }
+        }
+    }
+
+    pub(crate) fn may_be_notice(&self, id: Id) -> bool {
+        id.format().is_some_and(|format| {
+            self.resolve(id)
+                .ok()
+                .and_then(|(bytes, _)| Record::decode(&bytes, format).ok())
+                .is_none_or(|record| {
+                    crate::profile::supported_profile(record.profile).is_none()
+                        || record.kind == crate::profile::Kind::Notice as u64
+                })
+        })
+    }
+
+    pub(crate) fn explain_recorded_reading(
+        &self,
+        argument: Id,
+        reading: Id,
+        budget: usize,
+    ) -> super::Closure {
+        self.archive
+            .dependency_closure(&[argument], budget, 48, Some(reading), |key| {
+                Ok(self.resolve(key)?.0)
+            })
+    }
+
     pub(crate) fn source(&self) -> &str {
         match &self.view {
             InventoryView::Materialized(snapshot) => &snapshot.source,
@@ -288,12 +329,14 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn contains(&mut self, id: Id) -> Result<bool> {
+    pub(crate) fn contains(&self, id: Id) -> Result<bool> {
         match &self.view {
             InventoryView::Materialized(snapshot) => Ok(snapshot.objects.contains(&id)),
-            InventoryView::Paged(manifest) => {
-                Ok(self.tree.get(manifest.inventory, &id.to_string())? == Some(id))
-            }
+            InventoryView::Paged(manifest) => Ok(self
+                .tree
+                .borrow_mut()
+                .get(manifest.inventory, &id.to_string())?
+                == Some(id)),
         }
     }
 
@@ -306,7 +349,7 @@ impl<'a> InventoryReader<'a> {
         Ok(self.archive.exchange_access_scope(self.id()?)?.is_some())
     }
 
-    fn covers(&mut self, required: &Snapshot) -> Result<bool> {
+    pub(crate) fn covers(&self, required: &Snapshot) -> Result<bool> {
         let manifest = match &self.view {
             InventoryView::Materialized(view) => {
                 return Ok(required.objects.is_subset(&view.objects));
@@ -332,7 +375,12 @@ impl<'a> InventoryReader<'a> {
         // For similarly sized cuts, merge the ordered stream without retaining the selected cut.
         if count <= manifest.count / 8 {
             for &id in &required.objects {
-                if self.tree.get(manifest.inventory, &id.to_string())? != Some(id) {
+                if self
+                    .tree
+                    .borrow_mut()
+                    .get(manifest.inventory, &id.to_string())?
+                    != Some(id)
+                {
                     return Ok(false);
                 }
             }
@@ -342,7 +390,7 @@ impl<'a> InventoryReader<'a> {
         let mut next = wanted.next();
         manifest.scan_with(
             None,
-            |id| self.tree.read(id),
+            |id| self.tree.borrow_mut().read(id),
             |id| {
                 if let Some(target) = next {
                     if id > target {
@@ -358,11 +406,11 @@ impl<'a> InventoryReader<'a> {
         Ok(next.is_none())
     }
 
-    pub(crate) fn resolve(&mut self, id: Id) -> Result<(Vec<u8>, Id)> {
+    pub(crate) fn resolve(&self, id: Id) -> Result<(Vec<u8>, Id)> {
         self.resolve_for(id, "read")
     }
 
-    fn resolve_for(&mut self, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
+    fn resolve_for(&self, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
         match &self.view {
             InventoryView::Materialized(snapshot) => {
                 self.archive
@@ -375,22 +423,22 @@ impl<'a> InventoryReader<'a> {
                 id,
                 purpose,
                 purpose == "read",
-                &mut self.tree,
+                &mut self.tree.borrow_mut(),
             ),
         }
     }
 
-    pub(crate) fn read(&mut self, id: Id) -> Result<Document> {
+    pub(crate) fn read(&self, id: Id) -> Result<Document> {
         self.read_for(id, "read")
     }
 
-    pub(crate) fn read_for(&mut self, id: Id, purpose: &str) -> Result<Document> {
+    pub(crate) fn read_for(&self, id: Id, purpose: &str) -> Result<Document> {
         self.archive
             .read_with(id, |key| Ok(self.resolve_for(key, purpose)?.0))
     }
 
     pub(crate) fn read_bounded(
-        &mut self,
+        &self,
         id: Id,
         budget: &mut InventoryReadBudget,
     ) -> Result<Document> {
@@ -411,11 +459,7 @@ impl<'a> InventoryReader<'a> {
         })
     }
 
-    pub(crate) fn readable_bounded(
-        &mut self,
-        id: Id,
-        budget: &mut InventoryReadBudget,
-    ) -> Result<()> {
+    pub(crate) fn readable_bounded(&self, id: Id, budget: &mut InventoryReadBudget) -> Result<()> {
         let access = self.read_access(id)?;
         let permitted = if let Some(&permitted) = budget.read_policies.get(&access) {
             permitted
@@ -433,7 +477,7 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn explain(
-        &mut self,
+        &self,
         roots: &[Id],
         purpose: &str,
         budget: usize,
@@ -445,21 +489,27 @@ impl<'a> InventoryReader<'a> {
             })
     }
 
-    pub(crate) fn readable(&mut self, id: Id) -> Result<Id> {
+    pub(crate) fn readable(&self, id: Id) -> Result<Id> {
         let access = self.read_access(id)?;
         self.archive
             .check_access(access, |policy| allows(policy, "read"))?;
         Ok(access)
     }
 
-    fn read_access(&mut self, id: Id) -> Result<Id> {
+    fn read_access(&self, id: Id) -> Result<Id> {
         match &self.view {
             InventoryView::Materialized(snapshot) => {
                 self.archive.snapshot_read_access(snapshot, id)
             }
             InventoryView::Paged(manifest) => self.archive.read_access_with(
                 id,
-                |key| Ok(self.tree.get(manifest.inventory, &key.to_string())? == Some(key)),
+                |key| {
+                    Ok(self
+                        .tree
+                        .borrow_mut()
+                        .get(manifest.inventory, &key.to_string())?
+                        == Some(key))
+                },
                 |access| {
                     self.archive
                         .require_point_scope(id, access, Some(manifest.id()?))?;
@@ -470,12 +520,37 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn records_after(&mut self, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
+    pub(crate) fn objects_after(&self, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
+        match &self.view {
+            InventoryView::Materialized(snapshot) => Ok(snapshot
+                .objects
+                .range((after.map_or(Unbounded, Excluded), Unbounded))
+                .take(limit)
+                .copied()
+                .collect()),
+            InventoryView::Paged(manifest) => {
+                let mut page = Vec::new();
+                manifest.scan_with(
+                    after,
+                    |id| self.tree.borrow_mut().read(id),
+                    |id| {
+                        page.push(id);
+                        Ok(page.len() < limit)
+                    },
+                )?;
+                Ok(page)
+            }
+        }
+    }
+
+    pub(crate) fn records_after(&self, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
         match &self.view {
             InventoryView::Materialized(snapshot) => {
                 Ok(snapshot.records_after(after).take(limit).collect())
             }
-            InventoryView::Paged(manifest) => manifest.record_page(&mut self.tree, after, limit),
+            InventoryView::Paged(manifest) => {
+                manifest.record_page(&mut self.tree.borrow_mut(), after, limit)
+            }
         }
     }
 }
@@ -545,18 +620,19 @@ impl Archive {
         Ok(InventoryReader::paged(self, self.active_manifest(head)?))
     }
 
+    #[cfg(test)]
     pub(crate) fn linked_snapshot(
         &self,
         view: &Snapshot,
         id: Id,
         encoding: ManifestEncoding,
     ) -> Result<Snapshot> {
-        self.linked_snapshot_in(&mut InventoryReader::materialized(self, view), id, encoding)
+        self.linked_snapshot_in(&InventoryReader::materialized(self, view), id, encoding)
     }
 
     pub(crate) fn linked_snapshot_in(
         &self,
-        view: &mut InventoryReader<'_>,
+        view: &InventoryReader<'_>,
         id: Id,
         encoding: ManifestEncoding,
     ) -> Result<Snapshot> {
@@ -1161,12 +1237,12 @@ impl Archive {
 
     /// Resolve a linked receipt inventory using only evidence in the caller's view.
     pub(crate) fn receipt_horizon(&self, view: &Snapshot, id: Id) -> Result<Snapshot> {
-        self.receipt_horizon_in(&mut InventoryReader::materialized(self, view), id)
+        self.receipt_horizon_in(&InventoryReader::materialized(self, view), id)
     }
 
     pub(crate) fn receipt_horizon_in(
         &self,
-        view: &mut InventoryReader<'_>,
+        view: &InventoryReader<'_>,
         id: Id,
     ) -> Result<Snapshot> {
         let snapshot = self.linked_snapshot_in(view, id, ManifestEncoding::Canonical)?;

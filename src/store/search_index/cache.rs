@@ -598,7 +598,7 @@ mod tests {
             assert_eq!(state.cursor, Some(record));
             assert_eq!(coverage(&archive.db, &key)?, (complete, false));
             assert!(
-                inventory.tree.io.backing_reads < full_page_count / 2,
+                inventory.tree.borrow().io.backing_reads < full_page_count / 2,
                 "a one-record step must not load the blob range"
             );
         }

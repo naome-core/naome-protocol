@@ -411,7 +411,7 @@ impl Archive {
 
     fn inspect_question(
         &self,
-        mut inventory: InventoryReader<'_>,
+        inventory: InventoryReader<'_>,
         question: Id,
         budget: usize,
         bytes: usize,

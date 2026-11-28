@@ -660,6 +660,49 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
 }
 
 #[test]
+fn paged_assessment_preserves_receipt_ids_across_record_and_byte_limits() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive, Format::A)?;
+    for index in 0..170 {
+        fixture::put(
+            &archive,
+            Format::B,
+            Kind::Occurrence,
+            "page boundary",
+            "trial",
+            json!({"sequence": index}),
+            vec![],
+        )?;
+    }
+    let head = archive.snapshot("mixed record pages", [case.published].into())?;
+    for (steps, bytes) in [
+        (0, 0),
+        (1, 500),
+        (127, default_byte_limit()),
+        (128, default_byte_limit()),
+        (129, default_byte_limit()),
+        (1000, 4000),
+        (1000, default_byte_limit()),
+    ] {
+        let mut query = case.queries[2].clone();
+        query.budget = steps;
+        query.byte_limit = bytes;
+        let transcript = assess(&archive, &head, &query)?;
+        for format in [Format::A, Format::B] {
+            let expected = deposit_receipt(&archive, &head, &query, &transcript, format)?;
+            let (id, actual) = archive.assess_and_deposit(head.id()?, &query, format)?;
+            assert_eq!(
+                serde_json::to_value(actual)?,
+                serde_json::to_value(&transcript)?
+            );
+            assert_eq!(id, expected);
+            assert!(archive.replay_local_assessment(id)?.matches);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();

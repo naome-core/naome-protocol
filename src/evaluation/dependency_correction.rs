@@ -34,8 +34,7 @@ impl DependencyCorrection {
 
     pub(crate) fn parse(
         notice: &Document,
-        store: &Archive,
-        snapshot: &Snapshot,
+        horizon: &crate::store::InventoryReader<'_>,
         aliases: &Equivalence,
         scope_invalid: bool,
     ) -> Result<Self> {
@@ -46,14 +45,10 @@ impl DependencyCorrection {
             "input correction cannot also target a calibration notice branch"
         );
         let source = aliases.endpoints(notice.one("source-version")?);
-        let source_readable = source
-            .iter()
-            .any(|&id| store.readable(snapshot, id).is_ok());
-        let evidence_readable = notice.one("evidence").is_ok_and(|id| {
-            aliases
-                .members(id)
-                .any(|id| store.readable(snapshot, id).is_ok())
-        });
+        let source_readable = source.iter().any(|&id| horizon.readable(id).is_ok());
+        let evidence_readable = notice
+            .one("evidence")
+            .is_ok_and(|id| aliases.members(id).any(|id| horizon.readable(id).is_ok()));
         Ok(Self::from_evidence(
             notice,
             source,
@@ -168,7 +163,7 @@ impl DependencyCorrection {
 
     pub(crate) fn exposure(
         &self,
-        view: &EvidenceView<'_>,
+        view: &EvidenceView<'_, '_>,
         roots: &[Id],
         premises: &Closure,
     ) -> Result<CorrectionImpact> {
@@ -198,7 +193,7 @@ impl DependencyCorrection {
                 let document = match view.inventory.documents.get(&id) {
                     Some(document) => document,
                     None => {
-                        read = view.store.read(view.snapshot, id, "read")?;
+                        read = view.horizon.read(id)?;
                         &read
                     }
                 };
@@ -231,7 +226,7 @@ pub(crate) fn correction_keys(policy: &Document) -> Result<CorrectionKeys> {
 }
 
 pub(crate) fn correction_signature(
-    view: &EvidenceView<'_>,
+    view: &EvidenceView<'_, '_>,
     keys: &CorrectionKeys,
     id: Id,
     notice: &Document,
@@ -256,7 +251,7 @@ pub(crate) struct AdmittedCorrection {
 }
 
 pub(crate) fn admitted_corrections(
-    view: &EvidenceView<'_>,
+    view: &EvidenceView<'_, '_>,
     keys: &CorrectionKeys,
     scope_invalid: bool,
 ) -> Result<Vec<AdmittedCorrection>> {
@@ -273,8 +268,7 @@ pub(crate) fn admitted_corrections(
                     signature,
                     correction: DependencyCorrection::parse(
                         notice,
-                        view.store,
-                        view.snapshot,
+                        view.horizon,
                         view.aliases,
                         scope_invalid,
                     )?,

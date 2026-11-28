@@ -641,9 +641,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             let q = input(&query)?;
             evaluation::check_receipt_budget(&q)?;
             let db = open()?;
-            let s = db.active_head(head)?;
-            let r = evaluation::assess(&db, &s, &q)?;
-            let id = evaluation::deposit_receipt(&db, &s, &q, &r, f)?;
+            let (id, r) = db.assess_and_deposit(head, &q, f)?;
             print(json!({"id":id,"receipt":r}))
         }
         ArchiveCommand::Replay(DeferredArgs(research::ReplayArguments {

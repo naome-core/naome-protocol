@@ -321,17 +321,6 @@ impl Archive {
         );
         Ok(())
     }
-    pub(crate) fn may_be_notice(&self, s: &Snapshot, id: Id, purpose: &str) -> bool {
-        id.format().is_some_and(|format| {
-            self.resolve(s, id, purpose)
-                .ok()
-                .and_then(|bytes| Record::decode(&bytes, format).ok())
-                .is_none_or(|record| {
-                    supported_profile(record.profile).is_none()
-                        || record.kind == Kind::Notice as u64
-                })
-        })
-    }
     pub fn read(&self, s: &Snapshot, id: Id, purpose: &str) -> Result<Document> {
         self.read_with(id, |id| self.resolve(s, id, purpose))
     }
@@ -391,19 +380,6 @@ impl Archive {
     ) -> Closure {
         self.dependency_closure(roots, budget, depth, None, |id| {
             self.resolve(s, id, purpose)
-        })
-    }
-    /// The argument consumes the stored value of this reading. Its own explicit
-    /// premises still apply, even when they also appear in the reading's provenance.
-    pub(crate) fn explain_recorded_reading(
-        &self,
-        s: &Snapshot,
-        argument: Id,
-        reading: Id,
-        budget: usize,
-    ) -> Closure {
-        self.dependency_closure(&[argument], budget, 48, Some(reading), |id| {
-            self.resolve(s, id, "read")
         })
     }
     pub(crate) fn explain_for_training(

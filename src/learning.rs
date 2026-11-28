@@ -421,7 +421,7 @@ impl TrainingReview<'_> {
             );
             let evidence = EvidenceView {
                 store,
-                snapshot: after,
+                horizon: &crate::store::InventoryReader::materialized(store, after),
                 inventory: &trust.inventory,
                 aliases,
             };

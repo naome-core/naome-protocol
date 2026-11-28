@@ -1,5 +1,5 @@
 use super::{
-    CALIBRATION_IDENTITY_CHECK, Evaluation, Receipt, Standing, Status,
+    CALIBRATION_IDENTITY_CHECK, EvaluationContext, Receipt, Standing, Status,
     correction::{
         LinkedCalibrationNotice, MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks,
         require_micrometres,
@@ -14,7 +14,7 @@ use anyhow::{Result, bail, ensure};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
-impl Evaluation<'_> {
+impl EvaluationContext<'_, '_> {
     fn applicable(
         &self,
         target: Id,
@@ -135,9 +135,9 @@ impl Evaluation<'_> {
             correction_applies = true;
             // A correction is discovered at the notice horizon, outside the original argument.
             // Its warrant includes the laboratory evidence and the attestation actually used.
-            let premises = self
-                .store
-                .explain(self.s, &[id, sig], "read", self.s.objects.len(), 48);
+            let premises =
+                self.horizon
+                    .explain(&[id, sig], "read", self.horizon.member_count(), 48);
             out.frontier.extend(premises.frontier.keys());
             if !premises.frontier.is_empty() {
                 out.unknown(

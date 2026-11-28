@@ -25,13 +25,17 @@ impl BacklinkIndex {
         match self.source {
             Source::Custody(root) => {
                 let mut found = Vec::new();
-                inventory
-                    .tree
-                    .prefix(root, &format!("r/{target}/"), limit, &mut found)?;
+                inventory.tree.get_mut().prefix(
+                    root,
+                    &format!("r/{target}/"),
+                    limit,
+                    &mut found,
+                )?;
                 Ok(found)
             }
             Source::Exchange(head) => inventory
                 .tree
+                .get_mut()
                 .db
                 .prepare_cached(
                     "SELECT record FROM archive_exchange_backlinks

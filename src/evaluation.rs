@@ -34,7 +34,7 @@ pub(crate) use rules::{FIXTURE_EVALUATOR_ID, V0_1_0_EVALUATOR_ID};
 use crate::{
     migration::Equivalence,
     profile::{Document, Kind, PUBLIC, link},
-    store::{Archive, Snapshot},
+    store::{Archive, InventoryReader, Snapshot},
     wire::{Format, Id},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -166,9 +166,11 @@ impl Receipt {
         self.obligations.insert(reason.into());
     }
 }
-pub struct Evaluation<'a> {
+pub type Evaluation<'a> = EvaluationContext<'a, 'a>;
+
+pub struct EvaluationContext<'a, 'db> {
     store: &'a Archive,
-    s: &'a Snapshot,
+    horizon: &'a InventoryReader<'db>,
     inventory: &'a ReadInventory,
     aliases: Equivalence,
     policy: Document,
@@ -177,7 +179,7 @@ pub struct Evaluation<'a> {
     input_corrections: bool,
     scoped_corrections: bool,
 }
-impl Evaluation<'_> {
+impl<'db> EvaluationContext<'_, 'db> {
     fn doc(&self, id: Id, kind: Kind) -> Result<&Document> {
         let d = self
             .inventory
@@ -187,10 +189,10 @@ impl Evaluation<'_> {
         ensure!(d.kind == kind, "wrong input kind");
         Ok(d)
     }
-    fn evidence_view(&self) -> EvidenceView<'_> {
+    fn evidence_view(&self) -> EvidenceView<'_, 'db> {
         EvidenceView {
             store: self.store,
-            snapshot: self.s,
+            horizon: self.horizon,
             inventory: self.inventory,
             aliases: &self.aliases,
         }
@@ -453,14 +455,14 @@ impl Evaluation<'_> {
                 let horizon = r.one("snapshot")?;
                 let original_view =
                     self.store
-                        .linked_snapshot(self.s, horizon, self.rules.manifests)?;
+                        .linked_snapshot_in(self.horizon, horizon, self.rules.manifests)?;
                 ensure!(
-                    original_view.objects.is_subset(&self.s.objects),
+                    self.horizon.covers(&original_view)?,
                     "delegated inventory is unavailable"
                 );
                 let lineage =
-                    self.store
-                        .explain(self.s, &[original], "read", self.s.objects.len(), 48);
+                    self.horizon
+                        .explain(&[original], "read", self.horizon.member_count(), 48);
                 ensure!(
                     lineage.frontier.is_empty(),
                     "delegated dependencies are incomplete"
@@ -548,7 +550,7 @@ impl Evaluation<'_> {
                 id,
                 notice,
                 arguments.iter().copied(),
-                self.s.objects.len(),
+                self.horizon.member_count(),
                 &mut frontier,
             )?;
             let previously_applied = self.aliases.intersects(id, &applied);
@@ -600,12 +602,28 @@ pub(crate) fn assess_with_inventory(
     evaluator: &str,
     inventory: &mut ReadInventory,
 ) -> Result<Assessment> {
+    assess_in(
+        store,
+        &InventoryReader::materialized(store, s),
+        q,
+        evaluator,
+        inventory,
+    )
+}
+
+fn assess_in(
+    store: &Archive,
+    horizon: &InventoryReader<'_>,
+    q: &Query,
+    evaluator: &str,
+    inventory: &mut ReadInventory,
+) -> Result<Assessment> {
     let rules = EvaluatorRules::for_id(evaluator)?;
     let withdrawal_rules = rules.withdrawal;
     let mut assessment = Assessment::default();
     let out = &mut assessment.receipt;
     let withdrawals = &mut assessment.withdrawals;
-    let target = store.read(s, q.target, "read");
+    let target = horizon.read(q.target);
     let score = target
         .as_ref()
         .ok()
@@ -619,7 +637,7 @@ pub(crate) fn assess_with_inventory(
     let run = (|| -> Result<()> {
         let c = target?;
         ensure!(c.kind == Kind::Claim, "query target is not a claim");
-        let policy = store.read(s, q.policy, "read")?;
+        let policy = horizon.read(q.policy)?;
         ensure!(
             policy.kind == Kind::Policy && policy.scope == "research-policy-1",
             "unsupported query policy"
@@ -630,14 +648,21 @@ pub(crate) fn assess_with_inventory(
             .map(|version| notice_coverage::CoverageAuthority::from_policy(version, &policy))
             .transpose()?
             .flatten();
-        inventory.search(store, s, q, out, &rules.notice_budget, coverage.as_ref())?;
+        inventory.search(
+            store,
+            horizon,
+            q,
+            out,
+            &rules.notice_budget,
+            coverage.as_ref(),
+        )?;
         let mut aliases = Equivalence::default();
         for &mapping in &q.mappings {
-            aliases.add(store.verify_mapping_with(s, mapping, rules.manifests)?);
+            aliases.add(store.verify_mapping_in(horizon, mapping, rules.manifests)?);
             out.dependencies.insert(mapping);
         }
         for &id in &q.previous_receipts {
-            let prior = store.read(s, id, "read")?;
+            let prior = horizon.read(id)?;
             ensure!(
                 prior.kind == Kind::Assessment && aliases.equivalent(prior.one("claim")?, q.target),
                 "previous receipt covers another target"
@@ -647,7 +672,7 @@ pub(crate) fn assess_with_inventory(
             CalibrationIdentities::admit(
                 &EvidenceView {
                     store,
-                    snapshot: s,
+                    horizon,
                     inventory,
                     aliases: &aliases,
                 },
@@ -658,9 +683,9 @@ pub(crate) fn assess_with_inventory(
             CalibrationIdentities::default()
         };
         let corrections = rules.corrections.for_policy(&policy);
-        let view = Evaluation {
+        let view = EvaluationContext {
             store,
-            s,
+            horizon,
             inventory,
             aliases,
             policy,
@@ -692,7 +717,7 @@ pub(crate) fn assess_with_inventory(
         let mut pro = false;
         let mut con = false;
         for &arg in &q.arguments {
-            let evidence = store.explain(s, &[arg], "read", q.budget, 48);
+            let evidence = horizon.explain(&[arg], "read", q.budget, 48);
             // Preserve the archival provenance used to replay historical receipts.
             out.dependencies.extend(&evidence.visited);
             let argument = view.doc(arg, Kind::Argument);
@@ -704,7 +729,7 @@ pub(crate) fn assess_with_inventory(
                 })
                 .and_then(|a| a.one("reading").ok());
             let recorded_premises = recorded_reading
-                .map(|reading| store.explain_recorded_reading(s, arg, reading, q.budget));
+                .map(|reading| horizon.explain_recorded_reading(arg, reading, q.budget));
             let premises = recorded_premises.as_ref().unwrap_or(&evidence);
             out.frontier.extend(premises.frontier.keys());
             if rules.notice_coverage.is_some() && !premises.frontier.is_empty() {
@@ -854,9 +879,9 @@ pub(crate) fn assess_with_inventory(
                         && time <= now
                         && now - time <= max_age
                         && let Ok(h) = d.one("inventory")
-                        && let Ok(inventory) = store.linked_snapshot(s, h, rules.manifests)
+                        && let Ok(inventory) = store.linked_snapshot_in(horizon, h, rules.manifests)
                         && inventory.source == source
-                        && inventory.objects.is_subset(&s.objects)
+                        && horizon.covers(&inventory)?
                         && let Ok(sig) =
                             view.signed(id, notice_coverage::FRESHNESS_SCOPE, "horizon")
                     {
@@ -895,6 +920,34 @@ pub(crate) fn assess_with_inventory(
     }
     Ok(assessment)
 }
+impl Archive {
+    /// Assess the selected head using bounded inventory pages and store its receipt atomically.
+    pub fn assess_and_deposit(
+        &self,
+        head: Id,
+        query: &Query,
+        format: Format,
+    ) -> Result<(Id, Receipt)> {
+        check_receipt_budget(query)?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let horizon = self.inventory_reader(head)?;
+        let receipt = assess_in(
+            self,
+            &horizon,
+            query,
+            EVALUATOR_ID,
+            &mut ReadInventory::default(),
+        )?
+        .receipt;
+        let id = deposit_receipt_in(self, &horizon, query, &receipt, format, EVALUATOR_ID, None)?;
+        transaction.commit()?;
+        Ok((id, receipt))
+    }
+}
+
 pub fn deposit_receipt(
     store: &Archive,
     s: &Snapshot,
@@ -913,6 +966,26 @@ pub(crate) fn deposit_receipt_for_evaluator(
     evaluator: &str,
     predecessor: Option<Id>,
 ) -> Result<Id> {
+    deposit_receipt_in(
+        store,
+        &InventoryReader::materialized(store, s),
+        q,
+        r,
+        f,
+        evaluator,
+        predecessor,
+    )
+}
+
+fn deposit_receipt_in(
+    store: &Archive,
+    horizon: &InventoryReader<'_>,
+    q: &Query,
+    r: &Receipt,
+    f: Format,
+    evaluator: &str,
+    predecessor: Option<Id>,
+) -> Result<Id> {
     check_receipt_budget(q)?;
     // Reassessment already owns the transaction for its predecessor and successor.
     let transaction = if store.db.is_autocommit() {
@@ -923,9 +996,9 @@ pub(crate) fn deposit_receipt_for_evaluator(
     } else {
         None
     };
-    let snapshot_id = store.deposit_manifest(s)?;
+    let snapshot_id = horizon.deposit_manifest()?;
     let id = store.document(
-        &receipt_document(store, s, snapshot_id, q, r, evaluator, predecessor)?,
+        &receipt_document(horizon, snapshot_id, q, r, evaluator, predecessor)?,
         f,
         Id::blob(PUBLIC),
     )?;
@@ -935,8 +1008,7 @@ pub(crate) fn deposit_receipt_for_evaluator(
     Ok(id)
 }
 pub(crate) fn receipt_document(
-    store: &Archive,
-    s: &Snapshot,
+    horizon: &InventoryReader<'_>,
     snapshot_id: Id,
     q: &Query,
     r: &Receipt,
@@ -970,7 +1042,7 @@ pub(crate) fn receipt_document(
             .iter()
             .map(|x| link("required-notice", *x)),
     );
-    let claim = store.read(s, q.target, "read").ok();
+    let claim = horizon.read(q.target).ok();
     let subject = claim.as_ref().map_or("opaque target", |c| &c.subject);
     let scope = claim
         .as_ref()

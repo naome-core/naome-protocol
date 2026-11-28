@@ -201,7 +201,14 @@ impl Archive {
         }
         let correction_notice = Notice(&n);
         let input_correction = DependencyCorrection::is_correction(&n)
-            .then(|| DependencyCorrection::parse(&n, self, s, &eq, true))
+            .then(|| {
+                DependencyCorrection::parse(
+                    &n,
+                    &crate::store::InventoryReader::materialized(self, s),
+                    &eq,
+                    true,
+                )
+            })
             .transpose()?;
         let calibration = input_correction.is_none() && n.roles("calibration").next().is_some();
         let (initial, correction) = if calibration {
@@ -236,7 +243,7 @@ impl Archive {
             );
             let evidence = EvidenceView {
                 store: self,
-                snapshot: s,
+                horizon: &crate::store::InventoryReader::materialized(self, s),
                 inventory: &inventory,
                 aliases: &eq,
             };

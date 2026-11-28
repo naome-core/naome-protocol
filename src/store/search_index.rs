@@ -138,7 +138,7 @@ impl Archive {
         options: SearchOptions,
     ) -> Result<SearchReport> {
         self.with_read_view(|| {
-            let mut inventory = self.inventory_reader(self.selected_search_id(head)?)?;
+            let inventory = self.inventory_reader(self.selected_search_id(head)?)?;
             let report = SearchReport::start(inventory.id()?, options, false)?;
             Self::exact_report(report, id, options, |key| Ok(inventory.resolve(key)?.0))
         })

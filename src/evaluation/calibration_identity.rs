@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Keys = BTreeMap<String, BTreeSet<String>>;
 
-impl EvidenceView<'_> {
+impl EvidenceView<'_, '_> {
     fn calibration(&self, id: Id) -> Result<&Document> {
         let doc = self
             .inventory
@@ -35,12 +35,12 @@ impl EvidenceView<'_> {
     fn check_inventory(&self, head: Id, calibration: Id, original: Id) -> Result<String> {
         let manifest =
             self.store
-                .linked_snapshot(self.snapshot, head, ManifestEncoding::Canonical)?;
+                .linked_snapshot_in(self.horizon, head, ManifestEncoding::Canonical)?;
         ensure!(
             manifest.objects.contains(&calibration) && manifest.objects.contains(&original),
             "calibration or original outside its asserted inventory"
         );
-        self.store.resolve(self.snapshot, original, "read")?;
+        self.horizon.resolve(original)?;
         Ok(manifest.source.clone())
     }
 }
@@ -68,7 +68,7 @@ pub(crate) struct AdmittedIdentity {
 
 impl CalibrationIdentities {
     pub(crate) fn admit(
-        evidence: &EvidenceView<'_>,
+        evidence: &EvidenceView<'_, '_>,
         policy: &Document,
         budget: usize,
     ) -> Result<Self> {
@@ -171,7 +171,7 @@ impl CalibrationIdentities {
 
     pub(crate) fn affected_uses(
         &self,
-        evidence: &EvidenceView<'_>,
+        evidence: &EvidenceView<'_, '_>,
         notice_id: Id,
         notice: &Document,
         candidates: impl IntoIterator<Item = Id>,
@@ -251,13 +251,9 @@ impl CalibrationIdentities {
             return Ok(foreign_uses);
         }
         linked.verify_evidence(|id| docs.get(&id).context("notice evidence unavailable"))?;
-        let dependencies = evidence.store.explain(
-            evidence.snapshot,
-            &[notice_id, signature],
-            "read",
-            budget,
-            48,
-        );
+        let dependencies = evidence
+            .horizon
+            .explain(&[notice_id, signature], "read", budget, 48);
         if !dependencies.frontier.is_empty() {
             foreign_uses.clear();
         }
@@ -268,7 +264,7 @@ impl CalibrationIdentities {
 
     pub(crate) fn correction_signature(
         &self,
-        evidence: &EvidenceView<'_>,
+        evidence: &EvidenceView<'_, '_>,
         notice: Id,
         scope: &str,
         role: &str,
@@ -279,7 +275,7 @@ impl CalibrationIdentities {
 }
 
 fn endpoints<'a>(
-    view: &'a EvidenceView<'_>,
+    view: &'a EvidenceView<'_, '_>,
     assertion: &Document,
 ) -> Result<(&'a Document, Id, Id)> {
     let claim = view
@@ -303,7 +299,7 @@ fn endpoints<'a>(
 }
 
 fn verify_check(
-    view: &EvidenceView<'_>,
+    view: &EvidenceView<'_, '_>,
     check: Id,
     signature: Id,
     claim: &Document,
@@ -354,8 +350,8 @@ fn verify_check(
         "expected two archive sources"
     );
     let proof = view
-        .store
-        .explain(view.snapshot, &[check, signature], "read", budget, 48);
+        .horizon
+        .explain(&[check, signature], "read", budget, 48);
     ensure!(
         proof.frontier.is_empty(),
         "identity has an unavailable dependency"
@@ -369,7 +365,7 @@ fn verify_check(
 }
 
 fn challenged(
-    view: &EvidenceView<'_>,
+    view: &EvidenceView<'_, '_>,
     scopes: [&String; 2],
     endpoints: [Id; 2],
     inputs: &BTreeSet<Id>,

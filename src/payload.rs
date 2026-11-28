@@ -187,8 +187,8 @@ impl Archive {
         budget: u64,
         output: impl Write,
     ) -> Result<u64> {
-        let (mut inventory, descriptor) = self.with_read_view(|| {
-            let mut inventory = self.inventory_reader(head)?;
+        let (inventory, descriptor) = self.with_read_view(|| {
+            let inventory = self.inventory_reader(head)?;
             let descriptor = inventory.read(id)?;
             Ok((inventory, descriptor))
         })?;

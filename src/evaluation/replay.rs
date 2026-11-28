@@ -1,6 +1,6 @@
 use super::{
     EVALUATOR_ID, Query, ReadInventory, Receipt, Standing, assess_with_inventory,
-    check_receipt_budget, deposit_receipt_for_evaluator, manifest_encoding, receipt_document,
+    check_receipt_budget, manifest_encoding, receipt_document,
 };
 use crate::{
     migration::Equivalence,
@@ -75,8 +75,7 @@ pub(crate) fn rebuild_receipt(
         );
     }
     let expected = receipt_document(
-        store,
-        historical,
+        &InventoryReader::materialized(store, historical),
         pinned_head,
         query,
         &receipt,
@@ -165,11 +164,11 @@ impl Archive {
                 None => self.local_receipt_horizon(head)?,
             };
             let mut aliases = Equivalence::default();
-            let mut local = InventoryReader::materialized(self, &historical);
+            let local = InventoryReader::materialized(self, &historical);
             let encoding = manifest_encoding(&evaluator)?;
             let mut verify_mapping = |mapping| match view.as_mut() {
                 Some(view) => self.verify_mapping_in(view, mapping, encoding),
-                None => self.verify_mapping_in(&mut local, mapping, encoding),
+                None => self.verify_mapping_in(&local, mapping, encoding),
             };
             for mapping in mappings.iter().copied().collect::<BTreeSet<_>>() {
                 aliases.add(verify_mapping(mapping)?);
@@ -226,8 +225,8 @@ impl Archive {
         format: Format,
     ) -> Result<Reassessment> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let view = self.active_head(head)?;
-        let recorded = saved_assessment(self, &view, previous)?;
+        let view = self.inventory_reader(head)?;
+        let recorded = assessment_document(view.read(previous)?)?;
         let mut query: Query = recorded.field("original_query")?;
         check_receipt_budget(&query)?;
         let original: Receipt = recorded.field("original_transcript")?;
@@ -242,8 +241,15 @@ impl Archive {
             }
         }
         query.current_at = current_at.or(query.current_at);
-        let receipt = super::assess_for_evaluator(self, &view, &query, EVALUATOR_ID)?;
-        let id = deposit_receipt_for_evaluator(
+        let receipt = super::assess_in(
+            self,
+            &view,
+            &query,
+            EVALUATOR_ID,
+            &mut ReadInventory::default(),
+        )?
+        .receipt;
+        let id = super::deposit_receipt_in(
             self,
             &view,
             &query,

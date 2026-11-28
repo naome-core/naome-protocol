@@ -163,12 +163,12 @@ impl Archive {
         id: Id,
         encoding: ManifestEncoding,
     ) -> Result<BTreeMap<Id, Id>> {
-        self.verify_mapping_in(&mut InventoryReader::materialized(self, s), id, encoding)
+        self.verify_mapping_in(&InventoryReader::materialized(self, s), id, encoding)
     }
 
     pub(crate) fn verify_mapping_in(
         &self,
-        view: &mut InventoryReader<'_>,
+        view: &InventoryReader<'_>,
         id: Id,
         encoding: ManifestEncoding,
     ) -> Result<BTreeMap<Id, Id>> {
