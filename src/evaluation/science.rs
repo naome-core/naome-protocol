@@ -107,12 +107,7 @@ pub(super) fn evaluate<'a>(
             ensure!(
                 r.subject == c.subject
                     && r.scope == c.scope
-                    && r.field::<String>("unit")? == c.field::<String>("unit")?
-                    && ["gauge", "mode", "event"].iter().all(|&field| {
-                        c.fields
-                            .get(field)
-                            .is_none_or(|value| r.fields.get(field) == Some(value))
-                    }),
+                    && r.field::<String>("unit")? == c.field::<String>("unit")?,
                 "reading outside scope"
             );
             let [before, after]: [i64; 2] = r.field("positions")?;
@@ -205,7 +200,6 @@ pub(super) fn evaluate<'a>(
             ensure!(
                 u.subject == m.subject
                     && u.scope == m.scope
-                    && u.fields.get("reference_frame") == m.fields.get("reference_frame")
                     && u.subject == c.subject
                     && c.scope == u.scope,
                 "profile target or frame mismatch"

@@ -246,6 +246,37 @@ fn measurement_uses_the_declared_guarantee_unit() -> Result<()> {
 }
 
 #[test]
+fn calibrated_bounds_require_the_event_named_by_the_claim() -> Result<()> {
+    let db = Archive::memory()?;
+    let case = fixture::seed(&db)?;
+    let original = db.head(case.s0)?;
+    let mut q = case.queries[2].clone();
+    let mut claim = db.read(&original, q.target, "read")?;
+    let mut argument = db.read(&original, q.arguments[0], "read")?;
+    let event: i64 = argument.field("event")?;
+    for (requested, expected) in [
+        (event, Standing::Supported),
+        (event + 1, Standing::Unresolved),
+    ] {
+        claim.fields.insert("event".into(), json!(requested));
+        q.target = db.document(&claim, Id::blob(PUBLIC))?;
+        argument
+            .inputs
+            .iter_mut()
+            .find(|edge| edge.role == "claim")
+            .unwrap()
+            .target = q.target;
+        q.arguments = vec![db.document(&argument, Id::blob(PUBLIC))?];
+        let snapshot = db.snapshot("event-bound claim", [case.s0].into())?;
+        assert_eq!(
+            evaluation::assess(&db, &snapshot, &q)?.result,
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn partition_rivals_scope_unknown_and_budget() -> Result<()> {
     let a = Archive::memory()?;
     let i = fixture::seed(&a)?;
@@ -561,13 +592,26 @@ fn argument_case(
 
 #[test]
 fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()> {
-    for (functional, domain, known, turning, expected) in [
-        ("endpoint-change", 1000, true, true, Standing::Supported),
-        ("endpoint-change", 200, true, true, Standing::Refuted),
-        ("peak-to-peak", 1000, true, true, Standing::Refuted),
-        ("peak-to-peak", 200, true, false, Standing::Refuted),
-        ("peak-to-peak", 1000, true, false, Standing::Unresolved),
-        ("endpoint-change", 1000, false, true, Standing::Unresolved),
+    for (functional, domain, missing, turning, expected) in [
+        ("endpoint-change", 1000, None, true, Standing::Supported),
+        ("endpoint-change", 200, None, true, Standing::Refuted),
+        ("peak-to-peak", 1000, None, true, Standing::Refuted),
+        ("peak-to-peak", 200, None, false, Standing::Refuted),
+        ("peak-to-peak", 1000, None, false, Standing::Unresolved),
+        (
+            "endpoint-change",
+            1000,
+            Some("functional"),
+            true,
+            Standing::Unresolved,
+        ),
+        (
+            "endpoint-change",
+            1000,
+            Some("reference_frame"),
+            true,
+            Standing::Unresolved,
+        ),
     ] {
         let r = argument_case(
             "unit-grid-map",
@@ -578,9 +622,9 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
                     ("source-profile", "um", "endpoint-change", 1000),
                     ("target-profile", "mm", functional, domain),
                 ] {
-                    let mut fields = json!({"unit":unit,"functional":m,"max_um":max,"step_um":1});
-                    if !known {
-                        fields.as_object_mut().unwrap().remove("functional");
+                    let mut fields = json!({"unit":unit,"functional":m,"max_um":max,"step_um":1,"reference_frame":"bench axis"});
+                    if let Some(field) = missing {
+                        fields.as_object_mut().unwrap().remove(field);
                     }
                     inputs.push(link(
                         role,
@@ -1291,25 +1335,27 @@ fn raw_comparisons_respect_claim_operands_and_instrument_identity() -> Result<()
     };
     let first = reading("A", [494, 490])?;
     let second = reading("B", [512, 525])?;
+    let mut alternate = link("reading", first);
+    alternate.qualifier = "other axis".into();
     for (pinned, gauge, observed, expected) in [
-        (Some(first), None, first, Refuted),
-        (Some(first), None, second, Unresolved),
-        (None, Some("A"), second, Unresolved),
-        (None, Some("B"), second, Supported),
-        (None, None, first, Refuted),
+        (vec![link("reading", first)], None, first, Refuted),
+        (vec![link("reading", first)], None, second, Unresolved),
+        (vec![], Some("A"), second, Unresolved),
+        (vec![], Some("B"), second, Supported),
+        (vec![], None, first, Refuted),
+        (
+            vec![link("reading", first), alternate.clone()],
+            None,
+            first,
+            Unresolved,
+        ),
+        (vec![alternate], None, first, Unresolved),
     ] {
         let mut fields = json!({"predicate":"raw-change-above","unit":"L/min","threshold":0});
         if let Some(name) = gauge {
             fields["gauge"] = json!(name);
         }
-        let claim = put(
-            &db,
-            Kind::Claim,
-            "person",
-            "study",
-            fields,
-            pinned.into_iter().map(|id| link("reading", id)).collect(),
-        )?;
+        let claim = put(&db, Kind::Claim, "person", "study", fields, pinned)?;
         let arg = put(
             &db,
             Kind::Argument,

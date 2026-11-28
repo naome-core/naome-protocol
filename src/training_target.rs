@@ -1,7 +1,10 @@
-use crate::profile::{Document, Kind};
+use crate::{
+    profile::{Document, Kind},
+    wire::Id,
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -63,6 +66,65 @@ pub struct Reading {
     pub selector: String,
 }
 
+/// A profiled outcome together with the source versions named by each reading.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AttestedTarget {
+    #[serde(flatten)]
+    pub value: TrainingTarget,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reading_sources: BTreeMap<String, BTreeSet<Id>>,
+}
+
+impl AttestedTarget {
+    pub(crate) fn reduced(mut self) -> Self {
+        self.value = self.value.reduced();
+        self
+    }
+
+    pub(crate) fn fully_bound(&self) -> bool {
+        match &self.value {
+            TrainingTarget::Readings { variants } => {
+                let witnesses: BTreeSet<_> = variants.iter().map(|reading| &reading.id).collect();
+                !witnesses.is_empty()
+                    && witnesses.len() == variants.len()
+                    && witnesses.into_iter().eq(self.reading_sources.keys())
+                    && self
+                        .reading_sources
+                        .values()
+                        .all(|sources| !sources.is_empty())
+            }
+            _ => self.reading_sources.is_empty(),
+        }
+    }
+
+    pub(crate) fn from_occurrence(profile: &Document, outcome: &Document) -> Result<Self> {
+        let value: TrainingTarget = outcome.field("target")?;
+        value.check(profile, outcome)?;
+        let mut reading_sources = BTreeMap::<_, BTreeSet<Id>>::new();
+        if matches!(value, TrainingTarget::Readings { .. }) {
+            for edge in outcome
+                .inputs
+                .iter()
+                .filter(|edge| edge.role == "variant-source")
+            {
+                reading_sources
+                    .entry(edge.qualifier.clone())
+                    .or_default()
+                    .insert(edge.target);
+            }
+        }
+        let attested = Self {
+            value,
+            reading_sources,
+        };
+        ensure!(
+            attested.fully_bound(),
+            "each reading needs a unique identifier, source and selector"
+        );
+        Ok(attested)
+    }
+}
+
 impl TrainingTarget {
     /// Normalize representation for comparison while retaining units, selectors and witness identity.
     pub(crate) fn reduced(mut self) -> Self {
@@ -91,7 +153,7 @@ impl TrainingTarget {
         self
     }
 
-    pub(crate) fn check(&self, profile: &Document, outcome: &Document) -> Result<()> {
+    fn check(&self, profile: &Document, outcome: &Document) -> Result<()> {
         ensure!(
             profile.kind == Kind::Profile
                 && profile.scope == "training-target"
@@ -153,20 +215,13 @@ impl TrainingTarget {
                 "time_to_event"
             }
             Self::Readings { variants } => {
-                let ids: BTreeSet<_> = variants.iter().map(|r| r.id.as_str()).collect();
-                let sources: BTreeSet<_> = outcome
-                    .inputs
-                    .iter()
-                    .filter(|e| e.role == "variant-source")
-                    .map(|e| e.qualifier.as_str())
-                    .collect();
+                let ids: BTreeSet<_> = variants.iter().map(|reading| &reading.id).collect();
                 ensure!(
                     !ids.is_empty()
                         && ids.len() == variants.len()
-                        && ids == sources
-                        && variants.iter().all(|v| !v.id.trim().is_empty()
-                            && (v.text.is_empty() || !v.text.trim().is_empty())
-                            && !v.selector.trim().is_empty()),
+                        && variants.iter().all(|reading| !reading.id.trim().is_empty()
+                            && (reading.text.is_empty() || !reading.text.trim().is_empty())
+                            && !reading.selector.trim().is_empty()),
                     "each reading needs a unique identifier, source and selector"
                 );
                 "readings"

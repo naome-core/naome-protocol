@@ -901,7 +901,7 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
         Kind::Policy,
         "recipient",
         "research-policy",
-        json!({"keys":{"archivist":[key(10)], "data-origin":[key(7)]},
+        json!({"keys":{"archivist":[key(10)], "data-origin":[key(7)], "assessor":[key(4)]},
                "input_correction_keys":{SCOPE:{(source.to_string()):[key(11)]}}}),
         vec![link("warrant-profile", warrant)],
     )?;
@@ -969,17 +969,39 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
                 .all(|b| b["condition"] != json!(cells[1]) || b["result"] == "unresolved")
         );
         let assessed = db.snapshot("assessed", [head.id()?].into())?;
-        let label = db.label(&assessed, receipt_id, "inferred", None, Some(cells[0]))?;
-        let labeled = db.snapshot_id("labeled", [assessed.id()?].into())?;
-        for (feature, admitted) in [(cells[0], true), (reviews[1], false)] {
-            let request =
-                serde_json::from_value(json!({"feature_cutoff":head.id()?,"label_head":labeled,
-                "policy":policy,"binary":false,"independent_roles":[],
-                "examples":[{"features":[feature],"label":label,"partition":"test"}]}))?;
+        sign(&db, receipt_id, SCOPE, "assessor", 4)?;
+        let forward = record(
+            &db,
+            Kind::Argument,
+            json!({"method":"delegated","origin":"inferred"}),
+            vec![link("claim", claim), link("receipt", receipt_id)],
+        )?;
+        sign(&db, forward, SCOPE, "data-origin", 7)?;
+        let signed = db.snapshot_id("signed reassessment", [assessed.id()?].into())?;
+        let (forwarded, carried) =
+            db.assess_and_deposit(signed, &query(claim, policy, &[forward])?)?;
+        assert_eq!(carried.applicable_notices, receipt.applicable_notices);
+        let assessed = db.snapshot("direct and forwarded reassessment", [signed].into())?;
+        for receipt_id in [receipt_id, forwarded] {
+            let pending = db.label(&assessed, receipt_id, "inferred", None, Some(cells[1]))?;
+            let labeled = db.snapshot("pending label", [assessed.id()?].into())?;
             assert_eq!(
-                db.training_manifest(&request)?.included.contains(&label),
-                admitted
+                db.read(&labeled, pending, "read")?.fields["value"],
+                "unresolved"
             );
+            let label = db.label(&assessed, receipt_id, "inferred", None, Some(cells[0]))?;
+            let labeled = db.snapshot_id("labeled", [assessed.id()?].into())?;
+            for (feature, admitted) in [(cells[0], true), (reviews[1], false)] {
+                let request = serde_json::from_value(
+                    json!({"feature_cutoff":head.id()?,"label_head":labeled,
+                "policy":policy,"binary":false,"independent_roles":[],
+                "examples":[{"features":[feature],"label":label,"partition":"test"}]}),
+                )?;
+                assert_eq!(
+                    db.training_manifest(&request)?.included.contains(&label),
+                    admitted
+                );
+            }
         }
     }
     Ok(())
@@ -1062,9 +1084,15 @@ fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Re
     };
     let first = report(483)?;
     let other = report(484)?;
-    for (args, expected) in [
-        (vec![first, table], value(483)),
-        (vec![first, other, table], json!("contested")),
+    let head = db.snapshot_id("review alone", Default::default())?;
+    let (review_id, _) = db.assess_and_deposit(head, &query(claim, policy, &[table])?)?;
+    sign(&db, review_id, SCOPE, "assessor", 4)?;
+    let forwarded_table = argument("delegated", "simulated", vec![link("receipt", review_id)])?;
+    for (args, expected, origin_count) in [
+        (vec![first, table], value(483), 3),
+        (vec![first, forwarded_table], value(483), 4),
+        (vec![first, other, forwarded_table], json!("contested"), 5),
+        (vec![first, other, table], json!("contested"), 4),
     ] {
         let head = db.snapshot_id("simulation", Default::default())?;
         let (id, _) = db.assess_and_deposit(head, &query(claim, policy, &args)?)?;
@@ -1085,7 +1113,7 @@ fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Re
                 let labeled = db.snapshot("conditional value", [assessed.id()?].into())?;
                 let doc = db.read(&labeled, label, "read")?;
                 assert_eq!(doc.fields["value"], expected);
-                assert_eq!(doc.roles("origin-attestation").count(), args.len() + 1);
+                assert_eq!(doc.roles("origin-attestation").count(), origin_count);
             }
         }
     }

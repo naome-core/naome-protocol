@@ -11,6 +11,7 @@ pub(crate) mod notice_coverage;
 mod question;
 mod replay;
 mod reviewed_warrant;
+mod typed_outcome;
 
 mod science;
 #[cfg(feature = "cli")]
@@ -371,7 +372,7 @@ impl<'db> EvaluationContext<'_, 'db> {
     ) -> Result<Vec<Standing>> {
         let id = proof.argument;
         let method: String = a.field("method")?;
-        argument_evidence::check_claim_operands(&method, c, a)?;
+        self.check_claim_bindings(&method, c, a)?;
         match method.as_str() {
             "simultaneous-bounds" => {
                 let result = self.measurement(c, a, out, withdrawals)?;
@@ -399,8 +400,8 @@ impl<'db> EvaluationContext<'_, 'db> {
                         && outcome.one("target-profile")? == profile_id,
                     "typed outcome differs in subject, scope or profile"
                 );
-                let target: crate::training_target::TrainingTarget = outcome.field("target")?;
-                target.check(profile, outcome)?;
+                let target =
+                    crate::training_target::AttestedTarget::from_occurrence(profile, outcome)?;
                 let signature = self.signed(outcome_id, &c.scope, "outcome")?;
                 out.check(
                     "typed outcome",
@@ -511,34 +512,15 @@ impl<'db> EvaluationContext<'_, 'db> {
                         "delegated transcript differs from its verdict"
                     );
                     transcript.check_branch_warrants()?;
-                    if typed && matches!(result, Standing::Supported | Standing::Contested) {
-                        match self.delegated_targets(c, &transcript, proof)? {
-                            Some(targets) => out.branches.extend(
-                                targets
-                                    .into_iter()
-                                    .map(|target| json!({"training_target":target})),
-                            ),
-                            None if result == Standing::Supported => out.unknown(
-                                "delegated training target",
-                                "reassess the signed receipt to recover its missing typed outcome",
-                                &[original],
-                            ),
-                            None => {}
-                        }
-                    }
+                    self.check_forwarded_bindings(c, &transcript)?;
+                    ensure!(
+                        !typed
+                            || transcript.horizon_complete
+                            || !matches!(result, Standing::Supported | Standing::Contested),
+                        "incomplete typed outcome receipt"
+                    );
                     if transcript.horizon_complete {
-                        match transcript.case_warrants()? {
-                            Some(cases) => {
-                                proof.unconditional_delegated_conflict = result
-                                    == Standing::Contested
-                                    && cases.is_empty()
-                                    && !transcript.argument_evidence.is_empty();
-                                out.branches.extend(cases.into_iter().map(|(condition, case)| {
-                                    json!({"condition": condition, "result": case.result, "conditional_result": case.conditional_result})
-                                }));
-                            }
-                            None => proof.case_attribution_missing = true,
-                        }
+                        self.forward_scoped_evidence(c, typed, &transcript, original, proof, out)?;
                     }
                     if let Some(side) = transcript.conditional_side() {
                         outcomes.push(side);
@@ -785,6 +767,8 @@ fn assess_in(
                 if !input_corrections.is_empty() {
                     let alternatives =
                         ReviewDependencies::from_argument(arg, a, &view.inventory.documents);
+                    let forwarded =
+                        dependency_correction::ForwardedCorrections::from_argument(&view, a);
                     let evidence_view = view.evidence_view();
                     let mut pending = false;
                     for entry in &input_corrections {
@@ -803,6 +787,16 @@ fn assess_in(
                                 &mut pending_cases,
                             )?
                         {
+                            continue;
+                        }
+                        if impact != CorrectionImpact::Outside
+                            && let Some(previous) = &forwarded
+                            && previous.covers(entry, &evidence_view, arg, &evidence)?
+                        {
+                            out.applicable_notices.insert(entry.id);
+                            out.check("input correction applicability", Status::Pass,
+                                "signed assessment already evaluated this correction under the selected policy",
+                                &[entry.id, entry.signature, arg, previous.receipt]);
                             continue;
                         }
                         match impact {

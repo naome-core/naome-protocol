@@ -3,7 +3,6 @@ use super::{EvaluationContext, Receipt, Standing, WarrantReview};
 use crate::{
     profile::{Document, Kind},
     store::Snapshot,
-    training_target::TrainingTarget,
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -70,11 +69,18 @@ pub(super) fn check_claim_operands(
     claim: &Document,
     argument: &Document,
 ) -> Result<()> {
+    fn bindings<'a>(doc: &'a Document, role: &str) -> BTreeSet<(Id, &'a str)> {
+        doc.inputs
+            .iter()
+            .filter(|edge| edge.role == role)
+            .map(|edge| (edge.target, edge.qualifier.as_str()))
+            .collect()
+    }
     if let Some(&(_, _, roles)) = METHODS.iter().find(|(name, _, _)| *name == method) {
         for &role in roles {
             if claim.roles(role).next().is_some() {
                 ensure!(
-                    claim.roles(role).collect::<BTreeSet<_>>() == argument.roles(role).collect(),
+                    bindings(claim, role) == bindings(argument, role),
                     "argument {role} differs from the claim"
                 );
             }
@@ -114,6 +120,12 @@ pub struct ArgumentEvidence {
     /// A signed aggregate can survive even when its conditional attribution is unavailable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub case_attribution_missing: bool,
+    /// The signed input contains only qualitative warrants at its aggregate scope.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qualitative_only: bool,
+    /// Every named case of this delegation was checked for its own typed contributions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target_cases_checked: bool,
     /// Half-open ranges into the receipt's ordered checks and branches.
     pub checks: Range<usize>,
     pub branches: Range<usize>,
@@ -162,6 +174,8 @@ impl ArgumentEvidence {
             conditional_result: None,
             unconditional_delegated_conflict: false,
             case_attribution_missing: false,
+            qualitative_only: false,
+            target_cases_checked: false,
             checks: receipt.checks.len()..receipt.checks.len(),
             branches: receipt.branches.len()..receipt.branches.len(),
             reviews: Vec::new(),
@@ -194,7 +208,7 @@ impl ArgumentEvidence {
         Ok(())
     }
 
-    fn branch_warrant(&self, branch: &Value) -> Result<Option<CaseWarrant>> {
+    pub(super) fn branch_warrant(&self, branch: &Value) -> Result<Option<CaseWarrant>> {
         use Standing::{Refuted, Supported, Unresolved};
         // Diagnostic branches from a failed warrant cannot supply evidence.
         if self.result.unwrap_or(Unresolved) == Unresolved && self.conditional_result.is_none() {
@@ -401,52 +415,6 @@ impl Receipt {
         }
     }
 
-    /// Use only outcomes attributed to admitted arguments. Older delegations can have
-    /// a supported verdict without the values it summarized, even beside a valid value.
-    pub(crate) fn training_targets(
-        &self,
-        condition: Option<Id>,
-    ) -> Result<Option<BTreeSet<TrainingTarget>>> {
-        let mut targets = BTreeSet::new();
-        let selected = condition.map(|id| serde_json::json!(id));
-        for arg in self
-            .argument_evidence
-            .iter()
-            .filter(|arg| matches!(arg.method.as_deref(), Some("typed-outcome" | "delegated")))
-        {
-            let branches = self
-                .branches
-                .get(arg.branches.clone())
-                .context("invalid argument branch range")?;
-            let mut standing = arg.result;
-            if let Some(id) = &selected
-                && let Some(branch) = branches.iter().find(|b| b.get("condition") == Some(id))
-            {
-                standing = Some(
-                    arg.branch_warrant(branch)?
-                        .context(
-                            "receipt lacks case attribution; reassess before selecting a target",
-                        )?
-                        .result,
-                );
-            }
-            if !matches!(standing, Some(Standing::Supported | Standing::Contested)) {
-                continue;
-            }
-            let mut values = branches
-                .iter()
-                .filter_map(|branch| branch.get("training_target"))
-                .peekable();
-            if values.peek().is_none() && standing == Some(Standing::Supported) {
-                return Ok(None);
-            }
-            for value in values {
-                targets.insert(serde_json::from_value(value.clone())?);
-            }
-        }
-        Ok((!targets.is_empty()).then_some(targets))
-    }
-
     fn conditional_evidence(&self) -> Standing {
         self.argument_evidence
             .iter()
@@ -521,44 +489,92 @@ impl Receipt {
 }
 
 impl EvaluationContext<'_, '_> {
-    /// Reuse the original representations only when the signed receipt cites matching
-    /// occurrences of the same subject and profile. A neighbouring warrant cannot supply them.
-    pub(super) fn delegated_targets(
+    /// Apply the same scientific bindings when computing a warrant and when
+    /// relying on a native computation preserved inside a signed assessment.
+    pub(super) fn check_claim_bindings(
+        &self,
+        method: &str,
+        claim: &Document,
+        argument: &Document,
+    ) -> Result<()> {
+        check_claim_operands(method, claim, argument)?;
+        let agrees = |field: &str, source: &Document| {
+            claim
+                .fields
+                .get(field)
+                .is_none_or(|value| source.fields.get(field) == Some(value))
+        };
+        match method {
+            "recorded-difference" => {
+                let reading = self.doc(argument.one("reading")?, Kind::Occurrence)?;
+                ensure!(
+                    ["gauge", "mode", "event"]
+                        .iter()
+                        .all(|field| agrees(field, reading)),
+                    "reading outside scope"
+                );
+            }
+            "simultaneous-bounds" => {
+                let cal = self.doc(argument.one("calibration")?, Kind::Calibration)?;
+                ensure!(
+                    agrees("event", argument) && agrees("mode", cal),
+                    "measurement event or mode differs from the claim"
+                );
+            }
+            "unit-grid-map" => {
+                let source = self.doc(argument.one("source-profile")?, Kind::Profile)?;
+                let target = self.doc(argument.one("target-profile")?, Kind::Profile)?;
+                let frame: String = source.field("reference_frame")?;
+                ensure!(
+                    !frame.trim().is_empty() && target.field::<String>("reference_frame")? == frame,
+                    "profile reference frame mismatch"
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Older native assessments can carry decisive results computed without
+    /// checking the claim's operand qualifiers or measurement event.
+    pub(super) fn check_forwarded_bindings(
         &self,
         claim: &Document,
-        transcript: &Receipt,
-        proof: &ArgumentEvidence,
-    ) -> Result<Option<BTreeSet<TrainingTarget>>> {
-        ensure!(
-            transcript.horizon_complete,
-            "incomplete typed outcome receipt"
-        );
-        let Some(mut missing) = transcript.training_targets(None)? else {
-            return Ok(None);
+        receipt: &Receipt,
+    ) -> Result<()> {
+        let mut visited = BTreeSet::new();
+        let mut pending = Vec::new();
+        let mut inspect = |transcript: &Receipt, pending: &mut Vec<Id>| -> Result<()> {
+            for evidence in &transcript.argument_evidence {
+                if evidence.result.unwrap_or(Standing::Unresolved) == Standing::Unresolved
+                    && evidence.conditional_result.is_none()
+                {
+                    continue;
+                }
+                if !visited.insert(evidence.argument) {
+                    continue;
+                }
+                let arg = self.doc(evidence.argument, Kind::Argument)?;
+                let method: String = arg.field("method")?;
+                self.check_claim_bindings(&method, claim, arg)?;
+                if method == "delegated" {
+                    pending.push(arg.one("receipt")?);
+                }
+            }
+            Ok(())
         };
-        let profile_id = claim.one("target-profile")?;
-        let profile = self.doc(profile_id, Kind::Profile)?;
-        let mut witnessed = BTreeSet::new();
-        for citation in &proof.sources {
-            let Some(outcome) = self.inventory.documents.get(&citation.source) else {
+        inspect(receipt, &mut pending)?;
+        let mut seen_receipts = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen_receipts.insert(id) {
                 continue;
-            };
-            if outcome.kind == Kind::Occurrence
-                && outcome.subject == claim.subject
-                && outcome.scope == claim.scope
-                && outcome.one("target-profile").ok() == Some(profile_id)
-                && let Ok(target) = outcome.field::<TrainingTarget>("target")
-                && missing.remove(&target)
-            {
-                target.check(profile, outcome)?;
-                witnessed.insert(target);
+            }
+            let doc = self.doc(id, Kind::Assessment)?;
+            if doc.fields.contains_key("original_transcript") {
+                inspect(&doc.field("original_transcript")?, &mut pending)?;
             }
         }
-        ensure!(
-            missing.is_empty(),
-            "delegated training target lacks its profiled outcome"
-        );
-        Ok(Some(witnessed))
+        Ok(())
     }
 
     pub(super) fn delegated_sources(

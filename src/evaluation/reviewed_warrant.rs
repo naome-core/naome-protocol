@@ -138,30 +138,63 @@ impl Receipt {
         inventory: &super::ReadInventory,
     ) -> BTreeSet<(Id, &'static str, Id)> {
         let mut siblings = BTreeSet::new();
+        let mut receipts = BTreeSet::from([receipt]);
+        let mut excluded_reviews = BTreeSet::new();
+        let mut pending = Vec::new();
         let selected = json!(condition);
-        for proof in &self.argument_evidence {
-            let Some(branches) = self.branches.get(proof.branches.clone()) else {
-                continue;
-            };
-            if !branches
-                .iter()
-                .any(|b| b.get("condition") == Some(&selected))
-            {
-                continue;
-            }
-            let Some(reviews) = inventory.documents.get(&proof.argument).and_then(|doc| {
-                ReviewDependencies::from_argument(proof.argument, doc, &inventory.documents)
-            }) else {
-                continue;
-            };
-            for (alternative, records) in reviews.cases {
-                if alternative == condition {
+        let mut collect = |transcript: &Receipt, pending: &mut Vec<Id>| {
+            for proof in &transcript.argument_evidence {
+                let Some(branches) = transcript.branches.get(proof.branches.clone()) else {
+                    continue;
+                };
+                if !branches
+                    .iter()
+                    .any(|branch| branch.get("condition") == Some(&selected))
+                {
                     continue;
                 }
-                siblings.insert((reviews.profile, "alternative", alternative));
-                for review in records {
-                    siblings.insert((reviews.argument, "review", review));
-                    siblings.insert((receipt, "source-witness", review));
+                let Some(doc) = inventory.documents.get(&proof.argument) else {
+                    continue;
+                };
+                if proof.basis == Some(super::WarrantBasis::Delegated) {
+                    if let Ok(original) = doc.one("receipt") {
+                        pending.push(original);
+                    }
+                    continue;
+                }
+                let Some(reviews) =
+                    ReviewDependencies::from_argument(proof.argument, doc, &inventory.documents)
+                else {
+                    continue;
+                };
+                for (alternative, records) in reviews.cases {
+                    if alternative == condition {
+                        continue;
+                    }
+                    siblings.insert((reviews.profile, "alternative", alternative));
+                    for review in records {
+                        siblings.insert((reviews.argument, "review", review));
+                        excluded_reviews.insert(review);
+                    }
+                }
+            }
+        };
+        collect(self, &mut pending);
+        while let Some(id) = pending.pop() {
+            if receipts.insert(id)
+                && let Some(doc) = inventory.documents.get(&id)
+                && let Ok(transcript) = doc.field::<Receipt>("original_transcript")
+            {
+                collect(&transcript, &mut pending);
+            }
+        }
+        for id in receipts {
+            if let Some(doc) = inventory.documents.get(&id) {
+                for witness in doc
+                    .roles("source-witness")
+                    .filter(|id| excluded_reviews.contains(id))
+                {
+                    siblings.insert((id, "source-witness", witness));
                 }
             }
         }

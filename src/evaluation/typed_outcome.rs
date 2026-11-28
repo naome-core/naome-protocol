@@ -1,0 +1,233 @@
+//! Keep conditional target values and omissions attached to the warrants that supplied them.
+use super::{ArgumentEvidence, EvaluationContext, Receipt, Standing, WarrantBasis};
+use crate::{
+    profile::{Document, Kind},
+    training_target::AttestedTarget,
+    wire::Id,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+type Values = BTreeSet<AttestedTarget>;
+// None means a positive source omitted its value. An empty set is a qualitative warrant.
+type Contribution = Option<Values>;
+
+#[derive(Default)]
+struct TargetCounts {
+    missing: isize,
+    values: BTreeMap<AttestedTarget, isize>,
+}
+
+impl TargetCounts {
+    fn add(&mut self, contribution: &Contribution, delta: isize) {
+        match contribution {
+            None => self.missing += delta,
+            Some(values) => {
+                for target in values {
+                    *self.values.entry(target.clone()).or_default() += delta;
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, other: &Self, sign: isize) {
+        self.missing += sign * other.missing;
+        for (value, count) in &other.values {
+            let entry = self.values.entry(value.clone()).or_default();
+            *entry += sign * count;
+            if *entry == 0 {
+                self.values.remove(value);
+            }
+        }
+    }
+
+    fn contribution(&self) -> Contribution {
+        (self.missing == 0).then(|| self.values.keys().cloned().collect())
+    }
+}
+
+/// Store only cases that differ from the aggregate. Branch attribution is scanned
+/// once, including when many qualitative alternatives share one numeric outcome.
+#[derive(Default)]
+struct TargetProjection {
+    aggregate: Contribution,
+    cases: BTreeMap<Id, Contribution>,
+}
+
+fn admits_target(standing: Option<Standing>) -> bool {
+    matches!(standing, Some(Standing::Supported | Standing::Contested))
+}
+
+impl Receipt {
+    fn target_projection(&self, selected: Option<Id>) -> Result<TargetProjection> {
+        if self.argument_evidence.is_empty() {
+            return Ok(TargetProjection::default());
+        }
+        let empty = Some(Values::new());
+        let mut total = TargetCounts::default();
+        let mut changes = BTreeMap::<Id, TargetCounts>::new();
+        for arg in &self.argument_evidence {
+            // Only an attributed review is known to contribute a judgement
+            // without reporting a value. An opaque positive warrant can omit one.
+            if arg.method.as_deref() == Some(super::reviewed_warrant::METHOD) {
+                continue;
+            }
+            let branches = self
+                .branches
+                .get(arg.branches.clone())
+                .context("invalid argument branch range")?;
+            let values: Values = branches
+                .iter()
+                .filter_map(|branch| branch.get("training_target"))
+                .map(|value| serde_json::from_value(value.clone()))
+                .collect::<serde_json::Result<_>>()?;
+            let declared = (!values.is_empty()
+                || (arg.basis == Some(WarrantBasis::Delegated) && arg.qualitative_only))
+                .then_some(values);
+            let ordinary = if admits_target(arg.result) {
+                &declared
+            } else {
+                &empty
+            };
+            total.add(ordinary, 1);
+            for branch in branches {
+                let Some(id) = branch.get("condition") else {
+                    continue;
+                };
+                let id: Id = serde_json::from_value(id.clone())?;
+                if selected.is_some_and(|wanted| wanted != id) {
+                    continue;
+                }
+                let warrant = arg.branch_warrant(branch)?;
+                let explicit;
+                let scoped = match warrant {
+                    None => &None,
+                    Some(case) if !admits_target(Some(case.result)) => &empty,
+                    Some(_)
+                        if arg.basis == Some(WarrantBasis::Delegated)
+                            && !arg.target_cases_checked =>
+                    {
+                        &None
+                    }
+                    Some(_) => match branch.get("training_targets") {
+                        None => &declared,
+                        Some(value) => {
+                            explicit = serde_json::from_value(value.clone())?;
+                            &explicit
+                        }
+                    },
+                };
+                if ordinary != scoped {
+                    let change = changes.entry(id).or_default();
+                    change.add(ordinary, -1);
+                    change.add(scoped, 1);
+                }
+            }
+        }
+        let aggregate = total.contribution();
+        let mut cases = BTreeMap::new();
+        for (id, delta) in changes {
+            total.apply(&delta, 1);
+            let contribution = total.contribution();
+            total.apply(&delta, -1);
+            if contribution != aggregate {
+                cases.insert(id, contribution);
+            }
+        }
+        Ok(TargetProjection { aggregate, cases })
+    }
+
+    pub(crate) fn training_targets(&self, condition: Option<Id>) -> Result<Contribution> {
+        let mut projection = self.target_projection(condition)?;
+        let targets = condition
+            .and_then(|id| projection.cases.remove(&id))
+            .unwrap_or(projection.aggregate);
+        if let Some(values) = &targets {
+            ensure!(
+                values.iter().all(AttestedTarget::fully_bound),
+                "receipt lacks reading source attribution; reassess before using its target"
+            );
+        }
+        Ok(targets)
+    }
+}
+
+impl EvaluationContext<'_, '_> {
+    /// Bind each projected value to the signed source occurrences before reusing it.
+    fn witnessed_targets(
+        &self,
+        claim: &Document,
+        proof: &ArgumentEvidence,
+    ) -> Result<BTreeSet<AttestedTarget>> {
+        let profile_id = claim.one("target-profile")?;
+        let profile = self.doc(profile_id, Kind::Profile)?;
+        let mut witnessed = BTreeSet::new();
+        for citation in &proof.sources {
+            let Some(outcome) = self.inventory.documents.get(&citation.source) else {
+                continue;
+            };
+            if outcome.kind == Kind::Occurrence
+                && outcome.subject == claim.subject
+                && outcome.scope == claim.scope
+                && outcome.one("target-profile").ok() == Some(profile_id)
+                && let Ok(target) = AttestedTarget::from_occurrence(profile, outcome)
+            {
+                witnessed.insert(target);
+            }
+        }
+        Ok(witnessed)
+    }
+
+    pub(super) fn forward_scoped_evidence(
+        &self,
+        claim: &Document,
+        typed: bool,
+        transcript: &Receipt,
+        original: Id,
+        proof: &mut ArgumentEvidence,
+        out: &mut Receipt,
+    ) -> Result<()> {
+        let mut targets = TargetProjection::default();
+        if typed {
+            targets = transcript.target_projection(None)?;
+            let witnessed = self.witnessed_targets(claim, proof)?;
+            for values in targets.cases.values().chain([&targets.aggregate]).flatten() {
+                ensure!(
+                    values.is_subset(&witnessed),
+                    "delegated training target lacks its profiled outcome"
+                );
+            }
+            if let Some(values) = &targets.aggregate {
+                proof.qualitative_only = values.is_empty();
+                out.branches.extend(
+                    values
+                        .iter()
+                        .map(|target| json!({"training_target":target})),
+                );
+            } else if transcript.result == Some(Standing::Supported) {
+                out.unknown(
+                    "delegated training target",
+                    "reassess the signed receipt to recover its missing typed outcome",
+                    &[original],
+                );
+            }
+        }
+        let Some(cases) = transcript.case_warrants()? else {
+            proof.case_attribution_missing = true;
+            return Ok(());
+        };
+        proof.unconditional_delegated_conflict = transcript.result == Some(Standing::Contested)
+            && cases.is_empty()
+            && !transcript.argument_evidence.is_empty();
+        proof.target_cases_checked = typed && !cases.is_empty();
+        for (condition, case) in cases {
+            let mut branch = json!({"condition":condition,"result":case.result,"conditional_result":case.conditional_result});
+            if let Some(values) = targets.cases.remove(&condition) {
+                branch["training_targets"] = serde_json::to_value(values)?;
+            }
+            out.branches.push(branch);
+        }
+        Ok(())
+    }
+}

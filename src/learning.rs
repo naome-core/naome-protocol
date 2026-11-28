@@ -68,6 +68,26 @@ pub struct TrainingRow {
     pub rejection: Option<String>,
 }
 
+fn reading_sources(value: &Value) -> Result<BTreeSet<(String, Id)>> {
+    if value.get("kind").and_then(Value::as_str) != Some("readings") {
+        return Ok(BTreeSet::new());
+    }
+    let target: crate::training_target::AttestedTarget = serde_json::from_value(value.clone())?;
+    ensure!(
+        target.fully_bound(),
+        "label lacks reading source attribution"
+    );
+    Ok(target
+        .reading_sources
+        .into_iter()
+        .flat_map(|(witness, sources)| {
+            sources
+                .into_iter()
+                .map(move |source| (witness.clone(), source))
+        })
+        .collect())
+}
+
 fn label_value(
     receipt: &crate::evaluation::Receipt,
     predicate: &str,
@@ -100,6 +120,7 @@ fn label_value(
         if predicate == "training-target" && standing == crate::evaluation::Standing::Supported {
             let targets = receipt
                 .training_targets(condition)?
+                .filter(|values| !values.is_empty())
                 .context("missing typed outcome in receipt; reassess before using its target")?;
             let mut values = targets.into_iter();
             let first = values.next().context("missing training target")?;
@@ -313,6 +334,16 @@ impl TrainingReview<'_> {
         let l = store.read_for_training(after, ex.label, access)?;
         ensure!(l.kind == Kind::Label, "expected label");
         let value = l.fields.get("value").context("missing label value")?;
+        let sources: BTreeSet<_> = l
+            .inputs
+            .iter()
+            .filter(|edge| edge.role == "variant-source")
+            .map(|edge| (edge.qualifier.clone(), edge.target))
+            .collect();
+        ensure!(
+            sources == reading_sources(value)?,
+            "label source references differ from its readings"
+        );
         let check = l
             .fields
             .get("check")
@@ -533,6 +564,7 @@ impl Archive {
             condition,
         )?;
         let predicate = check.map(str::to_owned).unwrap_or(predicate);
+        let sources = reading_sources(&value)?;
         let mut fields = json!({"value":value,"origin":origin,"predicate":predicate});
         if let Some(c) = check {
             fields["check"] = json!(c);
@@ -542,6 +574,11 @@ impl Archive {
             link("claim", d.one("claim")?),
             link("snapshot", d.one("snapshot")?),
         ];
+        for (witness, source) in sources {
+            let mut edge = link("variant-source", source);
+            edge.qualifier = witness;
+            links.push(edge);
+        }
         links.extend(origins.into_iter().map(|id| link("origin-attestation", id)));
         if let Some(id) = condition {
             links.push(link("condition", id));

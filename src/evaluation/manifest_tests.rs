@@ -69,7 +69,7 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
         put(
             Kind::Profile,
             "audit",
-            json!({"unit": unit, "functional": functional, "max_um": 1000, "step_um": 1}),
+            json!({"unit": unit, "functional": functional, "max_um": 1000, "step_um": 1, "reference_frame": "bench axis"}),
             vec![],
         )
     };

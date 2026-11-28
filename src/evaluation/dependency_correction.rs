@@ -267,6 +267,98 @@ pub(crate) fn correction_signature(
     )
 }
 
+/// Corrections evaluated by a signed assessment on its own evidence and policy.
+pub(super) struct ForwardedCorrections {
+    pub(super) receipt: Id,
+    authorities: BTreeSet<(Id, Id)>,
+    arguments: BTreeSet<Id>,
+    witnesses: BTreeSet<super::SourceUse>,
+}
+
+impl ForwardedCorrections {
+    pub(super) fn from_argument(
+        view: &super::EvaluationContext<'_, '_>,
+        argument: &Document,
+    ) -> Option<Self> {
+        if argument.fields.get("method")?.as_str()? != "delegated" {
+            return None;
+        }
+        let receipt = argument.one("receipt").ok()?;
+        let document = view.doc(receipt, Kind::Assessment).ok()?;
+        let transcript: super::Receipt = document.field("original_transcript").ok()?;
+        if document.one("policy").ok() != Some(view.policy_id)
+            || !transcript.horizon_complete
+            || transcript.argument_evidence.is_empty()
+            || transcript.applicable_notices.is_empty()
+        {
+            return None;
+        }
+        view.signed(receipt, &document.scope, "assessor").ok()?;
+        let prior = view
+            .store
+            .linked_snapshot_in(view.horizon, document.one("snapshot").ok()?)
+            .ok()?;
+        let authorities = transcript
+            .checks
+            .iter()
+            .filter_map(|check| {
+                let [notice, signature] = check.inputs.as_slice() else {
+                    return None;
+                };
+                (check.test == "input correction authority"
+                    && check.status == super::Status::Pass
+                    && transcript.applicable_notices.contains(notice)
+                    && transcript.visible_notices.contains(notice)
+                    && prior.objects.contains(notice)
+                    && prior.objects.contains(signature))
+                .then_some((*notice, *signature))
+            })
+            .collect();
+        Some(Self {
+            receipt,
+            authorities,
+            arguments: transcript
+                .argument_evidence
+                .iter()
+                .map(|p| p.argument)
+                .collect(),
+            witnesses: transcript.contributing_sources(),
+        })
+    }
+
+    pub(super) fn covers(
+        &self,
+        entry: &AdmittedCorrection,
+        view: &EvidenceView<'_, '_>,
+        argument: Id,
+        premises: &Closure,
+    ) -> Result<bool> {
+        if !self.authorities.contains(&(entry.id, entry.signature)) {
+            return Ok(false);
+        }
+        // Additional premises retain their own correction exposure at the new horizon.
+        let impact =
+            entry
+                .correction
+                .exposure_where(view, &[argument], premises, |owner, edge| {
+                    if owner != self.receipt {
+                        return true;
+                    }
+                    match edge.role.as_str() {
+                        "argument" => !self.arguments.contains(&edge.target),
+                        "source-witness" => !edge.qualifier.parse().is_ok_and(|source| {
+                            self.witnesses.contains(&super::SourceUse {
+                                record: edge.target,
+                                source,
+                            })
+                        }),
+                        _ => true,
+                    }
+                })?;
+        Ok(impact == CorrectionImpact::Outside)
+    }
+}
+
 pub(crate) struct AdmittedCorrection {
     pub id: Id,
     pub signature: Id,

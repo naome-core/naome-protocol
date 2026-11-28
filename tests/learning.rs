@@ -655,16 +655,21 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
     b.import(&a.export(&source, "read")?)?;
     let imported = b.head(source.id()?)?;
     let mut examples = vec![];
-    for ((subject, _, _, expected), q) in cases.iter().zip(&queries) {
+    for ((subject, _, _, original_value), q) in cases.iter().zip(&queries) {
+        let mut expected = original_value.clone();
+        if *subject == "textual" {
+            expected["reading_sources"] =
+                json!({"A":[Id::blob(b"transcript A")],"B":[Id::blob(b"transcript B")]});
+        }
         let query = q.clone();
         let receipt = evaluation::assess(&b, &imported, &query)?;
-        assert_eq!(receipt.branches[0]["training_target"], *expected);
+        assert_eq!(receipt.branches[0]["training_target"], expected);
         assert_eq!(receipt.result, Some(Standing::Supported));
         let id = evaluation::deposit_receipt(&b, &imported, &query, &receipt)?;
         let head = b.snapshot("typed receipts", [source.id()?].into())?;
         let label = b.label(&head, id, "synthetic", None, None)?;
         let labeled = b.snapshot("typed labels", [head.id()?].into())?;
-        assert_eq!(b.read(&labeled, label, "read")?.fields["value"], *expected);
+        assert_eq!(b.read(&labeled, label, "read")?.fields["value"], expected);
         let forward = forward_outcome(&b, subject, query.target, id)?;
         let signed = b.snapshot("signed typed outcome", [labeled.id()?].into())?;
         let forwarded_query = Query {
@@ -675,7 +680,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         let observed = b.snapshot("forwarded typed outcome", [signed.id()?].into())?;
         let label = b.label(&observed, receipt_id, "synthetic", None, None)?;
         let labels = b.snapshot("forwarded label", [observed.id()?].into())?;
-        assert_eq!(b.read(&labels, label, "read")?.fields["value"], *expected);
+        assert_eq!(b.read(&labels, label, "read")?.fields["value"], expected);
         examples.push(Example {
             features: vec![restricted],
             label,
@@ -777,13 +782,20 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
                 "interpretation":{"kind":"confidence","level_ppm":990000}})
             }
         };
-        let report = |value| -> Result<Id> {
+        let report = |value, swap_sources| -> Result<Id> {
             let mut inputs = vec![link("target-profile", profile)];
             if kind == "readings" {
                 for witness in ["A", "B"] {
                     let mut source = link(
                         "variant-source",
-                        db.blob(witness.as_bytes(), Id::blob(PUBLIC))?,
+                        db.blob(
+                            match (swap_sources, witness) {
+                                (true, "A") => b"B",
+                                (true, "B") => b"A",
+                                _ => witness.as_bytes(),
+                            },
+                            Id::blob(PUBLIC),
+                        )?,
                     );
                     source.qualifier = witness.into();
                     inputs.push(source);
@@ -809,9 +821,15 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
             fixture::sign(&db, arg, "case", "data-origin", 7)?;
             Ok(arg)
         };
-        let first = report(target(995, 3))?;
-        let equal = report(target(9950, 4))?;
-        let different = report(target(9940, 4))?;
+        let bound = |mut value: serde_json::Value| {
+            if value.get("kind") == Some(&json!("readings")) {
+                value["reading_sources"] = json!({"A":[Id::blob(b"A")],"B":[Id::blob(b"B")]});
+            }
+            value
+        };
+        let first = report(target(995, 3), false)?;
+        let equal = report(target(9950, 4), false)?;
+        let different = report(target(9940, 4), false)?;
         let forward = |args: &[Id]| -> Result<Id> {
             let head = db.snapshot_id("typed evidence", Default::default())?;
             let q = serde_json::from_value(
@@ -823,14 +841,20 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
         let single = forward(&[first])?;
         let conflict = forward(&[first, different])?;
         let repeated = forward(&[conflict])?;
-        for (arguments, expected) in [
+        let mut cases = vec![
             (vec![first, equal], target(995, 3)),
             (vec![equal, first], target(995, 3)),
             (vec![first, different], json!("contested")),
             (vec![single, equal], target(995, 3)),
             (vec![different, single], json!("contested")),
             (vec![repeated], json!("contested")),
-        ] {
+        ];
+        if kind == "readings" {
+            let swapped = report(target(995, 3), true)?;
+            cases.push((vec![first, swapped], json!("contested")));
+            cases.push((vec![first, forward(&[swapped])?], json!("contested")));
+        }
+        for (arguments, expected) in cases {
             let head = db.snapshot("reports", Default::default())?;
             let q: Query = serde_json::from_value(
                 json!({"target":claim,"policy":policy,"arguments":arguments,"budget":1000}),
@@ -840,7 +864,10 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
             let observed = db.snapshot("assessed", [head.id()?].into())?;
             let label = db.label(&observed, id, "synthetic", None, None)?;
             let labeled = db.snapshot("label", [observed.id()?].into())?;
-            assert_eq!(db.read(&labeled, label, "read")?.fields["value"], expected);
+            assert_eq!(
+                db.read(&labeled, label, "read")?.fields["value"],
+                bound(expected)
+            );
         }
         // A separate argument can dispute the claim itself while the attested measurement
         // remains available in the signed transcript after successive forwards.
@@ -867,7 +894,10 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
         )?;
         let (_, receipt) = db.assess_and_deposit(head, &q)?;
         assert_eq!(receipt.result, Some(Standing::Contested));
-        assert_eq!(receipt.branches[0]["training_target"], target(995, 3));
+        assert_eq!(
+            receipt.branches[0]["training_target"],
+            bound(target(995, 3))
+        );
 
         // A signed assertion of another value cannot substitute for its cited occurrence.
         let head = db.snapshot("source value", Default::default())?;
