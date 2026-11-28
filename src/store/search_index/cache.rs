@@ -10,7 +10,7 @@ use rusqlite::{
 };
 use std::collections::BTreeSet;
 
-pub(super) const INDEX_VERSION: u32 = 7;
+pub(super) const INDEX_VERSION: u32 = 8;
 const BATCH: usize = 16;
 const TEXT_BATCH: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq)]

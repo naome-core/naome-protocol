@@ -4,7 +4,7 @@ use super::{
     text::{MAX_TEXT_BYTES, Utf8Check, VerifiedTextChunk, payload_passages},
 };
 use crate::{
-    profile::{Document, Kind},
+    profile::Document,
     search::{MAX_MEDIA_BYTES, MediaSpan, SearchLocation, media_type, native_media, text_media},
     store::{Archive, InventoryReader},
     wire::Id,
@@ -135,7 +135,7 @@ impl Archive {
             };
         };
 
-        let descriptor = document.kind == Kind::Descriptor && document.scope == "ordered-chunks-1";
+        let descriptor = document.is_chunk_descriptor();
         let mut passages = Vec::new();
         add_field(&mut passages, "/subject", &document.subject, 2, !descriptor);
         add_field(&mut passages, "/scope", &document.scope, 0, false);

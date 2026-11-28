@@ -579,9 +579,7 @@ impl Archive {
             subject: document.map(|d| d.subject.clone()),
             scope: document.map(|d| d.scope.clone()),
             media_type: document
-                .filter(|d| {
-                    d.kind == crate::profile::Kind::Descriptor && d.scope == "ordered-chunks-1"
-                })
+                .filter(|d| d.is_chunk_descriptor())
                 .map(|d| d.subject.clone()),
             location,
             snippet,

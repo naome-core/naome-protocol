@@ -872,11 +872,9 @@ fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
         Id::blob(READ_ONLY),
     )?;
     let head = archive.snapshot_id("capture", Default::default())?;
-    let chunk = archive
-        .read_head(head, descriptor, "read")?
-        .roles("chunk")
-        .last()
-        .unwrap();
+    let document = archive.read_head(head, descriptor, "read")?;
+    assert_eq!(document.scope, "ordered-chunks");
+    let chunk = document.roles("chunk").last().unwrap();
     let head = head.to_string();
     let descriptor = descriptor.to_string();
     let recover = |name| {

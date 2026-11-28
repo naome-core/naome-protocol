@@ -10,6 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
+const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";
 pub(crate) const CAPTURED_EVIDENCE_SCOPE: &str = "captured-evidence";
 
 pub struct CaptureContext<'a> {
@@ -156,7 +157,7 @@ impl Archive {
         let d = Document::new(
             Kind::Descriptor,
             media,
-            "ordered-chunks-1",
+            ORDERED_CHUNKS_SCOPE,
             json!({"algorithm":"SHA-256","sha256":hex::encode(digest.finalize()),"length":offset,"media":media}),
             chunks,
         )?;
@@ -197,7 +198,7 @@ impl Archive {
 
 impl Document {
     pub(crate) fn is_chunk_descriptor(&self) -> bool {
-        self.kind == Kind::Descriptor && self.scope == "ordered-chunks-1"
+        self.kind == Kind::Descriptor && self.scope == ORDERED_CHUNKS_SCOPE
     }
 
     pub(crate) fn materialize(
