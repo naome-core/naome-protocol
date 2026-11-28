@@ -1,4 +1,5 @@
 mod backlinks;
+mod derived_access;
 mod exchange;
 mod extents;
 mod inventory;
@@ -26,6 +27,7 @@ use crate::{
     wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, bail, ensure};
+use derived_access::AccessUse;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -248,8 +250,10 @@ impl Archive {
         .transpose()
     }
     pub fn resolve(&self, s: &Snapshot, id: Id, purpose: &str) -> Result<Vec<u8>> {
-        self.resolve_with(s, id, purpose == "read", |policy| allows(policy, purpose))
-            .map(|(bytes, _)| bytes)
+        self.with_read_view(|| {
+            self.resolve_with(s, id, purpose == "read", AccessUse::Purpose(purpose))
+                .map(|(bytes, _)| bytes)
+        })
     }
 
     pub(crate) fn resolve_local(&self, id: Id) -> Result<Vec<u8>> {
@@ -263,7 +267,7 @@ impl Archive {
         id: Id,
         access: &TrainingAccess<'_>,
     ) -> Result<Vec<u8>> {
-        self.resolve_with(s, id, false, |policy| access.allows(policy))
+        self.resolve_with(s, id, false, AccessUse::Training(access))
             .map(|(bytes, _)| bytes)
     }
     fn resolve_with(
@@ -271,30 +275,31 @@ impl Archive {
         s: &Snapshot,
         id: Id,
         point_read: bool,
-        allows: impl FnOnce(&[u8]) -> bool,
+        usage: AccessUse<'_>,
     ) -> Result<(Vec<u8>, Id)> {
         ensure!(s.objects.contains(&id), "outside snapshot");
         let (b, acl) = self.raw_catalog_bytes(id)?.context("unavailable")?;
         ensure!(s.objects.contains(&acl), "missing access descriptor");
         self.require_point_scope(id, acl, point_read.then(|| s.id()).transpose()?)?;
         self.require_snapshot_exchange_access(s, id, acl, point_read)?;
-        self.check_access(acl, allows)?;
+        self.check_access(acl, |policy| usage.permits(policy))?;
+        usage.check_sources(id, &b, || Ok(InventoryReader::materialized(self, s)))?;
         Ok((b, acl))
     }
     /// Return the checked read grant without materializing the payload.
     pub(crate) fn readable(&self, s: &Snapshot, id: Id) -> Result<Id> {
-        let access = self.snapshot_read_access(s, id)?;
+        let access = self.snapshot_read_access(s, id, true)?;
         self.check_access(access, |policy| allows(policy, "read"))?;
         Ok(access)
     }
 
-    fn snapshot_read_access(&self, s: &Snapshot, id: Id) -> Result<Id> {
+    fn snapshot_read_access(&self, s: &Snapshot, id: Id, point_read: bool) -> Result<Id> {
         self.read_access_with(
             id,
             |key| Ok(s.objects.contains(&key)),
             |acl| {
-                self.require_point_scope(id, acl, Some(s.id()?))?;
-                self.require_snapshot_exchange_access(s, id, acl, true)
+                self.require_point_scope(id, acl, point_read.then(|| s.id()).transpose()?)?;
+                self.require_snapshot_exchange_access(s, id, acl, point_read)
             },
         )
     }
@@ -329,7 +334,7 @@ impl Archive {
     /// An executor authority, decision and attestation must carry the public descriptor.
     pub(crate) fn read_public(&self, s: &Snapshot, id: Id) -> Result<Document> {
         self.read_with(id, |input| {
-            self.resolve_with(s, input, false, |descriptor| descriptor == PUBLIC)
+            self.resolve_with(s, input, false, AccessUse::Public)
                 .map(|(bytes, _)| bytes)
         })
     }
@@ -379,9 +384,13 @@ impl Archive {
         budget: usize,
         depth: usize,
     ) -> Closure {
-        self.dependency_closure(roots, budget, depth, None, |id| {
-            self.resolve(s, id, purpose)
-        })
+        self.dependency_closure(
+            roots,
+            budget,
+            depth,
+            |_, _| false,
+            |id| self.resolve(s, id, purpose),
+        )
     }
     pub(crate) fn explain_for_training(
         &self,
@@ -389,16 +398,20 @@ impl Archive {
         roots: &[Id],
         access: &TrainingAccess<'_>,
     ) -> Closure {
-        self.dependency_closure(roots, s.objects.len(), 48, None, |id| {
-            self.resolve_for_training(s, id, access)
-        })
+        self.dependency_closure(
+            roots,
+            s.objects.len(),
+            48,
+            |_, _| false,
+            |id| self.resolve_for_training(s, id, access),
+        )
     }
     fn dependency_closure(
         &self,
         roots: &[Id],
         budget: usize,
         depth: usize,
-        value_only: Option<Id>,
+        value_only: impl Fn(Id, &Record) -> bool,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Closure {
         let mut result = Closure::default();
@@ -419,7 +432,7 @@ impl Archive {
                     return Ok(vec![]);
                 }
                 let r = Record::decode(&bytes)?;
-                Ok(if Some(id) == value_only {
+                Ok(if value_only(id, &r) {
                     vec![r.profile, r.access]
                 } else {
                     r.inputs().collect()

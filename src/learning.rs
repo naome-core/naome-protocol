@@ -551,6 +551,16 @@ impl Archive {
         check: Option<&str>,
         condition: Option<Id>,
     ) -> Result<Id> {
+        let tx = self
+            .db
+            .is_autocommit()
+            .then(|| {
+                rusqlite::Transaction::new_unchecked(
+                    &self.db,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
+            })
+            .transpose()?;
         let d = self.read(s, receipt, "read")?;
         ensure!(d.kind == Kind::Assessment, "expected assessment");
         crate::evaluation::require_evaluator(&d.field::<String>("evaluator")?)?;
@@ -583,10 +593,14 @@ impl Archive {
         if let Some(id) = condition {
             links.push(link("condition", id));
         }
-        self.document(
-            &Document::new(Kind::Label, &d.subject, &d.scope, fields, links)?,
-            Id::blob(PUBLIC),
-        )
+        let sources = links.iter().map(|link| link.target).collect::<Vec<_>>();
+        let label = Document::new(Kind::Label, &d.subject, &d.scope, fields, links)?;
+        let id = crate::store::InventoryReader::materialized(self, s)
+            .deposit_derived(&label, &sources)?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(id)
     }
     pub fn training_manifest(&self, request: &TrainingRequest) -> Result<Extraction> {
         // Hold a stable custody view across cached reads and the manifest write.

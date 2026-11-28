@@ -709,6 +709,13 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     );
     let receipt_id = deposit_receipt(&receiver, &pinned, &outside_query, &receipt)?;
     assert!(receiver.replay_local_assessment(receipt_id)?.matches);
+    let publication = receiver.snapshot("partial evidence", [pinned.id()?].into())?;
+    let envelope = receiver.resolve(&publication, receipt_id, "read")?;
+    assert_eq!(
+        naome_protocol::wire::Record::decode(&envelope)?.access,
+        Id::blob(naome_protocol::profile::READ_ONLY)
+    );
+    assert!(receiver.resolve(&publication, receipt_id, "train").is_err());
 
     let mut untrusted = outside_query.clone();
     untrusted.policy = original_policy;

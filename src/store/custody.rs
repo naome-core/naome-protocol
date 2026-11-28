@@ -490,7 +490,11 @@ impl Archive {
         id: Id,
         purpose: &str,
     ) -> Result<(Vec<u8>, Id)> {
-        self.read_member_under(tree, h, h.tree, id, purpose)
+        let (bytes, access) = self.read_member_under(tree, h, h.tree, id, purpose)?;
+        super::AccessUse::Purpose(purpose).check_sources(id, &bytes, || {
+            Ok(super::InventoryReader::paged(self, h.manifest()?))
+        })?;
+        Ok((bytes, access))
     }
 
     fn read_member_under(

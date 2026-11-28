@@ -86,6 +86,24 @@ fn verify_signature(attestation: &Document, target: Id, trusted: &BTreeSet<Strin
     verify_attestation(attestation, target, SCOPE, ROLE, RESEARCH_POLICY, trusted)
 }
 
+// A coverage signature discloses a classification of an identifier. Its signed
+// message contains no value from the classified record, which can be absent.
+pub(crate) fn is_classification(record: &crate::wire::Record) -> bool {
+    if record.kind != Kind::Attestation as u64 || record.edges.len() != 1 {
+        return false;
+    }
+    let Ok(doc) = Document::decode(record) else {
+        return false;
+    };
+    let Ok(target) = doc.one("signed-original") else {
+        return false;
+    };
+    doc.scope == SCOPE
+        && doc.fields.len() == 4
+        && doc.inputs[0].qualifier.is_empty()
+        && verify_signature(&doc, target, &[doc.subject.clone()].into()).is_ok()
+}
+
 pub(super) struct CoverageAuthority {
     keys: BTreeSet<String>,
 }

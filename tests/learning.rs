@@ -5,9 +5,9 @@ use naome_protocol::{
     evaluation::{self, Query, Standing},
     fixture::{self, put},
     learning::{Example, TrainingRequest},
-    profile::{Kind, PUBLIC, READ_ONLY, link},
+    profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
-    wire::Id,
+    wire::{Id, Record},
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -540,6 +540,144 @@ fn forward_outcome(db: &Archive, subject: &str, claim: Id, receipt: Id) -> Resul
     )?;
     fixture::sign(db, arg, "case", "data-origin", 7)?;
     Ok(arg)
+}
+
+#[test]
+fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
+    let common = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let read_only = Id::blob(READ_ONLY);
+    let grant = |project: &str, start: u64, end: u64| {
+        common.blob(
+            &serde_json::to_vec(&json!({
+                "version":1,"purposes":["read","train"],
+                "training":{"project":project,"not_before":start,"expires":end}
+            }))?,
+            public,
+        )
+    };
+    let optics = grant("optics", 1, u64::MAX)?;
+    let second_interval = grant("optics", 2, u64::MAX - 1)?;
+    let first_interval = grant("optics", 1, u64::MAX - 2)?;
+    let overlap = grant("optics", 2, u64::MAX - 2)?;
+    let keys = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &common,
+        Kind::Policy,
+        "lab",
+        "research-policy",
+        json!({"keys":{"data-origin":[keys(7)],"outcome":[keys(8)],"assessor":[keys(4)]}}),
+        vec![],
+    )?;
+    let profile = put(
+        &common,
+        Kind::Profile,
+        "reading",
+        "training-target",
+        json!({"target_type":"quantity","unit":"1"}),
+        vec![],
+    )?;
+    let claim = put(
+        &common,
+        Kind::Claim,
+        "reading",
+        "case",
+        json!({"predicate":"training-target"}),
+        vec![link("target-profile", profile)],
+    )?;
+    let value = json!({"kind":"quantity","ticks":483,"scale":1,"unit":"1"});
+    let cases = [
+        ("open", public, public, public),
+        ("read only", read_only, public, read_only),
+        ("project", public, optics, optics),
+        ("overlap", first_interval, second_interval, overlap),
+        (
+            "other project",
+            optics,
+            grant("control", 1, u64::MAX)?,
+            read_only,
+        ),
+        (
+            "adjacent intervals",
+            grant("optics", 0, 1)?,
+            optics,
+            read_only,
+        ),
+    ];
+    let setup = common.snapshot("common inputs", Default::default())?;
+    let shared = common.export(&setup, "read")?;
+    for (name, source_grant, observation_grant, expected) in cases {
+        let mut sender = Archive::memory()?;
+        sender.import(&shared)?;
+        let source = sender.blob(name.as_bytes(), source_grant)?;
+        let outcome = sender.document(
+            &Document::new(
+                Kind::Occurrence,
+                "reading",
+                "case",
+                json!({"target":value}),
+                vec![
+                    link("target-profile", profile),
+                    link("source-input", source),
+                ],
+            )?,
+            observation_grant,
+        )?;
+        fixture::sign(&sender, outcome, "case", "outcome", 8)?;
+        let arg = put(
+            &sender,
+            Kind::Argument,
+            "reading",
+            "case",
+            json!({"method":"typed-outcome","origin":"synthetic"}),
+            vec![link("claim", claim), link("outcome", outcome)],
+        )?;
+        fixture::sign(&sender, arg, "case", "data-origin", 7)?;
+        let query: Query = serde_json::from_value(
+            json!({"target":claim,"policy":policy,"arguments":[arg],"budget":1000}),
+        )?;
+        let (direct, _) =
+            sender.assess_and_deposit(sender.snapshot_id(name, Default::default())?, &query)?;
+        let forward = forward_outcome(&sender, "reading", claim, direct)?;
+        let (forwarded, _) = sender.assess_and_deposit(
+            sender.snapshot_id("signed", Default::default())?,
+            &Query {
+                arguments: vec![forward],
+                ..query
+            },
+        )?;
+        let assessed = sender.snapshot("assessments", Default::default())?;
+        let mut records = Vec::new();
+        for receipt in [direct, forwarded] {
+            let label = sender.label(&assessed, receipt, "synthetic", None, None)?;
+            records.push((receipt, label));
+        }
+        let published = sender.snapshot("publication", Default::default())?;
+        let mut receiver = Archive::memory()?;
+        let head = receiver.import(&sender.export(&published, "read")?)?;
+        for peer in [&sender, &receiver] {
+            let snapshot = peer.head(head)?;
+            for &(receipt, label) in &records {
+                assert_eq!(peer.read(&snapshot, label, "read")?.fields["value"], value);
+                assert!(peer.replay_assessment(&snapshot, receipt)?.matches);
+                for id in [receipt, label] {
+                    assert_eq!(
+                        Record::decode(&peer.resolve(&snapshot, id, "read")?)?.access,
+                        expected
+                    );
+                    assert_eq!(
+                        peer.resolve_head(head, id, "train").is_ok(),
+                        expected == public
+                    );
+                    assert_eq!(
+                        peer.resolve(&snapshot, id, "train").is_ok(),
+                        expected == public
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

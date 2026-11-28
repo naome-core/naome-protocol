@@ -5,10 +5,7 @@ use super::{
     snapshot::save_imported_head,
     validate,
 };
-use crate::{
-    profile::allows,
-    wire::{Id, MAX_BYTES, Record},
-};
+use crate::wire::{Id, MAX_BYTES, Record};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -156,7 +153,8 @@ fn decode_packet_hex(encoded: &str, decoded: &mut Vec<u8>) -> Result<(), hex::Fr
 
 impl Archive {
     fn packet(&self, s: &Snapshot, id: Id, purpose: &str) -> Result<Packet> {
-        let (bytes, access) = self.resolve_with(s, id, false, |policy| allows(policy, purpose))?;
+        let (bytes, access) =
+            self.resolve_with(s, id, false, crate::store::AccessUse::Purpose(purpose))?;
         Ok(Packet {
             id,
             access,

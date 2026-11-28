@@ -37,11 +37,12 @@ pub struct Reassessment {
 pub(crate) struct RebuiltReceipt {
     pub(crate) receipt: Receipt,
     identity: Id,
+    historical_public_identity: Option<Id>,
 }
 
 impl RebuiltReceipt {
     pub(crate) fn matches(&self, id: Id) -> bool {
-        self.identity == id
+        self.identity == id || self.historical_public_identity == Some(id)
     }
 }
 
@@ -70,16 +71,24 @@ pub(crate) fn rebuild_receipt(
             "reassessment predecessor covers another target"
         );
     }
-    let expected = receipt_document(
-        &InventoryReader::materialized(store, historical),
-        pinned_head,
-        query,
-        &receipt,
-        predecessor,
-    )?
-    .encode(Id::blob(PUBLIC))?;
+    let view = InventoryReader::materialized(store, historical);
+    let document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
+    let acl = view.derived_access(&super::receipt_sources(&document))?;
+    let mut expected = document.encode(Id::blob(&acl))?;
     let identity = Id::record(&expected.encode());
-    Ok(RebuiltReceipt { receipt, identity })
+    // Earlier writers encoded the same transcript with the public descriptor.
+    // Reconstruct those exact bytes for historical replay. Uses of the stored
+    // record are still checked against its source grants.
+    let public = Id::blob(PUBLIC);
+    let historical_public_identity = (expected.access != public).then(|| {
+        expected.access = public;
+        Id::record(&expected.encode())
+    });
+    Ok(RebuiltReceipt {
+        receipt,
+        identity,
+        historical_public_identity,
+    })
 }
 
 fn saved_assessment(archive: &Archive, view: &Snapshot, receipt: Id) -> Result<Document> {

@@ -5,7 +5,7 @@ use super::{
     snapshot::save_imported_head,
 };
 use crate::{
-    profile::{Document, Kind, PROFILE, allows, verify_attestation},
+    profile::{Document, Kind, PROFILE, verify_attestation},
     wire::{Id, Record},
 };
 use anyhow::{Context, Result, ensure};
@@ -325,7 +325,12 @@ impl Archive {
             let size = self.size(id)?;
             total = charge_member(total, size)?;
             if !id.is_record() && size <= 32768 {
-                let (bytes, _) = self.resolve_with(snapshot, id, false, |p| allows(p, "read"))?;
+                let (bytes, _) = self.resolve_with(
+                    snapshot,
+                    id,
+                    false,
+                    crate::store::AccessUse::Purpose("read"),
+                )?;
                 if let Some(m) = super::Manifest::from_packet(id, &bytes) {
                     include(&m, &mut total).map_err(|err| {
                         if err.is::<InvalidInventory>() {
@@ -391,7 +396,8 @@ impl Archive {
     fn register_release(&self, head: Id, s: &Snapshot) -> Result<()> {
         self.release_pages(head, s)?;
         for &id in &s.objects {
-            let (bytes, _) = self.resolve_with(s, id, false, |p| allows(p, "read"))?;
+            let (bytes, _) =
+                self.resolve_with(s, id, false, crate::store::AccessUse::Purpose("read"))?;
             if id.is_record() {
                 let record = Record::decode(&bytes)?;
                 if record.profile == Id::blob(PROFILE) && record.kind == Kind::Attestation as u64 {

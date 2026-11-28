@@ -159,7 +159,7 @@ enum InventoryView<'a> {
 
 /// Read an authorized snapshot through either its supplied witnesses or its local pages.
 pub(crate) struct InventoryReader<'a> {
-    archive: &'a Archive,
+    pub(super) archive: &'a Archive,
     view: InventoryView<'a>,
     pub(super) tree: RefCell<Tree<'a>>,
 }
@@ -258,10 +258,13 @@ impl<'a> InventoryReader<'a> {
         reading: Id,
         budget: usize,
     ) -> super::Closure {
-        self.archive
-            .dependency_closure(&[argument], budget, 48, Some(reading), |key| {
-                Ok(self.resolve(key)?.0)
-            })
+        self.archive.dependency_closure(
+            &[argument],
+            budget,
+            48,
+            |id, _| id == reading,
+            |key| Ok(self.resolve(key)?.0),
+        )
     }
 
     pub(crate) fn source(&self) -> &str {
@@ -363,12 +366,12 @@ impl<'a> InventoryReader<'a> {
 
     fn resolve_for(&self, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
         match &self.view {
-            InventoryView::Materialized(snapshot) => {
-                self.archive
-                    .resolve_with(snapshot, id, purpose == "read", |policy| {
-                        allows(policy, purpose)
-                    })
-            }
+            InventoryView::Materialized(snapshot) => self.archive.resolve_with(
+                snapshot,
+                id,
+                purpose == "read",
+                super::AccessUse::Purpose(purpose),
+            ),
             InventoryView::Paged(manifest) => self.archive.resolve_member_in(
                 manifest,
                 id,
@@ -411,7 +414,7 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn readable_bounded(&self, id: Id, budget: &mut InventoryReadBudget) -> Result<()> {
-        let access = self.read_access(id)?;
+        let access = self.read_access(id, true)?;
         let permitted = if let Some(&permitted) = budget.read_policies.get(&access) {
             permitted
         } else {
@@ -434,23 +437,26 @@ impl<'a> InventoryReader<'a> {
         budget: usize,
         depth: usize,
     ) -> super::Closure {
-        self.archive
-            .dependency_closure(roots, budget, depth, None, |key| {
-                Ok(self.resolve_for(key, purpose)?.0)
-            })
+        self.archive.dependency_closure(
+            roots,
+            budget,
+            depth,
+            |_, _| false,
+            |key| Ok(self.resolve_for(key, purpose)?.0),
+        )
     }
 
     pub(crate) fn readable(&self, id: Id) -> Result<Id> {
-        let access = self.read_access(id)?;
+        let access = self.read_access(id, true)?;
         self.archive
             .check_access(access, |policy| allows(policy, "read"))?;
         Ok(access)
     }
 
-    fn read_access(&self, id: Id) -> Result<Id> {
+    pub(super) fn read_access(&self, id: Id, point_read: bool) -> Result<Id> {
         match &self.view {
             InventoryView::Materialized(snapshot) => {
-                self.archive.snapshot_read_access(snapshot, id)
+                self.archive.snapshot_read_access(snapshot, id, point_read)
             }
             InventoryView::Paged(manifest) => self.archive.read_access_with(
                 id,
@@ -462,10 +468,13 @@ impl<'a> InventoryReader<'a> {
                         == Some(key))
                 },
                 |access| {
+                    self.archive.require_point_scope(
+                        id,
+                        access,
+                        point_read.then(|| manifest.id()).transpose()?,
+                    )?;
                     self.archive
-                        .require_point_scope(id, access, Some(manifest.id()?))?;
-                    self.archive
-                        .require_exchange_access(manifest.id()?, id, access, true)
+                        .require_exchange_access(manifest.id()?, id, access, point_read)
                 },
             ),
         }
@@ -963,7 +972,9 @@ impl Archive {
         let head = m.id()?;
         self.require_point_scope(id, access, point_read.then_some(head))?;
         self.require_exchange_access(head, id, access, point_read)?;
-        self.check_access(access, |policy| crate::profile::allows(policy, purpose))?;
+        let usage = super::AccessUse::Purpose(purpose);
+        self.check_access(access, |policy| usage.permits(policy))?;
+        usage.check_sources(id, &bytes, || Ok(InventoryReader::paged(self, m.clone())))?;
         Ok((bytes, access))
     }
     /// Check a payload and its access descriptor through their authenticated inventory paths.

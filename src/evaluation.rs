@@ -41,7 +41,7 @@ fn check_only(predicate: &str) -> bool {
 }
 
 use crate::{
-    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, link},
+    profile::{Document, Kind, RESEARCH_POLICY, link},
     store::{Archive, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -985,15 +985,23 @@ fn deposit_receipt_in(
         None
     };
     let snapshot_id = horizon.deposit_manifest()?;
-    let id = store.document(
-        &receipt_document(horizon, snapshot_id, q, r, predecessor)?,
-        Id::blob(PUBLIC),
-    )?;
+    let document = receipt_document(horizon, snapshot_id, q, r, predecessor)?;
+    let id = horizon.deposit_derived(&document, &receipt_sources(&document))?;
     if let Some(transaction) = transaction {
         transaction.commit()?;
     }
     Ok(id)
 }
+// The enclosing snapshot is created as a public commitment and is outside its own inventory.
+fn receipt_sources(document: &Document) -> Vec<Id> {
+    document
+        .inputs
+        .iter()
+        .filter(|link| link.role != "snapshot")
+        .map(|link| link.target)
+        .collect()
+}
+
 pub(crate) fn receipt_document(
     horizon: &InventoryReader<'_>,
     snapshot_id: Id,

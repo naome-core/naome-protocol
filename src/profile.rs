@@ -309,21 +309,69 @@ pub fn link(role: &str, target: Id) -> Link {
         qualifier: String::new(),
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Access {
+pub(crate) struct Access {
     version: u8,
     purposes: Vec<String>,
-    #[serde(default, deserialize_with = "decode_training_grant")]
+    #[serde(
+        default,
+        deserialize_with = "decode_training_grant",
+        skip_serializing_if = "Option::is_none"
+    )]
     training: Option<TrainingGrant>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TrainingGrant {
     project: String,
     not_before: u64,
     expires: u64,
+}
+
+impl Access {
+    pub(crate) fn derived() -> Self {
+        Self {
+            version: 1,
+            purposes: vec!["read".into(), "train".into()],
+            training: None,
+        }
+    }
+
+    pub(crate) fn restrict_to(&mut self, bytes: &[u8]) -> Result<()> {
+        let source: Self = serde_json::from_slice(bytes)?;
+        ensure!(source.version == 1, "unknown source access policy");
+        ensure!(
+            source.purposes.iter().any(|p| p == "read"),
+            "source is unavailable for reading"
+        );
+        self.purposes.retain(|p| source.purposes.contains(p));
+        if let Some(grant) = source.training {
+            let active = self.training.get_or_insert_with(|| TrainingGrant {
+                project: grant.project.clone(),
+                not_before: grant.not_before,
+                expires: grant.expires,
+            });
+            active.not_before = active.not_before.max(grant.not_before);
+            active.expires = active.expires.min(grant.expires);
+            if active.project != grant.project
+                || active.project.is_empty()
+                || active.not_before >= active.expires
+            {
+                self.purposes.retain(|p| p != "train");
+            }
+        }
+        if !self.purposes.iter().any(|p| p == "train") {
+            self.training = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
+        // Match the sorted keys of the bootstrap grants and the research JSON grammar.
+        Ok(serde_json::to_vec(&serde_json::to_value(self)?)?)
+    }
 }
 
 fn decode_training_grant<'de, D: serde::Deserializer<'de>>(

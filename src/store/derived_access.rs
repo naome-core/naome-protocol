@@ -1,0 +1,127 @@
+//! Rights of scientific values derived from a pinned evidence graph.
+use super::{Closure, InventoryReader, ObjectAvailability};
+use crate::{
+    profile::{
+        Access, Document, Kind, PUBLIC, READ_ONLY, TrainingAccess, allows, supported_profile,
+    },
+    wire::{Id, Record},
+};
+use anyhow::{Context, Result, ensure};
+use std::collections::BTreeSet;
+
+impl InventoryReader<'_> {
+    pub(crate) fn derived_access(&self, sources: &[Id]) -> Result<Vec<u8>> {
+        let mut access = Access::derived();
+        let closure = self.collect_source_grants(sources, &mut access, |_, _| false);
+        if !closure.frontier.is_empty() {
+            // A signed classification can stand in for an absent record during
+            // notice discovery. It conveys no values or training rights from it.
+            let missing_records = closure.frontier.keys().all(|&id| {
+                id.is_record()
+                    && self.contains(id).unwrap_or(false)
+                    && self.archive.size(id).is_ok_and(|size| size == 0)
+            });
+            access.restrict_to(READ_ONLY)?;
+            if !missing_records
+                || !self
+                    .collect_source_grants(sources, &mut access, |_, record| {
+                        record
+                            .edges
+                            .first()
+                            .is_some_and(|edge| closure.frontier.contains_key(&edge.target))
+                            && crate::evaluation::notice_coverage::is_classification(record)
+                    })
+                    .frontier
+                    .is_empty()
+            {
+                return Ok(br#"{"purposes":[],"version":1}"#.to_vec());
+            }
+        }
+        access.bytes()
+    }
+
+    fn collect_source_grants(
+        &self,
+        sources: &[Id],
+        access: &mut Access,
+        value_only: impl Fn(Id, &Record) -> bool,
+    ) -> Closure {
+        let mut checked = BTreeSet::new();
+        self.archive
+            .dependency_closure(sources, 100_000, 48, value_only, |id| {
+                // A head-specific point disclosure cannot confer transferable rights.
+                let acl = self.read_access(id, false)?;
+                if checked.insert(acl) {
+                    let (bytes, parent) = self
+                        .archive
+                        .raw(acl)?
+                        .context("missing source access policy")?;
+                    ensure!(
+                        !acl.is_record() && parent == Id::blob(PUBLIC),
+                        "invalid source access policy"
+                    );
+                    access.restrict_to(&bytes)?;
+                }
+                if id.is_record() {
+                    Ok(self
+                        .archive
+                        .raw(id)?
+                        .context("unavailable source record")?
+                        .0)
+                } else {
+                    // Blob contents are unnecessary to establish their rights.
+                    Ok(Vec::new())
+                }
+            })
+    }
+
+    pub(crate) fn deposit_derived(&self, doc: &Document, sources: &[Id]) -> Result<Id> {
+        let bytes = self.derived_access(sources)?;
+        let (acl, state) = self.archive.store_blob(&bytes, Id::blob(PUBLIC))?;
+        ensure!(
+            state == ObjectAvailability::Available,
+            "derived access descriptor unavailable"
+        );
+        self.archive.document(doc, acl)
+    }
+}
+
+pub(super) enum AccessUse<'a> {
+    Purpose(&'a str),
+    Training(&'a TrainingAccess<'a>),
+    Public,
+}
+
+impl AccessUse<'_> {
+    pub(super) fn permits(&self, policy: &[u8]) -> bool {
+        match self {
+            Self::Purpose(purpose) => allows(policy, purpose),
+            Self::Training(access) => access.allows(policy),
+            Self::Public => policy == PUBLIC,
+        }
+    }
+
+    /// Older envelopes can carry a more permissive grant. Check their source
+    /// permissions before reuse, including after transfer to another archive.
+    pub(super) fn check_sources<'a>(
+        &self,
+        id: Id,
+        bytes: &[u8],
+        inventory: impl FnOnce() -> Result<InventoryReader<'a>>,
+    ) -> Result<()> {
+        if !id.is_record() || matches!(self, Self::Purpose("read")) {
+            return Ok(());
+        }
+        let record = Record::decode(bytes)?;
+        if (record.kind == Kind::Assessment as u64 || record.kind == Kind::Label as u64)
+            && supported_profile(record.profile).is_some()
+        {
+            let sources = record.inputs().collect::<Vec<_>>();
+            ensure!(
+                self.permits(&inventory()?.derived_access(&sources)?),
+                "use withheld"
+            );
+        }
+        Ok(())
+    }
+}
