@@ -55,7 +55,7 @@ pub(super) fn evaluate(
         ("least-zero", "least-element") => {
             let theorem = evidence("proof", Kind::Derivation)?;
             ensure!(
-                theorem.field::<String>("kernel")? == "nat-order-zero-v1"
+                theorem.field::<String>("kernel")? == "nat-order-zero"
                     && theorem.field::<Vec<String>>("steps")?
                         == ["member-zero", "zero-le-every-nat", "least-intro"]
                     && c.field::<String>("domain")? == "finite-nat-sets-containing-zero"

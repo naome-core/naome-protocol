@@ -1,7 +1,10 @@
 //! Content-bound classifications for the notice search in a partial archive.
 
 use crate::{
-    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, PUBLIC, attest, verify_attestation},
+    profile::{
+        CALIBRATION_EVENT_IDENTITY, Document, Kind, PUBLIC, RESEARCH_POLICY, attest,
+        verify_attestation,
+    },
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -9,9 +12,8 @@ use anyhow::{Result, ensure};
 use ed25519_dalek::SigningKey;
 use std::collections::BTreeSet;
 
-pub(crate) const SCOPE: &str = "notice-coverage-1";
+pub(crate) const SCOPE: &str = "notice-coverage";
 pub(super) const FRESHNESS_SCOPE: &str = "notice-horizon";
-const CONTEXT: &str = "research-policy-1";
 
 pub(super) enum SearchRole {
     Notice,
@@ -81,7 +83,7 @@ fn trusted_keys(policy: &Document) -> Result<BTreeSet<String>> {
 
 fn verify_signature(attestation: &Document, target: Id, trusted: &BTreeSet<String>) -> Result<()> {
     ensure!(target.is_record(), "expected a record identifier");
-    verify_attestation(attestation, target, SCOPE, ROLE, CONTEXT, trusted)
+    verify_attestation(attestation, target, SCOPE, ROLE, RESEARCH_POLICY, trusted)
 }
 
 pub(super) struct CoverageAuthority {
@@ -113,7 +115,7 @@ impl Archive {
     ) -> Result<Id> {
         verify_record(&self.read(snapshot, target, "read")?)?;
         self.document(
-            &attest(target, SCOPE, ROLE, CONTEXT, key)?,
+            &attest(target, SCOPE, ROLE, RESEARCH_POLICY, key)?,
             Id::blob(PUBLIC),
         )
     }

@@ -11,7 +11,7 @@ use crate::{
         },
         rebuild_receipt,
     },
-    profile::{Document, Kind, PUBLIC, link, verify_attestation},
+    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, link, verify_attestation},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -152,7 +152,7 @@ impl TrainingTrust {
     fn load(store: &Archive, head: &Snapshot, policy: Id, retain_for_replay: bool) -> Result<Self> {
         let policy = store.read(head, policy, "read")?;
         ensure!(
-            policy.kind == Kind::Policy && policy.scope == "research-policy-1",
+            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
             "unsupported training policy"
         );
         Ok(Self {
@@ -169,7 +169,7 @@ impl TrainingTrust {
         self.inventory
             .attestations(target)
             .filter_map(|(sig, doc)| {
-                verify_attestation(doc, target, scope, role, "research-policy-1", keys)
+                verify_attestation(doc, target, scope, role, RESEARCH_POLICY, keys)
                     .ok()
                     .map(|()| sig)
             })
@@ -569,7 +569,7 @@ impl Archive {
         let d = Document::new(
             Kind::Manifest,
             "training extraction",
-            "research-training-1",
+            "research-training",
             json!({
                 "rule": "as-of-feature-and-label",
                 "label_standing": request.standing,

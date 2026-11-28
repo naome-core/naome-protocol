@@ -10,7 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
-pub(crate) const CAPTURED_EVIDENCE_SCOPE: &str = "captured-evidence-1";
+pub(crate) const CAPTURED_EVIDENCE_SCOPE: &str = "captured-evidence";
 
 pub struct CaptureContext<'a> {
     pub target: Id,

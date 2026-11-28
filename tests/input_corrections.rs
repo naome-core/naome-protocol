@@ -78,10 +78,10 @@ impl Study<'_> {
 
 #[test]
 fn profiles_share_correction_gates_and_preserve_historical_replay() -> Result<()> {
-    let rows = |ranges| json!({"profile":"table-rows-1","selector":{"ranges":ranges,"columns":["Tot_Srvcs"]}});
+    let rows = |ranges| json!({"profile":"table-rows","selector":{"ranges":ranges,"columns":["Tot_Srvcs"]}});
     let ticks = |start, end, basis| {
         json!({
-            "profile":"instrument-time-1",
+            "profile":"instrument-time",
             "selector":{"start":start,"end":end,"mode":"axial","time_basis":basis}
         })
     };
@@ -121,7 +121,7 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
         &archive,
         Kind::Policy,
         SUBJECT,
-        "research-policy-1",
+        "research-policy",
         json!({"keys":{"data-origin":[key]},"input_correction_keys":{SCOPE:{(old.to_string()):[key]}}}),
         vec![],
     )?;
@@ -310,7 +310,7 @@ fn unrelated_raw_reading_setup() -> Result<(Archive, Query, Id, Id, Id, Value)> 
         &archive,
         Kind::Policy,
         SUBJECT,
-        "research-policy-1",
+        "research-policy",
         json!({"keys":{"data-origin":[key]},"input_correction_keys":{SCOPE:{(old.to_string()):[key]}}}),
         vec![],
     )?;
@@ -320,7 +320,7 @@ fn unrelated_raw_reading_setup() -> Result<(Archive, Query, Id, Id, Id, Value)> 
         vec![],
     )?;
     let query = study.query(claim, policy, link("dataset", unrelated), 220, vec![])?;
-    let coverage = json!({"profile":"table-rows-1","selector":{"ranges":[[1,2]]}});
+    let coverage = json!({"profile":"table-rows","selector":{"ranges":[[1,2]]}});
     Ok((archive, query, old, unrelated, evidence, coverage))
 }
 
@@ -435,7 +435,7 @@ fn missing_provenance_record_keeps_possible_correction_exposure_open() -> Result
 fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Result<()> {
     let (archive, mut query, source, _, evidence, coverage) = unrelated_raw_reading_setup()?;
     let study = Study { archive: &archive };
-    let used = json!({"profile":"table-rows-1","selector":{"ranges":[[4,5]]}});
+    let used = json!({"profile":"table-rows","selector":{"ranges":[[4,5]]}});
     query = study.query(
         query.target,
         query.policy,
@@ -505,7 +505,7 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     let study = Study { archive: &a };
     let version = a.blob(b"input version", Id::blob(PUBLIC))?;
     let evidence = a.blob(b"source revision", Id::blob(PUBLIC))?;
-    let scope = json!({"profile":"table-rows-1","selector":{"ranges":[[1,3]],"columns":["x"]}});
+    let scope = json!({"profile":"table-rows","selector":{"ranges":[[1,3]],"columns":["x"]}});
     let read = study.record(
         Kind::Occurrence,
         json!({}),
@@ -592,7 +592,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     opted_in.fields.get_mut("keys").unwrap()["notice-search-exclusion"] = json!([key]);
     query.policy = author.document(&opted_in, Id::blob(PUBLIC))?;
 
-    let outside = json!({"profile":"table-rows-1","selector":{"ranges":[[4,5]]}});
+    let outside = json!({"profile":"table-rows","selector":{"ranges":[[4,5]]}});
     let outside_query = study.query(
         query.target,
         query.policy,
@@ -630,7 +630,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     let forged_notice_class = sign(
         &author,
         notice,
-        "notice-coverage-1",
+        "notice-coverage",
         "notice-search-exclusion",
         ISSUER,
     )?;

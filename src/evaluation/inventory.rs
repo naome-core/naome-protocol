@@ -3,7 +3,7 @@ use super::{
     notice_coverage::{CoverageAuthority, SearchRole, search_role},
 };
 use crate::{
-    profile::{Document, Kind, verify_attestation},
+    profile::{Document, Kind, RESEARCH_POLICY, verify_attestation},
     store::{Archive, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -419,7 +419,7 @@ impl EvidenceView<'_, '_> {
         self.inventory
             .attestations(id)
             .find_map(|(signature, record)| {
-                verify_attestation(record, id, scope, role, "research-policy-1", trusted)
+                verify_attestation(record, id, scope, role, RESEARCH_POLICY, trusted)
                     .ok()
                     .map(|()| signature)
             })

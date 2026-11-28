@@ -67,7 +67,7 @@ impl TrainingTarget {
     pub(crate) fn check(&self, profile: &Document, outcome: &Document) -> Result<()> {
         ensure!(
             profile.kind == Kind::Profile
-                && profile.scope == "training-target-1"
+                && profile.scope == "training-target"
                 && outcome.kind == Kind::Occurrence,
             "unsupported target profile or evidence kind"
         );

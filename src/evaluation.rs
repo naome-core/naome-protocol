@@ -29,7 +29,7 @@ pub(crate) use replay::rebuild_receipt;
 pub use replay::{Reassessment, ReceiptReplay};
 pub use reviewed_warrant::WarrantReview;
 
-pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules-13";
+pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules";
 pub(crate) fn require_evaluator(evaluator: &str) -> Result<()> {
     ensure!(evaluator == EVALUATOR_ID, "unsupported receipt evaluator");
     Ok(())
@@ -39,7 +39,7 @@ fn check_only(predicate: &str) -> bool {
 }
 
 use crate::{
-    profile::{Document, Kind, PUBLIC, link},
+    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, link},
     store::{Archive, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -631,7 +631,7 @@ fn assess_in(
         ensure!(c.kind == Kind::Claim, "query target is not a claim");
         let policy = horizon.read(q.policy)?;
         ensure!(
-            policy.kind == Kind::Policy && policy.scope == "research-policy-1",
+            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
             "unsupported query policy"
         );
         let source_required = if policy.fields.contains_key("source_required_for") {

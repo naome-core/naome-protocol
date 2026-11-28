@@ -82,7 +82,7 @@ fn only_the_current_evaluator_can_replay_reassess_or_label_receipts() -> Result<
     let original = archive.read_head(case.published, case.receipts[2], "read")?;
     let mut old = original.clone();
     old.fields
-        .insert("evaluator".into(), json!("rep-rust-rules-12"));
+        .insert("evaluator".into(), json!("rep-rust-rules-13"));
     let id = archive.document(&old, Id::blob(PUBLIC))?;
     let head = archive.snapshot("received", [case.published].into())?;
     assert!(archive.replay_local_assessment(id).is_err());
@@ -196,7 +196,7 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
     )?;
     let plan = put(
         Kind::Plan,
-        json!({"rule":"paired-count-v2","independent_roles":["sample"],"per_arm_budget":{"steps":100},"minimum_gain":1,"use_range":"held-out family","reassess_when":"correction or regression"}),
+        json!({"rule":"paired-count","independent_roles":["sample"],"per_arm_budget":{"steps":100},"minimum_gain":1,"use_range":"held-out family","reassess_when":"correction or regression"}),
         vec![
             link("parent", parent),
             link("candidate", candidate),
@@ -517,7 +517,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         &a,
         Kind::Policy,
         "fixture policy",
-        "research-policy-1",
+        "research-policy",
         json!({"keys":{"data-origin":[keys(7)],"outcome":[keys(8)]}}),
         vec![],
     )?;
@@ -555,7 +555,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
             &a,
             Kind::Profile,
             subject,
-            "training-target-1",
+            "training-target",
             profile_fields.clone(),
             vec![],
         )?;
@@ -836,7 +836,7 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
         )?;
         let plan = put(
             Kind::Plan,
-            json!({"rule":"paired-count-v2","independent_roles":[role],
+            json!({"rule":"paired-count","independent_roles":[role],
             "per_arm_budget":{"steps":1},"minimum_gain":1,"use_range":"named task","reassess_when":"new evidence"}),
             vec![
                 link("candidate", candidate),

@@ -8,7 +8,7 @@ use super::{
     inventory::UnscannedRecords,
 };
 use crate::{
-    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind},
+    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, RESEARCH_POLICY},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -76,7 +76,7 @@ impl Archive {
         let authority = if let Some(id) = policy {
             let policy = self.read_head(head, id, "read")?;
             ensure!(
-                policy.kind == Kind::Policy && policy.scope == "research-policy-1",
+                policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
                 "unsupported impact policy"
             );
             let keys = correction_keys(&policy)?;
@@ -90,7 +90,7 @@ impl Archive {
                                 notice,
                                 &n.scope,
                                 "input-correction",
-                                "research-policy-1",
+                                RESEARCH_POLICY,
                                 trusted,
                             )
                             .is_ok())
@@ -200,7 +200,7 @@ impl Archive {
         {
             let policy = self.read(s, policy_id, "read")?;
             ensure!(
-                policy.kind == Kind::Policy && policy.scope == "research-policy-1",
+                policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
                 "unsupported impact policy"
             );
             let evidence = EvidenceView {

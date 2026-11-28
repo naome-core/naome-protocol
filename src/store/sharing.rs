@@ -501,7 +501,7 @@ impl Archive {
         let audit = Document::new(
             Kind::Manifest,
             "local training review",
-            "replica-review-1",
+            "replica-review",
             serde_json::json!({"request":request}),
             links,
         )?;

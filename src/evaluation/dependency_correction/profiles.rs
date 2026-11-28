@@ -66,7 +66,7 @@ impl Scope {
             return Open;
         }
         let overlaps = match self.profile.as_str() {
-            "table-rows-1" => {
+            "table-rows" => {
                 let (Ok(notice), Ok(usage)) = (
                     Rows::deserialize(&self.selector),
                     Rows::deserialize(&use_scope.selector),
@@ -78,7 +78,7 @@ impl Scope {
                 }
                 notice.overlaps(&usage)
             }
-            "instrument-time-1" => {
+            "instrument-time" => {
                 let (Ok(notice), Ok(usage)) = (
                     InstrumentTime::deserialize(&self.selector),
                     InstrumentTime::deserialize(&use_scope.selector),

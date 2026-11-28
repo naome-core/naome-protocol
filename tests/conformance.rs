@@ -88,7 +88,7 @@ fn capabilities_identify_the_writer_used_for_each_correction_policy() -> Result<
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;
     let receipt = archive.read(&archive.head(case.published)?, case.receipts[2], "read")?;
-    assert_eq!(receipt.fields["evaluator"], "rep-rust-rules-13");
+    assert_eq!(receipt.fields["evaluator"], "rep-rust-rules");
     assert_eq!(
         capabilities["kits"],
         json!({"A":naome_protocol::kit::pin()})
@@ -185,7 +185,7 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
         id,
         "transition-1",
         "assessor",
-        "research-policy-1",
+        "research-policy",
         &trusted,
     )?;
     assert!(
@@ -194,7 +194,7 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
             qs[2].target,
             "transition-1",
             "assessor",
-            "research-policy-1",
+            "research-policy",
             &trusted
         )
         .is_err()
@@ -376,7 +376,7 @@ fn restricted_proof_does_not_promote_the_theorem() -> Result<()> {
                     Kind::Derivation,
                     "subject",
                     "scope",
-                    json!({"kernel":"nat-order-zero-v1","steps":["member-zero","zero-le-every-nat","least-intro"]}),
+                    json!({"kernel":"nat-order-zero","steps":["member-zero","zero-le-every-nat","least-intro"]}),
                     vec![],
                 )?,
             )])
@@ -486,7 +486,7 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
         &a,
         Kind::Policy,
         "board",
-        "research-policy-1",
+        "research-policy",
         json!({"keys":{"reviewer":[key]},"rules":{"attribution":{"predicate":"attributed","polarity":"pro","required":["attribution","read-content"],"scientific":["attribution"],"exemptions":{"read-content":"sealed-custody"},"role":"reviewer"}}}),
         vec![],
     )?;
@@ -666,7 +666,7 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
         &a,
         Kind::Policy,
         "custodian",
-        "research-policy-1",
+        "research-policy",
         json!({"keys":{"notice":[key]}}),
         vec![],
     )?;
@@ -679,7 +679,7 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
     for version in [1, 2] {
         let proof = make(
             Kind::Derivation,
-            json!({"kernel":"nat-order-zero-v1","steps":["member-zero","zero-le-every-nat","least-intro"],"edition":version}),
+            json!({"kernel":"nat-order-zero","steps":["member-zero","zero-le-every-nat","least-intro"],"edition":version}),
             vec![],
         )?;
         arguments.push(make(
@@ -758,7 +758,7 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
         &author,
         Kind::Policy,
         "recipient",
-        "research-policy-1",
+        "research-policy",
         json!({"keys":{"notice-search-exclusion":[key],"notice":[key]}}),
         vec![],
     )?;
@@ -770,7 +770,7 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
     )?;
     let proof = math(
         Kind::Derivation,
-        json!({"kernel":"nat-order-zero-v1","steps":["member-zero","zero-le-every-nat","least-intro"]}),
+        json!({"kernel":"nat-order-zero","steps":["member-zero","zero-le-every-nat","least-intro"]}),
         vec![],
     )?;
     let deduction = math(

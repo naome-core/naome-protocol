@@ -202,7 +202,7 @@ fn access_conflicts_and_bad_signatures_roll_back_the_whole_release() -> Result<(
         id,
         "bench",
         "calibration",
-        "research-policy-1",
+        "research-policy",
         &ed25519_dalek::SigningKey::from_bytes(&[1; 32]),
     )?;
     attestation

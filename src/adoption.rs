@@ -1,5 +1,5 @@
 use crate::{
-    profile::{Document, Kind, PUBLIC, link, verify_attestation},
+    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, link, verify_attestation},
     store::{Archive, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -7,6 +7,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) const PAIRED_COUNT: &str = "paired-count";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +38,7 @@ impl Archive {
         let rule: String = plan.field("rule")?;
         ensure!(
             plan.kind == Kind::Plan
-                && rule == "paired-count-v2"
+                && rule == PAIRED_COUNT
                 && o.kind == Kind::Occurrence
                 && o.one("plan")? == request.plan
                 && o.one("sealed-head")? == request.sealed_head
@@ -49,7 +51,7 @@ impl Archive {
             request.observation,
             &plan.scope,
             "trial-controller",
-            "research-policy-1",
+            RESEARCH_POLICY,
             keys,
         )?;
         let candidate = plan.one("candidate")?;

@@ -1,7 +1,7 @@
 use crate::{
     evaluation::{Query, Receipt, Standing, assess, deposit_receipt},
     learning::{Example, TrainingRequest},
-    profile::{Document, Kind, Link, PUBLIC, attest, link},
+    profile::{Document, Kind, Link, PUBLIC, RESEARCH_POLICY, attest, link},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -34,7 +34,7 @@ fn bar(store: &Archive, kind: Kind, fields: Value, links: Vec<Link>) -> Result<I
 }
 pub fn sign(store: &Archive, id: Id, scope: &str, role: &str, seed: u8) -> Result<Id> {
     store.document(
-        &attest(id, scope, role, "research-policy-1", &fixture_key(seed))?,
+        &attest(id, scope, role, RESEARCH_POLICY, &fixture_key(seed))?,
         Id::blob(PUBLIC),
     )
 }
@@ -44,7 +44,7 @@ pub fn policy(store: &Archive) -> Result<Id> {
         store,
         Kind::Policy,
         "synthetic-laboratories",
-        "research-policy-1",
+        RESEARCH_POLICY,
         json!({
             "acquisition_basis": "admitted-custody",
             "keys": {"calibration":[pk(1),pk(2)],"projection":[pk(3)],"assessor":[pk(4)],"horizon":[pk(5)],"release":[pk(6)],"data-origin":[pk(7)]},

@@ -55,7 +55,7 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
     };
     let policy = put(
         Kind::Policy,
-        "research-policy-1",
+        "research-policy",
         json!({"keys": {}, "acquisition_basis": "admitted-custody"}),
         vec![],
     )?;

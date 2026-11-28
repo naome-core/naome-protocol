@@ -23,7 +23,7 @@ fn policy(db: &Archive, required_for: Value, source: Id, predicate: &str) -> Res
         db,
         Kind::Policy,
         "recipient",
-        "research-policy-1",
+        "research-policy",
         json!({"keys":{"archivist":[key],"assessor":[key]},
             "source_required_for":required_for,
             "input_correction_keys":{SCOPE:{(source.to_string()):[key]}},
@@ -88,7 +88,7 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
     let strict = policy(&db, json!(["opening-date"]), source, "opening-date")?;
     let optional = policy(&db, json!(["another-predicate"]), source, "opening-date")?;
     let malformed = policy(&db, json!({"opening-date":true}), source, "opening-date")?;
-    let extent = json!({"profile":"table-rows-1","selector":{"ranges":[[0,1]],"columns":["date"]}});
+    let extent = json!({"profile":"table-rows","selector":{"ranges":[[0,1]],"columns":["date"]}});
     let mut citation = link("source-input", source);
     citation.qualifier = extent.to_string();
     let sourced = check(&db, target, "date", std::slice::from_ref(&citation))?;

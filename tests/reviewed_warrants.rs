@@ -35,7 +35,7 @@ fn policy(db: &Archive, profiles: &[Id], correction_source: Id) -> Result<Id> {
         db,
         Kind::Policy,
         "recipient",
-        "research-policy-1",
+        "research-policy",
         json!({"acquisition_basis":"admitted-custody","keys":{"archivist":[key(10)]},
                "source_required_for":["historical-attribution"],
                "rules":{"dating":{"predicate":"historical-attribution","polarity":"pro","role":"archivist",
@@ -174,7 +174,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     let (order_review, order_signature) = submit(&db, &council, 10)?;
     let order_arg = argument(&db, order, warrant, &[order_review])?;
     let order_query = query(order, policy, &[order_arg])?;
-    let extent = json!({"profile":"table-rows-1","selector":{"ranges":[[0,1]],"columns":["date"]}});
+    let extent = json!({"profile":"table-rows","selector":{"ranges":[[0,1]],"columns":["date"]}});
     let watch = review(
         opening,
         warrant,

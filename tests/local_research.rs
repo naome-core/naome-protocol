@@ -281,7 +281,7 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     )?;
     let derivation = put(
         "derivation",
-        json!({"kernel":"nat-order-zero-v1","steps":["member-zero","zero-le-every-nat","least-intro"]}),
+        json!({"kernel":"nat-order-zero","steps":["member-zero","zero-le-every-nat","least-intro"]}),
         json!([]),
     )?;
     let claim = put(
@@ -324,7 +324,7 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     let policy = document(
         root,
         &archive,
-        json!({"kind":"policy","subject":"local evaluator","scope":"research-policy-1","fields":{"keys":{}}}),
+        json!({"kind":"policy","subject":"local evaluator","scope":"research-policy","fields":{"keys":{}}}),
     )?;
     let first = run(&archive, root, &["snapshot", "research"])?;
     fs::write(

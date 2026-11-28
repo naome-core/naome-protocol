@@ -1,6 +1,6 @@
 use crate::{
     evaluation::{Query, Receipt, assess, default_byte_limit},
-    profile::{Document, Kind, PROFILE, PUBLIC, attest, link},
+    profile::{Document, Kind, PROFILE, PUBLIC, RESEARCH_POLICY, attest, link},
     store::{Archive, Bundle, Snapshot},
     wire::Id,
 };
@@ -56,7 +56,7 @@ impl Archive {
             vec![],
         )?;
         archive.document(
-            &attest(projection, &c.scope, "projection", "research-policy-1", key)?,
+            &attest(projection, &c.scope, "projection", RESEARCH_POLICY, key)?,
             public,
         )?;
         let signer = hex::encode(key.verifying_key().to_bytes());
@@ -64,7 +64,7 @@ impl Archive {
             &Document::new(
                 Kind::Policy,
                 &signer,
-                "research-policy-1",
+                RESEARCH_POLICY,
                 json!({
                     "keys": {"projection":[signer]},
                     "basis": "recipient must admit the projection signer independently",

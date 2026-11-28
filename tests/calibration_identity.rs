@@ -56,7 +56,7 @@ struct Scenario {
 
 impl Scenario {
     fn new() -> Result<Self> {
-        Self::with_recipient_axis("fixture-transition-axis-v1")
+        Self::with_recipient_axis("fixture-transition-axis")
     }
 
     fn with_recipient_axis(axis: &str) -> Result<Self> {
@@ -76,7 +76,7 @@ impl Scenario {
             "transducer Q",
             FOREIGN,
             json!({"mode":"axial", "interval":[1, 8], "bias":0, "unit":"um",
-                   "event_time_basis":"fixture-transition-axis-v1"}),
+                   "event_time_basis":"fixture-transition-axis"}),
             vec![],
         )?;
         let inspection = sender.snapshot("North calibration laboratory", Default::default())?;
@@ -387,7 +387,7 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
     let receipt_inventory = a.snapshot("receipt", [before.id()?].into())?;
     assert_eq!(
         a.read(&receipt_inventory, receipt_id, "read")?.fields["evaluator"],
-        json!("rep-rust-rules-13")
+        json!("rep-rust-rules")
     );
     let label = a.label(&receipt_inventory, receipt_id, "synthetic", None, None)?;
     let withdrawal = record(

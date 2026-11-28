@@ -1,6 +1,6 @@
 use crate::{
     executor::{Dispatch, Request},
-    profile::{Document, Kind, PUBLIC, attest, link},
+    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, attest, link},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -164,13 +164,7 @@ impl Archive {
         let public = Id::blob(PUBLIC);
         let id = self.document(&report, public)?;
         let signature = self.document(
-            &attest(
-                id,
-                &decision.scope,
-                "readback",
-                "research-policy-1",
-                witness,
-            )?,
+            &attest(id, &decision.scope, "readback", RESEARCH_POLICY, witness)?,
             public,
         )?;
         let head = self.snapshot("local-executor", [s.id()?].into())?;

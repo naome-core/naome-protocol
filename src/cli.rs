@@ -281,7 +281,7 @@ pub enum ArchiveCommand {
     Keygen { output: PathBuf },
     /// Attest to the exact original record under a role and scope.
     #[command(
-        long_about = "Attest to the exact original record under a role and scope. Use role notice-search-exclusion and scope notice-coverage-1 to certify that a readable record is outside direct notice discovery."
+        long_about = "Attest to the exact original record under a role and scope. Use role notice-search-exclusion and scope notice-coverage to certify that a readable record is outside direct notice discovery."
     )]
     Sign {
         head: Id,
@@ -381,7 +381,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         ArchiveCommand::Custody(args) => custody::run(&db_path, args.0),
         ArchiveCommand::Capabilities => print(json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","local-executor-reservations","custody-stream-tail-extension","paired-count-v2"],
+            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
             "kits": {"A":kit::pin()},
             "profile": Id::blob(profile::PROFILE),
             "measurement_profile": Id::blob(profile::MEASUREMENT_PROFILE),
@@ -846,7 +846,13 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             }
             db.resolve(&snapshot, id, "read")?;
             print(db.document(
-                &profile::attest(id, &scope, &role, "research-policy-1", &signing_key(&key)?)?,
+                &profile::attest(
+                    id,
+                    &scope,
+                    &role,
+                    profile::RESEARCH_POLICY,
+                    &signing_key(&key)?,
+                )?,
                 public,
             )?)
         }
@@ -878,7 +884,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 target,
                 &scope,
                 &role,
-                "research-policy-1",
+                profile::RESEARCH_POLICY,
                 &[public_key].into(),
             )?;
             print("pass")

@@ -1,5 +1,5 @@
 use crate::{
-    profile::{Kind, verify_attestation},
+    profile::{Kind, RESEARCH_POLICY, verify_attestation},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -79,7 +79,7 @@ impl Archive {
             r.authority,
             &a.scope,
             "executor",
-            "research-policy-1",
+            RESEARCH_POLICY,
             keys,
         )?;
         let [begin, end]: [u64; 2] = a.field("valid")?;
@@ -171,7 +171,7 @@ impl Archive {
             occurrence,
             &d.scope,
             "readback",
-            "research-policy-1",
+            RESEARCH_POLICY,
             keys,
         )?;
         let state: String = d.field("execution")?;
