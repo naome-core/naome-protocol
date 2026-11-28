@@ -27,6 +27,7 @@ use measurement::Predicate;
 pub use question::{QuestionRecord, QuestionView};
 pub(crate) use replay::rebuild_receipt;
 pub use replay::{Reassessment, ReceiptReplay};
+pub(crate) use reviewed_warrant::ReviewDependencies;
 pub use reviewed_warrant::WarrantReview;
 
 pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules";
@@ -366,9 +367,12 @@ impl<'db> EvaluationContext<'_, 'db> {
         proof: &mut ArgumentEvidence,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
+        pending_cases: &BTreeSet<Id>,
     ) -> Result<Vec<Standing>> {
         let id = proof.argument;
-        match a.field::<String>("method")?.as_str() {
+        let method: String = a.field("method")?;
+        argument_evidence::check_claim_operands(&method, c, a)?;
+        match method.as_str() {
             "simultaneous-bounds" => {
                 let result = self.measurement(c, a, out, withdrawals)?;
                 for edge in &a.inputs {
@@ -379,7 +383,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                 Ok(result)
             }
             "signed-tests" => self.signed_tests(c, a, out, proof),
-            reviewed_warrant::METHOD => self.reviewed_warrant(c, a, proof, out),
+            reviewed_warrant::METHOD => self.reviewed_warrant(c, a, proof, out, pending_cases),
             "typed-outcome" => {
                 ensure!(
                     c.field::<String>("predicate")? == "training-target",
@@ -777,15 +781,31 @@ fn assess_in(
                     a.subject == c.subject && a.scope == c.scope && a.one("claim")? == q.target,
                     "argument targets a different claim"
                 );
+                let mut pending_cases = BTreeSet::new();
                 if !input_corrections.is_empty() {
+                    let alternatives =
+                        ReviewDependencies::from_argument(arg, a, &view.inventory.documents);
                     let evidence_view = view.evidence_view();
                     let mut pending = false;
                     for entry in &input_corrections {
                         let inputs = [entry.id, entry.signature, arg];
-                        match entry
-                            .correction
-                            .exposure(&evidence_view, &[arg], &evidence)?
+                        let impact =
+                            entry
+                                .correction
+                                .exposure(&evidence_view, &[arg], &evidence)?;
+                        if impact != CorrectionImpact::Outside
+                            && let Some(cases) = &alternatives
+                            && entry.review_cases(
+                                &evidence_view,
+                                cases,
+                                &evidence,
+                                out,
+                                &mut pending_cases,
+                            )?
                         {
+                            continue;
+                        }
+                        match impact {
                             CorrectionImpact::Affected => {
                                 out.applicable_notices.insert(entry.id);
                                 out.check(
@@ -827,7 +847,7 @@ fn assess_in(
                     !view.challenged(&c.scope, &premises.visited, measurement, out, withdrawals)?,
                     "argument under an admitted notice"
                 );
-                let results = view.warrant(&c, a, &mut proof, out, withdrawals)?;
+                let results = view.warrant(&c, a, &mut proof, out, withdrawals, &pending_cases)?;
                 proof.require_source()?;
                 Ok(results)
             })();

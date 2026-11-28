@@ -1273,3 +1273,56 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn raw_comparisons_respect_claim_operands_and_instrument_identity() -> Result<()> {
+    use Standing::{Refuted, Supported, Unresolved};
+    let db = Archive::memory()?;
+    let policy = fixture::policy(&db)?;
+    let reading = |gauge, pair: [i64; 2]| {
+        put(
+            &db,
+            Kind::Occurrence,
+            "person",
+            "study",
+            json!({"gauge":gauge,"positions":pair,"unit":"L/min"}),
+            vec![],
+        )
+    };
+    let first = reading("A", [494, 490])?;
+    let second = reading("B", [512, 525])?;
+    for (pinned, gauge, observed, expected) in [
+        (Some(first), None, first, Refuted),
+        (Some(first), None, second, Unresolved),
+        (None, Some("A"), second, Unresolved),
+        (None, Some("B"), second, Supported),
+        (None, None, first, Refuted),
+    ] {
+        let mut fields = json!({"predicate":"raw-change-above","unit":"L/min","threshold":0});
+        if let Some(name) = gauge {
+            fields["gauge"] = json!(name);
+        }
+        let claim = put(
+            &db,
+            Kind::Claim,
+            "person",
+            "study",
+            fields,
+            pinned.into_iter().map(|id| link("reading", id)).collect(),
+        )?;
+        let arg = put(
+            &db,
+            Kind::Argument,
+            "person",
+            "study",
+            json!({"method":"recorded-difference"}),
+            vec![link("reading", observed), link("claim", claim)],
+        )?;
+        let q = serde_json::from_value(
+            json!({"target":claim,"policy":policy,"arguments":[arg],"budget":200}),
+        )?;
+        let head = db.snapshot("readings", Default::default())?;
+        assert_eq!(evaluation::assess(&db, &head, &q)?.result, Some(expected));
+    }
+    Ok(())
+}

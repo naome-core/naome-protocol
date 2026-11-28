@@ -107,7 +107,12 @@ pub(super) fn evaluate<'a>(
             ensure!(
                 r.subject == c.subject
                     && r.scope == c.scope
-                    && r.field::<String>("unit")? == c.field::<String>("unit")?,
+                    && r.field::<String>("unit")? == c.field::<String>("unit")?
+                    && ["gauge", "mode", "event"].iter().all(|&field| {
+                        c.fields
+                            .get(field)
+                            .is_none_or(|value| r.fields.get(field) == Some(value))
+                    }),
                 "reading outside scope"
             );
             let [before, after]: [i64; 2] = r.field("positions")?;
@@ -195,14 +200,6 @@ pub(super) fn evaluate<'a>(
             }
         }
         ("unit-grid-map", "exact-translation") => {
-            for role in ["source-profile", "target-profile"] {
-                if c.roles(role).next().is_some() {
-                    ensure!(
-                        c.one(role)? == a.one(role)?,
-                        "translation profile differs from the claim"
-                    );
-                }
-            }
             let u = evidence("source-profile", Kind::Profile)?;
             let m = evidence("target-profile", Kind::Profile)?;
             ensure!(

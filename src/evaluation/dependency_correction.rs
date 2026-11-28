@@ -133,6 +133,13 @@ impl DependencyCorrection {
                 }
             }
         }
+        Self::propagate(impacts, dependents)
+    }
+
+    fn propagate(
+        mut impacts: BTreeMap<Id, CorrectionImpact>,
+        dependents: BTreeMap<Id, Vec<Id>>,
+    ) -> BTreeMap<Id, CorrectionImpact> {
         let mut pending: Vec<_> = impacts.keys().copied().collect();
         while let Some(parent) = pending.pop() {
             let impact = impacts[&parent];
@@ -160,24 +167,51 @@ impl DependencyCorrection {
         roots: &[Id],
         premises: &Closure,
     ) -> Result<CorrectionImpact> {
-        if premises.frontier.is_empty() && !premises.visited.contains(&self.source) {
-            return Ok(CorrectionImpact::Outside);
-        }
+        self.exposure_where(view, roots, premises, |_, _| true)
+    }
+
+    pub(crate) fn exposure_where(
+        &self,
+        view: &EvidenceView<'_, '_>,
+        roots: &[Id],
+        premises: &Closure,
+        follow: impl Fn(Id, &Link) -> bool,
+    ) -> Result<CorrectionImpact> {
         let mut impact = CorrectionImpact::Outside;
+        self.visit_exposure(view, roots, premises, follow, |_, direct, _| {
+            impact = impact.max(direct);
+            impact != CorrectionImpact::Affected
+        })?;
+        Ok(impact)
+    }
+
+    /// Visit each reachable dependency once. The visitor can stop on a decisive
+    /// overlap or retain the edges to attribute an impact to several roots.
+    fn visit_exposure(
+        &self,
+        view: &EvidenceView<'_, '_>,
+        roots: &[Id],
+        premises: &Closure,
+        follow: impl Fn(Id, &Link) -> bool,
+        mut visit: impl FnMut(Id, CorrectionImpact, &[Id]) -> bool,
+    ) -> Result<()> {
+        if premises.frontier.is_empty() && !premises.visited.contains(&self.source) {
+            return Ok(());
+        }
         let mut seen = BTreeSet::new();
         let mut pending = roots.to_vec();
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
                 continue;
             }
+            let mut impact = CorrectionImpact::Outside;
+            let start = pending.len();
             if !premises.visited.contains(&id) {
                 // An unreadable record might lead to the corrected source. A blob has no outgoing edges.
                 if premises.frontier.contains_key(&id) && (id.is_record() || id == self.source) {
                     impact = impact.max(CorrectionImpact::Open);
                 }
-                continue;
-            }
-            if id == self.source {
+            } else if id == self.source {
                 impact = impact.max(CorrectionImpact::Open);
             } else if id.is_record() {
                 let read;
@@ -189,7 +223,7 @@ impl DependencyCorrection {
                     }
                 };
                 for edge in &document.inputs {
-                    if !Self::dependency_edge(document, edge) {
+                    if !Self::dependency_edge(document, edge) || !follow(id, edge) {
                         continue;
                     }
                     if let Some(direct) =
@@ -201,11 +235,11 @@ impl DependencyCorrection {
                     }
                 }
             }
-            if impact == CorrectionImpact::Affected {
+            if !visit(id, impact, &pending[start..]) {
                 break;
             }
         }
-        Ok(impact)
+        Ok(())
     }
 }
 
@@ -237,6 +271,87 @@ pub(crate) struct AdmittedCorrection {
     pub id: Id,
     pub signature: Id,
     pub correction: DependencyCorrection,
+}
+
+impl AdmittedCorrection {
+    /// Apply the common premises to every alternative and propagate local impacts
+    /// only to the cases that use them, including when reviews share ancestry.
+    pub(super) fn review_cases(
+        &self,
+        view: &EvidenceView<'_, '_>,
+        reviews: &super::ReviewDependencies,
+        premises: &Closure,
+        out: &mut super::Receipt,
+        pending: &mut BTreeSet<Id>,
+    ) -> Result<bool> {
+        let mut roots = vec![reviews.argument];
+        for (&condition, records) in &reviews.cases {
+            roots.push(condition);
+            roots.extend(records);
+        }
+        let mut direct = BTreeMap::new();
+        let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
+        self.correction.visit_exposure(
+            view,
+            &roots,
+            premises,
+            |id, edge| reviews.shared_edge(id, edge),
+            |id, impact, children| {
+                if impact != CorrectionImpact::Outside {
+                    direct.insert(id, impact);
+                }
+                for child in children {
+                    dependents.entry(*child).or_default().push(id);
+                }
+                true
+            },
+        )?;
+        let impacts = DependencyCorrection::propagate(direct, dependents);
+        let shared = impacts.get(&reviews.argument).copied().unwrap_or_default();
+        let mut attributed = false;
+        for (condition, records) in &reviews.cases {
+            let impact = records
+                .iter()
+                .chain([condition])
+                .filter_map(|id| impacts.get(id))
+                .copied()
+                .fold(shared, CorrectionImpact::max);
+            let condition = *condition;
+            let inputs = [
+                self.id,
+                self.signature,
+                reviews.argument,
+                reviews.profile,
+                condition,
+            ];
+            match impact {
+                CorrectionImpact::Outside => continue,
+                CorrectionImpact::Affected => {
+                    out.applicable_notices.insert(self.id);
+                    out.check(
+                        "input correction applicability",
+                        super::Status::Pass,
+                        "admitted correction overlaps this review alternative",
+                        &inputs,
+                    );
+                }
+                CorrectionImpact::Open => {
+                    out.unknown(
+                        "input correction applicability",
+                        "review alternative cannot exclude the corrected source scope",
+                        &inputs,
+                    );
+                }
+            }
+            pending.insert(condition);
+            attributed = true;
+        }
+        if attributed {
+            out.obligations
+                .insert("reassess the indicated review alternatives".into());
+        }
+        Ok(attributed)
+    }
 }
 
 pub(crate) fn admitted_corrections(

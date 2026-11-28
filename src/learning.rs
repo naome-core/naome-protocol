@@ -91,27 +91,15 @@ fn label_value(
                     .to_owned(),
             );
         }
-    } else if let Some(id) = condition {
-        if receipt.result.is_some() {
-            return Ok(serde_json::to_value(receipt.claim_standing(Some(id))?)?);
-        }
-        let condition = json!(id);
-        for branch in &receipt.branches {
-            if branch.get("notice") == Some(&condition) {
-                values.insert(
-                    branch["score"]
-                        .as_str()
-                        .context("missing conditional outcome")?
-                        .to_owned(),
-                );
-            }
-        }
-        ensure!(!values.is_empty(), "unknown branch condition");
-    } else if let Some(standing) = receipt.result {
+    } else if let Some(aggregate) = receipt.result {
+        let standing = match condition {
+            Some(id) => receipt.claim_standing(Some(id))?,
+            None => aggregate,
+        };
         receipt.check_branch_warrants()?;
         if predicate == "training-target" && standing == crate::evaluation::Standing::Supported {
             let targets = receipt
-                .training_targets()?
+                .training_targets(condition)?
                 .context("missing typed outcome in receipt; reassess before using its target")?;
             let mut values = targets.into_iter();
             let first = values.next().context("missing training target")?;
@@ -125,6 +113,19 @@ fn label_value(
             return Ok(serde_json::to_value(agreed)?);
         }
         return Ok(serde_json::to_value(standing)?);
+    } else if let Some(id) = condition {
+        let condition = json!(id);
+        for branch in &receipt.branches {
+            if branch.get("notice") == Some(&condition) {
+                values.insert(
+                    branch["score"]
+                        .as_str()
+                        .context("missing conditional outcome")?
+                        .to_owned(),
+                );
+            }
+        }
+        ensure!(!values.is_empty(), "unknown branch condition");
     } else {
         values.extend(
             receipt
@@ -179,6 +180,37 @@ impl TrainingTrust {
             .collect()
     }
 
+    fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
+        let arguments: BTreeSet<_> = receipt.roles("argument").collect();
+        if receipt.fields.contains_key("original_query") {
+            let query: crate::evaluation::Query = receipt.field("original_query")?;
+            ensure!(
+                query.target == claim && arguments == query.arguments.into_iter().collect(),
+                "origin evidence differs from the recorded query"
+            );
+        }
+        if let Some(transcript) = receipt.fields.get("original_transcript") {
+            ensure!(
+                !arguments.is_empty(),
+                "origin evidence lacks the original arguments"
+            );
+            if let Some(entries) = transcript.get("argument_evidence") {
+                let entries = entries
+                    .as_array()
+                    .context("invalid receipt argument evidence")?;
+                let recorded = entries
+                    .iter()
+                    .map(|entry| Id::deserialize(&entry["argument"]))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                ensure!(
+                    recorded.is_empty() || arguments == recorded,
+                    "origin evidence differs from the recorded assessment"
+                );
+            }
+        }
+        Ok(arguments)
+    }
+
     fn origin(
         &self,
         store: &Archive,
@@ -192,12 +224,22 @@ impl TrainingTrust {
             "unknown example origin"
         );
         let mut signatures = BTreeSet::new();
-        for id in receipt.roles("argument") {
+        let claim = receipt.one("claim")?;
+        let mut pending: Vec<_> = Self::origin_arguments(receipt, claim)?
+            .into_iter()
+            .collect();
+        let mut visited = BTreeSet::new();
+        let mut receipts = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
             let argument = store.read(head, id, "read")?;
             ensure!(
                 argument.kind == Kind::Argument
                     && argument.subject == receipt.subject
                     && argument.scope == receipt.scope
+                    && argument.one("claim")? == claim
                     && argument.field::<String>("origin")? == origin,
                 "requested origin differs from the argument's declared origin"
             );
@@ -207,6 +249,29 @@ impl TrainingTrust {
                 .find(|candidate| bound_signatures.is_none_or(|bound| bound.contains(candidate)))
                 .context("missing bound, admitted data-origin attestation")?;
             signatures.insert(signature);
+            if argument.fields.get("method").and_then(Value::as_str) != Some("delegated") {
+                continue;
+            }
+            let original = argument.one("receipt")?;
+            if !receipts.insert(original) {
+                continue;
+            }
+            let prior = store.read(head, original, "read")?;
+            ensure!(
+                prior.kind == Kind::Assessment
+                    && prior.subject == receipt.subject
+                    && prior.scope == receipt.scope
+                    && prior.one("claim")? == claim,
+                "delegated origin belongs to a different claim"
+            );
+            ensure!(
+                prior
+                    .fields
+                    .get("origin")
+                    .is_none_or(|value| value.as_str() == Some(origin)),
+                "requested origin differs from the signed assessment's declared origin"
+            );
+            pending.extend(Self::origin_arguments(&prior, claim)?);
         }
         ensure!(!signatures.is_empty(), "no attestable argument origin");
         Ok(signatures)
@@ -387,16 +452,27 @@ impl TrainingReview<'_> {
                 horizon: &crate::store::InventoryReader::materialized(store, after),
                 inventory: &trust.inventory,
             };
-            for admitted in admitted_corrections(&evidence, &trust.correction_keys)? {
+            let corrections = admitted_corrections(&evidence, &trust.correction_keys)?;
+            let siblings = condition
+                .filter(|_| !corrections.is_empty())
+                .map(|id| current.sibling_review_edges(receipt_id, id, &trust.inventory))
+                .unwrap_or_default();
+            for admitted in corrections {
                 ensure!(
                     admitted
                         .correction
                         .exposure(&evidence, &ex.features, &features)?
                         == CorrectionImpact::Outside
-                        && admitted
-                            .correction
-                            .exposure(&evidence, &[ex.label], &label)?
-                            == CorrectionImpact::Outside,
+                        && admitted.correction.exposure_where(
+                            &evidence,
+                            &[ex.label],
+                            &label,
+                            |record, edge| !siblings.contains(&(
+                                record,
+                                edge.role.as_str(),
+                                edge.target
+                            ))
+                        )? == CorrectionImpact::Outside,
                     "an admitted input correction requires reassessment of a training dependency"
                 );
             }

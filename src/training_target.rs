@@ -64,7 +64,7 @@ pub struct Reading {
 }
 
 impl TrainingTarget {
-    /// Compare exact decimal values without rescaling upwards or assuming measurement precision.
+    /// Normalize representation for comparison while retaining units, selectors and witness identity.
     pub(crate) fn reduced(mut self) -> Self {
         match &mut self {
             Self::Quantity { ticks, scale, .. } => {
@@ -85,6 +85,7 @@ impl TrainingTarget {
                     *scale -= 1;
                 }
             }
+            Self::Readings { variants } => variants.sort_by(|a, b| a.id.cmp(&b.id)),
             _ => {}
         }
         self
@@ -164,7 +165,7 @@ impl TrainingTarget {
                         && ids.len() == variants.len()
                         && ids == sources
                         && variants.iter().all(|v| !v.id.trim().is_empty()
-                            && !v.text.trim().is_empty()
+                            && (v.text.is_empty() || !v.text.trim().is_empty())
                             && !v.selector.trim().is_empty()),
                     "each reading needs a unique identifier, source and selector"
                 );

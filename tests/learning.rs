@@ -738,7 +738,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
 }
 
 #[test]
-fn typed_labels_compare_exact_values_across_decimal_grids() -> Result<()> {
+fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
     let db = Archive::memory()?;
     let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
     let policy = put(
@@ -749,7 +749,7 @@ fn typed_labels_compare_exact_values_across_decimal_grids() -> Result<()> {
         json!({"keys":{"data-origin":[key(7)],"outcome":[key(8)],"assessor":[key(4)]}}),
         vec![],
     )?;
-    for kind in ["quantity", "interval"] {
+    for kind in ["quantity", "interval", "readings"] {
         let mut fields = json!({"target_type":kind,"unit":"proportion"});
         if kind == "interval" {
             fields["interval_meaning"] = json!("confidence");
@@ -765,7 +765,12 @@ fn typed_labels_compare_exact_values_across_decimal_grids() -> Result<()> {
             vec![link("target-profile", profile)],
         )?;
         let target = |ticks, scale| {
-            if kind == "quantity" {
+            if kind == "readings" {
+                let a = json!({"id":"A","text":if ticks == 9940 || ticks == 993 { "other" } else { "same" }, "selector":"#A"});
+                let b = json!({"id":"B","text":"", "selector":"#B"});
+                let variants = if scale == 3 { [a, b] } else { [b, a] };
+                json!({"kind":kind,"variants":variants})
+            } else if kind == "quantity" {
                 json!({"kind":kind,"unit":"proportion","ticks":ticks,"scale":scale})
             } else {
                 json!({"kind":kind,"unit":"proportion","lower":0,"upper":ticks,"scale":scale,
@@ -773,13 +778,24 @@ fn typed_labels_compare_exact_values_across_decimal_grids() -> Result<()> {
             }
         };
         let report = |value| -> Result<Id> {
+            let mut inputs = vec![link("target-profile", profile)];
+            if kind == "readings" {
+                for witness in ["A", "B"] {
+                    let mut source = link(
+                        "variant-source",
+                        db.blob(witness.as_bytes(), Id::blob(PUBLIC))?,
+                    );
+                    source.qualifier = witness.into();
+                    inputs.push(source);
+                }
+            }
             let outcome = put(
                 &db,
                 Kind::Occurrence,
                 kind,
                 "case",
                 json!({"target":value}),
-                vec![link("target-profile", profile)],
+                inputs,
             )?;
             fixture::sign(&db, outcome, "case", "outcome", 8)?;
             let arg = put(

@@ -1,13 +1,13 @@
 //! A policy admits a profile by content ID. Each signed review explains one criterion.
 use super::{ArgumentEvidence, EvaluationContext, Receipt, Standing, Status};
 use crate::{
-    profile::{Document, Kind},
+    profile::{Document, Kind, Link},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const METHOD: &str = "reviewed-warrant";
 
@@ -82,6 +82,91 @@ fn declared_cases<'a>(profile: &Document) -> Result<BTreeMap<Option<Id>, ReviewC
         _ => anyhow::bail!("invalid or inapplicable warrant profile"),
     }
     Ok(cases)
+}
+
+/// A declared alternative owns its condition and its criterion reviews. Every
+/// other edge of the argument and profile remains a common dependency.
+pub(crate) struct ReviewDependencies {
+    pub(crate) argument: Id,
+    pub(crate) profile: Id,
+    pub(crate) cases: BTreeMap<Id, Vec<Id>>,
+}
+
+impl ReviewDependencies {
+    pub(crate) fn from_argument(
+        argument: Id,
+        doc: &Document,
+        documents: &BTreeMap<Id, Document>,
+    ) -> Option<Self> {
+        if doc.fields.get("method")?.as_str()? != METHOD {
+            return None;
+        }
+        let profile = doc.one("warrant-profile").ok()?;
+        let declaration = documents.get(&profile)?;
+        if declaration.kind != Kind::Profile || declaration.scope != "reviewed-alternatives" {
+            return None;
+        }
+        let mut cases: BTreeMap<_, _> = declaration
+            .roles("alternative")
+            .map(|id| (id, vec![]))
+            .collect();
+        for id in doc.roles("review") {
+            let review = documents.get(&id)?;
+            let condition = review.one("condition").ok()?;
+            cases.get_mut(&condition)?.push(id);
+        }
+        Some(Self {
+            argument,
+            profile,
+            cases,
+        })
+    }
+
+    pub(crate) fn shared_edge(&self, record: Id, edge: &Link) -> bool {
+        !(record == self.argument && edge.role == "review"
+            || record == self.profile && edge.role == "alternative")
+    }
+}
+
+impl Receipt {
+    /// At a selected condition only sibling review edges lose relevance.
+    /// The caller still checks permissions and independently supplied features in full.
+    pub(crate) fn sibling_review_edges(
+        &self,
+        receipt: Id,
+        condition: Id,
+        inventory: &super::ReadInventory,
+    ) -> BTreeSet<(Id, &'static str, Id)> {
+        let mut siblings = BTreeSet::new();
+        let selected = json!(condition);
+        for proof in &self.argument_evidence {
+            let Some(branches) = self.branches.get(proof.branches.clone()) else {
+                continue;
+            };
+            if !branches
+                .iter()
+                .any(|b| b.get("condition") == Some(&selected))
+            {
+                continue;
+            }
+            let Some(reviews) = inventory.documents.get(&proof.argument).and_then(|doc| {
+                ReviewDependencies::from_argument(proof.argument, doc, &inventory.documents)
+            }) else {
+                continue;
+            };
+            for (alternative, records) in reviews.cases {
+                if alternative == condition {
+                    continue;
+                }
+                siblings.insert((reviews.profile, "alternative", alternative));
+                for review in records {
+                    siblings.insert((reviews.argument, "review", review));
+                    siblings.insert((receipt, "source-witness", review));
+                }
+            }
+        }
+        siblings
+    }
 }
 
 struct ReviewCriteria {
@@ -207,6 +292,7 @@ impl EvaluationContext<'_, '_> {
         argument: &Document,
         proof: &mut ArgumentEvidence,
         out: &mut Receipt,
+        pending_cases: &BTreeSet<Id>,
     ) -> Result<Vec<Standing>> {
         let argument_id = proof.argument;
         let profile_id = argument.one("warrant-profile")?;
@@ -263,7 +349,11 @@ impl EvaluationContext<'_, '_> {
         );
         let mut outcomes = Vec::with_capacity(cases.len());
         for (condition, case) in cases {
-            let result = criteria.evaluate_case(condition, &case, self, proof, out);
+            let result = if condition.is_some_and(|id| pending_cases.contains(&id)) {
+                Standing::Unresolved
+            } else {
+                criteria.evaluate_case(condition, &case, self, proof, out)
+            };
             if let Some(id) = condition {
                 out.branches
                     .push(json!({"condition": id, "result": result}));

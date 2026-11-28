@@ -25,25 +25,67 @@ pub enum WarrantBasis {
 
 use WarrantBasis::{Attested, Computed, Delegated, Reviewed};
 
-const METHODS: &[(&str, WarrantBasis)] = &[
-    ("simultaneous-bounds", Computed),
-    ("certified-hull", Attested),
-    ("signed-tests", Attested),
-    (super::reviewed_warrant::METHOD, Reviewed),
-    ("typed-outcome", Attested),
-    ("delegated", Delegated),
-    ("recorded-difference", Computed),
-    ("least-zero", Computed),
-    ("domain-inclusion", Computed),
-    ("source-independence", Computed),
-    ("sample-description", Computed),
-    ("survey-identification", Computed),
-    ("unit-grid-map", Computed),
+// Only operands consumed by this warrant can be matched against a claim binding.
+const METHODS: &[(&str, WarrantBasis, &[&str])] = &[
+    (
+        "simultaneous-bounds",
+        Computed,
+        &[
+            "plan",
+            "release",
+            "calibration",
+            "guarantee",
+            "reading",
+            "stability",
+        ],
+    ),
+    ("certified-hull", Attested, &["projection"]),
+    ("signed-tests", Attested, &["test"]),
+    (
+        super::reviewed_warrant::METHOD,
+        Reviewed,
+        &["warrant-profile", "review"],
+    ),
+    ("typed-outcome", Attested, &["outcome"]),
+    ("delegated", Delegated, &["receipt"]),
+    ("recorded-difference", Computed, &["reading"]),
+    ("least-zero", Computed, &["proof"]),
+    ("domain-inclusion", Computed, &["restricted"]),
+    ("source-independence", Computed, &["transcription"]),
+    ("sample-description", Computed, &["response"]),
+    (
+        "survey-identification",
+        Computed,
+        &["response", "comparison"],
+    ),
+    (
+        "unit-grid-map",
+        Computed,
+        &["source-profile", "target-profile", "trace"],
+    ),
 ];
+
+pub(super) fn check_claim_operands(
+    method: &str,
+    claim: &Document,
+    argument: &Document,
+) -> Result<()> {
+    if let Some(&(_, _, roles)) = METHODS.iter().find(|(name, _, _)| *name == method) {
+        for &role in roles {
+            if claim.roles(role).next().is_some() {
+                ensure!(
+                    claim.roles(role).collect::<BTreeSet<_>>() == argument.roles(role).collect(),
+                    "argument {role} differs from the claim"
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 #[cfg(feature = "cli")]
 pub(crate) fn argument_methods() -> impl Iterator<Item = &'static str> {
-    METHODS.iter().map(|&(method, _)| method)
+    METHODS.iter().map(|&(method, _, _)| method)
 }
 
 /// Read the citing record at the pinned head to recover the exact edge and its locator.
@@ -107,8 +149,8 @@ impl ArgumentEvidence {
         let method = document.and_then(|d| d.fields.get("method")?.as_str());
         let basis = METHODS
             .iter()
-            .find(|(name, _)| Some(*name) == method)
-            .map(|&(_, basis)| basis);
+            .find(|(name, _, _)| Some(*name) == method)
+            .map(|&(_, basis, _)| basis);
         Self {
             argument,
             method: method.map(str::to_owned),
@@ -361,21 +403,41 @@ impl Receipt {
 
     /// Use only outcomes attributed to admitted arguments. Older delegations can have
     /// a supported verdict without the values it summarized, even beside a valid value.
-    pub(crate) fn training_targets(&self) -> Result<Option<BTreeSet<TrainingTarget>>> {
+    pub(crate) fn training_targets(
+        &self,
+        condition: Option<Id>,
+    ) -> Result<Option<BTreeSet<TrainingTarget>>> {
         let mut targets = BTreeSet::new();
-        for arg in self.argument_evidence.iter().filter(|arg| {
-            matches!(arg.result, Some(Standing::Supported | Standing::Contested))
-                && matches!(arg.method.as_deref(), Some("typed-outcome" | "delegated"))
-        }) {
+        let selected = condition.map(|id| serde_json::json!(id));
+        for arg in self
+            .argument_evidence
+            .iter()
+            .filter(|arg| matches!(arg.method.as_deref(), Some("typed-outcome" | "delegated")))
+        {
             let branches = self
                 .branches
                 .get(arg.branches.clone())
                 .context("invalid argument branch range")?;
+            let mut standing = arg.result;
+            if let Some(id) = &selected
+                && let Some(branch) = branches.iter().find(|b| b.get("condition") == Some(id))
+            {
+                standing = Some(
+                    arg.branch_warrant(branch)?
+                        .context(
+                            "receipt lacks case attribution; reassess before selecting a target",
+                        )?
+                        .result,
+                );
+            }
+            if !matches!(standing, Some(Standing::Supported | Standing::Contested)) {
+                continue;
+            }
             let mut values = branches
                 .iter()
                 .filter_map(|branch| branch.get("training_target"))
                 .peekable();
-            if values.peek().is_none() && arg.result == Some(Standing::Supported) {
+            if values.peek().is_none() && standing == Some(Standing::Supported) {
                 return Ok(None);
             }
             for value in values {
@@ -471,7 +533,7 @@ impl EvaluationContext<'_, '_> {
             transcript.horizon_complete,
             "incomplete typed outcome receipt"
         );
-        let Some(mut missing) = transcript.training_targets()? else {
+        let Some(mut missing) = transcript.training_targets(None)? else {
             return Ok(None);
         };
         let profile_id = claim.one("target-profile")?;
