@@ -665,8 +665,20 @@ fn paged_assessment_preserves_receipt_ids_across_record_and_byte_limits() -> Res
         query.byte_limit = bytes;
         let transcript = assess(&archive, &head, &query)?;
         {
-            let expected = deposit_receipt(&archive, &head, &query, &transcript)?;
-            let (id, actual) = archive.assess_and_deposit(head.id()?, &query)?;
+            let expected = deposit_receipt(&archive, &head, &query, &transcript);
+            let paged = archive.assess_and_deposit(head.id()?, &query);
+            if bytes < default_byte_limit() {
+                assert!(
+                    expected
+                        .unwrap_err()
+                        .to_string()
+                        .contains("budget exhausted")
+                );
+                assert!(paged.unwrap_err().to_string().contains("budget exhausted"));
+                continue;
+            }
+            let expected = expected?;
+            let (id, actual) = paged?;
             assert_eq!(
                 serde_json::to_value(actual)?,
                 serde_json::to_value(&transcript)?
@@ -675,6 +687,71 @@ fn paged_assessment_preserves_receipt_ids_across_record_and_byte_limits() -> Res
             assert!(archive.replay_local_assessment(id)?.matches);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers() -> Result<()> {
+    let sender = Archive::memory()?;
+    let trial = fixture::seed(&sender)?;
+    let evidence = sender.head(trial.s0)?;
+    let published = sender.head(trial.published)?;
+    let recorded = sender.read(&published, trial.receipts[2], "read")?;
+    let roots: Vec<_> = recorded
+        .inputs
+        .iter()
+        .filter(|edge| edge.role != "snapshot")
+        .map(|edge| edge.target)
+        .collect();
+    let graph = sender.explain(&evidence, &roots, "read", 1000, 48);
+    assert!(graph.frontier.is_empty());
+    let record_bytes = |ids: &std::collections::BTreeSet<Id>| -> Result<usize> {
+        ids.iter()
+            .filter(|id| id.is_record())
+            .try_fold(0, |sum, &id| {
+                Ok(sum + sender.resolve(&evidence, id, "read")?.len())
+            })
+    };
+    // Every source in this original fixture uses the same public descriptor.
+    let scan = record_bytes(&evidence.objects)?;
+    let permissions = record_bytes(&graph.visited)? + PUBLIC.len();
+    let exact = scan + permissions;
+    let mut receiver = Archive::memory()?;
+    receiver.import(&sender.export(&published, "read")?)?;
+    let mut receipts = std::collections::BTreeSet::new();
+    for peer in [&sender, &receiver] {
+        let evidence = peer.head(trial.s0)?;
+        let mut query = trial.queries[2].clone();
+        for limit in [scan, exact - 1, exact] {
+            query.byte_limit = limit;
+            let result = assess(peer, &evidence, &query)?;
+            assert!(result.horizon_complete);
+            let before = peer.snapshot_id("budget control", Default::default())?;
+            let paged = peer.assess_and_deposit(trial.s0, &query);
+            let split = deposit_receipt(peer, &evidence, &query, &result);
+            if limit < exact {
+                assert!(paged.unwrap_err().to_string().contains("budget exhausted"));
+                assert!(split.unwrap_err().to_string().contains("budget exhausted"));
+                assert_eq!(
+                    peer.snapshot_id("budget control", Default::default())?,
+                    before
+                );
+            } else {
+                let id = paged?.0;
+                assert_eq!(split?, id);
+                receipts.insert(id);
+                let issued = peer.snapshot("at the limit", [trial.s0].into())?;
+                assert!(peer.replay_assessment(&issued, id)?.matches);
+                assert!(
+                    peer.label(&issued, id, "synthetic", None, None)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("budget exhausted")
+                );
+            }
+        }
+    }
+    assert_eq!(receipts.len(), 1);
     Ok(())
 }
 

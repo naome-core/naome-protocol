@@ -1,5 +1,5 @@
 //! Rights of scientific values derived from a pinned evidence graph.
-use super::{Closure, InventoryReader, ObjectAvailability};
+use super::{ByteBudget, Closure, InventoryReader, ObjectAvailability};
 use crate::{
     profile::{
         Access, Document, Kind, PUBLIC, READ_ONLY, TrainingAccess, allows, supported_profile,
@@ -10,9 +10,9 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 
 impl InventoryReader<'_> {
-    pub(crate) fn derived_access(&self, sources: &[Id]) -> Result<Vec<u8>> {
+    pub(crate) fn derived_access(&self, sources: &[Id], bytes: &mut ByteBudget) -> Result<Vec<u8>> {
         let mut access = Access::derived();
-        let closure = self.collect_source_grants(sources, &mut access, |_, _| false);
+        let closure = self.collect_source_grants(sources, &mut access, bytes, |_, _| false)?;
         if !closure.frontier.is_empty() {
             // A signed classification can stand in for an absent record during
             // notice discovery. It conveys no values or training rights from it.
@@ -24,13 +24,13 @@ impl InventoryReader<'_> {
             access.restrict_to(READ_ONLY)?;
             if !missing_records
                 || !self
-                    .collect_source_grants(sources, &mut access, |_, record| {
+                    .collect_source_grants(sources, &mut access, bytes, |_, record| {
                         record
                             .edges
                             .first()
                             .is_some_and(|edge| closure.frontier.contains_key(&edge.target))
                             && crate::evaluation::notice_coverage::is_classification(record)
-                    })
+                    })?
                     .frontier
                     .is_empty()
             {
@@ -44,14 +44,16 @@ impl InventoryReader<'_> {
         &self,
         sources: &[Id],
         access: &mut Access,
+        budget: &mut ByteBudget,
         value_only: impl Fn(Id, &Record) -> bool,
-    ) -> Closure {
+    ) -> Result<Closure> {
         let mut checked = BTreeSet::new();
         self.archive
-            .dependency_closure(sources, 100_000, 48, value_only, |id| {
+            .walk_dependencies(sources, 100_000, 48, value_only, |id| {
                 // A head-specific point disclosure cannot confer transferable rights.
                 let acl = self.read_access(id, false)?;
                 if checked.insert(acl) {
+                    budget.charge(self.archive.size(acl)?)?;
                     let (bytes, parent) = self
                         .archive
                         .raw(acl)?
@@ -63,6 +65,7 @@ impl InventoryReader<'_> {
                     access.restrict_to(&bytes)?;
                 }
                 if id.is_record() {
+                    budget.charge(self.archive.size(id)?)?;
                     Ok(self
                         .archive
                         .raw(id)?
@@ -75,8 +78,39 @@ impl InventoryReader<'_> {
             })
     }
 
-    pub(crate) fn deposit_derived(&self, doc: &Document, sources: &[Id]) -> Result<Id> {
-        let bytes = self.derived_access(sources)?;
+    pub(crate) fn projection_grant(
+        &self,
+        receipt: Id,
+        requested: Id,
+        budget: &mut ByteBudget,
+    ) -> Result<Vec<u8>> {
+        let policy = if requested == Id::blob(READ_ONLY) {
+            READ_ONLY.to_vec()
+        } else if requested == Id::blob(PUBLIC) {
+            PUBLIC.to_vec()
+        } else {
+            ensure!(
+                !requested.is_record() && self.read_access(requested, false)? == Id::blob(PUBLIC),
+                "expected an admitted public access descriptor"
+            );
+            budget.charge(self.archive.size(requested)?)?;
+            self.archive
+                .raw(requested)?
+                .context("unavailable projection access descriptor")?
+                .0
+        };
+        let sources = self.derived_access(&[receipt], budget)?;
+        Access::check_projection(&policy, &sources)?;
+        Ok(policy)
+    }
+
+    pub(crate) fn deposit_derived(
+        &self,
+        doc: &Document,
+        sources: &[Id],
+        budget: &mut ByteBudget,
+    ) -> Result<Id> {
+        let bytes = self.derived_access(sources, budget)?;
         let (acl, state) = self.archive.store_blob(&bytes, Id::blob(PUBLIC))?;
         ensure!(
             state == ObjectAvailability::Available,
@@ -118,7 +152,10 @@ impl AccessUse<'_> {
         {
             let sources = record.inputs().collect::<Vec<_>>();
             ensure!(
-                self.permits(&inventory()?.derived_access(&sources)?),
+                self.permits(&inventory()?.derived_access(
+                    &sources,
+                    &mut ByteBudget::new(crate::evaluation::default_byte_limit())
+                )?),
                 "use withheld"
             );
         }

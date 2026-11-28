@@ -1,10 +1,10 @@
 use super::{
-    Query, ReadInventory, Receipt, Standing, assess_with_inventory, check_receipt_budget,
-    receipt_document,
+    Assessment, Query, ReadInventory, Receipt, Standing, assess_with_inventory,
+    check_receipt_budget, receipt_document,
 };
 use crate::{
     profile::{Document, Kind, PUBLIC},
-    store::{Archive, InventoryReader, Snapshot},
+    store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -36,13 +36,14 @@ pub struct Reassessment {
 
 pub(crate) struct RebuiltReceipt {
     pub(crate) receipt: Receipt,
+    pub(crate) bytes_left: ByteBudget,
     identity: Id,
-    historical_public_identity: Option<Id>,
+    historical_public_identity: Id,
 }
 
 impl RebuiltReceipt {
     pub(crate) fn matches(&self, id: Id) -> bool {
-        self.identity == id || self.historical_public_identity == Some(id)
+        self.identity == id || self.historical_public_identity == id
     }
 }
 
@@ -53,12 +54,17 @@ pub(crate) fn rebuild_receipt(
     query: &Query,
     recorded: &Document,
     inventory: &mut ReadInventory,
+    audit_public_id: Option<Id>,
 ) -> Result<RebuiltReceipt> {
     ensure!(
         historical.id()? == pinned_head,
         "receipt horizon differs from the pinned head"
     );
-    let receipt = assess_with_inventory(store, historical, query, inventory)?.receipt;
+    let Assessment {
+        receipt,
+        mut bytes_left,
+        ..
+    } = assess_with_inventory(store, historical, query, inventory)?;
     let predecessor = recorded
         .roles("reassessed-from")
         .next()
@@ -73,19 +79,24 @@ pub(crate) fn rebuild_receipt(
     }
     let view = InventoryReader::materialized(store, historical);
     let document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
-    let acl = view.derived_access(&super::receipt_sources(&document))?;
-    let mut expected = document.encode(Id::blob(&acl))?;
-    let identity = Id::record(&expected.encode());
-    // Earlier writers encoded the same transcript with the public descriptor.
-    // Reconstruct those exact bytes for historical replay. Uses of the stored
-    // record are still checked against its source grants.
-    let public = Id::blob(PUBLIC);
-    let historical_public_identity = (expected.access != public).then(|| {
-        expected.access = public;
-        Id::record(&expected.encode())
-    });
+    // The earlier public writer needs only the replayed content for an identity
+    // audit. Issuing a derivative always checks the source grants within budget.
+    let mut expected = document.encode(Id::blob(PUBLIC))?;
+    let historical_public_identity = Id::record(&expected.encode());
+    let identity = if audit_public_id == Some(historical_public_identity) {
+        historical_public_identity
+    } else {
+        let acl = view.derived_access(&super::receipt_sources(&document), &mut bytes_left)?;
+        if acl == PUBLIC {
+            historical_public_identity
+        } else {
+            expected.access = Id::blob(&acl);
+            Id::record(&expected.encode())
+        }
+    };
     Ok(RebuiltReceipt {
         receipt,
+        bytes_left,
         identity,
         historical_public_identity,
     })
@@ -105,6 +116,33 @@ fn assessment_document(document: Document) -> Result<Document> {
 }
 
 impl Archive {
+    /// Rebuild a source receipt in the selected custody view before issuing a derivative.
+    pub(crate) fn verified_receipt(
+        &self,
+        view: &Snapshot,
+        id: Id,
+    ) -> Result<(Document, Snapshot, RebuiltReceipt)> {
+        let recorded = saved_assessment(self, view, id)?;
+        let query: Query = recorded.field("original_query")?;
+        check_receipt_budget(&query)?;
+        let head = recorded.one("snapshot")?;
+        let historical = self.receipt_horizon(view, head)?;
+        let rebuilt = rebuild_receipt(
+            self,
+            &historical,
+            head,
+            &query,
+            &recorded,
+            &mut ReadInventory::default(),
+            None,
+        )?;
+        ensure!(
+            rebuilt.matches(id),
+            "receipt fields or dependencies do not replay; reassessment required"
+        );
+        Ok((recorded, historical, rebuilt))
+    }
+
     /// Re-run the recorded evaluator with its saved limits on the original evidence horizon.
     pub fn replay_assessment(&self, view: &Snapshot, id: Id) -> Result<ReceiptReplay> {
         self.replay_receipt(Some(InventoryReader::materialized(self, view)), id)
@@ -149,6 +187,7 @@ impl Archive {
                 &query,
                 &recorded,
                 &mut ReadInventory::default(),
+                Some(id),
             )?;
             Ok(ReceiptReplay {
                 id,
@@ -181,8 +220,13 @@ impl Archive {
             }
         }
         query.current_at = current_at.or(query.current_at);
-        let receipt = super::assess_in(self, &view, &query, &mut ReadInventory::default())?.receipt;
-        let id = super::deposit_receipt_in(self, &view, &query, &receipt, Some(previous))?;
+        let Assessment {
+            receipt,
+            mut bytes_left,
+            ..
+        } = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
+        let id =
+            super::deposit_receipt_in(&view, &query, &receipt, Some(previous), &mut bytes_left)?;
         let result = Reassessment {
             previous,
             previous_head: recorded.one("snapshot")?,

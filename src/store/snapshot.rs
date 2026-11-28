@@ -175,9 +175,28 @@ impl std::fmt::Display for InventoryBudgetExceeded {
 
 impl std::error::Error for InventoryBudgetExceeded {}
 
+/// Logical record and access-descriptor bytes available to this operation.
+#[derive(Default)]
+pub(crate) struct ByteBudget(usize);
+
+impl ByteBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self(limit)
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.0
+    }
+
+    pub(crate) fn charge(&mut self, size: usize) -> Result<()> {
+        self.0 = self.0.checked_sub(size).context(InventoryBudgetExceeded)?;
+        Ok(())
+    }
+}
+
 /// Payload bytes and checked policy/profile data for one stable inventory read view.
 pub(crate) struct InventoryReadBudget {
-    remaining: usize,
+    bytes: ByteBudget,
     read_policies: BTreeMap<Id, bool>,
     profiles: BTreeMap<Id, Vec<u8>>,
 }
@@ -185,18 +204,10 @@ pub(crate) struct InventoryReadBudget {
 impl InventoryReadBudget {
     pub(crate) fn new(bytes: usize) -> Self {
         Self {
-            remaining: bytes,
+            bytes: ByteBudget::new(bytes),
             read_policies: BTreeMap::new(),
             profiles: BTreeMap::new(),
         }
-    }
-
-    fn charge(&mut self, size: usize) -> Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(size)
-            .context(InventoryBudgetExceeded)?;
-        Ok(())
     }
 }
 
@@ -401,7 +412,7 @@ impl<'a> InventoryReader<'a> {
                 return Ok(profile.clone());
             }
             self.readable_bounded(key, budget)?;
-            budget.charge(self.archive.size(key)?)?;
+            budget.bytes.charge(self.archive.size(key)?)?;
             let (bytes, _) = self
                 .archive
                 .raw_catalog_bytes(key)?
@@ -418,7 +429,7 @@ impl<'a> InventoryReader<'a> {
         let permitted = if let Some(&permitted) = budget.read_policies.get(&access) {
             permitted
         } else {
-            budget.charge(self.archive.size(access)?)?;
+            budget.bytes.charge(self.archive.size(access)?)?;
             let permitted = self
                 .archive
                 .check_access(access, |policy| allows(policy, "read"))

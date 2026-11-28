@@ -42,7 +42,7 @@ fn check_only(predicate: &str) -> bool {
 
 use crate::{
     profile::{Document, Kind, RESEARCH_POLICY, link},
-    store::{Archive, InventoryReader, Snapshot},
+    store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -627,6 +627,7 @@ pub fn assess(store: &Archive, s: &Snapshot, q: &Query) -> Result<Receipt> {
 pub(crate) struct Assessment {
     pub(crate) receipt: Receipt,
     pub(crate) withdrawals: WithdrawalChecks,
+    bytes_left: ByteBudget,
 }
 
 pub(crate) fn assess_with_inventory(
@@ -649,7 +650,10 @@ fn assess_in(
     q: &Query,
     inventory: &mut ReadInventory,
 ) -> Result<Assessment> {
-    let mut assessment = Assessment::default();
+    let mut assessment = Assessment {
+        bytes_left: ByteBudget::new(q.byte_limit),
+        ..Assessment::default()
+    };
     let out = &mut assessment.receipt;
     let withdrawals = &mut assessment.withdrawals;
     let target = horizon.read(q.target);
@@ -683,7 +687,14 @@ fn assess_in(
         };
         out.dependencies.extend([q.target, q.policy]);
         let coverage = notice_coverage::CoverageAuthority::from_policy(&policy)?;
-        inventory.search(store, horizon, q, out, coverage.as_ref())?;
+        inventory.search(
+            store,
+            horizon,
+            q,
+            out,
+            &mut assessment.bytes_left,
+            coverage.as_ref(),
+        )?;
         for &id in &q.previous_receipts {
             let prior = horizon.read(id)?;
             ensure!(
@@ -956,41 +967,49 @@ impl Archive {
             rusqlite::TransactionBehavior::Immediate,
         )?;
         let horizon = self.inventory_reader(head)?;
-        let receipt = assess_in(self, &horizon, query, &mut ReadInventory::default())?.receipt;
-        let id = deposit_receipt_in(self, &horizon, query, &receipt, None)?;
+        let Assessment {
+            receipt,
+            mut bytes_left,
+            ..
+        } = assess_in(self, &horizon, query, &mut ReadInventory::default())?;
+        let id = deposit_receipt_in(&horizon, query, &receipt, None, &mut bytes_left)?;
         transaction.commit()?;
         Ok((id, receipt))
     }
 }
 
 pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) -> Result<Id> {
-    deposit_receipt_in(store, &InventoryReader::materialized(store, s), q, r, None)
-}
-
-fn deposit_receipt_in(
-    store: &Archive,
-    horizon: &InventoryReader<'_>,
-    q: &Query,
-    r: &Receipt,
-    predecessor: Option<Id>,
-) -> Result<Id> {
     check_receipt_budget(q)?;
-    // Reassessment already owns the transaction for its predecessor and successor.
-    let transaction = if store.db.is_autocommit() {
-        Some(rusqlite::Transaction::new_unchecked(
-            &store.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?)
-    } else {
-        None
-    };
-    let snapshot_id = horizon.deposit_manifest()?;
-    let document = receipt_document(horizon, snapshot_id, q, r, predecessor)?;
-    let id = horizon.deposit_derived(&document, &receipt_sources(&document))?;
+    let transaction = store
+        .db
+        .is_autocommit()
+        .then(|| {
+            rusqlite::Transaction::new_unchecked(
+                &store.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+        })
+        .transpose()?;
+    let horizon = InventoryReader::materialized(store, s);
+    // A transcript supplied through the split API carries no trusted byte meter.
+    let mut assessment = assess_in(store, &horizon, q, &mut ReadInventory::default())?;
+    let id = deposit_receipt_in(&horizon, q, r, None, &mut assessment.bytes_left)?;
     if let Some(transaction) = transaction {
         transaction.commit()?;
     }
     Ok(id)
+}
+
+fn deposit_receipt_in(
+    horizon: &InventoryReader<'_>,
+    q: &Query,
+    r: &Receipt,
+    predecessor: Option<Id>,
+    bytes_left: &mut ByteBudget,
+) -> Result<Id> {
+    let snapshot_id = horizon.deposit_manifest()?;
+    let document = receipt_document(horizon, snapshot_id, q, r, predecessor)?;
+    horizon.deposit_derived(&document, &receipt_sources(&document), bytes_left)
 }
 // The enclosing snapshot is created as a public commitment and is outside its own inventory.
 fn receipt_sources(document: &Document) -> Vec<Id> {

@@ -368,6 +368,34 @@ impl Access {
         Ok(())
     }
 
+    pub(crate) fn check_projection(requested: &[u8], sources: &[u8]) -> Result<()> {
+        let grant: Self = serde_json::from_slice(requested)?;
+        ensure!(
+            grant
+                .purposes
+                .iter()
+                .all(|p| matches!(p.as_str(), "read" | "train")),
+            "unsupported projection purpose"
+        );
+        if let Some(rule) = &grant.training {
+            ensure!(
+                !rule.project.trim().is_empty()
+                    && rule.not_before < rule.expires
+                    && grant.purposes.iter().any(|p| p == "train"),
+                "invalid projection training grant"
+            );
+        }
+        let mut effective = Self::derived();
+        effective.restrict_to(requested)?;
+        let requested_rights = effective.bytes()?;
+        effective.restrict_to(sources)?;
+        ensure!(
+            effective.bytes()? == requested_rights,
+            "projection grant exceeds source permissions"
+        );
+        Ok(())
+    }
+
     pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
         // Match the sorted keys of the bootstrap grants and the research JSON grammar.
         Ok(serde_json::to_vec(&serde_json::to_value(self)?)?)

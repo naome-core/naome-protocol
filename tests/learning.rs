@@ -76,6 +76,41 @@ fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
 }
 
 #[test]
+fn issuing_a_label_replays_the_original_evidence_on_each_peer() -> Result<()> {
+    let sender = Archive::memory()?;
+    let trial = fixture::seed(&sender)?;
+    let original = sender.head(trial.s0)?;
+    let mut query = trial.queries[2].clone();
+    let source = sender.blob(b"archived measurement log", Id::blob(PUBLIC))?;
+    let mut argument = sender.read(&original, query.arguments[0], "read")?;
+    argument.inputs.push(link("evidence", source));
+    let id = sender.document(&argument, Id::blob(PUBLIC))?;
+    fixture::sign(&sender, id, &argument.scope, "data-origin", 7)?;
+    query.arguments = vec![id];
+    let measured = sender.snapshot_id("measured", [trial.s0].into())?;
+    let (receipt, _) = sender.assess_and_deposit(measured, &query)?;
+    let publication = sender.snapshot("issued", [measured].into())?;
+    let mut receiver = Archive::memory()?;
+    let head = receiver.import(&sender.export(&publication, "read")?)?;
+    let mut labels = BTreeSet::new();
+    for peer in [&sender, &receiver] {
+        let view = peer.head(head)?;
+        assert!(peer.replay_assessment(&view, receipt)?.matches);
+        labels.insert(peer.label(&view, receipt, "synthetic", None, None)?);
+        peer.withdraw(source)?;
+        assert!(!peer.replay_assessment(&view, receipt)?.matches);
+        let before = peer.snapshot_id("after withdrawal", [head].into())?;
+        let error = peer
+            .label(&view, receipt, "synthetic", None, None)
+            .unwrap_err();
+        assert!(error.to_string().contains("do not replay"));
+        assert_eq!(peer.snapshot_id("after withdrawal", [head].into())?, before);
+    }
+    assert_eq!(labels.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn only_the_current_evaluator_can_replay_reassess_or_label_receipts() -> Result<()> {
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;
@@ -113,7 +148,7 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
             ..query.clone()
         },
         Query {
-            byte_limit: record_bytes,
+            byte_limit: 2 * record_bytes,
             ..query.clone()
         },
     ];
@@ -139,6 +174,16 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
         .into_iter()
         .map(|id| archive.label(&assessed, id, "synthetic", None, None))
         .collect::<Result<Vec<_>>>()?;
+    // The original cut has room for both the scan and grant reads. The later
+    // review must still pay for the new evidence even with a warm replay cache.
+    put(
+        &archive,
+        Kind::Occurrence,
+        "later evidence",
+        "test",
+        json!({"text": "x".repeat(2 * record_bytes)}),
+        vec![],
+    )?;
     let labeled = archive.snapshot("labeled", [assessed.id()?].into())?;
     let mut request = TrainingRequest {
         feature_cutoff: case.feature_cutoff,

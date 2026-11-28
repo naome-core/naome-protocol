@@ -1,7 +1,7 @@
 use crate::{
-    evaluation::{Query, Receipt, assess, default_byte_limit},
-    profile::{Document, Kind, PROFILE, PUBLIC, RESEARCH_POLICY, attest, link},
-    store::{Archive, Bundle, Snapshot},
+    evaluation::{Query, default_byte_limit},
+    profile::{Document, Kind, PROFILE, PUBLIC, READ_ONLY, RESEARCH_POLICY, attest, link},
+    store::{Archive, Bundle, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -24,30 +24,41 @@ impl Archive {
         receipt: Id,
         key: &ed25519_dalek::SigningKey,
     ) -> Result<Projection> {
-        let transaction = self.db.unchecked_transaction()?;
-        let r = self.read(s, receipt, "read")?;
-        ensure!(r.kind == Kind::Assessment, "expected assessment");
-        crate::evaluation::require_evaluator(&r.field::<String>("evaluator")?)?;
-        let original: Query = r.field("original_query")?;
-        let horizon = self.receipt_horizon(s, r.one("snapshot")?)?;
+        self.project_hull_with_access(s, receipt, key, Id::blob(READ_ONLY))
+    }
 
-        let verified: Receipt = assess(self, &horizon, &original)?;
+    /// Sign a disclosure with the specified access descriptor on every scientific record.
+    pub fn project_hull_with_access(
+        &self,
+        s: &Snapshot,
+        receipt: Id,
+        key: &ed25519_dalek::SigningKey,
+        access: Id,
+    ) -> Result<Projection> {
+        let transaction = self.db.unchecked_transaction()?;
+        let (r, horizon, mut replay) = self.verified_receipt(s, receipt)?;
+        let verified = replay.receipt;
         ensure!(
-            Some(&serde_json::to_value(&verified)?) == r.fields.get("original_transcript")
-                && verified.horizon_complete
-                && verified.branches.len() == 1,
+            verified.horizon_complete && verified.branches.len() == 1,
             "projection needs one reproducible, complete measurement branch"
         );
+        let grant = InventoryReader::materialized(self, s).projection_grant(
+            receipt,
+            access,
+            &mut replay.bytes_left,
+        )?;
+        let original: Query = r.field("original_query")?;
         let hull: [i64; 2] = serde_json::from_value(verified.branches[0]["hull"].clone())?;
         let c = self.read(&horizon, original.target, "read")?;
         let threshold: i64 = c.field("threshold")?;
         let band: [i64; 2] = c.field("band")?;
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
+        let disclosure_access = archive.blob(&grant, public)?;
         let doc = |kind, fields, edges| {
             archive.document(
                 &Document::new(kind, &c.subject, &c.scope, fields, edges)?,
-                public,
+                disclosure_access,
             )
         };
         let projection = doc(
@@ -57,7 +68,7 @@ impl Archive {
         )?;
         archive.document(
             &attest(projection, &c.scope, "projection", RESEARCH_POLICY, key)?,
-            public,
+            disclosure_access,
         )?;
         let signer = hex::encode(key.verifying_key().to_bytes());
         let policy = archive.document(
@@ -71,7 +82,7 @@ impl Archive {
                 }),
                 vec![],
             )?,
-            public,
+            disclosure_access,
         )?;
         let mut queries = vec![];
         for predicate in ["score-above", "score-within", "above", "within"] {

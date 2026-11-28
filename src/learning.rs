@@ -413,6 +413,7 @@ impl TrainingReview<'_> {
             &original,
             &receipt,
             inventory,
+            None,
         )?;
         ensure!(
             rebuilt.matches(receipt_id),
@@ -470,6 +471,7 @@ impl TrainingReview<'_> {
             let Assessment {
                 receipt: current,
                 withdrawals,
+                ..
             } = assess_with_inventory(store, after, &original, &mut trust.inventory)?;
             ensure!(
                 current.horizon_complete
@@ -561,18 +563,11 @@ impl Archive {
                 )
             })
             .transpose()?;
-        let d = self.read(s, receipt, "read")?;
-        ensure!(d.kind == Kind::Assessment, "expected assessment");
-        crate::evaluation::require_evaluator(&d.field::<String>("evaluator")?)?;
+        let (d, _, mut verified) = self.verified_receipt(s, receipt)?;
         let trust = TrainingTrust::load(self, s, d.one("policy")?, false)?;
         let origins = trust.origin(self, s, &d, origin, None)?;
         let predicate: String = d.field("predicate")?;
-        let value = label_value(
-            &d.field("original_transcript")?,
-            &predicate,
-            check,
-            condition,
-        )?;
+        let value = label_value(&verified.receipt, &predicate, check, condition)?;
         let predicate = check.map(str::to_owned).unwrap_or(predicate);
         let sources = reading_sources(&value)?;
         let mut fields = json!({"value":value,"origin":origin,"predicate":predicate});
@@ -595,8 +590,11 @@ impl Archive {
         }
         let sources = links.iter().map(|link| link.target).collect::<Vec<_>>();
         let label = Document::new(Kind::Label, &d.subject, &d.scope, fields, links)?;
-        let id = crate::store::InventoryReader::materialized(self, s)
-            .deposit_derived(&label, &sources)?;
+        let id = crate::store::InventoryReader::materialized(self, s).deposit_derived(
+            &label,
+            &sources,
+            &mut verified.bytes_left,
+        )?;
         if let Some(tx) = tx {
             tx.commit()?;
         }

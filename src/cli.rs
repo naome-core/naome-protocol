@@ -181,7 +181,7 @@ pub enum ArchiveCommand {
     },
     /// Save an assessment receipt with checked query limits.
     ///
-    /// The query accepts a step budget up to 100,000 and a notice-scan byte limit up to 64 MiB.
+    /// The query accepts a step budget up to 100,000 and a combined notice-scan and source-permission byte limit up to 64 MiB.
     /// The evaluator applies that step budget to notice discovery and to each argument separately.
     Assess {
         head: Id,
@@ -248,6 +248,9 @@ pub enum ArchiveCommand {
         receipt: Id,
         key: PathBuf,
         output: PathBuf,
+        /// Access descriptor signed into the disclosure. Defaults to read only.
+        #[arg(long)]
+        access: Option<Id>,
     },
     /// Trace a correction through labels, manifests and descendants.
     Impact {
@@ -803,9 +806,15 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             receipt,
             key,
             output: path,
+            access,
         } => {
             let db = open()?;
-            let disclosure = db.project_hull(&db.head(head)?, receipt, &signing_key(&key)?)?;
+            let disclosure = db.project_hull_with_access(
+                &db.head(head)?,
+                receipt,
+                &signing_key(&key)?,
+                access.unwrap_or_else(|| Id::blob(profile::READ_ONLY)),
+            )?;
             output_json(&path, &disclosure.packet)?;
             print(
                 json!({"head":disclosure.packet.head,"queries":disclosure.queries,"private_mapping":disclosure.private_mapping}),

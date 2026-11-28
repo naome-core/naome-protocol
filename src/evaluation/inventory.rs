@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     profile::{Document, Kind, RESEARCH_POLICY, verify_attestation},
-    store::{Archive, InventoryReader, Snapshot},
+    store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -162,12 +162,14 @@ impl ReadInventory {
         horizon: &InventoryReader<'_>,
         query: &Query,
         out: &mut Receipt,
+        bytes_left: &mut ByteBudget,
         coverage: Option<&CoverageAuthority>,
     ) -> Result<()> {
         if let Some((records, bytes)) = self.complete_scan
             && records <= query.budget
-            && bytes <= query.byte_limit
+            && bytes <= bytes_left.remaining()
         {
+            bytes_left.charge(bytes)?;
             out.visible_notices.extend(&self.notices);
             if coverage.is_some() {
                 out.notice_search = Some(coverage_report(BTreeMap::new(), BTreeSet::new()));
@@ -176,7 +178,7 @@ impl ReadInventory {
         }
 
         let mut hidden = BTreeSet::new();
-        let mut bytes_left = query.byte_limit;
+        let starting_bytes = bytes_left.remaining();
         let mut records = 0;
         let mut after = None;
         let mut index = 0;
@@ -188,18 +190,17 @@ impl ReadInventory {
                 after = Some(id);
                 let position = index;
                 index += 1;
-                if position >= query.budget || bytes_left == 0 {
+                if position >= query.budget || bytes_left.remaining() == 0 {
                     out.unscanned_records_from = Some(id);
                     out.frontier.insert(id);
                     break 'pages;
                 }
                 records += 1;
                 let size = self.size(store, id)?;
-                if size > bytes_left {
+                if bytes_left.charge(size).is_err() {
                     out.frontier.insert(id);
                     continue;
                 }
-                bytes_left -= size;
                 if !self.inspected.contains_key(&id) {
                     let retain = self.reserve_cache_bytes(size);
                     self.read(horizon, id, retain);
@@ -249,7 +250,7 @@ impl ReadInventory {
         );
         ensure!(out.frontier.is_empty(), "notice search budget exhausted");
         if cacheable_scan {
-            self.complete_scan = Some((records, query.byte_limit - bytes_left));
+            self.complete_scan = Some((records, starting_bytes - bytes_left.remaining()));
         }
         Ok(())
     }

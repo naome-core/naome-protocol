@@ -17,7 +17,9 @@ pub use exchange::{
 #[cfg(feature = "cli")]
 pub(crate) use search_index::IndexPreparation;
 pub use snapshot::Snapshot;
-pub(crate) use snapshot::{InventoryBudgetExceeded, InventoryReadBudget, InventoryReader};
+pub(crate) use snapshot::{
+    ByteBudget, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader,
+};
 
 use crate::profile::TrainingAccess;
 use crate::{
@@ -412,8 +414,23 @@ impl Archive {
         budget: usize,
         depth: usize,
         value_only: impl Fn(Id, &Record) -> bool,
-        mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
+        resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Closure {
+        self.walk_dependencies(roots, budget, depth, value_only, resolve)
+            .unwrap_or_else(|error| Closure {
+                visited: BTreeSet::new(),
+                frontier: roots.iter().map(|&id| (id, error.to_string())).collect(),
+            })
+    }
+
+    fn walk_dependencies(
+        &self,
+        roots: &[Id],
+        budget: usize,
+        depth: usize,
+        value_only: impl Fn(Id, &Record) -> bool,
+        mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
+    ) -> Result<Closure> {
         let mut result = Closure::default();
         let mut queue: VecDeque<_> = roots.iter().map(|id| (*id, 0)).collect();
         let mut examined = 0;
@@ -443,12 +460,13 @@ impl Archive {
                     result.visited.insert(id);
                     queue.extend(inputs.into_iter().map(|i| (i, d + 1)));
                 }
+                Err(e) if e.is::<InventoryBudgetExceeded>() => return Err(e),
                 Err(e) => {
                     result.frontier.insert(id, e.to_string());
                 }
             }
         }
-        result
+        Ok(result)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn discover(

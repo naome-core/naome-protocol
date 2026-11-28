@@ -145,6 +145,115 @@ fn projection_uses_only_the_selected_receipt_horizon() -> Result<()> {
 }
 
 #[test]
+fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Result<()> {
+    use naome_protocol::wire::Record;
+    let sender = Archive::memory()?;
+    let trial = fixture::seed(&sender)?;
+    let public = Id::blob(PUBLIC);
+    let readonly = Id::blob(READ_ONLY);
+    let scoped = sender.blob(br#"{"purposes":["read","train"],"training":{"project":"optics","not_before":0,"expires":4102444800},"version":1}"#, public)?;
+    let key = fixture::fixture_key(3);
+    let signers = [hex::encode(key.verifying_key().to_bytes())].into();
+    let mut restricted_query = trial.queries[0].clone();
+    let original = sender.head(trial.s0)?;
+    let argument = sender.read(&original, restricted_query.arguments[0], "read")?;
+    let restricted_arg = sender.document(&argument, readonly)?;
+    fixture::sign(&sender, restricted_arg, &argument.scope, "data-origin", 7)?;
+    restricted_query.arguments = vec![restricted_arg];
+    let evidence = sender.snapshot_id("read-only argument", [trial.s0].into())?;
+    let restricted_receipt = sender.assess_and_deposit(evidence, &restricted_query)?.0;
+    let source = sender.snapshot("projection source", [trial.published].into())?;
+    let mut receiver = Archive::memory()?;
+    receiver.import(&sender.export(&source, "read")?)?;
+    for peer in [&sender, &receiver] {
+        let view = peer.head(source.id()?)?;
+        peer.project_hull(&view, restricted_receipt, &key)?;
+        assert!(
+            peer.project_hull_with_access(&view, restricted_receipt, &key, public)
+                .err()
+                .expect("broader grant must be rejected")
+                .to_string()
+                .contains("exceeds source permissions")
+        );
+    }
+    let mut signatures = Vec::new();
+    let mut projections = Vec::new();
+    for grant in [readonly, public, scoped] {
+        let mut expected = None;
+        for peer in [&sender, &receiver] {
+            let source = peer.head(source.id()?)?;
+            let disclosure = if grant == readonly {
+                peer.project_hull(&source, trial.receipts[0], &key)?
+            } else {
+                peer.project_hull_with_access(&source, trial.receipts[0], &key, grant)?
+            };
+            let mut isolated = Archive::memory()?;
+            let head = isolated.import(&disclosure.packet)?;
+            let view = isolated.head(head)?;
+            let q = &disclosure.queries[0];
+            let argument = isolated.read(&view, q.arguments[0], "read")?;
+            let projection = argument.one("projection")?;
+            let sig = isolated
+                .discover(
+                    &view,
+                    Some(Kind::Attestation),
+                    None,
+                    None,
+                    "read",
+                    100,
+                    None,
+                )?
+                .ids[0];
+            let signed = isolated.read(&view, sig, "read")?;
+            profile::verify_attestation(
+                &signed,
+                projection,
+                &signed.scope,
+                "projection",
+                "research-policy",
+                &signers,
+            )?;
+            for record in [projection, q.target, q.arguments[0], sig] {
+                assert_eq!(
+                    Record::decode(&isolated.resolve(&view, record, "read")?)?.access,
+                    grant
+                );
+                assert_eq!(
+                    isolated.resolve_head(head, record, "train").is_ok(),
+                    grant == public
+                );
+            }
+            assert!(evaluation::assess(&isolated, &view, q)?.horizon_complete);
+            if let Some(pair) = expected {
+                assert_eq!(pair, (projection, sig));
+            } else {
+                expected = Some((projection, sig));
+                projections.push(projection);
+                signatures.push(signed);
+            }
+        }
+    }
+    assert_eq!(projections.iter().collect::<BTreeSet<_>>().len(), 3);
+    for (index, signed) in signatures.iter().enumerate() {
+        for (other, &projection) in projections.iter().enumerate() {
+            assert_eq!(
+                profile::verify_attestation(
+                    signed,
+                    projection,
+                    &signed.scope,
+                    "projection",
+                    "research-policy",
+                    &signers
+                )
+                .is_ok(),
+                index == other
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
     let dir = tempdir()?;
     let results = fixture::trial(dir.path())?;
