@@ -779,3 +779,95 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn a_forwarded_review_retains_opposition_under_an_independent_assumption() -> Result<()> {
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let source = db.blob(b"three independent date estimates", public)?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let make_argument = |method, mut edges: Vec<Link>| -> Result<Id> {
+        edges.push(link("claim", claim));
+        let id = record(
+            &db,
+            Kind::Argument,
+            json!({"method":method,"origin":"synthetic"}),
+            edges,
+        )?;
+        sign(&db, id, SCOPE, "data-origin", 7)?;
+        Ok(id)
+    };
+    let mut profiles = Vec::new();
+    let mut routes = Vec::new();
+    let mut withheld = Vec::new();
+    for (instrument, side) in [("first", "pro"), ("second", "con"), ("third", "pro")] {
+        let mut cases = Vec::new();
+        if instrument != "third" {
+            let open = db.blob(format!("withhold {instrument}").as_bytes(), public)?;
+            let used = db.blob(format!("admit {instrument}").as_bytes(), public)?;
+            cases.extend([alternative(used, side), alternative(open, side)]);
+            withheld.push(open);
+        }
+        let mut fields = json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":{"dating":"Does this estimate favor the assigned date?"}});
+        let scope = if cases.is_empty() {
+            fields["polarity"] = json!(side);
+            METHOD
+        } else {
+            "reviewed-alternatives"
+        };
+        let used = cases.first().map(|edge| edge.target);
+        let profile = put(&db, Kind::Profile, instrument, scope, fields, cases)?;
+        profiles.push(profile);
+        let mut evidence = review(
+            claim,
+            profile,
+            source,
+            "",
+            "The register dates the event.",
+            "The admitted estimate supports the assigned polarity.",
+        )?;
+        evidence
+            .inputs
+            .extend(used.map(|condition| link("condition", condition)));
+        let (signed, _) = submit(&db, &evidence, 10)?;
+        routes.push(make_argument(
+            METHOD,
+            vec![link("warrant-profile", profile), link("review", signed)],
+        )?);
+    }
+    let key = |n| hex::encode(fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        "recipient",
+        "research-policy",
+        json!({"source_required_for":["historical-attribution"],"keys":{"archivist":[key(10)],"data-origin":[key(7)],"assessor":[key(4)]}}),
+        profiles
+            .into_iter()
+            .map(|p| link("warrant-profile", p))
+            .collect(),
+    )?;
+    let mut arguments = routes[..2].to_vec();
+    for _ in 0..3 {
+        let head = db.snapshot_id("evidence", Default::default())?;
+        let (pair, _) = db.assess_and_deposit(head, &query(claim, policy, &arguments)?)?;
+        let mut together = arguments.clone();
+        together.push(routes[2]);
+        let (all, receipt) = db.assess_and_deposit(head, &query(claim, policy, &together)?)?;
+        assert_eq!(receipt.result, Some(Standing::Contested));
+        let assessed = db.snapshot("assessed", [head].into())?;
+        for (condition, expected) in [(withheld[0], "contested"), (withheld[1], "supported")] {
+            let id = db.label(&assessed, all, "synthetic", None, Some(condition))?;
+            let labels = db.snapshot("labels", [assessed.id()?].into())?;
+            assert_eq!(db.read(&labels, id, "read")?.fields["value"], expected);
+        }
+        sign(&db, pair, SCOPE, "assessor", 4)?;
+        arguments = vec![make_argument("delegated", vec![link("receipt", pair)])?];
+    }
+    Ok(())
+}

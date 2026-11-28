@@ -3,6 +3,7 @@ use super::{EvaluationContext, Receipt, Standing, WarrantReview};
 use crate::{
     profile::{Document, Kind},
     store::Snapshot,
+    training_target::TrainingTarget,
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -68,6 +69,9 @@ pub struct ArgumentEvidence {
     /// An aggregate conflict with no case branches was explicitly checked as unconditional.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unconditional_delegated_conflict: bool,
+    /// A signed aggregate can survive even when its conditional attribution is unavailable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub case_attribution_missing: bool,
     /// Half-open ranges into the receipt's ordered checks and branches.
     pub checks: Range<usize>,
     pub branches: Range<usize>,
@@ -115,6 +119,7 @@ impl ArgumentEvidence {
             result: None,
             conditional_result: None,
             unconditional_delegated_conflict: false,
+            case_attribution_missing: false,
             checks: receipt.checks.len()..receipt.checks.len(),
             branches: receipt.branches.len()..receipt.branches.len(),
             reviews: Vec::new(),
@@ -147,18 +152,37 @@ impl ArgumentEvidence {
         Ok(())
     }
 
-    fn branch_standing(&self, branch: &Value) -> Result<Standing> {
+    fn branch_warrant(&self, branch: &Value) -> Result<Option<CaseWarrant>> {
+        use Standing::{Refuted, Supported, Unresolved};
         // Diagnostic branches from a failed warrant cannot supply evidence.
-        if self.result.unwrap_or(Standing::Unresolved) == Standing::Unresolved
-            && self.conditional_result.is_none()
-        {
-            return Ok(Standing::Unresolved);
+        if self.result.unwrap_or(Unresolved) == Unresolved && self.conditional_result.is_none() {
+            return Ok(Some(CaseWarrant {
+                result: Unresolved,
+                conditional_result: None,
+            }));
         }
-        Ok(serde_json::from_value(
+        let result = serde_json::from_value(
             branch_claim_result(branch)
                 .context("missing conditional outcome")?
                 .clone(),
-        )?)
+        )?;
+        let conditional_result = match branch.get("conditional_result") {
+            Some(side) => serde_json::from_value(side.clone())?,
+            // An older delegated projection recorded only the displayed verdict. An open
+            // case might still contain a one-sided warrant under an independent assumption.
+            None if self.basis == Some(Delegated) => return Ok(None),
+            None => None,
+        };
+        ensure!(
+            conditional_result.is_none()
+                || (result == Unresolved
+                    && matches!(conditional_result, Some(Supported | Refuted))),
+            "invalid conditional warrant"
+        );
+        Ok(Some(CaseWarrant {
+            result,
+            conditional_result,
+        }))
     }
 
     pub(super) fn cite(&mut self, record: Id, source: Id) {
@@ -204,6 +228,13 @@ fn branch_claim_result(branch: &Value) -> Option<&Value> {
     branch.get("result").or_else(|| branch.get("physical"))
 }
 
+/// A selected case can still depend on another argument's unresolved alternatives.
+#[derive(Clone, Copy)]
+pub(super) struct CaseWarrant {
+    pub(super) result: Standing,
+    pub(super) conditional_result: Option<Standing>,
+}
+
 /// Counts allow an argument's ordinary contribution to be replaced in every case it covers.
 #[derive(Clone, Copy, Default)]
 struct ClaimWarrants {
@@ -221,6 +252,19 @@ impl ClaimWarrants {
         self.con += delta * isize::from(matches!(standing, Refuted | Contested));
         self.possible_pro += delta * isize::from(matches!(possible, Supported | Contested));
         self.possible_con += delta * isize::from(matches!(possible, Refuted | Contested));
+    }
+
+    fn case_warrant(self) -> CaseWarrant {
+        let result = self.standing();
+        let conditional_result = match (result, self.possible_pro > 0, self.possible_con > 0) {
+            (Standing::Unresolved, true, false) => Some(Standing::Supported),
+            (Standing::Unresolved, false, true) => Some(Standing::Refuted),
+            _ => None,
+        };
+        CaseWarrant {
+            result,
+            conditional_result,
+        }
     }
 
     fn standing(self) -> Standing {
@@ -250,7 +294,7 @@ impl Receipt {
     }
 
     /// Evaluate every named case once. Delegation and labels use the same projection.
-    pub(super) fn case_standings(&self) -> Result<Option<BTreeMap<Id, Standing>>> {
+    pub(super) fn case_warrants(&self) -> Result<Option<BTreeMap<Id, CaseWarrant>>> {
         if self.argument_evidence.is_empty() && !self.branches.is_empty() {
             return Ok(None);
         }
@@ -263,6 +307,11 @@ impl Receipt {
                 .context("invalid argument branch range")?;
             arg.check_unconditional_branches(branches)?;
             let ordinary = arg.result.unwrap_or(Standing::Unresolved);
+            if arg.case_attribution_missing
+                && (ordinary != Standing::Unresolved || arg.conditional_result.is_some())
+            {
+                return Ok(None);
+            }
             let mut seen = BTreeSet::new();
             for branch in branches {
                 let Some(id) = branch
@@ -276,7 +325,10 @@ impl Receipt {
                 ensure!(seen.insert(id), "ambiguous condition within one argument");
                 let counts = cases.entry(id).or_insert(all);
                 counts.count(ordinary, arg.conditional_result, -1);
-                counts.count(arg.branch_standing(branch)?, None, 1);
+                let Some(warrant) = arg.branch_warrant(branch)? else {
+                    return Ok(None);
+                };
+                counts.count(warrant.result, warrant.conditional_result, 1);
             }
             if arg.basis == Some(Delegated)
                 && seen.is_empty()
@@ -290,7 +342,7 @@ impl Receipt {
         Ok(Some(
             cases
                 .into_iter()
-                .map(|(id, counts)| (id, counts.standing()))
+                .map(|(id, counts)| (id, counts.case_warrant()))
                 .collect(),
         ))
     }
@@ -298,13 +350,39 @@ impl Receipt {
     pub(crate) fn claim_standing(&self, condition: Option<Id>) -> Result<Standing> {
         match condition {
             Some(id) => self
-                .case_standings()?
+                .case_warrants()?
                 .context("receipt lacks case attribution; reassess before selecting a condition")?
                 .get(&id)
-                .copied()
+                .map(|case| case.result)
                 .context("unknown branch condition"),
             None => Ok(self.warrants().standing()),
         }
+    }
+
+    /// Use only outcomes attributed to admitted arguments. Older delegations can have
+    /// a supported verdict without the values it summarized, even beside a valid value.
+    pub(crate) fn training_targets(&self) -> Result<Option<BTreeSet<TrainingTarget>>> {
+        let mut targets = BTreeSet::new();
+        for arg in self.argument_evidence.iter().filter(|arg| {
+            matches!(arg.result, Some(Standing::Supported | Standing::Contested))
+                && matches!(arg.method.as_deref(), Some("typed-outcome" | "delegated"))
+        }) {
+            let branches = self
+                .branches
+                .get(arg.branches.clone())
+                .context("invalid argument branch range")?;
+            let mut values = branches
+                .iter()
+                .filter_map(|branch| branch.get("training_target"))
+                .peekable();
+            if values.peek().is_none() && arg.result == Some(Standing::Supported) {
+                return Ok(None);
+            }
+            for value in values {
+                targets.insert(serde_json::from_value(value.clone())?);
+            }
+        }
+        Ok((!targets.is_empty()).then_some(targets))
     }
 
     fn conditional_evidence(&self) -> Standing {
@@ -381,6 +459,46 @@ impl Receipt {
 }
 
 impl EvaluationContext<'_, '_> {
+    /// Reuse the original representations only when the signed receipt cites matching
+    /// occurrences of the same subject and profile. A neighbouring warrant cannot supply them.
+    pub(super) fn delegated_targets(
+        &self,
+        claim: &Document,
+        transcript: &Receipt,
+        proof: &ArgumentEvidence,
+    ) -> Result<Option<BTreeSet<TrainingTarget>>> {
+        ensure!(
+            transcript.horizon_complete,
+            "incomplete typed outcome receipt"
+        );
+        let Some(mut missing) = transcript.training_targets()? else {
+            return Ok(None);
+        };
+        let profile_id = claim.one("target-profile")?;
+        let profile = self.doc(profile_id, Kind::Profile)?;
+        let mut witnessed = BTreeSet::new();
+        for citation in &proof.sources {
+            let Some(outcome) = self.inventory.documents.get(&citation.source) else {
+                continue;
+            };
+            if outcome.kind == Kind::Occurrence
+                && outcome.subject == claim.subject
+                && outcome.scope == claim.scope
+                && outcome.one("target-profile").ok() == Some(profile_id)
+                && let Ok(target) = outcome.field::<TrainingTarget>("target")
+                && missing.remove(&target)
+            {
+                target.check(profile, outcome)?;
+                witnessed.insert(target);
+            }
+        }
+        ensure!(
+            missing.is_empty(),
+            "delegated training target lacks its profiled outcome"
+        );
+        Ok(Some(witnessed))
+    }
+
     pub(super) fn delegated_sources(
         &self,
         id: Id,

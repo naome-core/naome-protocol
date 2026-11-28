@@ -70,6 +70,7 @@ pub struct TrainingRow {
 
 fn label_value(
     receipt: &crate::evaluation::Receipt,
+    predicate: &str,
     check: Option<&str>,
     condition: Option<Id>,
 ) -> Result<Value> {
@@ -108,34 +109,20 @@ fn label_value(
         ensure!(!values.is_empty(), "unknown branch condition");
     } else if let Some(standing) = receipt.result {
         receipt.check_branch_warrants()?;
-        if standing == crate::evaluation::Standing::Supported {
-            let mut targets = receipt
-                .branches
-                .iter()
-                .filter_map(|branch| branch.get("training_target"));
-            if let Some(target) = targets.next() {
-                // Preserve an agreed wire representation (including historical labels). When
-                // representations differ, compare the scientific values on their decimal grids.
-                let mut different = targets.filter(|other| *other != target).peekable();
-                if different.peek().is_none() {
-                    return Ok(target.clone());
-                }
-                let reduced = |value: &Value| -> Result<_> {
-                    Ok(
-                        serde_json::from_value::<crate::training_target::TrainingTarget>(
-                            value.clone(),
-                        )?
-                        .reduced(),
-                    )
-                };
-                let agreed = reduced(target)?;
-                for other in different {
-                    if reduced(other)? != agreed {
-                        return Ok(json!("contested"));
-                    }
-                }
-                return Ok(serde_json::to_value(agreed)?);
+        if predicate == "training-target" && standing == crate::evaluation::Standing::Supported {
+            let targets = receipt
+                .training_targets()?
+                .context("missing typed outcome in receipt; reassess before using its target")?;
+            let mut values = targets.into_iter();
+            let first = values.next().context("missing training target")?;
+            if values.len() == 0 {
+                return Ok(serde_json::to_value(first)?);
             }
+            let agreed = first.reduced();
+            if values.any(|target| target.reduced() != agreed) {
+                return Ok(json!("contested"));
+            }
+            return Ok(serde_json::to_value(agreed)?);
         }
         return Ok(serde_json::to_value(standing)?);
     } else {
@@ -282,16 +269,14 @@ impl TrainingReview<'_> {
         let receipt_id = l.one("receipt")?;
         let receipt = store.read_for_training(after, receipt_id, access)?;
         let claim = l.one("claim")?;
+        let predicate: String = receipt.field("predicate")?;
         ensure!(
             receipt.kind == Kind::Assessment
                 && receipt.one("claim")? == claim
                 && receipt.one("snapshot")? == l.one("snapshot")?
                 && receipt.subject == l.subject
                 && receipt.scope == l.scope
-                && check
-                    .map(str::to_owned)
-                    .unwrap_or(receipt.field::<String>("predicate")?)
-                    == l.field::<String>("predicate")?,
+                && check.unwrap_or(&predicate) == l.field::<String>("predicate")?,
             "label target or horizon differs from its receipt"
         );
         let original: crate::evaluation::Query = receipt.field("original_query")?;
@@ -339,7 +324,7 @@ impl TrainingReview<'_> {
         );
         let replay = rebuilt.receipt;
         ensure!(
-            &label_value(&replay, check, condition)? == value,
+            &label_value(&replay, &predicate, check, condition)? == value,
             "label disagrees with the assessed predicate"
         );
         let bound_signatures = l.roles("origin-attestation").collect::<BTreeSet<_>>();
@@ -393,7 +378,7 @@ impl TrainingReview<'_> {
             ensure!(
                 current.horizon_complete
                     && current.frontier.is_empty()
-                    && label_value(&current, check, condition)? == *value
+                    && label_value(&current, &predicate, check, condition)? == *value
                     && current.applicable_notices == replay.applicable_notices,
                 "label requires reassessment at the requested notice horizon"
             );
@@ -464,8 +449,14 @@ impl Archive {
         crate::evaluation::require_evaluator(&d.field::<String>("evaluator")?)?;
         let trust = TrainingTrust::load(self, s, d.one("policy")?, false)?;
         let origins = trust.origin(self, s, &d, origin, None)?;
-        let value = label_value(&d.field("original_transcript")?, check, condition)?;
-        let predicate = check.map(str::to_owned).unwrap_or(d.field("predicate")?);
+        let predicate: String = d.field("predicate")?;
+        let value = label_value(
+            &d.field("original_transcript")?,
+            &predicate,
+            check,
+            condition,
+        )?;
+        let predicate = check.map(str::to_owned).unwrap_or(predicate);
         let mut fields = json!({"value":value,"origin":origin,"predicate":predicate});
         if let Some(c) = check {
             fields["check"] = json!(c);

@@ -528,6 +528,20 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
     Ok(())
 }
 
+fn forward_outcome(db: &Archive, subject: &str, claim: Id, receipt: Id) -> Result<Id> {
+    fixture::sign(db, receipt, "case", "assessor", 4)?;
+    let arg = put(
+        db,
+        Kind::Argument,
+        subject,
+        "case",
+        json!({"method":"delegated","origin":"synthetic"}),
+        vec![link("claim", claim), link("receipt", receipt)],
+    )?;
+    fixture::sign(db, arg, "case", "data-origin", 7)?;
+    Ok(arg)
+}
+
 #[test]
 fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Result<()> {
     let a = Archive::memory()?;
@@ -550,7 +564,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         Kind::Policy,
         "fixture policy",
         "research-policy",
-        json!({"keys":{"data-origin":[keys(7)],"outcome":[keys(8)]}}),
+        json!({"keys":{"data-origin":[keys(7)],"outcome":[keys(8)],"assessor":[keys(4)]}}),
         vec![],
     )?;
     let ready = a.snapshot("features", BTreeSet::new())?;
@@ -641,7 +655,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
     b.import(&a.export(&source, "read")?)?;
     let imported = b.head(source.id()?)?;
     let mut examples = vec![];
-    for ((_, _, _, expected), q) in cases.iter().zip(&queries) {
+    for ((subject, _, _, expected), q) in cases.iter().zip(&queries) {
         let query = q.clone();
         let receipt = evaluation::assess(&b, &imported, &query)?;
         assert_eq!(receipt.branches[0]["training_target"], *expected);
@@ -651,6 +665,17 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         let label = b.label(&head, id, "synthetic", None, None)?;
         let labeled = b.snapshot("typed labels", [head.id()?].into())?;
         assert_eq!(b.read(&labeled, label, "read")?.fields["value"], *expected);
+        let forward = forward_outcome(&b, subject, query.target, id)?;
+        let signed = b.snapshot("signed typed outcome", [labeled.id()?].into())?;
+        let forwarded_query = Query {
+            arguments: vec![forward],
+            ..query
+        };
+        let (receipt_id, _) = b.assess_and_deposit(signed.id()?, &forwarded_query)?;
+        let observed = b.snapshot("forwarded typed outcome", [signed.id()?].into())?;
+        let label = b.label(&observed, receipt_id, "synthetic", None, None)?;
+        let labels = b.snapshot("forwarded label", [observed.id()?].into())?;
+        assert_eq!(b.read(&labels, label, "read")?.fields["value"], *expected);
         examples.push(Example {
             features: vec![restricted],
             label,
@@ -721,7 +746,7 @@ fn typed_labels_compare_exact_values_across_decimal_grids() -> Result<()> {
         Kind::Policy,
         "issuer",
         "research-policy",
-        json!({"keys":{"data-origin":[key(7)],"outcome":[key(8)]}}),
+        json!({"keys":{"data-origin":[key(7)],"outcome":[key(8)],"assessor":[key(4)]}}),
         vec![],
     )?;
     for kind in ["quantity", "interval"] {
@@ -771,10 +796,24 @@ fn typed_labels_compare_exact_values_across_decimal_grids() -> Result<()> {
         let first = report(target(995, 3))?;
         let equal = report(target(9950, 4))?;
         let different = report(target(9940, 4))?;
+        let forward = |args: &[Id]| -> Result<Id> {
+            let head = db.snapshot_id("typed evidence", Default::default())?;
+            let q = serde_json::from_value(
+                json!({"target":claim,"policy":policy,"arguments":args,"budget":1000}),
+            )?;
+            let (receipt, _) = db.assess_and_deposit(head, &q)?;
+            forward_outcome(&db, kind, claim, receipt)
+        };
+        let single = forward(&[first])?;
+        let conflict = forward(&[first, different])?;
+        let repeated = forward(&[conflict])?;
         for (arguments, expected) in [
             (vec![first, equal], target(995, 3)),
             (vec![equal, first], target(995, 3)),
             (vec![first, different], json!("contested")),
+            (vec![single, equal], target(995, 3)),
+            (vec![different, single], json!("contested")),
+            (vec![repeated], json!("contested")),
         ] {
             let head = db.snapshot("reports", Default::default())?;
             let q: Query = serde_json::from_value(
@@ -787,6 +826,57 @@ fn typed_labels_compare_exact_values_across_decimal_grids() -> Result<()> {
             let labeled = db.snapshot("label", [observed.id()?].into())?;
             assert_eq!(db.read(&labeled, label, "read")?.fields["value"], expected);
         }
+        // A separate argument can dispute the claim itself while the attested measurement
+        // remains available in the signed transcript after successive forwards.
+        let note = db.blob(b"instrument challenge", Id::blob(PUBLIC))?;
+        let horizon = db.snapshot("independent assessment", Default::default())?;
+        let attestation = put(
+            &db,
+            Kind::Assessment,
+            kind,
+            "case",
+            json!({"predicate":"training-target","result":"refuted"}),
+            vec![
+                link("claim", claim),
+                link("source-input", note),
+                link("snapshot", db.deposit_manifest(&horizon)?),
+            ],
+        )?;
+        let opposition = forward_outcome(&db, kind, claim, attestation)?;
+        let disputed = forward(&[first, opposition])?;
+        let again = forward(&[disputed])?;
+        let head = db.snapshot_id("forwarded dispute", Default::default())?;
+        let q = serde_json::from_value(
+            json!({"target":claim,"policy":policy,"arguments":[again],"budget":1000}),
+        )?;
+        let (_, receipt) = db.assess_and_deposit(head, &q)?;
+        assert_eq!(receipt.result, Some(Standing::Contested));
+        assert_eq!(receipt.branches[0]["training_target"], target(995, 3));
+
+        // A signed assertion of another value cannot substitute for its cited occurrence.
+        let head = db.snapshot("source value", Default::default())?;
+        let q: Query = serde_json::from_value(
+            json!({"target":claim,"policy":policy,"arguments":[first],"budget":1000}),
+        )?;
+        let mut changed = evaluation::assess(&db, &head, &q)?;
+        changed.branches[0]["training_target"] = target(993, 3);
+        let id = evaluation::deposit_receipt(&db, &head, &q, &changed)?;
+        let tampered = forward_outcome(&db, kind, claim, id)?;
+        let signed = db.snapshot("different signed value", [head.id()?].into())?;
+        let result = evaluation::assess(
+            &db,
+            &signed,
+            &Query {
+                arguments: vec![tampered],
+                ..q
+            },
+        )?;
+        assert_eq!(result.result, Some(Standing::Unresolved));
+        assert!(
+            result
+                .obligations
+                .contains("delegated training target lacks its profiled outcome")
+        );
     }
     Ok(())
 }

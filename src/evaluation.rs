@@ -499,6 +499,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                 self.delegated_sources(original, r, &original_view, proof)?;
                 let result = r.field("result")?;
                 let mut outcomes = vec![result];
+                let typed = c.field::<String>("predicate")? == "training-target";
                 if r.fields.contains_key("original_transcript") {
                     let transcript: Receipt = r.field("original_transcript")?;
                     ensure!(
@@ -506,19 +507,43 @@ impl<'db> EvaluationContext<'_, 'db> {
                         "delegated transcript differs from its verdict"
                     );
                     transcript.check_branch_warrants()?;
-                    if transcript.horizon_complete
-                        && let Some(cases) = transcript.case_standings()?
-                    {
-                        proof.unconditional_delegated_conflict = result == Standing::Contested
-                            && cases.is_empty()
-                            && !transcript.argument_evidence.is_empty();
-                        out.branches.extend(cases.into_iter().map(
-                            |(condition, result)| json!({"condition": condition, "result": result}),
-                        ));
+                    if typed && matches!(result, Standing::Supported | Standing::Contested) {
+                        match self.delegated_targets(c, &transcript, proof)? {
+                            Some(targets) => out.branches.extend(
+                                targets
+                                    .into_iter()
+                                    .map(|target| json!({"training_target":target})),
+                            ),
+                            None if result == Standing::Supported => out.unknown(
+                                "delegated training target",
+                                "reassess the signed receipt to recover its missing typed outcome",
+                                &[original],
+                            ),
+                            None => {}
+                        }
+                    }
+                    if transcript.horizon_complete {
+                        match transcript.case_warrants()? {
+                            Some(cases) => {
+                                proof.unconditional_delegated_conflict = result
+                                    == Standing::Contested
+                                    && cases.is_empty()
+                                    && !transcript.argument_evidence.is_empty();
+                                out.branches.extend(cases.into_iter().map(|(condition, case)| {
+                                    json!({"condition": condition, "result": case.result, "conditional_result": case.conditional_result})
+                                }));
+                            }
+                            None => proof.case_attribution_missing = true,
+                        }
                     }
                     if let Some(side) = transcript.conditional_side() {
                         outcomes.push(side);
                     }
+                } else {
+                    ensure!(
+                        !typed || result != Standing::Supported,
+                        "delegated training target needs a typed outcome receipt"
+                    );
                 }
                 Ok(outcomes)
             }
