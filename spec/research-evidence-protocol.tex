@@ -5,7 +5,7 @@
 \definecolor{accent}{HTML}{00665C}
 \newcommand{\edition}{1.10}
 \hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,linktoc=all,
-  pdftitle={NAOME Research Evidence Protocol},
+  pdftitle={NAOME Research Evidence Protocol},pdfauthor={NAOME},
   pdfsubject={Research Evidence Protocol, white paper edition \edition. Conditional validity of scientific claims and reassessment when assumptions change.},
   pdfkeywords={research evidence protocol, conditional validity, research documentation, scientific evidence, reassessment, provenance},
   pdflang={en-GB},pdfdisplaydoctitle=true,bookmarksnumbered=true}
@@ -38,12 +38,16 @@ Evidence Protocol\par}
 \vspace{3mm}
 {\large Recording research evidence and reassessing claims\\
 when assumptions change\par}
-\vspace{7mm}
+\vspace{4mm}
+{\sffamily NAOME\par}
+{\small \href{https://github.com/naome-core/naome-protocol/releases}{NAOME Protocol releases}\enspace/\enspace
+\href{https://github.com/naome-core/naome-protocol/releases/tag/v0.1.10}{Edition \edition\ (\texttt{v0.1.10})}\par}
+\vspace{4mm}
 
 \topic{Abstract}
 The NAOME Research Evidence Protocol defines how to record the evidence, assumptions and inference rules behind scientific claims, and how to reassess those claims when their premises change. It is designed for independently operated research systems that build on one another's findings across disciplines. A proof, a measurement and an interpretation of a historical source can share a record structure while retaining their own standards of justification.
 
-The protocol's guarantee concerns the standing of a particular claim. A conforming assessment may report a claim as supported only when the recorded evidence and an admitted rule warrant that judgement within the declared scope, and no examined argument for its negation is admitted. The receipt identifies the assumptions, policy and evidence available to the evaluator. The strength of the conclusion follows from the rule used. A deduction can establish a theorem under its axioms. A statistical inference retains the uncertainty specified by its model.
+The protocol's guarantee concerns the standing of a particular claim. A conforming assessment may report a claim as supported only when the recorded evidence and an admitted rule warrant that judgement within the declared scope, the query's required notice checks are complete, and no examined argument for its negation is admitted. The receipt identifies the assumptions, policy and evidence available to the evaluator. The strength of the conclusion follows from the rule used. A deduction can establish a theorem under its axioms. A statistical inference retains the uncertainty specified by its model.
 
 Recorded dependencies let a recipient trace which arguments and later uses a correction can affect. An evaluator can reassess those arguments, and a recipient can recover the earlier judgement and the grounds for its revision.
 
@@ -76,7 +80,7 @@ Suppose two arguments support the same claim. One relies on a calibration that a
 
 In the paired-measurement example, a signed withdrawal names a target premise. It may restrict the withdrawal to an instrument mode and a closed interval in the declared event-time basis. Both restrictions apply when present. A scoped withdrawal of a laboratory report limits the correction that relied on it in the same way. The evaluator compares the restrictions with the recorded measurement. A known mismatch leaves the argument available. If applicability cannot be established or excluded, the receipt records the open check. An unqualified withdrawal covers every matching use in its declared scope.
 
-A reverse-dependency search identifies possible downstream uses for review. Reassessment determines which arguments still justify using the finding. A local reassessment receipt identifies its immediate predecessor with a \texttt{reassessed-from} link. The link names the original receipt across encodings. Explicit comparison receipts remain part of the saved query. A training manifest that used the superseded judgement records exposure and calls for review. Its effect on a trained model requires a separate test. The earlier receipt still identifies what was warranted at its own snapshot.
+A reverse-dependency search identifies possible downstream uses for review. Reassessment determines which arguments still justify using the finding. A local reassessment receipt identifies its immediate predecessor with a \texttt{reassessed-from} link. The link preserves the original receipt's content identifier. Explicit comparison receipts remain part of the saved query. A training manifest that used the superseded judgement records exposure and calls for review. Its effect on a trained model requires a separate test. The earlier receipt still identifies what was warranted at its own snapshot.
 
 \topic{How far the guarantee reaches}
 The account of what survives is only as complete as the recorded dependencies and the search for applicable corrections. A hidden common calibration can make two apparently separate arguments depend on the same premise. If a required source or correction cannot be checked, the evaluator records the outstanding obligation. A recipient requiring a current judgement leaves it unresolved until the necessary evidence is available.
@@ -156,7 +160,9 @@ Environmental decision studies \src{18} & Technically adequate samples fail to c
 \normalsize
 
 \topic{The proposed common contract}
-Each scientific assertion binds a subject, proposition, scope and interpretation. An argument identifies the evidence and inference rule connecting them. An assessment states the result of applying a named test. A different agent can change the question, challenge an assumption or supply a stronger test without rewriting the original. The design borrows typed provenance from W3C PROV, machine discovery from FAIR and prospective review from Registered Reports. The integration and acceptance rules in this paper are proposals. \src{19}\src{20}\src{21}
+Each scientific assertion binds a subject, proposition, scope and interpretation. An argument identifies the evidence and inference rule connecting them. An assessment states the result of applying a named test. A different agent can change the question, challenge an assumption or supply a stronger test without rewriting the original. The design draws on W3C PROV for provenance, FAIR for discovery and Registered Reports for prospective review. \src{19}\src{20}\src{21}
+
+In de Kleer's assumption-based truth maintenance system, a conclusion carries the sets of assumptions under which it holds. \src{29} NAOME addresses a further question. What must one investigator disclose for another to reassess that conclusion? The recipient needs the cited evidence versions, the rule it admits and the scope of any correction. Two archives can then explain why the same correction changes one use of a source and leaves another warranted.
 
 The same episode may warrant several different statements. A construction can establish an existence claim by furnishing a witness that satisfies the stated specification. Its aesthetic value, social desirability or the decision to use it depends on an evaluator's stated criteria. Value commitments and permissions must be explicit inputs to decisions. A physical measurement can inform a preference-sensitive decision without settling those commitments.
 
@@ -226,16 +232,18 @@ A command records a requested intervention on a subject. An acknowledgement esta
 Let $T(w)$ be the retained trace of world history $w$, including all evidence available to an evaluator. If $T(w_1)=T(w_2)$ and claim $C$ has different truth values in the two histories, every deterministic verifier of $T$ gives the same answer for both. A randomised verifier using the same conditional law for its randomness has the same output distribution in both histories. For example, a swapped specimen and an honestly labelled specimen can yield the same signed log. Distinguishing the two histories requires additional evidence. A narrower claim can sometimes be decided from the existing trace if it holds in every history compatible with that trace. A model's inference about the missing event enters the archive as a new argument.
 
 \partpage{How a verifier establishes claim standing}\label{sec:receipt}
-When a later investigation relies on a claim, its investigator needs the basis for accepting it. The verifier records that basis in an assessment called a receipt. It binds the evaluator and query, including the target claim $C$, the arguments examined $\mathcal A$, the applicable profile, policy $\pi$, snapshot $S$ and budget $B$. Each check names a predicate, its inputs and the execution or trust basis. Its outcome is \emph{pass}, \emph{fail}, \emph{unknown} or \emph{not applicable}. An exemption requires evidence for the applicability rule.
+A verifier issues a receipt for a target claim $C$ and a set of examined arguments $\mathcal A$. The receipt identifies the evaluator, query, profile, policy $\pi$, snapshot $S$ and budget $B$. Each check names its predicate, inputs and basis for execution or trust. Outcomes are \emph{pass}, \emph{fail}, \emph{unknown} and \emph{not applicable}. An exemption requires evidence for the applicability rule.
 \[
  V(C,\mathcal A\mid\pi,S,B)=(\text{checks},\text{scientific result},\text{dependencies},\text{open obligations}).
 \]
 For a claim query, the scientific result is \emph{supported}, \emph{refuted}, \emph{unresolved} or \emph{contested}. These refer to the specified scope and evidence horizon. For a check-only request the receipt identifies the check and omits a claim-level result.
 
 \topic{Evaluating an argument}
-Resolve the profile and follow its required input references, including their dependencies, under the query policy. Verify sizes, digests, binding of attestations and access rights. Type-check roles, subject and scope. Inspect applicable notices visible at the snapshot. Inspect exposure order, selection, common causes, permissions and missing data where required. Then run the scientific test using pinned semantics and input versions. Return which checks were rerun, which were accepted from other issuers, and which could not be inspected. Imported receipts retain their issuers and trust chains. Execution of a supplied checker requires a bounded environment with explicitly granted capabilities.
+Follow the profile’s required inputs and their dependencies under the query policy. Verify sizes, digests, attestations, access rights, roles, subject and scope. Inspect applicable notices at the snapshot and, where required, exposure order, selection, common causes, permissions and missing data. Run the scientific test with pinned semantics and inputs. Report which checks were rerun, accepted from other issuers or unavailable. Imported receipts retain their issuers and trust chains. Supplied checkers run in a bounded environment with explicitly granted capabilities.
 
-An argument is admissible when each required check passes or has a justified exemption, and at least one applicable scientific test passes. A failed required check defeats that argument. If no required check fails, a missing result or unresolved exemption leaves the argument inconclusive. The profile defines the inference. The receipt identifies its rule and assumptions, as in Appendix~\ref{app:reviewedwarrant}.
+An argument needs a passing applicable scientific test and a pass or justified exemption for each required check. A failed required check defeats the argument. An outstanding check or exemption can leave it inconclusive. The receipt identifies the rule and assumptions (Appendix~\ref{app:reviewedwarrant}).
+
+Apply the table once the query's required notice search, applicability and freshness checks are complete. If a required authority's update is unavailable or stale, the claim remains \emph{unresolved} even when an examined argument supports it.
 
 \small
 \begin{tabularx}{\linewidth}{@{}YYl@{}}
@@ -253,7 +261,7 @@ None admitted & None admitted & Unresolved \\
 Distinct attestations can share a signer, controller or evidence source. A replication claim must say what was independent. A new specimen, site, observation, operator, instrument, calibration, dataset, model or reasoning implementation tests a different source of dependence. Traverse known common ancestors and record residual common-cause risks. A shared instrument may be acceptable for a new-specimen test and unacceptable for an independent-calibration test. When lineage is hidden, the dependency judgement is unknown. Evidence must not acquire extra weight through copying, agent forks, quotation or repeated indexing. \src{17}
 
 \topic{Cycles and termination}
-An immutable record refers by digest to already identified inputs. Reject cyclic justification within a claimed proof of support unless the scientific profile provides independently checkable fixed-point or inductive semantics with a valid base. The query graph can expose cycles through derived inverse edges or later records asserting relations between earlier objects. Navigating a cycle adds no support. Stop on a declared compute, depth or disclosure limit and return the unvisited frontier. Report what ran before a timeout and which checks still need resources.
+An immutable record refers by digest to identified inputs. Reject circular justification unless the profile supplies checkable fixed-point or inductive semantics with a valid base. Inverse edges and later assertions can introduce cycles in a query graph. Traversing a cycle adds no support. At a compute, depth or disclosure limit, report the checks completed and the unvisited frontier.
 
 \partpage{Reusing evidence across investigations}\label{sec:archive}
 A successor can start with an earlier claim, retrieve its supporting and contrary evidence, and decide whether to use it in a new plan. The operations below let the successor do this within its access and resource limits. Each query identifies the sources searched, the archive versions reached and known gaps in coverage. It reports unavailable dependencies to the extent disclosure permits. A snapshot identifies the set of records admitted to a view. Typed provenance and machine discovery draw on PROV and FAIR. \src{19}\src{20}
@@ -301,7 +309,7 @@ For a finite nonzero binary64 value, use the shortest decimal significand that r
 \topic{Replay and loss}
 A receiver checks the identity of each disclosed object, the policy authorising its use and the evidence needed for the query. If a correction cites an exchanged calibration, the receiver can trace arguments that used its exact identifier. Repeated delivery preserves the common dependency. Distinct observations of the same physical event require an identity argument (next page).
 
-A receipt records its evaluator, query and evidence horizon. Replaying it requires those rules and access to that horizon. A receipt naming an unsupported evaluator is unavailable for local replay. If a disclosure contains only an interval hull, arithmetic on its endpoints can still be repeated. Reconstructing the joint guarantees requires the underlying readings and calibration.
+A receipt preserves the judgement issued at its evidence horizon. Reproducing it requires the original evaluation rules, query, policy and access to that horizon. A later implementation can reach a different judgement on the same inputs. A receipt naming an unsupported evaluator is unavailable for local replay. If a disclosure contains only an interval hull, arithmetic on its endpoints can still be repeated. Reconstructing the joint guarantees requires the underlying readings and calibration.
 
 \clearpage
 \pdfbookmark[2]{Identifying a calibration across archives}{calibrationidentity}
@@ -545,7 +553,7 @@ Displacement within $[210,300]$ & The upper end of the joint guarantee is below 
 Each receipt binds its target, admitted arguments, policy, applicable notice and dependencies. The joint guarantee warrants both refutations. If the recipient receives only the certified hull and the scoring rules, it can replay the two scores. Both physical claims remain unresolved without evidence for the joint guarantee or another admissible argument. The example on page~\pageref{sec:rivals} shows how a rival notice changes the result.
 
 \topic{What the recipient needs}
-The agents agree on how to identify records, recover typed values and resolve input roles, including dependencies declared within a record's body. A recipient chooses its initial interpretation rules through a trusted channel. An attestation binds an assertion to its issuer, role and authorisation context. Evidence about scope and provenance is still required to use that assertion.
+The recipient follows the profile reference, access reference and input edges in the record envelope. In the research profile a field string that resembles an identifier remains a literal. A source cited in a field needs a corresponding edge for another archive to follow it. A recipient chooses its initial interpretation rules through a trusted channel. An attestation binds an assertion to its issuer, role and authorisation context. Evidence about scope and provenance is still required to use that assertion.
 
 A carrier can verify identity and transport opaque records. A profile reader can interpret recognised records and resolve their dependencies. An evaluator can issue a verdict when it has the applicable rules, permissions and necessary evidence. Independently exercised capabilities let a recipient identify what it can check, what it relies on another issuer to attest and which obligations remain open.
 
@@ -586,7 +594,7 @@ An absolute error bound, a frequentist confidence interval, a posterior distribu
 A receiving agent may use a simulation to choose a physical experiment, use the resulting observation to challenge a model, or use a proof to establish a property of the simulator. Each step introduces a new argument with an explicit change of domain. A theorem about every execution of a model becomes a claim about physical devices only with a separate model-to-device warrant for the conditions in question. A review pooling several papers must identify known overlap in primary observations and declare unresolved dependencies. These rules apply across combinations of fields and to future methods whose representational vocabulary has yet to be invented.
 
 \topic{A discriminating interoperability test}
-Export and re-import a bundle containing both raw and derived evidence, a scope restriction, a contested claim and a use prohibition. Compare required dependencies, permitted verdicts and access decisions on both sides. Record any loss and abstain on conclusions that require the missing evidence. The two-format trial on page~\pageref{sec:trial} also checks each direction against independently derived results. Two inverse conversion errors can conceal each other in a round trip.
+Export and re-import a bundle containing both raw and derived evidence, a scope restriction, a contested claim and a use prohibition. Compare required dependencies, permitted verdicts and access decisions on both sides. Record any loss and abstain on conclusions that require the missing evidence. The trial on page~\pageref{sec:trial} asks two independent implementations to exchange the same canonical record format in both directions. Each recipient checks the identifiers and verdicts against independently derived expectations. A round trip alone can conceal matching errors in a writer and reader.
 
 \partpage{Cross-disciplinary training contract}\label{app:learning}
 The same archive can carry a clinical table, instrument trace or critical edition. An extraction binds two inventories, one for features and one for labels, and a policy independently admitted by the recipient. Inputs must be in their designated inventory and permitted for training through their dependency closure.
@@ -613,23 +621,26 @@ Projects supply the domain mapping from native data, including the scientific as
 Under \texttt{paired-count}, the training lineage must exclude every protected task. The plan declares a nonempty set of \texttt{independent\_roles}. At precommitment, each protected task's dependency graph must contain every declared role. Training must exclude all their targets. Incomplete lineage leaves independence open. Two arms may share a procedure when the plan requires independent specimens.
 
 \partpage{Evidence custody and coverage}\label{sec:pagedcustody}
-An archive snapshot identifies a declared evidence set and its place in the custodial history. An assessment across several independent archives binds the snapshot used from each. A local review of their union retains that membership and uses a member only when at least one selected source authorizes its use. Different successors of a shared snapshot can coexist. A recipient can reproduce an earlier assessment when its evidence, permissions and interpretation rules remain available. If access changes, the original receipt still records the basis for that judgement.
+A snapshot identifies an evidence set and its place in the archive’s history. A multi-archive assessment identifies each snapshot. A record in their union is usable when at least one selected source authorises its use. A shared snapshot can have divergent successors. Reproduction requires the original evidence, permissions and rules. If access changes, the receipt still records the earlier judgement and its basis.
 
 \topic{What an authenticated inventory establishes}
-A commitment to an inventory lets a recipient check whether a disclosed record belongs to the identified snapshot. Selective disclosure establishes membership for the demonstrated records. Using a record also requires permission for the intended purpose and the evidence required by its profile. Withdrawing a grant limits future disclosure by its custodian. Copies already received are subject to their own custody and authorisation.
+An inventory commitment lets a recipient verify membership for each disclosed record. Use also requires permission and the evidence its profile specifies. Withdrawing permission limits future disclosure by the custodian. Earlier recipients hold their copies under their own custody and authorisation.
 
 \topic{When a dependency search can exclude a path}
-A complete search can exclude a path among the declared dependencies if it covers the relevant evidence sources and uses rules that account for every dependency in scope. An authenticated result alone establishes its relation to the committed data. Coverage also requires evidence that the derivation included every eligible input. For an incrementally maintained inventory, a verifier can establish this by checking the initial coverage and its preservation at each admitted change. A missing source, unavailable evidence or exhausted search budget leaves affected obligations open. Candidate corrections still require authority, applicability and scientific review.
+A search can exclude a declared path if it covers the relevant sources and accounts for every dependency in scope. Authentication binds results to committed data. Coverage requires evidence that every eligible input was included. For an incremental inventory, check the initial coverage and its preservation at each admitted change. Missing sources, unavailable evidence and exhausted budgets leave affected obligations open. Candidate corrections still require checks of authority, applicability and scientific warrant.
 
 \topic{Classifying a record for notice discovery}
 A separate attestation can classify an exact recognized record as outside direct notice discovery. Notices, attestations, calibration identity checks and notice freshness witnesses remain discovery inputs. The signer checks the target and uses the \texttt{signed-original} edge, role \texttt{notice-search-exclusion}, scope \texttt{notice-coverage}, and context \texttt{research-policy}. The signed compact UTF-8 JSON array contains \texttt{REP-attestation}, target identifier, lowercase hexadecimal public key, scope, role, \texttt{Ed25519}, and context, in that order.
 
 Both records belong to the evaluated inventory. The policy admits the signing key for the stated role. The recipient checks readable envelopes directly. A valid classification covers notice discovery for an unreadable record. Its value, permissions and use in a scientific argument retain their own checks. Unclassified absences and unfinished scans keep notice coverage open. Linked foreign calibrations also require complete discovery of their identity evidence.
 
-The classification applies to the record's protocol role independently of its subject. Proofs, transcriptions and measurements retain their own warrants. Receipts record notice coverage, correction authority and applicability, and open argument evidence. Local replay requires the evaluator identifier \texttt{rep-rust-rules} and the recorded horizon. The identifier names the rule set. Reproducing a particular build also requires its release or source revision. When replay obtains that horizon through an enclosing cut, its access constraints also apply.
+Classification applies across disciplines. Each argument retains its own warrant. Receipts record notice coverage, correction authority and applicability, and outstanding evidence.
+
+\topic{Replaying a historical judgement}
+The name \texttt{rep-rust-rules} can span different rules. Counting two folio references to one transcription as two witnesses can yield \emph{refuted} where counting distinct transcriptions yields \emph{unresolved}. Preserve the producing release or exact source revision alongside the evidence. The receipt omits that revision. Replay compares the reconstructed receipt with the original and respects the access constraints of any enclosing snapshot.
 
 \topic{Evaluating the cost of independent custody}
-Vary the size and history of an archive while holding a small change and a scientific question fixed. Compare the effort to verify a first disclosure, update an existing copy and recover an earlier judgement. Exercise concurrent updates, interrupted transfers and repeat delivery. Measure verification effort, retained state and transfer volume while checking whether each system preserves evidence identities, access decisions and justified outcomes. Distinguish simulations from transfers between independently operated laboratories.
+Hold the scientific question and update fixed while varying archive size and history. Compare first disclosure, incremental verification and historical replay under concurrent updates, interruption and repeat delivery. Measure checking effort, storage and transfer volume. Verify evidence identities, access decisions and verdicts. Report simulations and independent laboratory transfers separately.
 
 \partpage{Paged archive exchange}\label{app:pagedexchange}
 A page is a UTF-8 JSON object with format \texttt{naome-inventory-page}. It carries the fields \texttt{format}, \texttt{manifest}, \texttt{head}, \texttt{after}, \texttt{examined}, \texttt{complete}, \texttt{pages}, \texttt{packets}, \texttt{last}, and \texttt{descriptor}. Identifiers use lowercase hexadecimal digest strings in the form \texttt{suite:class:digest}. The bootstrap kit specifies the identifier domains and canonical record encoding.
@@ -701,5 +712,6 @@ The linked sources establish the disciplinary practices and interoperability pre
 \source{26}{https://nanopub.net/docs/guidelines/}{Nanopublication community. Guidelines for nanopublications. Four named graphs and their roles.}
 \source{27}{https://docs.mlcommons.org/croissant/docs/croissant-spec.html}{MLCommons. Croissant Format Specification, version 1.0. Machine-readable descriptions of datasets and their records.}
 \source{28}{https://database.ich.org/sites/default/files/E9-R1_Step4_Guideline_2019_1203.pdf}{ICH. E9(R1) Addendum on Estimands and Sensitivity Analysis in Clinical Trials. 2019.}
+\source{29}{https://doi.org/10.1016/0004-3702(86)90080-9}{Johan de Kleer. An assumption-based TMS. Artificial Intelligence 28(2), 127--162, 1986.}
 \normalsize
 \end{document}
