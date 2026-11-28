@@ -193,7 +193,8 @@ pub enum ArchiveCommand {
     Assess {
         head: Id,
         query: PathBuf,
-        /// Include readable warrant profiles and reviewer explanations in the output, keyed by ID.
+        /// Include readable arguments, citing records and review details, keyed by ID.
+        /// Source payloads can be retrieved separately with resolve.
         #[arg(long)]
         explain_warrants: bool,
     },
@@ -421,7 +422,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
                 "scope": evaluation::notice_coverage::SCOPE,
             },
             "replay_evaluators": evaluation::replay_evaluator_ids().collect::<Vec<_>>(),
-            "evaluators": ["simultaneous-bounds","certified-hull","signed-tests","reviewed-warrant-v1","typed-outcome","delegated","recorded-difference","least-zero","domain-inclusion","source-independence","sample-description","survey-identification","unit-grid-map"],
+            "evaluators": evaluation::argument_methods().collect::<Vec<_>>(),
         })),
         ArchiveCommand::Kit { file, sha256 } => {
             let cases = kit::test(&load(&file, MAX_BYTES)?, &sha256)?;
@@ -672,8 +673,26 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
             let mut output = json!({"id":id,"receipt":r});
             if explain_warrants {
                 let mut details = std::collections::BTreeMap::new();
-                for review in &r.warrant_reviews {
-                    for record in [review.profile, review.review] {
+                for proof in &r.argument_evidence {
+                    let ids = std::iter::once(proof.argument)
+                        .chain(
+                            proof
+                                .sources
+                                .iter()
+                                .flat_map(|source| [source.record, source.source]),
+                        )
+                        .chain(
+                            r.checks[proof.checks.clone()]
+                                .iter()
+                                .flat_map(|check| check.inputs.iter().copied()),
+                        )
+                        .chain(
+                            proof
+                                .reviews
+                                .iter()
+                                .flat_map(|review| [review.profile, review.review]),
+                        );
+                    for record in ids.filter(|id| id.format().is_some()) {
                         details
                             .entry(record)
                             .or_insert_with(|| db.read_head(head, record, "read").ok());

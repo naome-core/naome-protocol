@@ -1,5 +1,5 @@
 use crate::{
-    evaluation::{Receipt, Standing, Status},
+    evaluation::{ArgumentEvidence, Receipt, Standing, Status},
     profile::{Document, Kind},
     wire::Id,
 };
@@ -33,10 +33,17 @@ pub(super) fn evaluate(
     millimetres: MillimetreFormat,
     read: impl Fn(Id) -> Result<Document>,
     out: &mut Receipt,
+    proof: &mut ArgumentEvidence,
 ) -> Result<Vec<Standing>> {
     let pred: String = c.field("predicate")?;
-    let evidence = |role: &str, kind: Kind| -> Result<Document> {
-        let d = read(a.one(role)?)?;
+    let argument = proof.argument;
+    let mut source = |record, id| -> Result<Document> {
+        let doc = read(id)?;
+        proof.cite(record, id);
+        Ok(doc)
+    };
+    let mut evidence = |role: &str, kind: Kind| -> Result<Document> {
+        let d = source(argument, a.one(role)?)?;
         ensure!(d.kind == kind, "wrong evidence kind");
         Ok(d)
     };
@@ -93,13 +100,13 @@ pub(super) fn evaluate(
             let mut manuscripts = BTreeSet::new();
             let mut copies = 0;
             for id in a.roles("transcription") {
-                let d = read(id)?;
+                let d = source(argument, id)?;
                 ensure!(
                     d.kind == Kind::Derivation && d.subject == c.subject && d.scope == c.scope,
                     "wrong transcription scope"
                 );
                 let ancestor = d.one("manuscript")?;
-                read(ancestor)?;
+                source(id, ancestor)?;
                 manuscripts.insert(ancestor);
                 copies += 1;
             }
@@ -119,7 +126,7 @@ pub(super) fn evaluate(
             let mut units = BTreeSet::new();
             let mut rider_only = true;
             for id in a.roles("response") {
-                let r = read(id)?;
+                let r = source(argument, id)?;
                 ensure!(
                     r.kind == Kind::Occurrence
                         && r.scope == c.scope
@@ -179,7 +186,7 @@ pub(super) fn evaluate(
             let mut counter = None;
             let mut cases = vec![];
             for id in a.roles("trace") {
-                let d = read(id)?;
+                let d = source(argument, id)?;
                 ensure!(
                     d.kind == Kind::Occurrence && d.scope == c.scope && d.subject == c.subject,
                     "trace scope mismatch"

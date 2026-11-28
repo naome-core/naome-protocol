@@ -305,7 +305,7 @@ impl EvaluationContext<'_, '_> {
                 "integer micrometres; subtract differential bias once",
                 &a.roles("reading").collect::<Vec<_>>(),
             );
-            if pred.starts_with("score-") {
+            if self.rules.arguments.check_only(&pred) {
                 out.check(&pred, score, "frozen hull rule", &[a.one("plan")?]);
             } else {
                 if joint[0] > joint[1] {

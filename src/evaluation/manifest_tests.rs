@@ -39,7 +39,15 @@ fn archived_and_current_rules_apply_their_own_manifest_encoding() -> Result<()> 
         let new = assess_for_evaluator(&archive, &head, &query, EVALUATOR_ID)?;
         assert_eq!(new.horizon_complete, canonical);
         if canonical {
-            assert_eq!(serde_json::to_value(&new)?, serde_json::to_value(&old)?);
+            let mut current = serde_json::to_value(&new)?;
+            assert!(
+                current
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("argument_evidence")
+                    .is_some()
+            );
+            assert_eq!(current, serde_json::to_value(&old)?);
         } else {
             assert_eq!(new.result, Some(Standing::Unresolved));
             assert!(

@@ -957,7 +957,15 @@ fn historical_receipts_replay_with_their_original_limits() -> Result<()> {
         let mut query = original_query.clone();
         query.budget = budget;
         query.byte_limit = byte_limit;
-        let transcript = serde_json::to_value(assess(&archive, &historical, &query)?)?;
+        let mut transcript = serde_json::to_value(assess(&archive, &historical, &query)?)?;
+        // The historical writer predates per-argument evidence. All shared fields must match.
+        assert!(
+            transcript
+                .as_object_mut()
+                .unwrap()
+                .remove("argument_evidence")
+                .is_some()
+        );
         assert_eq!(transcript, recorded.fields["original_transcript"]);
         // Historical writers could save this assessment with its original limits.
         let mut receipt = recorded.clone();

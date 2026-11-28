@@ -1,3 +1,4 @@
+mod argument_evidence;
 pub(crate) mod calibration_identity;
 pub(crate) mod correction;
 pub(crate) mod dependency_correction;
@@ -12,6 +13,9 @@ mod replay;
 mod reviewed_warrant;
 mod rules;
 mod science;
+#[cfg(feature = "cli")]
+pub(crate) use argument_evidence::argument_methods;
+pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
 use calibration_identity::CalibrationIdentities;
 use correction::{
     MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks, WithdrawalRules,
@@ -26,9 +30,9 @@ pub use question::{QuestionRecord, QuestionView};
 pub(crate) use replay::rebuild_receipt;
 pub use replay::{Reassessment, ReceiptReplay};
 pub use reviewed_warrant::WarrantReview;
-use rules::EvaluatorRules;
 #[cfg(feature = "cli")]
 pub(crate) use rules::replay_evaluator_ids;
+use rules::{ArgumentRules, EvaluatorRules};
 pub(crate) use rules::{EVALUATOR_ID, manifest_encoding};
 #[cfg(feature = "cli")]
 pub(crate) use rules::{FIXTURE_EVALUATOR_ID, V0_1_0_EVALUATOR_ID};
@@ -116,7 +120,11 @@ pub struct Receipt {
     pub horizon_complete: bool,
     pub branches: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Kept only for serializing the pinned transcript of the earlier writer.
+    #[doc(hidden)]
     pub warrant_reviews: Vec<WarrantReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argument_evidence: Vec<ArgumentEvidence>,
     pub obligations: BTreeSet<String>,
     pub dependencies: BTreeSet<Id>,
     pub visible_notices: BTreeSet<Id>,
@@ -178,6 +186,7 @@ pub struct EvaluationContext<'a, 'db> {
     inventory: &'a ReadInventory,
     aliases: Equivalence,
     policy: Document,
+    policy_id: Id,
     rules: &'static EvaluatorRules,
     calibration_identities: CalibrationIdentities,
     input_corrections: bool,
@@ -284,7 +293,13 @@ impl<'db> EvaluationContext<'_, 'db> {
         }
         Ok(open)
     }
-    fn signed_tests(&self, c: &Document, a: &Document, out: &mut Receipt) -> Result<Vec<Standing>> {
+    fn signed_tests(
+        &self,
+        c: &Document,
+        a: &Document,
+        out: &mut Receipt,
+        proof: &mut ArgumentEvidence,
+    ) -> Result<Vec<Standing>> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Rule {
@@ -321,6 +336,12 @@ impl<'db> EvaluationContext<'_, 'db> {
                 outcomes.insert(test.clone(), status).is_none(),
                 "ambiguous test inputs"
             );
+            if status == Status::Pass && rule.scientific.contains(&test) {
+                let cited = proof.signed_sources(id, d, self);
+                if rule.required.contains(&test) && !cited {
+                    proof.uncited_required_tests.insert(test.clone());
+                }
+            }
             out.check(
                 &test,
                 status,
@@ -373,15 +394,24 @@ impl<'db> EvaluationContext<'_, 'db> {
         &self,
         c: &Document,
         a: &Document,
-        id: Id,
+        proof: &mut ArgumentEvidence,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
     ) -> Result<Vec<Standing>> {
+        let id = proof.argument;
         match a.field::<String>("method")?.as_str() {
-            "simultaneous-bounds" => self.measurement(c, a, out, withdrawals),
-            "signed-tests" => self.signed_tests(c, a, out),
-            reviewed_warrant::METHOD if self.rules.reviewed_warrants => {
-                self.reviewed_warrant(c, a, id, out)
+            "simultaneous-bounds" => {
+                let result = self.measurement(c, a, out, withdrawals)?;
+                for edge in &a.inputs {
+                    if edge.role != "claim" {
+                        proof.cite(id, edge.target);
+                    }
+                }
+                Ok(result)
+            }
+            "signed-tests" => self.signed_tests(c, a, out, proof),
+            method if Some(method) == self.rules.arguments.review_method() => {
+                self.reviewed_warrant(c, a, proof, out)
             }
             "typed-outcome" => {
                 ensure!(
@@ -407,6 +437,10 @@ impl<'db> EvaluationContext<'_, 'db> {
                     "profile-checked target attested by an admitted issuer",
                     &[id, profile_id, outcome_id, signature],
                 );
+                proof.cite(id, outcome_id);
+                for source in outcome.roles("variant-source") {
+                    proof.cite(outcome_id, source);
+                }
                 out.branches.push(json!({"training_target":target}));
                 Ok(vec![Standing::Supported])
             }
@@ -425,8 +459,13 @@ impl<'db> EvaluationContext<'_, 'db> {
                 let hull = p.field::<[i64; 2]>("hull")?;
                 ensure!(hull[0] <= hull[1], "empty certified hull");
                 let score = Predicate::from_claim(c)?.score(hull);
+                proof.cite(id, p_id);
                 out.branches.push(json!({"hull":hull,"score":score}));
-                if c.field::<String>("predicate")?.starts_with("score-") {
+                if self
+                    .rules
+                    .arguments
+                    .check_only(&c.field::<String>("predicate")?)
+                {
                     out.check(
                         "certified hull score",
                         score,
@@ -494,6 +533,9 @@ impl<'db> EvaluationContext<'_, 'db> {
                 {
                     return Ok(vec![]);
                 }
+                if self.rules.arguments == ArgumentRules::Unified {
+                    self.delegated_sources(original, r, &original_view, proof)?;
+                }
                 Ok(vec![r.field("result")?])
             }
             method => science::evaluate(
@@ -509,6 +551,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                         .context("missing scientific input")
                 },
                 out,
+                proof,
             ),
         }
     }
@@ -635,7 +678,7 @@ fn assess_in(
         .as_ref()
         .ok()
         .and_then(|c| c.field::<String>("predicate").ok())
-        .is_some_and(|x| x.starts_with("score-"));
+        .is_some_and(|x| rules.arguments.check_only(&x));
     out.result = if score {
         None
     } else {
@@ -649,6 +692,17 @@ fn assess_in(
             policy.kind == Kind::Policy && policy.scope == "research-policy-1",
             "unsupported query policy"
         );
+        let unified = rules.arguments == ArgumentRules::Unified;
+        let source_required = if unified && policy.fields.contains_key("source_required_for") {
+            let predicates: BTreeSet<String> = policy.field("source_required_for")?;
+            ensure!(
+                predicates.iter().all(|p| !p.trim().is_empty()),
+                "empty source policy predicate"
+            );
+            predicates.contains(&c.field::<String>("predicate")?)
+        } else {
+            false
+        };
         out.dependencies.extend([q.target, q.policy]);
         let coverage = rules
             .notice_coverage
@@ -696,6 +750,7 @@ fn assess_in(
             inventory,
             aliases,
             policy,
+            policy_id: q.policy,
             rules,
             calibration_identities,
             input_corrections: corrections.input_versions,
@@ -728,6 +783,11 @@ fn assess_in(
             // Preserve the archival provenance used to replay historical receipts.
             out.dependencies.extend(&evidence.visited);
             let argument = view.doc(arg, Kind::Argument);
+            let mut proof =
+                ArgumentEvidence::new(arg, argument.as_ref().ok().copied(), source_required, out);
+            if !score {
+                proof.result = Some(Standing::Unresolved);
+            }
             let recorded_reading = argument
                 .as_ref()
                 .ok()
@@ -745,6 +805,9 @@ fn assess_in(
                     "argument has missing or restricted inputs",
                     &[arg],
                 );
+                if unified {
+                    proof.finish(out);
+                }
                 continue;
             }
             let result = (|| -> Result<Vec<Standing>> {
@@ -821,16 +884,30 @@ fn assess_in(
                     !view.challenged(&c.scope, &premises.visited, measurement, out, withdrawals)?,
                     "argument under an admitted notice"
                 );
-                view.warrant(&c, a, arg, out, withdrawals)
+                let results = view.warrant(&c, a, &mut proof, out, withdrawals)?;
+                proof.require_source()?;
+                Ok(results)
             })();
             match result {
                 Ok(results) => {
-                    for r in results {
-                        pro |= matches!(r, Standing::Supported | Standing::Contested);
-                        con |= matches!(r, Standing::Refuted | Standing::Contested);
+                    let supported = results
+                        .iter()
+                        .any(|r| matches!(r, Standing::Supported | Standing::Contested));
+                    let refuted = results
+                        .iter()
+                        .any(|r| matches!(r, Standing::Refuted | Standing::Contested));
+                    pro |= supported;
+                    con |= refuted;
+                    if !score {
+                        proof.result = Some(Standing::both(supported, refuted));
                     }
                 }
                 Err(e) => out.unknown("argument warrant", &e.to_string(), &[arg]),
+            }
+            if unified {
+                proof.finish(out);
+            } else {
+                out.warrant_reviews.extend(proof.reviews);
             }
         }
         if rules.notice_coverage.is_some() && !q.arguments.is_empty() {
@@ -1035,6 +1112,13 @@ pub(crate) fn receipt_document(
             .into_iter()
             .map(|x| link("argument", x)),
     );
+    if evaluator == EVALUATOR_ID {
+        for citation in r.contributing_sources() {
+            let mut witness = link("source-witness", citation.record);
+            witness.qualifier = citation.source.to_string();
+            edges.push(witness);
+        }
+    }
     edges.extend(r.dependencies.iter().map(|x| link("dependency", *x)));
     edges.extend(r.visible_notices.iter().map(|x| link("visible-notice", *x)));
     edges.extend(

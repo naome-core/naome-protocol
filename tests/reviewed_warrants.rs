@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 
 const SCOPE: &str = "bridge opening";
-const METHOD: &str = "reviewed-warrant-v1";
+const METHOD: &str = "reviewed-warrant";
 
 fn record(db: &Archive, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
     put(db, Format::B, kind, "bridge", SCOPE, fields, links)
@@ -39,6 +39,9 @@ fn policy(db: &Archive, profiles: &[Id], correction_source: Id) -> Result<Id> {
         "recipient",
         "research-policy-1",
         json!({"acquisition_basis":"admitted-custody","keys":{"archivist":[key(10)]},
+               "source_required_for":["historical-attribution"],
+               "rules":{"dating":{"predicate":"historical-attribution","polarity":"pro","role":"archivist",
+                                   "scientific":["date"],"required":["date"],"exemptions":{}}},
                "input_correction_keys":{SCOPE:{(correction_source.to_string()):[key(11)]}}}),
         profiles
             .iter()
@@ -129,7 +132,16 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
             .iter()
             .any(|b| b.get("joint").is_some())
     );
-    assert_eq!(physical["warrant_records"], json!({}));
+    assert_eq!(
+        physical["receipt"]["argument_evidence"][0]["basis"],
+        "computed"
+    );
+    assert!(
+        physical["warrant_records"]
+            .as_object()
+            .unwrap()
+            .contains_key(&calibration.queries[2].arguments[0].to_string())
+    );
 
     let public = Id::blob(PUBLIC);
     let minutes = db.blob(
@@ -189,6 +201,20 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
         .insert("status".into(), json!("unknown"));
     let (minutes_review, _) = submit(&db, &minutes_on_opening, 10)?;
     let minutes_arg = argument(&db, opening, warrant, &[minutes_review])?;
+    let signoff = record(
+        &db,
+        Kind::Assessment,
+        json!({"rule":"dating","test":"date","status":"pass"}),
+        vec![link("claim", opening)],
+    )?;
+    sign(&db, Format::B, signoff, SCOPE, "archivist", 10)?;
+    let uncited = record(
+        &db,
+        Kind::Argument,
+        json!({"method":"signed-tests","rule":"dating"}),
+        vec![link("test", signoff), link("claim", opening)],
+    )?;
+    let mixed_query = query(opening, policy, &[watch_arg, uncited])?;
     let initial = db.snapshot_id("sources", Default::default())?;
     let open = assess_cli(
         root,
@@ -197,14 +223,17 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
         true,
     )?;
     assert_eq!(open["receipt"]["result"], "unresolved");
-    assert_eq!(open["receipt"]["warrant_reviews"][0]["status"], "unknown");
+    assert_eq!(
+        open["receipt"]["argument_evidence"][0]["reviews"][0]["status"],
+        "unknown"
+    );
     let order_result = assess_cli(root, initial, &order_query, true)?;
     let compact = assess_cli(root, initial, &order_query, false)?;
     assert_eq!(compact["id"], order_result["id"]);
     assert_eq!(compact["receipt"], order_result["receipt"]);
     assert!(compact.get("warrant_records").is_none());
     assert!(!compact.to_string().contains("The decision fixes"));
-    let trace = &compact["receipt"]["warrant_reviews"][0];
+    let trace = &compact["receipt"]["argument_evidence"][0]["reviews"][0];
     assert_eq!(compact["receipt"]["result"], "supported");
     assert_eq!(trace["signature"], json!(order_signature));
     assert_eq!(trace["sources"], json!([minutes]));
@@ -221,6 +250,12 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     );
     let opening_result = assess_cli(root, initial, &watch_query, true)?;
     assert_eq!(opening_result["receipt"]["result"], "supported");
+
+    let mixed_result = assess_cli(root, initial, &mixed_query, false)?;
+    let contributions = &mixed_result["receipt"]["argument_evidence"];
+    assert_eq!(contributions[0]["result"], "supported");
+    assert_eq!(contributions[1]["result"], "unresolved");
+    assert_eq!(contributions[1]["source_required"], true);
 
     let revised = db.blob(b"date,event\n1 July,bridge opened\n", public)?;
     let notice = record(
@@ -248,6 +283,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     for (original, standing) in [
         (&order_result, "supported"),
         (&opening_result, "unresolved"),
+        (&mixed_result, "unresolved"),
     ] {
         let id = original["id"].as_str().unwrap();
         let successor = cli(root, &["reassess", id, "--head", &after])?;
@@ -344,12 +380,12 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
     let (dating, _) = submit(&db, &dating_review, 10)?;
     let complete = decide(multiple, &[identity, dating])?;
     assert_eq!(complete.result, Some(Standing::Supported));
-    assert_eq!(complete.warrant_reviews.len(), 2);
+    assert_eq!(complete.argument_evidence[0].reviews.len(), 2);
     let mut incomplete = dating_review;
     incomplete.fields.remove("reason");
     let partial = decide(multiple, &[identity, submit(&db, &incomplete, 10)?.0])?;
-    assert_eq!(partial.warrant_reviews.len(), 1);
-    assert_eq!(partial.warrant_reviews[0].review, identity);
+    assert_eq!(partial.argument_evidence[0].reviews.len(), 1);
+    assert_eq!(partial.argument_evidence[0].reviews[0].review, identity);
     denied(partial, "missing reason");
     for (field, value, reason) in [
         ("status", json!("unknown"), "left criterion dating open"),
@@ -391,7 +427,14 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
     );
     let contested = assess(&db, &head, &query(claim, policy, &[supported, opposed])?)?;
     assert_eq!(contested.result, Some(Standing::Contested));
-    assert_eq!(contested.warrant_reviews.len(), 2);
+    assert_eq!(
+        contested
+            .argument_evidence
+            .iter()
+            .map(|a| a.reviews.len())
+            .sum::<usize>(),
+        2
+    );
     db.withdraw(source)?;
     let missing = assess(&db, &head, &query(claim, policy, &[supported])?)?;
     assert_eq!(missing.result, Some(Standing::Unresolved));

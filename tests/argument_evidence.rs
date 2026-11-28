@@ -1,0 +1,234 @@
+#![cfg(feature = "cli")]
+
+use anyhow::Result;
+use naome_protocol::{
+    evaluation::{Query, SourceUse, Standing, WarrantBasis},
+    fixture::{fixture_key, put, sign},
+    profile::{Kind, Link, PUBLIC, link},
+    store::Archive,
+    wire::{Format, Id},
+};
+use serde_json::{Value, json};
+
+const SCOPE: &str = "bridge opening";
+const PREDICATE: &str = "score-concert";
+
+fn record(db: &Archive, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
+    put(db, Format::A, kind, "source archive", SCOPE, fields, links)
+}
+
+fn policy(db: &Archive, required_for: Value, source: Id, predicate: &str) -> Result<Id> {
+    let key = hex::encode(fixture_key(19).verifying_key().to_bytes());
+    put(
+        db,
+        Format::A,
+        Kind::Policy,
+        "recipient",
+        "research-policy-1",
+        json!({"keys":{"archivist":[key],"assessor":[key]},
+            "source_required_for":required_for,
+            "input_correction_keys":{SCOPE:{(source.to_string()):[key]}},
+            "rules":{"date":{"predicate":predicate,"polarity":"pro","role":"archivist",
+                "scientific":["date","corroboration"],"required":["date"],"exemptions":{}}}
+        }),
+        vec![],
+    )
+}
+
+fn check(db: &Archive, target: Id, test: &str, citations: &[Link]) -> Result<Id> {
+    let mut links = vec![link("claim", target)];
+    links.extend_from_slice(citations);
+    let id = record(
+        db,
+        Kind::Assessment,
+        json!({"rule":"date","test":test,"status":"pass"}),
+        links,
+    )?;
+    sign(db, Format::A, id, SCOPE, "archivist", 19)?;
+    Ok(id)
+}
+
+fn signed_argument(db: &Archive, target: Id, tests: &[Id], extra: &[Link]) -> Result<Id> {
+    let mut links = vec![link("claim", target)];
+    links.extend(tests.iter().map(|id| link("test", *id)));
+    links.extend_from_slice(extra);
+    record(
+        db,
+        Kind::Argument,
+        json!({"method":"signed-tests","rule":"date"}),
+        links,
+    )
+}
+
+fn query(target: Id, policy: Id, arguments: &[Id]) -> Result<Query> {
+    Ok(serde_json::from_value(
+        json!({"target":target,"policy":policy,"arguments":arguments,"budget":1000}),
+    )?)
+}
+
+fn delegate(db: &Archive, target: Id, receipt: Id) -> Result<Id> {
+    sign(db, Format::A, receipt, SCOPE, "assessor", 19)?;
+    record(
+        db,
+        Kind::Argument,
+        json!({"method":"delegated"}),
+        vec![link("claim", target), link("receipt", receipt)],
+    )
+}
+
+#[test]
+fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
+    let db = Archive::memory()?;
+    let source = db.blob(b"date,event\nJune,opening\n", Id::blob(PUBLIC))?;
+    let target = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"opening-date"}),
+        vec![],
+    )?;
+    let strict = policy(&db, json!(["opening-date"]), source, "opening-date")?;
+    let optional = policy(&db, json!(["another-predicate"]), source, "opening-date")?;
+    let malformed = policy(&db, json!({"opening-date":true}), source, "opening-date")?;
+    let extent = json!({"profile":"table-rows-1","selector":{"ranges":[[0,1]],"columns":["date"]}});
+    let mut citation = link("source-input", source);
+    citation.qualifier = extent.to_string();
+    let sourced = check(&db, target, "date", std::slice::from_ref(&citation))?;
+    let bare = check(&db, target, "date", &[])?;
+    let corroboration = check(
+        &db,
+        target,
+        "corroboration",
+        std::slice::from_ref(&citation),
+    )?;
+    let grounded = signed_argument(&db, target, &[sourced], &[])?;
+    // A citation added outside the signed judgement cannot change what the signer relied on.
+    let ungrounded = signed_argument(&db, target, &[bare], std::slice::from_ref(&citation))?;
+    let mixed = signed_argument(&db, target, &[bare, corroboration], &[])?;
+    let before = db.snapshot_id("before", Default::default())?;
+    let assess = |head, policy, args: &[Id]| {
+        db.assess_and_deposit(head, &query(target, policy, args)?, Format::B)
+    };
+    let (_, combined) = assess(before, strict, &[ungrounded, grounded])?;
+    assert_eq!(combined.result, Some(Standing::Supported));
+    let [first, second] = combined.argument_evidence.as_slice() else {
+        panic!("expected two argument receipts")
+    };
+    assert_eq!(first.result, Some(Standing::Unresolved));
+    assert!(first.source_required && first.sources.is_empty());
+    assert_eq!(second.basis, Some(WarrantBasis::Attested));
+    assert_eq!(
+        second.sources,
+        [SourceUse {
+            record: sourced,
+            source
+        }]
+        .into()
+    );
+    assert_eq!(first.checks.end, second.checks.start);
+    assert_eq!(second.result, Some(Standing::Supported));
+    assert!(!assess(before, malformed, &[grounded])?.1.horizon_complete);
+    assert_eq!(
+        assess(before, strict, &[mixed])?.1.result,
+        Some(Standing::Unresolved)
+    );
+    let (bare_receipt, _) = assess(before, optional, &[mixed])?;
+    let (sourced_receipt, _) = assess(before, strict, &[grounded])?;
+    let bare_delegation = delegate(&db, target, bare_receipt)?;
+    let sourced_delegation = delegate(&db, target, sourced_receipt)?;
+    let signed_head = db.snapshot_id("signed receipts", [before].into())?;
+    let (_, reused) = assess(signed_head, strict, &[sourced_delegation, bare_delegation])?;
+    assert_eq!(
+        reused.argument_evidence[0].basis,
+        Some(WarrantBasis::Delegated)
+    );
+    assert_eq!(reused.argument_evidence[0].sources, second.sources);
+    assert_eq!(
+        reused.argument_evidence[0].result,
+        Some(Standing::Supported)
+    );
+    assert_eq!(
+        reused.argument_evidence[1].result,
+        Some(Standing::Unresolved)
+    );
+    assert_eq!(
+        assess(signed_head, optional, &[bare_delegation])?.1.result,
+        Some(Standing::Supported)
+    );
+
+    let revised = db.blob(b"date,event\nJuly,opening\n", Id::blob(PUBLIC))?;
+    let notice = record(
+        &db,
+        Kind::Notice,
+        json!({"action":"correct-input","coverage":extent,"reason":"The month was transcribed incorrectly."}),
+        vec![link("source-version", source), link("evidence", revised)],
+    )?;
+    sign(&db, Format::A, notice, SCOPE, "input-correction", 19)?;
+    let after = db.snapshot_id("corrected", [signed_head].into())?;
+    // The bare assertion with no citation at all remains independent of this correction.
+    // Use it in a new query beside the now corrected source-grounded assertion.
+    let plain = signed_argument(&db, target, &[bare], &[])?;
+    let head = db.snapshot_id("all arguments", [after].into())?;
+    let args = [grounded, plain, sourced_delegation];
+    assert_eq!(
+        assess(head, strict, &args)?.1.result,
+        Some(Standing::Unresolved)
+    );
+    assert_eq!(
+        assess(head, optional, &args)?.1.result,
+        Some(Standing::Supported)
+    );
+    assert!(db.replay_local_assessment(sourced_receipt)?.matches);
+    Ok(())
+}
+
+#[test]
+fn a_claim_in_another_wire_format_cannot_supply_its_own_source() -> Result<()> {
+    let db = Archive::memory()?;
+    let target = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"opening-date"}),
+        vec![],
+    )?;
+    let migration = db.migrate(
+        &db.snapshot("original claim", Default::default())?,
+        Format::B,
+        "archivist",
+    )?;
+    let other_format = migration.pairs[&target];
+    let strict = policy(&db, json!(["opening-date"]), target, "opening-date")?;
+    let test = check(&db, target, "date", &[link("source-input", other_format)])?;
+    let arg = signed_argument(&db, target, &[test], &[])?;
+    let mut query = query(target, strict, &[arg])?;
+    query.mappings.push(migration.mapping);
+    let head = db.snapshot_id("mapped claim and signed judgement", Default::default())?;
+    let (_, receipt) = db.assess_and_deposit(head, &query, Format::B)?;
+    assert!(receipt.horizon_complete);
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert!(receipt.argument_evidence[0].sources.is_empty());
+    Ok(())
+}
+
+#[test]
+fn only_the_two_native_score_queries_omit_a_claim_result() -> Result<()> {
+    let db = Archive::memory()?;
+    let evidence = db.blob(b"source text", Id::blob(PUBLIC))?;
+    for (predicate, expected) in [
+        (PREDICATE, Some(Standing::Supported)),
+        ("score-above-local", Some(Standing::Supported)),
+        ("score-above", None),
+        ("score-within", None),
+    ] {
+        let target = record(&db, Kind::Claim, json!({"predicate":predicate}), vec![])?;
+        let p = policy(&db, json!([predicate]), evidence, predicate)?;
+        let test = check(&db, target, "date", &[link("source-input", evidence)])?;
+        let arg = signed_argument(&db, target, &[test], &[])?;
+        let head = db.snapshot_id(predicate, Default::default())?;
+        let (id, receipt) = db.assess_and_deposit(head, &query(target, p, &[arg])?, Format::A)?;
+        assert!(receipt.horizon_complete);
+        assert_eq!(receipt.result, expected, "{predicate}");
+        assert_eq!(receipt.argument_evidence[0].result, expected);
+        assert!(db.replay_local_assessment(id)?.matches);
+    }
+    Ok(())
+}

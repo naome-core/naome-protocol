@@ -1,5 +1,5 @@
 //! A policy admits a profile by content ID. Each signed review explains one criterion.
-use super::{EvaluationContext, Receipt, Standing, Status};
+use super::{ArgumentEvidence, EvaluationContext, Receipt, Standing, Status};
 use crate::{
     profile::{Document, Kind},
     wire::Id,
@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub(super) const METHOD: &str = "reviewed-warrant-v1";
+pub(super) const METHOD: &str = "reviewed-warrant";
 
 /// Provenance of one signed judgement. The review retains the authored reasoning and locators.
 #[derive(Debug, Serialize, Deserialize)]
@@ -28,9 +28,10 @@ impl EvaluationContext<'_, '_> {
         &self,
         claim: &Document,
         argument: &Document,
-        argument_id: Id,
+        proof: &mut ArgumentEvidence,
         out: &mut Receipt,
     ) -> Result<Vec<Standing>> {
+        let argument_id = proof.argument;
         let profile_id = argument.one("warrant-profile")?;
         ensure!(
             self.policy
@@ -44,7 +45,7 @@ impl EvaluationContext<'_, '_> {
         let polarity: String = profile.field("polarity")?;
         let predicate: String = profile.field("predicate")?;
         ensure!(
-            profile.scope == METHOD
+            Some(profile.scope.as_str()) == self.rules.arguments.review_method()
                 && !predicate.trim().is_empty()
                 && predicate == claim.field::<String>("predicate")?
                 && matches!(polarity.as_str(), "pro" | "con")
@@ -120,7 +121,12 @@ impl EvaluationContext<'_, '_> {
                 &[review_id],
             );
             // Keep the authored reasons and locators in the access-controlled review.
-            out.warrant_reviews.push(WarrantReview {
+            let cited = proof.signed_sources(review_id, review, self);
+            ensure!(
+                self.rules.arguments != super::ArgumentRules::Unified || cited,
+                "review requires a source distinct from its claim and policy"
+            );
+            proof.reviews.push(WarrantReview {
                 argument: argument_id,
                 profile: profile_id,
                 criterion: name.clone(),
