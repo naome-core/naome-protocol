@@ -176,10 +176,17 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
         .filter_map(|i| west.read(&s1, i, "read").ok())
         .find(|d| d.one("signed-original").ok() == Some(id))
         .expect("original signature");
-    let trusted = [hex::encode(
-        fixture::fixture_key(4).verifying_key().to_bytes(),
-    )]
-    .into();
+    let key = fixture::fixture_key(4).verifying_key();
+    let public = hex::encode(key.to_bytes());
+    let message = format!(
+        r#"["REP-attestation","{id}","{public}","transition-1","assessor","Ed25519","research-policy"]"#
+    );
+    let signature = hex::decode(sig.field::<String>("signature")?)?;
+    key.verify_strict(
+        message.as_bytes(),
+        &ed25519_dalek::Signature::from_slice(&signature)?,
+    )?;
+    let trusted = [public].into();
     profile::verify_attestation(
         &sig,
         id,

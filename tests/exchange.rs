@@ -91,6 +91,8 @@ fn cli_export_preserves_exchange_bytes_and_existing_files() -> Result<()> {
 fn bootstrap_kit_and_published_record_identity() -> Result<()> {
     let digest = "48367bebac79d394b4e13f004988c1141c977b295574ceafd716f29e39732dab";
     let len = 80;
+    let package: serde_json::Value = serde_json::from_slice(kit::bytes())?;
+    assert_eq!(package[0], "REP-kit");
     let cases = kit::test(kit::bytes(), &kit::pin())?;
     assert_eq!(cases.len(), 7);
     assert!(cases.iter().all(|c| c.matches));

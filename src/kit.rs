@@ -32,7 +32,7 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
     );
     let k: Kit = serde_json::from_slice(input)?;
     ensure!(
-        k.0 == "REP-kit-1" && k.1 == "A" && serde_json::to_vec(&k)? == input,
+        k.0 == "REP-kit" && k.1 == "A" && serde_json::to_vec(&k)? == input,
         "noncanonical kit"
     );
     let mut res = BTreeMap::new();

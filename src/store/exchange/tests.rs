@@ -147,6 +147,10 @@ fn acknowledged_ranges_resume_after_reopen_and_retry_without_advancing_twice() -
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("receiver.sqlite");
     let first = fetch(None)?;
+    assert_eq!(
+        serde_json::to_value(&first)?["format"],
+        "naome-inventory-page"
+    );
     let next = fetch(first.progress().continuation)?;
     let mut receiver = Archive::open(&path)?;
     assert!(

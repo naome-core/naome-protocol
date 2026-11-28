@@ -23,7 +23,7 @@ use std::{
 
 const PAGE_LIMIT: usize = 1024;
 const WIRE_BYTES: usize = 72 * 1024 * 1024;
-const FORMAT: &str = "naome-inventory-page-2";
+const FORMAT: &str = "naome-inventory-page";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

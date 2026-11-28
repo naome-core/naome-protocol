@@ -375,7 +375,7 @@ fn signature_message(
     context: &str,
 ) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&json!([
-        "REP-attestation-1",
+        "REP-attestation",
         target.to_string(),
         public,
         scope,
