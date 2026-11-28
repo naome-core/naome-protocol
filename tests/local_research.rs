@@ -660,6 +660,46 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
 }
 
 #[test]
+fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let path = root.join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive, Format::A)?;
+    let notice = fixture::notice(&archive, Format::A, case.calibration, 80, 1)?;
+    let head = archive
+        .snapshot("atomic receipt", Default::default())?
+        .id()?
+        .to_string();
+    let mut query = case.queries[2].clone();
+    drop(archive);
+    let status = run(&path, root, &["status"])?;
+    assert_eq!(status["archive"]["pending_objects"], 0);
+    query.required_notices = vec![notice, notice];
+    fs::write(root.join("query.json"), serde_json::to_vec(&query)?)?;
+    for _ in 0..2 {
+        let failed = invoke(&path, root, &["assess", &head, "query.json"])?;
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("duplicate or empty role"));
+        assert_eq!(run(&path, root, &["status"])?, status);
+        assert_eq!(run(&path, root, &["snapshot", "atomic receipt"])?, head);
+    }
+    query.required_notices.pop();
+    fs::write(root.join("query.json"), serde_json::to_vec(&query)?)?;
+    let receipt = run(&path, root, &["assess", &head, "query.json"])?;
+    assert_eq!(run(&path, root, &["assess", &head, "query.json"])?, receipt);
+    assert_eq!(
+        run(
+            &path,
+            root,
+            &["replay", identifier(&receipt["id"]), "--require-match"]
+        )?["matches"],
+        true
+    );
+    Ok(())
+}
+
+#[test]
 fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();

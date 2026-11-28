@@ -914,12 +914,25 @@ pub(crate) fn deposit_receipt_for_evaluator(
     predecessor: Option<Id>,
 ) -> Result<Id> {
     check_receipt_budget(q)?;
+    // Reassessment already owns the transaction for its predecessor and successor.
+    let transaction = if store.db.is_autocommit() {
+        Some(rusqlite::Transaction::new_unchecked(
+            &store.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
+    } else {
+        None
+    };
     let snapshot_id = store.deposit_manifest(s)?;
-    store.document(
+    let id = store.document(
         &receipt_document(store, s, snapshot_id, q, r, evaluator, predecessor)?,
         f,
         Id::blob(PUBLIC),
-    )
+    )?;
+    if let Some(transaction) = transaction {
+        transaction.commit()?;
+    }
+    Ok(id)
 }
 pub(crate) fn receipt_document(
     store: &Archive,
