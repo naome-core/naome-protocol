@@ -79,3 +79,81 @@ fn record_budget_suffix_keeps_the_previous_receipt_replayable() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
+    let archive = Archive::memory()?;
+    let put = |kind, scope: &str, fields, links| {
+        fixture::put(&archive, Format::A, kind, "grid", scope, fields, links)
+    };
+    let policy = put(
+        Kind::Policy,
+        "research-policy-1",
+        json!({"keys": {}, "acquisition_basis": "admitted-custody"}),
+        vec![],
+    )?;
+    let claim = put(
+        Kind::Claim,
+        "audit",
+        json!({"predicate": "exact-translation"}),
+        vec![],
+    )?;
+    let profile = |unit, functional| {
+        put(
+            Kind::Profile,
+            "audit",
+            json!({"unit": unit, "functional": functional, "max_um": 1000, "step_um": 1}),
+            vec![],
+        )
+    };
+    let source = profile("um", "peak-to-peak")?;
+    let target = profile("mm", "endpoint-change")?;
+    let trace = put(
+        Kind::Occurrence,
+        "audit",
+        json!({"positions_um": [125, 0]}),
+        vec![],
+    )?;
+    let argument = put(
+        Kind::Argument,
+        "audit",
+        json!({"method": "unit-grid-map"}),
+        vec![
+            link("claim", claim),
+            link("source-profile", source),
+            link("target-profile", target),
+            link("trace", trace),
+        ],
+    )?;
+    let head = archive.snapshot("grid", Default::default())?;
+    let query = serde_json::from_value(json!({
+        "arguments": [argument], "target": claim, "policy": policy, "budget": 1000
+    }))?;
+    for (evaluator, expected_mm) in [("rep-rust-rules-9", "0.125"), (EVALUATOR_ID, "-0.125")] {
+        let transcript = assess_for_evaluator(&archive, &head, &query, evaluator)?;
+        assert_eq!(transcript.result, Some(Standing::Refuted));
+        assert_eq!(
+            transcript.branches[0]["reference_cases"][0]["target_mm"],
+            expected_mm
+        );
+        assert_eq!(transcript.branches[1]["witness"]["target_um"], -125);
+        let id = super::deposit_receipt_for_evaluator(
+            &archive,
+            &head,
+            &query,
+            &transcript,
+            Format::A,
+            evaluator,
+            None,
+        )?;
+        if evaluator == "rep-rust-rules-9" {
+            // Exact receipt emitted by the v0.1.9 executable for this input.
+            assert_eq!(
+                id.to_string(),
+                "1:0:93933f7b9a30974e3856d33a41604e4ea4e3e332130ef5dc10011c242ad0ea2a"
+            );
+        }
+        assert!(archive.replay_local_assessment(id)?.matches);
+    }
+    Ok(())
+}

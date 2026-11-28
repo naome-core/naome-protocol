@@ -34,7 +34,7 @@ pub(crate) use rules::{FIXTURE_EVALUATOR_ID, V0_1_0_EVALUATOR_ID};
 use crate::{
     migration::Equivalence,
     profile::{Document, Kind, PUBLIC, link},
-    store::{Archive, ManifestEncoding, Snapshot},
+    store::{Archive, Snapshot},
     wire::{Format, Id},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -172,8 +172,7 @@ pub struct Evaluation<'a> {
     inventory: &'a ReadInventory,
     aliases: Equivalence,
     policy: Document,
-    manifest_encoding: ManifestEncoding,
-    withdrawal_rules: WithdrawalRules,
+    rules: &'static EvaluatorRules,
     calibration_identities: CalibrationIdentities,
     input_corrections: bool,
     scoped_corrections: bool,
@@ -239,14 +238,14 @@ impl Evaluation<'_> {
             let reason: String = n.field("reason")?;
             ensure!(!reason.is_empty(), "missing notice reason");
             let action: String = n.field("action")?;
-            if self.withdrawal_rules != WithdrawalRules::ScopeOnly && action == "withdraw" {
+            if self.rules.withdrawal != WithdrawalRules::ScopeOnly && action == "withdraw" {
                 let mut inputs = vec![id, signature];
-                if self.withdrawal_rules != WithdrawalRules::FirstScoped {
+                if self.rules.withdrawal != WithdrawalRules::FirstScoped {
                     // Identify the targets checked for this use, including when only some
                     // targets of a notice occur in the warrant.
                     inputs.extend(targets.iter().copied());
                 }
-                let applicability = notice.withdrawal(scope, measurement, self.withdrawal_rules);
+                let applicability = notice.withdrawal(scope, measurement, self.rules.withdrawal);
                 withdrawals.record(id, &targets, &applicability);
                 match applicability {
                     WithdrawalApplicability::Applies => {}
@@ -454,7 +453,7 @@ impl Evaluation<'_> {
                 let horizon = r.one("snapshot")?;
                 let original_view =
                     self.store
-                        .linked_snapshot(self.s, horizon, self.manifest_encoding)?;
+                        .linked_snapshot(self.s, horizon, self.rules.manifests)?;
                 ensure!(
                     original_view.objects.is_subset(&self.s.objects),
                     "delegated inventory is unavailable"
@@ -492,6 +491,7 @@ impl Evaluation<'_> {
                 method,
                 c,
                 a,
+                self.rules.millimetres,
                 |id| {
                     self.inventory
                         .documents
@@ -664,8 +664,7 @@ pub(crate) fn assess_with_inventory(
             inventory,
             aliases,
             policy,
-            manifest_encoding: rules.manifests,
-            withdrawal_rules,
+            rules,
             calibration_identities,
             input_corrections: corrections.input_versions,
             scoped_corrections: corrections.scoped,

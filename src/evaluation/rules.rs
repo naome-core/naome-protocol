@@ -1,4 +1,4 @@
-use super::{correction::WithdrawalRules, notice_coverage::Exclusion};
+use super::{correction::WithdrawalRules, notice_coverage::Exclusion, science::MillimetreFormat};
 use crate::{profile::Document, store::ManifestEncoding};
 use anyhow::{Context, Result};
 
@@ -7,7 +7,7 @@ pub(crate) const FIXTURE_EVALUATOR_ID: &str = "rep-rust-rules-1";
 const RECORD_BUDGET_EVALUATOR_ID: &str = "rep-rust-rules-5";
 
 // The current writer selects one immutable replay policy by ID.
-pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules-9";
+pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules-10";
 
 #[derive(PartialEq, Eq)]
 pub(super) enum NoticeBudget {
@@ -51,6 +51,7 @@ impl CorrectionRules {
 pub(super) struct EvaluatorRules {
     ids: &'static [&'static str],
     pub(crate) manifests: ManifestEncoding,
+    pub(super) millimetres: MillimetreFormat,
     pub(super) notice_budget: NoticeBudget,
     pub(super) notice_coverage: Option<Exclusion>,
     pub(super) withdrawal: WithdrawalRules,
@@ -63,6 +64,18 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &[EVALUATOR_ID],
         manifests: ManifestEncoding::Canonical,
+        millimetres: MillimetreFormat::Signed,
+        notice_budget: NoticeBudget::CompactRecords,
+        notice_coverage: Some(Exclusion::Record),
+        withdrawal: WithdrawalRules::Scoped,
+        resolve_required_withdrawals: true,
+        physical_identity: true,
+        corrections: CorrectionRules::ScopedWhenConfigured,
+    },
+    EvaluatorRules {
+        ids: &["rep-rust-rules-9"],
+        manifests: ManifestEncoding::Canonical,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::CompactRecords,
         notice_coverage: Some(Exclusion::Record),
         withdrawal: WithdrawalRules::Scoped,
@@ -73,6 +86,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &["rep-rust-rules-8"],
         manifests: ManifestEncoding::Canonical,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::CompactRecords,
         notice_coverage: Some(Exclusion::Occurrence),
         withdrawal: WithdrawalRules::Scoped,
@@ -83,6 +97,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &["rep-rust-rules-7"],
         manifests: ManifestEncoding::Canonical,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::CompactRecords,
         notice_coverage: None,
         withdrawal: WithdrawalRules::Scoped,
@@ -93,6 +108,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &["rep-rust-rules-6"],
         manifests: ManifestEncoding::Canonical,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::Records,
         notice_coverage: None,
         withdrawal: WithdrawalRules::Scoped,
@@ -103,6 +119,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &[RECORD_BUDGET_EVALUATOR_ID],
         manifests: ManifestEncoding::LegacyJson,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::Records,
         notice_coverage: None,
         withdrawal: WithdrawalRules::Scoped,
@@ -113,6 +130,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &["rep-rust-rules-4"],
         manifests: ManifestEncoding::LegacyJson,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::Objects,
         notice_coverage: None,
         withdrawal: WithdrawalRules::Scoped,
@@ -123,6 +141,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &["rep-rust-rules-3"],
         manifests: ManifestEncoding::LegacyJson,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::Objects,
         notice_coverage: None,
         withdrawal: WithdrawalRules::Scoped,
@@ -133,6 +152,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &["rep-rust-rules-2"],
         manifests: ManifestEncoding::LegacyJson,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::Objects,
         notice_coverage: None,
         withdrawal: WithdrawalRules::Scoped,
@@ -143,6 +163,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &[FIXTURE_EVALUATOR_ID],
         manifests: ManifestEncoding::LegacyJson,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::Objects,
         notice_coverage: None,
         withdrawal: WithdrawalRules::Scoped,
@@ -153,6 +174,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &["rep-rust-0.1.2", "rep-rust-0.1.2-dev.1"],
         manifests: ManifestEncoding::LegacyJson,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::Objects,
         notice_coverage: None,
         withdrawal: WithdrawalRules::Scoped,
@@ -163,6 +185,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &["rep-rust-0.1.2-dev"],
         manifests: ManifestEncoding::LegacyJson,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::Objects,
         notice_coverage: None,
         withdrawal: WithdrawalRules::FirstScoped,
@@ -173,6 +196,7 @@ const REPLAY_RULES: &[EvaluatorRules] = &[
     EvaluatorRules {
         ids: &[V0_1_0_EVALUATOR_ID, "rep-rust-0.1.1"],
         manifests: ManifestEncoding::LegacyJson,
+        millimetres: MillimetreFormat::Legacy,
         notice_budget: NoticeBudget::Objects,
         notice_coverage: None,
         withdrawal: WithdrawalRules::ScopeOnly,

@@ -7,10 +7,30 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::collections::BTreeSet;
 
-pub(crate) fn evaluate(
+#[derive(Clone, Copy)]
+pub(super) enum MillimetreFormat {
+    Legacy,
+    Signed,
+}
+
+impl MillimetreFormat {
+    fn format_micrometres(self, value: i64) -> String {
+        let magnitude = value.unsigned_abs();
+        match self {
+            Self::Legacy => format!("{}.{:03}", value / 1000, magnitude % 1000),
+            Self::Signed => {
+                let sign = if value < 0 { "-" } else { "" };
+                format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
+            }
+        }
+    }
+}
+
+pub(super) fn evaluate(
     method: &str,
     c: &Document,
     a: &Document,
+    millimetres: MillimetreFormat,
     read: impl Fn(Id) -> Result<Document>,
     out: &mut Receipt,
 ) -> Result<Vec<Standing>> {
@@ -184,7 +204,11 @@ pub(crate) fn evaluate(
                 let x = eval(&uf)?;
                 let y = eval(&mf)?;
                 ensure!(x >= 0 && x as u64 <= ud, "trace outside source domain");
-                cases.push(json!({"source_um":x,"target_mm":format!("{}.{:03}",y/1000,y.unsigned_abs()%1000),"within_target_grid":y>=0 && y as u64<=md}));
+                cases.push(json!({
+                    "source_um": x,
+                    "target_mm": millimetres.format_micrometres(y),
+                    "within_target_grid": y >= 0 && y as u64 <= md,
+                }));
                 if x != y {
                     counter = Some(json!({"trace":trace,"source_um":x,"target_um":y}));
                 }
@@ -220,4 +244,27 @@ pub(crate) fn evaluate(
         inputs: a.inputs.iter().map(|i| i.target).collect(),
     });
     Ok(vec![conclusion])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MillimetreFormat;
+
+    #[test]
+    fn signed_millimetres_preserve_the_full_micrometre_range() {
+        for (value, expected) in [
+            (i64::MIN, "-9223372036854775.808"),
+            (-1001, "-1.001"),
+            (-1000, "-1.000"),
+            (-999, "-0.999"),
+            (-125, "-0.125"),
+            (-1, "-0.001"),
+            (0, "0.000"),
+            (1, "0.001"),
+            (1000, "1.000"),
+            (i64::MAX, "9223372036854775.807"),
+        ] {
+            assert_eq!(MillimetreFormat::Signed.format_micrometres(value), expected);
+        }
+    }
 }
