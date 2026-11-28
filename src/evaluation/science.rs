@@ -195,11 +195,20 @@ pub(super) fn evaluate<'a>(
             }
         }
         ("unit-grid-map", "exact-translation") => {
+            for role in ["source-profile", "target-profile"] {
+                if c.roles(role).next().is_some() {
+                    ensure!(
+                        c.one(role)? == a.one(role)?,
+                        "translation profile differs from the claim"
+                    );
+                }
+            }
             let u = evidence("source-profile", Kind::Profile)?;
             let m = evidence("target-profile", Kind::Profile)?;
             ensure!(
                 u.subject == m.subject
                     && u.scope == m.scope
+                    && u.fields.get("reference_frame") == m.fields.get("reference_frame")
                     && u.subject == c.subject
                     && c.scope == u.scope,
                 "profile target or frame mismatch"
@@ -248,7 +257,7 @@ pub(super) fn evaluate<'a>(
                     "target_mm": format_micrometres(y),
                     "within_target_grid": y >= 0 && y as u64 <= md,
                 }));
-                if x != y {
+                if x != y || (uf != mf && (y < 0 || y as u64 > md)) {
                     counter = Some(json!({"trace":trace,"source_um":x,"target_um":y}));
                 }
             }
@@ -257,7 +266,7 @@ pub(super) fn evaluate<'a>(
                 out.branches
                     .push(json!({"mapping":"counterexample","witness":w}));
                 Standing::Refuted
-            } else if uf != "endpoint-change" || mf != uf {
+            } else if !matches!(uf.as_str(), "endpoint-change" | "peak-to-peak") || mf != uf {
                 out.obligations
                     .insert("definitions do not establish equivalence".into());
                 Standing::Unresolved

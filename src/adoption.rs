@@ -97,7 +97,7 @@ impl Archive {
         );
         InventoryReader::materialized(self, s).inherit_access_into(&mut sealed)?;
         self.read(&sealed, request.plan, "read")?;
-        let roles = self.check_trial_independence(&sealed, &plan, training, protected, &held)?;
+        let roles = self.check_trial_independence(&sealed, &plan, candidate, protected, &held)?;
         let candidate_wins: BTreeSet<Id> = o.roles("candidate-success").collect();
         let parent_wins: BTreeSet<Id> = o.roles("parent-success").collect();
         ensure!(
@@ -142,7 +142,7 @@ impl Archive {
         &self,
         sealed: &Snapshot,
         plan: &Document,
-        training: Id,
+        candidate: Id,
         protected: Id,
         held: &BTreeSet<Id>,
     ) -> Result<BTreeSet<String>> {
@@ -155,7 +155,30 @@ impl Archive {
         for id in [plan.one("candidate")?, plan.one("parent")?, protected] {
             self.read(sealed, id, "read")?;
         }
-        let train = self.explain(sealed, &[training], "read", sealed.objects.len(), 48);
+        // A successor inherits training exposure along model-parent links. Evaluation and
+        // rollback references are not evidence that a model trained on their contents.
+        let mut pending = vec![candidate];
+        let mut models = BTreeSet::new();
+        let mut training = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if models.insert(id) {
+                let model = self.read(sealed, id, "read")?;
+                ensure!(
+                    model.kind == Kind::Model,
+                    "invalid model ancestry at precommitment"
+                );
+                for manifest in model.roles("training") {
+                    ensure!(
+                        self.read(sealed, manifest, "read")?.kind == Kind::Manifest,
+                        "invalid training manifest in model ancestry"
+                    );
+                    training.insert(manifest);
+                }
+                pending.extend(model.roles("parent"));
+            }
+        }
+        let roots: Vec<_> = training.into_iter().collect();
+        let train = self.explain(sealed, &roots, "read", sealed.objects.len(), 48);
         ensure!(
             train.frontier.is_empty(),
             "unknown training lineage at precommitment"

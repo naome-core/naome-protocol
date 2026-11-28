@@ -65,6 +65,9 @@ pub struct ArgumentEvidence {
     /// A one-sided result reached only under a subset of the admitted alternatives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditional_result: Option<Standing>,
+    /// An aggregate conflict with no case branches was explicitly checked as unconditional.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconditional_delegated_conflict: bool,
     /// Half-open ranges into the receipt's ordered checks and branches.
     pub checks: Range<usize>,
     pub branches: Range<usize>,
@@ -111,6 +114,7 @@ impl ArgumentEvidence {
             uncited_required_tests: BTreeSet::new(),
             result: None,
             conditional_result: None,
+            unconditional_delegated_conflict: false,
             checks: receipt.checks.len()..receipt.checks.len(),
             branches: receipt.branches.len()..receipt.branches.len(),
             reviews: Vec::new(),
@@ -143,31 +147,18 @@ impl ArgumentEvidence {
         Ok(())
     }
 
-    fn at_condition(&self, receipt: &Receipt, condition: &Value) -> Result<Option<Standing>> {
-        let branches = receipt
-            .branches
-            .get(self.branches.clone())
-            .context("invalid argument branch range")?;
-        let mut cases = branches
-            .iter()
-            .filter(|b| b.get("condition").or_else(|| b.get("notice")) == Some(condition));
-        let Some(branch) = cases.next() else {
-            // An unrelated condition cannot turn a historical overclaim into a valid warrant.
-            self.check_unconditional_branches(branches)?;
-            return Ok(None);
-        };
-        ensure!(
-            cases.next().is_none(),
-            "ambiguous condition within one argument"
-        );
-        // A failed method can leave diagnostic branches without an admitted warrant.
+    fn branch_standing(&self, branch: &Value) -> Result<Standing> {
+        // Diagnostic branches from a failed warrant cannot supply evidence.
         if self.result.unwrap_or(Standing::Unresolved) == Standing::Unresolved
             && self.conditional_result.is_none()
         {
-            return Ok(Some(Standing::Unresolved));
+            return Ok(Standing::Unresolved);
         }
-        let value = branch_claim_result(branch).context("missing conditional outcome")?;
-        Ok(Some(serde_json::from_value(value.clone())?))
+        Ok(serde_json::from_value(
+            branch_claim_result(branch)
+                .context("missing conditional outcome")?
+                .clone(),
+        )?)
     }
 
     pub(super) fn cite(&mut self, record: Id, source: Id) {
@@ -213,39 +204,107 @@ fn branch_claim_result(branch: &Value) -> Option<&Value> {
     branch.get("result").or_else(|| branch.get("physical"))
 }
 
-impl Receipt {
-    /// Restrict each argument to the selected case before combining independent warrants.
-    pub(crate) fn claim_standing(&self, condition: Option<Id>) -> Result<Standing> {
-        use Standing::{Contested, Unresolved};
-        let condition = condition.map(serde_json::to_value).transpose()?;
-        let mut matched = false;
-        let mut warranted = Unresolved;
-        let mut conditional = Unresolved;
-        for argument in &self.argument_evidence {
-            if let Some(condition) = &condition
-                && let Some(standing) = argument.at_condition(self, condition)?
-            {
-                matched = true;
-                warranted = warranted.combine_evidence(standing);
-                continue;
-            }
-            warranted = warranted.combine_evidence(argument.result.unwrap_or(Unresolved));
-            conditional =
-                conditional.combine_evidence(argument.conditional_result.unwrap_or(Unresolved));
-        }
-        if condition.is_some() {
-            ensure!(
-                !self.argument_evidence.is_empty() || self.branches.is_empty(),
-                "receipt lacks argument attribution; reassess before selecting a condition"
-            );
-            ensure!(matched, "unknown branch condition");
-        }
-        // A live counterargument matters even if its conclusion depends on another open case.
-        Ok(if warranted.combine_evidence(conditional) == Contested {
-            Contested
+/// Counts allow an argument's ordinary contribution to be replaced in every case it covers.
+#[derive(Clone, Copy, Default)]
+struct ClaimWarrants {
+    pro: isize,
+    con: isize,
+    possible_pro: isize,
+    possible_con: isize,
+}
+
+impl ClaimWarrants {
+    fn count(&mut self, standing: Standing, conditional: Option<Standing>, delta: isize) {
+        use Standing::{Contested, Refuted, Supported, Unresolved};
+        let possible = standing.combine_evidence(conditional.unwrap_or(Unresolved));
+        self.pro += delta * isize::from(matches!(standing, Supported | Contested));
+        self.con += delta * isize::from(matches!(standing, Refuted | Contested));
+        self.possible_pro += delta * isize::from(matches!(possible, Supported | Contested));
+        self.possible_con += delta * isize::from(matches!(possible, Refuted | Contested));
+    }
+
+    fn standing(self) -> Standing {
+        if self.possible_pro > 0 && self.possible_con > 0 {
+            Standing::Contested
+        } else if self.pro > 0 {
+            Standing::Supported
+        } else if self.con > 0 {
+            Standing::Refuted
         } else {
-            warranted
-        })
+            Standing::Unresolved
+        }
+    }
+}
+
+impl Receipt {
+    fn warrants(&self) -> ClaimWarrants {
+        let mut all = ClaimWarrants::default();
+        for arg in &self.argument_evidence {
+            all.count(
+                arg.result.unwrap_or(Standing::Unresolved),
+                arg.conditional_result,
+                1,
+            );
+        }
+        all
+    }
+
+    /// Evaluate every named case once. Delegation and labels use the same projection.
+    pub(super) fn case_standings(&self) -> Result<Option<BTreeMap<Id, Standing>>> {
+        if self.argument_evidence.is_empty() && !self.branches.is_empty() {
+            return Ok(None);
+        }
+        let all = self.warrants();
+        let mut cases = BTreeMap::new();
+        for arg in &self.argument_evidence {
+            let branches = self
+                .branches
+                .get(arg.branches.clone())
+                .context("invalid argument branch range")?;
+            arg.check_unconditional_branches(branches)?;
+            let ordinary = arg.result.unwrap_or(Standing::Unresolved);
+            let mut seen = BTreeSet::new();
+            for branch in branches {
+                let Some(id) = branch
+                    .get("condition")
+                    .or_else(|| branch.get("notice"))
+                    .filter(|v| !v.is_null())
+                else {
+                    continue;
+                };
+                let id: Id = serde_json::from_value(id.clone())?;
+                ensure!(seen.insert(id), "ambiguous condition within one argument");
+                let counts = cases.entry(id).or_insert(all);
+                counts.count(ordinary, arg.conditional_result, -1);
+                counts.count(arg.branch_standing(branch)?, None, 1);
+            }
+            if arg.basis == Some(Delegated)
+                && seen.is_empty()
+                && !arg.unconditional_delegated_conflict
+                && (ordinary == Standing::Contested || arg.conditional_result.is_some())
+            {
+                // An older aggregate remains usable at its recorded scope.
+                return Ok(None);
+            }
+        }
+        Ok(Some(
+            cases
+                .into_iter()
+                .map(|(id, counts)| (id, counts.standing()))
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn claim_standing(&self, condition: Option<Id>) -> Result<Standing> {
+        match condition {
+            Some(id) => self
+                .case_standings()?
+                .context("receipt lacks case attribution; reassess before selecting a condition")?
+                .get(&id)
+                .copied()
+                .context("unknown branch condition"),
+            None => Ok(self.warrants().standing()),
+        }
     }
 
     fn conditional_evidence(&self) -> Standing {

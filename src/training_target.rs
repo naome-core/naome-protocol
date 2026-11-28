@@ -64,6 +64,32 @@ pub struct Reading {
 }
 
 impl TrainingTarget {
+    /// Compare exact decimal values without rescaling upwards or assuming measurement precision.
+    pub(crate) fn reduced(mut self) -> Self {
+        match &mut self {
+            Self::Quantity { ticks, scale, .. } => {
+                while *scale > 0 && *ticks % 10 == 0 {
+                    *ticks /= 10;
+                    *scale -= 1;
+                }
+            }
+            Self::Interval {
+                lower,
+                upper,
+                scale,
+                ..
+            } => {
+                while *scale > 0 && *lower % 10 == 0 && *upper % 10 == 0 {
+                    *lower /= 10;
+                    *upper /= 10;
+                    *scale -= 1;
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+
     pub(crate) fn check(&self, profile: &Document, outcome: &Document) -> Result<()> {
         ensure!(
             profile.kind == Kind::Profile
@@ -99,6 +125,12 @@ impl TrainingTarget {
                     IntervalMeaning::Confidence { level_ppm }
                     | IntervalMeaning::Credible { level_ppm } => {
                         ensure!((1..1_000_000).contains(level_ppm), "invalid interval level");
+                        if profile.fields.contains_key("level_ppm") {
+                            ensure!(
+                                profile.field::<u32>("level_ppm")? == *level_ppm,
+                                "interval level differs from profile"
+                            );
+                        }
                         if matches!(interpretation, IntervalMeaning::Confidence { .. }) {
                             "confidence"
                         } else {

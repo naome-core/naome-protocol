@@ -267,13 +267,15 @@ impl Document {
         }
     }
 
-    /// A declared outcome includes the payload blocks of an ordered chunk descriptor.
+    /// Follow scientific outcome inputs and the complete payload of a captured observation.
     pub(crate) fn outcome_inputs(&self) -> impl Iterator<Item = Id> + '_ {
         self.inputs
             .iter()
             .filter(move |link| {
                 self.dependency_role(link) == DependencyRole::Outcome
-                    || (self.is_chunk_descriptor() && link.role == "chunk")
+                    || (self.kind == Kind::Occurrence
+                        && self.scope == crate::payload::CAPTURED_EVIDENCE_SCOPE
+                        && link.role == "payload")
             })
             .map(|link| link.target)
     }

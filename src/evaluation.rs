@@ -506,6 +506,16 @@ impl<'db> EvaluationContext<'_, 'db> {
                         "delegated transcript differs from its verdict"
                     );
                     transcript.check_branch_warrants()?;
+                    if transcript.horizon_complete
+                        && let Some(cases) = transcript.case_standings()?
+                    {
+                        proof.unconditional_delegated_conflict = result == Standing::Contested
+                            && cases.is_empty()
+                            && !transcript.argument_evidence.is_empty();
+                        out.branches.extend(cases.into_iter().map(
+                            |(condition, result)| json!({"condition": condition, "result": result}),
+                        ));
+                    }
                     if let Some(side) = transcript.conditional_side() {
                         outcomes.push(side);
                     }

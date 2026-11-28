@@ -315,7 +315,14 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
     Ok(())
 }
 
-fn check_outcome_cutoff(early: bool, use_raw: bool, chunked: bool) -> Result<()> {
+#[derive(Clone, Copy)]
+enum OutcomeStorage {
+    Raw,
+    JsonChunks,
+    CsvChunks,
+}
+
+fn check_outcome_cutoff(early: bool, use_raw: bool, storage: OutcomeStorage) -> Result<()> {
     let archive = Archive::memory()?;
     let data = fixture::seed(&archive)?;
     let old = archive.head(data.s0)?;
@@ -326,22 +333,43 @@ fn check_outcome_cutoff(early: bool, use_raw: bool, chunked: bool) -> Result<()>
     let mut outcome = archive.read(&old, existing_outcome, "read")?;
     let raw = serde_json::to_vec(&outcome.fields)?;
     let exact_observation = archive.blob(&raw, Id::blob(PUBLIC))?;
-    let recorded_payload = if chunked {
-        let bytes = [raw.as_slice(), b"\n"].concat();
-        archive.capture(
-            bytes.as_slice(),
-            "application/json",
-            raw.len(),
-            Id::blob(PUBLIC),
-        )?
-    } else {
-        exact_observation
-    };
     let baseline = archive.blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?;
     let before = archive.head(data.feature_cutoff)?;
     let mut members = before.objects.clone();
     members.insert(baseline);
-    if early {
+    let recorded_payload = match storage {
+        OutcomeStorage::Raw => exact_observation,
+        OutcomeStorage::JsonChunks => {
+            let bytes = [raw.as_slice(), b"\n"].concat();
+            archive.capture(
+                bytes.as_slice(),
+                "application/json",
+                raw.len(),
+                Id::blob(PUBLIC),
+            )?
+        }
+        OutcomeStorage::CsvChunks => {
+            let header = b"id,velocity\n";
+            let later = [header.as_slice(), b"598,-70\n"].concat();
+            let earlier = if early {
+                later.clone()
+            } else {
+                [header.as_slice(), b"224,-220\n"].concat()
+            };
+            // Rechunk a complete early result; otherwise only the header block is shared.
+            let chunk_size = if early { 4 } else { header.len() };
+            let captured =
+                archive.capture(earlier.as_slice(), "text/csv", chunk_size, Id::blob(PUBLIC))?;
+            let snapshot = archive.snapshot("earlier file", Default::default())?;
+            members.extend(
+                archive
+                    .explain(&snapshot, &[captured], "read", 64, 8)
+                    .visited,
+            );
+            archive.capture(later.as_slice(), "text/csv", header.len(), Id::blob(PUBLIC))?
+        }
+    };
+    if early && !matches!(storage, OutcomeStorage::CsvChunks) {
         members.insert(exact_observation);
     }
     let before = archive.seal_members(
@@ -412,11 +440,15 @@ fn check_outcome_cutoff(early: bool, use_raw: bool, chunked: bool) -> Result<()>
 
 #[test]
 fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Result<()> {
-    for chunked in [false, true] {
-        check_outcome_cutoff(false, false, chunked)?;
-        check_outcome_cutoff(false, true, chunked)?;
-        check_outcome_cutoff(true, true, chunked)?;
-        check_outcome_cutoff(true, false, chunked)?;
+    for storage in [
+        OutcomeStorage::Raw,
+        OutcomeStorage::JsonChunks,
+        OutcomeStorage::CsvChunks,
+    ] {
+        check_outcome_cutoff(false, false, storage)?;
+        check_outcome_cutoff(false, true, storage)?;
+        check_outcome_cutoff(true, true, storage)?;
+        check_outcome_cutoff(true, false, storage)?;
     }
     Ok(())
 }
@@ -681,6 +713,85 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
 }
 
 #[test]
+fn typed_labels_compare_exact_values_across_decimal_grids() -> Result<()> {
+    let db = Archive::memory()?;
+    let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        "issuer",
+        "research-policy",
+        json!({"keys":{"data-origin":[key(7)],"outcome":[key(8)]}}),
+        vec![],
+    )?;
+    for kind in ["quantity", "interval"] {
+        let mut fields = json!({"target_type":kind,"unit":"proportion"});
+        if kind == "interval" {
+            fields["interval_meaning"] = json!("confidence");
+            fields["level_ppm"] = json!(990000);
+        }
+        let profile = put(&db, Kind::Profile, kind, "training-target", fields, vec![])?;
+        let claim = put(
+            &db,
+            Kind::Claim,
+            kind,
+            "case",
+            json!({"predicate":"training-target"}),
+            vec![link("target-profile", profile)],
+        )?;
+        let target = |ticks, scale| {
+            if kind == "quantity" {
+                json!({"kind":kind,"unit":"proportion","ticks":ticks,"scale":scale})
+            } else {
+                json!({"kind":kind,"unit":"proportion","lower":0,"upper":ticks,"scale":scale,
+                "interpretation":{"kind":"confidence","level_ppm":990000}})
+            }
+        };
+        let report = |value| -> Result<Id> {
+            let outcome = put(
+                &db,
+                Kind::Occurrence,
+                kind,
+                "case",
+                json!({"target":value}),
+                vec![link("target-profile", profile)],
+            )?;
+            fixture::sign(&db, outcome, "case", "outcome", 8)?;
+            let arg = put(
+                &db,
+                Kind::Argument,
+                kind,
+                "case",
+                json!({"method":"typed-outcome","origin":"synthetic"}),
+                vec![link("claim", claim), link("outcome", outcome)],
+            )?;
+            fixture::sign(&db, arg, "case", "data-origin", 7)?;
+            Ok(arg)
+        };
+        let first = report(target(995, 3))?;
+        let equal = report(target(9950, 4))?;
+        let different = report(target(9940, 4))?;
+        for (arguments, expected) in [
+            (vec![first, equal], target(995, 3)),
+            (vec![equal, first], target(995, 3)),
+            (vec![first, different], json!("contested")),
+        ] {
+            let head = db.snapshot("reports", Default::default())?;
+            let q: Query = serde_json::from_value(
+                json!({"target":claim,"policy":policy,"arguments":arguments,"budget":1000}),
+            )?;
+            let (id, receipt) = db.assess_and_deposit(head.id()?, &q)?;
+            assert_eq!(receipt.result, Some(Standing::Supported));
+            let observed = db.snapshot("assessed", [head.id()?].into())?;
+            let label = db.label(&observed, id, "synthetic", None, None)?;
+            let labeled = db.snapshot("label", [observed.id()?].into())?;
+            assert_eq!(db.read(&labeled, label, "read")?.fields["value"], expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn replica_review_admits_only_members_authorized_by_a_selected_source() -> Result<()> {
     let mut archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
@@ -804,21 +915,51 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
         fixture::fixture_key(21).verifying_key().to_bytes(),
     )]
     .into();
-    for (role, used, rejection) in [
+    let ancestral_training = put(Kind::Manifest, json!({}), vec![link("example", observed)])?;
+    let ancestor = put(
+        Kind::Model,
+        json!({"controller":"first lab"}),
+        vec![link("training", ancestral_training)],
+    )?;
+    let inherited = put(
+        Kind::Model,
+        json!({"controller":"second lab"}),
+        vec![link("parent", ancestor)],
+    )?;
+    for (parent, role, used, rejection) in [
         (
+            inherited,
+            "sample",
+            other,
+            Some("shared training and protected sample"),
+        ),
+        (
+            parent,
             "sample",
             specimen,
             Some("shared training and protected sample"),
         ),
-        ("sample", other, None),
-        ("sample", task, Some("protected task in training lineage")),
+        (parent, "sample", other, None),
         (
+            parent,
+            "sample",
+            task,
+            Some("protected task in training lineage"),
+        ),
+        (
+            parent,
             "procedure",
             other,
             Some("shared training and protected procedure"),
         ),
-        ("site", other, Some("lacks a declared independence role")),
         (
+            parent,
+            "site",
+            other,
+            Some("lacks a declared independence role"),
+        ),
+        (
+            parent,
             "sample",
             Id::blob(b"missing"),
             Some("unknown training lineage"),

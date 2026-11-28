@@ -114,11 +114,27 @@ fn label_value(
                 .iter()
                 .filter_map(|branch| branch.get("training_target"));
             if let Some(target) = targets.next() {
-                return Ok(if targets.all(|other| other == target) {
-                    target.clone()
-                } else {
-                    json!("contested")
-                });
+                // Preserve an agreed wire representation (including historical labels). When
+                // representations differ, compare the scientific values on their decimal grids.
+                let mut different = targets.filter(|other| *other != target).peekable();
+                if different.peek().is_none() {
+                    return Ok(target.clone());
+                }
+                let reduced = |value: &Value| -> Result<_> {
+                    Ok(
+                        serde_json::from_value::<crate::training_target::TrainingTarget>(
+                            value.clone(),
+                        )?
+                        .reduced(),
+                    )
+                };
+                let agreed = reduced(target)?;
+                for other in different {
+                    if reduced(other)? != agreed {
+                        return Ok(json!("contested"));
+                    }
+                }
+                return Ok(serde_json::to_value(agreed)?);
             }
         }
         return Ok(serde_json::to_value(standing)?);
@@ -229,6 +245,7 @@ struct TrainingReview<'a> {
     historical: Option<(Id, Snapshot, ReadInventory)>,
     previous_horizons: replay_cache::Cache,
     access: &'a crate::profile::TrainingAccess<'a>,
+    cutoff_payloads: prospective::CutoffPayloads,
 }
 
 impl TrainingReview<'_> {
@@ -501,6 +518,11 @@ impl Archive {
             historical: None,
             previous_horizons: Default::default(),
             access: &access,
+            cutoff_payloads: if request.forecast_plan.is_some() && !request.examples.is_empty() {
+                prospective::CutoffPayloads::load(self, &before)
+            } else {
+                Default::default()
+            },
         };
         let mut partitions: BTreeMap<(String, Id), String> = BTreeMap::new();
         let mut included = vec![];

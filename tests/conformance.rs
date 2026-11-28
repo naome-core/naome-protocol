@@ -313,6 +313,36 @@ fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> R
         let id = evaluation::deposit_receipt(&recipient, &snapshot, q, &receipt)?;
         let head = recipient.snapshot("assessed", [snapshot.id()?].into())?;
         assert!(recipient.replay_local_assessment(id)?.matches);
+        fixture::sign(&recipient, id, "transition-1", "assessor", 4)?;
+        let forward = put(
+            &recipient,
+            Kind::Argument,
+            "bar-7",
+            "transition-1",
+            json!({"method":"delegated","origin":"synthetic"}),
+            vec![link("claim", q.target), link("receipt", id)],
+        )?;
+        fixture::sign(&recipient, forward, "transition-1", "data-origin", 7)?;
+        let signed = recipient.snapshot("signed judgement", [head.id()?].into())?;
+        for args in [vec![forward], vec![q.arguments[0], forward]] {
+            let query = Query {
+                arguments: args,
+                ..q.clone()
+            };
+            let (delegated_id, delegated) = recipient.assess_and_deposit(signed.id()?, &query)?;
+            assert_eq!(delegated.result, Some(expected));
+            assert!(recipient.replay_local_assessment(delegated_id)?.matches);
+            let assessed = recipient.snapshot("forwarded judgement", [signed.id()?].into())?;
+            for (condition, side) in [(first, side_a), (second, side_b)] {
+                let label =
+                    recipient.label(&assessed, delegated_id, "synthetic", None, Some(condition))?;
+                let labels = recipient.snapshot("conditional labels", [assessed.id()?].into())?;
+                assert_eq!(
+                    recipient.read(&labels, label, "read")?.fields["value"],
+                    json!(side)
+                );
+            }
+        }
         for (condition, side) in [
             (None, expected),
             (Some(first), side_a),
@@ -378,9 +408,10 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
         Kind::Argument,
         &claim.subject,
         &claim.scope,
-        json!({"method":"delegated"}),
+        json!({"method":"delegated","origin":"synthetic"}),
         vec![link("claim", q.target), link("receipt", saved)],
     )?;
+    fixture::sign(&archive, forwarded, &claim.scope, "data-origin", 7)?;
     for (side, expected) in [(Supported, Supported), (Refuted, Contested)] {
         let attestation = put(
             &archive,
@@ -425,15 +456,13 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
             assert_eq!(receipt.result, Some(expected), "{:?}", receipt.obligations);
             let id = evaluation::deposit_receipt(&archive, &snapshot, &query, &receipt)?;
             let assessed = archive.snapshot("witnesses", [snapshot.id()?].into())?;
-            if query.arguments.contains(&q.arguments[0]) {
-                for (condition, standing) in [(decisive, expected), (open, side)] {
-                    let label = archive.label(&assessed, id, "synthetic", None, Some(condition))?;
-                    let labels = archive.snapshot("conditional claim", [assessed.id()?].into())?;
-                    assert_eq!(
-                        archive.read(&labels, label, "read")?.fields["value"],
-                        json!(standing)
-                    );
-                }
+            for (condition, standing) in [(decisive, expected), (open, side)] {
+                let label = archive.label(&assessed, id, "synthetic", None, Some(condition))?;
+                let labels = archive.snapshot("conditional claim", [assessed.id()?].into())?;
+                assert_eq!(
+                    archive.read(&labels, label, "read")?.fields["value"],
+                    json!(standing)
+                );
             }
             let witnesses = archive.read(&assessed, id, "read")?;
             let sources: BTreeSet<_> = witnesses.roles("source-witness").collect();
@@ -532,11 +561,13 @@ fn argument_case(
 
 #[test]
 fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()> {
-    for (functional, domain, known, expected) in [
-        ("endpoint-change", 1000, true, Standing::Supported),
-        ("endpoint-change", 200, true, Standing::Refuted),
-        ("peak-to-peak", 1000, true, Standing::Refuted),
-        ("endpoint-change", 1000, false, Standing::Unresolved),
+    for (functional, domain, known, turning, expected) in [
+        ("endpoint-change", 1000, true, true, Standing::Supported),
+        ("endpoint-change", 200, true, true, Standing::Refuted),
+        ("peak-to-peak", 1000, true, true, Standing::Refuted),
+        ("peak-to-peak", 200, true, false, Standing::Refuted),
+        ("peak-to-peak", 1000, true, false, Standing::Unresolved),
+        ("endpoint-change", 1000, false, true, Standing::Unresolved),
     ] {
         let r = argument_case(
             "unit-grid-map",
@@ -556,7 +587,11 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
                         put(a, Kind::Profile, "subject", "scope", fields, vec![])?,
                     ));
                 }
-                for trace in [vec![0, 0], vec![0, 200], vec![0, 250], vec![0, 260, 180]] {
+                let mut traces = vec![vec![0, 0], vec![0, 200], vec![0, 250]];
+                if turning {
+                    traces.push(vec![0, 260, 180]);
+                }
+                for trace in traces {
                     inputs.push(link(
                         "trace",
                         put(
@@ -574,7 +609,7 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
             json!({}),
         )?;
         assert_eq!(r.result, Some(expected));
-        if known && functional == "peak-to-peak" {
+        if turning && functional == "peak-to-peak" {
             assert_eq!(r.branches[1]["witness"]["target_um"], 260);
             assert_eq!(r.branches[1]["witness"]["source_um"], 180);
         }
