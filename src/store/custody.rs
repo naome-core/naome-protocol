@@ -104,6 +104,18 @@ fn position(slot: &Position) -> String {
     format!("b/{}/{:016x}", slot.stream, slot.block)
 }
 
+fn last_block(tree: &mut Tree<'_>, head: &Head, stream: Id) -> Result<Option<(u64, Id)>> {
+    let prefix = format!("b/{stream}/");
+    let Some((key, id)) =
+        tree.last_at_or_before(head.tree, &format!("{prefix}ffffffffffffffff"))?
+    else {
+        return Ok(None);
+    };
+    key.strip_prefix(&prefix)
+        .map(|suffix| Ok((u64::from_str_radix(suffix, 16)?, id)))
+        .transpose()
+}
+
 impl Archive {
     /// Open an existing source for queries or frame export without performing schema or bootstrap writes.
     pub fn custody_reader(path: impl AsRef<std::path::Path>) -> Result<Self> {
@@ -217,6 +229,7 @@ impl Archive {
         let mut restricted = previous.as_ref().is_some_and(|h| h.restricted);
         let mut tree = Tree::new(&self.db);
         let mut changes = BTreeMap::new();
+        let mut previous_tails = BTreeMap::new();
         let mut added = BTreeSet::new();
         let mut references = BTreeSet::new();
         let mut pack = Vec::new();
@@ -241,6 +254,8 @@ impl Archive {
             .flat_map(|item| {
                 let id = item.member.id;
                 [object(id), required(id)]
+                    .into_iter()
+                    .chain(item.member.position.as_ref().map(position))
             })
             .collect();
         let known = tree.lookup_many(root, keys)?;
@@ -279,7 +294,26 @@ impl Archive {
                 references.insert(slot.stream);
                 changes.insert(format!("r/{id}/{}", slot.stream), slot.stream);
                 changes.insert(format!("f/{}/{id}", slot.stream), id);
-                if let Some(old) = changes.insert(position(slot), id) {
+                let key = position(slot);
+                if let Some(&old) = known.get(&key)
+                    && old != id
+                {
+                    let parent = previous.as_ref().context("missing stream parent")?;
+                    ensure!(
+                        last_block(&mut tree, parent, slot.stream)? == Some((slot.block, old)),
+                        "only the final stream block can grow"
+                    );
+                    let (prefix, original_access) =
+                        self.read_member(&mut tree, parent, old, "read")?;
+                    ensure!(
+                        access == original_access
+                            && item.bytes.len() > prefix.len()
+                            && item.bytes.starts_with(&prefix),
+                        "stream extension must preserve the previous bytes and access"
+                    );
+                    previous_tails.insert(key.clone(), old);
+                }
+                if let Some(old) = changes.insert(key, id) {
                     ensure!(old == id, "conflicting raw block");
                 }
             }
@@ -402,7 +436,7 @@ impl Archive {
         let members = added.iter().map(|id| (id.to_string(), *id)).collect();
         let inventory = tree.apply(previous.as_ref().map(|h| h.inventory), members)?;
         let count = previous.as_ref().map_or(0, |h| h.count) + added.len() as u64;
-        let tree_root = tree.apply(root, changes)?;
+        let tree_root = tree.apply_replacing(root, changes, &previous_tails)?;
         let head = Head {
             inventory,
             count,
@@ -494,6 +528,23 @@ impl Archive {
             Ok(access)
         })
     }
+    /// Exclusive end offset of the last positioned block at this immutable head.
+    pub fn custody_stream_end(&self, head: Id, stream: Id) -> Result<u64> {
+        self.with_read_view(|| {
+            let h = self.custody_head(head)?;
+            let mut tree = Tree::new(&self.db);
+            self.read_member(&mut tree, &h, stream, "read")?;
+            let Some((block, id)) = last_block(&mut tree, &h, stream)? else {
+                return Ok(0);
+            };
+            let (bytes, _) = self.read_member(&mut tree, &h, id, "read")?;
+            block
+                .checked_mul(BLOCK as u64)
+                .and_then(|offset| offset.checked_add(bytes.len() as u64))
+                .context("stream offset overflow")
+        })
+    }
+
     pub fn custody_resolve(&self, head: Id, id: Id, purpose: &str) -> Result<Vec<u8>> {
         Ok(self.custody_resolve_counted(head, id, purpose)?.0)
     }

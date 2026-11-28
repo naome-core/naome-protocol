@@ -1235,3 +1235,116 @@ fn replay_and_reassess_a_migrated_receipt_using_its_separate_mapping() -> Result
     assert_eq!(replay["matches"], true);
     Ok(())
 }
+
+#[test]
+fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_parent() -> Result<()>
+{
+    use naome_protocol::store::custody::BLOCK;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let db = root.join("source.sqlite");
+    fs::write(root.join("instrument"), b"axial gauge")?;
+    let stream = run(&db, root, &["blob", "instrument"])?;
+    let first = run(
+        &db,
+        root,
+        &["custody", "append", "lab", "--file", "instrument"],
+    )?;
+    let capture = |head: &str, offset: Option<usize>| {
+        let mut args = vec![
+            "custody",
+            "capture",
+            "lab",
+            identifier(&stream),
+            "part",
+            "--parent",
+            head,
+        ];
+        let offset = offset.map(|n| n.to_string());
+        if let Some(offset) = &offset {
+            args.extend(["--append-at", offset.as_str()]);
+        }
+        invoke(&db, root, &args)
+    };
+    let success = |out: Output| -> Result<Value> {
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    fs::write(root.join("part"), b"abc")?;
+    let short = success(capture(identifier(&first["head"]), None)?)?;
+    let head = identifier(&short["head"]);
+    assert_eq!(short["start_offset"], 0);
+    assert_eq!(short["end_offset"], 3);
+    assert!(!capture(head, None)?.status.success());
+    assert!(!capture(head, Some(2))?.status.success());
+    fs::write(root.join("part"), [])?;
+    assert!(!capture(head, Some(3))?.status.success());
+    fs::write(root.join("part"), vec![42; BLOCK - 3])?;
+    let full = success(capture(head, Some(3))?)?;
+    assert_eq!(full["end_offset"], BLOCK);
+    assert_eq!(full["length"], BLOCK - 3);
+    assert_eq!(success(capture(head, Some(3))?)?, full);
+    let blocked = invoke(
+        &db,
+        root,
+        &[
+            "custody",
+            "capture",
+            "lab",
+            identifier(&stream),
+            "part",
+            "--parent",
+            head,
+            "--append-at",
+            "3",
+            "--access",
+            &Id::blob(READ_ONLY).to_string(),
+        ],
+    )?;
+    assert!(!blocked.status.success());
+    fs::write(root.join("part"), b"xyz")?;
+    let continued = success(capture(identifier(&full["head"]), Some(BLOCK))?)?;
+    assert_eq!(continued["start_offset"], BLOCK);
+    assert_eq!(continued["end_offset"], BLOCK + 3);
+    let final_head = identifier(&continued["head"]);
+    let stream: Id = identifier(&stream).parse()?;
+    let read = Archive::open_for_read(&db)?;
+    assert_eq!(read.custody_range(head.parse()?, stream, 0, 3)?, b"abc");
+    assert!(read.custody_range(head.parse()?, stream, 0, 4).is_err());
+    assert_eq!(
+        read.custody_range(final_head.parse()?, stream, 0, 4)?,
+        b"abc*"
+    );
+    assert_eq!(
+        read.custody_range(final_head.parse()?, stream, (BLOCK - 1) as u64, 4)?,
+        b"*xyz"
+    );
+    assert!(
+        invoke(&db, root, &["custody", "share", final_head])?
+            .status
+            .success()
+    );
+    let receiver = root.join("receiver.sqlite");
+    run(
+        &receiver,
+        root,
+        &[
+            "custody",
+            "pull",
+            "source.sqlite",
+            final_head,
+            "--until-complete",
+        ],
+    )?;
+    let replica = Archive::open_for_read(receiver)?;
+    assert_eq!(
+        replica.custody_range(final_head.parse()?, stream, (BLOCK - 1) as u64, 4)?,
+        b"*xyz"
+    );
+    assert_eq!(replica.custody_stream_end(head.parse()?, stream)?, 3);
+    Ok(())
+}

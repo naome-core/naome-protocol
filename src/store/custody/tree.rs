@@ -151,6 +151,16 @@ impl<'a> Tree<'a> {
         Ok(result)
     }
     pub fn apply(&mut self, root: Option<Id>, changes: BTreeMap<String, Id>) -> Result<Id> {
+        self.apply_replacing(root, changes, &BTreeMap::new())
+    }
+
+    /// Replace only bindings whose previous value was verified by the caller.
+    pub(super) fn apply_replacing(
+        &mut self,
+        root: Option<Id>,
+        changes: BTreeMap<String, Id>,
+        previous_values: &BTreeMap<String, Id>,
+    ) -> Result<Id> {
         if changes.is_empty() {
             if let Some(id) = root {
                 return Ok(id);
@@ -165,7 +175,7 @@ impl<'a> Tree<'a> {
         }
         let keys: Vec<_> = changes.into_iter().collect();
         let mut row = match root {
-            Some(id) => self.update(id, &keys)?,
+            Some(id) => self.update(id, &keys, previous_values)?,
             None => self.save(keys, false)?,
         };
         while row.len() > 1 {
@@ -173,18 +183,28 @@ impl<'a> Tree<'a> {
         }
         Ok(row[0].1)
     }
-    fn update(&mut self, id: Id, changes: &[Entry]) -> Result<Vec<Entry>> {
+    fn update(
+        &mut self,
+        id: Id,
+        changes: &[Entry],
+        previous_values: &BTreeMap<String, Id>,
+    ) -> Result<Vec<Entry>> {
         let page = self.read(id)?;
         match page {
             Page::Leaf(rows) => {
                 let mut entries: BTreeMap<_, _> = rows.into_iter().collect();
-                let old_len = entries.len();
+                let mut changed = false;
                 for (key, value) in changes {
-                    if let Some(previous) = entries.insert(key.clone(), *value) {
-                        ensure!(previous == *value, "conflicting immutable inventory entry");
+                    let previous = entries.insert(key.clone(), *value);
+                    if previous != Some(*value) {
+                        ensure!(
+                            previous.is_none() || previous_values.get(key) == previous.as_ref(),
+                            "conflicting immutable inventory entry"
+                        );
+                        changed = true;
                     }
                 }
-                if old_len == entries.len() {
+                if !changed {
                     return Ok(vec![(entries.first_key_value().unwrap().0.clone(), id)]);
                 }
                 self.save(entries.into_iter().collect(), false)
@@ -199,7 +219,7 @@ impl<'a> Tree<'a> {
                     if cursor == end {
                         next.push((first.clone(), *child));
                     } else {
-                        next.extend(self.update(*child, &changes[cursor..end])?);
+                        next.extend(self.update(*child, &changes[cursor..end], previous_values)?);
                     }
                     cursor = end;
                 }
@@ -289,6 +309,25 @@ impl<'a> Tree<'a> {
         }
         anyhow::bail!("tree depth limit")
     }
+    /// Seek the greatest key at or below an inclusive upper bound.
+    pub(super) fn last_at_or_before(&mut self, mut root: Id, upper: &str) -> Result<Option<Entry>> {
+        for _ in 0..=32 {
+            let page = self.cached(root)?;
+            let entries = match page.as_ref() {
+                Page::Leaf(entries) | Page::Branch(entries) => entries,
+            };
+            let end = entries.partition_point(|(key, _)| key.as_str() <= upper);
+            let Some(entry) = entries[..end].last() else {
+                return Ok(None);
+            };
+            if matches!(page.as_ref(), Page::Leaf(_)) {
+                return Ok(Some(entry.clone()));
+            }
+            root = entry.1;
+        }
+        anyhow::bail!("tree depth limit")
+    }
+
     pub fn prefix(
         &mut self,
         root: Id,

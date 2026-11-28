@@ -44,13 +44,17 @@ pub enum Command {
         #[arg(long)]
         parent: Option<Id>,
     },
-    /// Append a file to a named observation in committed batches for range reads.
+    /// Capture a file in committed batches. Retry with the same file, parent and offset.
+    /// length and sha256 describe the input file. start_offset and end_offset locate its bytes.
     Capture {
         source: String,
         stream: Id,
         file: PathBuf,
         #[arg(long)]
         parent: Id,
+        /// Continue at this exact byte offset. Without it, the stream must be empty at the parent.
+        #[arg(long)]
+        append_at: Option<u64>,
         /// Block access policy. Defaults to the stream descriptor’s policy at the parent head.
         #[arg(long)]
         access: Option<Id>,
@@ -135,26 +139,42 @@ fn capture(
     stream: Id,
     file: &Path,
     access: Option<Id>,
+    append_at: Option<u64>,
 ) -> Result<()> {
-    let mut reader = BufReader::new(File::open(file)?);
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    let mut length = 0_u64;
     let mut parent = Some(initial);
     let stream_access = db.custody_stream_access(initial, stream)?;
     let access = access.unwrap_or(stream_access);
-    let mut block = 0_u64;
+    let start = db.custody_stream_end(initial, stream)?;
+    let expected = append_at.unwrap_or(0);
+    ensure!(
+        expected == start,
+        "expected stream end {expected}, found {start}; use --append-at with the end offset of the selected parent"
+    );
+    let mut reader = BufReader::new(File::open(file)?);
+    let mut end = start;
+    let first_block = start / BLOCK as u64;
+    let partial = (start % BLOCK as u64) as usize;
+    let mut prefix = if partial == 0 {
+        Vec::new()
+    } else {
+        db.custody_range(initial, stream, start - partial as u64, partial)?
+    };
+    let mut block = first_block;
     let mut items = Vec::new();
     loop {
-        let mut data = vec![0; BLOCK];
-        let used = crate::payload::read_block(&mut reader, &mut data)?;
-        data.truncate(used);
+        let mut data = std::mem::take(&mut prefix);
+        let prior = data.len();
+        data.resize(BLOCK, 0);
+        let used = crate::payload::read_block(&mut reader, &mut data[prior..])?;
+        data.truncate(prior + used);
         let eof = data.len() < BLOCK;
-        if !data.is_empty() {
-            digest.update(&data);
-            length = length
-                .checked_add(data.len() as u64)
-                .context("capture length overflow")?;
+        if used > 0 {
+            digest.update(&data[prior..]);
+            end = end
+                .checked_add(used as u64)
+                .context("stream offset overflow")?;
             let mut item = Item::blob(data, access);
             item.member.position = Some(Position { stream, block });
             items.push(item);
@@ -166,10 +186,16 @@ fn capture(
             items.clear();
         }
         if eof {
-            ensure!(block != 0, "empty raw stream");
-            return print(
-                json!({"head":parent,"stream":stream,"length":length,"sha256":hex::encode(digest.finalize()),"blocks":block}),
-            );
+            ensure!(end > start, "empty raw stream");
+            return print(json!({
+                "head": parent,
+                "stream": stream,
+                "length": end - start,
+                "sha256": hex::encode(digest.finalize()),
+                "blocks": block - first_block,
+                "start_offset": start,
+                "end_offset": end
+            }));
         }
     }
 }
@@ -287,7 +313,8 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             stream,
             file,
             access,
-        } => capture(&db, &source, parent, stream, &file, access),
+            append_at,
+        } => capture(&db, &source, parent, stream, &file, access, append_at),
         Command::ExportStep {
             head,
             after,
