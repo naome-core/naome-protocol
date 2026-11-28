@@ -1140,3 +1140,102 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
     assert_eq!(replica.custody_stream_end(head.parse()?, stream)?, 3);
     Ok(())
 }
+
+#[test]
+fn put_respects_explicit_profile_for_identical_observation_fields() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let db = root.join("observations.sqlite");
+    let caps = run(&db, root, &["capabilities"])?;
+    let general = identifier(&caps["profile"]);
+    let measurement = identifier(&caps["measurement_profile"]);
+    let observation = json!({"kind":"occurrence","subject":"edition","scope":"editorial",
+        "fields":{"gauge":"A","positions":[1,2],"mode":"verse","event":2,"unit":"line","source":"folio 1"},
+        "inputs":[]});
+    fs::write(
+        root.join("observation.json"),
+        serde_json::to_vec(&observation)?,
+    )?;
+    let put = |profile| {
+        run(
+            &db,
+            root,
+            &["put", "observation.json", "--profile", profile],
+        )
+    };
+    let research = put(general)?;
+    let paired = put(measurement)?;
+    assert_ne!(research, paired);
+    assert_eq!(run(&db, root, &["put", "observation.json"])?, paired);
+    let head = run(&db, root, &["snapshot", "declared profiles"])?;
+    run(
+        &db,
+        root,
+        &["export", identifier(&head), "observations.json"],
+    )?;
+    let recipient = root.join("recipient.sqlite");
+    assert_eq!(
+        run(&recipient, root, &["import", "observations.json"])?,
+        head
+    );
+    for (id, profile) in [(&research, general), (&paired, measurement)] {
+        let doc = run(
+            &recipient,
+            root,
+            &["show", identifier(&head), identifier(id)],
+        )?;
+        let mut expected = observation.clone();
+        if profile == general {
+            expected["profile"] = json!(general);
+        }
+        assert_eq!(doc, expected);
+        fs::write(root.join("observation.json"), serde_json::to_vec(&doc)?)?;
+        assert_eq!(&run(&recipient, root, &["put", "observation.json"])?, id);
+        if profile == general {
+            assert!(put(measurement).is_err());
+        }
+    }
+    let mut unrelated = observation;
+    unrelated["fields"]["verse form"] = json!("sestina");
+    fs::write(
+        root.join("observation.json"),
+        serde_json::to_vec(&unrelated)?,
+    )?;
+    assert!(put(measurement).is_err());
+    assert!(put(general).is_ok());
+    Ok(())
+}
+
+#[test]
+fn put_rejects_duplicate_keys_before_deposit_including_inside_arrays() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let db = root.join("study.sqlite");
+    let write = |fields: &str| {
+        fs::write(
+            root.join("doc.json"),
+            format!(
+                r#"{{"kind":"question","subject":"verse","scope":"edition","fields":{fields}}}"#
+            ),
+        )
+    };
+    for fields in [
+        r#"{"threshold":1,"threshold":2}"#,
+        r#"{"readings":[{"threshold":1,"thresh\u006fld":2}]}"#,
+    ] {
+        write(fields)?;
+        let output = invoke(&db, root, &["put", "doc.json"])?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("duplicate key \"threshold\""));
+        assert!(!db.exists());
+    }
+    write(r#"{"é":[{"threshold":1},{"threshold":2}],"e\u0301":null}"#)?;
+    let id = run(&db, root, &["put", "doc.json"])?;
+    let head = run(&db, root, &["snapshot", "edition"])?;
+    let read = run(&db, root, &["show", identifier(&head), identifier(&id)])?;
+    assert_eq!(
+        read["fields"],
+        json!({"é":[{"threshold":1},{"threshold":2}],"e\u{301}":null})
+    );
+    Ok(())
+}

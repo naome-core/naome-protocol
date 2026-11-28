@@ -1,0 +1,8 @@
+Table row and column selectors
+Coordinates apply to one immutable source version. A selector object contains
+ranges and optionally columns. Each range is a half-open [start,end) pair of
+unsigned 64-bit row offsets with start < end. At least one range is required.
+Ranges are in increasing order and do not overlap. The first row has offset 0.
+Columns is a nonempty set of nonempty, case-sensitive strings. Omission or null
+denotes every column. Extra keys or invalid coordinates leave comparison open.
+Selectors overlap when some ranges intersect and they share at least one column.

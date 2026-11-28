@@ -750,3 +750,97 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     assert!(impact.frontier.contains(&omitted));
     Ok(())
 }
+
+#[test]
+fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() -> Result<()> {
+    use naome_protocol::profile::{INSTRUMENT_TIME, TABLE_ROWS};
+    let archive = Archive::memory()?;
+    let study = Study { archive: &archive };
+    let public = Id::blob(PUBLIC);
+    let source = archive.blob(b"source edition", public)?;
+    let evidence = archive.blob(b"publisher amendment", public)?;
+    let rows = archive.blob(TABLE_ROWS, public)?;
+    let time = archive.blob(INSTRUMENT_TIME, public)?;
+    let folio = archive.blob(
+        b"Folio and column coordinates in the critical edition.",
+        public,
+    )?;
+    let range = |start, end| json!({"ranges":[[start,end]]});
+    let interval = |basis| json!({"time_basis":basis,"mode":"manuscript scan","start":1,"end":3});
+    let citation = |definition: Id, selector: Value, binding: Option<Id>| {
+        let scope = json!({"profile":definition,"selector":selector});
+        let source_edge = study.use_source(source, &scope);
+        let inputs = std::iter::once(source_edge)
+            .chain(binding.map(|id| link("selector-profile", id)))
+            .collect();
+        study.record(Kind::Occurrence, json!({}), inputs)
+    };
+    let amendment = |definition: Id, selector: Value, binding: Option<Id>| {
+        let scope = json!({"profile":definition,"selector":selector});
+        let mut inputs = vec![link("source-version", source), link("evidence", evidence)];
+        inputs.extend(binding.map(|id| link("selector-profile", id)));
+        study.record(
+            Kind::Notice,
+            json!({"action":"correct-input","coverage":scope}),
+            inputs,
+        )
+    };
+    let row = citation(rows, range(1, 3), Some(rows))?;
+    let disjoint = citation(rows, range(3, 4), Some(rows))?;
+    let unbound = citation(rows, range(3, 4), None)?;
+    let misbound = citation(rows, range(3, 4), Some(folio))?;
+    let local = citation(time, interval("local clock"), Some(time))?;
+    let other = citation(time, interval("other clock"), Some(time))?;
+    let custom = citation(folio, json!({"recto":"β","column":"II"}), Some(folio))?;
+    let row_notice = amendment(rows, range(1, 3), Some(rows))?;
+    let time_notice = amendment(time, interval("local clock"), Some(time))?;
+    let custom_notice = amendment(folio, json!({"recto":"β","column":"II"}), Some(folio))?;
+    let misbound_notice = amendment(rows, range(1, 3), Some(folio))?;
+    let head = archive.selected_snapshot(
+        "critical edition",
+        Default::default(),
+        [
+            row,
+            disjoint,
+            unbound,
+            misbound,
+            local,
+            other,
+            custom,
+            row_notice,
+            time_notice,
+            custom_notice,
+            misbound_notice,
+        ]
+        .into(),
+    )?;
+    let mut receiver = Archive::memory()?;
+    receiver.import(&archive.export(&head, "read")?)?;
+    assert_eq!(
+        receiver.resolve(&head, folio, "read")?,
+        b"Folio and column coordinates in the critical edition."
+    );
+    for db in [&archive, &receiver] {
+        let impact = db.impact(&head, row_notice, 1000)?;
+        assert_eq!(impact.by_kind["occurrence"], [row].into());
+        assert_eq!(impact.outside_scope["occurrence"], [disjoint].into());
+        assert_eq!(
+            impact.needs_reassessment["occurrence"],
+            [unbound, misbound, local, other, custom].into()
+        );
+        let impact = db.impact(&head, time_notice, 1000)?;
+        assert_eq!(impact.by_kind["occurrence"], [local].into());
+        assert!(impact.needs_reassessment["occurrence"].contains(&other));
+        for notice in [custom_notice, misbound_notice] {
+            let impact = db.impact(&head, notice, 1000)?;
+            assert!(impact.by_kind.is_empty() && impact.outside_scope.is_empty());
+            assert_eq!(impact.needs_reassessment["occurrence"].len(), 7);
+        }
+    }
+
+    receiver.withdraw(rows)?;
+    let impact = receiver.impact(&head, row_notice, 1000)?;
+    assert!(impact.by_kind.is_empty() && impact.outside_scope.is_empty());
+    assert!(impact.needs_reassessment["occurrence"].contains(&disjoint));
+    Ok(())
+}

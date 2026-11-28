@@ -84,8 +84,11 @@ pub(super) fn evaluate(
         }
         ("source-independence", "independent-witnesses") => {
             let mut manuscripts = BTreeSet::new();
-            let mut copies = 0;
+            let mut transcriptions = BTreeSet::new();
             for id in a.roles("transcription") {
+                if !transcriptions.insert(id) {
+                    continue;
+                }
                 let d = source(argument, id)?;
                 ensure!(
                     d.kind == Kind::Derivation && d.subject == c.subject && d.scope == c.scope,
@@ -94,8 +97,8 @@ pub(super) fn evaluate(
                 let ancestor = d.one("manuscript")?;
                 source(id, ancestor)?;
                 manuscripts.insert(ancestor);
-                copies += 1;
             }
+            let copies = transcriptions.len();
             ensure!(copies >= 2, "need more witnesses");
             out.branches
                 .push(json!({"documents":copies,"distinct_source_records":manuscripts.len()}));

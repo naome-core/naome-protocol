@@ -18,6 +18,10 @@ PUBLISHED_PROFILES = {
     "profile": "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851",
     "measurement_profile": "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df",
 }
+PUBLISHED_SELECTORS = {
+    "table-rows": "1:1:49a594498e3efaf7158afb0ed6c3b2914fa9cbc80cf7abff242f2e8fa840fb24",
+    "instrument-time": "1:1:bf1727a1ec0ff02dfa411f622a8fbb7945e3479a2569703c3e688c8b1f7ecaa8",
+}
 
 
 def transfer_paged(run, head, prefix, receiver, *, sender=None, limit=16):
@@ -97,6 +101,12 @@ def verify(nao, directory, version):
     for name, expected in PUBLISHED_PROFILES.items():
         if capabilities[name] != expected:
             raise ValueError(f"packaged executable changed the published {name} identifier")
+
+    for name, expected in PUBLISHED_SELECTORS.items():
+        definition = (directory / "spec" / "kits" / f"{name}.txt").read_bytes()
+        actual = "1:1:" + hashlib.sha256(b"REP-blob\0" + definition).hexdigest()
+        if actual != expected or capabilities["selector_profiles"][name] != expected:
+            raise ValueError(f"packaged selector definition or binding changed for {name}")
 
     reading = "Kalibrierung bei 80 µm\n".encode()
     (directory / "Messung µ.txt").write_bytes(reading)

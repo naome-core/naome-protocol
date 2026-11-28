@@ -415,6 +415,45 @@ fn restricted_proof_does_not_promote_the_theorem() -> Result<()> {
 }
 
 #[test]
+fn transcription_locators_do_not_multiply_witnesses() -> Result<()> {
+    for locators in [vec!["folio 1"], vec!["folio 1", "folio 2"]] {
+        let receipt = argument_case(
+            "source-independence",
+            json!({"predicate":"independent-witnesses"}),
+            |archive| {
+                let manuscript = put(
+                    archive,
+                    Kind::Occurrence,
+                    "subject",
+                    "scope",
+                    json!({}),
+                    vec![],
+                )?;
+                let copy = put(
+                    archive,
+                    Kind::Derivation,
+                    "subject",
+                    "scope",
+                    json!({}),
+                    vec![link("manuscript", manuscript)],
+                )?;
+                Ok(locators
+                    .into_iter()
+                    .map(|qualifier| profile::Link {
+                        qualifier: qualifier.into(),
+                        ..link("transcription", copy)
+                    })
+                    .collect())
+            },
+            json!({}),
+        )?;
+        assert_eq!(receipt.result, Some(Standing::Unresolved));
+        assert!(receipt.obligations.contains("need more witnesses"));
+    }
+    Ok(())
+}
+
+#[test]
 fn manuscript_and_survey_evidence_observes_shared_origins() -> Result<()> {
     let r = argument_case(
         "source-independence",

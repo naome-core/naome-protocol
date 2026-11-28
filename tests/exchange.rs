@@ -250,3 +250,27 @@ fn streaming_exchange_preserves_identity_omissions_and_atomic_import() -> Result
     assert_eq!(recipient.import_stream(stream.as_slice())?, head);
     Ok(())
 }
+
+#[test]
+fn research_numbers_round_trip_through_canonical_bytes_and_offline_exchange() -> Result<()> {
+    use naome_protocol::profile::{Document, Kind};
+    let fields = json!({
+        "values":[0.9787509232384021_f64, -0.0, 1.0, 1e-5, 1e-6, 1e15, 1e16,
+                  f64::from_bits(1), f64::MAX, i64::MIN, u64::MAX]
+    });
+    let document = Document::new(Kind::Occurrence, "s", "p", fields, vec![])?;
+    let sender = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let id = sender.document(&document, public)?;
+    let head = sender.selected_snapshot("numbers", Default::default(), [id].into())?;
+    let bytes = sender.resolve(&head, id, "read")?;
+    let expected = br#"["s","p",{"values":[0.9787509232384021,-0.0,1.0,0.00001,1e-6,1000000000000000.0,1e+16,5e-324,1.7976931348623157e+308,-9223372036854775808,18446744073709551615]}]"#;
+    assert_eq!(Record::decode(&bytes)?.body, Term::Bytes(expected.to_vec()));
+
+    let mut receiver = Archive::memory()?;
+    let received = receiver.import(&sender.export(&head, "read")?)?;
+    let decoded = receiver.read_head(received, id, "read")?;
+    assert_eq!(decoded.encode(public)?.encode(), bytes);
+    assert_eq!(receiver.document(&decoded, public)?, id);
+    Ok(())
+}

@@ -66,13 +66,7 @@ impl Archive {
         for id in route.dependents.iter().copied().filter(|id| id.is_record()) {
             docs.insert(id, self.read_head(head, id, "read")?);
         }
-        // A complete route proves local presence and public/read-only custody for all
-        // declared premises. The field profile separately requires an unambiguous evidence edge.
-        let evidence = n
-            .one("evidence")
-            .ok()
-            .is_some_and(|id| self.resolve_head(head, id, "read").is_ok());
-        let correction = DependencyCorrection::from_evidence(&n, [source].into(), evidence);
+        let correction = DependencyCorrection::parse(&n, &self.inventory_reader(head)?)?;
         let authority = if let Some(id) = policy {
             let policy = self.read_head(head, id, "read")?;
             ensure!(

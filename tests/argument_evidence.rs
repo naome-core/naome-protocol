@@ -4,7 +4,7 @@ use anyhow::Result;
 use naome_protocol::{
     evaluation::{Query, SourceUse, Standing, WarrantBasis},
     fixture::{fixture_key, put, sign},
-    profile::{Kind, Link, PUBLIC, link},
+    profile::{Kind, Link, PUBLIC, TABLE_ROWS, link},
     store::Archive,
     wire::Id,
 };
@@ -88,17 +88,14 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
     let strict = policy(&db, json!(["opening-date"]), source, "opening-date")?;
     let optional = policy(&db, json!(["another-predicate"]), source, "opening-date")?;
     let malformed = policy(&db, json!({"opening-date":true}), source, "opening-date")?;
-    let extent = json!({"profile":"table-rows","selector":{"ranges":[[0,1]],"columns":["date"]}});
+    let table_rows = db.blob(TABLE_ROWS, Id::blob(PUBLIC))?;
+    let extent = json!({"profile":table_rows,"selector":{"ranges":[[0,1]],"columns":["date"]}});
     let mut citation = link("source-input", source);
     citation.qualifier = extent.to_string();
-    let sourced = check(&db, target, "date", std::slice::from_ref(&citation))?;
+    let citations = [citation.clone(), link("selector-profile", table_rows)];
+    let sourced = check(&db, target, "date", &citations)?;
     let bare = check(&db, target, "date", &[])?;
-    let corroboration = check(
-        &db,
-        target,
-        "corroboration",
-        std::slice::from_ref(&citation),
-    )?;
+    let corroboration = check(&db, target, "corroboration", &citations)?;
     let grounded = signed_argument(&db, target, &[sourced], &[])?;
     // A citation added outside the signed judgement cannot change what the signer relied on.
     let ungrounded = signed_argument(&db, target, &[bare], std::slice::from_ref(&citation))?;
@@ -158,7 +155,11 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
         &db,
         Kind::Notice,
         json!({"action":"correct-input","coverage":extent,"reason":"The month was transcribed incorrectly."}),
-        vec![link("source-version", source), link("evidence", revised)],
+        vec![
+            link("source-version", source),
+            link("evidence", revised),
+            link("selector-profile", table_rows),
+        ],
     )?;
     sign(&db, notice, SCOPE, "input-correction", 19)?;
     let after = db.snapshot_id("corrected", [signed_head].into())?;

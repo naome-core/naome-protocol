@@ -7,7 +7,7 @@ use crate::{
     wire::Id,
 };
 use anyhow::Result;
-use profiles::Scope;
+use profiles::{Scope, Selector};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ACTION: &str = "correct-input";
@@ -21,8 +21,8 @@ pub(crate) enum CorrectionImpact {
 }
 
 pub(crate) struct DependencyCorrection {
-    source: BTreeSet<Id>,
-    scope: Option<Scope>,
+    source: Id,
+    scope: Option<Selector>,
 }
 
 impl DependencyCorrection {
@@ -36,29 +36,22 @@ impl DependencyCorrection {
         horizon: &crate::store::InventoryReader<'_>,
     ) -> Result<Self> {
         anyhow::ensure!(Self::is_correction(notice), "expected an input correction");
-        let source = BTreeSet::from([notice.one("source-version")?]);
-        let source_readable = source.iter().any(|&id| horizon.readable(id).is_ok());
+        let source = notice.one("source-version")?;
+        let source_readable = horizon.readable(source).is_ok();
         let evidence_readable = notice
             .one("evidence")
             .is_ok_and(|id| horizon.readable(id).is_ok());
-        Ok(Self::from_evidence(
-            notice,
-            source,
-            source_readable && evidence_readable,
-        ))
-    }
-
-    pub(super) fn from_evidence(notice: &Document, source: BTreeSet<Id>, readable: bool) -> Self {
-        let scope = if readable && notice.roles("calibration").next().is_none() {
-            notice.field("coverage").ok()
-        } else {
-            None
-        };
-        Self { source, scope }
-    }
-
-    fn source_version(&self, id: Id) -> bool {
-        self.source.contains(&id)
+        let scope =
+            if source_readable && evidence_readable && notice.roles("calibration").next().is_none()
+            {
+                notice
+                    .field::<Scope>("coverage")
+                    .ok()
+                    .and_then(|scope| scope.bind(notice, |id| horizon.readable(id).is_ok()))
+            } else {
+                None
+            };
+        Ok(Self { source, scope })
     }
 
     fn dependency_edge(document: &Document, edge: &Link) -> bool {
@@ -69,16 +62,24 @@ impl DependencyCorrection {
             )
     }
 
-    fn edge_impact(&self, edge: &Link) -> Option<CorrectionImpact> {
-        self.source_version(edge.target).then(|| {
-            let input = (edge.role == "source-input")
-                .then(|| serde_json::from_str(&edge.qualifier).ok())
-                .flatten();
-            match (&self.scope, input) {
-                (Some(correction), Some(usage)) => correction.overlap(&usage),
-                _ => CorrectionImpact::Open,
-            }
-        })
+    fn edge_impact(
+        &self,
+        document: &Document,
+        edge: &Link,
+        readable: impl FnOnce(Id) -> bool,
+    ) -> Option<CorrectionImpact> {
+        if edge.target != self.source {
+            return None;
+        }
+        let impact = match (&self.scope, edge.role.as_str()) {
+            (Some(correction), "source-input") => serde_json::from_str::<Scope>(&edge.qualifier)
+                .ok()
+                .and_then(|scope| scope.bind(document, readable))
+                .map(|usage| correction.overlap(&usage))
+                .unwrap_or(CorrectionImpact::Open),
+            _ => CorrectionImpact::Open,
+        };
+        Some(impact)
     }
 
     pub(crate) fn downstream(
@@ -109,7 +110,7 @@ impl DependencyCorrection {
         let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
         let mut checked = BTreeSet::new();
         for (&id, document) in docs {
-            if self.source_version(id)
+            if id == self.source
                 || matches!(
                     document.kind,
                     Kind::Notice | Kind::Mapping | Kind::Attestation | Kind::Policy
@@ -124,7 +125,7 @@ impl DependencyCorrection {
                 if checked.insert(edge.target) && !available(edge.target) {
                     frontier.insert(edge.target);
                 }
-                if let Some(impact) = self.edge_impact(edge) {
+                if let Some(impact) = self.edge_impact(document, edge, &mut available) {
                     let stored = impacts.entry(id).or_insert(impact);
                     *stored = (*stored).max(impact);
                 } else {
@@ -159,7 +160,7 @@ impl DependencyCorrection {
         roots: &[Id],
         premises: &Closure,
     ) -> Result<CorrectionImpact> {
-        if premises.frontier.is_empty() && self.source.is_disjoint(&premises.visited) {
+        if premises.frontier.is_empty() && !premises.visited.contains(&self.source) {
             return Ok(CorrectionImpact::Outside);
         }
         let mut impact = CorrectionImpact::Outside;
@@ -171,14 +172,12 @@ impl DependencyCorrection {
             }
             if !premises.visited.contains(&id) {
                 // An unreadable record might lead to the corrected source. A blob has no outgoing edges.
-                if premises.frontier.contains_key(&id)
-                    && (id.is_record() || self.source_version(id))
-                {
+                if premises.frontier.contains_key(&id) && (id.is_record() || id == self.source) {
                     impact = impact.max(CorrectionImpact::Open);
                 }
                 continue;
             }
-            if self.source_version(id) {
+            if id == self.source {
                 impact = impact.max(CorrectionImpact::Open);
             } else if id.is_record() {
                 let read;
@@ -193,7 +192,9 @@ impl DependencyCorrection {
                     if !Self::dependency_edge(document, edge) {
                         continue;
                     }
-                    if let Some(direct) = self.edge_impact(edge) {
+                    if let Some(direct) =
+                        self.edge_impact(document, edge, |id| view.horizon.readable(id).is_ok())
+                    {
                         impact = impact.max(direct);
                     } else {
                         pending.push(edge.target);

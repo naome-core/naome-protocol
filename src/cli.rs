@@ -97,9 +97,13 @@ pub enum ArchiveCommand {
     },
     /// Deposit an opaque canonical wire record.
     Wire { file: PathBuf },
-    /// Deposit a research-profile JSON document.
+    /// Deposit a research document from JSON with unique object keys.
     Put {
         file: PathBuf,
+        /// Set the envelope profile ID (see capabilities). An unpinned matching occurrence uses
+        /// the paired measurement profile. Other unpinned documents use the research profile.
+        #[arg(long)]
+        profile: Option<Id>,
         #[arg(long)]
         access: Option<Id>,
     },
@@ -385,6 +389,10 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             "kits": {"A":kit::pin()},
             "profile": Id::blob(profile::PROFILE),
             "measurement_profile": Id::blob(profile::MEASUREMENT_PROFILE),
+            "selector_profiles": {
+                "table-rows": Id::blob(profile::TABLE_ROWS),
+                "instrument-time": Id::blob(profile::INSTRUMENT_TIME),
+            },
             "public": public,
             "receipt_evaluator": evaluation::EVALUATOR_ID,
             "notice_coverage": {
@@ -523,8 +531,20 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             let r = Record::decode(&bytes)?;
             print(db.record(&r)?)
         }
-        ArchiveCommand::Put { file, access } => {
-            print(open()?.document(&input::<Document>(&file)?, access.unwrap_or(public))?)
+        ArchiveCommand::Put {
+            file,
+            access,
+            profile,
+        } => {
+            let mut document = input::<Document>(&file)?;
+            if let Some(id) = profile {
+                ensure!(
+                    document.profile.is_none_or(|pin| pin == id),
+                    "conflicting document profile"
+                );
+                document.profile = Some(id);
+            }
+            print(open()?.document(&document, access.unwrap_or(public))?)
         }
         ArchiveCommand::Snapshot {
             source,

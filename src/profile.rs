@@ -1,4 +1,5 @@
 mod measurement;
+pub(crate) mod unique_json;
 
 use crate::wire::{Edge, Id, Record, Term};
 use anyhow::{Context, Result, bail, ensure};
@@ -8,6 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const PROFILE: &[u8] = include_bytes!("../spec/kits/research-profile.txt");
 pub const MEASUREMENT_PROFILE: &[u8] = include_bytes!("../spec/kits/measurement-profile.txt");
+
+/// Published comparison rules for scoped source corrections.
+pub const TABLE_ROWS: &[u8] = include_bytes!("../spec/kits/table-rows.txt");
+pub const INSTRUMENT_TIME: &[u8] = include_bytes!("../spec/kits/instrument-time.txt");
 
 pub(crate) fn supported_profile(id: Id) -> Option<&'static [u8]> {
     static PROFILES: std::sync::LazyLock<[(Id, &[u8]); 2]> = std::sync::LazyLock::new(|| {
@@ -92,9 +97,13 @@ impl Kind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Document {
+    /// An explicit envelope profile. An absent pin lets the writer select the default layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Id>,
     pub kind: Kind,
     pub subject: String,
     pub scope: String,
+    #[serde(deserialize_with = "unique_json::fields")]
     pub fields: BTreeMap<String, Value>,
     #[serde(default)]
     pub inputs: Vec<Link>,
@@ -124,6 +133,7 @@ impl Document {
         inputs: Vec<Link>,
     ) -> Result<Self> {
         Ok(Self {
+            profile: None,
             kind,
             subject: subject.into(),
             scope: scope.into(),
@@ -132,15 +142,33 @@ impl Document {
         })
     }
     pub fn encode(&self, access: Id) -> Result<Record> {
+        if let Some(profile) = self.profile {
+            return self.encode_with_profile(access, profile);
+        }
         if let Some(fields) = self.measurement_fields() {
             return self.envelope(MEASUREMENT_PROFILE, fields.encode(self), access);
         }
-        let body = Term::Bytes(serde_json::to_vec(&json!([
-            self.subject,
-            self.scope,
-            self.fields
-        ]))?);
-        self.envelope(PROFILE, body, access)
+        self.encode_research(access)
+    }
+
+    /// Encode in the declared profile even if another profile accepts the same fields.
+    fn encode_with_profile(&self, access: Id, profile: Id) -> Result<Record> {
+        match supported_profile(profile) {
+            Some(PROFILE) => self.encode_research(access),
+            Some(MEASUREMENT_PROFILE) => {
+                let fields = self
+                    .measurement_fields()
+                    .context("invalid paired measurement")?;
+                self.envelope(MEASUREMENT_PROFILE, fields.encode(self), access)
+            }
+            _ => bail!("unknown profile"),
+        }
+    }
+
+    fn encode_research(&self, access: Id) -> Result<Record> {
+        let mut body = json!([self.subject, self.scope, self.fields]);
+        body.sort_all_objects();
+        self.envelope(PROFILE, Term::Bytes(serde_json::to_vec(&body)?), access)
     }
     fn measurement_fields(&self) -> Option<measurement::Fields> {
         if self.kind != Kind::Occurrence {
@@ -208,15 +236,20 @@ impl Document {
                 qualifier: qualifier.clone(),
             });
         }
-        let d = Self {
+        let mut d = Self {
+            profile: None,
             kind,
             subject,
             scope,
             fields,
             inputs,
         };
-        let encoded = d.encode(r.access)?;
+        let encoded = d.encode_with_profile(r.access, r.profile)?;
         ensure!(encoded == *r, "noncanonical research record");
+        // Preserve the pin in a typed export when automatic re-import would choose another layout.
+        if profile == PROFILE && d.measurement_fields().is_some() {
+            d.profile = Some(r.profile);
+        }
         Ok(d)
     }
     pub(crate) fn dependency_role(&self, link: &Link) -> DependencyRole {

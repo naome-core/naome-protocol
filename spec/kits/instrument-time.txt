@@ -1,0 +1,7 @@
+Instrument time selectors
+Coordinates apply to one immutable source version. A selector object contains
+exactly time_basis, start, end and mode. The basis and mode are nonempty,
+case-sensitive strings. Start and end are signed 64-bit integer ticks in that
+basis with start < end. The interval includes start and excludes end.
+Different bases or invalid selectors leave comparison open. On the same basis,
+selectors overlap when their intervals intersect and their mode strings match.
