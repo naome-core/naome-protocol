@@ -364,8 +364,11 @@ fn withdrawals_between_embedding_batches_exclude_later_passages() -> Result<()> 
             public,
         )?;
     }
+    // Index the first batches before adding the payload so its turn follows the withdrawal.
+    let first = archive.snapshot("independent observations", BTreeSet::new())?;
+    assert!(archive.prepare_search(&first, 256, None)?.index_complete);
     let descriptor = archive.capture(WITHDRAWN.as_bytes(), "text/plain", 1024, public)?;
-    let snapshot = archive.snapshot("withdraw while preparing", BTreeSet::new())?;
+    let snapshot = archive.snapshot("withdraw while preparing", [first.id()?].into())?;
     let chunk = archive.read(&snapshot, descriptor, "read")?.one("chunk")?;
     archive.prepare_search(&snapshot, 256, None)?;
     let mut model = WithdrawFirst {
