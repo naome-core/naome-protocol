@@ -349,6 +349,19 @@ impl<'a> InventoryReader<'a> {
         Ok(self.archive.exchange_access_scope(self.id()?)?.is_some())
     }
 
+    /// Carry this enclosing view's read constraints into a separately committed inner cut.
+    pub(crate) fn inherit_access_into(&self, inner: &mut Snapshot) -> Result<()> {
+        if let InventoryView::Materialized(parent) = &self.view {
+            inner.inherited_access.clone_from(&parent.inherited_access);
+        }
+        if let Some(scope) = self.archive.exchange_access_scope(self.id()?)?
+            && !inner.inherited_access.contains(&scope)
+        {
+            inner.inherited_access.push(scope);
+        }
+        Ok(())
+    }
+
     pub(crate) fn covers(&self, required: &Snapshot) -> Result<bool> {
         let manifest = match &self.view {
             InventoryView::Materialized(view) => {
@@ -637,16 +650,7 @@ impl Archive {
         encoding: ManifestEncoding,
     ) -> Result<Snapshot> {
         let mut snapshot = self.load_snapshot_packet(id, &view.resolve(id)?.0, encoding)?;
-        if let InventoryView::Materialized(parent) = &view.view {
-            snapshot
-                .inherited_access
-                .clone_from(&parent.inherited_access);
-        }
-        if let Some(scope) = self.exchange_access_scope(view.id()?)?
-            && !snapshot.inherited_access.contains(&scope)
-        {
-            snapshot.inherited_access.push(scope);
-        }
+        view.inherit_access_into(&mut snapshot)?;
         Ok(snapshot)
     }
 
@@ -1275,6 +1279,25 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_earlier_cut_inherits_withheld_evidence_from_the_review_view() -> Result<()> {
+        let archive = Archive::memory()?;
+        let public = Id::blob(PUBLIC);
+        let sample = archive.blob(b"protected sample", public)?;
+        let method = archive.blob(b"shared method", public)?;
+        let mut sealed = archive.snapshot("precommitment", Default::default())?;
+        let review = archive.seal_members_withheld(
+            "review",
+            [sealed.id()?].into(),
+            sealed.objects.clone(),
+            &[sample].into(),
+        )?;
+        InventoryReader::materialized(&archive, &review).inherit_access_into(&mut sealed)?;
+        assert!(archive.resolve(&sealed, sample, "read").is_err());
+        assert_eq!(archive.resolve(&sealed, method, "read")?, b"shared method");
+        Ok(())
+    }
 
     #[test]
     fn upgraded_full_seals_preserve_history_and_exclude_old_point_admissions() -> Result<()> {

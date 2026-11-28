@@ -1,7 +1,7 @@
 use crate::{
     migration::Equivalence,
     profile::{Document, Kind, PUBLIC, link, verify_attestation},
-    store::{Archive, Snapshot},
+    store::{Archive, InventoryReader, Snapshot},
     wire::{Format, Id},
 };
 use anyhow::{Result, ensure};
@@ -28,7 +28,7 @@ impl Archive {
     ) -> Result<Id> {
         let plan = self.read(s, request.plan, "read")?;
         let o = self.read(s, request.observation, "read")?;
-        let sealed = self.head(request.sealed_head)?;
+        let mut sealed = self.head(request.sealed_head)?;
         ensure!(
             sealed.objects.contains(&request.plan)
                 && sealed.objects.is_subset(&s.objects)
@@ -96,6 +96,8 @@ impl Archive {
             "missing or duplicated protected tasks"
         );
         let independence = if rule == "paired-count-v2" {
+            InventoryReader::materialized(self, s).inherit_access_into(&mut sealed)?;
+            self.read(&sealed, request.plan, "read")?;
             Some(self.check_trial_independence(&sealed, &plan, training, protected, &held)?)
         } else {
             let train = self.explain(s, &[training], "read", s.objects.len(), 48);
