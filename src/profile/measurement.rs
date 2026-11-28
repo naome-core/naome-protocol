@@ -88,7 +88,7 @@ mod tests {
     use super::*;
     use crate::{
         profile::{Kind, MEASUREMENT_PROFILE, PUBLIC},
-        wire::{Format, Id, Record},
+        wire::{Id, Record},
     };
 
     #[test]
@@ -102,10 +102,8 @@ mod tests {
         )?;
         let record = doc.encode(Id::blob(PUBLIC))?;
         assert_eq!(record.profile, Id::blob(MEASUREMENT_PROFILE));
-        for format in [Format::A, Format::B] {
-            let wire = record.encode(format);
-            assert_eq!(Document::decode(&Record::decode(&wire, format)?)?, doc);
-        }
+        let wire = record.encode();
+        assert_eq!(Document::decode(&Record::decode(&wire)?)?, doc);
         Ok(())
     }
 }

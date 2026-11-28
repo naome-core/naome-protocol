@@ -262,7 +262,7 @@ impl Archive {
         for link in &document.inputs {
             let id = link.target;
             anyhow::ensure!(
-                link.role == "chunk" && id.format().is_none(),
+                link.role == "chunk" && !id.is_record(),
                 "invalid media source"
             );
             let access = match inventory.readable(id) {

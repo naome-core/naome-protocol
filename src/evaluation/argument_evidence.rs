@@ -120,7 +120,7 @@ impl ArgumentEvidence {
         let mut cited = false;
         for source in document
             .roles("source-input")
-            .filter(|id| !view.aliases.intersects(*id, &context))
+            .filter(|id| !context.contains(id))
         {
             self.cite(record, source);
             cited = true;
@@ -237,11 +237,9 @@ impl EvaluationContext<'_, '_> {
                 let target = bound
                     .get(&source)
                     .copied()
-                    .or_else(|| self.aliases.members(source).find(|id| bound.contains(id)))
                     .context("source witness does not bind a source")?;
                 ensure!(
-                    !self.aliases.equivalent(target, claim)
-                        && !self.aliases.equivalent(target, self.policy_id),
+                    target != claim && target != self.policy_id,
                     "source witness cites the claim or policy"
                 );
                 proof.cite(record, target);

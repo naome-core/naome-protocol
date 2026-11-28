@@ -13,7 +13,7 @@ pub mod fixture;
 pub mod investigation;
 pub mod kit;
 pub mod learning;
-pub mod migration;
+
 pub mod payload;
 pub mod profile;
 pub mod projection;

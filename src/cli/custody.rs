@@ -32,11 +32,11 @@ pub enum Command {
         source: String,
         #[arg(required_unless_present = "file", conflicts_with = "file")]
         manifest: Option<PathBuf>,
-        /// Admit one file. Use --record-format for an encoded scientific record.
+        /// Admit one file. Use --record for an encoded scientific record.
         #[arg(long)]
         file: Option<PathBuf>,
         #[arg(long, requires = "file")]
-        record_format: Option<Format>,
+        record: bool,
         #[arg(long, requires = "file")]
         expected: Option<Id>,
         #[arg(long, requires = "file")]
@@ -250,23 +250,21 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             parent,
             manifest,
             file,
-            record_format,
+            record,
             expected,
             access,
         } => {
             if let Some(path) = file {
                 let bytes = load(&path, MAX_BYTES)?;
-                let item = if let Some(format) =
-                    record_format.or_else(|| expected.and_then(|id| id.format()))
-                {
-                    let record = Record::decode(&bytes, format)?;
+                let item = if record || expected.is_some_and(Id::is_record) {
+                    let record = Record::decode(&bytes)?;
                     ensure!(
                         access.is_none_or(|a| a == record.access),
                         "record access mismatch"
                     );
                     Item {
                         member: Member {
-                            id: Id::record(format, &bytes),
+                            id: Id::record(&bytes),
                             access: record.access,
                             position: None,
                             absent: false,

@@ -20,14 +20,6 @@ use super::{
 };
 use crate::profile::{Document, allows};
 use serde::{Deserializer, Serializer};
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ArchivedInventory {
-    version: u8,
-    source: String,
-    parents: BTreeSet<Id>,
-    objects: BTreeSet<Id>,
-}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotView {
     pub source: String,
@@ -37,9 +29,8 @@ pub struct SnapshotView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     view: SnapshotView,
-    pub(crate) manifest: Option<Manifest>,
+    pub(crate) manifest: Manifest,
     pub(crate) pages: Pages,
-    archived_version: u8,
     inherited_access: Vec<Id>,
 }
 impl std::ops::Deref for Snapshot {
@@ -56,11 +47,8 @@ struct Portable<M, P> {
 }
 impl Serialize for Snapshot {
     fn serialize<S: Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
-        let m = self.manifest.as_ref().ok_or_else(|| {
-            serde::ser::Error::custom("historical evidence requires migration for exchange")
-        })?;
         Portable {
-            manifest: m,
+            manifest: &self.manifest,
             pages: &self.pages,
         }
         .serialize(out)
@@ -73,31 +61,15 @@ impl<'de> Deserialize<'de> for Snapshot {
         Ok(Self::current(manifest, members, pages))
     }
 }
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(super) enum StoredHeader {
-    Current(Manifest),
-    Archived(ArchivedInventory),
-}
-impl StoredHeader {
-    pub(super) fn into_snapshot(self) -> Snapshot {
-        match self {
-            Self::Current(m) => Snapshot::current(m, BTreeSet::new(), Pages::new()),
-            Self::Archived(a) => Snapshot {
-                view: SnapshotView {
-                    source: a.source,
-                    parents: a.parents,
-                    objects: a.objects,
-                },
-                manifest: None,
-                pages: Pages::new(),
-                archived_version: a.version,
-                inherited_access: Vec::new(),
-            },
-        }
-    }
-}
 impl Snapshot {
+    pub(super) fn header(manifest: Manifest) -> Self {
+        Self::current(manifest, BTreeSet::new(), Pages::new())
+    }
+    fn decode_header(id: Id, bytes: &[u8]) -> Result<Self> {
+        let snapshot = Self::header(serde_json::from_slice(bytes)?);
+        snapshot.manifest.verify(id)?;
+        Ok(snapshot)
+    }
     fn current(manifest: Manifest, objects: BTreeSet<Id>, pages: Pages) -> Self {
         Self {
             view: SnapshotView {
@@ -105,22 +77,17 @@ impl Snapshot {
                 parents: manifest.parents.clone(),
                 objects,
             },
-            manifest: Some(manifest),
+            manifest,
             pages,
-            archived_version: 0,
             inherited_access: Vec::new(),
         }
     }
     pub(super) fn hydrate(&mut self, pages: &Pages) -> Result<()> {
-        if let Some(m) = &self.manifest {
-            (self.view.objects, self.pages) = m.witness(pages)?;
-        }
+        (self.view.objects, self.pages) = self.manifest.witness(pages)?;
         Ok(())
     }
     pub(super) fn load_pages(&mut self, db: &Connection) -> Result<()> {
-        if let Some(m) = &self.manifest {
-            (self.view.objects, self.pages) = m.read(db)?;
-        }
+        (self.view.objects, self.pages) = self.manifest.read(db)?;
         Ok(())
     }
     pub(crate) fn replay_header(&self) -> Result<(Vec<u8>, &[Id])> {
@@ -131,59 +98,40 @@ impl Snapshot {
         inherited_access: Vec<Id>,
         pages: &Pages,
     ) -> Result<Self> {
-        let mut cut = serde_json::from_slice::<StoredHeader>(header)?.into_snapshot();
+        let mut cut = Self::header(serde_json::from_slice(header)?);
         cut.hydrate(pages)?;
         cut.inherited_access = inherited_access;
         Ok(cut)
     }
     pub(crate) fn ensure_hydrated(&self) -> Result<()> {
         ensure!(
-            self.manifest
-                .as_ref()
-                .is_none_or(|m| !self.pages.is_empty() && m.count == self.objects.len() as u64),
+            !self.pages.is_empty() && self.manifest.count == self.objects.len() as u64,
             "snapshot inventory witnesses unavailable"
         );
         Ok(())
     }
     /// Compact header committed by the head identifier. A transport snapshot also carries witnesses.
-    pub fn manifest(&self) -> Result<&Manifest> {
-        self.manifest
-            .as_ref()
-            .context("historical evidence has a flat manifest")
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
     }
     pub fn id(&self) -> Result<Id> {
         Ok(Id::blob(&self.bytes()?))
     }
     pub(super) fn bytes(&self) -> Result<Vec<u8>> {
-        if let Some(m) = &self.manifest {
-            return m.bytes();
-        }
-        Ok(serde_json::to_vec(&ArchivedInventory {
-            version: self.archived_version,
-            source: self.source.clone(),
-            parents: self.parents.clone(),
-            objects: self.objects.clone(),
-        })?)
+        self.manifest.bytes()
     }
     fn validate_header(&self) -> Result<()> {
-        ensure!(!self.source.is_empty(), "invalid snapshot");
-        if let Some(m) = &self.manifest {
-            ensure!(
-                self.source == m.source && self.parents == m.parents,
-                "changed snapshot header"
-            );
-        } else {
-            ensure!(self.archived_version == 1, "invalid snapshot");
-        }
+        ensure!(
+            self.source == self.manifest.source && self.parents == self.manifest.parents,
+            "changed snapshot header"
+        );
         Ok(())
     }
     pub(super) fn verify_head(&self, id: Id) -> Result<()> {
         self.validate_header()?;
         ensure!(self.id()? == id, "invalid snapshot manifest");
-        if let Some(m) = &self.manifest {
-            let (ids, _) = m.witness(&self.pages)?;
-            ensure!(ids == self.objects, "inconsistent snapshot inventory");
-        }
+        let (ids, _) = self.manifest.witness(&self.pages)?;
+        ensure!(ids == self.objects, "inconsistent snapshot inventory");
         Ok(())
     }
     pub(crate) fn records(&self) -> impl Iterator<Item = Id> + '_ {
@@ -191,21 +139,15 @@ impl Snapshot {
     }
 
     pub(crate) fn records_after(&self, after: Option<Id>) -> impl Iterator<Item = Id> + '_ {
-        // The blob range sits between the two record formats in identifier order.
         let first_blob = Id::from_blob_digest([0; 32]);
-        let last_blob = Id::from_blob_digest([u8::MAX; 32]);
-        let before_blobs = after.is_none_or(|id| id < first_blob).then(|| {
-            self.objects
-                .range((after.map_or(Unbounded, Excluded), Excluded(first_blob)))
-        });
-        let after_blobs = self.objects.range((
-            Excluded(after.map_or(last_blob, |id| id.max(last_blob))),
-            Unbounded,
-        ));
-        before_blobs
+        after
+            .is_none_or(|cursor| cursor < first_blob)
+            .then(|| {
+                self.objects
+                    .range((after.map_or(Unbounded, Excluded), Excluded(first_blob)))
+            })
             .into_iter()
             .flatten()
-            .chain(after_blobs)
             .copied()
     }
 }
@@ -299,15 +241,15 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn may_be_notice(&self, id: Id) -> bool {
-        id.format().is_some_and(|format| {
+        id.is_record() && {
             self.resolve(id)
                 .ok()
-                .and_then(|(bytes, _)| Record::decode(&bytes, format).ok())
+                .and_then(|(bytes, _)| Record::decode(&bytes).ok())
                 .is_none_or(|record| {
                     crate::profile::supported_profile(record.profile).is_none()
                         || record.kind == crate::profile::Kind::Notice as u64
                 })
-        })
+        }
     }
 
     pub(crate) fn explain_recorded_reading(
@@ -376,11 +318,7 @@ impl<'a> InventoryReader<'a> {
         if count > manifest.count {
             return Ok(false);
         }
-        if required
-            .manifest
-            .as_ref()
-            .is_some_and(|m| m.inventory == manifest.inventory)
-        {
+        if required.manifest.inventory == manifest.inventory {
             return Ok(count == manifest.count);
         }
 
@@ -533,29 +471,6 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn objects_after(&self, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
-        match &self.view {
-            InventoryView::Materialized(snapshot) => Ok(snapshot
-                .objects
-                .range((after.map_or(Unbounded, Excluded), Unbounded))
-                .take(limit)
-                .copied()
-                .collect()),
-            InventoryView::Paged(manifest) => {
-                let mut page = Vec::new();
-                manifest.scan_with(
-                    after,
-                    |id| self.tree.borrow_mut().read(id),
-                    |id| {
-                        page.push(id);
-                        Ok(page.len() < limit)
-                    },
-                )?;
-                Ok(page)
-            }
-        }
-    }
-
     pub(crate) fn records_after(&self, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
         match &self.view {
             InventoryView::Materialized(snapshot) => {
@@ -565,24 +480,6 @@ impl<'a> InventoryReader<'a> {
                 manifest.record_page(&mut self.tree.borrow_mut(), after, limit)
             }
         }
-    }
-}
-
-/// Earlier evaluators accepted the contents of certain hash-verified linked JSON manifests.
-#[derive(Clone, Copy)]
-pub(crate) enum ManifestEncoding {
-    Canonical,
-    LegacyJson,
-}
-
-impl ManifestEncoding {
-    fn decode(self, id: Id, bytes: &[u8]) -> Result<Snapshot> {
-        let snapshot = serde_json::from_slice::<StoredHeader>(bytes)?.into_snapshot();
-        if matches!(self, Self::Canonical) {
-            snapshot.validate_header()?;
-            ensure!(snapshot.id()? == id, "invalid snapshot manifest");
-        }
-        Ok(snapshot)
     }
 }
 
@@ -601,55 +498,21 @@ pub(super) fn save_imported_head(db: &Connection, head: Id, snapshot: &Snapshot)
 }
 
 impl Archive {
-    pub(super) fn upgrade_full_seals(&self) -> Result<()> {
-        let (withdrawal_cursor, indexed_parents): (bool, bool) = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('archive_seals') WHERE name='withdrawal_serial'),
-                    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive_seal_parents')",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if !withdrawal_cursor {
-            self.db
-                .execute_batch("ALTER TABLE archive_seals ADD COLUMN withdrawal_serial INTEGER;")?;
-        }
-        if !indexed_parents {
-            self.db.execute_batch(
-                "CREATE TABLE archive_seal_parents(
-                    source TEXT NOT NULL,parent TEXT NOT NULL,PRIMARY KEY(source,parent)
-                 ) WITHOUT ROWID;
-                 INSERT OR IGNORE INTO archive_seal_parents
-                    SELECT s.source,p.value FROM archive_seals s,json_each(s.parents) p;
-                 CREATE TRIGGER archive_seal_index_parents AFTER INSERT ON archive_seals
-                 BEGIN
-                    INSERT OR IGNORE INTO archive_seal_parents
-                        SELECT NEW.source,value FROM json_each(NEW.parents);
-                 END;",
-            )?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn inventory_reader(&self, head: Id) -> Result<InventoryReader<'_>> {
         Ok(InventoryReader::paged(self, self.active_manifest(head)?))
     }
 
     #[cfg(test)]
-    pub(crate) fn linked_snapshot(
-        &self,
-        view: &Snapshot,
-        id: Id,
-        encoding: ManifestEncoding,
-    ) -> Result<Snapshot> {
-        self.linked_snapshot_in(&InventoryReader::materialized(self, view), id, encoding)
+    pub(crate) fn linked_snapshot(&self, view: &Snapshot, id: Id) -> Result<Snapshot> {
+        self.linked_snapshot_in(&InventoryReader::materialized(self, view), id)
     }
 
     pub(crate) fn linked_snapshot_in(
         &self,
         view: &InventoryReader<'_>,
         id: Id,
-        encoding: ManifestEncoding,
     ) -> Result<Snapshot> {
-        let mut snapshot = self.load_snapshot_packet(id, &view.resolve(id)?.0, encoding)?;
+        let mut snapshot = self.load_snapshot_packet(id, &view.resolve(id)?.0)?;
         view.inherit_access_into(&mut snapshot)?;
         Ok(snapshot)
     }
@@ -661,51 +524,21 @@ impl Archive {
         access: Id,
         point_read: bool,
     ) -> Result<()> {
-        if let Some(manifest) = &snapshot.manifest {
-            self.require_exchange_access(manifest.id()?, id, access, point_read)?;
-        }
+        self.require_exchange_access(snapshot.manifest.id()?, id, access, point_read)?;
         for &scope in &snapshot.inherited_access {
             self.require_exchange_access(scope, id, access, point_read)?;
         }
         Ok(())
     }
 
-    fn load_snapshot_packet(
-        &self,
-        id: Id,
-        bytes: &[u8],
-        encoding: ManifestEncoding,
-    ) -> Result<Snapshot> {
-        let mut s = encoding.decode(id, bytes)?;
+    fn load_snapshot_packet(&self, id: Id, bytes: &[u8]) -> Result<Snapshot> {
+        let mut s = Snapshot::decode_header(id, bytes)?;
         s.load_pages(&self.db)?;
         Ok(s)
     }
 
     pub fn deposit_manifest(&self, snapshot: &Snapshot) -> Result<Id> {
-        if let Some(m) = &snapshot.manifest {
-            return self.blob(&m.bytes()?, Id::blob(PUBLIC));
-        }
-        // Frozen training requests may need to deposit an already archived manifest as an
-        // evidence blob. Copy the verified original; historical inventories have no writer.
-        let id = snapshot.id()?;
-        let original: Option<Vec<u8>> = self
-            .db
-            .query_row(
-                "SELECT manifest FROM archive_historical WHERE id=?",
-                [id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let bytes = match original {
-            Some(b) => b,
-            None => {
-                self.raw(id)?
-                    .context("historical manifest bytes unavailable")?
-                    .0
-            }
-        };
-        id.verify(&bytes)?;
-        self.blob(&bytes, Id::blob(PUBLIC))
+        self.blob(&snapshot.manifest.bytes()?, Id::blob(PUBLIC))
     }
 
     pub fn snapshot(&self, source: &str, parents: BTreeSet<Id>) -> Result<Snapshot> {
@@ -736,9 +569,7 @@ impl Archive {
             .optional()?;
         if let Some(id) = existing {
             let id = id.parse()?;
-            if !self.full_seal_includes_points(id, water)? {
-                return Ok(id);
-            }
+            return Ok(id);
         }
         let mut base = None;
         let mut after = 0_i64;
@@ -759,7 +590,6 @@ impl Archive {
                 )
                 .optional()?
                 && (base.is_none() || previous > after)
-                && !self.full_seal_includes_points(*parent, previous)?
                 && (parent_epoch == epoch
                     || self.full_parent_available(*parent, withdrawal_serial)?)
             {
@@ -786,28 +616,6 @@ impl Archive {
             tx.commit()?
         }
         Ok(head)
-    }
-
-    fn full_seal_includes_points(&self, head: Id, high_water: i64) -> Result<bool> {
-        // New disclosures never enter archive_deposits. Only legacy admissions
-        // can leave a point-only member in a full cut that predates its upgrade.
-        let mut query = self
-            .db
-            .prepare_cached("SELECT id FROM archive_point_only WHERE legacy_serial<=?")?;
-        let mut rows = query.query([high_water])?;
-        let Some(first) = rows.next()? else {
-            return Ok(false);
-        };
-        let inventory = self.custody_head(head)?.inventory;
-        let mut tree = Tree::new(&self.db);
-        let mut row = Some(first);
-        while let Some(item) = row {
-            if tree.get(inventory, &item.get::<_, String>(0)?)?.is_some() {
-                return Ok(true);
-            }
-            row = rows.next()?;
-        }
-        Ok(false)
     }
 
     fn full_parent_available(&self, parent: Id, withdrawal_serial: i64) -> Result<bool> {
@@ -884,9 +692,7 @@ impl Archive {
         }
         drop(rows);
         let (parent, water, epoch, source) = full.context(ambiguity)?;
-        let head = if (water, epoch) == self.archive_revision()?
-            && !self.full_seal_includes_points(parent, water)?
-        {
+        let head = if (water, epoch) == self.archive_revision()? {
             parent
         } else {
             self.snapshot_id(&source, [parent].into())?
@@ -923,14 +729,14 @@ impl Archive {
             let full = self.latest_full_seal()?;
             let pin = self.search_pin()?;
             let search_head = self.default_search_head(pin, full.as_ref().map(|seal| seal.0))?;
-            let points = super::point::catalog(&self.db)?;
+
             let pending_objects: i64 = self
                 .db
-                .prepare_cached(&format!(
+                .prepare_cached(
                     "SELECT count(*) FROM archive_deposits d JOIN objects o ON o.id=d.id
                  WHERE d.serial>? AND o.data IS NOT NULL
-                   AND NOT EXISTS(SELECT 1 FROM ({points}) p WHERE p.id=d.id)"
-                ))?
+                   AND NOT EXISTS(SELECT 1 FROM archive_point_only p WHERE p.id=d.id)",
+                )?
                 .query_row([full.as_ref().map_or(0, |seal| seal.2)], |row| row.get(0))?;
             let (_, current_epoch) = self.archive_revision()?;
             Ok(super::ArchiveStatus {
@@ -1079,10 +885,7 @@ impl Archive {
                 .raw(id)?
                 .context("selected object or dependency is unavailable")?;
             self.check_access(access, |policy| crate::profile::allows(policy, "read"))?;
-            let record = id
-                .format()
-                .map(|format| Record::decode(&bytes, format))
-                .transpose()?;
+            let record = id.is_record().then(|| Record::decode(&bytes)).transpose()?;
             // Blob access is custody metadata outside the hashed payload. Record
             // inputs also carry the profile and each ordered evidence reference.
             for dependency in std::iter::once(access).chain(record.iter().flat_map(Record::inputs))
@@ -1098,12 +901,9 @@ impl Archive {
     }
 
     pub fn save(&self, s: &Snapshot) -> Result<Id> {
-        if s.manifest.is_none() {
-            return self.convert_archived(s.id()?, s);
-        }
         s.validate_header()?;
         // A standalone snapshot supplies no historical manifest packets. Store its main proof.
-        let (members, pages) = s.manifest()?.witness(&s.pages)?;
+        let (members, pages) = s.manifest().witness(&s.pages)?;
         ensure!(members == s.objects, "inconsistent snapshot inventory");
         inventory::install(&self.db, &pages)?;
         let bytes = s.bytes()?;
@@ -1114,35 +914,8 @@ impl Archive {
         )?;
         Ok(id)
     }
-    /// Follow the migration mapping for active operations. Historical evaluators use head()
-    /// to resolve an exact content-addressed snapshot.
-    pub fn active_head(&self, id: Id) -> Result<Snapshot> {
-        let s = self.head(self.current_head_id(id)?)?;
-        if s.manifest.is_some() {
-            Ok(s)
-        } else {
-            self.head(self.convert_archived(id, &s)?)
-        }
-    }
     pub(super) fn active_manifest(&self, head: Id) -> Result<Manifest> {
-        let head = self.current_head_id(head)?;
-        let header: Option<Vec<u8>> = self
-            .db
-            .query_row(
-                "SELECT manifest FROM heads WHERE id=?",
-                [head.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(header) = header {
-            let m: Manifest = serde_json::from_slice(&header)?;
-            m.verify(head)?;
-            return Ok(m);
-        }
-        if let Ok(h) = self.custody_head(head) {
-            return h.manifest();
-        }
-        Ok(self.active_head(head)?.manifest()?.clone())
+        Ok(self.snapshot_header(head)?.manifest)
     }
     pub(super) fn resolve_member(
         &self,
@@ -1216,7 +989,7 @@ impl Archive {
         let b: Option<Vec<u8>> = self
             .db
             .query_row(
-                "SELECT manifest FROM heads WHERE id=?1 UNION ALL SELECT manifest FROM archive_historical WHERE id=?1",
+                "SELECT manifest FROM heads WHERE id=?1",
                 [id.to_string()],
                 |r| r.get(0),
             )
@@ -1224,7 +997,7 @@ impl Archive {
         if b.is_none()
             && let Ok(h) = self.custody_head(id)
         {
-            return Ok(StoredHeader::Current(h.manifest()?).into_snapshot());
+            return Ok(Snapshot::header(h.manifest()?));
         }
         let b = match b {
             Some(b) => b,
@@ -1236,7 +1009,7 @@ impl Archive {
             }
         };
         id.verify(&b)?;
-        ManifestEncoding::Canonical.decode(id, &b)
+        Snapshot::decode_header(id, &b)
     }
 
     /// Resolve a linked receipt inventory using only evidence in the caller's view.
@@ -1249,7 +1022,7 @@ impl Archive {
         view: &InventoryReader<'_>,
         id: Id,
     ) -> Result<Snapshot> {
-        let snapshot = self.linked_snapshot_in(view, id, ManifestEncoding::Canonical)?;
+        let snapshot = self.linked_snapshot_in(view, id)?;
         ensure!(
             view.covers(&snapshot)?,
             "receipt inventory outside the selected horizon"
@@ -1264,7 +1037,6 @@ impl Archive {
             .db
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM heads WHERE id=?1
-                UNION ALL SELECT 1 FROM archive_historical WHERE id=?1
                 UNION ALL SELECT 1 FROM custody_heads WHERE id=?1)",
             )?
             .query_row([id.to_string()], |row| row.get(0))?;
@@ -1272,7 +1044,7 @@ impl Archive {
             admitted,
             "receipt horizon was not independently admitted; specify its enclosing snapshot"
         );
-        self.load_snapshot_packet(id, &self.resolve_local(id)?, ManifestEncoding::Canonical)
+        self.load_snapshot_packet(id, &self.resolve_local(id)?)
     }
 }
 
@@ -1296,120 +1068,6 @@ mod tests {
         InventoryReader::materialized(&archive, &review).inherit_access_into(&mut sealed)?;
         assert!(archive.resolve(&sealed, sample, "read").is_err());
         assert_eq!(archive.resolve(&sealed, method, "read")?, b"shared method");
-        Ok(())
-    }
-
-    #[test]
-    fn upgraded_full_seals_preserve_history_and_exclude_old_point_admissions() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("legacy point catalog.sqlite");
-        let source = Archive::memory()?;
-        let public = Id::blob(PUBLIC);
-        let bytes = b"previously cataloged point observation";
-        let id = source.blob(bytes, public)?;
-        let point_head = source.snapshot_id("origin", Default::default())?;
-        let proof = source.export_member(point_head, id)?;
-        let archive = Archive::open(&path)?;
-        // Reproduce the old catalog entry and its point grant before upgrade.
-        archive.blob(bytes, public)?;
-        archive.import_member(point_head, &proof)?;
-        let cached = archive.snapshot_id("old cached selection", Default::default())?;
-        let previous = archive.snapshot_id("old continuation", Default::default())?;
-        let later_withdrawal = archive.snapshot_id("withdrawn continuation", Default::default())?;
-        assert!(archive.head(cached)?.objects.contains(&id));
-        archive.db.execute_batch(
-            "INSERT INTO archive_member_access SELECT * FROM archive_point_access;
-             DROP TABLE archive_point_access;
-             DROP TRIGGER archive_catalog_append;
-             DROP TABLE archive_point_only;
-             CREATE TRIGGER archive_catalog_append AFTER INSERT ON objects
-             BEGIN INSERT OR IGNORE INTO archive_deposits(id) VALUES(NEW.id); END;",
-        )?;
-        drop(archive);
-
-        let reader = Archive::open_for_read(&path)?;
-        assert_eq!(reader.status()?.pending_objects, 0);
-        assert_eq!(reader.resolve_head(point_head, id, "read")?, bytes);
-        drop(reader);
-
-        let archive = Archive::open(&path)?;
-        assert!(archive.full_seal_includes_points(cached, i64::MAX)?);
-        archive.db.execute_batch(
-            "DROP INDEX archive_point_legacy_deposit;
-             ALTER TABLE archive_point_only DROP COLUMN legacy_serial;",
-        )?;
-        drop(archive);
-
-        let archive = Archive::open(&path)?;
-        let rebuilt = archive.snapshot_id("old cached selection", Default::default())?;
-        assert_ne!(rebuilt, cached);
-        assert!(archive.head(cached)?.objects.contains(&id));
-        assert!(!archive.head(rebuilt)?.objects.contains(&id));
-        assert_eq!(
-            archive.snapshot_id("old cached selection", Default::default())?,
-            rebuilt
-        );
-
-        let continued = archive.continue_snapshot("old continuation")?;
-        assert_ne!(continued, previous);
-        assert!(archive.head(previous)?.objects.contains(&id));
-        let current = archive.head(continued)?;
-        assert_eq!(current.parents, [previous].into());
-        assert!(!current.objects.contains(&id));
-        assert_eq!(archive.continue_snapshot("old continuation")?, continued);
-
-        assert_eq!(archive.blob(bytes, public)?, id);
-        archive.withdraw(id)?;
-        let after_withdrawal = archive.continue_snapshot("withdrawn continuation")?;
-        assert!(archive.head(later_withdrawal)?.objects.contains(&id));
-        let after = archive.head(after_withdrawal)?;
-        assert_eq!(after.parents, [later_withdrawal].into());
-        assert!(!after.objects.contains(&id));
-        assert!(archive.custody_head(after_withdrawal)?.parent.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn continuation_preserves_logical_parents_and_withdrawals_after_upgrade() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("archive.sqlite");
-        let archive = Archive::open(&path)?;
-        let public = Id::blob(PUBLIC);
-        let withdrawn = archive.blob(b"superseded observation", public)?;
-        let retained = archive.blob(b"retained observation", public)?;
-        let first = archive.snapshot_id("research", Default::default())?;
-        archive.withdraw(withdrawn)?;
-
-        let rebuilt = archive.continue_snapshot("research")?;
-        assert!(archive.custody_head(rebuilt)?.parent.is_none());
-        assert_eq!(archive.head(rebuilt)?.parents, [first].into());
-        assert_eq!(archive.custody_tips("research", None, 10)?.len(), 2);
-        archive.db.execute_batch(
-            "DROP TRIGGER archive_seal_index_parents;
-             DROP TABLE archive_seal_parents;
-             ALTER TABLE archive_seals DROP COLUMN withdrawal_serial;",
-        )?;
-        drop(archive);
-
-        let archive = Archive::open(&path)?;
-        assert_eq!(archive.continue_snapshot("research")?, rebuilt);
-        let outside = archive.blob(b"temporary observation outside the parent", public)?;
-        archive.withdraw(outside)?;
-        let continued = archive.continue_snapshot("research")?;
-        assert_eq!(archive.custody_head(continued)?.parent, Some(rebuilt));
-        assert_eq!(
-            archive.resolve_head(continued, retained, "read")?,
-            b"retained observation"
-        );
-        drop(archive);
-
-        let archive = Archive::open(&path)?;
-        archive.withdraw(retained)?;
-        let next = archive.continue_snapshot("research")?;
-        assert!(archive.custody_head(next)?.parent.is_none());
-        assert_eq!(archive.head(next)?.parents, [continued].into());
-        assert!(!archive.head(next)?.objects.contains(&retained));
-        assert_eq!(archive.continue_snapshot("research")?, next);
         Ok(())
     }
 }

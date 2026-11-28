@@ -25,10 +25,7 @@ const MAX_PROOF_BYTES: usize = 4 * MAX_BYTES + 8 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct MemberProof {
     version: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    member: Option<Id>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    members: Option<Vec<Id>>,
+    members: Vec<Id>,
     descriptor: Head,
     pages: Pages,
     packets: Vec<Packet>,
@@ -83,15 +80,13 @@ pub(super) fn committed_access(
 
 impl MemberProof {
     pub fn requested(&self) -> Result<&[Id]> {
-        match (self.version, &self.member, &self.members) {
-            (1, Some(id), None) => Ok(std::slice::from_ref(id)),
-            (2, None, Some(ids))
-                if (2..=MEMBERS).contains(&ids.len()) && ids.windows(2).all(|w| w[0] < w[1]) =>
-            {
-                Ok(ids)
-            }
-            _ => anyhow::bail!("invalid member proof selection"),
-        }
+        ensure!(
+            self.version == 2
+                && (1..=MEMBERS).contains(&self.members.len())
+                && self.members.windows(2).all(|w| w[0] < w[1]),
+            "invalid member proof selection"
+        );
+        Ok(&self.members)
     }
 
     pub fn read(reader: impl Read) -> Result<Self> {
@@ -166,11 +161,9 @@ impl Archive {
                     },
                 );
             }
-            let single = ids.len() == 1;
             Ok(MemberProof {
-                version: if single { 1 } else { 2 },
-                member: single.then(|| ids[0]),
-                members: (!single).then_some(ids),
+                version: 2,
+                members: ids,
                 descriptor: h,
                 pages,
                 packets: packets.into_values().collect(),

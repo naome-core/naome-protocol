@@ -6,7 +6,7 @@ use naome_protocol::{
     fixture::{self, put},
     profile::{self, Document, Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -54,7 +54,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
         Ok(output.stdout)
     };
     run(&["capabilities"])?;
-    run(&["kit", "kit.json", &naome_protocol::kit::pin(Format::A)])?;
+    run(&["kit", "kit.json", &naome_protocol::kit::pin()])?;
     run(&["keygen", "seed"])?;
     run(&["value", "model.json"])?;
     run(&["trial", "trial"])?;
@@ -72,7 +72,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
 }
 
 #[test]
-fn capabilities_advertise_the_receipt_writer_and_replay_ids() -> Result<()> {
+fn capabilities_identify_the_writer_used_for_each_correction_policy() -> Result<()> {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
         .arg("capabilities")
         .output()?;
@@ -82,21 +82,21 @@ fn capabilities_advertise_the_receipt_writer_and_replay_ids() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let capabilities: Value = serde_json::from_slice(&output.stdout)?;
-    let methods: BTreeSet<String> = serde_json::from_value(capabilities["evaluators"].clone())?;
+    let methods: BTreeSet<String> =
+        serde_json::from_value(capabilities["argument_methods"].clone())?;
     assert!(methods.contains("reviewed-warrant"));
     let archive = Archive::memory()?;
-    let case = fixture::seed(&archive, Format::A)?;
+    let case = fixture::seed(&archive)?;
     let receipt = archive.read(&archive.head(case.published)?, case.receipts[2], "read")?;
-    assert_eq!(receipt.fields["evaluator"], "rep-rust-rules-1");
-    let replay =
-        serde_json::from_value::<BTreeSet<String>>(capabilities["replay_evaluators"].clone())?;
-    for (field, capability) in [
-        (None, "receipt_evaluator"),
-        (
-            Some("foreign_calibration_keys"),
-            "calibration_identity_evaluator",
-        ),
-        (Some("input_correction_keys"), "input_correction_evaluator"),
+    assert_eq!(receipt.fields["evaluator"], "rep-rust-rules-13");
+    assert_eq!(
+        capabilities["kits"],
+        json!({"A":naome_protocol::kit::pin()})
+    );
+    for field in [
+        None,
+        Some("foreign_calibration_keys"),
+        Some("input_correction_keys"),
     ] {
         let mut query = case.queries[2].clone();
         let seed = archive.head(case.published)?;
@@ -104,64 +104,43 @@ fn capabilities_advertise_the_receipt_writer_and_replay_ids() -> Result<()> {
         if let Some(field) = field {
             policy.fields.insert(field.into(), json!({}));
         }
-        query.policy = archive.document(&policy, Format::A, Id::blob(PUBLIC))?;
+        query.policy = archive.document(&policy, Id::blob(PUBLIC))?;
         let head = archive.snapshot("correction policy", [case.published].into())?;
         let result = evaluation::assess(&archive, &head, &query)?;
-        let id = evaluation::deposit_receipt(&archive, &head, &query, &result, Format::A)?;
+        let id = evaluation::deposit_receipt(&archive, &head, &query, &result)?;
         let after = archive.snapshot("correction receipt", [head.id()?].into())?;
         let stored = archive.read(&after, id, "read")?;
-        assert_eq!(capabilities[capability], stored.fields["evaluator"]);
-        assert_eq!(capabilities[capability], "rep-rust-rules-12");
+        assert_eq!(
+            capabilities["receipt_evaluator"],
+            stored.fields["evaluator"]
+        );
+        assert!(archive.replay_local_assessment(id)?.matches);
     }
-    let expected = [
-        "rep-rust-rules-12",
-        "rep-rust-rules-11",
-        "rep-rust-rules-10",
-        "rep-rust-rules-9",
-        "rep-rust-rules-8",
-        "rep-rust-rules-7",
-        "rep-rust-rules-6",
-        "rep-rust-rules-5",
-        "rep-rust-rules-4",
-        "rep-rust-rules-3",
-        "rep-rust-rules-2",
-        "rep-rust-rules-1",
-        "rep-rust-0.1.2",
-        "rep-rust-0.1.2-dev.1",
-        "rep-rust-0.1.2-dev",
-        "rep-rust-0.1.1",
-        "rep-rust-0.1.0",
-    ]
-    .map(String::from)
-    .into();
-    assert_eq!(replay, expected);
     Ok(())
 }
 
 #[test]
 fn projection_uses_only_the_selected_receipt_horizon() -> Result<()> {
-    for format in [Format::A, Format::B] {
-        let archive = Archive::memory()?;
-        let case = fixture::seed(&archive, format)?;
-        let full = archive.head(case.published)?;
-        let receipt = case.receipts[0];
-        let original = archive.read(&full, receipt, "read")?;
-        let snapshot_id = original.one("snapshot")?;
-        let historical = archive.head(snapshot_id)?;
-        let project = |view: &naome_protocol::store::Snapshot| {
-            archive.project_hull(view, receipt, &fixture::fixture_key(3), format)
-        };
-        project(&full)?;
-        let mut members = full.objects.clone();
-        members.remove(&snapshot_id);
-        let without_manifest = archive.seal_members(&full.source, full.parents.clone(), members)?;
-        assert!(project(&without_manifest).is_err());
-        let mut members = full.objects.clone();
-        assert!(historical.objects.contains(&case.policy));
-        members.remove(&case.policy);
-        let without_policy = archive.seal_members(&full.source, full.parents.clone(), members)?;
-        assert!(project(&without_policy).is_err());
-    }
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let full = archive.head(case.published)?;
+    let receipt = case.receipts[0];
+    let original = archive.read(&full, receipt, "read")?;
+    let snapshot_id = original.one("snapshot")?;
+    let historical = archive.head(snapshot_id)?;
+    let project = |view: &naome_protocol::store::Snapshot| {
+        archive.project_hull(view, receipt, &fixture::fixture_key(3))
+    };
+    project(&full)?;
+    let mut members = full.objects.clone();
+    members.remove(&snapshot_id);
+    let without_manifest = archive.seal_members(&full.source, full.parents.clone(), members)?;
+    assert!(project(&without_manifest).is_err());
+    let mut members = full.objects.clone();
+    assert!(historical.objects.contains(&case.policy));
+    members.remove(&case.policy);
+    let without_policy = archive.seal_members(&full.source, full.parents.clone(), members)?;
+    assert!(project(&without_policy).is_err());
     Ok(())
 }
 
@@ -182,8 +161,6 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
         Some(Standing::Supported)
     );
     let id: Id = serde_json::from_value(results["fixture"]["receipts"][2].clone())?;
-    let mapping: Id = serde_json::from_value(results["mapping"].clone())?;
-    let pairs = west.verify_mapping(&s1, mapping)?;
     let sig = west
         .discover(
             &s1,
@@ -214,7 +191,7 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
     assert!(
         profile::verify_attestation(
             &sig,
-            pairs[&id],
+            qs[2].target,
             "transition-1",
             "assessor",
             "research-policy-1",
@@ -229,7 +206,7 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
 fn measurement_uses_the_declared_guarantee_unit() -> Result<()> {
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let case = fixture::seed(&archive, Format::A)?;
+    let case = fixture::seed(&archive)?;
     let original = archive.head(case.s0)?;
     let mut query = case.queries[2].clone();
     let mut argument = archive.read(&original, query.arguments[0], "read")?;
@@ -240,14 +217,14 @@ fn measurement_uses_the_declared_guarantee_unit() -> Result<()> {
         ("unrecognised", None, Standing::Unresolved),
     ] {
         guarantee.fields.insert("unit".into(), json!(unit));
-        let id = archive.document(&guarantee, Format::A, public)?;
+        let id = archive.document(&guarantee, public)?;
         argument
             .inputs
             .iter_mut()
             .find(|e| e.role == "guarantee")
             .unwrap()
             .target = id;
-        query.arguments = vec![archive.document(&argument, Format::A, public)?];
+        query.arguments = vec![archive.document(&argument, public)?];
         let inventory = archive.snapshot("measurement", [case.s0].into())?;
         let receipt = evaluation::assess(&archive, &inventory, &query)?;
         assert_eq!(receipt.result, Some(standing), "{unit}");
@@ -264,7 +241,7 @@ fn measurement_uses_the_declared_guarantee_unit() -> Result<()> {
 #[test]
 fn partition_rivals_scope_unknown_and_budget() -> Result<()> {
     let a = Archive::memory()?;
-    let i = fixture::seed(&a, Format::A)?;
+    let i = fixture::seed(&a)?;
     let initial = a.head(i.s0)?;
     let mut q = i.queries[2].clone();
     q.current_at = Some(100);
@@ -276,19 +253,19 @@ fn partition_rivals_scope_unknown_and_budget() -> Result<()> {
     q.budget = 1;
     assert!(!evaluation::assess(&a, &initial, &q)?.frontier.is_empty());
     q.budget = 10000;
-    fixture::notice(&a, Format::A, i.calibration, 10, 2)?;
+    fixture::notice(&a, i.calibration, 10, 2)?;
     let only_m = a.snapshot("east", [i.s0].into())?;
     assert_eq!(
         evaluation::assess(&a, &only_m, &q)?.branches[0]["joint"],
         json!([220, 270])
     );
-    let n = fixture::notice(&a, Format::A, i.calibration, 80, 1)?;
+    let n = fixture::notice(&a, i.calibration, 80, 1)?;
     let both = a.snapshot("east", [only_m.id()?].into())?;
     let r = evaluation::assess(&a, &both, &q)?;
     assert_eq!(r.result, Some(Standing::Contested));
     assert_eq!(r.applicable_notices.len(), 2);
     assert!(!r.obligations.is_empty());
-    let impact = a.impact(&both, n, &[], both.objects.len())?;
+    let impact = a.impact(&both, n, both.objects.len())?;
     assert_eq!(impact.by_kind["label"].len(), 4);
     assert!(
         i.labels
@@ -311,14 +288,13 @@ fn argument_case(
     fields: Value,
 ) -> Result<evaluation::Receipt> {
     let a = Archive::memory()?;
-    let f = Format::B;
-    let policy = fixture::policy(&a, f)?;
-    let c = put(&a, f, Kind::Claim, "subject", "scope", claim, vec![])?;
+    let policy = fixture::policy(&a)?;
+    let c = put(&a, Kind::Claim, "subject", "scope", claim, vec![])?;
     let mut links = inputs(&a)?;
     links.push(link("claim", c));
     let mut body = fields;
     body["method"] = json!(method);
-    let arg = put(&a, f, Kind::Argument, "subject", "scope", body, links)?;
+    let arg = put(&a, Kind::Argument, "subject", "scope", body, links)?;
     evaluation::assess(
         &a,
         &a.snapshot("case", BTreeSet::new())?,
@@ -328,7 +304,6 @@ fn argument_case(
             policy,
             budget: 1000,
             byte_limit: 64 * 1024 * 1024,
-            mappings: vec![],
             previous_receipts: vec![],
             required_notices: vec![],
             current_at: None,
@@ -359,15 +334,7 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
                     }
                     inputs.push(link(
                         role,
-                        put(
-                            a,
-                            Format::B,
-                            Kind::Profile,
-                            "subject",
-                            "scope",
-                            fields,
-                            vec![],
-                        )?,
+                        put(a, Kind::Profile, "subject", "scope", fields, vec![])?,
                     ));
                 }
                 for trace in [vec![0, 0], vec![0, 200], vec![0, 250], vec![0, 260, 180]] {
@@ -375,7 +342,6 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
                         "trace",
                         put(
                             a,
-                            Format::B,
                             Kind::Occurrence,
                             "subject",
                             "scope",
@@ -407,7 +373,6 @@ fn restricted_proof_does_not_promote_the_theorem() -> Result<()> {
                 "proof",
                 put(
                     a,
-                    Format::B,
                     Kind::Derivation,
                     "subject",
                     "scope",
@@ -427,7 +392,6 @@ fn restricted_proof_does_not_promote_the_theorem() -> Result<()> {
                 "restricted",
                 put(
                     a,
-                    Format::B,
                     Kind::Claim,
                     "subject",
                     "scope",
@@ -451,7 +415,6 @@ fn manuscript_and_survey_evidence_observes_shared_origins() -> Result<()> {
         |a| {
             let m = put(
                 a,
-                Format::B,
                 Kind::Occurrence,
                 "subject",
                 "scope",
@@ -464,7 +427,6 @@ fn manuscript_and_survey_evidence_observes_shared_origins() -> Result<()> {
                         "transcription",
                         put(
                             a,
-                            Format::B,
                             Kind::Derivation,
                             "subject",
                             "scope",
@@ -497,9 +459,7 @@ fn manuscript_and_survey_evidence_observes_shared_origins() -> Result<()> {
                         Ok(link(
                             "response",
                             put(
-                                a,
-                                Format::B,
-                                Kind::Occurrence,
+                                a, Kind::Occurrence,
                                 "subject",
                                 "scope",
                                 json!({"population":"subject","respondent":unit,"copy":copy,"sampling_frame":"route-riders"}),
@@ -520,12 +480,10 @@ fn manuscript_and_survey_evidence_observes_shared_origins() -> Result<()> {
 #[test]
 fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<()> {
     let a = Archive::memory()?;
-    let f = Format::A;
     let public = Id::blob(PUBLIC);
     let key = hex::encode(fixture::fixture_key(22).verifying_key().to_bytes());
     let policy = put(
         &a,
-        f,
         Kind::Policy,
         "board",
         "research-policy-1",
@@ -534,7 +492,6 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
     )?;
     let claim = put(
         &a,
-        f,
         Kind::Claim,
         "testimony",
         "edition",
@@ -544,14 +501,13 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
     let mk = |name: &str, status: Status| -> Result<Id> {
         let id = put(
             &a,
-            f,
             Kind::Assessment,
             "testimony",
             "edition",
             json!({"rule":"attribution","test":name,"status":status}),
             vec![link("claim", claim)],
         )?;
-        fixture::sign(&a, f, id, "edition", "reviewer", 22)?;
+        fixture::sign(&a, id, "edition", "reviewer", 22)?;
         Ok(id)
     };
     let attribution = mk("attribution", Status::Pass)?;
@@ -564,7 +520,6 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
     ];
     let partial = put(
         &a,
-        f,
         Kind::Argument,
         "testimony",
         "edition",
@@ -574,7 +529,6 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
     links.push(link("test", evidence));
     let complete = put(
         &a,
-        f,
         Kind::Argument,
         "testimony",
         "edition",
@@ -589,7 +543,7 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
         json!({"method":"sealed transcription"}),
         vec![link("source", secret)],
     )?;
-    let transcript = a.document(&d, f, public)?;
+    let transcript = a.document(&d, public)?;
     let s = a.snapshot("custodian", BTreeSet::new())?;
     let mut q = Query {
         target: claim,
@@ -597,7 +551,6 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
         policy,
         budget: 1000,
         byte_limit: 1000000,
-        mappings: vec![],
         previous_receipts: vec![],
         required_notices: vec![],
         current_at: None,
@@ -668,7 +621,7 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     let good = grade()?;
     assert!(good.status.success());
     let score: Value = serde_json::from_slice(&good.stdout)?;
-    assert_eq!(score["correct"], 24);
+    assert_eq!(score["correct"], 20);
     assert_eq!(score["incorrect_acceptance"], 0);
     let mut wrong: Value = serde_json::from_slice(&run.stdout)?;
     wrong["restricted/above"] = json!("supported");
@@ -707,12 +660,10 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
 #[test]
 fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Result<()> {
     let a = Archive::memory()?;
-    let f = Format::A;
-    let make = |k, b, e| put(&a, f, k, "theorem", "scope", b, e);
+    let make = |k, b, e| put(&a, k, "theorem", "scope", b, e);
     let key = hex::encode(fixture::fixture_key(9).verifying_key().to_bytes());
     let policy = put(
         &a,
-        f,
         Kind::Policy,
         "custodian",
         "research-policy-1",
@@ -744,7 +695,6 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
         arguments: vec![arguments[0]],
         budget: 1000,
         byte_limit: 1000000,
-        mappings: vec![],
         previous_receipts: vec![],
         required_notices: vec![],
         current_at: None,
@@ -754,7 +704,7 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
         json!({"reason":"editor withdrew this edition","action":"withdraw"}),
         vec![link("target", arguments[0])],
     )?;
-    fixture::sign(&a, f, n, "scope", "notice", 9)?;
+    fixture::sign(&a, n, "scope", "notice", 9)?;
     let current = a.snapshot("after", [initial.id()?].into())?;
     assert_eq!(
         evaluation::assess(&a, &initial, &query)?.result,
@@ -800,43 +750,19 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
 }
 
 #[test]
-fn legacy_calibration_fixture_retains_its_published_identity() -> Result<()> {
-    // Original manifest, receipt, and access descriptor from the writer at 78419e5.
-    let bundle = naome_protocol::store::Bundle::read(
-        &include_bytes!("fixtures/legacy-calibration-receipt.json")[..],
-    )?;
-    let mut archive = Archive::memory()?;
-    let active = archive.import(&bundle)?;
-    let original: Id =
-        "1:1:b7826ed27f6f1fdc30fad29e48727cc2fef11b9c7316669f3fef7018700ef0a9".parse()?;
-    let receipt: Id =
-        "1:0:ee829956a6e4e9a2469d51ed8385c85b493ca9f286c6ea132d85fa05c16bded4".parse()?;
-    assert_eq!(bundle.head, original);
-    assert_eq!(archive.head(original)?.id()?, original);
-    assert_ne!(active, original);
-    for head in [original, active] {
-        receipt.verify(&archive.resolve(&archive.head(head)?, receipt, "read")?)?;
-    }
-    Ok(())
-}
-
-#[test]
 fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result<()> {
     let author = Archive::memory()?;
-    let f = Format::B;
     let signer = fixture::fixture_key(24);
     let key = hex::encode(signer.verifying_key().to_bytes());
     let policy = put(
         &author,
-        f,
         Kind::Policy,
         "recipient",
         "research-policy-1",
         json!({"keys":{"notice-search-exclusion":[key],"notice":[key]}}),
         vec![],
     )?;
-    let math =
-        |kind, fields, inputs| put(&author, f, kind, "least element", "formal", fields, inputs);
+    let math = |kind, fields, inputs| put(&author, kind, "least element", "formal", fields, inputs);
     let theorem = math(
         Kind::Claim,
         json!({"predicate":"least-element","domain":"finite-nat-sets-containing-zero"}),
@@ -854,7 +780,7 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
     )?;
 
     let text_record =
-        |kind, fields, inputs| put(&author, f, kind, "witnesses", "documentary", fields, inputs);
+        |kind, fields, inputs| put(&author, kind, "witnesses", "documentary", fields, inputs);
     let independence = text_record(
         Kind::Claim,
         json!({"predicate":"independent-witnesses"}),
@@ -881,7 +807,6 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
     )?;
     let other_scope_notice = put(
         &author,
-        f,
         Kind::Notice,
         "edition review",
         "other scope",
@@ -889,18 +814,18 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
         vec![link("target", proof)],
     )?;
     let correction_attestation =
-        fixture::sign(&author, f, other_scope_notice, "other scope", "notice", 24)?;
+        fixture::sign(&author, other_scope_notice, "other scope", "notice", 24)?;
     let before = author.snapshot("complete evidence", BTreeSet::new())?;
-    let proof_class = author.certify_notice_search_exclusion(&before, proof, &signer, f)?;
-    let text_class = author.certify_notice_search_exclusion(&before, second, &signer, f)?;
+    let proof_class = author.certify_notice_search_exclusion(&before, proof, &signer)?;
+    let text_class = author.certify_notice_search_exclusion(&before, second, &signer)?;
     assert!(
         author
-            .certify_notice_search_exclusion(&before, other_scope_notice, &signer, f)
+            .certify_notice_search_exclusion(&before, other_scope_notice, &signer)
             .is_err()
     );
     assert!(
         author
-            .certify_notice_search_exclusion(&before, correction_attestation, &signer, f)
+            .certify_notice_search_exclusion(&before, correction_attestation, &signer)
             .is_err()
     );
 
@@ -912,7 +837,6 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
         policy,
         budget: 1000,
         byte_limit: 1_000_000,
-        mappings: vec![],
         previous_receipts: vec![],
         required_notices: vec![],
         current_at: None,

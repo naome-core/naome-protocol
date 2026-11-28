@@ -1,9 +1,8 @@
 //! Admission provenance for payloads received only through a point disclosure.
-use super::{Archive, MEASUREMENT_PROFILE, PROFILE, PUBLIC, READ_ONLY};
+use super::Archive;
 use crate::wire::Id;
 use anyhow::{Result, ensure};
-use rusqlite::{CachedStatement, Connection, params};
-use std::borrow::Cow;
+use rusqlite::{CachedStatement, Connection};
 
 fn table_exists(db: &Connection, name: &str) -> Result<bool> {
     Ok(db
@@ -11,90 +10,17 @@ fn table_exists(db: &Connection, name: &str) -> Result<bool> {
         .query_row([name], |row| row.get(0))?)
 }
 
-pub(super) fn upgrade(db: &Connection) -> Result<()> {
-    if table_exists(db, "archive_point_only")? {
-        let has_legacy_serial: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('archive_point_only')
-             WHERE name='legacy_serial')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_legacy_serial {
-            db.execute_batch(
-                "ALTER TABLE archive_point_only ADD COLUMN legacy_serial INTEGER;
-                 UPDATE archive_point_only SET legacy_serial=(
-                     SELECT serial FROM archive_deposits WHERE id=archive_point_only.id
-                 );
-                 CREATE INDEX archive_point_legacy_deposit ON archive_point_only(legacy_serial)
-                 WHERE legacy_serial IS NOT NULL;",
-            )?;
-        }
-        return Ok(());
-    }
-    db.execute_batch(
-        "CREATE TABLE archive_point_only(
-             id TEXT PRIMARY KEY NOT NULL,legacy_serial INTEGER
-         ) WITHOUT ROWID;
-         CREATE INDEX archive_point_legacy_deposit ON archive_point_only(legacy_serial)
-         WHERE legacy_serial IS NOT NULL;
-         DROP TRIGGER IF EXISTS archive_catalog_append;
-         CREATE TRIGGER archive_catalog_append AFTER INSERT ON objects
-         WHEN NOT EXISTS(SELECT 1 FROM archive_point_only WHERE id=NEW.id)
-         BEGIN INSERT OR IGNORE INTO archive_deposits(id) VALUES(NEW.id); END;",
-    )?;
-    // Older archives do not say whether a point-disclosed object was also
-    // independently admitted. Keep its bytes, and require fresh admission.
-    db.execute(
-        &format!(
-            "INSERT OR IGNORE INTO archive_point_only(id,legacy_serial)
-             SELECT p.id,d.serial FROM ({}) p LEFT JOIN archive_deposits d ON d.id=p.id",
-            legacy_catalog(db)?
-        ),
-        [],
-    )?;
-    Ok(())
-}
-
-fn legacy_catalog(db: &Connection) -> Result<String> {
-    let bootstrap = [PUBLIC, READ_ONLY, PROFILE, MEASUREMENT_PROFILE]
-        .map(|bytes| format!("'{}'", Id::blob(bytes)))
-        .join(",");
-    let mut sources = Vec::new();
-    for table in ["archive_point_access", "archive_member_access"] {
-        if table_exists(db, table)? {
-            sources.push(format!(
-                "SELECT p.member AS id FROM {table} p JOIN objects o ON o.id=p.member
-                 WHERE p.access=o.access AND p.member NOT IN ({bootstrap})"
-            ));
-        }
-    }
-    if sources.is_empty() {
-        return Ok("SELECT CAST(NULL AS TEXT) AS id WHERE 0".into());
-    }
-    Ok(sources.join(" UNION ALL "))
-}
-
-pub(super) fn catalog(db: &Connection) -> Result<Cow<'static, str>> {
-    if table_exists(db, "archive_point_only")? {
-        return Ok(Cow::Borrowed("SELECT id FROM archive_point_only"));
-    }
-    Ok(Cow::Owned(legacy_catalog(db)?))
-}
-
 pub(super) fn search_entry_check(db: &Connection) -> Result<Option<CachedStatement<'_>>> {
-    if table_exists(db, "archive_point_only")? {
-        let has_points: bool = db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_point_only)")?
-            .query_row([], |row| row.get(0))?;
-        if !has_points {
-            return Ok(None);
-        }
+    let has_points: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_point_only)")?
+        .query_row([], |row| row.get(0))?;
+    if !has_points {
+        return Ok(None);
     }
-    let points = catalog(db)?;
-    Ok(Some(db.prepare_cached(&format!(
+    Ok(Some(db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM rep_search_sources s WHERE s.entry=?
-         AND EXISTS(SELECT 1 FROM ({points}) p WHERE p.id=s.source))"
-    ))?))
+         AND EXISTS(SELECT 1 FROM archive_point_only p WHERE p.id=s.source))",
+    )?))
 }
 
 pub(super) fn mark_new(db: &Connection, id: Id) -> Result<()> {
@@ -127,7 +53,7 @@ pub(super) fn promote(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn promote_staged(db: &Connection, head: &str, verified: bool) -> Result<()> {
+pub(super) fn promote_staged(db: &Connection, head: &str) -> Result<()> {
     let has_points: bool = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_point_only)")?
         .query_row([], |row| row.get(0))?;
@@ -140,12 +66,12 @@ pub(super) fn promote_staged(db: &Connection, head: &str, verified: bool) -> Res
                           + row_number() OVER (ORDER BY q.id) AS serial
              FROM archive_exchange_staged p JOIN archive_point_only q ON q.id=p.id
              JOIN objects o ON o.id=p.id
-             WHERE p.head=?1 AND p.verified=?2 AND o.data IS NOT NULL
+             WHERE p.head=?1 AND o.data IS NOT NULL
          )
          INSERT INTO archive_deposits(serial,id)
          SELECT serial,id FROM admitted WHERE true
          ON CONFLICT(id) DO UPDATE SET serial=excluded.serial",
-        params![head, verified],
+        [head],
     )?;
     if admitted == 0 {
         return Ok(());
@@ -155,38 +81,26 @@ pub(super) fn promote_staged(db: &Connection, head: &str, verified: bool) -> Res
         db.execute(
             "UPDATE rep_search_waiting SET ready=1 WHERE source IN (
                  SELECT q.id FROM archive_exchange_staged p JOIN archive_point_only q ON q.id=p.id
-                 JOIN objects o ON o.id=p.id WHERE p.head=? AND p.verified=? AND o.data IS NOT NULL
+                 JOIN objects o ON o.id=p.id WHERE p.head=? AND o.data IS NOT NULL
              )",
-            params![head, verified],
+            [head],
         )?;
     }
     db.execute(
         "DELETE FROM archive_point_only WHERE id IN (
              SELECT p.id FROM archive_exchange_staged p JOIN objects o ON o.id=p.id
-             WHERE p.head=? AND p.verified=? AND o.data IS NOT NULL
+             WHERE p.head=? AND o.data IS NOT NULL
          )",
-        params![head, verified],
+        [head],
     )?;
     Ok(())
 }
 
 impl Archive {
     pub(super) fn point_only(&self, id: Id) -> Result<bool> {
-        match self
-            .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_point_only WHERE id=?)")
-        {
-            Ok(mut lookup) => return Ok(lookup.query_row([id.to_string()], |row| row.get(0))?),
-            Err(error) if table_exists(&self.db, "archive_point_only")? => return Err(error.into()),
-            Err(_) => {}
-        }
-        // Read-only opening must also honor the conservative upgrade rule.
-        let points = legacy_catalog(&self.db)?;
         Ok(self
             .db
-            .prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM ({points}) WHERE id=?)"
-            ))?
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_point_only WHERE id=?)")?
             .query_row([id.to_string()], |row| row.get(0))?)
     }
 

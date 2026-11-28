@@ -3,20 +3,20 @@ use naome_protocol::{
     profile::{Document, Kind, PUBLIC, link},
     search::{Embedder, EmbeddingInput, SearchLocation, SearchMode, SearchOptions},
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
 
-#[cfg(feature = "cli")]
-mod compatibility;
 mod lexical;
+#[cfg(feature = "cli")]
+mod local_archive;
 mod preparation;
 mod semantic;
 
-fn claim(archive: &Archive, subject: &str, text: &str, access: Id, format: Format) -> Result<Id> {
+fn claim(archive: &Archive, subject: &str, text: &str, access: Id) -> Result<Id> {
     let document = Document::new(Kind::Claim, subject, "test", json!({"text": text}), vec![])?;
-    archive.document(&document, format, access)
+    archive.document(&document, access)
 }
 
 struct TestEmbedder {

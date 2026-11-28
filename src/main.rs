@@ -1,9 +1,6 @@
 use anyhow::{Result, ensure};
 use clap::Parser;
-use naome_protocol::{
-    cli::{self, ArchiveCommand},
-    wire::Format,
-};
+use naome_protocol::cli::{self, ArchiveCommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -17,8 +14,6 @@ struct Cli {
     /// Local archive path. Defaults to the absolute NAO_ARCHIVE path, or evidence.sqlite in this directory.
     #[arg(long, global = true)]
     db: Option<PathBuf>,
-    #[arg(long, global = true, value_enum, default_value = "a")]
-    format: Format,
     #[command(subcommand)]
     command: ArchiveCommand,
 }
@@ -38,5 +33,5 @@ fn main() -> Result<()> {
             None => PathBuf::from("evidence.sqlite"),
         },
     };
-    cli::run(args.command, db, args.format)
+    cli::run(args.command, db)
 }

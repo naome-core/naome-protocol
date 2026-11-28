@@ -10,10 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use super::inventory::MAX_MANIFEST_PARENTS;
 pub const CATALOG_PAGE_SIZE: usize = 32;
@@ -57,10 +54,7 @@ fn charge_member(total: usize, size: usize) -> Result<usize> {
 }
 
 fn check_manifest_bounds(snapshot: &Snapshot) -> Result<()> {
-    let count = snapshot
-        .manifest
-        .as_ref()
-        .map_or(snapshot.objects.len() as u64, |manifest| manifest.count);
+    let count = snapshot.manifest.count;
     ensure!(
         snapshot.source.len() <= 256
             && snapshot.parents.len() <= MAX_MANIFEST_PARENTS
@@ -134,13 +128,13 @@ impl Replica {
         let bytes = member.bytes;
         let total = charge_member(self.bytes, bytes.len())?;
         expected.verify(&bytes)?;
-        let access = match (expected.format(), member.blob_access) {
-            (Some(format), None) => Record::decode(&bytes, format)?.access,
-            (None, Some(access)) => access,
+        let access = match (expected.is_record(), member.blob_access) {
+            (true, None) => Record::decode(&bytes)?.access,
+            (false, Some(access)) => access,
             _ => anyhow::bail!("object class and access metadata disagree"),
         };
         ensure!(
-            access.format().is_none() && self.snapshot.objects.contains(&access),
+            !access.is_record() && self.snapshot.objects.contains(&access),
             "access descriptor outside release"
         );
         self.bytes = total;
@@ -156,7 +150,7 @@ impl Replica {
         for (&id, page) in &self.snapshot.pages {
             witnesses.install(id, page)?;
         }
-        witnesses.walk(self.snapshot.manifest()?)?;
+        witnesses.walk(self.snapshot.manifest())?;
         for (id, (access, bytes)) in self.members {
             insert(&tx, id, &bytes, access)?;
             witnesses.link(id, &bytes)?;
@@ -170,22 +164,6 @@ impl Replica {
 }
 
 impl Archive {
-    pub(super) fn upgrade_release_access(&self) -> Result<()> {
-        if self.db.execute(
-            "INSERT OR IGNORE INTO archive_release_access_state VALUES(1)",
-            [],
-        )? != 0
-        {
-            self.db.execute(
-                "INSERT OR IGNORE INTO suspended_releases
-                 SELECT r.head FROM archive_point_only p
-                 CROSS JOIN archive_release_members r ON r.member=p.id",
-                [],
-            )?;
-        }
-        Ok(())
-    }
-
     pub(super) fn suspend_release_on_exchange_access(&self, head: Id) -> Result<()> {
         let key = head.to_string();
         let available: bool = self
@@ -214,38 +192,17 @@ impl Archive {
         Ok(())
     }
 
-    /// An older archive can be opened for inspection without applying the migration.
-    fn catalog_suspensions(&self) -> Result<Cow<'static, str>> {
-        const SUSPENDED: &str = "SELECT head FROM suspended_releases";
-        let (current, indexed): (bool, bool) = self.db.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='archive_release_access_state'),
-                    EXISTS(SELECT 1 FROM sqlite_schema WHERE name='archive_release_members')",
-        )?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        if current || !indexed {
-            return Ok(Cow::Borrowed(SUSPENDED));
-        }
-        let points = super::point::catalog(&self.db)?;
-        Ok(Cow::Owned(format!(
-            "{SUSPENDED} UNION SELECT r.head FROM ({points}) p
-             CROSS JOIN archive_release_members r ON r.member=p.id"
-        )))
-    }
-
     pub fn releases(&self) -> Result<BTreeSet<Id>> {
-        let suspended = self.catalog_suspensions()?;
-        self.id_set(&format!(
-            "SELECT head FROM releases EXCEPT SELECT head FROM ({suspended})"
-        ))
+        self.id_set("SELECT head FROM available_releases")
     }
 
     pub fn catalog_state(&self) -> Result<CatalogState> {
         // Both tables are append-only. Each admission or first suspension changes the revision.
-        let access = self.catalog_suspensions()?;
         let (observed, suspended): (i64, i64) = self
             .db
-            .prepare_cached(&format!(
-                "SELECT (SELECT count(*) FROM releases), (SELECT count(*) FROM ({access}))",
-            ))?
+            .prepare_cached(
+                "SELECT (SELECT count(*) FROM releases), (SELECT count(*) FROM suspended_releases)",
+            )?
             .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(CatalogState {
             revision: observed as u64 + suspended as u64,
@@ -256,13 +213,12 @@ impl Archive {
     pub fn release_page(&self, after: Option<Id>) -> Result<ReleasePage> {
         let tx = self.db.unchecked_transaction()?;
         let state = self.catalog_state()?;
-        let suspended = self.catalog_suspensions()?;
         let mut heads = tx
-            .prepare_cached(&format!(
+            .prepare_cached(
                 "SELECT head FROM releases r WHERE head > ? AND NOT EXISTS
-                 (SELECT 1 FROM ({suspended}) s WHERE s.head=r.head)
+                 (SELECT 1 FROM suspended_releases s WHERE s.head=r.head)
                  ORDER BY head LIMIT ?",
-            ))?
+            )?
             .query_map(
                 rusqlite::params![
                     after.map(|id| id.to_string()).unwrap_or_default(),
@@ -293,13 +249,12 @@ impl Archive {
     }
 
     pub fn announcements_after(&self, cursor: i64) -> Result<Vec<(i64, Id)>> {
-        let suspended = self.catalog_suspensions()?;
         self.db
-            .prepare_cached(&format!(
+            .prepare_cached(
                 "SELECT rowid,head FROM releases r WHERE rowid > ? AND NOT EXISTS
-                 (SELECT 1 FROM ({suspended}) s WHERE s.head=r.head)
+                 (SELECT 1 FROM suspended_releases s WHERE s.head=r.head)
                  ORDER BY rowid LIMIT ?",
-            ))?
+            )?
             .query_map(rusqlite::params![cursor, CATALOG_PAGE_SIZE as i64], |row| {
                 Ok((row.get(0)?, row.get::<_, String>(1)?))
             })?
@@ -324,13 +279,12 @@ impl Archive {
     }
 
     fn ensure_released(&self, head: Id) -> Result<()> {
-        let suspended = self.catalog_suspensions()?;
         let released: bool = self
             .db
-            .prepare_cached(&format!(
+            .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM releases WHERE head=?1 AND NOT EXISTS
-                           (SELECT 1 FROM ({suspended}) s WHERE s.head=?1))",
-            ))?
+                           (SELECT 1 FROM suspended_releases s WHERE s.head=?1))",
+            )?
             .query_row([head.to_string()], |r| r.get(0))?;
         ensure!(released, "inventory has not been released");
         Ok(())
@@ -363,14 +317,14 @@ impl Archive {
                 |_| Ok(()),
             )
         };
-        include(snapshot.manifest()?, &mut total)?;
+        include(snapshot.manifest(), &mut total)?;
         for &id in &snapshot.objects {
             if self.point_only(id)? {
                 return Err(ReleaseUnavailable("member requires independent admission").into());
             }
             let size = self.size(id)?;
             total = charge_member(total, size)?;
-            if id.format().is_none() && size <= 32768 {
+            if !id.is_record() && size <= 32768 {
                 let (bytes, _) = self.resolve_with(snapshot, id, false, |p| allows(p, "read"))?;
                 if let Some(m) = super::Manifest::from_packet(id, &bytes) {
                     include(&m, &mut total).map_err(|err| {
@@ -397,23 +351,22 @@ impl Archive {
             "object exceeds network limit"
         );
         let (bytes, access) = self.resolve_member(&m, id, "read", false)?;
-        if let Some(format) = id.format() {
+        if id.is_record() {
             ensure!(
-                Record::decode(&bytes, format)?.access == access,
+                Record::decode(&bytes)?.access == access,
                 "stored access disagrees with record"
             );
         }
         tx.commit()?;
         Ok(Member {
             id,
-            blob_access: id.format().is_none().then_some(access),
+            blob_access: (!id.is_record()).then_some(access),
             bytes,
         })
     }
 
     pub fn release(&self, head: Id) -> Result<()> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let head = self.current_head_id(head)?;
         let mut snapshot = self.snapshot_header(head)?;
         check_manifest_bounds(&snapshot)?;
         snapshot.load_pages(&self.db)?;
@@ -439,8 +392,8 @@ impl Archive {
         self.release_pages(head, s)?;
         for &id in &s.objects {
             let (bytes, _) = self.resolve_with(s, id, false, |p| allows(p, "read"))?;
-            if let Some(format) = id.format() {
-                let record = Record::decode(&bytes, format)?;
+            if id.is_record() {
+                let record = Record::decode(&bytes)?;
                 if record.profile == Id::blob(PROFILE) && record.kind == Kind::Attestation as u64 {
                     let d = Document::decode(&record)?;
                     // Integrity of the signing operation. A scientific evaluator
@@ -470,39 +423,6 @@ impl Archive {
         )?;
         self.index_release_members(head, s)?;
         Ok(())
-    }
-
-    /// Carry historical observations forward under the current delivery limits.
-    pub(super) fn migrate_release(&self, old: Id, head: Id, s: &Snapshot) -> Result<()> {
-        let suspended: Option<bool> = self
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM suspended_releases WHERE head=?1)
-                 FROM releases WHERE head=?1",
-                [old.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(suspended) = suspended else {
-            return Ok(());
-        };
-        let suspend = suspended
-            || match self.release_pages(head, s) {
-                Ok(_) => false,
-                Err(err) if err.is::<ReleaseUnavailable>() => true,
-                Err(err) => return Err(err),
-            };
-        self.db.execute(
-            "INSERT OR IGNORE INTO releases(head) VALUES(?)",
-            [head.to_string()],
-        )?;
-        if suspend {
-            self.db.execute(
-                "INSERT OR IGNORE INTO suspended_releases VALUES(?)",
-                [head.to_string()],
-            )?;
-        }
-        self.index_release_members(head, s)
     }
 }
 
@@ -556,7 +476,7 @@ impl Archive {
         &self,
         request: &crate::learning::TrainingRequest,
     ) -> Result<ReplicaReview> {
-        use crate::{learning::LabelStanding, wire::Format};
+        use crate::learning::LabelStanding;
         ensure!(
             request.standing == LabelStanding::Current,
             "replica review requires current standing"
@@ -568,7 +488,7 @@ impl Archive {
         let horizon = self.seal_review_union(parents)?;
         let mut review = request.clone();
         review.label_head = horizon;
-        let extraction = self.training_manifest(&review, Format::A)?;
+        let extraction = self.training_manifest(&review)?;
         let mut links = vec![
             crate::profile::link("extraction", extraction.manifest),
             crate::profile::link("label-horizon", horizon),
@@ -585,7 +505,7 @@ impl Archive {
             serde_json::json!({"request":request}),
             links,
         )?;
-        let review_receipt = self.document(&audit, Format::A, Id::blob(crate::profile::PUBLIC))?;
+        let review_receipt = self.document(&audit, Id::blob(crate::profile::PUBLIC))?;
         tx.commit()?;
         Ok(ReplicaReview {
             review_horizon: horizon,
@@ -618,7 +538,6 @@ mod tests {
                 serde_json::json!({}),
                 vec![crate::profile::link("evidence", member)],
             )?,
-            crate::wire::Format::A,
             public,
         )?;
         let question_item = Item {
@@ -652,11 +571,6 @@ mod tests {
                 .unavailable_inputs,
             [member].into()
         );
-        archive
-            .db
-            .execute_batch("DROP INDEX custody_restricted_heads;")?;
-        assert!(archive.resolve_head(source, member, "train").is_err());
-        archive.init_custody()?;
         let review = archive.seal_review_union([source].into())?;
         assert!(archive.head(review)?.objects.contains(&member));
         assert!(archive.resolve_head(review, member, "train").is_err());
@@ -664,125 +578,6 @@ mod tests {
         let local = archive.snapshot_id("separate local cut", Default::default())?;
         let combined = archive.seal_review_union([source, local].into())?;
         assert_eq!(archive.resolve_head(combined, member, "train")?, bytes);
-        Ok(())
-    }
-
-    #[test]
-    fn review_members_need_an_authorized_access_descriptor() -> Result<()> {
-        let archive = Archive::memory()?;
-        let public = Id::blob(PUBLIC);
-        let acl = archive.blob(br#"{"version":1,"purposes":["train","read"]}"#, public)?;
-        let bytes = b"observed input";
-        let member = archive.blob(bytes, acl)?;
-        let snapshot = archive.seal_members_withheld(
-            "local replica review",
-            Default::default(),
-            [public, acl, member].into(),
-            &[acl].into(),
-        )?;
-        let head = snapshot.id()?;
-        assert!(archive.resolve(&snapshot, member, "train").is_err());
-        assert!(archive.resolve_head(head, member, "read").is_err());
-        assert!(archive.custody_resolve(head, member, "read").is_err());
-
-        let inner = archive.snapshot("trusted local cut", Default::default())?;
-        let inner_id = archive.deposit_manifest(&inner)?;
-        let original = archive.snapshot_id("legacy source", Default::default())?;
-        assert_eq!(archive.resolve_head(original, member, "train")?, bytes);
-        archive.db.execute(
-            "INSERT INTO archive_member_access VALUES(?,?,?)",
-            params![
-                original.to_string(),
-                acl.to_string(),
-                Id::blob(crate::profile::READ_ONLY).to_string()
-            ],
-        )?;
-        assert!(archive.resolve_head(original, member, "train").is_err());
-        let outer = archive.head(original)?;
-        let linked =
-            archive.linked_snapshot(&outer, inner_id, crate::store::ManifestEncoding::Canonical)?;
-        assert!(archive.resolve(&linked, member, "read").is_err());
-        assert_eq!(archive.resolve(&inner, member, "train")?, bytes);
-        let review = archive.seal_review_union([original].into())?;
-        assert!(archive.head(review)?.objects.contains(&member));
-        assert!(archive.resolve_head(review, member, "train").is_err());
-        assert!(archive.custody_resolve(review, member, "read").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn upgrade_suspends_releases_containing_historical_point_bytes() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("historical release.sqlite");
-        let author = Archive::memory()?;
-        let archive = Archive::open(&path)?;
-        let public = Id::blob(PUBLIC);
-        let available = archive.snapshot_id("untouched release", Default::default())?;
-        archive.release(available)?;
-        let bytes = b"historical point transfer";
-        let member = author.blob(bytes, public)?;
-        let origin = author.snapshot_id("point origin", Default::default())?;
-        archive.blob(bytes, public)?;
-        archive.import_member(origin, &author.export_member(origin, member)?)?;
-        let unavailable = archive.snapshot_id("historical release", Default::default())?;
-        archive.release(unavailable)?;
-        archive.db.execute_batch(
-            "INSERT INTO archive_member_access SELECT * FROM archive_point_access;
-             DROP TABLE archive_point_access;
-             DROP TABLE archive_release_access_state;
-             DROP TRIGGER archive_catalog_append;
-             DROP TABLE archive_point_only;
-             CREATE TRIGGER archive_catalog_append AFTER INSERT ON objects
-             BEGIN INSERT OR IGNORE INTO archive_deposits(id) VALUES(NEW.id); END;",
-        )?;
-        drop(archive);
-
-        let check = |archive: &Archive| -> Result<()> {
-            assert_eq!(
-                archive.observed_releases()?,
-                [available, unavailable].into()
-            );
-            assert_eq!(archive.releases()?, [available].into());
-            assert_eq!(
-                archive.catalog_state()?,
-                CatalogState {
-                    revision: 3,
-                    available: 1
-                }
-            );
-            assert_eq!(archive.release_page(None)?.heads, [available]);
-            assert_eq!(
-                archive
-                    .announcements_after(0)?
-                    .iter()
-                    .map(|&(_, id)| id)
-                    .collect::<Vec<_>>(),
-                [available]
-            );
-            assert!(archive.released_manifest(unavailable).is_err());
-            assert!(archive.released_member(unavailable, member).is_err());
-            assert!(archive.head(unavailable)?.objects.contains(&member));
-            Ok(())
-        };
-        check(&Archive::open_for_read(&path)?)?;
-        let upgraded = Archive::open(&path)?;
-        check(&upgraded)?;
-        assert!(upgraded.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM suspended_releases WHERE head=?)",
-            [unavailable.to_string()],
-            |row| row.get::<_, bool>(0),
-        )?);
-        upgraded.blob(bytes, public)?;
-        assert!(upgraded.release(unavailable).is_err());
-        let fresh = upgraded.snapshot_id("independently readmitted release", Default::default())?;
-        upgraded.release(fresh)?;
-        assert_eq!(upgraded.releases()?, [available, fresh].into());
-        assert!(upgraded.observed_releases()?.contains(&unavailable));
-        drop(upgraded);
-        assert_eq!(
-            Archive::open_for_read(&path)?.releases()?,
-            [available, fresh].into()
-        );
         Ok(())
     }
 

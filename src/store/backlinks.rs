@@ -59,19 +59,13 @@ impl Archive {
                 complete: proof.opaque == 0,
             }));
         }
-        let has_cache: bool = self.db.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='archive_exchange_backlinks')",
-        )?.query_row([], |row| row.get(0))?;
-        if !has_cache {
-            return Ok(None);
-        }
         // Pending sessions and membership-only exchanges cannot supply this index.
         let coverage: Option<bool> = self
             .db
             .prepare_cached(
                 "SELECT coalesce(b.seen=s.seen AND b.covered,0) FROM archive_exchange_sessions s
              LEFT JOIN archive_exchange_backlink_state b ON b.head=s.head
-             WHERE s.head=? AND s.verified AND s.complete AND (
+             WHERE s.head=? AND s.complete AND (
                  b.head IS NOT NULL OR EXISTS(
                      SELECT 1 FROM archive_exchange_backlinks l WHERE l.head=s.head
                  )

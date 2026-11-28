@@ -1,6 +1,6 @@
 use super::*;
 use crate::profile::{Kind, Link};
-use crate::wire::Format;
+
 use serde_json::json;
 
 fn public() -> Id {
@@ -25,11 +25,10 @@ fn specimen(n: u64, kind: Kind, input: Option<(Id, &str)>) -> Item {
     .unwrap()
     .encode(public())
     .unwrap();
-    let f = Format::A;
-    let bytes = record.encode(f);
+    let bytes = record.encode();
     Item {
         member: Member {
-            id: Id::record(f, &bytes),
+            id: Id::record(&bytes),
             access: public(),
             position: None,
             absent: false,
@@ -739,37 +738,6 @@ fn confirmed_grant_checks_only_later_withdrawals_and_competing_cursors_recover()
     a.withdraw(member)?;
     assert!(b.custody_pull(&a, second, 1).is_err());
     assert!(a.custody_share(second, true).is_err());
-    Ok(())
-}
-
-#[test]
-fn reads_historical_spliced_pages_by_their_original_hash() -> Result<()> {
-    use super::tree::Page;
-    let a = store()?;
-    let old = Id::blob(b"old leaf");
-    let new = Id::blob(b"new leaf");
-    let page = |key: Id| Page::Leaf(vec![(key.to_string(), key)]);
-    let original = serde_json::to_vec(&page(old))?;
-    let changed = serde_json::to_vec(&page(new))?;
-    let base = Id::blob(&original);
-    let head = Id::blob(&changed);
-    // A prior writer represented a replacement as prefix + literal + suffix.
-    let prefix = 8;
-    let suffix = 4;
-    let mut splice = vec![2];
-    splice.extend_from_slice(&base.blob_digest().unwrap());
-    splice.extend_from_slice(&(prefix as u16).to_be_bytes());
-    splice.extend_from_slice(&(suffix as u16).to_be_bytes());
-    splice.extend_from_slice(&changed[prefix..changed.len() - suffix]);
-    for (id, data) in [(base, original), (head, splice)] {
-        a.db.execute(
-            "INSERT INTO custody_pages VALUES(?,?)",
-            params![id.to_string(), data],
-        )?;
-    }
-    let mut tree = Tree::new(&a.db);
-    assert_eq!(tree.read(head)?, page(new));
-    assert_eq!(tree.io.backing_reads, 2);
     Ok(())
 }
 

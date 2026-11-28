@@ -134,21 +134,18 @@ impl Document {
         if let Some(fields) = self.measurement_fields() {
             return self.envelope(MEASUREMENT_PROFILE, fields.encode(self), access);
         }
-        self.encode_legacy(access)
-    }
-    fn measurement_fields(&self) -> Option<measurement::Fields> {
-        if self.kind != Kind::Occurrence {
-            return None;
-        }
-        serde_json::from_value(serde_json::to_value(&self.fields).ok()?).ok()
-    }
-    pub(crate) fn encode_legacy(&self, access: Id) -> Result<Record> {
         let body = Term::Bytes(serde_json::to_vec(&json!([
             self.subject,
             self.scope,
             self.fields
         ]))?);
         self.envelope(PROFILE, body, access)
+    }
+    fn measurement_fields(&self) -> Option<measurement::Fields> {
+        if self.kind != Kind::Occurrence {
+            return None;
+        }
+        serde_json::from_value(serde_json::to_value(&self.fields).ok()?).ok()
     }
     fn envelope(&self, profile: &[u8], body: Term, access: Id) -> Result<Record> {
         ensure!(
@@ -217,11 +214,7 @@ impl Document {
             fields,
             inputs,
         };
-        let encoded = if profile == PROFILE {
-            d.encode_legacy(r.access)?
-        } else {
-            d.encode(r.access)?
-        };
+        let encoded = d.encode(r.access)?;
         ensure!(encoded == *r, "noncanonical research record");
         Ok(d)
     }
@@ -230,7 +223,7 @@ impl Document {
             "reading" | "outcome" | "outcome-input" => DependencyRole::Outcome,
             "correction" | "previous-result" | "previous-version" => DependencyRole::Audit,
             "dependency" | "visible-notice" | "required-notice" | "previous-receipt"
-            | "reassessed-from" | "mapping"
+            | "reassessed-from"
                 if self.kind == Kind::Assessment
                     && self.fields.contains_key("original_transcript") =>
             {

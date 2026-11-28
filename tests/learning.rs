@@ -7,7 +7,7 @@ use naome_protocol::{
     learning::{Example, TrainingRequest},
     profile::{Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -15,14 +15,12 @@ use std::collections::BTreeSet;
 #[test]
 fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
     let a = Archive::memory()?;
-    let f = Format::A;
-    let i = fixture::seed(&a, f)?;
+    let i = fixture::seed(&a)?;
     let s = a.head(i.published)?;
     let plan = a.read(&s, i.queries[0].arguments[0], "read")?.one("plan")?;
     let req = TrainingRequest {
         feature_cutoff: i.feature_cutoff,
         forecast_plan: Some(plan),
-        mappings: vec![],
         label_head: i.published,
         policy: i.policy,
         standing: Default::default(),
@@ -47,13 +45,13 @@ fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
         independent_roles: ["calibration".into()].into(),
         binary: true,
     };
-    let m = a.training_manifest(&req, f)?;
+    let m = a.training_manifest(&req)?;
     assert_eq!(m.included, vec![i.labels[0]]);
     assert_eq!(m.withheld.len(), 2);
     let mut d = a.read(&s, i.labels[0], "read")?;
     d.fields.insert("value".into(), json!("fail"));
-    let wrong = a.document(&d, f, Id::blob(PUBLIC))?;
-    let sealed = a.document(&a.read(&s, plan, "read")?, f, Id::blob(READ_ONLY))?;
+    let wrong = a.document(&d, Id::blob(PUBLIC))?;
+    let sealed = a.document(&a.read(&s, plan, "read")?, Id::blob(READ_ONLY))?;
     let head = a.snapshot("later", [s.id()?].into())?.id()?;
     let req = TrainingRequest {
         feature_cutoff: head,
@@ -72,201 +70,38 @@ fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
         ],
         ..req
     };
-    assert!(a.training_manifest(&req, f)?.included.is_empty());
+    assert!(a.training_manifest(&req)?.included.is_empty());
     assert!(a.export(&a.head(head)?, "train")?.omitted.contains(&sealed));
     Ok(())
 }
 
 #[test]
-fn prior_release_receipts_must_replay_before_their_labels_can_be_used() -> Result<()> {
+fn only_the_current_evaluator_can_replay_reassess_or_label_receipts() -> Result<()> {
     let archive = Archive::memory()?;
-    let format = Format::A;
-    let case = fixture::seed(&archive, format)?;
-    let evidence = archive.head(case.published)?;
-    let original = archive.read(&evidence, case.receipts[2], "read")?;
-    assert_eq!(original.fields["evaluator"], json!("rep-rust-rules-1"));
-    let plan = archive
-        .read(&evidence, case.queries[2].arguments[0], "read")?
-        .one("plan")?;
-    for (evaluator, alter_transcript, accepted) in [
-        ("rep-rust-0.1.0", false, true),
-        ("rep-rust-0.1.0", true, false),
-        ("rep-rust-0.1.1", false, true),
-        ("rep-rust-0.1.1", true, false),
-        ("rep-rust-0.1.2-dev", false, true),
-        ("rep-rust-0.1.2-dev", true, false),
-        ("rep-rust-0.1.2-dev.1", false, true),
-        ("rep-rust-0.1.2-dev.1", true, false),
-        ("rep-rust-0.1.2", false, true),
-        ("rep-rust-0.1.2", true, false),
-        ("unknown-evaluator", false, false),
-    ] {
-        let mut receipt = original.clone();
-        receipt.fields.insert("evaluator".into(), json!(evaluator));
-        if alter_transcript {
-            receipt.fields.get_mut("original_transcript").unwrap()["horizon_complete"] =
-                json!(false);
-        }
-        let id = archive.document(&receipt, format, Id::blob(PUBLIC))?;
-        let receipts = archive.snapshot("received assessments", [case.published].into())?;
-        let label = archive.label(&receipts, id, "synthetic", None, None, format)?;
-        let labels = archive.snapshot("received labels", [receipts.id()?].into())?;
-        let request = TrainingRequest {
-            policy: case.policy,
-            feature_cutoff: case.feature_cutoff,
-            label_head: labels.id()?,
-            examples: vec![Example {
-                features: vec![plan],
-                label,
-                partition: "train".into(),
-            }],
-            standing: naome_protocol::learning::LabelStanding::Historical,
-            forecast_plan: None,
-            mappings: vec![],
-            project: None,
-            independent_roles: BTreeSet::new(),
-            binary: true,
-        };
-        let manifest = archive.training_manifest(&request, format)?;
-        assert_eq!(
-            manifest.included.contains(&label),
-            accepted,
-            "{:?}",
-            manifest.withheld
-        );
-        assert_eq!(manifest.withheld.contains_key(&label), !accepted);
-    }
-    Ok(())
-}
-
-#[test]
-fn released_v012_receipt_replays_with_its_original_withdrawal_semantics() -> Result<()> {
-    // Exported by tag v0.1.2 (c546fba6ed08403c045b3438fd7ad446de258c5f).
-    // The query requires an axial withdrawal, and the reading is radial.
-    #[derive(serde::Deserialize)]
-    struct Vector {
-        bundle: naome_protocol::store::Bundle,
-        receipt: Id,
-        request: TrainingRequest,
-    }
-
-    let mut vector: Vector =
-        serde_json::from_str(include_str!("fixtures/v0.1.2-required-withdrawal.json"))?;
-    let mut archive = Archive::memory()?;
-    let head = archive.import(&vector.bundle)?;
-    assert_ne!(head, vector.request.label_head);
-    assert_eq!(archive.current_head_id(vector.request.label_head)?, head);
-    assert_eq!(
-        archive.head(vector.request.label_head)?.id()?,
-        vector.request.label_head
-    );
-    let label = vector.request.examples[0].label;
-    let view = archive.head(head)?;
-    let receipt = archive.read(&view, vector.receipt, "read")?;
-    assert_eq!(receipt.fields["evaluator"], json!("rep-rust-0.1.2"));
-    let original: evaluation::Receipt = receipt.field("original_transcript")?;
-    assert_eq!(original.result, Some(Standing::Unresolved));
-    assert!(!original.horizon_complete);
-    assert!(
-        original
-            .obligations
-            .contains("required notice applicability unknown")
-    );
-
-    let replay = archive.training_manifest(&vector.request, Format::A)?;
-    assert_eq!(replay.included, [label]);
-    assert!(replay.withheld.is_empty());
-
-    let mut repeated = vector.request.clone();
-    let example = repeated.examples[0].clone();
-    repeated.examples.push(example.clone());
-    repeated.examples.push(Example {
-        features: vec![],
-        ..example
-    });
-    let rows = archive.training_manifest(&repeated, Format::A)?;
-    assert_eq!(rows.included, [label]);
-    assert_eq!(
-        rows.rows
-            .iter()
-            .map(|row| (row.label, row.rejection.as_deref()))
-            .collect::<Vec<_>>(),
-        [
-            (label, None),
-            (label, Some("duplicate training example")),
-            (label, Some("empty features or partition")),
-        ]
-    );
-
-    let horizon = archive.head(receipt.one("snapshot")?)?;
-    let query: Query = receipt.field("original_query")?;
-    let current = evaluation::assess(&archive, &horizon, &query)?;
-    assert!(current.horizon_complete);
-    assert_eq!(current.result, Some(Standing::Supported));
-    vector.request.standing = naome_protocol::learning::LabelStanding::Current;
-    let extraction = archive.training_manifest(&vector.request, Format::A)?;
-    assert!(extraction.included.is_empty());
-    assert_eq!(
-        extraction.withheld[&label],
-        "label requires reassessment at the requested notice horizon"
-    );
-    Ok(())
-}
-
-#[test]
-fn rules_5_receipt_replays_with_its_original_record_budget() -> Result<()> {
-    // Deposited by the evaluator at release PR #22 commit 2add0aae.
-    #[derive(serde::Deserialize)]
-    struct Vector {
-        bundle: naome_protocol::store::Bundle,
-        receipt: Id,
-        request: TrainingRequest,
-        expected_manifest: Id,
-    }
-
-    let vector: Vector = serde_json::from_str(include_str!("fixtures/rules-5-record-budget.json"))?;
-    let mut archive = Archive::memory()?;
-    let head = archive.import(&vector.bundle)?;
-    assert_ne!(head, vector.request.label_head);
-    assert_eq!(archive.current_head_id(vector.request.label_head)?, head);
-    assert_eq!(
-        archive.head(vector.request.label_head)?.id()?,
-        vector.request.label_head
-    );
-    let snapshot = archive.head(head)?;
-    let receipt = archive.read(&snapshot, vector.receipt, "read")?;
-    assert_eq!(receipt.fields["evaluator"], "rep-rust-rules-5");
-    let original: evaluation::Receipt = receipt.field("original_transcript")?;
-    assert!(original.horizon_complete);
-    assert_eq!(original.result, Some(Standing::Supported));
-
-    let horizon = archive.head(receipt.one("snapshot")?)?;
-    let query: Query = receipt.field("original_query")?;
-    let records = horizon
-        .objects
-        .iter()
-        .filter(|id| id.format().is_some())
-        .count();
-    assert!(records <= query.budget && query.budget < horizon.objects.len());
-
-    let replay = archive.training_manifest(&vector.request, Format::A)?;
-    assert_eq!(replay.included, [vector.request.examples[0].label]);
-    assert!(replay.withheld.is_empty(), "{:?}", replay.withheld);
-    assert_eq!(replay.manifest, vector.expected_manifest);
+    let case = fixture::seed(&archive)?;
+    let original = archive.read_head(case.published, case.receipts[2], "read")?;
+    let mut old = original.clone();
+    old.fields
+        .insert("evaluator".into(), json!("rep-rust-rules-12"));
+    let id = archive.document(&old, Id::blob(PUBLIC))?;
+    let head = archive.snapshot("received", [case.published].into())?;
+    assert!(archive.replay_local_assessment(id).is_err());
+    assert!(archive.reassess(head.id()?, id, &[], None).is_err());
+    assert!(archive.label(&head, id, "synthetic", None, None).is_err());
+    assert!(archive.replay_local_assessment(case.receipts[2])?.matches);
     Ok(())
 }
 
 #[test]
 fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
     let archive = Archive::memory()?;
-    let format = Format::A;
-    let case = fixture::seed(&archive, format)?;
+    let case = fixture::seed(&archive)?;
     let evidence = archive.head(case.published)?;
     let query = &case.queries[2];
     let plan = archive
         .read(&evidence, query.arguments[0], "read")?
         .one("plan")?;
-    let mut records = evidence.objects.iter().filter(|id| id.format().is_some());
+    let mut records = evidence.objects.iter().filter(|id| id.is_record());
     let record_count = records.clone().count();
     let record_bytes = records.try_fold(0, |total, &id| -> Result<usize> {
         Ok(total + archive.resolve(&evidence, id, "read")?.len())
@@ -296,19 +131,18 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
             let receipt = evaluation::assess(&archive, horizon, query)?;
             assert!(receipt.horizon_complete);
             assert_eq!(receipt.result, Some(Standing::Supported));
-            evaluation::deposit_receipt(&archive, horizon, query, &receipt, format)
+            evaluation::deposit_receipt(&archive, horizon, query, &receipt)
         })
         .collect::<Result<Vec<_>>>()?;
     let assessed = archive.snapshot("assessed", [case.published].into())?;
     let labels = receipts
         .into_iter()
-        .map(|id| archive.label(&assessed, id, "synthetic", None, None, format))
+        .map(|id| archive.label(&assessed, id, "synthetic", None, None))
         .collect::<Result<Vec<_>>>()?;
     let labeled = archive.snapshot("labeled", [assessed.id()?].into())?;
     let mut request = TrainingRequest {
         feature_cutoff: case.feature_cutoff,
         forecast_plan: None,
-        mappings: vec![],
         label_head: labeled.id()?,
         policy: case.policy,
         standing: Default::default(),
@@ -324,7 +158,7 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
         independent_roles: BTreeSet::new(),
         binary: true,
     };
-    let current = archive.training_manifest(&request, format)?;
+    let current = archive.training_manifest(&request)?;
     assert_eq!(current.included, labels[..1]);
     for label in &labels[1..] {
         assert_eq!(
@@ -333,10 +167,7 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
         );
     }
     request.standing = naome_protocol::learning::LabelStanding::Historical;
-    assert_eq!(
-        archive.training_manifest(&request, format)?.included,
-        labels
-    );
+    assert_eq!(archive.training_manifest(&request)?.included, labels);
     Ok(())
 }
 
@@ -344,9 +175,13 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
 fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
     use naome_protocol::adoption::Adoption;
     let a = Archive::memory()?;
-    let f = Format::B;
-    let put = |k, body, edges| fixture::put(&a, f, k, "successor", "held-out trial", body, edges);
-    let task = put(Kind::Question, json!({"question":"finite task"}), vec![])?;
+    let put = |k, body, edges| fixture::put(&a, k, "successor", "held-out trial", body, edges);
+    let sample = put(Kind::Occurrence, json!({"sample":"held-out"}), vec![])?;
+    let task = put(
+        Kind::Question,
+        json!({"question":"finite task"}),
+        vec![link("sample", sample)],
+    )?;
     let protected = put(
         Kind::Manifest,
         json!({"distribution":"one task"}),
@@ -361,7 +196,7 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
     )?;
     let plan = put(
         Kind::Plan,
-        json!({"rule":"paired-count-v1","per_arm_budget":{"steps":100},"minimum_gain":1,"use_range":"held-out family","reassess_when":"correction or regression"}),
+        json!({"rule":"paired-count-v2","independent_roles":["sample"],"per_arm_budget":{"steps":100},"minimum_gain":1,"use_range":"held-out family","reassess_when":"correction or regression"}),
         vec![
             link("parent", parent),
             link("candidate", candidate),
@@ -383,7 +218,7 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
                 link("candidate-success", task),
             ],
         )?;
-        let sig = fixture::sign(&a, f, observation, "held-out trial", "trial-controller", 21)?;
+        let sig = fixture::sign(&a, observation, "held-out trial", "trial-controller", 21)?;
         let head = a.snapshot("trial", [sealed_head].into())?;
         let request = Adoption {
             plan,
@@ -398,7 +233,6 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
                 fixture::fixture_key(21).verifying_key().to_bytes(),
             )]
             .into(),
-            f,
         );
         if exposures == 0 {
             let id = result?;
@@ -416,14 +250,13 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
 fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> Result<()> {
     use naome_protocol::learning::LabelStanding;
     let a = Archive::memory()?;
-    let f = Format::A;
-    let i = fixture::seed(&a, f)?;
+    let i = fixture::seed(&a)?;
     let original = a.head(i.published)?;
     let plan = a
         .read(&original, i.queries[2].arguments[0], "read")?
         .one("plan")?;
     assert!(
-        a.label(&original, i.receipts[2], "observed", None, None, f)
+        a.label(&original, i.receipts[2], "observed", None, None)
             .is_err()
     );
 
@@ -433,7 +266,6 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         policy: i.policy,
         standing: LabelStanding::Current,
         forecast_plan: Some(plan),
-        mappings: vec![],
         project: None,
         examples: ["train", "test"]
             .iter()
@@ -446,46 +278,46 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         independent_roles: BTreeSet::new(),
         binary: true,
     };
-    let split = a.training_manifest(&req, f)?;
+    let split = a.training_manifest(&req)?;
     assert_eq!(split.included, vec![i.labels[2]]);
     assert!(split.withheld[&i.labels[2]].contains("crosses declared partitions"));
 
     let mut incorrect = a.read(&original, i.labels[2], "read")?;
     incorrect.fields.insert("origin".into(), json!("observed"));
-    let incorrect_id = a.document(&incorrect, f, Id::blob(PUBLIC))?;
+    let incorrect_id = a.document(&incorrect, Id::blob(PUBLIC))?;
     req.label_head = a.snapshot("incorrect origin", [i.published].into())?.id()?;
     req.examples = vec![Example {
         features: vec![plan],
         label: incorrect_id,
         partition: "train".into(),
     }];
-    assert!(a.training_manifest(&req, f)?.withheld[&incorrect_id].contains("declared origin"));
+    assert!(a.training_manifest(&req)?.withheld[&incorrect_id].contains("declared origin"));
 
-    let notice = fixture::notice(&a, f, i.calibration, 80, 1)?;
+    let notice = fixture::notice(&a, i.calibration, 80, 1)?;
     let corrected = a.snapshot("corrected", [i.published].into())?;
     req.label_head = corrected.id()?;
     req.examples[0].label = i.labels[2];
-    assert!(a.training_manifest(&req, f)?.withheld[&i.labels[2]].contains("reassessment"));
+    assert!(a.training_manifest(&req)?.withheld[&i.labels[2]].contains("reassessment"));
     req.standing = LabelStanding::Historical;
-    assert_eq!(a.training_manifest(&req, f)?.included, vec![i.labels[2]]);
+    assert_eq!(a.training_manifest(&req)?.included, vec![i.labels[2]]);
     let rec = evaluation::assess(&a, &corrected, &i.queries[2])?;
     assert!(rec.applicable_notices.contains(&notice));
     assert_eq!(rec.result, Some(Standing::Refuted));
-    let received = evaluation::deposit_receipt(&a, &corrected, &i.queries[2], &rec, f)?;
+    let received = evaluation::deposit_receipt(&a, &corrected, &i.queries[2], &rec)?;
     let assessed = a.snapshot("corrected receipt", [corrected.id()?].into())?;
-    let label = a.label(&assessed, received, "synthetic", None, None, f)?;
+    let label = a.label(&assessed, received, "synthetic", None, None)?;
     req.label_head = a
         .snapshot("corrected label", [assessed.id()?].into())?
         .id()?;
     req.standing = LabelStanding::Current;
     req.examples[0].label = label;
-    assert_eq!(a.training_manifest(&req, f)?.included, vec![label]);
+    assert_eq!(a.training_manifest(&req)?.included, vec![label]);
     Ok(())
 }
 
-fn check_outcome_cutoff(format: Format, early: bool, use_raw: bool, chunked: bool) -> Result<()> {
+fn check_outcome_cutoff(early: bool, use_raw: bool, chunked: bool) -> Result<()> {
     let archive = Archive::memory()?;
-    let data = fixture::seed(&archive, format)?;
+    let data = fixture::seed(&archive)?;
     let old = archive.head(data.s0)?;
     let mut q = data.queries[2].clone();
     let mut argument = archive.read(&old, q.arguments[0], "read")?;
@@ -501,7 +333,6 @@ fn check_outcome_cutoff(format: Format, early: bool, use_raw: bool, chunked: boo
             "application/json",
             raw.len(),
             Id::blob(PUBLIC),
-            format,
         )?
     } else {
         exact_observation
@@ -521,15 +352,15 @@ fn check_outcome_cutoff(format: Format, early: bool, use_raw: bool, chunked: boo
     let cutoff = archive.deposit_manifest(&before)?;
     outcome.inputs.push(link("outcome-input", recorded_payload));
     outcome.inputs.push(link("baseline", baseline));
-    let outcome_id = archive.document(&outcome, format, Id::blob(PUBLIC))?;
+    let outcome_id = archive.document(&outcome, Id::blob(PUBLIC))?;
     let mut release = archive.read(&old, argument.one("release")?, "read")?;
     release.inputs.retain(|e| e.role != "feature-cutoff");
     release.inputs.push(link("feature-cutoff", cutoff));
     release
         .fields
         .insert("source".into(), json!("synthetic prospective review"));
-    let witness = archive.document(&release, format, Id::blob(PUBLIC))?;
-    fixture::sign(&archive, format, witness, &release.scope, "release", 6)?;
+    let witness = archive.document(&release, Id::blob(PUBLIC))?;
+    fixture::sign(&archive, witness, &release.scope, "release", 6)?;
     for edge in &mut argument.inputs {
         if edge.role == "release" {
             edge.target = witness;
@@ -538,35 +369,31 @@ fn check_outcome_cutoff(format: Format, early: bool, use_raw: bool, chunked: boo
             edge.target = outcome_id;
         }
     }
-    let revised = archive.document(&argument, format, Id::blob(PUBLIC))?;
-    fixture::sign(&archive, format, revised, &release.scope, "data-origin", 7)?;
+    let revised = archive.document(&argument, Id::blob(PUBLIC))?;
+    fixture::sign(&archive, revised, &release.scope, "data-origin", 7)?;
     q.arguments = vec![revised];
     let horizon = archive.snapshot("assessment", [data.s0].into())?;
     let receipt = evaluation::assess(&archive, &horizon, &q)?;
     assert_eq!(receipt.result, Some(Standing::Supported));
-    let receipt_id = evaluation::deposit_receipt(&archive, &horizon, &q, &receipt, format)?;
+    let receipt_id = evaluation::deposit_receipt(&archive, &horizon, &q, &receipt)?;
     let receipts = archive.snapshot("receipts", [horizon.id()?].into())?;
-    let label = archive.label(&receipts, receipt_id, "synthetic", None, None, format)?;
+    let label = archive.label(&receipts, receipt_id, "synthetic", None, None)?;
     let labeled = archive.snapshot("labeled", [receipts.id()?].into())?;
-    let result = archive.training_manifest(
-        &TrainingRequest {
-            feature_cutoff: cutoff,
-            label_head: labeled.id()?,
-            policy: data.policy,
-            standing: Default::default(),
-            forecast_plan: Some(plan),
-            mappings: vec![],
-            project: None,
-            independent_roles: Default::default(),
-            binary: true,
-            examples: vec![Example {
-                features: vec![if use_raw { exact_observation } else { baseline }],
-                label,
-                partition: "test".into(),
-            }],
-        },
-        format,
-    )?;
+    let result = archive.training_manifest(&TrainingRequest {
+        feature_cutoff: cutoff,
+        label_head: labeled.id()?,
+        policy: data.policy,
+        standing: Default::default(),
+        forecast_plan: Some(plan),
+        project: None,
+        independent_roles: Default::default(),
+        binary: true,
+        examples: vec![Example {
+            features: vec![if use_raw { exact_observation } else { baseline }],
+            label,
+            partition: "test".into(),
+        }],
+    })?;
     if early || use_raw {
         assert!(result.included.is_empty());
         assert_eq!(
@@ -585,23 +412,20 @@ fn check_outcome_cutoff(format: Format, early: bool, use_raw: bool, chunked: boo
 
 #[test]
 fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Result<()> {
-    for format in [Format::A, Format::B] {
-        for chunked in [false, true] {
-            check_outcome_cutoff(format, false, false, chunked)?;
-            check_outcome_cutoff(format, false, true, chunked)?;
-            check_outcome_cutoff(format, true, true, chunked)?;
-            check_outcome_cutoff(format, true, false, chunked)?;
-        }
+    for chunked in [false, true] {
+        check_outcome_cutoff(false, false, chunked)?;
+        check_outcome_cutoff(false, true, chunked)?;
+        check_outcome_cutoff(true, true, chunked)?;
+        check_outcome_cutoff(true, false, chunked)?;
     }
     Ok(())
 }
 
 #[test]
 fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() -> Result<()> {
-    let f = Format::A;
     for signed in [false, true] {
         let a = Archive::memory()?;
-        let i = fixture::seed(&a, f)?;
+        let i = fixture::seed(&a)?;
         let old = a.head(i.s0)?;
         let mut q = i.queries[2].clone();
         let mut arg = a.read(&old, q.arguments[0], "read")?;
@@ -618,21 +442,21 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
         release
             .fields
             .insert("source".into(), json!("replacement release declaration"));
-        let witness = a.document(&release, f, Id::blob(PUBLIC))?;
+        let witness = a.document(&release, Id::blob(PUBLIC))?;
         if signed {
-            fixture::sign(&a, f, witness, &release.scope, "release", 6)?;
+            fixture::sign(&a, witness, &release.scope, "release", 6)?;
         }
         arg.inputs.retain(|e| e.role != "release");
         arg.inputs.push(link("release", witness));
-        let revised = a.document(&arg, f, Id::blob(PUBLIC))?;
-        fixture::sign(&a, f, revised, &release.scope, "data-origin", 7)?;
+        let revised = a.document(&arg, Id::blob(PUBLIC))?;
+        fixture::sign(&a, revised, &release.scope, "data-origin", 7)?;
         q.arguments = vec![revised];
         let horizon = a.snapshot("assessment", [i.s0].into())?;
         let receipt = evaluation::assess(&a, &horizon, &q)?;
         assert_eq!(receipt.result, Some(Standing::Supported));
-        let receipt_id = evaluation::deposit_receipt(&a, &horizon, &q, &receipt, f)?;
+        let receipt_id = evaluation::deposit_receipt(&a, &horizon, &q, &receipt)?;
         let receipts = a.snapshot("receipts", [horizon.id()?].into())?;
-        let label = a.label(&receipts, receipt_id, "synthetic", None, None, f)?;
+        let label = a.label(&receipts, receipt_id, "synthetic", None, None)?;
         let labeled = a.snapshot("labeled", [receipts.id()?].into())?;
         let req = TrainingRequest {
             feature_cutoff: cutoff,
@@ -640,7 +464,6 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
             policy: i.policy,
             standing: Default::default(),
             forecast_plan: Some(plan),
-            mappings: vec![],
             project: None,
             independent_roles: BTreeSet::new(),
             binary: true,
@@ -650,7 +473,7 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
                 partition: "train".into(),
             }],
         };
-        let result = a.training_manifest(&req, f)?;
+        let result = a.training_manifest(&req)?;
         assert!(result.included.is_empty());
         assert_eq!(
             result.withheld[&label],
@@ -676,7 +499,6 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
 #[test]
 fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Result<()> {
     let a = Archive::memory()?;
-    let f = Format::A;
     let unrestricted = Id::blob(PUBLIC);
     let grant = |expires| {
         a.blob(
@@ -693,7 +515,6 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
     let keys = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
     let policy = put(
         &a,
-        f,
         Kind::Policy,
         "fixture policy",
         "research-policy-1",
@@ -701,7 +522,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         vec![],
     )?;
     let ready = a.snapshot("features", BTreeSet::new())?;
-    let before = a.blob(&ready.manifest()?.bytes()?, unrestricted)?;
+    let before = a.blob(&ready.manifest().bytes()?, unrestricted)?;
     let cases = [
         (
             "clinical",
@@ -732,7 +553,6 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
     for (subject, _, profile_fields, target) in &cases {
         let profile = put(
             &a,
-            f,
             Kind::Profile,
             subject,
             "training-target-1",
@@ -741,7 +561,6 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         )?;
         let claim = put(
             &a,
-            f,
             Kind::Claim,
             subject,
             "case",
@@ -758,58 +577,46 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         }
         let outcome = put(
             &a,
-            f,
             Kind::Occurrence,
             subject,
             "case",
             json!({"target":target}),
             sources,
         )?;
-        fixture::sign(&a, f, outcome, "case", "outcome", 8)?;
+        fixture::sign(&a, outcome, "case", "outcome", 8)?;
         let argument = put(
             &a,
-            f,
             Kind::Argument,
             subject,
             "case",
             json!({"method":"typed-outcome","origin":"synthetic"}),
             vec![link("claim", claim), link("outcome", outcome)],
         )?;
-        fixture::sign(&a, f, argument, "case", "data-origin", 7)?;
+        fixture::sign(&a, argument, "case", "data-origin", 7)?;
         queries.push(Query {
             target: claim,
             policy,
             arguments: vec![argument],
             budget: 1000,
             byte_limit: 1_048_576,
-            mappings: vec![],
             previous_receipts: vec![],
             required_notices: vec![],
             current_at: None,
         });
     }
     let source = a.snapshot("typed source", [before].into())?;
-    let migration = a.migrate(&source, Format::B, "fixture custodian")?;
     let mut b = Archive::memory()?;
-    let exchange = a.export(&a.head(migration.exchange_head)?, "read")?;
-    b.import(&exchange)?;
-    let imported = b.head(migration.exchange_head)?;
-    let mapping = b.verify_mapping(&imported, migration.mapping)?;
+    b.import(&a.export(&source, "read")?)?;
+    let imported = b.head(source.id()?)?;
     let mut examples = vec![];
     for ((_, _, _, expected), q) in cases.iter().zip(&queries) {
-        let query = Query {
-            target: mapping[&q.target],
-            policy: mapping[&policy],
-            arguments: vec![mapping[&q.arguments[0]]],
-            mappings: vec![migration.mapping],
-            ..q.clone()
-        };
+        let query = q.clone();
         let receipt = evaluation::assess(&b, &imported, &query)?;
         assert_eq!(receipt.branches[0]["training_target"], *expected);
         assert_eq!(receipt.result, Some(Standing::Supported));
-        let id = evaluation::deposit_receipt(&b, &imported, &query, &receipt, Format::B)?;
-        let head = b.snapshot("typed receipts", [migration.exchange_head].into())?;
-        let label = b.label(&head, id, "synthetic", None, None, Format::B)?;
+        let id = evaluation::deposit_receipt(&b, &imported, &query, &receipt)?;
+        let head = b.snapshot("typed receipts", [source.id()?].into())?;
+        let label = b.label(&head, id, "synthetic", None, None)?;
         let labeled = b.snapshot("typed labels", [head.id()?].into())?;
         assert_eq!(b.read(&labeled, label, "read")?.fields["value"], *expected);
         examples.push(Example {
@@ -818,39 +625,37 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
             partition: "train".into(),
         });
     }
-    let head = b.snapshot("ready", [migration.exchange_head].into())?;
+    let head = b.snapshot("ready", [source.id()?].into())?;
     let mut req = TrainingRequest {
         feature_cutoff: before,
         label_head: head.id()?,
-        policy: mapping[&policy],
+        policy,
         standing: Default::default(),
         forecast_plan: None,
-        mappings: vec![migration.mapping],
         project: Some("methods-study".into()),
         examples,
         independent_roles: BTreeSet::new(),
         binary: false,
     };
-    assert_eq!(b.training_manifest(&req, Format::B)?.included.len(), 4);
+    assert_eq!(b.training_manifest(&req)?.included.len(), 4);
     req.binary = true;
-    assert!(b.training_manifest(&req, Format::B)?.included.is_empty());
+    assert!(b.training_manifest(&req)?.included.is_empty());
     req.binary = false;
     req.project = Some("different-study".into());
-    assert!(b.training_manifest(&req, Format::B)?.included.is_empty());
+    assert!(b.training_manifest(&req)?.included.is_empty());
     req.project = Some("methods-study".into());
     req.examples[0].features = vec![expired];
-    assert_eq!(b.training_manifest(&req, Format::B)?.included.len(), 3);
+    assert_eq!(b.training_manifest(&req)?.included.len(), 3);
     assert!(b.export(&head, "train")?.omitted.contains(&restricted));
     let query = &queries[1];
     let original_argument = a.read(&source, query.arguments[0], "read")?;
     let mut invalid_outcome = a.read(&source, original_argument.one("outcome")?, "read")?;
     invalid_outcome.fields.get_mut("target").unwrap()["interpretation"] =
         json!({"kind":"confidence","level_ppm":950000});
-    let outcome = a.document(&invalid_outcome, f, unrestricted)?;
-    fixture::sign(&a, f, outcome, "case", "outcome", 8)?;
+    let outcome = a.document(&invalid_outcome, unrestricted)?;
+    fixture::sign(&a, outcome, "case", "outcome", 8)?;
     let mismatch = put(
         &a,
-        f,
         Kind::Argument,
         "laboratory",
         "case",
@@ -876,100 +681,26 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
 }
 
 #[test]
-fn historical_extraction_reads_mapping_manifests_under_the_receipts_rules() -> Result<()> {
-    use naome_protocol::learning::LabelStanding;
-    let archive = Archive::memory()?;
-    let format = Format::A;
-    let case = fixture::seed(&archive, format)?;
-    let head = archive.head(case.s0)?;
-    let query = &case.queries[2];
-    let plan = archive
-        .read(&head, query.arguments[0], "read")?
-        .one("plan")?;
-    let receipt = evaluation::assess(&archive, &head, query)?;
-    let receipt_id = evaluation::deposit_receipt(&archive, &head, query, &receipt, format)?;
-    let signed = archive.snapshot("current receipt", Default::default())?;
-    let current = archive.label(&signed, receipt_id, "synthetic", None, None, format)?;
-
-    // Both encodings identify the same historical inventory contents.
-    let migration = archive.migrate(&head, Format::B, "lab")?;
-    let exchange = archive.head(migration.exchange_head)?;
-    let mut mapping = archive.read(&exchange, migration.mapping, "read")?;
-    let pretty = archive.blob(
-        &serde_json::to_vec_pretty(head.manifest()?)?,
-        Id::blob(PUBLIC),
-    )?;
-    mapping
-        .inputs
-        .iter_mut()
-        .find(|edge| edge.role == "source-inventory")
-        .unwrap()
-        .target = pretty;
-    let previous_mapping = archive.document(&mapping, format, Id::blob(PUBLIC))?;
-    let horizon = archive.snapshot("two receipt versions", Default::default())?;
-    let mut request = TrainingRequest {
-        feature_cutoff: case.feature_cutoff,
-        forecast_plan: None,
-        mappings: vec![migration.mapping],
-        label_head: horizon.id()?,
-        policy: case.policy,
-        standing: LabelStanding::Historical,
-        project: None,
-        examples: [case.labels[2], current]
-            .into_iter()
-            .map(|label| Example {
-                features: vec![plan],
-                label,
-                partition: "train".into(),
-            })
-            .collect(),
-        independent_roles: Default::default(),
-        binary: true,
-    };
-    let control = archive.training_manifest(&request, format)?;
-    assert_eq!(control.included, [case.labels[2], current]);
-    request.mappings = vec![previous_mapping];
-    let historical = archive.training_manifest(&request, format)?;
-    assert_eq!(historical.included, [case.labels[2]]);
-    assert_eq!(
-        historical.withheld[&current],
-        "current receipt requires canonical mapping inventories"
-    );
-    request.standing = LabelStanding::Current;
-    assert!(archive.training_manifest(&request, format).is_err());
-    Ok(())
-}
-
-#[test]
 fn replica_review_admits_only_members_authorized_by_a_selected_source() -> Result<()> {
-    use naome_protocol::store::custody::{Item, MEMBERS, Member};
     let mut archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let policy = fixture::policy(&archive, Format::A)?;
-    let bytes = b"independent bytes with a conflicting legacy access grant";
-    let withheld_id = Id::blob(bytes);
-    for suffix in (0_u64..)
-        .map(u64::to_be_bytes)
-        .filter(|bytes| Id::blob(bytes) > withheld_id)
-        .take(MEMBERS)
-    {
-        archive.blob(&suffix, public)?;
-    }
+    let policy = fixture::policy(&archive)?;
+    let bytes = b"independent bytes with a conflicting access grant";
     let labels = archive.snapshot_id("local labels", Default::default())?;
     let source = Archive::memory()?;
     let member = source.blob(bytes, Id::blob(READ_ONLY))?;
     let remote = source.snapshot_id("peer custody", Default::default())?;
-    let full = source.export_legacy_exchange_page(remote, None, 64)?;
+    let full = source.export_exchange_page(remote, None, 64)?;
     source.withdraw(member)?;
-    let omitted = source.export_legacy_exchange_page(remote, None, 64)?;
+    let omitted = source.export_exchange_page(remote, None, 64)?;
     assert_eq!(archive.blob(bytes, public)?, member);
     assert!(
         archive
-            .import_legacy_exchange_page(remote, &omitted)?
+            .import_pinned_exchange_page(remote, &omitted)?
             .complete
     );
-    archive.release(remote)?;
-    assert!(archive.import_legacy_exchange_page(remote, &full)?.complete);
+    assert!(archive.release(remote).is_err());
+    assert!(archive.import_pinned_exchange_page(remote, &full)?.complete);
     assert!(archive.releases()?.is_empty());
 
     let mut request = TrainingRequest {
@@ -978,7 +709,6 @@ fn replica_review_admits_only_members_authorized_by_a_selected_source() -> Resul
         label_head: labels,
         forecast_plan: None,
         standing: Default::default(),
-        mappings: vec![],
         project: None,
         examples: vec![],
         independent_roles: Default::default(),
@@ -987,41 +717,10 @@ fn replica_review_admits_only_members_authorized_by_a_selected_source() -> Resul
     let withheld = archive.review_releases(&request)?.review_horizon;
     assert_eq!(archive.review_releases(&request)?.review_horizon, withheld);
     let view = archive.head(withheld)?;
-    assert_eq!(view.parents, [labels, remote].into());
-    assert!(view.objects.contains(&member));
-    assert!(archive.custody_head(withheld)?.restricted);
-    assert!(archive.resolve(&view, member, "train").is_err());
+    assert_eq!(view.parents, [labels].into());
+    assert!(!archive.has_observed_release(remote)?);
+    assert!(!view.objects.contains(&member));
     assert!(archive.resolve_head(withheld, member, "read").is_err());
-    assert!(archive.custody_resolve(withheld, member, "train").is_err());
-    assert!(archive.export(&view, "train")?.omitted.contains(&member));
-    let prefix = archive.custody_head(withheld)?.parent.unwrap();
-    assert!(archive.head(prefix)?.objects.contains(&member));
-    assert!(archive.resolve_head(prefix, member, "train").is_err());
-    assert!(archive.custody_resolve(prefix, member, "train").is_err());
-    let later = archive
-        .custody_append(
-            &view.source,
-            Some(withheld),
-            &[Item::blob(b"later note".to_vec(), public)],
-        )?
-        .head;
-    assert!(archive.head(later)?.objects.contains(&member));
-    assert!(archive.resolve_head(later, member, "train").is_err());
-    assert!(archive.custody_resolve(later, member, "train").is_err());
-    let conflicting_absence = Item {
-        member: Member {
-            id: member,
-            access: public,
-            position: None,
-            absent: true,
-        },
-        bytes: Vec::new(),
-    };
-    assert!(
-        archive
-            .custody_append(&view.source, Some(later), &[conflicting_absence])
-            .is_err()
-    );
 
     request.label_head = archive.snapshot_id("independent custody", Default::default())?;
     let admitted = archive.review_releases(&request)?.review_horizon;
@@ -1037,7 +736,7 @@ fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
     use naome_protocol::store::sharing::MAX_MANIFEST_PARENTS;
     let a = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let policy = fixture::policy(&a, Format::A)?;
+    let policy = fixture::policy(&a)?;
     let labels = a.snapshot("labels", Default::default())?;
     let mut origins = BTreeSet::from([labels.id()?]);
     let mut members = labels.objects.clone();
@@ -1057,7 +756,6 @@ fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
         label_head: labels.id()?,
         forecast_plan: None,
         standing: Default::default(),
-        mappings: vec![],
         project: None,
         examples: vec![],
         independent_roles: Default::default(),
@@ -1086,16 +784,8 @@ fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
 fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Result<()> {
     use naome_protocol::adoption::Adoption;
     let db = Archive::memory()?;
-    let f = Format::B;
-    let put =
-        |kind, fields, links| fixture::put(&db, f, kind, "study", "paired trial", fields, links);
+    let put = |kind, fields, links| fixture::put(&db, kind, "study", "paired trial", fields, links);
     let specimen = put(Kind::Occurrence, json!({"sample":"A"}), vec![])?;
-    let migration = db.migrate(
-        &db.snapshot("original specimen", Default::default())?,
-        Format::A,
-        "specimen registry",
-    )?;
-    let equivalent_specimen = migration.pairs[&specimen];
     let other = put(Kind::Occurrence, json!({"sample":"B"}), vec![])?;
     let method = put(Kind::Profile, json!({"method":"common procedure"}), vec![])?;
     let observed = put(
@@ -1118,11 +808,6 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
         (
             "sample",
             specimen,
-            Some("shared training and protected sample"),
-        ),
-        (
-            "sample",
-            equivalent_specimen,
             Some("shared training and protected sample"),
         ),
         ("sample", other, None),
@@ -1157,7 +842,6 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
                 link("candidate", candidate),
                 link("parent", parent),
                 link("protected", protected),
-                link("mapping", migration.mapping),
             ],
         )?;
         let sealed = db.snapshot("precommit", Default::default())?.id()?;
@@ -1174,7 +858,7 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
                 link("candidate-success", task),
             ],
         )?;
-        let sig = fixture::sign(&db, f, obs, "paired trial", "trial-controller", 21)?;
+        let sig = fixture::sign(&db, obs, "paired trial", "trial-controller", 21)?;
         let head = db.snapshot("observed", [sealed].into())?;
         let decision = db.adoption(
             &head,
@@ -1185,7 +869,6 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
                 signature: sig,
             },
             &keys,
-            f,
         );
         if let Some(reason) = rejection {
             let error = decision.expect_err("expected the plan to reject this evidence");

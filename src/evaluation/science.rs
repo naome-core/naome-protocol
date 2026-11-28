@@ -7,30 +7,16 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy)]
-pub(super) enum MillimetreFormat {
-    Legacy,
-    Signed,
-}
-
-impl MillimetreFormat {
-    fn format_micrometres(self, value: i64) -> String {
-        let magnitude = value.unsigned_abs();
-        match self {
-            Self::Legacy => format!("{}.{:03}", value / 1000, magnitude % 1000),
-            Self::Signed => {
-                let sign = if value < 0 { "-" } else { "" };
-                format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
-            }
-        }
-    }
+fn format_micrometres(value: i64) -> String {
+    let magnitude = value.unsigned_abs();
+    let sign = if value < 0 { "-" } else { "" };
+    format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
 }
 
 pub(super) fn evaluate(
     method: &str,
     c: &Document,
     a: &Document,
-    millimetres: MillimetreFormat,
     read: impl Fn(Id) -> Result<Document>,
     out: &mut Receipt,
     proof: &mut ArgumentEvidence,
@@ -213,7 +199,7 @@ pub(super) fn evaluate(
                 ensure!(x >= 0 && x as u64 <= ud, "trace outside source domain");
                 cases.push(json!({
                     "source_um": x,
-                    "target_mm": millimetres.format_micrometres(y),
+                    "target_mm": format_micrometres(y),
                     "within_target_grid": y >= 0 && y as u64 <= md,
                 }));
                 if x != y {
@@ -255,7 +241,7 @@ pub(super) fn evaluate(
 
 #[cfg(test)]
 mod tests {
-    use super::MillimetreFormat;
+    use super::format_micrometres;
 
     #[test]
     fn signed_millimetres_preserve_the_full_micrometre_range() {
@@ -271,7 +257,7 @@ mod tests {
             (1000, "1.000"),
             (i64::MAX, "9223372036854775.807"),
         ] {
-            assert_eq!(MillimetreFormat::Signed.format_micrometres(value), expected);
+            assert_eq!(format_micrometres(value), expected);
         }
     }
 }

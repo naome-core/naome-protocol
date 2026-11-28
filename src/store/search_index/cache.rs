@@ -13,22 +13,6 @@ use std::collections::BTreeSet;
 pub(super) const INDEX_VERSION: u32 = 7;
 const BATCH: usize = 16;
 const TEXT_BATCH: usize = 4;
-const ADD_MEDIA_PASSAGE_INDEX: &str = "CREATE INDEX IF NOT EXISTS rep_search_media_passages
-    ON rep_search_passages(entry) WHERE semantic AND text=''";
-const ADD_VECTOR_PROGRESS: &str = "CREATE TABLE IF NOT EXISTS rep_search_vector_progress(
-    head TEXT NOT NULL REFERENCES rep_search_heads(head) ON DELETE CASCADE,
-    model TEXT NOT NULL,
-    cursor INTEGER NOT NULL,
-    PRIMARY KEY(head,model)
-) WITHOUT ROWID;";
-const ADD_WITNESS_ARRIVAL: &str = "CREATE TRIGGER rep_search_witness_arrival
-    AFTER INSERT ON custody_pages
-    WHEN EXISTS(SELECT 1 FROM rep_search_waiting WHERE source='page/' || NEW.id AND NOT ready)
-    BEGIN
-        UPDATE rep_search_waiting SET ready=1 WHERE source='page/' || NEW.id;
-        UPDATE rep_search_revision SET value=value+1;
-    END;";
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct State {
     cursor: Option<Id>,
@@ -42,68 +26,15 @@ enum Record {
 
 impl Archive {
     pub(super) fn init_search(&self) -> Result<()> {
-        if current_schema(&self.db)?
-            && vector_progress_installed(&self.db)?
-            && witness_arrival_installed(&self.db)?
-        {
+        if current_schema(&self.db)? {
             return Ok(());
         }
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let previous = installed_version(&tx)?;
-        match previous {
-            Some(INDEX_VERSION) => {}
-            Some(5 | 6) => tx.execute_batch(
-                "DROP TABLE rep_search_schema;
-                CREATE TABLE rep_search_schema(version INTEGER PRIMARY KEY CHECK(version=7));
-                INSERT INTO rep_search_schema VALUES(7);",
-            )?,
-            Some(1) => {
-                tx.execute_batch(include_str!("replace_v1.sql"))?;
-                tx.execute_batch(include_str!("schema.sql"))?;
-            }
-            Some(2..=4) => {
-                tx.execute_batch(include_str!("replace_v2_to_v4.sql"))?;
-                tx.execute_batch(include_str!("schema.sql"))?;
-            }
-            None => tx.execute_batch(include_str!("schema.sql"))?,
-            Some(_) => anyhow::bail!("unsupported local search index version"),
-        }
-        if !matches!(previous, Some(6 | INDEX_VERSION)) {
+        if !current_schema(&tx)? {
+            tx.execute_batch(include_str!("schema.sql"))?;
             tx.execute_batch(include_str!("visibility.sql"))?;
-            if previous == Some(5) {
-                // Preserve extracted text and vectors while changing ownership of the mappings.
-                tx.execute_batch(
-                    "INSERT INTO rep_search_sets(writer) SELECT head FROM rep_search_heads;
-                     INSERT INTO rep_search_head_sets SELECT writer,id FROM rep_search_sets;
-                     INSERT INTO rep_search_set_entries SELECT s.id,v.entry,v.object,v.section
-                         FROM rep_search_visibility v JOIN rep_search_sets s ON s.writer=v.head;
-                     DROP TABLE rep_search_visibility;",
-                )?;
-            }
             tx.execute_batch(include_str!("positions.sql"))?;
-        }
-        if previous == Some(6) {
-            tx.execute_batch(
-                "DROP TRIGGER rep_search_sample_new_vector;
-                              DROP TRIGGER rep_search_sample_lost_vector;",
-            )?;
-        }
-        if previous != Some(INDEX_VERSION) {
             tx.execute_batch(include_str!("vector_visibility.sql"))?;
-        }
-        tx.execute_batch(ADD_MEDIA_PASSAGE_INDEX)?;
-        tx.execute_batch(ADD_VECTOR_PROGRESS)?;
-        if !witness_arrival_installed(&tx)? {
-            tx.execute_batch(ADD_WITNESS_ARRIVAL)?;
-            // Earlier prepared gaps may have been recorded without a missing page ID.
-            tx.execute_batch(
-                "INSERT INTO rep_search_waiting(source,head,object,ready)
-                 SELECT g.object,g.head,g.object,1 FROM rep_search_gaps g
-                 JOIN archive_exchange_sessions s ON s.head=g.head
-                 WHERE s.verified AND s.complete
-                 ON CONFLICT(source,head,object) DO UPDATE SET ready=1;
-                 UPDATE rep_search_revision SET value=value+1;",
-            )?;
         }
         tx.commit()?;
         Ok(())
@@ -236,39 +167,12 @@ impl Archive {
 }
 
 pub(super) fn current_schema(db: &Connection) -> Result<bool> {
-    if installed_version(db)? != Some(INDEX_VERSION) {
-        return Ok(false);
-    }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-            WHERE type='index' AND name='rep_search_media_passages')",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
-fn witness_arrival_installed(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE
-            type='trigger' AND name='rep_search_witness_arrival')",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
-fn vector_progress_installed(db: &Connection) -> Result<bool> {
-    Ok(db
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE
-            type='table' AND name='rep_search_vector_progress')",
-        )?
-        .query_row([], |row| row.get(0))?)
+    Ok(prepared_cache_version(db)?.is_some())
 }
 
 pub(super) fn prepared_cache_version(db: &Connection) -> Result<Option<u32>> {
     match installed_version(db)? {
-        version @ Some(6 | INDEX_VERSION) => Ok(version),
-        None | Some(1..=5) => Ok(None),
+        version @ (Some(INDEX_VERSION) | None) => Ok(version),
         Some(_) => anyhow::bail!("unsupported local search index version"),
     }
 }
@@ -565,14 +469,11 @@ fn write_passages(db: &Connection, entry: i64, passages: &[Passage]) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        profile::{Kind, PUBLIC},
-        wire::Format,
-    };
+    use crate::profile::{Kind, PUBLIC};
     use serde_json::json;
 
     #[test]
-    fn lexical_preparation_seeks_across_blob_pages_between_record_formats() -> Result<()> {
+    fn lexical_preparation_skips_blob_pages() -> Result<()> {
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
         let record = Document::new(
@@ -582,8 +483,16 @@ mod tests {
             json!({"statement":"Which leaf belongs in the sample?"}),
             vec![],
         )?;
-        let first = archive.document(&record, Format::A, public)?;
-        let last = archive.document(&record, Format::B, public)?;
+        let first = archive.document(&record, public)?;
+        let other = Document::new(
+            Kind::Question,
+            "samples",
+            "notebook",
+            json!({"statement":"Which tree produced the leaf?"}),
+            vec![],
+        )?;
+        let second = archive.document(&other, public)?;
+        let [first, last] = [first.min(second), first.max(second)];
         for sample in 0..2048u16 {
             archive.blob(&sample.to_be_bytes(), public)?;
         }

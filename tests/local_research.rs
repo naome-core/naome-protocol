@@ -6,7 +6,7 @@ use naome_protocol::{
     fixture,
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde_json::{Value, json};
 use std::{
@@ -160,7 +160,6 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
     let deposit = |kind, fields, edges| {
         archive.document(
             &Document::new(kind, "synthetic notebook", "finite sets", fields, edges)?,
-            Format::A,
             Id::blob(PUBLIC),
         )
     };
@@ -240,7 +239,7 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
         assert_eq!(fs::read(&receiver)?, before);
         assert_eq!(status["head"], head);
         let checkpoint = &status["sessions"][0];
-        assert_eq!(checkpoint["verified"], true);
+
         assert_eq!(checkpoint["examined"], supplied);
         assert_eq!(checkpoint["supplied"], supplied);
         assert_eq!(checkpoint["omitted"], 0);
@@ -388,7 +387,6 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
                 json!({"statement":format!("Independent question {index}")}),
                 vec![],
             )?,
-            Format::A,
             Id::blob(PUBLIC),
         )?;
     }
@@ -398,27 +396,6 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     assert_eq!(expanded_overview["head"], expanded);
     assert_eq!(expanded_overview["records"], overview["records"]);
     assert_eq!(expanded_overview["limited_coverage"], false);
-
-    let migration = run(
-        &archive,
-        root,
-        &[
-            "--format",
-            "b",
-            "migrate",
-            identifier(&expanded),
-            "test lab",
-        ],
-    )?;
-    assert!(migration["mapping"].is_string());
-    run(&archive, root, &["snapshot", "--continue"])?;
-    let limited = run(&archive, root, &question_args)?;
-    assert_eq!(limited["limited_coverage"], true);
-    assert!(limited["unscanned_records_from"].is_string());
-    assert_eq!(limited["records"], overview["records"]);
-    let fallback = run(&archive, root, &["question", identifier(&question)])?;
-    assert_eq!(fallback["records"], overview["records"]);
-    assert_eq!(fallback["limited_coverage"], false);
 
     fs::write(root.join("failed.txt"), "Do not deposit this file")?;
     let before = fs::read(&archive)?;
@@ -456,7 +433,6 @@ fn capture_keeps_a_public_payloads_link_to_read_only_research_read_only() -> Res
                 json!({}),
                 vec![],
             )?,
-            Format::A,
             Id::blob(READ_ONLY),
         )?
         .to_string();
@@ -515,8 +491,8 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     let path: PathBuf = root.join("archive.sqlite");
     let archive = Archive::open(&path)?;
     let unrelated = archive.blob(b"unrelated observation", Id::blob(PUBLIC))?;
-    let case = fixture::seed(&archive, Format::A)?;
-    fixture::notice(&archive, Format::A, case.calibration, 80, 1)?;
+    let case = fixture::seed(&archive)?;
+    fixture::notice(&archive, case.calibration, 80, 1)?;
     let corrected = archive.snapshot_id("local review", [case.published].into())?;
     let corrected = corrected.to_string();
     let receipt = case.receipts[2].to_string();
@@ -647,12 +623,13 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     assert_eq!(default_replay, replay);
 
     let archive = Archive::open(&path)?;
-    let snapshot = archive.head(identifier(&after_withdrawal).parse()?)?;
-    let migrated = archive.migrate(&snapshot, Format::B, "local review")?;
-    let migrated_receipt = migrated.pairs[&identifier(&previous).parse::<Id>()?];
     assert_eq!(
         archive
-            .read_head(migrated.native_head, migrated_receipt, "read")?
+            .read_head(
+                identifier(&after_withdrawal).parse()?,
+                identifier(&previous).parse()?,
+                "read"
+            )?
             .one("reassessed-from")?,
         identifier(&last_predecessor).parse::<Id>()?
     );
@@ -662,11 +639,10 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
 #[test]
 fn paged_assessment_preserves_receipt_ids_across_record_and_byte_limits() -> Result<()> {
     let archive = Archive::memory()?;
-    let case = fixture::seed(&archive, Format::A)?;
+    let case = fixture::seed(&archive)?;
     for index in 0..170 {
         fixture::put(
             &archive,
-            Format::B,
             Kind::Occurrence,
             "page boundary",
             "trial",
@@ -688,9 +664,9 @@ fn paged_assessment_preserves_receipt_ids_across_record_and_byte_limits() -> Res
         query.budget = steps;
         query.byte_limit = bytes;
         let transcript = assess(&archive, &head, &query)?;
-        for format in [Format::A, Format::B] {
-            let expected = deposit_receipt(&archive, &head, &query, &transcript, format)?;
-            let (id, actual) = archive.assess_and_deposit(head.id()?, &query, format)?;
+        {
+            let expected = deposit_receipt(&archive, &head, &query, &transcript)?;
+            let (id, actual) = archive.assess_and_deposit(head.id()?, &query)?;
             assert_eq!(
                 serde_json::to_value(actual)?,
                 serde_json::to_value(&transcript)?
@@ -708,8 +684,8 @@ fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     let root = temporary.path();
     let path = root.join("archive.sqlite");
     let archive = Archive::open(&path)?;
-    let case = fixture::seed(&archive, Format::A)?;
-    let notice = fixture::notice(&archive, Format::A, case.calibration, 80, 1)?;
+    let case = fixture::seed(&archive)?;
+    let notice = fixture::notice(&archive, case.calibration, 80, 1)?;
     let head = archive
         .snapshot("atomic receipt", Default::default())?
         .id()?
@@ -749,12 +725,12 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let path = root.join("archive.sqlite");
     let archive = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
-    let case = fixture::seed(&archive, Format::A)?;
+    let case = fixture::seed(&archive)?;
     let mut query = case.queries[2].clone();
     let evidence = archive.blob(b"Independent measurement evidence", public)?;
     let mut argument = archive.read_head(case.s0, query.arguments[0], "read")?;
     argument.inputs.push(link("evidence", evidence));
-    query.arguments = vec![archive.document(&argument, Format::A, public)?];
+    query.arguments = vec![archive.document(&argument, public)?];
     let snapshot = archive.snapshot("receipt budget", Default::default())?;
     let head = snapshot.id()?.to_string();
     let transcript = assess(&archive, &snapshot, &query)?;
@@ -766,7 +742,7 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     ] {
         query.budget = steps;
         query.byte_limit = bytes;
-        assert!(deposit_receipt(&archive, &snapshot, &query, &transcript, Format::A).is_err());
+        assert!(deposit_receipt(&archive, &snapshot, &query, &transcript).is_err());
         fs::write(root.join("query.json"), serde_json::to_vec(&query)?)?;
         let rejected = invoke(&path, root, &["assess", &head, "query.json"])?;
         assert!(!rejected.status.success());
@@ -804,7 +780,6 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
     let public = Id::blob(PUBLIC);
     let claim = archive.document(
         &Document::new(Kind::Claim, "claim", "scope", json!({}), vec![])?,
-        Format::A,
         public,
     )?;
     let readonly = archive.document(
@@ -815,7 +790,6 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
             json!({}),
             vec![link("claim", claim)],
         )?,
-        Format::A,
         Id::blob(READ_ONLY),
     )?;
     for n in 0..18 {
@@ -827,11 +801,10 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
                 json!({"ordinal":n}),
                 vec![link("target", claim)],
             )?,
-            if n % 2 == 0 { Format::A } else { Format::B },
             public,
         )?;
     }
-    let snapshot = archive.snapshot("mixed record formats", Default::default())?;
+    let snapshot = archive.snapshot("question inventory", Default::default())?;
     let head = snapshot.id()?.to_string();
     let target = claim.to_string();
     let before = fs::read(&path)?;
@@ -844,7 +817,6 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
                 "explain",
                 &head,
                 &target,
-                "--compact",
                 "--budget",
                 "3",
                 "--purpose",
@@ -878,14 +850,7 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
     let invalid = invoke(
         &path,
         root,
-        &[
-            "explain",
-            &head,
-            &target,
-            "--compact",
-            "--after",
-            &public.to_string(),
-        ],
+        &["explain", &head, &target, "--after", &public.to_string()],
     )?;
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("cursor is outside"));
@@ -905,7 +870,6 @@ fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
         "application/octet-stream",
         300_000,
         Id::blob(READ_ONLY),
-        Format::A,
     )?;
     let head = archive.snapshot_id("capture", Default::default())?;
     let chunk = archive
@@ -940,68 +904,11 @@ fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
 }
 
 #[test]
-fn historical_receipts_replay_with_their_original_limits() -> Result<()> {
-    let temporary = tempfile::tempdir()?;
-    let root = temporary.path();
-    let path = root.join("archive.sqlite");
-    let archive = Archive::open(&path)?;
-    let case = fixture::seed(&archive, Format::A)?;
-    let historical = archive.head(case.s0)?;
-    let recorded = archive.read_head(case.published, case.receipts[2], "read")?;
-    let original_query: naome_protocol::evaluation::Query = recorded.field("original_query")?;
-    let mut receipts = Vec::new();
-    for (budget, byte_limit) in [
-        (100_001, default_byte_limit()),
-        (100_000, default_byte_limit() + 1),
-    ] {
-        let mut query = original_query.clone();
-        query.budget = budget;
-        query.byte_limit = byte_limit;
-        let mut transcript = serde_json::to_value(assess(&archive, &historical, &query)?)?;
-        // The historical writer predates per-argument evidence. All shared fields must match.
-        assert!(
-            transcript
-                .as_object_mut()
-                .unwrap()
-                .remove("argument_evidence")
-                .is_some()
-        );
-        assert_eq!(transcript, recorded.fields["original_transcript"]);
-        // Historical writers could save this assessment with its original limits.
-        let mut receipt = recorded.clone();
-        receipt
-            .fields
-            .insert("original_query".into(), serde_json::to_value(query)?);
-        receipts.push(archive.document(&receipt, Format::A, Id::blob(PUBLIC))?);
-    }
-    let selected = archive.snapshot("historical assessment replay", [case.published].into())?;
-    let head = selected.id()?.to_string();
-    drop(archive);
-    let before = fs::read(&path)?;
-    for receipt in receipts {
-        let receipt = receipt.to_string();
-        let local = run(&path, root, &["replay", &receipt, "--require-match"])?;
-        assert_eq!(local["matches"], true);
-        assert_eq!(local["head"], case.s0.to_string());
-        assert_eq!(
-            run(
-                &path,
-                root,
-                &["replay", &receipt, "--head", &head, "--require-match"]
-            )?,
-            local
-        );
-    }
-    assert_eq!(fs::read(&path)?, before);
-    Ok(())
-}
-
-#[test]
 fn a_detached_receipt_uses_its_verified_enclosing_snapshot() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("receipt recipient.sqlite");
     let source = Archive::memory()?;
-    let case = fixture::seed(&source, Format::A)?;
+    let case = fixture::seed(&source)?;
     let receipt = case.receipts[0];
     let mut receiver = Archive::open(&path)?;
     let page = source.export_exchange_page(case.published, None, 1024)?;
@@ -1056,45 +963,12 @@ fn a_detached_receipt_uses_its_verified_enclosing_snapshot() -> Result<()> {
 }
 
 #[test]
-fn explicit_replay_matches_the_materialized_view_with_a_mapping() -> Result<()> {
-    let temporary = tempfile::tempdir()?;
-    let root = temporary.path();
-    let path = root.join("archive.sqlite");
-    let archive = Archive::open(&path)?;
-    let case = fixture::seed(&archive, Format::A)?;
-    let published = archive.head(case.published)?;
-    let mapping = archive.migrate(&published, Format::B, "mapped evidence")?;
-    let horizon = archive.snapshot("receipt horizon", Default::default())?;
-    let mut query = case.queries[2].clone();
-    query.mappings.push(mapping.mapping);
-    let result = assess(&archive, &horizon, &query)?;
-    let receipt = deposit_receipt(&archive, &horizon, &query, &result, Format::A)?;
-    let selected = archive.snapshot("explicit view", Default::default())?;
-
-    let expected = serde_json::to_value(archive.replay_assessment(&selected, receipt)?)?;
-    assert_eq!(expected["matches"], true);
-    let received = run(
-        &path,
-        root,
-        &[
-            "replay",
-            &receipt.to_string(),
-            "--head",
-            &selected.id()?.to_string(),
-            "--require-match",
-        ],
-    )?;
-    assert_eq!(received, expected);
-    Ok(())
-}
-
-#[test]
 fn question_view_includes_the_measurement_trials_plan_linked_claims() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
     let path = root.join("archive.sqlite");
     let archive = Archive::open(&path)?;
-    let case = fixture::seed(&archive, Format::A)?;
+    let case = fixture::seed(&archive)?;
     let head = case.published.to_string();
     let snapshot = archive.head(case.published)?;
     let argument = archive.read(&snapshot, case.queries[2].arguments[0], "read")?;
@@ -1113,134 +987,6 @@ fn question_view_includes_the_measurement_trials_plan_linked_claims() -> Result<
                 .any(|record| record["id"] == json!(required))
         );
     }
-    Ok(())
-}
-
-#[test]
-fn replay_preserves_assessment_obligations_for_unresolved_mappings() -> Result<()> {
-    let temporary = tempfile::tempdir()?;
-    let root = temporary.path();
-    let path = root.join("archive.sqlite");
-    let archive = Archive::open(&path)?;
-    let case = fixture::seed(&archive, Format::A)?;
-    drop(archive);
-
-    let mut receipts = Vec::new();
-    for mapping in [
-        Id::record(Format::A, b"unavailable mapping"),
-        case.queries[2].target,
-    ] {
-        let mut query = case.queries[2].clone();
-        query.mappings.push(mapping);
-        fs::write(root.join("query.json"), serde_json::to_vec(&query)?)?;
-        let saved = run(&path, root, &["assess", &case.s0.to_string(), "query.json"])?;
-        assert_eq!(saved["receipt"]["horizon_complete"], false);
-        assert!(
-            saved["receipt"]["checks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|check| check["test"] == "query completeness")
-        );
-        receipts.push((saved, mapping));
-    }
-    let selected = run(&path, root, &["snapshot", "unresolved mapping replay"])?;
-    let head = identifier(&selected);
-    let before = fs::read(&path)?;
-    for (saved, mapping) in receipts {
-        let id = identifier(&saved["id"]);
-        let local = run(&path, root, &["replay", id, "--require-match"])?;
-        assert_eq!(local["matches"], true);
-        assert_eq!(local["replayed"], saved["receipt"]);
-        assert_eq!(
-            run(
-                &path,
-                root,
-                &["replay", id, "--head", head, "--require-match"]
-            )?,
-            local
-        );
-        let explicitly_invalid = invoke(
-            &path,
-            root,
-            &[
-                "replay",
-                id,
-                "--head",
-                head,
-                "--mapping",
-                &mapping.to_string(),
-                "--require-match",
-            ],
-        )?;
-        assert!(!explicitly_invalid.status.success());
-    }
-    assert_eq!(fs::read(&path)?, before);
-    Ok(())
-}
-
-#[test]
-fn replay_and_reassess_a_migrated_receipt_using_its_separate_mapping() -> Result<()> {
-    let temporary = tempfile::tempdir()?;
-    let root = temporary.path();
-    let path = root.join("archive.sqlite");
-    let archive = Archive::open(&path)?;
-    let case = fixture::seed(&archive, Format::A)?;
-    let published = archive.head(case.published)?;
-    let migration = archive.migrate(&published, Format::B, "receipt interchange")?;
-    let receipt = migration.pairs[&case.receipts[2]].to_string();
-    let exchange = migration.exchange_head.to_string();
-    let mapping = migration.mapping.to_string();
-    let report = run(
-        &path,
-        root,
-        &[
-            "replay",
-            &receipt,
-            "--head",
-            &exchange,
-            "--mapping",
-            &mapping,
-            "--require-match",
-        ],
-    )?;
-    assert_eq!(report["matches"], true);
-    assert_eq!(report["head"], json!(case.s0));
-    let invalid = case.published.to_string();
-    let wrong_scope = invoke(
-        &path,
-        root,
-        &[
-            "replay",
-            &receipt,
-            "--head",
-            &invalid,
-            "--mapping",
-            &mapping,
-            "--require-match",
-        ],
-    )?;
-    assert!(!wrong_scope.status.success());
-
-    let reassessed = run(
-        &path,
-        root,
-        &[
-            "reassess",
-            &receipt,
-            "--head",
-            &exchange,
-            "--mapping",
-            &mapping,
-        ],
-    )?;
-    assert_eq!(reassessed["previous"], receipt);
-    let replay = run(
-        &path,
-        root,
-        &["replay", identifier(&reassessed["id"]), "--require-match"],
-    )?;
-    assert_eq!(replay["matches"], true);
     Ok(())
 }
 

@@ -1,8 +1,8 @@
 use crate::{
-    evaluation::{Query, Receipt, assess_for_evaluator, default_byte_limit},
+    evaluation::{Query, Receipt, assess, default_byte_limit},
     profile::{Document, Kind, PROFILE, PUBLIC, attest, link},
     store::{Archive, Bundle, Snapshot},
-    wire::{Format, Id},
+    wire::Id,
 };
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -23,15 +23,15 @@ impl Archive {
         s: &Snapshot,
         receipt: Id,
         key: &ed25519_dalek::SigningKey,
-        f: Format,
     ) -> Result<Projection> {
         let transaction = self.db.unchecked_transaction()?;
         let r = self.read(s, receipt, "read")?;
         ensure!(r.kind == Kind::Assessment, "expected assessment");
+        crate::evaluation::require_evaluator(&r.field::<String>("evaluator")?)?;
         let original: Query = r.field("original_query")?;
         let horizon = self.receipt_horizon(s, r.one("snapshot")?)?;
-        let evaluator: String = r.field("evaluator")?;
-        let verified: Receipt = assess_for_evaluator(self, &horizon, &original, &evaluator)?;
+
+        let verified: Receipt = assess(self, &horizon, &original)?;
         ensure!(
             Some(&serde_json::to_value(&verified)?) == r.fields.get("original_transcript")
                 && verified.horizon_complete
@@ -47,7 +47,6 @@ impl Archive {
         let doc = |kind, fields, edges| {
             archive.document(
                 &Document::new(kind, &c.subject, &c.scope, fields, edges)?,
-                f,
                 public,
             )
         };
@@ -58,7 +57,6 @@ impl Archive {
         )?;
         archive.document(
             &attest(projection, &c.scope, "projection", "research-policy-1", key)?,
-            f,
             public,
         )?;
         let signer = hex::encode(key.verifying_key().to_bytes());
@@ -73,7 +71,6 @@ impl Archive {
                 }),
                 vec![],
             )?,
-            f,
             public,
         )?;
         let mut queries = vec![];
@@ -95,7 +92,6 @@ impl Archive {
                 budget: 10000,
                 byte_limit: default_byte_limit(),
                 previous_receipts: vec![],
-                mappings: vec![],
                 required_notices: vec![],
                 current_at: None,
             });
@@ -122,7 +118,6 @@ impl Archive {
                     link("target", projection),
                 ],
             )?,
-            f,
             private,
         )?;
         let packet = archive.export(&projected, "read")?;

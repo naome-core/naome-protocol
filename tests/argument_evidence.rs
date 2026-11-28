@@ -6,7 +6,7 @@ use naome_protocol::{
     fixture::{fixture_key, put, sign},
     profile::{Kind, Link, PUBLIC, link},
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde_json::{Value, json};
 
@@ -14,14 +14,13 @@ const SCOPE: &str = "bridge opening";
 const PREDICATE: &str = "score-concert";
 
 fn record(db: &Archive, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
-    put(db, Format::A, kind, "source archive", SCOPE, fields, links)
+    put(db, kind, "source archive", SCOPE, fields, links)
 }
 
 fn policy(db: &Archive, required_for: Value, source: Id, predicate: &str) -> Result<Id> {
     let key = hex::encode(fixture_key(19).verifying_key().to_bytes());
     put(
         db,
-        Format::A,
         Kind::Policy,
         "recipient",
         "research-policy-1",
@@ -44,7 +43,7 @@ fn check(db: &Archive, target: Id, test: &str, citations: &[Link]) -> Result<Id>
         json!({"rule":"date","test":test,"status":"pass"}),
         links,
     )?;
-    sign(db, Format::A, id, SCOPE, "archivist", 19)?;
+    sign(db, id, SCOPE, "archivist", 19)?;
     Ok(id)
 }
 
@@ -67,7 +66,7 @@ fn query(target: Id, policy: Id, arguments: &[Id]) -> Result<Query> {
 }
 
 fn delegate(db: &Archive, target: Id, receipt: Id) -> Result<Id> {
-    sign(db, Format::A, receipt, SCOPE, "assessor", 19)?;
+    sign(db, receipt, SCOPE, "assessor", 19)?;
     record(
         db,
         Kind::Argument,
@@ -105,9 +104,8 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
     let ungrounded = signed_argument(&db, target, &[bare], std::slice::from_ref(&citation))?;
     let mixed = signed_argument(&db, target, &[bare, corroboration], &[])?;
     let before = db.snapshot_id("before", Default::default())?;
-    let assess = |head, policy, args: &[Id]| {
-        db.assess_and_deposit(head, &query(target, policy, args)?, Format::B)
-    };
+    let assess =
+        |head, policy, args: &[Id]| db.assess_and_deposit(head, &query(target, policy, args)?);
     let (_, combined) = assess(before, strict, &[ungrounded, grounded])?;
     assert_eq!(combined.result, Some(Standing::Supported));
     let [first, second] = combined.argument_evidence.as_slice() else {
@@ -162,7 +160,7 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
         json!({"action":"correct-input","coverage":extent,"reason":"The month was transcribed incorrectly."}),
         vec![link("source-version", source), link("evidence", revised)],
     )?;
-    sign(&db, Format::A, notice, SCOPE, "input-correction", 19)?;
+    sign(&db, notice, SCOPE, "input-correction", 19)?;
     let after = db.snapshot_id("corrected", [signed_head].into())?;
     // The bare assertion with no citation at all remains independent of this correction.
     // Use it in a new query beside the now corrected source-grounded assertion.
@@ -182,7 +180,7 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
 }
 
 #[test]
-fn a_claim_in_another_wire_format_cannot_supply_its_own_source() -> Result<()> {
+fn a_claim_cannot_supply_its_own_source() -> Result<()> {
     let db = Archive::memory()?;
     let target = record(
         &db,
@@ -190,19 +188,12 @@ fn a_claim_in_another_wire_format_cannot_supply_its_own_source() -> Result<()> {
         json!({"predicate":"opening-date"}),
         vec![],
     )?;
-    let migration = db.migrate(
-        &db.snapshot("original claim", Default::default())?,
-        Format::B,
-        "archivist",
-    )?;
-    let other_format = migration.pairs[&target];
     let strict = policy(&db, json!(["opening-date"]), target, "opening-date")?;
-    let test = check(&db, target, "date", &[link("source-input", other_format)])?;
+    let test = check(&db, target, "date", &[link("source-input", target)])?;
     let arg = signed_argument(&db, target, &[test], &[])?;
-    let mut query = query(target, strict, &[arg])?;
-    query.mappings.push(migration.mapping);
+    let query = query(target, strict, &[arg])?;
     let head = db.snapshot_id("mapped claim and signed judgement", Default::default())?;
-    let (_, receipt) = db.assess_and_deposit(head, &query, Format::B)?;
+    let (_, receipt) = db.assess_and_deposit(head, &query)?;
     assert!(receipt.horizon_complete);
     assert_eq!(receipt.result, Some(Standing::Unresolved));
     assert!(receipt.argument_evidence[0].sources.is_empty());
@@ -224,7 +215,7 @@ fn only_the_two_native_score_queries_omit_a_claim_result() -> Result<()> {
         let test = check(&db, target, "date", &[link("source-input", evidence)])?;
         let arg = signed_argument(&db, target, &[test], &[])?;
         let head = db.snapshot_id(predicate, Default::default())?;
-        let (id, receipt) = db.assess_and_deposit(head, &query(target, p, &[arg])?, Format::A)?;
+        let (id, receipt) = db.assess_and_deposit(head, &query(target, p, &[arg])?)?;
         assert!(receipt.horizon_complete);
         assert_eq!(receipt.result, expected, "{predicate}");
         assert_eq!(receipt.argument_evidence[0].result, expected);

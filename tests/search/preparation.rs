@@ -5,13 +5,7 @@ fn preparation_reuses_objects_across_snapshots_and_keeps_queries_read_only() -> 
     use naome_protocol::search::SearchInput;
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let first_id = claim(
-        &archive,
-        "Vibration",
-        "Vibration correction",
-        public,
-        Format::A,
-    )?;
+    let first_id = claim(&archive, "Vibration", "Vibration correction", public)?;
     let first = archive.snapshot("first", BTreeSet::new())?;
     let second = archive.snapshot("same contents", [first.id()?].into())?;
     let mut model = TestEmbedder {
@@ -56,7 +50,7 @@ fn preparation_reuses_objects_across_snapshots_and_keeps_queries_read_only() -> 
     );
 
     let acl = archive.blob(br#"{"purposes":["read"],"version":1}"#, public)?;
-    let protected = claim(&archive, "other", "Vibration", acl, Format::B)?;
+    let protected = claim(&archive, "other", "Vibration", acl)?;
     let full = archive.snapshot("with policy", [second.id()?].into())?;
     archive.prepare_search(&full, 100, Some(&mut model))?;
     let restricted = archive.seal_members(
@@ -79,13 +73,7 @@ fn partial_text_import_resumes_and_withdrawal_purges_dependent_postings() -> Res
     let origin = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let text = "獨特校準資料。測定結果の再評価。";
-    let descriptor = origin.capture(
-        text.as_bytes(),
-        "text/plain; charset=utf-8",
-        7,
-        public,
-        Format::B,
-    )?;
+    let descriptor = origin.capture(text.as_bytes(), "text/plain; charset=utf-8", 7, public)?;
     let snapshot = origin.snapshot("origin", BTreeSet::new())?;
     let document = origin.read(&snapshot, descriptor, "read")?;
     let chunk = document.inputs[1].target;
@@ -154,7 +142,6 @@ fn withdrawal_during_embedding_cannot_restore_derived_payload() -> Result<()> {
         "text/plain",
         1024,
         public,
-        Format::A,
     )?;
     let snapshot = archive.snapshot("indexed", BTreeSet::new())?;
     let chunk = archive.read(&snapshot, descriptor, "read")?.inputs[0].target;
@@ -219,7 +206,6 @@ fn withdrawing_a_large_text_chunk_discards_its_prepared_passages() -> Result<()>
         "text/plain",
         bytes.len(),
         Id::blob(PUBLIC),
-        Format::B,
     )?;
     let snapshot = archive.snapshot("long reading", BTreeSet::new())?;
     let preparation = archive.prepare_search(&snapshot, 8, None)?;
@@ -238,13 +224,7 @@ fn withdrawing_a_large_text_chunk_discards_its_prepared_passages() -> Result<()>
         }
     );
     assert!(archive.prepare_search(&snapshot, 100, None)?.index_complete);
-    claim(
-        &archive,
-        "child",
-        "independent control",
-        Id::blob(PUBLIC),
-        Format::A,
-    )?;
+    claim(&archive, "child", "independent control", Id::blob(PUBLIC))?;
     let next = archive.snapshot("long reading", [snapshot.id()?].into())?;
     assert!(archive.prepare_search(&next, 100, None)?.index_complete);
     let chunk = archive.read(&snapshot, descriptor, "read")?.inputs[0].target;
@@ -264,10 +244,10 @@ fn child_search_views_share_parent_entries_across_parent_rebuilds() -> Result<()
     let file = dir.path().join("search.sqlite");
     let a = Archive::open(&file)?;
     let public = Id::blob(PUBLIC);
-    let base = claim(&a, "base", "common predecessor", public, Format::A)?;
+    let base = claim(&a, "base", "common predecessor", public)?;
     let root = a.snapshot("lab", Default::default())?;
     a.prepare_search(&root, 100, None)?;
-    let left = claim(&a, "child", "first child", public, Format::A)?;
+    let left = claim(&a, "child", "first child", public)?;
     let child = a.snapshot("lab", [root.id()?].into())?;
     a.prepare_search(&child, 100, None)?;
     let sql = rusqlite::Connection::open(file)?;
@@ -311,8 +291,8 @@ fn positional_invalidation_respects_visibility_across_heads() -> Result<()> {
     let path = dir.path().join("views.sqlite");
     let a = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
-    let left = claim(&a, "left", "left specimen", public, Format::A)?;
-    let right = claim(&a, "right", "right specimen", public, Format::A)?;
+    let left = claim(&a, "left", "left specimen", public)?;
+    let right = claim(&a, "right", "right specimen", public)?;
     let head = |name, roots| a.selected_snapshot(name, BTreeSet::new(), roots);
     let first = head("left", [left].into())?;
     let second = head("right", [right].into())?;
@@ -382,11 +362,9 @@ fn withdrawals_between_embedding_batches_exclude_later_passages() -> Result<()> 
             &format!("independent observation {n}"),
             "prepare before the later format",
             public,
-            Format::A,
         )?;
     }
-    let descriptor =
-        archive.capture(WITHDRAWN.as_bytes(), "text/plain", 1024, public, Format::B)?;
+    let descriptor = archive.capture(WITHDRAWN.as_bytes(), "text/plain", 1024, public)?;
     let snapshot = archive.snapshot("withdraw while preparing", BTreeSet::new())?;
     let chunk = archive.read(&snapshot, descriptor, "read")?.one("chunk")?;
     archive.prepare_search(&snapshot, 256, None)?;

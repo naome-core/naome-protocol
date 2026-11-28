@@ -3,7 +3,7 @@ mod exchange;
 mod extents;
 mod inventory;
 mod point;
-mod upgrade;
+
 pub use inventory::Manifest;
 pub mod custody;
 mod search_index;
@@ -16,16 +16,14 @@ pub use exchange::{
 #[cfg(feature = "cli")]
 pub(crate) use search_index::IndexPreparation;
 pub use snapshot::Snapshot;
-pub(crate) use snapshot::{
-    InventoryBudgetExceeded, InventoryReadBudget, InventoryReader, ManifestEncoding,
-};
+pub(crate) use snapshot::{InventoryBudgetExceeded, InventoryReadBudget, InventoryReader};
 
 use crate::profile::TrainingAccess;
 use crate::{
     profile::{
         Document, Kind, MEASUREMENT_PROFILE, PROFILE, PUBLIC, READ_ONLY, allows, supported_profile,
     },
-    wire::{Format, Id, MAX_BYTES, Record},
+    wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -52,6 +50,10 @@ pub struct Page {
     pub ranking: &'static str,
     pub source: String,
 }
+// SQLite identifies the file owner separately from its schema revision.
+const APPLICATION_ID: u32 = u32::from_be_bytes(*b"NAOM");
+const ARCHIVE_LAYOUT: u32 = 1;
+
 pub struct Archive {
     pub(crate) db: Connection,
 }
@@ -88,25 +90,18 @@ impl Archive {
         }
         Self::init(Connection::open(path)?)
     }
-    /// Open an existing, current archive without initialization or migration.
+    /// Open an existing archive in the current layout.
     pub fn open_for_read(path: impl AsRef<Path>) -> Result<Self> {
-        let reader = Self::custody_reader(path)?;
-        let has_layout: bool = reader.db.query_row(
-            "SELECT count(*)=2 FROM sqlite_schema
-             WHERE type='table' AND name IN ('archive_layout','archive_member_access')",
-            [],
-            |row| row.get(0),
-        )?;
+        Self::custody_reader(path)
+    }
+    fn check_layout(db: &Connection) -> Result<()> {
+        let owner: u32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
+        let revision: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
-            has_layout
-                && reader.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM archive_layout)",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )?,
-            "archive needs initialization or upgrade; use nao init or nao migrate-archive"
+            owner == APPLICATION_ID && revision == ARCHIVE_LAYOUT,
+            "unsupported archive layout"
         );
-        Ok(reader)
+        Ok(())
     }
     pub fn memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
@@ -119,7 +114,23 @@ impl Archive {
             &archive.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, data BLOB, access TEXT NOT NULL);
+        let populated: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
+                row.get(0)
+            })?;
+        if populated {
+            Self::check_layout(&tx)?;
+            tx.commit()?;
+            return Ok(archive);
+        }
+        let unclaimed: bool = tx.query_row(
+            "SELECT application_id=0 AND user_version=0 FROM pragma_application_id,pragma_user_version",
+            [], |row| row.get(0))?;
+        ensure!(unclaimed, "unsupported archive layout");
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", ARCHIVE_LAYOUT)?;
+        tx.execute_batch("
+        CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, data BLOB, access TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS heads(id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS rep_imported_heads(head TEXT PRIMARY KEY REFERENCES heads(id));
         CREATE TABLE IF NOT EXISTS rep_search_selection(singleton INTEGER PRIMARY KEY CHECK(singleton=1), head TEXT NOT NULL);
@@ -130,12 +141,9 @@ impl Archive {
         CREATE TABLE IF NOT EXISTS revocations(authority TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, request BLOB NOT NULL, state TEXT NOT NULL, witness TEXT);")?;
         archive.init_custody()?;
-        extents::upgrade(&archive.db)?;
-        point::upgrade(&archive.db)?;
         for bytes in [PUBLIC, READ_ONLY, PROFILE] {
             archive.blob(bytes, Id::blob(PUBLIC))?;
         }
-        archive.upgrade_catalog()?;
         tx.commit()?;
         Ok(archive)
     }
@@ -160,16 +168,16 @@ impl Archive {
         let id = Id::blob(bytes);
         Ok((id, insert(&self.db, id, bytes, access)?))
     }
-    pub fn document(&self, d: &Document, f: Format, access: Id) -> Result<Id> {
+    pub fn document(&self, d: &Document, access: Id) -> Result<Id> {
         let record = d.encode(access)?;
         if record.profile == Id::blob(MEASUREMENT_PROFILE) && self.raw(record.profile)?.is_none() {
             self.blob(MEASUREMENT_PROFILE, Id::blob(PUBLIC))?;
         }
-        self.record(&record, f)
+        self.record(&record)
     }
-    pub fn record(&self, r: &Record, f: Format) -> Result<Id> {
-        let b = r.encode(f);
-        let id = Id::record(f, &b);
+    pub fn record(&self, r: &Record) -> Result<Id> {
+        let b = r.encode();
+        let id = Id::record(&b);
         self.deposit(id, &b, r.access)?;
         Ok(id)
     }
@@ -179,7 +187,7 @@ impl Archive {
     }
     pub fn withdraw(&self, id: Id) -> Result<()> {
         ensure!(
-            id.format().is_none()
+            !id.is_record()
                 && ![Id::blob(PUBLIC), Id::blob(READ_ONLY)].contains(&id)
                 && supported_profile(id).is_none(),
             "withdraw a non-bootstrap payload"
@@ -215,24 +223,17 @@ impl Archive {
     }
 
     fn raw_catalog_bytes(&self, id: Id) -> Result<Option<(Vec<u8>, Id)>> {
-        // Project the extent row so read-only handles also work before and across layout upgrades.
         let item: Option<(Vec<u8>, String, Option<i64>)> = self
             .db
             .prepare_cached(
-                "SELECT CASE WHEN r.id IS NULL THEN o.data ELSE substr(p.data,r.start+1,r.length) END,
-                        o.access,e.*
+                "SELECT coalesce(e.inline_data, CASE WHEN r.id IS NULL THEN o.data ELSE substr(p.data,r.start+1,r.length) END),
+                        o.access, CASE WHEN e.inline_data IS NULL THEN e.length END
                  FROM objects o LEFT JOIN custody_records r ON o.id=r.id
                  LEFT JOIN custody_packs p ON p.id=r.pack LEFT JOIN archive_extents e ON e.id=o.id
                  WHERE o.id=? AND o.data IS NOT NULL",
             )?
             .query_row([id.to_string()], |row| {
-                let access = row.get(1)?;
-                if let Ok(column) = row.as_ref().column_index("inline_data")
-                    && let Some(bytes) = row.get(column)?
-                {
-                    return Ok((bytes, access, None));
-                }
-                Ok((row.get(0)?, access, row.get("length")?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .optional()?;
         item.map(|(b, a, length)| {
@@ -317,7 +318,7 @@ impl Archive {
     pub(crate) fn check_access(&self, acl: Id, allows: impl FnOnce(&[u8]) -> bool) -> Result<()> {
         let (policy, parent) = self.raw(acl)?.context("unavailable access policy")?;
         ensure!(
-            acl.format().is_none() && parent == Id::blob(PUBLIC) && allows(&policy),
+            !acl.is_record() && parent == Id::blob(PUBLIC) && allows(&policy),
             "use withheld"
         );
         Ok(())
@@ -345,17 +346,16 @@ impl Archive {
         id: Id,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
-        let format = id.format().context("expected record")?;
+        ensure!(id.is_record(), "expected record");
         let bytes = resolve(id)?;
-        Self::decode_document(format, &bytes, resolve)
+        Self::decode_document(&bytes, resolve)
     }
 
     fn decode_document(
-        format: Format,
         bytes: &[u8],
         resolve_profile: impl FnOnce(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
-        let r = Record::decode(bytes, format)?;
+        let r = Record::decode(bytes)?;
         let profile = supported_profile(r.profile).context("unsupported profile")?;
         ensure!(
             resolve_profile(r.profile)? == profile,
@@ -415,10 +415,10 @@ impl Archive {
             examined += 1;
             let next = (|| -> Result<Vec<Id>> {
                 let bytes = resolve(id)?;
-                let Some(f) = id.format() else {
+                if !id.is_record() {
                     return Ok(vec![]);
-                };
-                let r = Record::decode(&bytes, f)?;
+                }
+                let r = Record::decode(&bytes)?;
                 Ok(if Some(id) == value_only {
                     vec![r.profile, r.access]
                 } else {
@@ -484,7 +484,7 @@ impl Archive {
                     id,
                     budget,
                     || {
-                        let format = id.format().context("expected record")?;
+                        ensure!(id.is_record(), "expected record");
                         let (bytes, _) = self.resolve_inventory_member(
                             &manifest,
                             id,
@@ -492,7 +492,7 @@ impl Archive {
                             purpose == "read",
                             &mut tree,
                         )?;
-                        Self::decode_document(format, &bytes, |profile| {
+                        Self::decode_document(&bytes, |profile| {
                             Ok(self
                                 .resolve_member_in(
                                     &manifest,
@@ -541,7 +541,7 @@ impl Page {
         }
         self.examined += 1;
         self.after = Some(id);
-        if id.format().is_some() {
+        if id.is_record() {
             match read() {
                 Ok(d)
                     if kind.is_none_or(|k| k == d.kind)
@@ -566,7 +566,7 @@ impl Page {
 
 fn check_object_bounds(bytes: &[u8], access: Id) -> Result<()> {
     ensure!(
-        bytes.len() <= MAX_BYTES && access.format().is_none(),
+        bytes.len() <= MAX_BYTES && !access.is_record(),
         "invalid size or access reference"
     );
     Ok(())
@@ -574,8 +574,8 @@ fn check_object_bounds(bytes: &[u8], access: Id) -> Result<()> {
 fn validate(id: Id, b: &[u8], access: Id) -> Result<Option<Record>> {
     check_object_bounds(b, access)?;
     id.verify(b)?;
-    if let Some(f) = id.format() {
-        let record = Record::decode(b, f)?;
+    if id.is_record() {
+        let record = Record::decode(b)?;
         ensure!(record.access == access, "access mismatch");
         return Ok(Some(record));
     }
@@ -608,7 +608,7 @@ fn insert(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectAvailab
 }
 
 fn insert_bytes(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectAvailability> {
-    if id.format().is_some()
+    if id.is_record()
         && db
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM custody_records WHERE id=? AND access=?)")?
             .query_row(params![id.to_string(), access.to_string()], |r| {
@@ -617,7 +617,7 @@ fn insert_bytes(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectA
     {
         return Ok(ObjectAvailability::Available);
     }
-    if id.format().is_none() && b.len() > custody::BLOCK {
+    if !id.is_record() && b.len() > custody::BLOCK {
         return extents::put(db, id, b, access);
     }
     let key = id.to_string();

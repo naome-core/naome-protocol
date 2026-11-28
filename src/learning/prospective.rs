@@ -15,7 +15,6 @@ pub(super) fn witnesses(
         store,
         before,
         request,
-        aliases,
         trust,
         historical,
         access,
@@ -42,14 +41,14 @@ pub(super) fn witnesses(
             witness.kind == Kind::Occurrence
                 && witness.subject == receipt.subject
                 && witness.scope == receipt.scope
-                && aliases.equivalent(witness.one("plan")?, plan)
+                && witness.one("plan")? == plan
                 && witness.one("feature-cutoff")? == request.feature_cutoff
                 && witness.field::<bool>("concealed")?
                 && witness.field::<u64>("sealed")? < witness.field::<u64>("released")?,
             "missing controlled pre-outcome cutoff"
         );
         let signature = trust
-            .signatures(aliases, witness_id, &witness.scope, "release")
+            .signatures(witness_id, &witness.scope, "release")
             .into_iter()
             .find(|id| store.resolve_for_training(historical, *id, access).is_ok())
             .context("no admitted release signature at the receipt horizon")?;
@@ -63,14 +62,14 @@ pub(super) fn witnesses(
                 continue;
             }
             ensure!(
-                !aliases.intersects(outcome, &before.objects),
+                !before.objects.contains(&outcome),
                 "outcome evidence visible at the feature cutoff"
             );
             ensure!(
                 historical.objects.contains(&outcome),
                 "declared outcome evidence unavailable at the receipt horizon"
             );
-            if outcome.format().is_some() {
+            if outcome.is_record() {
                 let evidence = store.read_for_training(historical, outcome, access)?;
                 outcomes.extend(evidence.outcome_inputs());
             }

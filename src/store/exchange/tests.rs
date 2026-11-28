@@ -38,10 +38,11 @@ fn packet_hex_matches_the_standard_decoder_and_reuses_the_output() {
 }
 
 #[test]
-fn bundle_membership_is_exact_and_independent_of_packet_order() -> Result<()> {
+fn bundle_membership_requires_exact_ordered_packets() -> Result<()> {
     let mut bundle = Bundle::read(&include_bytes!("../../../spec/examples/exchange.json")[..])?;
     bundle.packets.reverse();
-    bundle.verify_inventory()?;
+    assert!(bundle.verify_inventory().is_err());
+    bundle.packets.reverse();
     let omitted = bundle.packets.pop().unwrap();
     bundle.omitted.insert(omitted.id);
     bundle.verify_inventory()?;
@@ -153,16 +154,16 @@ fn acknowledged_ranges_resume_after_reopen_and_retry_without_advancing_twice() -
             .import_pinned_exchange_page(Id::blob(b"other snapshot"), &first)
             .is_err()
     );
-    assert!(receiver.import_exchange_page(&first).is_err());
+
     assert!(receiver.import_pinned_exchange_page(head, &next).is_err());
     assert!(receiver.head(head).is_err());
     let initial = receiver.import_pinned_exchange_page(head, &first)?;
     assert_eq!(initial.continuation, first.progress().continuation);
     let status = &Archive::open_for_read(&path)?.exchange_import_status(head)?[0];
-    assert!(status.verified);
+
     assert_eq!(status.cursor, initial.continuation);
     assert_eq!(status.examined, 6);
-    assert_eq!(status.supplied, Some(initial.packets as u64));
+    assert_eq!(status.supplied, initial.packets as u64);
     assert!(!status.complete);
     assert!(
         readings
@@ -191,8 +192,8 @@ fn acknowledged_ranges_resume_after_reopen_and_retry_without_advancing_twice() -
     let status = &receiver.exchange_import_status(head)?[0];
     assert!(status.complete);
     assert_eq!(status.examined, snapshot.objects.len() as u64);
-    assert_eq!(status.supplied, Some(status.examined - 1));
-    assert_eq!(status.omitted, Some(1));
+    assert_eq!(status.supplied, status.examined - 1);
+    assert_eq!(status.omitted, 1);
     assert!(receiver.backlink_index(head)?.unwrap().complete);
     assert_eq!(receiver.head(head)?.objects, snapshot.objects);
     assert!(receiver.resolve_head(head, readings[1], "train").is_err());
@@ -222,7 +223,7 @@ fn verified_exchange_with_an_omitted_record_keeps_backlink_coverage_open() -> Re
     use crate::{
         profile::{Document, Kind, PUBLIC, link},
         store::Archive,
-        wire::{Format, Id},
+        wire::Id,
     };
     use serde_json::json;
 
@@ -230,7 +231,6 @@ fn verified_exchange_with_an_omitted_record_keeps_backlink_coverage_open() -> Re
     let public = Id::blob(PUBLIC);
     let question = sender.document(
         &Document::new(Kind::Question, "example", "scope", json!({}), vec![])?,
-        Format::A,
         public,
     )?;
     let plan = sender.document(
@@ -241,7 +241,6 @@ fn verified_exchange_with_an_omitted_record_keeps_backlink_coverage_open() -> Re
             json!({}),
             vec![link("question", question)],
         )?,
-        Format::A,
         public,
     )?;
     let head = sender.snapshot_id("notebook", Default::default())?;
@@ -261,39 +260,6 @@ fn verified_exchange_with_an_omitted_record_keeps_backlink_coverage_open() -> Re
             .limited_coverage
     );
     assert!(receiver.read_head(head, plan, "read").is_err());
-    Ok(())
-}
-
-#[test]
-fn historical_ranges_require_trusted_compatibility_mode() -> Result<()> {
-    use crate::{profile::PUBLIC, store::Archive, wire::Id};
-    let source = Archive::memory()?;
-    let reading = source.blob(b"historical reading", Id::blob(PUBLIC))?;
-    let snapshot =
-        source.selected_snapshot("historic sender", Default::default(), [reading].into())?;
-    let head = snapshot.id()?;
-    let mut receiver = Archive::memory()?;
-    let first = source.export_legacy_exchange_page(head, None, 1)?;
-    assert!(receiver.import_pinned_exchange_page(head, &first).is_err());
-    let progress = receiver.import_legacy_exchange_page(head, &first)?;
-    assert!(!progress.complete);
-    let next = source.export_legacy_exchange_page(head, progress.continuation, 1)?;
-    assert!(receiver.import_legacy_exchange_page(head, &next)?.complete);
-    let verified = source.export_exchange_page(head, None, 1)?;
-    assert!(
-        !receiver
-            .import_pinned_exchange_page(head, &verified)?
-            .complete
-    );
-    let sessions = receiver.exchange_import_status(head)?;
-    assert_eq!(sessions.len(), 2);
-    assert!(sessions[0].verified && !sessions[0].complete);
-    assert!(!sessions[1].verified && sessions[1].complete);
-    assert_eq!(sessions[1].supplied, Some(snapshot.objects.len() as u64));
-    assert_eq!(
-        receiver.resolve_head(head, reading, "read")?,
-        b"historical reading"
-    );
     Ok(())
 }
 
@@ -358,7 +324,7 @@ fn disclosed_historical_inventory_is_reachable_in_each_read_exchange() -> Result
             receiver.resolve_head(head, horizon, "read")?,
             historical.bytes()?
         );
-        let (members, _) = historical.manifest()?.read(&receiver.db)?;
+        let (members, _) = historical.manifest().read(&receiver.db)?;
         assert_eq!(members, historical.objects);
     }
     Ok(())
@@ -444,7 +410,7 @@ fn pending_imports_share_bytes_and_respect_intervening_admission_and_withdrawal(
         );
         assert!(receiver.resolve_head(head, payload, "read").is_err());
         let status = &receiver.exchange_import_status(head)?[0];
-        assert_eq!(status.supplied, Some(status.examined));
+        assert_eq!(status.supplied, status.examined);
     }
     let retained: bool = receiver.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM archive_extents WHERE id=?1)
@@ -454,23 +420,12 @@ fn pending_imports_share_bytes_and_respect_intervening_admission_and_withdrawal(
     )?;
     assert!(!retained);
 
-    for verified in [true, false] {
+    {
         let mut conflicted = Archive::memory()?;
         let head = heads[0];
-        let export = |after| {
-            if verified {
-                source.export_exchange_page(head, after, limit)
-            } else {
-                source.export_legacy_exchange_page(head, after, limit)
-            }
-        };
-        let import = |archive: &mut Archive, page: &_| {
-            if verified {
-                archive.import_pinned_exchange_page(head, page)
-            } else {
-                archive.import_legacy_exchange_page(head, page)
-            }
-        };
+        let export = |after| source.export_exchange_page(head, after, limit);
+        let import =
+            |archive: &mut Archive, page: &_| archive.import_pinned_exchange_page(head, page);
         let initial = export(None)?;
         let pending = import(&mut conflicted, &initial)?;
         conflicted.blob(bytes, Id::blob(READ_ONLY))?;
@@ -478,8 +433,8 @@ fn pending_imports_share_bytes_and_respect_intervening_admission_and_withdrawal(
         assert!(import(&mut conflicted, &last)?.complete);
         assert!(import(&mut conflicted, &initial)?.complete);
         let status = &conflicted.exchange_import_status(head)?[0];
-        assert_eq!(status.omitted, Some(1));
-        assert_eq!(status.supplied, Some(status.examined - 1));
+        assert_eq!(status.omitted, 1);
+        assert_eq!(status.supplied, status.examined - 1);
         assert!(conflicted.resolve_head(head, payload, "read").is_err());
         assert_eq!(conflicted.resolve_local(payload)?, *bytes);
         for &other in payloads.keys().filter(|&&id| id != payload) {
@@ -489,133 +444,6 @@ fn pending_imports_share_bytes_and_respect_intervening_admission_and_withdrawal(
             );
         }
     }
-    Ok(())
-}
-
-#[test]
-fn a_pending_import_resumes_from_the_previous_blob_staging_layout() -> Result<()> {
-    use crate::{
-        profile::{Document, Kind, PUBLIC},
-        store::Archive,
-        wire::{Format, Id},
-    };
-    let source = Archive::memory()?;
-    for n in 0..12 {
-        source.document(
-            &Document::new(
-                Kind::Question,
-                "historical staging",
-                "migration",
-                serde_json::json!({"statement":format!("Question {n}")}),
-                vec![],
-            )?,
-            Format::A,
-            Id::blob(PUBLIC),
-        )?;
-    }
-    let snapshot = source.snapshot("archive migration", Default::default())?;
-    let head = snapshot.id()?;
-    let completed = Id::blob(b"old completed head");
-    let page = source.export_exchange_page(head, None, 8)?;
-    let json = serde_json::to_value(&page)?;
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("previous.sqlite");
-    let mut receiver = Archive::open(&path)?;
-    let initial = receiver.import_pinned_exchange_page(head, &page)?;
-    assert!(!initial.complete);
-
-    // Recreate the exact prior checkpoint layout from the accepted page.
-    receiver.db.execute_batch(
-        "ALTER TABLE archive_exchange_sessions DROP COLUMN supplied;
-         CREATE TABLE archive_exchange_packets(
-            head TEXT NOT NULL, verified INTEGER NOT NULL, id TEXT NOT NULL, access TEXT NOT NULL,
-            data BLOB NOT NULL, PRIMARY KEY(head,verified,id)
-         ) WITHOUT ROWID;
-         DROP TABLE archive_exchange_staged;
-         DELETE FROM archive_extent_blocks;
-         DELETE FROM archive_extents;
-         ALTER TABLE archive_extents DROP COLUMN inline_data;",
-    )?;
-    receiver.db.execute(
-        "INSERT INTO archive_exchange_sessions(head,verified,cursor,seen,complete)
-         VALUES(?,1,NULL,1,1)",
-        [completed.to_string()],
-    )?;
-    for packet in json["packets"].as_array().unwrap() {
-        receiver.db.execute(
-            "INSERT INTO archive_exchange_packets VALUES(?,1,?,?,?)",
-            rusqlite::params![
-                head.to_string(),
-                packet["id"].as_str().unwrap(),
-                packet["access"].as_str().unwrap(),
-                hex::decode(packet["hex"].as_str().unwrap())?,
-            ],
-        )?;
-    }
-    drop(receiver);
-
-    let reader = Archive::open_for_read(&path)?;
-    let before = reader.exchange_import_status(head)?;
-    assert_eq!(before[0].supplied, Some(initial.packets as u64));
-    assert_eq!(reader.exchange_import_status(completed)?[0].supplied, None);
-    drop(reader);
-
-    let mut receiver = Archive::open(&path)?;
-    assert_eq!(receiver.exchange_import_status(head)?, before);
-    assert_eq!(receiver.exchange_import_status(completed)?[0].omitted, None);
-    assert!(receiver.head(head).is_err());
-    let last = source.export_exchange_page(head, initial.continuation, 64)?;
-    assert!(receiver.import_pinned_exchange_page(head, &last)?.complete);
-    assert_eq!(receiver.head(head)?.objects, snapshot.objects);
-    for id in snapshot
-        .objects
-        .iter()
-        .copied()
-        .filter(|id| id.format().is_some())
-    {
-        assert_eq!(
-            receiver.resolve_head(head, id, "read")?,
-            source.resolve_head(head, id, "read")?
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn a_read_handle_keeps_resolving_payloads_across_the_extent_upgrade() -> Result<()> {
-    use crate::{
-        profile::PUBLIC,
-        store::{Archive, custody::BLOCK},
-        wire::Id,
-    };
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("receiver.sqlite");
-    let public = Id::blob(PUBLIC);
-    let receiver = Archive::open(&path)?;
-    let large = vec![0x75; BLOCK + 1];
-    let blocked = receiver.blob(&large, public)?;
-    receiver
-        .db
-        .execute_batch("ALTER TABLE archive_extents DROP COLUMN inline_data;")?;
-    drop(receiver);
-
-    let reader = Archive::open_for_read(&path)?;
-    assert_eq!(reader.resolve_local(blocked)?, large);
-
-    let source = Archive::memory()?;
-    let tiny_bytes = b"short observation";
-    let tiny = source.blob(tiny_bytes, public)?;
-    let empty = source.blob(b"", public)?;
-    let head = source.snapshot_id("inline transfer", Default::default())?;
-    let mut receiver = Archive::open(&path)?;
-    let page = source.export_exchange_page(head, None, 64)?;
-    assert!(receiver.import_pinned_exchange_page(head, &page)?.complete);
-
-    assert_eq!(reader.resolve_head(head, tiny, "read")?, tiny_bytes);
-    assert_eq!(reader.resolve_head(head, empty, "read")?, b"");
-    assert_eq!(reader.resolve_local(blocked)?, large);
-    receiver.withdraw(tiny)?;
-    assert!(reader.resolve_head(head, tiny, "read").is_err());
     Ok(())
 }
 
@@ -638,28 +466,16 @@ fn omitted_blobs_cannot_inherit_a_conflicting_local_acl() -> Result<()> {
     let mut receiver = Archive::memory()?;
     assert_eq!(receiver.blob(bytes, Id::blob(PUBLIC))?, payload);
     let local = receiver.snapshot("local", Default::default())?;
-    let legacy = source.export_legacy_exchange_page(head, None, 64)?;
-    assert!(
-        receiver
-            .import_legacy_exchange_page(head, &legacy)?
-            .complete
-    );
-    receiver.release(head)?;
-    assert_eq!(receiver.released_member(head, payload)?.bytes, bytes);
     let page = source.export_exchange_page(head, None, 64)?;
     assert!(receiver.import_pinned_exchange_page(head, &page)?.complete);
-    assert!(receiver.has_observed_release(head)?);
+    assert!(receiver.release(head).is_err());
     assert!(receiver.releases()?.is_empty());
     assert!(receiver.released_member(head, payload).is_err());
     let scoped = receiver.head(head)?;
     assert!(receiver.resolve_head(head, payload, "train").is_err());
     assert!(receiver.resolve(&scoped, payload, "train").is_err());
     assert!(receiver.readable(&scoped, payload).is_err());
-    let linked = receiver.linked_snapshot(
-        &scoped,
-        historical_id,
-        crate::store::ManifestEncoding::Canonical,
-    )?;
+    let linked = receiver.linked_snapshot(&scoped, historical_id)?;
     assert!(receiver.resolve(&linked, payload, "train").is_err());
     assert_eq!(receiver.resolve(&local, payload, "train")?, bytes);
     Ok(())
@@ -715,15 +531,6 @@ fn point_grant_restores_only_read_access_after_verified_paged_import() -> Result
     assert!(receiver.resolve_head(head, payload, "train").is_err());
     drop(receiver);
 
-    let receiver = Archive::open(&path)?;
-    receiver.db.execute_batch(
-        "INSERT INTO archive_member_access SELECT * FROM archive_point_access;
-         DROP TABLE archive_point_access;",
-    )?;
-    drop(receiver);
-    let historical = Archive::open_for_read(&path)?;
-    assert_eq!(historical.resolve_head(head, payload, "read")?, *bytes);
-    assert!(historical.resolve_head(head, payload, "train").is_err());
     Ok(())
 }
 
@@ -757,7 +564,7 @@ fn point_only_bytes_do_not_become_independently_admitted_until_a_full_packet_arr
     assert!(receiver.resolve(&snapshot, id, "train").is_err());
     assert!(receiver.release(head).is_err());
     assert!(!receiver.has_observed_release(head)?);
-    // A release registered by an older writer still cannot deliver the point-only payload.
+    // A release catalog entry alone cannot grant access to a point-only payload.
     receiver
         .db
         .execute("INSERT INTO releases VALUES(?)", [head.to_string()])?;
@@ -777,17 +584,7 @@ fn point_only_bytes_do_not_become_independently_admitted_until_a_full_packet_arr
             .iter()
             .all(|packet| packet["id"] != serde_json::json!(id))
     );
-    receiver.db.execute_batch(
-        "DROP TRIGGER archive_catalog_append;
-         DROP TABLE archive_point_only;
-         CREATE TRIGGER archive_catalog_append AFTER INSERT ON objects
-         BEGIN INSERT OR IGNORE INTO archive_deposits(id) VALUES(NEW.id); END;",
-    )?;
     drop(receiver);
-    let legacy_reader = Archive::open_for_read(&path)?;
-    assert_eq!(legacy_reader.resolve_head(head, id, "read")?, bytes);
-    assert!(legacy_reader.resolve_head(head, id, "train").is_err());
-    drop(legacy_reader);
     let mut receiver = Archive::open(&path)?;
     assert_eq!(receiver.resolve_head(head, id, "read")?, bytes);
     assert!(receiver.resolve_head(head, id, "train").is_err());
@@ -822,7 +619,7 @@ fn a_completed_page_retry_refreshes_prepared_search_gaps() -> Result<()> {
         profile::PUBLIC,
         search::{SearchInput, SearchOptions},
         store::Archive,
-        wire::{Format, Id},
+        wire::Id,
     };
     let source = Archive::memory()?;
     let mut receiver = Archive::memory()?;
@@ -830,9 +627,8 @@ fn a_completed_page_retry_refreshes_prepared_search_gaps() -> Result<()> {
     let mut records = Vec::new();
     for n in 0..96 {
         let text = format!("retrywitness{n}");
-        let capture = |archive: &Archive| {
-            archive.capture(text.as_bytes(), "text/plain", text.len(), public, Format::A)
-        };
+        let capture =
+            |archive: &Archive| archive.capture(text.as_bytes(), "text/plain", text.len(), public);
         let id = capture(&source)?;
         assert_eq!(capture(&receiver)?, id);
         records.push((id, text));
@@ -919,55 +715,6 @@ fn a_completed_page_retry_refreshes_prepared_search_gaps() -> Result<()> {
 }
 
 #[test]
-fn a_legacy_retry_retains_the_access_of_a_previously_omitted_conflict() -> Result<()> {
-    use crate::{
-        profile::{PUBLIC, READ_ONLY},
-        store::Archive,
-        wire::Id,
-    };
-    let source = Archive::memory()?;
-    let bytes = b"sender read-only, independently public";
-    let id = source.blob(bytes, Id::blob(READ_ONLY))?;
-    let head = source.snapshot_id("legacy sender", Default::default())?;
-    let original = source.export_legacy_exchange_page(head, None, 64)?;
-    source.withdraw(id)?;
-    let omitted = source.export_legacy_exchange_page(head, None, 64)?;
-    let mut receiver = Archive::memory()?;
-    receiver.blob(bytes, Id::blob(PUBLIC))?;
-    assert!(
-        receiver
-            .import_legacy_exchange_page(head, &omitted)?
-            .complete
-    );
-    let checkpoint = receiver.exchange_import_status(head)?;
-    receiver.release(head)?;
-    assert_eq!(receiver.released_member(head, id)?.bytes, bytes);
-    let before = receiver.catalog_state()?;
-    assert_eq!(before.available, 1);
-    assert!(
-        receiver
-            .import_legacy_exchange_page(head, &original)?
-            .complete
-    );
-    assert!(
-        receiver
-            .import_legacy_exchange_page(head, &original)?
-            .complete
-    );
-    assert_eq!(receiver.exchange_import_status(head)?, checkpoint);
-    assert!(receiver.resolve_head(head, id, "train").is_err());
-    assert!(receiver.resolve_head(head, id, "read").is_err());
-    assert_eq!(receiver.resolve_local(id)?, bytes);
-    assert!(receiver.has_observed_release(head)?);
-    assert!(receiver.release_page(None)?.heads.is_empty());
-    assert!(receiver.announcements_after(0)?.is_empty());
-    assert!(receiver.releases()?.is_empty());
-    assert!(receiver.released_member(head, id).is_err());
-    assert_eq!(receiver.catalog_state()?.revision, before.revision + 1);
-    Ok(())
-}
-
-#[test]
 fn conflicting_packet_does_not_advance_either_exchange_mode() -> Result<()> {
     use crate::{
         profile::{PUBLIC, READ_ONLY},
@@ -979,23 +726,12 @@ fn conflicting_packet_does_not_advance_either_exchange_mode() -> Result<()> {
     let key = source.blob(bytes, Id::blob(READ_ONLY))?;
     let cut = source.snapshot("source", Default::default())?;
     let head = cut.id()?;
-    for verified in [true, false] {
+    {
         let mut receiver = Archive::memory()?;
         receiver.blob(bytes, Id::blob(PUBLIC))?;
-        let export = |source: &Archive| {
-            if verified {
-                source.export_exchange_page(head, None, 64)
-            } else {
-                source.export_legacy_exchange_page(head, None, 64)
-            }
-        };
-        let import = |receiver: &mut Archive, page: &_| {
-            if verified {
-                receiver.import_pinned_exchange_page(head, page)
-            } else {
-                receiver.import_legacy_exchange_page(head, page)
-            }
-        };
+        let export = |source: &Archive| source.export_exchange_page(head, None, 64);
+        let import =
+            |receiver: &mut Archive, page: &_| receiver.import_pinned_exchange_page(head, page);
         let page = export(&source)?;
         assert!(import(&mut receiver, &page).is_err());
         assert!(receiver.exchange_import_status(head)?.is_empty());

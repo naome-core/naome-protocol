@@ -124,6 +124,7 @@ impl Archive {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
+        Self::check_layout(&db)?;
         Ok(Self { db })
     }
     pub(super) fn init_custody(&self) -> Result<()> {
@@ -185,13 +186,6 @@ impl Archive {
         bootstrap_members: bool,
     ) -> Result<Admission> {
         self.admit_custody_head(source, parent, items, origins, bootstrap_members, true)
-    }
-
-    /// A historical ancestry group is addressable by its head but has no live branch.
-    pub(super) fn seal_ancestry_group(&self, source: &str, origins: &BTreeSet<Id>) -> Result<Id> {
-        Ok(self
-            .admit_custody_head(source, None, &[], origins, false, false)?
-            .head)
     }
 
     fn admit_custody_head(
@@ -288,7 +282,7 @@ impl Archive {
             let record = validate(id, &item.bytes, access)?;
             if let Some(ref slot) = slot {
                 ensure!(
-                    id.format().is_none() && !item.bytes.is_empty() && item.bytes.len() <= BLOCK,
+                    !id.is_record() && !item.bytes.is_empty() && item.bytes.len() <= BLOCK,
                     "invalid raw block"
                 );
                 references.insert(slot.stream);

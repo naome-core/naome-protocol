@@ -7,7 +7,7 @@ use naome_protocol::{
     learning::{Example, LabelStanding, TrainingRequest},
     profile::{Kind, Link, PUBLIC, link},
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde_json::{Value, json};
 
@@ -17,20 +17,11 @@ const ISSUER: u8 = 9;
 
 struct Study<'a> {
     archive: &'a Archive,
-    format: Format,
 }
 
 impl Study<'_> {
     fn record(&self, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
-        put(
-            self.archive,
-            self.format,
-            kind,
-            SUBJECT,
-            SCOPE,
-            fields,
-            links,
-        )
+        put(self.archive, kind, SUBJECT, SCOPE, fields, links)
     }
 
     fn use_source(&self, version: Id, scope: &Value) -> Link {
@@ -61,21 +52,13 @@ impl Study<'_> {
             json!({"method":"recorded-difference","origin":"synthetic"}),
             premises,
         )?;
-        sign(
-            self.archive,
-            self.format,
-            argument,
-            SCOPE,
-            "data-origin",
-            ISSUER,
-        )?;
+        sign(self.archive, argument, SCOPE, "data-origin", ISSUER)?;
         Ok(Query {
             target: claim,
             arguments: vec![argument],
             policy,
             budget: 1_000,
             byte_limit: 1_048_576,
-            mappings: vec![],
             previous_receipts: vec![],
             required_notices: vec![],
             current_at: None,
@@ -88,14 +71,7 @@ impl Study<'_> {
             json!({"action":"correct-input","reason":"checked input revision","coverage":scope}),
             vec![link("source-version", version), link("evidence", evidence)],
         )?;
-        let signature = sign(
-            self.archive,
-            self.format,
-            notice,
-            SCOPE,
-            "input-correction",
-            seed,
-        )?;
+        let signature = sign(self.archive, notice, SCOPE, "input-correction", seed)?;
         Ok((notice, signature))
     }
 }
@@ -123,25 +99,14 @@ fn profiles_share_correction_gates_and_preserve_historical_replay() -> Result<()
             ticks(20, 30, "unrelated-clock"),
         ),
     ] {
-        for format in [Format::A, Format::B] {
-            run_profile(format, &changed, &affected, &outside, &unknown)?;
-        }
+        run_profile(&changed, &affected, &outside, &unknown)?;
     }
     Ok(())
 }
 
-fn run_profile(
-    format: Format,
-    changed: &Value,
-    affected: &Value,
-    outside: &Value,
-    unknown: &Value,
-) -> Result<()> {
+fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Value) -> Result<()> {
     let archive = Archive::memory()?;
-    let study = Study {
-        archive: &archive,
-        format,
-    };
+    let study = Study { archive: &archive };
     let public = Id::blob(PUBLIC);
     let old = archive.blob(b"immutable original series", public)?;
     let new = archive.blob(b"immutable revised series", public)?;
@@ -154,7 +119,6 @@ fn run_profile(
     let key = hex::encode(fixture_key(ISSUER).verifying_key().to_bytes());
     let policy = put(
         &archive,
-        format,
         Kind::Policy,
         SUBJECT,
         "research-policy-1",
@@ -175,15 +139,9 @@ fn run_profile(
     let original_id = original.id()?;
     let original_receipt = assess(&archive, &original, &affected_query)?;
     assert_eq!(original_receipt.result, Some(Standing::Supported));
-    let historical = deposit_receipt(
-        &archive,
-        &original,
-        &affected_query,
-        &original_receipt,
-        format,
-    )?;
+    let historical = deposit_receipt(&archive, &original, &affected_query, &original_receipt)?;
     let before = archive.snapshot("original receipt", [original_id].into())?;
-    let label = archive.label(&before, historical, "synthetic", None, None, format)?;
+    let label = archive.label(&before, historical, "synthetic", None, None)?;
     let derived = study.record(
         Kind::Derivation,
         json!({"operation":"downstream review"}),
@@ -203,7 +161,7 @@ fn run_profile(
         assert!(!result.applicable_notices.contains(&notice));
         assert_eq!(
             archive
-                .impact_with_policy(&untrusted, notice, &[], 1000, Some(policy))?
+                .impact_with_policy(&untrusted, notice, 1000, Some(policy))?
                 .correction_authority,
             None
         );
@@ -240,9 +198,9 @@ fn run_profile(
         .collect(),
     )?;
     assert!(!amended_head.objects.contains(&missing));
-    let impact = archive.impact_with_policy(&amended_head, admitted, &[], 1000, Some(policy))?;
+    let impact = archive.impact_with_policy(&amended_head, admitted, 1000, Some(policy))?;
     assert_eq!(
-        archive.impact_head(amended_head.id()?, admitted, &[], 1000, Some(policy), false)?,
+        archive.impact_head(amended_head.id()?, admitted, 1000, Some(policy), false)?,
         serde_json::to_value(&impact)?
     );
     assert!(impact.frontier.is_empty());
@@ -289,7 +247,7 @@ fn run_profile(
         serde_json::to_value(&original_receipt)?
     );
     assert_eq!(
-        deposit_receipt(&archive, &exact_old, &affected_query, &replayed, format)?,
+        deposit_receipt(&archive, &exact_old, &affected_query, &replayed)?,
         historical
     );
     let mut training = TrainingRequest {
@@ -298,7 +256,6 @@ fn run_profile(
         policy,
         standing: LabelStanding::Current,
         forecast_plan: None,
-        mappings: vec![],
         project: None,
         examples: vec![Example {
             features: vec![procedure],
@@ -308,13 +265,10 @@ fn run_profile(
         independent_roles: Default::default(),
         binary: true,
     };
-    let current = archive.training_manifest(&training, format)?;
+    let current = archive.training_manifest(&training)?;
     assert!(current.withheld[&label].contains("reassessment"));
     training.standing = LabelStanding::Historical;
-    assert_eq!(
-        archive.training_manifest(&training, format)?.included,
-        [label]
-    );
+    assert_eq!(archive.training_manifest(&training)?.included, [label]);
 
     let revised = study.query(
         claim,
@@ -339,17 +293,14 @@ fn run_profile(
             .iter()
             .all(|id| revised_receipt.dependencies.contains(id))
     );
-    let revised_id = deposit_receipt(&archive, &revised_head, &revised, &revised_receipt, format)?;
+    let revised_id = deposit_receipt(&archive, &revised_head, &revised, &revised_receipt)?;
     assert_ne!(revised_id, historical);
     Ok(())
 }
 
 fn unrelated_raw_reading_setup() -> Result<(Archive, Query, Id, Id, Id, Value)> {
     let archive = Archive::memory()?;
-    let study = Study {
-        archive: &archive,
-        format: Format::B,
-    };
+    let study = Study { archive: &archive };
     let public = Id::blob(PUBLIC);
     let old = archive.blob(b"original version of source A", public)?;
     let unrelated = archive.blob(b"unrelated provenance blob for raw reading B", public)?;
@@ -357,7 +308,6 @@ fn unrelated_raw_reading_setup() -> Result<(Archive, Query, Id, Id, Id, Value)> 
     let key = hex::encode(fixture_key(ISSUER).verifying_key().to_bytes());
     let policy = put(
         &archive,
-        Format::B,
         Kind::Policy,
         SUBJECT,
         "research-policy-1",
@@ -377,10 +327,7 @@ fn unrelated_raw_reading_setup() -> Result<(Archive, Query, Id, Id, Id, Value)> 
 #[test]
 fn malformed_authorized_notice_cannot_block_unrelated_assessment() -> Result<()> {
     let (archive, query, old, unrelated, evidence, coverage) = unrelated_raw_reading_setup()?;
-    let study = Study {
-        archive: &archive,
-        format: Format::B,
-    };
+    let study = Study { archive: &archive };
     let dependent = study.query(
         query.target,
         query.policy,
@@ -404,19 +351,12 @@ fn malformed_authorized_notice_cannot_block_unrelated_assessment() -> Result<()>
             link("calibration", unrelated),
         ],
     )?;
-    sign(
-        &archive,
-        Format::B,
-        notice,
-        SCOPE,
-        "input-correction",
-        ISSUER,
-    )?;
+    sign(&archive, notice, SCOPE, "input-correction", ISSUER)?;
     let after = archive.snapshot("after malformed correction", [before.id()?].into())?;
     let result = assess(&archive, &after, &query)?;
     assert_eq!(result.result, Some(Standing::Supported));
     assert!(result.horizon_complete && result.frontier.is_empty());
-    let impact = archive.impact_with_policy(&after, notice, &[], 1000, Some(query.policy))?;
+    let impact = archive.impact_with_policy(&after, notice, 1000, Some(query.policy))?;
     assert!(impact.by_kind.is_empty());
     assert_eq!(
         impact.needs_reassessment["argument"],
@@ -435,10 +375,7 @@ fn malformed_authorized_notice_cannot_block_unrelated_assessment() -> Result<()>
 #[test]
 fn unrelated_valid_notice_does_not_require_raw_provenance() -> Result<()> {
     let (archive, query, old, unrelated, evidence, coverage) = unrelated_raw_reading_setup()?;
-    let study = Study {
-        archive: &archive,
-        format: Format::B,
-    };
+    let study = Study { archive: &archive };
     archive.withdraw(unrelated)?;
     let before = archive.snapshot("after provenance withdrawal", Default::default())?;
     assert_eq!(
@@ -455,10 +392,7 @@ fn unrelated_valid_notice_does_not_require_raw_provenance() -> Result<()> {
 #[test]
 fn missing_provenance_record_keeps_possible_correction_exposure_open() -> Result<()> {
     let (archive, query, old, _, evidence, coverage) = unrelated_raw_reading_setup()?;
-    let study = Study {
-        archive: &archive,
-        format: Format::B,
-    };
+    let study = Study { archive: &archive };
     let derivation = study.record(
         Kind::Derivation,
         json!({"method":"calculated a summary"}),
@@ -500,10 +434,7 @@ fn missing_provenance_record_keeps_possible_correction_exposure_open() -> Result
 #[test]
 fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Result<()> {
     let (archive, mut query, source, _, evidence, coverage) = unrelated_raw_reading_setup()?;
-    let study = Study {
-        archive: &archive,
-        format: Format::B,
-    };
+    let study = Study { archive: &archive };
     let used = json!({"profile":"table-rows-1","selector":{"ranges":[[4,5]]}});
     query = study.query(
         query.target,
@@ -515,18 +446,14 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
     let (notice, signature) = study.notice(source, &coverage, evidence, ISSUER)?;
     query.required_notices.push(notice);
     let original = archive.snapshot("assessment inputs", Default::default())?;
-    query.budget = original
-        .objects
-        .iter()
-        .filter(|id| id.format().is_some())
-        .count();
+    query.budget = original.objects.iter().filter(|id| id.is_record()).count();
 
     let verify = |snapshot, query: &Query| -> Result<()> {
         let receipt = assess(&archive, snapshot, query)?;
         assert_eq!(receipt.result, Some(Standing::Supported));
         assert!(receipt.horizon_complete && receipt.frontier.is_empty());
         let impact =
-            archive.impact_with_policy(snapshot, notice, &[], query.budget, Some(query.policy))?;
+            archive.impact_with_policy(snapshot, notice, query.budget, Some(query.policy))?;
         assert_eq!(impact.correction_authority, Some(signature));
         assert!(impact.frontier.is_empty());
         assert!(impact.outside_scope["argument"].contains(&query.arguments[0]));
@@ -541,7 +468,6 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
         "application/octet-stream",
         2,
         Id::blob(PUBLIC),
-        Format::B,
     )?;
     let larger = archive.snapshot("with separate dataset", [original.id()?].into())?;
     query.budget += 1; // The payload descriptor is itself a record.
@@ -552,9 +478,9 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
     assert_eq!(limited.result, Some(Standing::Unresolved));
     assert!(!limited.horizon_complete);
     assert_eq!(limited.frontier.len(), 1);
-    assert!(limited.frontier.iter().all(|id| id.format().is_some()));
+    assert!(limited.frontier.iter().all(|id| id.is_record()));
     let next = *limited.frontier.first().unwrap();
-    let compact = archive.impact_compact(&larger, notice, &[], query.budget, Some(query.policy))?;
+    let compact = archive.impact_compact(&larger, notice, query.budget, Some(query.policy))?;
     assert_eq!(compact["snapshot"], json!(larger.id()?));
     assert_eq!(compact["unscanned"]["next"], json!(next));
     assert!(compact.get("outside_scope").is_none());
@@ -569,17 +495,14 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
     assert_eq!(rest["unsearched"], json!([]));
     assert!(rest["unscanned"].is_null());
     let graph = archive.argument_graph(&larger, query.target, "read", query.budget, 48)?;
-    assert_eq!(graph["unsearched"], json!([next]));
+    assert_eq!(graph, page);
     Ok(())
 }
 
 #[test]
 fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     let a = Archive::memory()?;
-    let study = Study {
-        archive: &a,
-        format: Format::A,
-    };
+    let study = Study { archive: &a };
     let version = a.blob(b"input version", Id::blob(PUBLIC))?;
     let evidence = a.blob(b"source revision", Id::blob(PUBLIC))?;
     let scope = json!({"profile":"table-rows-1","selector":{"ranges":[[1,3]],"columns":["x"]}});
@@ -596,15 +519,12 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     let mut offline = Archive::memory()?;
     offline.import(&a.export(&s, "read")?)?;
     assert!(offline.custody_head(s.id()?).is_err());
-    let expected = offline.impact(&s, notice, &[], 1000)?;
+    let expected = offline.impact(&s, notice, 1000)?;
     assert!(expected.by_kind["occurrence"].contains(&read));
-    let routed = a.impact_head(s.id()?, notice, &[], 16, None, false)?;
+    let routed = a.impact_head(s.id()?, notice, 16, None, false)?;
     assert_eq!(routed, serde_json::to_value(&expected)?);
-    assert_eq!(
-        routed,
-        serde_json::to_value(a.impact(&s, notice, &[], 16)?)?
-    );
-    assert!(!offline.impact(&s, notice, &[], 16)?.frontier.is_empty());
+    assert_eq!(routed, serde_json::to_value(a.impact(&s, notice, 16)?)?);
+    assert!(!offline.impact(&s, notice, 16)?.frontier.is_empty());
     Ok(())
 }
 
@@ -616,10 +536,7 @@ fn compact_explanation_pages_can_match_notices_to_other_pages_dependencies() -> 
     let claim = a.blob(b"claim", public)?;
     let premise = a.blob(b"premise", public)?;
     let unrelated = a.blob(b"unrelated", public)?;
-    let first = Study {
-        archive: &a,
-        format: Format::A,
-    };
+    let first = Study { archive: &a };
     first.record(
         Kind::Argument,
         json!({}),
@@ -628,10 +545,7 @@ fn compact_explanation_pages_can_match_notices_to_other_pages_dependencies() -> 
     for n in 0..7 {
         first.record(Kind::Occurrence, json!({"index": n}), vec![])?;
     }
-    let second = Study {
-        archive: &a,
-        format: Format::B,
-    };
+    let second = Study { archive: &a };
     let notice = second.record(Kind::Notice, json!({}), vec![link("target", premise)])?;
     second.record(Kind::Notice, json!({}), vec![link("target", unrelated)])?;
     let snapshot = a.snapshot("study", Default::default())?;
@@ -665,11 +579,7 @@ fn compact_explanation_pages_can_match_notices_to_other_pages_dependencies() -> 
 #[test]
 fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result<()> {
     let (author, mut query, source, _, evidence, coverage) = unrelated_raw_reading_setup()?;
-    let format = Format::B;
-    let study = Study {
-        archive: &author,
-        format,
-    };
+    let study = Study { archive: &author };
     let issuer = fixture_key(ISSUER);
     let key = hex::encode(issuer.verifying_key().to_bytes());
     let policy = author.read(
@@ -679,8 +589,8 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     )?;
     let original_policy = query.policy;
     let mut opted_in = policy;
-    opted_in.fields.get_mut("keys").unwrap()["non-notice-occurrence"] = json!([key]);
-    query.policy = author.document(&opted_in, format, Id::blob(PUBLIC))?;
+    opted_in.fields.get_mut("keys").unwrap()["notice-search-exclusion"] = json!([key]);
+    query.policy = author.document(&opted_in, Id::blob(PUBLIC))?;
 
     let outside = json!({"profile":"table-rows-1","selector":{"ranges":[[4,5]]}});
     let outside_query = study.query(
@@ -710,26 +620,24 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     let omitted = author
         .read(&initial, replacement.arguments[0], "read")?
         .one("reading")?;
-    let coverage_signature =
-        author.certify_non_notice_occurrence(&initial, omitted, &issuer, format)?;
+    let coverage_signature = author.certify_notice_search_exclusion(&initial, omitted, &issuer)?;
     assert!(
         author
-            .certify_non_notice_occurrence(&initial, notice, &issuer, format)
+            .certify_notice_search_exclusion(&initial, notice, &issuer)
             .is_err()
     );
 
     let forged_notice_class = sign(
         &author,
-        format,
         notice,
         "notice-coverage-1",
-        "non-notice-occurrence",
+        "notice-search-exclusion",
         ISSUER,
     )?;
     let contradiction = author.snapshot("correction and classification", [initial.id()?].into())?;
     assert!(
         author
-            .verify_non_notice_occurrence(
+            .verify_notice_search_exclusion(
                 &contradiction,
                 notice,
                 forged_notice_class,
@@ -757,7 +665,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     };
     let receiver = receive(&[omitted])?;
     let pinned = receiver.head(revised.id()?)?;
-    receiver.verify_non_notice_occurrence(&pinned, omitted, coverage_signature, &[key].into())?;
+    receiver.verify_notice_search_exclusion(&pinned, omitted, coverage_signature, &[key].into())?;
 
     let mut affected = affected_query;
     affected.arguments.extend(replacement.arguments);
@@ -799,7 +707,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
                 && check.status == Status::NotApplicable
                 && check.inputs.contains(&notice))
     );
-    let receipt_id = deposit_receipt(&receiver, &pinned, &outside_query, &receipt, format)?;
+    let receipt_id = deposit_receipt(&receiver, &pinned, &outside_query, &receipt)?;
     assert!(receiver.replay_local_assessment(receipt_id)?.matches);
 
     let mut untrusted = outside_query.clone();
@@ -835,7 +743,6 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     let impact = receiver.impact_with_policy(
         &pinned,
         notice,
-        &[],
         outside_query.budget,
         Some(outside_query.policy),
     )?;

@@ -59,19 +59,14 @@ fn serialize_header<S: serde::Serializer>(
     s: &Snapshot,
     out: S,
 ) -> std::result::Result<S::Ok, S::Error> {
-    if let Some(m) = &s.manifest {
-        m.serialize(out)
-    } else {
-        s.serialize(out)
-    }
+    s.manifest.serialize(out)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireBundle {
-    snapshot: super::snapshot::StoredHeader,
+    snapshot: Manifest,
     head: Id,
     packets: Vec<Packet>,
-    omitted: Option<BTreeSet<Id>>,
     continuation: Option<Id>,
     #[serde(default)]
     pages: Pages,
@@ -79,15 +74,10 @@ struct WireBundle {
 impl TryFrom<WireBundle> for Bundle {
     type Error = anyhow::Error;
     fn try_from(input: WireBundle) -> Result<Self> {
-        let mut snapshot = input.snapshot.into_snapshot();
-        if snapshot.manifest.is_some() {
-            snapshot.hydrate(&input.pages)?;
-        }
+        let mut snapshot = Snapshot::header(input.snapshot);
+        snapshot.hydrate(&input.pages)?;
         let packet_ids: BTreeSet<_> = input.packets.iter().map(|p| p.id).collect();
-        let omitted = match input.omitted {
-            Some(s) => s,
-            None => snapshot.objects.difference(&packet_ids).copied().collect(),
-        };
+        let omitted = snapshot.objects.difference(&packet_ids).copied().collect();
         Ok(Self {
             pages: input.pages,
             snapshot,
@@ -110,12 +100,7 @@ impl Bundle {
         );
         let expected = objects.difference(&self.omitted).copied();
         let packet_ids = self.packets.iter().map(|packet| packet.id);
-        if !expected.clone().eq(packet_ids.clone()) {
-            // Legacy bundles may present packets in any order.
-            let mut ordered: Vec<_> = packet_ids.collect();
-            ordered.sort_unstable();
-            ensure!(expected.eq(ordered), "inventory mismatch");
-        }
+        ensure!(expected.eq(packet_ids), "inventory mismatch");
         Ok(())
     }
 
@@ -194,10 +179,6 @@ impl Archive {
         after: Option<Id>,
         limit: usize,
     ) -> Result<Bundle> {
-        if s.manifest.is_none() {
-            let current = self.convert_archived(s.id()?, s)?;
-            return self.export_page(&self.head(current)?, purpose, after, limit);
-        }
         self.with_read_view(|| self.collect_page(s, purpose, after, limit))
     }
 
@@ -266,7 +247,7 @@ impl Archive {
         used: &mut usize,
         limit: usize,
     ) -> Result<()> {
-        if packet.id.format().is_some() {
+        if packet.id.is_record() {
             return Ok(());
         }
         // Snapshot commitments are small. Larger scientific payloads have no witness sidecar.
@@ -315,26 +296,16 @@ impl Archive {
         for (&id, page) in &b.pages {
             witnesses.install(id, page)?;
         }
-        if let Some(m) = &b.snapshot.manifest {
-            witnesses.walk(m)?;
-        }
+        witnesses.walk(&b.snapshot.manifest)?;
         let mut bytes = Vec::new();
         for p in &b.packets {
             add_packet(&tx, p, &mut bytes)?;
             witnesses.link(p.id, &bytes)?;
         }
         witnesses.finish()?;
-        let head = if b.snapshot.manifest.is_some() {
-            save_imported_head(&tx, b.head, &b.snapshot)?;
-            b.head
-        } else {
-            if self.current_head_id(b.head)? == b.head {
-                save_imported_head(&tx, b.head, &b.snapshot)?;
-            }
-            self.convert_archived(b.head, &b.snapshot)?
-        };
+        save_imported_head(&tx, b.head, &b.snapshot)?;
         tx.commit()?;
-        Ok(head)
+        Ok(b.head)
     }
 }
 

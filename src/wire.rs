@@ -8,12 +8,6 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 48;
 const MAX_TERMS: usize = 500_000;
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
-pub enum Format {
-    A,
-    B,
-}
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Id {
     suite: u8,
@@ -33,11 +27,8 @@ impl Id {
             digest: hash.finalize().into(),
         }
     }
-    pub fn record(f: Format, bytes: &[u8]) -> Self {
-        match f {
-            Format::A => Self::new(1, 0, b"REP-record", bytes),
-            Format::B => Self::new(2, 0, b"REP-json-record", bytes),
-        }
+    pub fn record(bytes: &[u8]) -> Self {
+        Self::new(1, 0, b"REP-record", bytes)
     }
     pub fn blob(bytes: &[u8]) -> Self {
         Self::new(1, 1, b"REP-blob", bytes)
@@ -52,17 +43,15 @@ impl Id {
             digest,
         }
     }
-    pub fn format(self) -> Option<Format> {
-        match (self.suite, self.class) {
-            (1, 0) => Some(Format::A),
-            (2, 0) => Some(Format::B),
-            _ => None,
-        }
+    pub fn is_record(self) -> bool {
+        self.class == 0
     }
     pub fn verify(self, bytes: &[u8]) -> Result<()> {
-        let actual = self
-            .format()
-            .map_or_else(|| Self::blob(bytes), |f| Self::record(f, bytes));
+        let actual = if self.is_record() {
+            Self::record(bytes)
+        } else {
+            Self::blob(bytes)
+        };
         ensure!(actual == self, "identity mismatch for {self}");
         Ok(())
     }
@@ -81,7 +70,7 @@ impl Id {
     }
     fn checked_reference(suite: u64, class: u64, digest: &[u8]) -> Result<Self> {
         ensure!(
-            matches!((suite, class), (1, 0) | (2, 0) | (1, 1)),
+            matches!((suite, class), (1, 0) | (1, 1)),
             "unknown reference suite or class"
         );
         Ok(Self {
@@ -161,7 +150,7 @@ impl Term {
             bail!("expected uint")
         }
     }
-    fn tagged(&self) -> Value {
+    pub(crate) fn tagged(&self) -> Value {
         use serde_json::json;
         match self {
             Self::Uint(n) => json!(["u", n.to_string()]),
@@ -172,27 +161,6 @@ impl Term {
                     .chain(a.iter().map(Self::tagged))
                     .collect(),
             ),
-        }
-    }
-    fn from_tagged(v: &Value, depth: usize, left: &mut usize) -> Result<Self> {
-        charge(depth, left)?;
-        let arr = v.as_array().context("expected tagged array")?;
-        let (tag, tail) = arr.split_first().context("missing tag")?;
-        if tag == "a" {
-            return Ok(Self::Array(
-                tail.iter()
-                    .map(|x| Self::from_tagged(x, depth + 1, left))
-                    .collect::<Result<_>>()?,
-            ));
-        }
-        let [Value::String(value)] = tail else {
-            bail!("invalid scalar")
-        };
-        match tag.as_str() {
-            Some("u") => Ok(Self::Uint(value.parse()?)),
-            Some("b") => Ok(Self::Bytes(hex::decode(value)?)),
-            Some("t") => Ok(Self::Text(value.clone())),
-            _ => bail!("unknown tag"),
         }
     }
     fn cbor(&self, out: &mut Vec<u8>) {
@@ -214,67 +182,20 @@ impl Term {
             }
         }
     }
-    pub fn encode(&self, f: Format) -> Vec<u8> {
-        match f {
-            Format::A => {
-                let mut out = Vec::new();
-                self.cbor(&mut out);
-                out
-            }
-            Format::B => serde_json::to_vec(&self.tagged()).expect("serializable term"),
-        }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.cbor(&mut out);
+        out
     }
-    pub fn decode(bytes: &[u8], f: Format) -> Result<Self> {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() <= MAX_BYTES, "byte budget exhausted");
         let mut left = MAX_TERMS;
-        let term = match f {
-            Format::A => {
-                let mut input = bytes;
-                let t = read_cbor(&mut input, 0, &mut left)?;
-                ensure!(input.is_empty(), "trailing bytes");
-                t
-            }
-            Format::B => {
-                check_json_budget(bytes)?;
-                Self::from_tagged(&serde_json::from_slice(bytes)?, 0, &mut left)?
-            }
-        };
-        ensure!(term.encode(f) == bytes, "noncanonical encoding");
+        let mut input = bytes;
+        let term = read_cbor(&mut input, 0, &mut left)?;
+        ensure!(input.is_empty(), "trailing bytes");
+        ensure!(term.encode() == bytes, "noncanonical encoding");
         Ok(term)
     }
-}
-// Count structural nesting before allocating a generic JSON tree. Brackets inside text are data.
-fn check_json_budget(bytes: &[u8]) -> Result<()> {
-    let mut depth = 0usize;
-    let mut arrays = 0;
-    let mut quoted = false;
-    let mut escaped = false;
-    for &b in bytes {
-        if quoted {
-            if escaped {
-                escaped = false
-            } else if b == 92 {
-                escaped = true
-            } else if b == 34 {
-                quoted = false
-            }
-            continue;
-        }
-        match b {
-            34 => quoted = true,
-            b'[' | b'{' => {
-                depth += 1;
-                arrays += 1;
-                ensure!(
-                    depth <= MAX_DEPTH + 1 && arrays <= MAX_TERMS,
-                    "decoder budget exhausted"
-                )
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => (),
-        }
-    }
-    Ok(())
 }
 fn charge(depth: usize, left: &mut usize) -> Result<()> {
     ensure!(depth <= MAX_DEPTH && *left > 0, "decoder budget exhausted");
@@ -354,7 +275,7 @@ pub struct Record {
     pub critical: Vec<u64>,
 }
 impl Record {
-    pub fn encode(&self, f: Format) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         Term::Array(vec![
             Term::Uint(self.kind),
             self.profile.term(),
@@ -374,10 +295,10 @@ impl Record {
             self.access.term(),
             Term::Array(self.critical.iter().map(|x| Term::Uint(*x)).collect()),
         ])
-        .encode(f)
+        .encode()
     }
-    pub fn decode(bytes: &[u8], f: Format) -> Result<Self> {
-        let t = Term::decode(bytes, f)?;
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let t = Term::decode(bytes)?;
         let [kind, p, body, edges, a, x] = t.array()? else {
             bail!("invalid envelope")
         };

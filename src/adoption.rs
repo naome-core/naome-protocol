@@ -1,8 +1,7 @@
 use crate::{
-    migration::Equivalence,
     profile::{Document, Kind, PUBLIC, link, verify_attestation},
     store::{Archive, InventoryReader, Snapshot},
-    wire::{Format, Id},
+    wire::Id,
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -24,7 +23,6 @@ impl Archive {
         s: &Snapshot,
         request: &Adoption,
         keys: &BTreeSet<String>,
-        f: Format,
     ) -> Result<Id> {
         let plan = self.read(s, request.plan, "read")?;
         let o = self.read(s, request.observation, "read")?;
@@ -38,7 +36,7 @@ impl Archive {
         let rule: String = plan.field("rule")?;
         ensure!(
             plan.kind == Kind::Plan
-                && matches!(rule.as_str(), "paired-count-v1" | "paired-count-v2")
+                && rule == "paired-count-v2"
                 && o.kind == Kind::Occurrence
                 && o.one("plan")? == request.plan
                 && o.one("sealed-head")? == request.sealed_head
@@ -95,18 +93,9 @@ impl Archive {
             !held.is_empty() && held.len() == tasks.roles("task").count(),
             "missing or duplicated protected tasks"
         );
-        let independence = if rule == "paired-count-v2" {
-            InventoryReader::materialized(self, s).inherit_access_into(&mut sealed)?;
-            self.read(&sealed, request.plan, "read")?;
-            Some(self.check_trial_independence(&sealed, &plan, training, protected, &held)?)
-        } else {
-            let train = self.explain(s, &[training], "read", s.objects.len(), 48);
-            ensure!(
-                train.frontier.is_empty() && held.is_disjoint(&train.visited),
-                "training overlap or unknown lineage"
-            );
-            None
-        };
+        InventoryReader::materialized(self, s).inherit_access_into(&mut sealed)?;
+        self.read(&sealed, request.plan, "read")?;
+        let roles = self.check_trial_independence(&sealed, &plan, training, protected, &held)?;
         let candidate_wins: BTreeSet<Id> = o.roles("candidate-success").collect();
         let parent_wins: BTreeSet<Id> = o.roles("parent-success").collect();
         ensure!(
@@ -118,7 +107,7 @@ impl Archive {
         let required = plan.field::<usize>("minimum_gain")?;
         let accepted = candidate_wins.len() > parent_wins.len()
             && candidate_wins.len() - parent_wins.len() >= required;
-        let mut decision = Document::new(
+        let decision = Document::new(
             Kind::Decision,
             &model.subject,
             &plan.scope,
@@ -127,6 +116,8 @@ impl Archive {
                 "use_range": plan.field::<String>("use_range")?,
                 "reassess_when": plan.field::<String>("reassess_when")?,
                 "tested": held.len(),
+                "independent_roles": roles,
+                "rule": rule,
                 "candidate_successes": candidate_wins.len(),
                 "parent_successes": parent_wins.len(),
                 "regressions": parent_wins.difference(&candidate_wins).count(),
@@ -142,13 +133,7 @@ impl Archive {
                 link("protected", protected),
             ],
         )?;
-        if let Some(roles) = independence {
-            decision
-                .fields
-                .insert("independent_roles".into(), json!(roles));
-            decision.fields.insert("rule".into(), json!(rule));
-        }
-        self.document(&decision, f, Id::blob(PUBLIC))
+        self.document(&decision, Id::blob(PUBLIC))
     }
 
     fn check_trial_independence(
@@ -168,10 +153,6 @@ impl Archive {
         for id in [plan.one("candidate")?, plan.one("parent")?, protected] {
             self.read(sealed, id, "read")?;
         }
-        let mut aliases = Equivalence::default();
-        for mapping in plan.roles("mapping") {
-            aliases.add(self.verify_mapping(sealed, mapping)?);
-        }
         let train = self.explain(sealed, &[training], "read", sealed.objects.len(), 48);
         ensure!(
             train.frontier.is_empty(),
@@ -179,7 +160,7 @@ impl Archive {
         );
         for &task in held {
             ensure!(
-                !aliases.intersects(task, &train.visited),
+                !train.visited.contains(&task),
                 "protected task in training lineage"
             );
             let evidence = self.explain(sealed, &[task], "read", sealed.objects.len(), 48);
@@ -188,11 +169,11 @@ impl Archive {
                 "unknown protected task lineage"
             );
             let mut found = BTreeSet::new();
-            for id in evidence.visited.iter().filter(|id| id.format().is_some()) {
+            for id in evidence.visited.iter().filter(|id| id.is_record()) {
                 for edge in self.read(sealed, *id, "read")?.inputs {
                     if roles.contains(&edge.role) {
                         ensure!(
-                            !aliases.intersects(edge.target, &train.visited),
+                            !train.visited.contains(&edge.target),
                             "shared training and protected {} evidence: {}",
                             edge.role,
                             edge.target

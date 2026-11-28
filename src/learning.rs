@@ -3,8 +3,7 @@ mod prospective;
 pub use crate::evaluation::Impact;
 use crate::{
     evaluation::{
-        Assessment, EVALUATOR_ID, EvidenceView, ReadInventory, assess_with_inventory,
-        check_receipt_budget,
+        Assessment, EvidenceView, ReadInventory, assess_with_inventory, check_receipt_budget,
         correction::Notice,
         dependency_correction::{
             CorrectionImpact, CorrectionKeys, DependencyCorrection, admitted_corrections,
@@ -12,10 +11,9 @@ use crate::{
         },
         rebuild_receipt,
     },
-    migration::Equivalence,
     profile::{Document, Kind, PUBLIC, link, verify_attestation},
-    store::{Archive, ManifestEncoding, Snapshot},
-    wire::{Format, Id},
+    store::{Archive, Snapshot},
+    wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -35,8 +33,6 @@ pub struct TrainingRequest {
     pub feature_cutoff: Id,
     #[serde(default)]
     pub forecast_plan: Option<Id>,
-    #[serde(default)]
-    pub mappings: Vec<Id>,
     pub label_head: Id,
     /// The recipient independently admits this policy.
     pub policy: Id,
@@ -166,26 +162,16 @@ impl TrainingTrust {
         })
     }
 
-    fn signatures(
-        &self,
-        aliases: &Equivalence,
-        target: Id,
-        scope: &str,
-        role: &str,
-    ) -> BTreeSet<Id> {
+    fn signatures(&self, target: Id, scope: &str, role: &str) -> BTreeSet<Id> {
         let Some(keys) = self.keys.get(role) else {
             return BTreeSet::new();
         };
-        aliases
-            .members(target)
-            .flat_map(|id| {
-                self.inventory
-                    .attestations(id)
-                    .filter_map(move |(sig, doc)| {
-                        verify_attestation(doc, id, scope, role, "research-policy-1", keys)
-                            .ok()
-                            .map(|()| sig)
-                    })
+        self.inventory
+            .attestations(target)
+            .filter_map(|(sig, doc)| {
+                verify_attestation(doc, target, scope, role, "research-policy-1", keys)
+                    .ok()
+                    .map(|()| sig)
             })
             .collect()
     }
@@ -195,7 +181,6 @@ impl TrainingTrust {
         store: &Archive,
         head: &Snapshot,
         receipt: &Document,
-        aliases: &Equivalence,
         origin: &str,
         bound_signatures: Option<&BTreeSet<Id>>,
     ) -> Result<BTreeSet<Id>> {
@@ -213,22 +198,16 @@ impl TrainingTrust {
                     && argument.field::<String>("origin")? == origin,
                 "requested origin differs from the argument's declared origin"
             );
-            let candidates = self.signatures(aliases, id, &argument.scope, "data-origin");
+            let candidates = self.signatures(id, &argument.scope, "data-origin");
             let signature = candidates
                 .into_iter()
-                .find(|candidate| {
-                    bound_signatures.is_none_or(|bound| aliases.intersects(*candidate, bound))
-                })
+                .find(|candidate| bound_signatures.is_none_or(|bound| bound.contains(candidate)))
                 .context("missing bound, admitted data-origin attestation")?;
             signatures.insert(signature);
         }
         ensure!(!signatures.is_empty(), "no attestable argument origin");
         Ok(signatures)
     }
-}
-
-fn canonical_set(aliases: &Equivalence, ids: &BTreeSet<Id>) -> BTreeSet<Id> {
-    ids.iter().map(|id| aliases.representative(*id)).collect()
 }
 
 fn optional_link(doc: &Document, role: &str) -> Result<Option<Id>> {
@@ -245,9 +224,7 @@ struct TrainingReview<'a> {
     before: &'a Snapshot,
     after: &'a Snapshot,
     request: &'a TrainingRequest,
-    aliases: &'a Equivalence,
     trust: TrainingTrust,
-    requires_legacy_mapping: bool,
     // A bounded working set for the most recently replayed historical inventory.
     historical: Option<(Id, Snapshot, ReadInventory)>,
     previous_horizons: replay_cache::Cache,
@@ -261,7 +238,6 @@ impl TrainingReview<'_> {
             before,
             after,
             request,
-            aliases,
             access,
             ..
         } = *self;
@@ -303,21 +279,13 @@ impl TrainingReview<'_> {
         );
         let original: crate::evaluation::Query = receipt.field("original_query")?;
         ensure!(
-            aliases.equivalent(original.policy, request.policy),
+            original.policy == request.policy,
             "receipt policy differs from admitted training policy"
         );
         let receipt_head = receipt.one("snapshot")?;
         check_receipt_budget(&original)?;
         let evaluator: String = receipt.field("evaluator")?;
-        if self.requires_legacy_mapping {
-            ensure!(
-                matches!(
-                    crate::evaluation::manifest_encoding(&evaluator)?,
-                    ManifestEncoding::LegacyJson
-                ),
-                "current receipt requires canonical mapping inventories"
-            );
-        }
+        crate::evaluation::require_evaluator(&evaluator)?;
         if self
             .historical
             .as_ref()
@@ -345,12 +313,11 @@ impl TrainingReview<'_> {
             historical,
             *historical_head,
             &original,
-            &evaluator,
             &receipt,
             inventory,
         )?;
         ensure!(
-            rebuilt.matches(receipt_id, aliases),
+            rebuilt.matches(receipt_id),
             "receipt fields or dependencies do not replay"
         );
         let replay = rebuilt.receipt;
@@ -363,7 +330,6 @@ impl TrainingReview<'_> {
             store,
             after,
             &receipt,
-            aliases,
             &l.field::<String>("origin")?,
             Some(&bound_signatures),
         )?;
@@ -372,7 +338,7 @@ impl TrainingReview<'_> {
             "ambiguous origin attestations"
         );
         let witnesses = prospective::witnesses(self, &receipt, &original.arguments)?;
-        let mut axes = BTreeSet::from([("claim".to_owned(), aliases.representative(claim))]);
+        let mut axes = BTreeSet::from([("claim".to_owned(), claim)]);
         let features = store.explain_for_training(before, &ex.features, access);
         let label = store.explain_for_training(after, &[ex.label], access);
         ensure!(
@@ -383,7 +349,7 @@ impl TrainingReview<'_> {
             .visited
             .union(&label.visited)
             .copied()
-            .filter(|id| id.format().is_some())
+            .filter(|id| id.is_record())
         {
             let horizon = if features.visited.contains(&id) {
                 before
@@ -393,7 +359,7 @@ impl TrainingReview<'_> {
             let doc = store.read_for_training(horizon, id, access)?;
             for edge in doc.inputs {
                 if request.independent_roles.contains(&edge.role) {
-                    axes.insert((edge.role, aliases.representative(edge.target)));
+                    axes.insert((edge.role, edge.target));
                 }
             }
         }
@@ -403,29 +369,23 @@ impl TrainingReview<'_> {
                 trust.inventory.notice_search_complete(),
                 "requested notice horizon has unreadable notices or records of unknown kind"
             );
-            let mut original = original;
-            original.mappings.extend(request.mappings.iter().copied());
-            original.mappings.sort_unstable();
-            original.mappings.dedup();
             let Assessment {
                 receipt: current,
                 withdrawals,
-            } = assess_with_inventory(store, after, &original, EVALUATOR_ID, &mut trust.inventory)?;
+            } = assess_with_inventory(store, after, &original, &mut trust.inventory)?;
             ensure!(
                 current.horizon_complete
                     && current.frontier.is_empty()
                     && label_value(&current, check, condition)? == *value
-                    && canonical_set(aliases, &current.applicable_notices)
-                        == canonical_set(aliases, &replay.applicable_notices),
+                    && current.applicable_notices == replay.applicable_notices,
                 "label requires reassessment at the requested notice horizon"
             );
             let evidence = EvidenceView {
                 store,
                 horizon: &crate::store::InventoryReader::materialized(store, after),
                 inventory: &trust.inventory,
-                aliases,
             };
-            for admitted in admitted_corrections(&evidence, &trust.correction_keys, true)? {
+            for admitted in admitted_corrections(&evidence, &trust.correction_keys)? {
                 ensure!(
                     admitted
                         .correction
@@ -449,17 +409,13 @@ impl TrainingReview<'_> {
                 // independent feature cannot reuse that exclusion.
                 let correction = Notice(notice);
                 let affects_training = correction
-                    .matching_targets(aliases, &features.visited)
+                    .matching_targets(&features.visited)
                     .next()
                     .is_some()
                     || correction
-                        .matching_targets(aliases, &label.visited)
+                        .matching_targets(&label.visited)
                         .any(|target| !withdrawals.excludes_target(id, target));
-                if affects_training
-                    && !trust
-                        .signatures(aliases, id, &notice.scope, "notice")
-                        .is_empty()
-                {
+                if affects_training && !trust.signatures(id, &notice.scope, "notice").is_empty() {
                     anyhow::bail!("an admitted notice affects a training dependency");
                 }
             }
@@ -485,21 +441,12 @@ impl Archive {
         origin: &str,
         check: Option<&str>,
         condition: Option<Id>,
-        f: Format,
     ) -> Result<Id> {
         let d = self.read(s, receipt, "read")?;
         ensure!(d.kind == Kind::Assessment, "expected assessment");
-        let mut aliases = Equivalence::default();
-        for mapping in d.roles("mapping") {
-            let evaluator: String = d.field("evaluator")?;
-            aliases.add(self.verify_mapping_with(
-                s,
-                mapping,
-                crate::evaluation::manifest_encoding(&evaluator)?,
-            )?);
-        }
+        crate::evaluation::require_evaluator(&d.field::<String>("evaluator")?)?;
         let trust = TrainingTrust::load(self, s, d.one("policy")?, false)?;
-        let origins = trust.origin(self, s, &d, &aliases, origin, None)?;
+        let origins = trust.origin(self, s, &d, origin, None)?;
         let value = label_value(&d.field("original_transcript")?, check, condition)?;
         let predicate = check.map(str::to_owned).unwrap_or(d.field("predicate")?);
         let mut fields = json!({"value":value,"origin":origin,"predicate":predicate});
@@ -517,11 +464,10 @@ impl Archive {
         }
         self.document(
             &Document::new(Kind::Label, &d.subject, &d.scope, fields, links)?,
-            f,
             Id::blob(PUBLIC),
         )
     }
-    pub fn training_manifest(&self, request: &TrainingRequest, f: Format) -> Result<Extraction> {
+    pub fn training_manifest(&self, request: &TrainingRequest) -> Result<Extraction> {
         // Hold a stable custody view across cached reads and the manifest write.
         let transaction = self
             .db
@@ -539,21 +485,6 @@ impl Archive {
             before.objects.is_subset(&after.objects),
             "feature cutoff outside outcome history"
         );
-        let mut aliases = Equivalence::default();
-        let mut requires_legacy_mapping = false;
-        for &id in &request.mappings {
-            let pairs = match self.verify_mapping(&after, id) {
-                Ok(pairs) => pairs,
-                Err(_) if request.standing == LabelStanding::Historical => {
-                    let pairs =
-                        self.verify_mapping_with(&after, id, ManifestEncoding::LegacyJson)?;
-                    requires_legacy_mapping = true;
-                    pairs
-                }
-                Err(error) => return Err(error),
-            };
-            aliases.add(pairs);
-        }
         let trust = TrainingTrust::load(
             self,
             &after,
@@ -566,9 +497,7 @@ impl Archive {
             before: &before,
             after: &after,
             request,
-            aliases: &aliases,
             trust,
-            requires_legacy_mapping,
             historical: None,
             previous_horizons: Default::default(),
             access: &access,
@@ -589,13 +518,7 @@ impl Archive {
                         .all(|x| partitions.get(x).is_none_or(|p| p == &ex.partition)),
                     "shared ancestor crosses declared partitions"
                 );
-                let row_key = (
-                    aliases.representative(ex.label),
-                    ex.features
-                        .iter()
-                        .map(|id| aliases.representative(*id))
-                        .collect::<Vec<_>>(),
-                );
+                let row_key = (ex.label, ex.features.clone());
                 ensure!(exact_rows.insert(row_key), "duplicate training example");
                 Ok(example)
             });
@@ -637,7 +560,7 @@ impl Archive {
         if let Some(plan) = request.forecast_plan {
             links.push(link("forecast-plan", plan));
         }
-        links.extend(request.mappings.iter().map(|id| link("mapping", *id)));
+
         links.extend(
             release_signatures
                 .into_iter()
@@ -663,7 +586,7 @@ impl Archive {
             }),
             links,
         )?;
-        let manifest = self.document(&d, f, Id::blob(PUBLIC))?;
+        let manifest = self.document(&d, Id::blob(PUBLIC))?;
         if let Some(transaction) = transaction {
             transaction.commit()?;
         }

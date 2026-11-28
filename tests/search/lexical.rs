@@ -10,14 +10,12 @@ fn authorized_snapshot_coverage_controls_results_and_stable_ranking() -> Result<
         "Calibrated interferometer",
         "The drift correction came from the thermal report.",
         public,
-        Format::A,
     )?;
     let secret = claim(
         &archive,
         "Thermal report",
         "drift correction drift correction",
         denied,
-        Format::B,
     )?;
     let snapshot = archive.snapshot("initial", BTreeSet::new())?;
     let query = "drift correction";
@@ -39,13 +37,7 @@ fn authorized_snapshot_coverage_controls_results_and_stable_ranking() -> Result<
             .is_empty()
     );
 
-    let outside = claim(
-        &archive,
-        "drift correction",
-        "drift correction",
-        public,
-        Format::B,
-    )?;
+    let outside = claim(&archive, "drift correction", "drift correction", public)?;
     let unchanged = archive.find(
         &snapshot,
         query,
@@ -79,7 +71,7 @@ fn fresh_index_finds_whole_words_across_passage_boundaries() -> Result<()> {
     let text = format!(r#"{{"padding":"{prefix}","label":"spectralmarker"}}"#);
     let marker = text.find("spectralmarker").unwrap();
     assert_eq!(marker, 765);
-    let expected = archive.capture(text.as_bytes(), "application/json", 40, public, Format::A)?;
+    let expected = archive.capture(text.as_bytes(), "application/json", 40, public)?;
     let snapshot = archive.snapshot("compact JSON", BTreeSet::new())?;
 
     let report = archive.find(&snapshot, "spectralmarker", SearchOptions::default(), None)?;
@@ -110,7 +102,7 @@ fn lexical_search_keeps_long_words_across_capture_and_index_windows() -> Result<
             " ".repeat(start),
             " ".repeat(start * 4)
         );
-        let expected = archive.capture(text.as_bytes(), "text/plain", 4096, public, Format::B)?;
+        let expected = archive.capture(text.as_bytes(), "text/plain", 4096, public)?;
         let snapshot =
             archive.selected_snapshot("long tokens", BTreeSet::new(), [expected].into())?;
         for _ in 0..3 {
@@ -135,7 +127,7 @@ fn lexical_search_keeps_long_words_across_capture_and_index_windows() -> Result<
             "z".repeat(4097),
             " ".repeat(start * 4)
         );
-        let expected = archive.capture(text.as_bytes(), "text/plain", 4096, public, Format::B)?;
+        let expected = archive.capture(text.as_bytes(), "text/plain", 4096, public)?;
         for name in ["oversized", "cached oversized"] {
             let snapshot = archive.selected_snapshot(name, BTreeSet::new(), [expected].into())?;
             for _ in 0..3 {
@@ -156,14 +148,14 @@ fn text_queries_and_large_captures_use_later_passages() -> Result<()> {
 
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let street = claim(&archive, "Straße", "ος", public, Format::A)?;
+    let street = claim(&archive, "Straße", "ος", public)?;
     let input = format!("{}STRASSE", "noise ".repeat(150));
     let mut bytes = b"earlyfield ".to_vec();
     bytes.resize(4095, b' ');
     bytes.extend_from_slice("測定".as_bytes());
     bytes.resize(270_000, b' ');
     bytes.extend_from_slice(b"laterfield");
-    let payload = archive.capture(bytes.as_slice(), "text/plain", 4096, public, Format::B)?;
+    let payload = archive.capture(bytes.as_slice(), "text/plain", 4096, public)?;
     let snapshot = archive.snapshot("long text", BTreeSet::new())?;
     let first = archive.prepare_search(&snapshot, 2, None)?;
     assert!(!first.index_complete);

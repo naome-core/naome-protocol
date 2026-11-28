@@ -1,5 +1,5 @@
 use crate::{
-    evaluation::{EVALUATOR_ID, Query, ReadInventory, assess_with_inventory},
+    evaluation::{Query, ReadInventory, assess_with_inventory},
     store::{Archive, Bundle, Snapshot},
 };
 use anyhow::{Context, Result, ensure};
@@ -80,14 +80,8 @@ pub fn run(dir: &Path, cases: &Cases) -> Result<Answers> {
         // All queries for this packet read the same isolated archive and snapshot.
         let mut inventory = ReadInventory::default();
         for (key, query) in queries {
-            let r = assess_with_inventory(
-                &archive,
-                &bundle.snapshot,
-                query,
-                EVALUATOR_ID,
-                &mut inventory,
-            )?
-            .receipt;
+            let r =
+                assess_with_inventory(&archive, &bundle.snapshot, query, &mut inventory)?.receipt;
             let value = if let Some(standing) = r.result {
                 serde_json::to_value(standing)?
                     .as_str()

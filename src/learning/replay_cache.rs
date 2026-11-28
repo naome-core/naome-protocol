@@ -66,7 +66,7 @@ mod tests {
     use super::*;
     use crate::{
         profile::{PUBLIC, READ_ONLY},
-        store::{Archive, ManifestEncoding},
+        store::Archive,
     };
 
     #[test]
@@ -88,8 +88,7 @@ mod tests {
                 .complete
         );
         let selected = recipient.head(published)?;
-        let historical =
-            recipient.linked_snapshot(&selected, historical_id, ManifestEncoding::Canonical)?;
+        let historical = recipient.linked_snapshot(&selected, historical_id)?;
         assert!(recipient.resolve(&historical, id, "read").is_err());
 
         let mut cache = Cache::default();

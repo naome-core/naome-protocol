@@ -1,17 +1,9 @@
 use crate::{
-    migration::Equivalence,
     profile::{Document, Kind},
     wire::Id,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WithdrawalRules {
-    ScopeOnly,
-    FirstScoped,
-    Scoped,
-}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MeasurementUse<'a> {
@@ -20,11 +12,10 @@ pub(crate) struct MeasurementUse<'a> {
 }
 
 impl<'a> MeasurementUse<'a> {
-    pub(crate) fn from_reading(reading: &'a Document, rules: WithdrawalRules) -> Self {
+    pub(crate) fn from_reading(reading: &'a Document) -> Self {
         let mode = reading.fields.get("mode").and_then(|v| v.as_str());
         Self {
-            // The first scoped evaluator treated an empty direct reading as missing.
-            mode: mode.filter(|mode| rules != WithdrawalRules::FirstScoped || !mode.is_empty()),
+            mode,
             event: reading.fields.get("event").and_then(|v| v.as_i64()),
         }
     }
@@ -32,7 +23,6 @@ impl<'a> MeasurementUse<'a> {
     pub(crate) fn for_argument(
         argument: &Document,
         reading: impl FnOnce(Id) -> Option<&'a Document>,
-        rules: WithdrawalRules,
     ) -> Option<Self> {
         match argument
             .fields
@@ -44,7 +34,7 @@ impl<'a> MeasurementUse<'a> {
                     .roles("reading")
                     .next()
                     .and_then(reading)
-                    .map(|doc| Self::from_reading(doc, rules))
+                    .map(Self::from_reading)
                     .unwrap_or_default(),
             ),
             _ => None,
@@ -95,33 +85,30 @@ impl<'a> Notice<'a> {
         self.0.roles("target")
     }
 
-    pub(crate) fn target_endpoints(self, aliases: &Equivalence) -> BTreeSet<Id> {
-        self.targets().flat_map(|id| aliases.members(id)).collect()
+    pub(crate) fn target_endpoints(self) -> BTreeSet<Id> {
+        self.targets().collect()
     }
 
     pub(crate) fn matching_targets(
         self,
-        aliases: &'a Equivalence,
         premises: &'a BTreeSet<Id>,
     ) -> impl Iterator<Item = Id> + 'a {
-        self.targets()
-            .filter(move |&id| touches(id, aliases, premises))
+        self.targets().filter(move |&id| premises.contains(&id))
     }
 
     // Delegated receipts also depend on links in later notices outside the
     // direct target role, such as a calibration link.
-    pub(super) fn refers_to(self, aliases: &Equivalence, premises: &BTreeSet<Id>) -> bool {
+    pub(super) fn refers_to(self, premises: &BTreeSet<Id>) -> bool {
         self.0
             .inputs
             .iter()
-            .any(|link| touches(link.target, aliases, premises))
+            .any(|link| premises.contains(&link.target))
     }
 
     pub(crate) fn withdrawal(
         self,
         scope: &str,
         measurement: MeasurementUse<'_>,
-        rules: WithdrawalRules,
     ) -> WithdrawalApplicability {
         if !self.in_scope(scope) {
             return WithdrawalApplicability::Excluded;
@@ -150,9 +137,6 @@ impl<'a> Notice<'a> {
 
         use WithdrawalApplicability::{Applies, Excluded, Unknown};
         match (mode, interval) {
-            (Err(error), _) | (_, Err(error)) if rules == WithdrawalRules::FirstScoped => {
-                Unknown(error)
-            }
             (Ok(Some(required)), _) if measurement.outside_mode(required) => Excluded,
             (_, Ok(Some(bounds))) if measurement.outside_interval(bounds) => Excluded,
             (Err(error), _) | (_, Err(error)) => Unknown(error),
@@ -172,7 +156,7 @@ impl<'a> Notice<'a> {
         measurement: MeasurementUse<'_>,
     ) -> bool {
         matches!(
-            self.withdrawal(scope, measurement, WithdrawalRules::Scoped),
+            self.withdrawal(scope, measurement),
             WithdrawalApplicability::Excluded
         )
     }
@@ -260,8 +244,7 @@ impl<'a> LinkedCalibrationNotice<'a> {
         use WithdrawalApplicability::{Applies, Excluded, Unknown};
         let scope = &self.notice.0.scope;
         if self.withdrawal {
-            self.notice
-                .withdrawal(scope, measurement, WithdrawalRules::Scoped)
+            self.notice.withdrawal(scope, measurement)
         } else {
             match self.notice.calibration_limits() {
                 Ok(limits) if limits.mode.is_empty() || limits.interval[0] > limits.interval[1] => {
@@ -306,10 +289,6 @@ pub(super) fn require_micrometres(doc: &Document) -> Result<()> {
     Ok(())
 }
 
-fn touches(id: Id, aliases: &Equivalence, premises: &BTreeSet<Id>) -> bool {
-    aliases.intersects(id, premises)
-}
-
 pub(crate) struct CalibrationLimits<'a> {
     notice: Notice<'a>,
     mode: String,
@@ -318,7 +297,7 @@ pub(crate) struct CalibrationLimits<'a> {
 
 impl CalibrationLimits<'_> {
     pub(crate) fn excludes(&self, document: &Document) -> bool {
-        let measurement = MeasurementUse::from_reading(document, WithdrawalRules::Scoped);
+        let measurement = MeasurementUse::from_reading(document);
         !self.notice.in_scope(&document.scope)
             || measurement.outside_mode(&self.mode)
             || document

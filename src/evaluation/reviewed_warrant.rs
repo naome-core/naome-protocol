@@ -45,7 +45,7 @@ impl EvaluationContext<'_, '_> {
         let polarity: String = profile.field("polarity")?;
         let predicate: String = profile.field("predicate")?;
         ensure!(
-            Some(profile.scope.as_str()) == self.rules.arguments.review_method()
+            profile.scope == METHOD
                 && !predicate.trim().is_empty()
                 && predicate == claim.field::<String>("predicate")?
                 && matches!(polarity.as_str(), "pro" | "con")
@@ -123,7 +123,7 @@ impl EvaluationContext<'_, '_> {
             // Keep the authored reasons and locators in the access-controlled review.
             let cited = proof.signed_sources(review_id, review, self);
             ensure!(
-                self.rules.arguments != super::ArgumentRules::Unified || cited,
+                cited,
                 "review requires a source distinct from its claim and policy"
             );
             proof.reviews.push(WarrantReview {

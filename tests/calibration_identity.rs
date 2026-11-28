@@ -7,7 +7,7 @@ use naome_protocol::{
     learning::{Example, LabelStanding, TrainingRequest},
     profile::{Kind, Link, PUBLIC, link},
     store::{Archive, Snapshot},
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs, process::Command};
@@ -28,7 +28,7 @@ fn record(
     fields: Value,
     links: Vec<Link>,
 ) -> Result<Id> {
-    put(archive, Format::B, kind, SUBJECT, scope, fields, links)
+    put(archive, kind, SUBJECT, scope, fields, links)
 }
 
 fn manifest(archive: &Archive, snapshot: &Snapshot) -> Result<Id> {
@@ -63,7 +63,6 @@ impl Scenario {
         let sender = Archive::memory()?;
         let source_original = put(
             &sender,
-            Format::A,
             Kind::Occurrence,
             "service ticket 32",
             FOREIGN,
@@ -73,7 +72,6 @@ impl Scenario {
         )?;
         let source_calibration = put(
             &sender,
-            Format::A,
             Kind::Calibration,
             "transducer Q",
             FOREIGN,
@@ -89,7 +87,7 @@ impl Scenario {
 
         let public = Id::blob(PUBLIC);
         let mut archive = Archive::memory()?;
-        let case = fixture::seed(&archive, Format::B)?;
+        let case = fixture::seed(&archive)?;
         let seed = archive.head(case.s0)?;
         let mut policy = archive.read(&seed, case.policy, "read")?;
         policy.fields.get_mut("keys").context("keys")?["notice"] = json!([key(9)]);
@@ -97,7 +95,7 @@ impl Scenario {
         policy
             .fields
             .insert("foreign_calibration_keys".into(), json!({FOREIGN:[key(1)]}));
-        let policy = archive.document(&policy, Format::B, public)?;
+        let policy = archive.document(&policy, public)?;
 
         let local_original = record(
             &archive,
@@ -118,9 +116,9 @@ impl Scenario {
         let mut local = archive.read(&seed, case.calibration, "read")?;
         local.fields.insert("event_time_basis".into(), json!(axis));
         local.inputs.push(link("original", local_original));
-        let local_calibration = archive.document(&local, Format::B, public)?;
+        let local_calibration = archive.document(&local, public)?;
         local.inputs = vec![link("original", repeat_original)];
-        let repeat_calibration = archive.document(&local, Format::B, public)?;
+        let repeat_calibration = archive.document(&local, public)?;
 
         let use_at = |calibration, event| -> Result<Query> {
             let mut query = case.queries[2].clone();
@@ -140,25 +138,18 @@ impl Scenario {
                             .iter_mut()
                             .filter(|parent| parent.role == "calibration")
                             .for_each(|parent| parent.target = calibration);
-                        edge.target = archive.document(&input, Format::B, public)?;
+                        edge.target = archive.document(&input, public)?;
                     }
                     _ => (),
                 }
             }
-            query.arguments = vec![archive.document(&argument, Format::B, public)?];
+            query.arguments = vec![archive.document(&argument, public)?];
             Ok(query)
         };
         let measured = use_at(local_calibration, 1)?;
         let outside = use_at(local_calibration, 2)?;
         let repeat = use_at(repeat_calibration, 1)?;
-        fixture::sign(
-            &archive,
-            Format::B,
-            measured.arguments[0],
-            LOCAL,
-            "data-origin",
-            7,
-        )?;
+        fixture::sign(&archive, measured.arguments[0], LOCAL, "data-origin", 7)?;
         let local_archive = archive.snapshot("South measurement laboratory", Default::default())?;
         let local_inventory = manifest(&archive, &local_archive)?;
         let before = archive.snapshot("South before the notice", [local_archive.id()?].into())?;
@@ -219,7 +210,6 @@ impl Scenario {
         )?;
         fixture::sign(
             &self.archive,
-            Format::B,
             assessment,
             LOCAL,
             "calibration-identity",
@@ -237,7 +227,6 @@ impl Scenario {
         let result = self.archive.impact_with_policy(
             head,
             self.correction,
-            &[],
             10_000,
             Some(self.measured.policy),
         )?;
@@ -249,7 +238,6 @@ impl Scenario {
 fn exportable_notice(archive: &Archive, calibration: Id, signer: u8, bias: i64) -> Result<Id> {
     let report = put(
         archive,
-        Format::A,
         Kind::Occurrence,
         "North readback",
         FOREIGN,
@@ -258,14 +246,13 @@ fn exportable_notice(archive: &Archive, calibration: Id, signer: u8, bias: i64) 
     )?;
     let notice = put(
         archive,
-        Format::A,
         Kind::Notice,
         "North correction",
         FOREIGN,
         json!({"bias":bias,"unit":"um","mode":"axial","interval":[1,1]}),
         vec![link("calibration", calibration), link("evidence", report)],
     )?;
-    fixture::sign(archive, Format::A, notice, FOREIGN, "calibration", signer)?;
+    fixture::sign(archive, notice, FOREIGN, "calibration", signer)?;
     Ok(notice)
 }
 
@@ -302,7 +289,7 @@ fn admitted_identity_changes_only_the_dependent_in_interval_use() -> Result<()> 
     assert_eq!(current.branches[0]["joint"], json!([150, 200]));
     assert_eq!(trial.impact(&after)?, [trial.measured.arguments[0]].into());
     assert!(
-        !a.impact(&after, trial.correction, &[], 10_000)?
+        !a.impact(&after, trial.correction, 10_000)?
             .by_kind
             .contains_key("argument")
     );
@@ -396,20 +383,13 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
     query.required_notices = vec![trial.correction];
     let receipt = assess(a, &before, &query)?;
     assert_eq!(receipt.result, Some(Standing::Refuted));
-    let receipt_id = deposit_receipt(a, &before, &query, &receipt, Format::B)?;
+    let receipt_id = deposit_receipt(a, &before, &query, &receipt)?;
     let receipt_inventory = a.snapshot("receipt", [before.id()?].into())?;
     assert_eq!(
         a.read(&receipt_inventory, receipt_id, "read")?.fields["evaluator"],
-        json!("rep-rust-rules-12")
+        json!("rep-rust-rules-13")
     );
-    let label = a.label(
-        &receipt_inventory,
-        receipt_id,
-        "synthetic",
-        None,
-        None,
-        Format::B,
-    )?;
+    let label = a.label(&receipt_inventory, receipt_id, "synthetic", None, None)?;
     let withdrawal = record(
         a,
         Kind::Notice,
@@ -417,7 +397,7 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
         json!({"action":"withdraw","reason":"equipment register corrected"}),
         vec![link("target", identity)],
     )?;
-    fixture::sign(a, Format::B, withdrawal, LOCAL, "notice", 9)?;
+    fixture::sign(a, withdrawal, LOCAL, "notice", 9)?;
     let after = trial.head()?;
     let result = assess(a, &after, &query)?;
     assert_eq!(result.result, Some(Standing::Unresolved));
@@ -430,7 +410,6 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
     let mut request = TrainingRequest {
         feature_cutoff: trial.before.id()?,
         forecast_plan: None,
-        mappings: vec![],
         label_head: after.id()?,
         policy: query.policy,
         standing: LabelStanding::Historical,
@@ -443,10 +422,10 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
         independent_roles: Default::default(),
         binary: true,
     };
-    let historical = a.training_manifest(&request, Format::B)?;
+    let historical = a.training_manifest(&request)?;
     assert_eq!(historical.included, [label], "{:?}", historical.withheld);
     request.standing = LabelStanding::Current;
-    let current = a.training_manifest(&request, Format::B)?;
+    let current = a.training_manifest(&request)?;
     assert!(current.included.is_empty());
     assert!(current.withheld[&label].contains("requires reassessment"));
     Ok(())
@@ -517,14 +496,13 @@ fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<
     )?;
     let withdrawal = put(
         a,
-        Format::A,
         Kind::Notice,
         "North withdrawal",
         FOREIGN,
         json!({"action":"withdraw","reason":"reference was out of tolerance","mode":"axial","interval":[1,1]}),
         vec![link("target", trial.source_calibration)],
     )?;
-    fixture::sign(a, Format::A, withdrawal, FOREIGN, "notice", 1)?;
+    fixture::sign(a, withdrawal, FOREIGN, "notice", 1)?;
     let head = trial.head()?;
     let mut query = trial.measured.clone();
     query.required_notices = vec![withdrawal];
@@ -538,7 +516,7 @@ fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<
     let outside = assess(a, &head, &outside)?;
     assert_eq!(outside.result, Some(Standing::Supported));
     assert!(outside.horizon_complete && outside.applicable_notices.is_empty());
-    let impact = a.impact_with_policy(&head, withdrawal, &[], 10_000, Some(query.policy))?;
+    let impact = a.impact_with_policy(&head, withdrawal, 10_000, Some(query.policy))?;
     assert_eq!(impact.by_kind["argument"], [query.arguments[0]].into());
     assert!(
         !impact
@@ -576,15 +554,9 @@ fn foreign_withdrawal_reaches_local_receipt_and_label() -> Result<()> {
     let archive = &trial.archive;
     let historical = assess(archive, &trial.before, &trial.measured)?;
     assert_eq!(historical.result, Some(Standing::Supported));
-    let receipt = deposit_receipt(
-        archive,
-        &trial.before,
-        &trial.measured,
-        &historical,
-        Format::B,
-    )?;
+    let receipt = deposit_receipt(archive, &trial.before, &trial.measured, &historical)?;
     let label_horizon = archive.snapshot("deposited local result", [trial.before.id()?].into())?;
-    let label = archive.label(&label_horizon, receipt, "synthetic", None, None, Format::B)?;
+    let label = archive.label(&label_horizon, receipt, "synthetic", None, None)?;
     trial.identity(
         trial.local_calibration,
         trial.local_original,
@@ -595,21 +567,20 @@ fn foreign_withdrawal_reaches_local_receipt_and_label() -> Result<()> {
     )?;
     let withdrawal = put(
         archive,
-        Format::A,
         Kind::Notice,
         "North withdrawal",
         FOREIGN,
         json!({"action":"withdraw","reason":"reference was out of tolerance","mode":"axial","interval":[1,1]}),
         vec![link("target", trial.source_calibration)],
     )?;
-    fixture::sign(archive, Format::A, withdrawal, FOREIGN, "notice", 1)?;
+    fixture::sign(archive, withdrawal, FOREIGN, "notice", 1)?;
     let head = trial.head()?;
     let mut query = trial.measured.clone();
     query.required_notices = vec![withdrawal];
     let current = assess(archive, &head, &query)?;
     assert_eq!(current.result, Some(Standing::Unresolved));
     assert!(current.applicable_notices.contains(&withdrawal));
-    let impact = archive.impact_with_policy(&head, withdrawal, &[], 10_000, Some(query.policy))?;
+    let impact = archive.impact_with_policy(&head, withdrawal, 10_000, Some(query.policy))?;
     assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
     assert!(
         impact
@@ -634,8 +605,8 @@ fn delegate(
 ) -> Result<Query> {
     let original = assess(archive, snapshot, query)?;
     assert_eq!(original.result, Some(standing));
-    let receipt = deposit_receipt(archive, snapshot, query, &original, Format::B)?;
-    fixture::sign(archive, Format::B, receipt, LOCAL, "assessor", 4)?;
+    let receipt = deposit_receipt(archive, snapshot, query, &original)?;
+    fixture::sign(archive, receipt, LOCAL, "assessor", 4)?;
     let argument = record(
         archive,
         Kind::Argument,
@@ -701,7 +672,7 @@ fn delegation_reassesses_only_the_use_affected_by_a_linked_correction() -> Resul
         json!({"action":"withdraw","reason":"corrected equipment register"}),
         vec![link("target", identity)],
     )?;
-    fixture::sign(archive, Format::B, withdrawal, LOCAL, "notice", 9)?;
+    fixture::sign(archive, withdrawal, LOCAL, "notice", 9)?;
     assert_eq!(
         assess(archive, &trial.head()?, &revised)?.result,
         Some(Standing::Unresolved)

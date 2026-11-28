@@ -2,7 +2,7 @@ use crate::{
     executor::{Dispatch, Request},
     profile::{Document, Kind, PUBLIC, attest, link},
     store::{Archive, Snapshot},
-    wire::{Format, Id},
+    wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,6 @@ impl Archive {
         authority_keys: &BTreeSet<String>,
         witness: &ed25519_dalek::SigningKey,
         now: u64,
-        f: Format,
     ) -> Result<Execution> {
         ensure!(
             r.operation == "verify-payload",
@@ -131,7 +130,7 @@ impl Archive {
             let occurrence = witness.map(|x| x.parse()).transpose()?;
             let closure = match (state.as_str(), occurrence) {
                 ("observed", Some(id)) => {
-                    Some(self.close_payload_check(f, r, &decision, plan_id, id)?)
+                    Some(self.close_payload_check(r, &decision, plan_id, id)?)
                 }
                 _ => None,
             };
@@ -163,7 +162,7 @@ impl Archive {
         )?;
         let tx = self.db.unchecked_transaction()?;
         let public = Id::blob(PUBLIC);
-        let id = self.document(&report, f, public)?;
+        let id = self.document(&report, public)?;
         let signature = self.document(
             &attest(
                 id,
@@ -172,13 +171,12 @@ impl Archive {
                 "research-policy-1",
                 witness,
             )?,
-            f,
             public,
         )?;
         let head = self.snapshot("local-executor", [s.id()?].into())?;
         let trusted = [hex::encode(witness.verifying_key().to_bytes())].into();
         self.reconcile_attempt(&head, &r.attempt, id, signature, &trusted)?;
-        let closure = self.close_payload_check(f, r, &decision, plan_id, id)?;
+        let closure = self.close_payload_check(r, &decision, plan_id, id)?;
         tx.commit()?;
         Ok(Execution {
             state: "observed".into(),
@@ -188,7 +186,6 @@ impl Archive {
     }
     fn close_payload_check(
         &self,
-        f: Format,
         r: &Request,
         decision: &Document,
         plan: Id,
@@ -220,7 +217,6 @@ impl Archive {
                     link("occurrence", id),
                 ],
             )?,
-            f,
             Id::blob(PUBLIC),
         )
     }
@@ -237,7 +233,7 @@ pub struct Selection {
 }
 impl Archive {
     /// Rank observational plans for one decision problem. Execution independently rechecks authority.
-    pub fn select(&self, s: &Snapshot, request: &Selection, f: Format) -> Result<Id> {
+    pub fn select(&self, s: &Snapshot, request: &Selection) -> Result<Id> {
         let question = self.read(s, request.question, "read")?;
         ensure!(
             question.kind == Kind::Question && !request.proposals.is_empty(),
@@ -334,7 +330,6 @@ impl Archive {
                 }),
                 links,
             )?,
-            f,
             Id::blob(PUBLIC),
         )
     }

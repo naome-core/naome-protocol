@@ -81,7 +81,7 @@ impl Archive {
 
     pub(crate) fn selected_search_id(&self, head: Option<Id>) -> Result<Id> {
         if let Some(head) = head {
-            return self.current_head_id(head);
+            return Ok(head);
         }
         let pin = self.search_pin()?;
         let full = self.latest_full_seal()?.map(|seal| seal.0);
@@ -107,9 +107,9 @@ impl Archive {
         full: Option<Id>,
     ) -> Result<Option<Id>> {
         if let Some(head) = pin.or(full) {
-            return self.current_head_id(head).map(Some);
+            return Ok(Some(head));
         }
-        // Older archives may contain only retained snapshots, without full-seal metadata.
+        // A selected or imported snapshot can be the only cut in a new archive.
         let fallback: Option<String> = self.db.query_row(
             "SELECT coalesce(
                 (SELECT id FROM heads WHERE NOT EXISTS (
@@ -119,9 +119,7 @@ impl Archive {
             [],
             |row| row.get(0),
         )?;
-        fallback
-            .map(|head| self.current_head_id(head.parse()?))
-            .transpose()
+        fallback.map(|head| head.parse()).transpose()
     }
 
     /// Return the authenticated selected header without loading its inventory.
@@ -540,8 +538,9 @@ impl Archive {
     ) -> Result<SearchReport> {
         if let Ok(bytes) = resolve(id) {
             let document = id
-                .format()
-                .and_then(|format| Self::decode_document(format, &bytes, &mut resolve).ok());
+                .is_record()
+                .then(|| Self::decode_document(&bytes, &mut resolve).ok())
+                .flatten();
             if options
                 .kind
                 .is_none_or(|kind| document.as_ref().is_some_and(|d| d.kind == kind))

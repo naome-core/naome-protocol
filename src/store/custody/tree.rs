@@ -40,8 +40,6 @@ pub struct PageIo {
     pub backing_written_bytes: u64,
 }
 
-const PATCH: u8 = 2;
-const MAX_DEPTH: u8 = 4;
 const COMPRESSED: u8 = 3;
 
 /// Physical encoding only. Inventory identity always commits the canonical JSON.
@@ -75,7 +73,7 @@ impl<'a> Tree<'a> {
             order: VecDeque::new(),
         }
     }
-    fn backing(&mut self, id: Id, hops: u8) -> Result<Vec<u8>> {
+    fn backing(&mut self, id: Id) -> Result<Vec<u8>> {
         let stored: Vec<u8> = self
             .db
             .prepare_cached("SELECT data FROM custody_pages WHERE id=?")?
@@ -88,24 +86,6 @@ impl<'a> Tree<'a> {
         let bytes = if stored.first() == Some(&COMPRESSED) {
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&stored[1..], MAX_PAGE)
                 .map_err(|_| anyhow::anyhow!("invalid compressed inventory page"))?
-        } else if stored.first() == Some(&PATCH) {
-            ensure!(
-                hops < MAX_DEPTH && stored.len() >= 37,
-                "invalid backing chain"
-            );
-            let base_id = Id::from_blob_digest(stored[1..33].try_into()?);
-            let base = self.backing(base_id, hops + 1)?;
-            let prefix = u16::from_be_bytes(stored[33..35].try_into()?) as usize;
-            let suffix = u16::from_be_bytes(stored[35..37].try_into()?) as usize;
-            ensure!(
-                prefix + suffix <= base.len() && prefix + suffix + stored.len() - 37 <= MAX_PAGE,
-                "invalid backing splice"
-            );
-            let mut bytes = Vec::with_capacity(prefix + suffix + stored.len() - 37);
-            bytes.extend_from_slice(&base[..prefix]);
-            bytes.extend_from_slice(&stored[37..]);
-            bytes.extend_from_slice(&base[base.len() - suffix..]);
-            bytes
         } else {
             stored
         };
@@ -113,7 +93,7 @@ impl<'a> Tree<'a> {
         Ok(bytes)
     }
     pub(in crate::store) fn read(&mut self, id: Id) -> Result<Page> {
-        let bytes = self.backing(id, 0)?;
+        let bytes = self.backing(id)?;
         self.io.reads += 1;
         self.io.read_bytes += bytes.len() as u64;
         Ok(serde_json::from_slice(&bytes)?)

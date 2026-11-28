@@ -6,7 +6,7 @@ use naome_protocol::{
     fixture::{self, fixture_key, put, sign},
     profile::{Document, Kind, Link, PUBLIC, link},
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
@@ -15,13 +15,12 @@ const SCOPE: &str = "bridge opening";
 const METHOD: &str = "reviewed-warrant";
 
 fn record(db: &Archive, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
-    put(db, Format::B, kind, "bridge", SCOPE, fields, links)
+    put(db, kind, "bridge", SCOPE, fields, links)
 }
 
 fn profile(db: &Archive, polarity: &str, criteria: Value) -> Result<Id> {
     put(
         db,
-        Format::B,
         Kind::Profile,
         "register interpretation",
         METHOD,
@@ -34,7 +33,6 @@ fn policy(db: &Archive, profiles: &[Id], correction_source: Id) -> Result<Id> {
     let key = |seed| hex::encode(fixture_key(seed).verifying_key().to_bytes());
     put(
         db,
-        Format::B,
         Kind::Policy,
         "recipient",
         "research-policy-1",
@@ -76,8 +74,8 @@ fn review(
 }
 
 fn submit(db: &Archive, review: &Document, seed: u8) -> Result<(Id, Id)> {
-    let id = db.document(review, Format::B, Id::blob(PUBLIC))?;
-    Ok((id, sign(db, Format::B, id, SCOPE, "archivist", seed)?))
+    let id = db.document(review, Id::blob(PUBLIC))?;
+    Ok((id, sign(db, id, SCOPE, "archivist", seed)?))
 }
 
 fn argument(db: &Archive, claim: Id, profile: Id, reviews: &[Id]) -> Result<Id> {
@@ -122,7 +120,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let db = Archive::open(root.join("trial.sqlite"))?;
-    let calibration = fixture::seed(&db, Format::A)?;
+    let calibration = fixture::seed(&db)?;
     let physical = assess_cli(root, calibration.s0, &calibration.queries[2], true)?;
     assert_eq!(physical["receipt"]["result"], "supported");
     assert!(
@@ -207,7 +205,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
         json!({"rule":"dating","test":"date","status":"pass"}),
         vec![link("claim", opening)],
     )?;
-    sign(&db, Format::B, signoff, SCOPE, "archivist", 10)?;
+    sign(&db, signoff, SCOPE, "archivist", 10)?;
     let uncited = record(
         &db,
         Kind::Argument,
@@ -264,7 +262,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
         json!({"action":"correct-input","coverage":extent,"reason":"June was a transcription error."}),
         vec![link("source-version", register), link("evidence", revised)],
     )?;
-    sign(&db, Format::B, notice, SCOPE, "input-correction", 11)?;
+    sign(&db, notice, SCOPE, "input-correction", 11)?;
     let amended = db.snapshot("amended watch register", [initial].into())?;
     let after = amended.id()?.to_string();
     let reader_dir = tempfile::tempdir()?;

@@ -18,4 +18,4 @@ nao find reading
 
 Set `NAO_ARCHIVE` to an absolute path to use the same archive from other directories. `nao status` shows the active archive and evidence awaiting a snapshot. After capturing more evidence, run `nao snapshot research --continue` to advance the full snapshot. Run `nao --help` to list commands or `nao COMMAND --help` for a command’s options.
 
-The [whitepaper](spec/research-evidence-protocol.pdf) describes the scientific model, its assumptions and worked examples. A [complete exchange file](spec/examples/exchange.json) and [format A](spec/kits/A.json) and [format B](spec/kits/B.json) bootstrap kits provide machine-readable examples.
+The [whitepaper](spec/research-evidence-protocol.pdf) describes the scientific model, its assumptions and worked examples. A [complete exchange file](spec/examples/exchange.json) and the [CBOR bootstrap kit](spec/kits/A.json) provide machine-readable examples.

@@ -6,7 +6,7 @@ use naome_protocol::{
     fixture::{self, put},
     profile::{Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,25 +16,22 @@ use tempfile::tempdir;
 fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("state");
-    let a = Archive::open(&path)?;
+    let mut a = Archive::open(&path)?;
     a.resource("samples", 3)?;
-    let f = Format::A;
     let key = fixture::fixture_key(17);
     let trusted = BTreeSet::from([hex::encode(key.verifying_key().to_bytes())]);
     let auth = put(
         &a,
-        f,
         Kind::Authority,
         "sample",
         "lab",
         json!({"actor":"station","operation":"observe","valid":[10,20],"ceilings":{"samples":2}}),
         vec![],
     )?;
-    let sig = fixture::sign(&a, f, auth, "lab", "executor", 17)?;
+    let sig = fixture::sign(&a, auth, "lab", "executor", 17)?;
     let decision = |name: &str| {
         put(
             &a,
-            f,
             Kind::Decision,
             "sample",
             "lab",
@@ -53,28 +50,19 @@ fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> 
         costs: BTreeMap::from([("samples".into(), 1)]),
     };
     let second = decision("2")?;
-    let legacy = Request {
-        attempt: "legacy".into(),
-        decision: decision("legacy")?,
+    let prior = Request {
+        attempt: "prior".into(),
+        decision: decision("prior")?,
         ..serde_json::from_slice(&serde_json::to_vec(&req)?)?
     };
     let s = a.snapshot("station", BTreeSet::new())?;
+    assert_eq!(a.reserve(&s, &prior, &trusted, 12)?, Dispatch::Reserved);
     drop(a);
-    let old = rusqlite::Connection::open(&path)?;
-    old.execute(
-        "UPDATE limits SET capacity=capacity-1 WHERE resource='samples'",
-        [],
-    )?;
-    old.execute(
-        "INSERT INTO attempts VALUES(?,?,'execution-unknown',NULL)",
-        rusqlite::params![legacy.attempt, serde_json::to_vec(&legacy)?],
-    )?;
-    drop(old);
     let mut a = Archive::open(&path)?;
     assert!(a.reserve(&s, &req, &trusted, 21).is_err());
     // General read access does not grant the public authority required for dispatch.
     let approved = req.decision;
-    req.decision = a.document(&a.read(&s, approved, "read")?, f, Id::blob(READ_ONLY))?;
+    req.decision = a.document(&a.read(&s, approved, "read")?, Id::blob(READ_ONLY))?;
     let restricted = a.snapshot("readable decision", [s.id()?].into())?;
     assert!(a.read(&restricted, req.decision, "read").is_ok());
     assert!(a.reserve(&restricted, &req, &trusted, 12).is_err());
@@ -91,14 +79,13 @@ fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> 
     );
     let witness = put(
         &a,
-        f,
         Kind::Occurrence,
         "sample",
         "lab",
         json!({"execution":"observed","attempt":"1"}),
         vec![link("decision", req.decision)],
     )?;
-    let signed = fixture::sign(&a, f, witness, "lab", "readback", 17)?;
+    let signed = fixture::sign(&a, witness, "lab", "readback", 17)?;
     let s = a.snapshot("station", [s.id()?].into())?;
     a.reconcile_attempt(&s, "1", witness, signed, &trusted)?;
     assert!(matches!(
@@ -117,15 +104,9 @@ fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> 
     Ok(())
 }
 
-fn payload_check_request(
-    archive: &Archive,
-    f: Format,
-    descriptor: Id,
-    attempt: &str,
-) -> Result<Request> {
+fn payload_check_request(archive: &Archive, descriptor: Id, attempt: &str) -> Result<Request> {
     let question = put(
         archive,
-        f,
         Kind::Question,
         "sample",
         "session",
@@ -134,7 +115,6 @@ fn payload_check_request(
     )?;
     let plan = put(
         archive,
-        f,
         Kind::Plan,
         "sample",
         "session",
@@ -143,17 +123,15 @@ fn payload_check_request(
     )?;
     let auth = put(
         archive,
-        f,
         Kind::Authority,
         "sample",
         "session",
         json!({"actor":"analyst","operation":"verify-payload","valid":[0,100],"ceilings":{"bytes":16}}),
         vec![],
     )?;
-    let sig = fixture::sign(archive, f, auth, "session", "executor", 8)?;
+    let sig = fixture::sign(archive, auth, "session", "executor", 8)?;
     let d = put(
         archive,
-        f,
         Kind::Decision,
         "sample",
         "session",
@@ -186,7 +164,7 @@ fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
     let before = archive.snapshot("before capture", BTreeSet::new())?;
 
     let err = archive
-        .capture(&b"newret"[..], "text/plain", 3, public, Format::A)
+        .capture(&b"newret"[..], "text/plain", 3, public)
         .unwrap_err();
     assert!(err.to_string().contains("locally withdrawn chunk"), "{err}");
     assert!(err.to_string().contains(&retired.to_string()));
@@ -206,10 +184,9 @@ fn retry_returns_a_not_executed_readback_after_reopening() -> Result<()> {
     let dir = tempdir()?;
     let db = dir.path().join("archive.sqlite");
     let mut a = Archive::open(&db)?;
-    let f = Format::A;
-    let descriptor = a.capture(&b"abcabcab"[..], "text/plain", 3, Id::blob(PUBLIC), f)?;
-    let request = payload_check_request(&a, f, descriptor, "original")?;
-    let follow_up = payload_check_request(&a, f, descriptor, "follow-up")?;
+    let descriptor = a.capture(&b"abcabcab"[..], "text/plain", 3, Id::blob(PUBLIC))?;
+    let request = payload_check_request(&a, descriptor, "original")?;
+    let follow_up = payload_check_request(&a, descriptor, "follow-up")?;
     assert_eq!(request.authority, follow_up.authority);
     let key = fixture::fixture_key(8);
     let keys = [hex::encode(key.verifying_key().to_bytes())].into();
@@ -219,21 +196,20 @@ fn retry_returns_a_not_executed_readback_after_reopening() -> Result<()> {
     assert_eq!(a.reserve(&before, &request, &keys, 50)?, Dispatch::Reserved);
     let witness = put(
         &a,
-        f,
         Kind::Occurrence,
         "sample",
         "session",
         json!({"attempt":"original","execution":"not-executed"}),
         vec![link("decision", request.decision)],
     )?;
-    let signature = fixture::sign(&a, f, witness, "session", "readback", 8)?;
+    let signature = fixture::sign(&a, witness, "session", "readback", 8)?;
     let head = a.snapshot("readback", [before.id()?].into())?;
     a.reconcile_attempt(&head, &request.attempt, witness, signature, &keys)?;
     drop(a);
 
     let mut a = Archive::open(&db)?;
     for now in [51, 52] {
-        let retry = a.execute_payload_check(&before, &request, &keys, &key, now, f)?;
+        let retry = a.execute_payload_check(&before, &request, &keys, &key, now)?;
         assert_eq!(retry.state, "not-executed");
         assert_eq!(retry.occurrence, Some(witness));
         assert!(retry.closure.is_none());
@@ -249,11 +225,10 @@ fn retry_returns_a_not_executed_readback_after_reopening() -> Result<()> {
 #[test]
 fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
     let mut a = Archive::memory()?;
-    let f = Format::B;
     let public = Id::blob(PUBLIC);
     let bytes = b"abcabcab";
-    let descriptor = a.capture(&bytes[..], "text/plain", 3, public, f)?;
-    let req = payload_check_request(&a, f, descriptor, "capture-1")?;
+    let descriptor = a.capture(&bytes[..], "text/plain", 3, public)?;
+    let req = payload_check_request(&a, descriptor, "capture-1")?;
     let key = fixture::fixture_key(8);
     let keys = [hex::encode(key.verifying_key().to_bytes())].into();
     a.resource("bytes", 8)?;
@@ -267,7 +242,7 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
     );
     let mut altered = a.read(&s, descriptor, "read")?;
     altered.inputs.swap(0, 1);
-    let invalid = a.document(&altered, f, public)?;
+    let invalid = a.document(&altered, public)?;
     assert!(
         a.materialize(
             &a.snapshot("altered", BTreeSet::new())?,
@@ -278,10 +253,10 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
         )
         .is_err()
     );
-    let first = a.execute_payload_check(&s, &req, &keys, &key, 50, f)?;
+    let first = a.execute_payload_check(&s, &req, &keys, &key, 50)?;
     assert_eq!(first.state, "observed");
     let closed = first.closure.unwrap();
-    let again = a.execute_payload_check(&s, &req, &keys, &key, 51, f)?;
+    let again = a.execute_payload_check(&s, &req, &keys, &key, 51)?;
     assert_eq!(again.closure, Some(closed));
     let head = a.snapshot("complete", [s.id()?].into())?;
     assert_eq!(
@@ -322,10 +297,8 @@ fn finite_observation_value_uses_posterior_best_decisions() -> Result<()> {
 fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
     use naome_protocol::investigation::Selection;
     let a = Archive::memory()?;
-    let f = Format::A;
     let q = put(
         &a,
-        f,
         Kind::Question,
         "reference",
         "one event",
@@ -335,7 +308,6 @@ fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
     let plan = |cost: u64, joint: Value| {
         put(
             &a,
-            f,
             Kind::Plan,
             "reference",
             "one event",
@@ -356,7 +328,6 @@ fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
             objective: "decision loss".into(),
             loss_unit: "points".into(),
         },
-        f,
     )?;
     let d = a.read(&a.snapshot("result", [s.id()?].into())?, selection, "read")?;
     assert_eq!(d.one("selected")?, chosen);
@@ -369,13 +340,11 @@ fn planner_compares_large_gains_under_the_same_prior() -> Result<()> {
     use naome_protocol::investigation::Selection;
 
     let archive = Archive::memory()?;
-    let format = Format::A;
     let mass = 1_000_000_000_000u64;
     let loss = 10_000_000_000_000_000i64;
     let losses = [[0, loss], [loss, 0]];
     let question = put(
         &archive,
-        format,
         Kind::Question,
         "choice",
         "test",
@@ -385,7 +354,6 @@ fn planner_compares_large_gains_under_the_same_prior() -> Result<()> {
     let plan = |cost| {
         put(
             &archive,
-            format,
             Kind::Plan,
             "choice",
             "test",
@@ -407,7 +375,6 @@ fn planner_compares_large_gains_under_the_same_prior() -> Result<()> {
             objective: "loss".into(),
             loss_unit: "points".into(),
         },
-        format,
     )?;
     let after = archive.snapshot("choice", [snapshot.id()?].into())?;
     assert_eq!(

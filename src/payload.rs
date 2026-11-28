@@ -1,7 +1,7 @@
 use crate::{
     profile::{Document, Kind, PUBLIC, allows, link},
     store::{Archive, ObjectAvailability, Snapshot},
-    wire::{Format, Id, MAX_BYTES},
+    wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, TransactionBehavior};
@@ -46,10 +46,9 @@ impl Archive {
         media: &str,
         chunk_size: usize,
         access: Id,
-        f: Format,
     ) -> Result<Id> {
         let tx = self.db.unchecked_transaction()?;
-        let id = self.capture_payload(source, media, chunk_size, access, f)?;
+        let id = self.capture_payload(source, media, chunk_size, access)?;
         tx.commit()?;
         Ok(id)
     }
@@ -61,7 +60,6 @@ impl Archive {
         media: &str,
         chunk_size: usize,
         context: CaptureContext<'_>,
-        f: Format,
     ) -> Result<LinkedCapture> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut target_access = Id::blob(PUBLIC);
@@ -92,7 +90,7 @@ impl Archive {
             target_access
         };
         self.check_access(access, |policy| allows(policy, "read"))?;
-        let descriptor = self.capture_payload(source, media, chunk_size, access, f)?;
+        let descriptor = self.capture_payload(source, media, chunk_size, access)?;
         let fields = match context.note {
             Some(note) => json!({"note":note}),
             None => json!({}),
@@ -105,7 +103,6 @@ impl Archive {
                 fields,
                 vec![link("context", context.target), link("payload", descriptor)],
             )?,
-            f,
             occurrence_access,
         )?;
         tx.commit()?;
@@ -121,7 +118,6 @@ impl Archive {
         media: &str,
         chunk_size: usize,
         access: Id,
-        f: Format,
     ) -> Result<Id> {
         ensure!(
             !media.is_empty() && (1..=MAX_BYTES).contains(&chunk_size),
@@ -164,7 +160,7 @@ impl Archive {
             json!({"algorithm":"SHA-256","sha256":hex::encode(digest.finalize()),"length":offset,"media":media}),
             chunks,
         )?;
-        self.document(&d, f, access)
+        self.document(&d, access)
     }
     /// Write into an unpublished staging destination. Success certifies the complete sequence.
     pub fn materialize(
@@ -222,9 +218,7 @@ impl Document {
         let mut offset = 0u64;
         for e in &self.inputs {
             ensure!(
-                e.role == "chunk"
-                    && e.qualifier == offset.to_string()
-                    && e.target.format().is_none(),
+                e.role == "chunk" && e.qualifier == offset.to_string() && !e.target.is_record(),
                 "invalid position or chunk reference"
             );
             let b = resolve(e.target)?;
@@ -281,7 +275,6 @@ mod tests {
             "application/octet-stream",
             5,
             Id::blob(PUBLIC),
-            Format::A,
         )?;
         let head = writer.snapshot_id("slow destination", Default::default())?;
         writer.db.busy_timeout(Duration::from_millis(5))?;

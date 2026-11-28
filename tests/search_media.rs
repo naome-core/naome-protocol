@@ -8,7 +8,7 @@ use naome_protocol::{
         SearchOptions,
     },
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use std::{fs, path::PathBuf, time::Instant};
 
@@ -42,13 +42,7 @@ fn embeddinggemma_searches_original_media_in_both_directions() -> Result<()> {
     let mut assets = Vec::new();
     for (file, media_type, query) in cases {
         let bytes = fs::read(fixtures.join(file))?;
-        let id = archive.capture(
-            bytes.as_slice(),
-            media_type,
-            128 * 1024,
-            Id::blob(PUBLIC),
-            Format::B,
-        )?;
+        let id = archive.capture(bytes.as_slice(), media_type, 128 * 1024, Id::blob(PUBLIC))?;
         assets.push((bytes, id, media_type, query));
     }
     let mut captions = Vec::new();
@@ -77,7 +71,7 @@ fn embeddinggemma_searches_original_media_in_both_directions() -> Result<()> {
             serde_json::json!({"statement": statement}),
             vec![],
         )?;
-        captions.push(archive.document(&document, Format::A, Id::blob(PUBLIC))?);
+        captions.push(archive.document(&document, Id::blob(PUBLIC))?);
     }
     for subject in [
         "Geomagnetic survey",
@@ -91,7 +85,7 @@ fn embeddinggemma_searches_original_media_in_both_directions() -> Result<()> {
             serde_json::json!({"statement": subject}),
             vec![],
         )?;
-        archive.document(&document, Format::A, Id::blob(PUBLIC))?;
+        archive.document(&document, Id::blob(PUBLIC))?;
     }
     let snap = archive.snapshot("media trial", Default::default())?;
     let options = SearchOptions {

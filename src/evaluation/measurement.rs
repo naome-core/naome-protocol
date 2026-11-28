@@ -24,7 +24,6 @@ impl EvaluationContext<'_, '_> {
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
     ) -> Result<Vec<(Id, i64)>> {
-        let targets = self.aliases.endpoints(target);
         let measurement = MeasurementUse::measured(mode, event);
         let mut branches = BTreeMap::new();
         let mut seen = BTreeSet::new();
@@ -35,9 +34,7 @@ impl EvaluationContext<'_, '_> {
             if self.scoped_corrections && DependencyCorrection::is_correction(n) {
                 continue;
             }
-            let direct = n
-                .roles("calibration")
-                .any(|candidate| targets.contains(&candidate));
+            let direct = n.roles("calibration").any(|candidate| target == candidate);
             let mut scope = scope;
             let signature = if direct {
                 if !Notice(n).calibration_applies(scope, measurement)? {
@@ -56,9 +53,9 @@ impl EvaluationContext<'_, '_> {
                 };
                 let Some((_, identity)) = self
                     .calibration_identities
-                    .recipients_for(&self.aliases, linked_notice.source)
+                    .recipients_for(linked_notice.source)
                     .find(|(recipient, proof)| {
-                        targets.contains(recipient)
+                        target == *recipient
                             && proof.recipient_scope == scope
                             && proof.source_scope == n.scope
                             && proof.mode == mode
@@ -150,11 +147,9 @@ impl EvaluationContext<'_, '_> {
             if self.challenged(scope, &premises.visited, measurement, out, withdrawals)? {
                 continue;
             }
-            let aliases = self.aliases.endpoints(id);
-            if seen.is_disjoint(&aliases) {
+            if seen.insert(id) {
                 branches.insert(id, n.field("bias")?);
             }
-            seen.extend(aliases);
         }
         ensure!(
             !correction_applies || !branches.is_empty(),
@@ -305,7 +300,7 @@ impl EvaluationContext<'_, '_> {
                 "integer micrometres; subtract differential bias once",
                 &a.roles("reading").collect::<Vec<_>>(),
             );
-            if self.rules.arguments.check_only(&pred) {
+            if super::check_only(&pred) {
                 out.check(&pred, score, "frozen hull rule", &[a.one("plan")?]);
             } else {
                 if joint[0] > joint[1] {

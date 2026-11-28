@@ -41,7 +41,7 @@ impl Archive {
                 )?;
                 tx.execute("INSERT INTO rep_search_head_sets SELECT ?,set_id FROM rep_search_head_sets WHERE head=?",params![head,key])?;
                 for member in child.delta {
-                    if member.id.format().is_some() {
+                    if member.id.is_record() {
                         let id = member.id.to_string();
                         tx.execute("INSERT OR IGNORE INTO rep_search_waiting(source,head,object,ready) SELECT ?1,?2,?1,1
                             WHERE NOT EXISTS(SELECT 1 FROM rep_search_visible WHERE head=?2 AND object=?1)",params![id,head])?;

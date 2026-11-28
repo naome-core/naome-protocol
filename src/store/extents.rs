@@ -7,21 +7,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 // This keeps small values in one indexed row on the default SQLite page size.
 const INLINE_BYTES: usize = 512;
 
-fn has_inline_data(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('archive_extents') WHERE name='inline_data')",
-        [],
-        |row| row.get(0),
-    )?)
-}
-
-pub(super) fn upgrade(db: &Connection) -> Result<()> {
-    if !has_inline_data(db)? {
-        db.execute_batch("ALTER TABLE archive_extents ADD COLUMN inline_data BLOB;")?;
-    }
-    Ok(())
-}
-
 pub(super) fn put(db: &Connection, id: Id, data: &[u8], access: Id) -> Result<ObjectAvailability> {
     let tx = if db.is_autocommit() {
         Some(rusqlite::Transaction::new_unchecked(

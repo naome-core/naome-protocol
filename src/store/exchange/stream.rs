@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Write};
 
 const FORMAT: &str = "naome-archive-stream";
-const ARCHIVED_STREAM: &str = "rep-exchange-stream-1";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Witness {
@@ -25,7 +24,7 @@ enum StreamRow {
     Packet(Packet),
     End(()),
 }
-const MAX_HEADER: usize = 64 * 1024 * 1024;
+const MAX_HEADER: usize = 32 * 1024;
 const MAX_PACKET: usize = 2 * MAX_BYTES + 512;
 
 #[derive(Serialize, Deserialize)]
@@ -44,11 +43,7 @@ impl Archive {
         purpose: &str,
         mut output: impl Write,
     ) -> Result<usize> {
-        if snapshot.manifest.is_none() {
-            let head = self.convert_archived(snapshot.id()?, snapshot)?;
-            return self.export_stream_head(head, purpose, &mut output);
-        }
-        self.write_stream(snapshot.manifest()?, Some(snapshot), purpose, &mut output)
+        self.write_stream(snapshot.manifest(), Some(snapshot), purpose, &mut output)
     }
     /// Ordinary read disclosure visits bounded inventory paths. Training additionally checks
     /// the selected scientific evidence closure for each candidate.
@@ -58,7 +53,6 @@ impl Archive {
         purpose: &str,
         output: &mut dyn Write,
     ) -> Result<usize> {
-        let head = self.current_head_id(head)?;
         let manifest = self.active_manifest(head)?;
         let view = if purpose == "train" {
             Some(self.head(head)?)
@@ -160,17 +154,9 @@ impl Archive {
         let mut input = input.take(max_bytes);
         let mut line = Vec::new();
         read_line(&mut input, &mut line, MAX_HEADER)?;
-        let incoming: Header<super::super::snapshot::StoredHeader> = serde_json::from_slice(&line)?;
-        let header = Header {
-            format: incoming.format,
-            head: incoming.head,
-            snapshot: incoming.snapshot.into_snapshot(),
-        };
+        let header: Header<super::Manifest> = serde_json::from_slice(&line)?;
         ensure!(
-            (header.format == FORMAT
-                && header.snapshot.manifest.is_some()
-                && line.len() <= 32 * 1024)
-                || (header.format == ARCHIVED_STREAM && header.snapshot.manifest.is_none()),
+            header.format == FORMAT,
             "unsupported exchange stream format"
         );
         ensure!(header.snapshot.id()? == header.head, "invalid bundle head");
@@ -186,21 +172,14 @@ impl Archive {
                 StreamRow::End(()) => break,
                 StreamRow::Packet(p) => p,
                 StreamRow::Witness(w) => {
-                    ensure!(
-                        header.format == FORMAT,
-                        "unexpected page in historical stream"
-                    );
                     witnesses.install(w.page, &w.data)?;
                     continue;
                 }
             };
             ensure!(
                 previous.is_none_or(|id| id < packet.id)
-                    && if let Some(m) = &header.snapshot.manifest {
-                        inventory.get(m.inventory, &packet.id.to_string())? == Some(packet.id)
-                    } else {
-                        header.snapshot.objects.contains(&packet.id)
-                    },
+                    && inventory.get(header.snapshot.inventory, &packet.id.to_string())?
+                        == Some(packet.id),
                 "unordered, duplicate or unexpected exchange packet"
             );
             add_packet(&tx, &packet, &mut bytes)?;
@@ -215,25 +194,12 @@ impl Archive {
             input.into_inner().fill_buf()?.is_empty(),
             "stream exceeds receiver byte limit"
         );
-        if let Some(m) = &header.snapshot.manifest {
-            m.verify(header.head)?;
-            witnesses.walk(m)?;
-        } else {
-            header.snapshot.verify_head(header.head)?
-        }
-
+        header.snapshot.verify(header.head)?;
+        witnesses.walk(&header.snapshot)?;
         witnesses.finish()?;
-        let head = if header.snapshot.manifest.is_none() {
-            if self.current_head_id(header.head)? == header.head {
-                save_imported_head(&tx, header.head, &header.snapshot)?;
-            }
-            self.convert_archived(header.head, &header.snapshot)?
-        } else {
-            save_imported_head(&tx, header.head, &header.snapshot)?;
-            header.head
-        };
+        save_imported_head(&tx, header.head, &Snapshot::header(header.snapshot))?;
         tx.commit()?;
-        Ok(head)
+        Ok(header.head)
     }
 }
 

@@ -1,15 +1,11 @@
-//! Admission of physical identity assertions, separate from format equivalence.
+//! Admission of evidence that two calibration records describe the same physical event.
 use super::{
     Status,
-    correction::{
-        LinkedCalibrationNotice, MeasurementUse, WithdrawalApplicability, WithdrawalRules,
-    },
+    correction::{LinkedCalibrationNotice, MeasurementUse, WithdrawalApplicability},
     inventory::EvidenceView,
 };
 use crate::{
-    migration::Equivalence,
     profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind},
-    store::ManifestEncoding,
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -33,9 +29,7 @@ impl EvidenceView<'_, '_> {
     }
 
     fn check_inventory(&self, head: Id, calibration: Id, original: Id) -> Result<String> {
-        let manifest =
-            self.store
-                .linked_snapshot_in(self.horizon, head, ManifestEncoding::Canonical)?;
+        let manifest = self.store.linked_snapshot_in(self.horizon, head)?;
         ensure!(
             manifest.objects.contains(&calibration) && manifest.objects.contains(&original),
             "calibration or original outside its asserted inventory"
@@ -104,19 +98,16 @@ impl CalibrationIdentities {
                 continue;
             }
             let to = evidence.calibration(recipient);
-            if to.as_ref().is_ok_and(|to| to.scope != assertion.scope)
-                || evidence.aliases.representative(source)
-                    == evidence.aliases.representative(recipient)
-            {
+            if to.as_ref().is_ok_and(|to| to.scope != assertion.scope) || source == recipient {
                 continue;
             }
             let slot = result
                 .by_source
-                .entry(evidence.aliases.representative(source))
+                .entry(source)
                 .or_default()
                 .entry(assertion.scope.clone())
                 .or_default()
-                .entry(evidence.aliases.representative(recipient))
+                .entry(recipient)
                 .or_default();
             let scope = [&from.scope, &assertion.scope];
             let endpoints = [source, recipient];
@@ -147,11 +138,10 @@ impl CalibrationIdentities {
 
     pub(crate) fn recipients_for(
         &self,
-        aliases: &Equivalence,
         source: Id,
     ) -> impl Iterator<Item = (Id, &AdmittedIdentity)> {
         self.by_source
-            .get(&aliases.representative(source))
+            .get(&source)
             .into_iter()
             .flat_map(BTreeMap::values)
             .filter_map(|targets| {
@@ -188,14 +178,8 @@ impl CalibrationIdentities {
             return Ok(foreign_uses);
         };
         let recipients: BTreeMap<_, _> = self
-            .recipients_for(evidence.aliases, linked.source)
+            .recipients_for(linked.source)
             .filter(|(_, proof)| proof.source_scope == notice.scope)
-            .flat_map(|(recipient, proof)| {
-                evidence
-                    .aliases
-                    .members(recipient)
-                    .map(move |id| (id, proof))
-            })
             .collect();
         if recipients.is_empty() {
             return Ok(foreign_uses);
@@ -220,15 +204,11 @@ impl CalibrationIdentities {
                     if document.fields.get("method").and_then(Value::as_str)
                         == Some("simultaneous-bounds") =>
                 {
-                    MeasurementUse::for_argument(
-                        document,
-                        |reading| docs.get(&reading),
-                        WithdrawalRules::Scoped,
-                    )
+                    MeasurementUse::for_argument(document, |reading| docs.get(&reading))
                 }
-                Kind::Occurrence if document.fields.contains_key("gauge") => Some(
-                    MeasurementUse::from_reading(document, WithdrawalRules::Scoped),
-                ),
+                Kind::Occurrence if document.fields.contains_key("gauge") => {
+                    Some(MeasurementUse::from_reading(document))
+                }
                 _ => None,
             };
             if let Some(measurement) = measurement {
@@ -385,7 +365,7 @@ fn challenged(
                 Some("withdraw" | "challenge" | "replace")
             )
             && notice.roles("target").any(|target| {
-                let targets = view.aliases.endpoints(target);
+                let targets = BTreeSet::from([target]);
                 !endpoints.iter().any(|id| targets.contains(id)) && !targets.is_disjoint(inputs)
             })
             && view

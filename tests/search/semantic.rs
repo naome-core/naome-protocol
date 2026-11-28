@@ -10,14 +10,12 @@ fn hybrid_search_resumes_vector_index_and_reuses_only_matching_models() -> Resul
         "振動",
         "振動の補正は温度変化の後に行われた。",
         public,
-        Format::A,
     )?;
     let other = claim(
         &archive,
         "Unrelated",
         "Batch identifiers for shipping containers",
         public,
-        Format::B,
     )?;
     let note = Document::new(
         Kind::Notice,
@@ -26,7 +24,7 @@ fn hybrid_search_resumes_vector_index_and_reuses_only_matching_models() -> Resul
         json!({"reason": "Check the original reading"}),
         vec![link("corrects", reading)],
     )?;
-    let note = archive.document(&note, Format::B, public)?;
+    let note = archive.document(&note, public)?;
     let snapshot = archive.snapshot("semantic", BTreeSet::new())?;
     let mut model = TestEmbedder {
         id: Id::blob(b"model one"),
@@ -121,13 +119,12 @@ fn unified_search_accepts_media_queries_and_returns_resolvable_media_parts() -> 
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let original = b"bridge footage";
-    let video = archive.capture(original.as_slice(), "Video/MP4", 5, public, Format::B)?;
+    let video = archive.capture(original.as_slice(), "Video/MP4", 5, public)?;
     let dataset = archive.capture(
         br#"{"monitoring_site":"bridge","channel":"strain"}"#.as_slice(),
         "application/json",
         11,
         public,
-        Format::A,
     )?;
     let snapshot = archive.snapshot("multimodal evidence", BTreeSet::new())?;
     let options = SearchOptions {
@@ -182,18 +179,12 @@ fn media_search_respects_imported_chunk_access_even_with_a_prepared_cache() -> R
     let source = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let bytes = b"bridge footage";
-    let video = receiver.capture(
-        bytes.as_slice(),
-        "video/mp4",
-        bytes.len(),
-        public,
-        Format::A,
-    )?;
+    let video = receiver.capture(bytes.as_slice(), "video/mp4", bytes.len(), public)?;
     let local = receiver.snapshot("local media", BTreeSet::new())?;
     let descriptor = receiver.read(&local, video, "read")?;
     let chunk = descriptor.inputs[0].target;
     assert_eq!(source.blob(bytes, Id::blob(READ_ONLY))?, chunk);
-    assert_eq!(source.document(&descriptor, Format::A, public)?, video);
+    assert_eq!(source.document(&descriptor, public)?, video);
     let remote = source.snapshot_id("remote media", BTreeSet::new())?;
     source.withdraw(chunk)?;
     let page = source.export_exchange_page(remote, None, 64)?;
@@ -276,26 +267,17 @@ fn verified_import_rechecks_prepared_text_sources_before_ranking_and_embedding()
     let source = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let bytes = b"confidential field notes";
-    let text = receiver.capture(
-        bytes.as_slice(),
-        "text/plain",
-        bytes.len(),
-        public,
-        Format::A,
-    )?;
+    let text = receiver.capture(bytes.as_slice(), "text/plain", bytes.len(), public)?;
     let local = receiver.snapshot("local notes", BTreeSet::new())?;
     let descriptor = receiver.read(&local, text, "read")?;
     let chunk = descriptor.inputs[0].target;
     assert_eq!(source.blob(bytes, Id::blob(READ_ONLY))?, chunk);
-    assert_eq!(source.document(&descriptor, Format::A, public)?, text);
+    assert_eq!(source.document(&descriptor, public)?, text);
     let head = source.snapshot_id("peer notes", BTreeSet::new())?;
     source.withdraw(chunk)?;
     assert!(
         receiver
-            .import_legacy_exchange_page(
-                head,
-                &source.export_legacy_exchange_page(head, None, 64)?
-            )?
+            .import_pinned_exchange_page(head, &source.export_exchange_page(head, None, 64)?)?
             .complete
     );
     let scoped = receiver.head(head)?;
@@ -309,7 +291,7 @@ fn verified_import_rechecks_prepared_text_sources_before_ranking_and_embedding()
         ..Default::default()
     };
     receiver.prepare_search(&local, 100, Some(&mut model))?;
-    let before = receiver.find(&scoped, "confidential", options, Some(&mut model))?;
+    let before = receiver.find(&local, "confidential", options, Some(&mut model))?;
     assert_eq!(before.hits.first().map(|hit| hit.id), Some(text));
     assert!(before.hits[0].semantic_rank.is_some());
 
@@ -330,7 +312,7 @@ fn verified_import_rechecks_prepared_text_sources_before_ranking_and_embedding()
     let invalidated = stale_query(&mut model)?;
     assert!(!invalidated.index_complete && invalidated.hits.is_empty());
 
-    // Restore an older derived view to check the read paths on existing archives.
+    // A prepared set shared across heads must still respect the receiving head’s ACLs.
     let db = rusqlite::Connection::open(path)?;
     let head = head.to_string();
     db.execute(
@@ -374,7 +356,7 @@ fn sparse_semantic_search_fills_denied_slots_with_readable_vectors() -> Result<(
     let mut videos = Vec::new();
     for bytes in [b"bridge first".as_slice(), b"bridge second".as_slice()] {
         videos.push((
-            archive.capture(bytes, "video/mp4", bytes.len(), Id::blob(PUBLIC), Format::A)?,
+            archive.capture(bytes, "video/mp4", bytes.len(), Id::blob(PUBLIC))?,
             Id::blob(bytes),
         ));
     }
@@ -433,11 +415,10 @@ fn prepared_sparse_refill_does_not_walk_the_whole_vector_index() -> Result<()> {
             json!({}),
             vec![],
         )?;
-        candidates.push(archive.document(&document, Format::A, public)?);
+        candidates.push(archive.document(&document, public)?);
     }
     candidates.sort_unstable();
     let snapshot = archive.snapshot("prepared observations", Default::default())?;
-    let head = snapshot.id()?.to_string();
     let mut model = TestEmbedder {
         id: Id::blob(b"prepared scoped refill"),
         embedded_passages: 0,
@@ -449,12 +430,9 @@ fn prepared_sparse_refill_does_not_walk_the_whole_vector_index() -> Result<()> {
         Some(true)
     );
     let db = rusqlite::Connection::open(path)?;
-    let read_only = Id::blob(naome_protocol::profile::READ_ONLY).to_string();
+
     for id in &candidates[..candidates.len() - 1] {
-        db.execute(
-            "INSERT INTO archive_member_access VALUES(?,?,?)",
-            rusqlite::params![head, id.to_string(), read_only],
-        )?;
+        db.execute("INSERT INTO archive_point_only VALUES(?)", [id.to_string()])?;
     }
     let report = archive.search_prepared(
         &snapshot,
@@ -480,21 +458,20 @@ fn vector_preparation_resumes_past_a_denied_prefix_after_reopen() -> Result<()> 
     let archive = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
     let mut records = Vec::new();
+    let mut documents = std::collections::BTreeMap::new();
     for subject in ["north observation", "south observation"] {
         let document = Document::new(Kind::Claim, subject, "test", json!({}), vec![])?;
-        records.push(archive.document(&document, Format::A, public)?);
+        let id = archive.document(&document, public)?;
+        documents.insert(id, document);
+        records.push(id);
     }
     records.sort_unstable();
     let snapshot = archive.snapshot("prepared scope", Default::default())?;
     assert!(archive.prepare_search(&snapshot, 100, None)?.index_complete);
     let db = rusqlite::Connection::open(&path)?;
     db.execute(
-        "INSERT INTO archive_member_access VALUES(?,?,?)",
-        rusqlite::params![
-            snapshot.id()?.to_string(),
-            records[0].to_string(),
-            Id::blob(naome_protocol::profile::READ_ONLY).to_string()
-        ],
+        "INSERT INTO archive_point_only VALUES(?)",
+        [records[0].to_string()],
     )?;
     drop(db);
     let mut model = TestEmbedder {
@@ -522,69 +499,13 @@ fn vector_preparation_resumes_past_a_denied_prefix_after_reopen() -> Result<()> 
         [records[1]]
     );
 
+    assert_eq!(
+        archive.document(&documents[&records[0]], public)?,
+        records[0]
+    );
     let independent = archive.snapshot("independently authorized", Default::default())?;
     archive.prepare_search(&independent, 100, Some(&mut model))?;
     assert_eq!(model.embedded_passages, 2);
-    Ok(())
-}
-
-#[test]
-fn old_local_prepared_media_respects_point_restrictions_before_and_after_upgrade() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("older cached media.sqlite");
-    let source = Archive::memory()?;
-    let archive = Archive::open(&path)?;
-    let bytes = b"bridge footage";
-    let public = Id::blob(PUBLIC);
-    let video = archive.capture(
-        bytes.as_slice(),
-        "video/mp4",
-        bytes.len(),
-        public,
-        Format::A,
-    )?;
-    let local = archive.snapshot("old local media", Default::default())?;
-    let chunk = archive.read(&local, video, "read")?.inputs[0].target;
-    assert_eq!(source.blob(bytes, public)?, chunk);
-    let origin = source.snapshot_id("point custodian", Default::default())?;
-    archive.import_member(origin, &source.export_member(origin, chunk)?)?;
-
-    let options = SearchOptions {
-        mode: SearchMode::Semantic,
-        kind: Some(Kind::Descriptor),
-        ..Default::default()
-    };
-    let mut model = SyntheticMedia(b"historical media model");
-    assert_eq!(
-        archive
-            .find(&local, "bridge", options, Some(&mut model))?
-            .hits[0]
-            .id,
-        video
-    );
-    drop(archive);
-    let database = rusqlite::Connection::open(&path)?;
-    database.execute_batch(
-        "INSERT INTO archive_member_access SELECT * FROM archive_point_access;
-         DROP TABLE archive_point_access;
-         DROP TRIGGER archive_catalog_append;
-         DROP TABLE archive_point_only;
-         CREATE TRIGGER archive_catalog_append AFTER INSERT ON objects
-         BEGIN INSERT OR IGNORE INTO archive_deposits(id) VALUES(NEW.id); END;",
-    )?;
-    drop(database);
-
-    let verify = |archive: Archive, model: &mut SyntheticMedia| -> Result<()> {
-        assert!(archive.resolve(&local, chunk, "read").is_err());
-        assert_eq!(archive.resolve_head(origin, chunk, "read")?, bytes);
-        let report =
-            archive.search_prepared(&local, SearchInput::Text("bridge"), options, Some(model))?;
-        assert!(report.hits.is_empty() && report.limited_coverage);
-        assert_eq!(report.vector_products, 0);
-        Ok(())
-    };
-    verify(Archive::open_for_read(&path)?, &mut model)?;
-    verify(Archive::open(&path)?, &mut model)?;
     Ok(())
 }
 
@@ -611,8 +532,8 @@ fn a_failed_media_embedding_preserves_other_hits_and_is_not_retried_per_query() 
     }
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let id = claim(&archive, "Vibration", "Vibration report", public, Format::B)?;
-    let image = archive.capture(&b"image fixture"[..], "image/png", 10, public, Format::A)?;
+    let id = claim(&archive, "Vibration", "Vibration report", public)?;
+    let image = archive.capture(&b"image fixture"[..], "image/png", 10, public)?;
     let snapshot = archive.snapshot("media failure", BTreeSet::new())?;
     let mut model = Failing {
         text: TestEmbedder {
@@ -675,16 +596,9 @@ fn projected_search_finds_late_candidates_under_an_actual_comparison_budget() ->
             &format!("Source {i}"),
             "unrelated calibration",
             public,
-            Format::A,
         )?);
     }
-    let wanted = claim(
-        &archive,
-        "target accession",
-        "target measurement",
-        public,
-        Format::B,
-    )?;
+    let wanted = claim(&archive, "target accession", "target measurement", public)?;
     let snapshot = archive.snapshot("projection trial", BTreeSet::new())?;
     let mut model = Projected;
     archive.prepare_search(&snapshot, 1024, Some(&mut model))?;
@@ -738,7 +652,7 @@ fn limited_semantic_results_survive_different_cache_histories() -> Result<()> {
         let mut records = Vec::new();
         for subject in ["first", "second", "third", "fourth", "fifth"] {
             let document = Document::new(Kind::Claim, subject, "test", json!({}), vec![])?;
-            let id = archive.document(&document, Format::A, Id::blob(PUBLIC))?;
+            let id = archive.document(&document, Id::blob(PUBLIC))?;
             records.push((id, subject));
         }
         records.sort_unstable();

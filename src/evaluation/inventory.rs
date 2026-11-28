@@ -1,10 +1,8 @@
 use super::{
     NoticeSearch, Query, Receipt,
-    notice_coverage::{CoverageAuthority, Exclusion, SearchRole, search_role},
-    rules::NoticeBudget,
+    notice_coverage::{CoverageAuthority, SearchRole, search_role},
 };
 use crate::{
-    migration::Equivalence,
     profile::{Document, Kind, verify_attestation},
     store::{Archive, InventoryReader, Snapshot},
     wire::Id,
@@ -164,25 +162,15 @@ impl ReadInventory {
         horizon: &InventoryReader<'_>,
         query: &Query,
         out: &mut Receipt,
-        budget_rule: &NoticeBudget,
         coverage: Option<&CoverageAuthority>,
     ) -> Result<()> {
-        let records_only = !matches!(budget_rule, NoticeBudget::Objects);
         if let Some((records, bytes)) = self.complete_scan
-            && (if records_only {
-                records
-            } else {
-                horizon.member_count()
-            }) <= query.budget
+            && records <= query.budget
             && bytes <= query.byte_limit
         {
             out.visible_notices.extend(&self.notices);
-            if let Some(coverage) = coverage {
-                out.notice_search = Some(coverage_report(
-                    coverage.version,
-                    BTreeMap::new(),
-                    BTreeSet::new(),
-                ));
+            if coverage.is_some() {
+                out.notice_search = Some(coverage_report(BTreeMap::new(), BTreeSet::new()));
             }
             return Ok(());
         }
@@ -193,34 +181,17 @@ impl ReadInventory {
         let mut after = None;
         let mut index = 0;
         'pages: loop {
-            let limit = if matches!(budget_rule, NoticeBudget::CompactRecords) {
-                128.min(query.budget.saturating_sub(index).saturating_add(1))
-            } else {
-                128
-            };
-            let page = if records_only {
-                horizon.records_after(after, limit)?
-            } else {
-                horizon.objects_after(after, limit)?
-            };
+            let limit = 128.min(query.budget.saturating_sub(index).saturating_add(1));
+            let page = horizon.records_after(after, limit)?;
             let complete = page.len() < limit;
             for id in page {
                 after = Some(id);
                 let position = index;
                 index += 1;
-                if matches!(budget_rule, NoticeBudget::CompactRecords)
-                    && (position >= query.budget || bytes_left == 0)
-                {
+                if position >= query.budget || bytes_left == 0 {
                     out.unscanned_records_from = Some(id);
                     out.frontier.insert(id);
                     break 'pages;
-                }
-                if position >= query.budget {
-                    out.frontier.insert(id);
-                    continue;
-                }
-                if id.format().is_none() {
-                    continue;
                 }
                 records += 1;
                 let size = self.size(store, id)?;
@@ -269,7 +240,7 @@ impl ReadInventory {
                 });
             }
             let unresolved = out.frontier.union(&hidden).copied().collect();
-            out.notice_search = Some(coverage_report(coverage.version, classified, unresolved));
+            out.notice_search = Some(coverage_report(classified, unresolved));
         }
         out.frontier.extend(hidden.iter().copied());
         ensure!(
@@ -284,32 +255,18 @@ impl ReadInventory {
     }
 }
 
-fn coverage_report(
-    version: Exclusion,
-    classified: BTreeMap<Id, Id>,
-    unresolved_records: BTreeSet<Id>,
-) -> NoticeSearch {
-    let mut report = NoticeSearch {
+fn coverage_report(classified: BTreeMap<Id, Id>, unresolved_records: BTreeSet<Id>) -> NoticeSearch {
+    NoticeSearch {
         complete: unresolved_records.is_empty(),
         unresolved_records,
-        ..NoticeSearch::default()
-    };
-    match version {
-        Exclusion::Occurrence => report.classified_occurrences = Some(classified),
-        Exclusion::Record => report.classified_records = Some(classified),
+        classified_records: Some(classified),
     }
-    report
 }
 
 impl UnscannedRecords {
     pub(super) fn expand(self, snapshot: &Snapshot, frontier: &mut BTreeSet<Id>) {
         frontier.extend(snapshot.records_after(self.after));
     }
-}
-
-enum GraphScan {
-    Legacy,
-    Compact { after: Option<Id> },
 }
 
 impl Archive {
@@ -322,16 +279,7 @@ impl Archive {
         budget: usize,
         depth: usize,
     ) -> Result<Value> {
-        self.with_read_view(|| {
-            Self::argument_graph_report(
-                InventoryReader::materialized(self, snapshot),
-                target,
-                purpose,
-                budget,
-                depth,
-                GraphScan::Legacy,
-            )
-        })
+        self.argument_graph_page(snapshot, target, purpose, budget, depth, None)
     }
 
     /// Use a compact record frontier. The returned cursor can resume the scan at the same snapshot.
@@ -351,7 +299,7 @@ impl Archive {
                 purpose,
                 budget,
                 depth,
-                GraphScan::Compact { after },
+                after,
             )
         })
     }
@@ -373,7 +321,7 @@ impl Archive {
                 purpose,
                 budget,
                 depth,
-                GraphScan::Compact { after },
+                after,
             )
         })
     }
@@ -384,41 +332,29 @@ impl Archive {
         purpose: &str,
         budget: usize,
         depth: usize,
-        scan: GraphScan,
+        mut after: Option<Id>,
     ) -> Result<Value> {
-        let mut after = match scan {
-            GraphScan::Legacy => None,
-            GraphScan::Compact { after } => after,
-        };
         if let Some(id) = after {
             ensure!(
-                id.format().is_some() && inventory.contains(id)?,
+                id.is_record() && inventory.contains(id)?,
                 "scan cursor is outside the snapshot record inventory"
             );
         }
-        let compact = matches!(scan, GraphScan::Compact { .. });
         let mut remaining = budget;
         let mut unscanned = None;
         let mut unsearched = BTreeSet::new();
         let mut arguments = Vec::new();
         let mut notices: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         'pages: loop {
-            let limit = if compact {
-                remaining.saturating_add(1).min(64)
-            } else {
-                64
-            };
+            let limit = remaining.saturating_add(1).min(64);
             let page = inventory.records_after(after, limit)?;
             if page.is_empty() {
                 break;
             }
             for id in page {
                 if remaining == 0 {
-                    if compact {
-                        unscanned = Some(UnscannedRecords { after, next: id });
-                        break 'pages;
-                    }
-                    unsearched.insert(id);
+                    unscanned = Some(UnscannedRecords { after, next: id });
+                    break 'pages;
                 } else {
                     remaining -= 1;
                     match inventory.read_for(id, purpose) {
@@ -450,7 +386,7 @@ impl Archive {
             .filter(|(_, targets)| !targets.is_disjoint(&graph.visited))
             .map(|(&id, _)| id)
             .collect();
-        let mut report = json!({
+        Ok(json!({
             "snapshot": inventory.id()?,
             "source": inventory.source(),
             "target": target,
@@ -459,14 +395,9 @@ impl Archive {
             "candidate_notices": contrary,
             "unsearched": unsearched,
             "budget_per_phase": budget,
-        });
-        if compact {
-            // A notice and the argument exposing its premise may fall on different pages.
-            // Keep the endpoints of every readable notice for the cross-page join.
-            report["notice_targets"] = json!(notices);
-            report["unscanned"] = json!(unscanned);
-        }
-        Ok(report)
+            "notice_targets": notices,
+            "unscanned": unscanned,
+        }))
     }
 }
 
@@ -474,7 +405,6 @@ pub(crate) struct EvidenceView<'a, 'db> {
     pub store: &'a Archive,
     pub horizon: &'a InventoryReader<'db>,
     pub inventory: &'a ReadInventory,
-    pub aliases: &'a Equivalence,
 }
 
 impl EvidenceView<'_, '_> {
@@ -485,18 +415,13 @@ impl EvidenceView<'_, '_> {
         role: &str,
         trusted: &BTreeSet<String>,
     ) -> Option<Id> {
-        for endpoint in self.aliases.members(id) {
-            if self.horizon.resolve(endpoint).is_err() {
-                continue;
-            }
-            for (signature, record) in self.inventory.attestations(endpoint) {
-                if verify_attestation(record, endpoint, scope, role, "research-policy-1", trusted)
-                    .is_ok()
-                {
-                    return Some(signature);
-                }
-            }
-        }
-        None
+        self.horizon.resolve(id).ok()?;
+        self.inventory
+            .attestations(id)
+            .find_map(|(signature, record)| {
+                verify_attestation(record, id, scope, role, "research-policy-1", trusted)
+                    .ok()
+                    .map(|()| signature)
+            })
     }
 }

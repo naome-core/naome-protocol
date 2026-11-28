@@ -5,7 +5,7 @@ use naome_protocol::{
         Archive, Snapshot,
         sharing::{MAX_MANIFEST_PARENTS, MAX_MEMBER_BYTES, MAX_MEMBERS, Member, Replica},
     },
-    wire::{Format, Id},
+    wire::Id,
 };
 
 fn replica(source: &Archive, s: &Snapshot) -> Result<Replica> {
@@ -16,7 +16,7 @@ fn replica(source: &Archive, s: &Snapshot) -> Result<Replica> {
             packet.id,
             Member {
                 id: packet.id,
-                blob_access: packet.id.format().is_none().then_some(packet.access),
+                blob_access: (!packet.id.is_record()).then_some(packet.access),
                 bytes: hex::decode(packet.hex)?,
             },
         )?;
@@ -100,7 +100,7 @@ fn selection_rejects_denied_and_unavailable_dependencies() -> Result<()> {
             serde_json::json!({}),
             vec![profile::link("source", dependency)],
         )?;
-        let root = archive.document(&record, Format::A, public)?;
+        let root = archive.document(&record, public)?;
         let err = archive
             .selected_snapshot("selected", Default::default(), [root].into())
             .unwrap_err();
@@ -208,7 +208,7 @@ fn access_conflicts_and_bad_signatures_roll_back_the_whole_release() -> Result<(
     attestation
         .fields
         .insert("signature".into(), "00".repeat(64).into());
-    source.document(&attestation, Format::A, public)?;
+    source.document(&attestation, public)?;
     let forged = source.snapshot("bad signature", Default::default())?;
     assert!(source.release(forged.id()?).is_err());
     let clean = Archive::memory()?;
@@ -227,8 +227,8 @@ fn an_authentic_but_unadmitted_correction_does_not_change_the_judgment() -> Resu
     };
     let source = Archive::memory()?;
     let dest = Archive::memory()?;
-    let case = fixture::seed(&source, Format::A)?;
-    let notice = fixture::notice(&source, Format::A, case.calibration, 80, 9)?;
+    let case = fixture::seed(&source)?;
+    let notice = fixture::notice(&source, case.calibration, 80, 9)?;
     let s = source.snapshot("other laboratory", [case.published].into())?;
     source.release(s.id()?)?;
     replica(&source, &source.released_manifest(s.id()?)?)?.commit(&dest)?;
@@ -250,7 +250,7 @@ fn record_access_comes_from_the_envelope() -> Result<()> {
         serde_json::json!({}),
         vec![],
     )?;
-    let id = source.document(&doc, Format::A, access)?;
+    let id = source.document(&doc, access)?;
     let snapshot = source.snapshot("lab", Default::default())?;
     let head = snapshot.id()?;
     source.release(head)?;
@@ -258,7 +258,7 @@ fn record_access_comes_from_the_envelope() -> Result<()> {
     let mut inconsistent = source.released_member(head, id)?;
     inconsistent.blob_access = Some(Id::blob(PUBLIC));
     assert!(receiver.accept(id, inconsistent).is_err());
-    let promoted = doc.encode(Id::blob(PUBLIC))?.encode(Format::A);
+    let promoted = doc.encode(Id::blob(PUBLIC))?.encode();
     assert!(
         receiver
             .accept(
@@ -303,7 +303,7 @@ fn selected_records_can_be_transferred_before_their_access_descriptor() -> Resul
             serde_json::json!({"index": n}),
             vec![],
         )?;
-        records.insert(source.document(&doc, Format::A, Id::blob(PUBLIC))?);
+        records.insert(source.document(&doc, Id::blob(PUBLIC))?);
     }
     let selected = source.selected_snapshot("selected", Default::default(), records.clone())?;
     let target = selected.id()?;

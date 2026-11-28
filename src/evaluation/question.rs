@@ -196,7 +196,7 @@ impl QuestionWalk<'_> {
                 .collect(),
         };
         let mut related = Vec::new();
-        for id in candidates.into_iter().filter(|id| id.format().is_some()) {
+        for id in candidates.into_iter().filter(|id| id.is_record()) {
             if self.load(id)? == RecordState::Readable {
                 let document = &self.documents[&id];
                 if filter(document)
@@ -227,7 +227,7 @@ impl QuestionWalk<'_> {
     fn claim_dependencies(&mut self, id: Id) -> Vec<Id> {
         let claims: Vec<_> = self.documents[&id]
             .roles("claim")
-            .filter(|id| id.format().is_some())
+            .filter(|id| id.is_record())
             .collect();
         claims
             .into_iter()
@@ -274,7 +274,7 @@ impl QuestionWalk<'_> {
                 if !self.consider_dependency(target) {
                     break;
                 }
-                if target.format().is_none() {
+                if !target.is_record() {
                     match self.blob_dependency(target) {
                         RecordState::Readable => {}
                         RecordState::Unexamined => self.limited = true,
@@ -450,10 +450,7 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        profile::{PROFILE, PUBLIC, link},
-        wire::Format,
-    };
+    use crate::profile::{PROFILE, PUBLIC, link};
     use serde_json::json;
 
     #[test]
@@ -467,7 +464,7 @@ mod tests {
             json!({}),
             members.iter().map(|&id| link("evidence", id)).collect(),
         )?;
-        let question = archive.document(&document, Format::A, Id::blob(PUBLIC))?;
+        let question = archive.document(&document, Id::blob(PUBLIC))?;
         let snapshot = archive.snapshot("dependency budget", Default::default())?;
         let report = archive.question_view(&snapshot, question, 1)?;
         assert_eq!(report.unavailable_inputs, [members[0]].into());
@@ -486,7 +483,6 @@ mod tests {
         let acl = archive.blob(&policy, public)?;
         let question = archive.document(
             &Document::new(Kind::Question, "test question", "test", json!({}), vec![])?,
-            Format::A,
             acl,
         )?;
         let mut candidates = 0;
@@ -499,7 +495,6 @@ mod tests {
                     json!({}),
                     vec![link("question", question)],
                 )?,
-                Format::A,
                 acl,
             )?;
             candidates += archive.size(id)?;

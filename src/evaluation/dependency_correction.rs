@@ -2,7 +2,6 @@ mod profiles;
 
 use super::{EvidenceView, ReadInventory};
 use crate::{
-    migration::Equivalence,
     profile::{Document, Kind, Link},
     store::{Archive, Closure, Snapshot},
     wire::Id,
@@ -35,20 +34,13 @@ impl DependencyCorrection {
     pub(crate) fn parse(
         notice: &Document,
         horizon: &crate::store::InventoryReader<'_>,
-        aliases: &Equivalence,
-        scope_invalid: bool,
     ) -> Result<Self> {
         anyhow::ensure!(Self::is_correction(notice), "expected an input correction");
-        let mixed_notice = notice.roles("calibration").next().is_some();
-        anyhow::ensure!(
-            scope_invalid || !mixed_notice,
-            "input correction cannot also target a calibration notice branch"
-        );
-        let source = aliases.endpoints(notice.one("source-version")?);
+        let source = BTreeSet::from([notice.one("source-version")?]);
         let source_readable = source.iter().any(|&id| horizon.readable(id).is_ok());
         let evidence_readable = notice
             .one("evidence")
-            .is_ok_and(|id| aliases.members(id).any(|id| horizon.readable(id).is_ok()));
+            .is_ok_and(|id| horizon.readable(id).is_ok());
         Ok(Self::from_evidence(
             notice,
             source,
@@ -97,7 +89,7 @@ impl DependencyCorrection {
         frontier: &mut BTreeSet<Id>,
     ) -> BTreeMap<Id, CorrectionImpact> {
         self.trace_documents(&inventory.documents, frontier, |id| {
-            if id.format().is_some() {
+            if id.is_record() {
                 inventory.documents.contains_key(&id)
             } else {
                 store.readable(snapshot, id).is_ok()
@@ -180,7 +172,7 @@ impl DependencyCorrection {
             if !premises.visited.contains(&id) {
                 // An unreadable record might lead to the corrected source. A blob has no outgoing edges.
                 if premises.frontier.contains_key(&id)
-                    && (id.format().is_some() || self.source_version(id))
+                    && (id.is_record() || self.source_version(id))
                 {
                     impact = impact.max(CorrectionImpact::Open);
                 }
@@ -188,7 +180,7 @@ impl DependencyCorrection {
             }
             if self.source_version(id) {
                 impact = impact.max(CorrectionImpact::Open);
-            } else if id.format().is_some() {
+            } else if id.is_record() {
                 let read;
                 let document = match view.inventory.documents.get(&id) {
                     Some(document) => document,
@@ -232,16 +224,12 @@ pub(crate) fn correction_signature(
     notice: &Document,
 ) -> Option<Id> {
     let versions = keys.get(&notice.scope)?;
-    view.aliases
-        .members(notice.one("source-version").ok()?)
-        .find_map(|version| {
-            view.signature(
-                id,
-                &notice.scope,
-                "input-correction",
-                versions.get(&version)?,
-            )
-        })
+    view.signature(
+        id,
+        &notice.scope,
+        "input-correction",
+        versions.get(&notice.one("source-version").ok()?)?,
+    )
 }
 
 pub(crate) struct AdmittedCorrection {
@@ -253,7 +241,6 @@ pub(crate) struct AdmittedCorrection {
 pub(crate) fn admitted_corrections(
     view: &EvidenceView<'_, '_>,
     keys: &CorrectionKeys,
-    scope_invalid: bool,
 ) -> Result<Vec<AdmittedCorrection>> {
     let mut admitted = Vec::new();
     if !keys.is_empty() {
@@ -266,12 +253,7 @@ pub(crate) fn admitted_corrections(
                 admitted.push(AdmittedCorrection {
                     id,
                     signature,
-                    correction: DependencyCorrection::parse(
-                        notice,
-                        view.horizon,
-                        view.aliases,
-                        scope_invalid,
-                    )?,
+                    correction: DependencyCorrection::parse(notice, view.horizon)?,
                 });
             }
         }

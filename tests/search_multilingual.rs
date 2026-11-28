@@ -5,7 +5,7 @@ use naome_protocol::{
     profile::{Document, Kind, PUBLIC},
     search::{EmbeddingGemma, SearchInput, SearchMode, SearchOptions},
     store::Archive,
-    wire::{Format, Id},
+    wire::Id,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -84,15 +84,8 @@ fn archive_retrieval_in_both_language_directions() -> Result<()> {
     let model_open = start.elapsed();
     let archive = Archive::memory()?;
     let mut sources = BTreeMap::new();
-    for (i, case) in cases.iter().enumerate() {
-        let format = if i % 2 == 0 { Format::A } else { Format::B };
-        let id = archive.capture(
-            case.passage.as_bytes(),
-            "text/plain",
-            128,
-            Id::blob(PUBLIC),
-            format,
-        )?;
+    for case in &cases {
+        let id = archive.capture(case.passage.as_bytes(), "text/plain", 128, Id::blob(PUBLIC))?;
         sources.insert(&case.topic, (&case.language, id));
     }
     for (subject, text) in [
@@ -124,7 +117,7 @@ fn archive_retrieval_in_both_language_directions() -> Result<()> {
             json!({"text": text}),
             vec![],
         )?;
-        archive.document(&document, Format::B, Id::blob(PUBLIC))?;
+        archive.document(&document, Id::blob(PUBLIC))?;
     }
     let snapshot = archive.snapshot("multilingual search trial", Default::default())?;
     let hybrid = SearchOptions {
@@ -369,7 +362,7 @@ fn confusable_measurements(model: &mut EmbeddingGemma) -> Result<()> {
                 json!({"text":text}),
                 vec![],
             )?;
-            let id = archive.document(&record, Format::A, Id::blob(PUBLIC))?;
+            let id = archive.document(&record, Id::blob(PUBLIC))?;
             queries.push((
                 id,
                 format!("Which reading describes {paraphrase} {context}?"),

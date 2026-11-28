@@ -1,17 +1,14 @@
-use crate::wire::{Format, Id, MAX_BYTES, Record, Term};
+use crate::wire::{Id, MAX_BYTES, Record, Term};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn bytes(f: Format) -> &'static [u8] {
-    match f {
-        Format::A => include_bytes!("../spec/kits/A.json"),
-        Format::B => include_bytes!("../spec/kits/B.json"),
-    }
+pub fn bytes() -> &'static [u8] {
+    include_bytes!("../spec/kits/A.json")
 }
-pub fn pin(f: Format) -> String {
-    hex::encode(Sha256::digest(bytes(f)))
+pub fn pin() -> String {
+    hex::encode(Sha256::digest(bytes()))
 }
 #[derive(Serialize)]
 pub struct VectorResult {
@@ -21,7 +18,7 @@ pub struct VectorResult {
 }
 type Kit = (
     String,
-    Format,
+    String,
     String,
     String,
     String,
@@ -35,7 +32,7 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
     );
     let k: Kit = serde_json::from_slice(input)?;
     ensure!(
-        k.0 == "REP-kit-1" && serde_json::to_vec(&k)? == input,
+        k.0 == "REP-kit-1" && k.1 == "A" && serde_json::to_vec(&k)? == input,
         "noncanonical kit"
     );
     let mut res = BTreeMap::new();
@@ -58,7 +55,7 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
         get(key)?;
     }
     // External packages may express arbitrary semantics. Only claim execution of understood rules.
-    let known: Kit = serde_json::from_slice(bytes(k.1))?;
+    let known: Kit = serde_json::from_slice(bytes())?;
     for (actual, expected) in [(&k.2, &known.2), (&k.3, &known.3), (&k.4, &known.4)] {
         ensure!(
             known.6.iter().any(
@@ -96,16 +93,13 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
         );
         let outcome: Result<(&str, Vec<u8>)> = (|| {
             Ok(match phase.as_str() {
-                "term" => ("pass", Term::decode(b, k.1)?.encode(Format::B)),
+                "term" => ("pass", serde_json::to_vec(&Term::decode(b)?.tagged())?),
                 "record" => {
-                    Record::decode(b, k.1)?;
-                    (
-                        "pass",
-                        Id::record(k.1, b).to_string().as_bytes()[4..].to_vec(),
-                    )
+                    Record::decode(b)?;
+                    ("pass", Id::record(b).to_string().as_bytes()[4..].to_vec())
                 }
                 "interpretation" => {
-                    let r = Record::decode(b, k.1)?;
+                    let r = Record::decode(b)?;
                     ensure!(ctx == b"[]", "unsupported interpretation context");
                     if r.profile == Id::blob(crate::profile::PROFILE) && r.critical.is_empty() {
                         ("pass", b"known-profile".to_vec())
@@ -118,7 +112,7 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
                     if b.len() > limit {
                         ("unknown", b"byte-limit".to_vec())
                     } else {
-                        ("pass", Term::decode(b, k.1)?.encode(Format::B))
+                        ("pass", serde_json::to_vec(&Term::decode(b)?.tagged())?)
                     }
                 }
                 _ => bail!("unknown vector phase"),
