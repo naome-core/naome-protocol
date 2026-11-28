@@ -288,6 +288,207 @@ fn partition_rivals_scope_unknown_and_budget() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> Result<()> {
+    use Standing::{Contested, Refuted, Supported, Unresolved};
+    for (bias_a, bias_b, side_a, side_b, expected) in [
+        (10, 20, Supported, Supported, Supported),
+        (80, 90, Refuted, Refuted, Refuted),
+        (40, 50, Unresolved, Unresolved, Unresolved),
+        (10, 80, Supported, Refuted, Contested),
+        (10, 40, Supported, Unresolved, Unresolved),
+        (40, 80, Unresolved, Refuted, Unresolved),
+    ] {
+        let sender = Archive::memory()?;
+        let case = fixture::seed(&sender)?;
+        let first = fixture::notice(&sender, case.calibration, bias_a, 1)?;
+        let second = fixture::notice(&sender, case.calibration, bias_b, 2)?;
+        let snapshot = sender.snapshot("rival calibrations", [case.published].into())?;
+        let mut recipient = Archive::memory()?;
+        recipient.import(&sender.export(&snapshot, "read")?)?;
+        let q = &case.queries[2];
+        let receipt = evaluation::assess(&recipient, &snapshot, q)?;
+        assert_eq!(receipt.result, Some(expected));
+        assert_eq!(receipt.argument_evidence[0].result, Some(expected));
+        let id = evaluation::deposit_receipt(&recipient, &snapshot, q, &receipt)?;
+        let head = recipient.snapshot("assessed", [snapshot.id()?].into())?;
+        assert!(recipient.replay_local_assessment(id)?.matches);
+        for (condition, side) in [
+            (None, expected),
+            (Some(first), side_a),
+            (Some(second), side_b),
+        ] {
+            let label = recipient.label(&head, id, "synthetic", None, condition)?;
+            let labels = recipient.snapshot("labelled", [head.id()?].into())?;
+            let record = recipient.read(&labels, label, "read")?;
+            assert_eq!(record.fields["value"], json!(side));
+            assert_eq!(
+                record.roles("condition").collect::<Vec<_>>(),
+                condition.into_iter().collect::<Vec<_>>()
+            );
+            if expected == Unresolved && condition.is_none() {
+                let request = naome_protocol::learning::TrainingRequest {
+                    feature_cutoff: case.feature_cutoff,
+                    forecast_plan: None,
+                    label_head: labels.id()?,
+                    policy: q.policy,
+                    standing: Default::default(),
+                    project: None,
+                    examples: vec![naome_protocol::learning::Example {
+                        features: vec![case.control],
+                        label,
+                        partition: "train".into(),
+                    }],
+                    independent_roles: Default::default(),
+                    binary: true,
+                };
+                let extraction = recipient.training_manifest(&request)?;
+                assert_eq!(
+                    extraction.withheld[&label],
+                    "label has no single unconditional binary value"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() -> Result<()> {
+    use Standing::{Contested, Refuted, Supported, Unresolved};
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let mut q = case.queries[2].clone();
+    let mut policy = archive.read_head(case.published, q.policy, "read")?;
+    policy
+        .fields
+        .insert("source_required_for".into(), json!(["above"]));
+    q.policy = archive.document(&policy, Id::blob(PUBLIC))?;
+    fixture::notice(&archive, case.calibration, 10, 1)?;
+    fixture::notice(&archive, case.calibration, 40, 2)?;
+    let claim = archive.read_head(case.published, q.target, "read")?;
+    let independent_source = archive.blob(b"separate optical measurement", Id::blob(PUBLIC))?;
+    let observation = archive.snapshot("optical observation", [case.published].into())?;
+    let source_head = archive.deposit_manifest(&observation)?;
+    let mixed = evaluation::assess(&archive, &observation, &q)?;
+    let saved = evaluation::deposit_receipt(&archive, &observation, &q, &mixed)?;
+    fixture::sign(&archive, saved, &claim.scope, "assessor", 4)?;
+    let forwarded = put(
+        &archive,
+        Kind::Argument,
+        &claim.subject,
+        &claim.scope,
+        json!({"method":"delegated"}),
+        vec![link("claim", q.target), link("receipt", saved)],
+    )?;
+    for (side, expected) in [(Supported, Supported), (Refuted, Contested)] {
+        let attestation = put(
+            &archive,
+            Kind::Assessment,
+            &claim.subject,
+            &claim.scope,
+            json!({"predicate":"above","result":side}),
+            vec![
+                link("claim", q.target),
+                link("snapshot", source_head),
+                link("source-input", independent_source),
+            ],
+        )?;
+        fixture::sign(&archive, attestation, &claim.scope, "assessor", 4)?;
+        let second = put(
+            &archive,
+            Kind::Argument,
+            &claim.subject,
+            &claim.scope,
+            json!({"method":"delegated"}),
+            vec![link("claim", q.target), link("receipt", attestation)],
+        )?;
+        let snapshot = archive.snapshot("independent evidence", [case.published].into())?;
+        for arguments in [
+            vec![q.arguments[0], second],
+            vec![second, q.arguments[0]],
+            vec![forwarded, second],
+        ] {
+            let query = Query {
+                arguments,
+                ..q.clone()
+            };
+            let receipt = evaluation::assess(&archive, &snapshot, &query)?;
+            let measurement = receipt
+                .argument_evidence
+                .iter()
+                .find(|a| a.argument != second)
+                .unwrap();
+            assert_eq!(measurement.conditional_result, Some(Supported));
+            assert_eq!(measurement.result, Some(Unresolved));
+            assert_eq!(receipt.result, Some(expected), "{:?}", receipt.obligations);
+            let id = evaluation::deposit_receipt(&archive, &snapshot, &query, &receipt)?;
+            let assessed = archive.snapshot("witnesses", [snapshot.id()?].into())?;
+            let witnesses = archive.read(&assessed, id, "read")?;
+            let sources: BTreeSet<_> = witnesses.roles("source-witness").collect();
+            assert!(sources.contains(&attestation));
+            assert_eq!(sources.contains(&q.arguments[0]), expected == Contested);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_saved_one_sided_verdict_with_an_open_alternative_requires_reassessment() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = &case.queries[2];
+    fixture::notice(&archive, case.calibration, 10, 1)?;
+    fixture::notice(&archive, case.calibration, 40, 2)?;
+    let initial = archive.snapshot("two admissible calibrations", [case.published].into())?;
+    let mut recorded = evaluation::assess(&archive, &initial, query)?;
+    // Recreate the decisive contribution previously stored for these same two branches.
+    recorded.result = Some(Standing::Supported);
+    recorded.argument_evidence[0].result = recorded.result;
+    recorded.argument_evidence[0].conditional_result = None;
+    let previous = evaluation::deposit_receipt(&archive, &initial, query, &recorded)?;
+    fixture::sign(&archive, previous, "transition-1", "assessor", 4)?;
+    let delegated = put(
+        &archive,
+        Kind::Argument,
+        "bar-7",
+        "transition-1",
+        json!({"method":"delegated"}),
+        vec![link("claim", query.target), link("receipt", previous)],
+    )?;
+    let published = archive.snapshot("received judgement", [initial.id()?].into())?;
+    let replay = archive.replay_assessment(&published, previous)?;
+    assert!(!replay.matches);
+    assert_eq!(replay.recorded_standing, Some(Standing::Supported));
+    assert_eq!(replay.replayed.result, Some(Standing::Unresolved));
+    assert!(
+        archive
+            .label(&published, previous, "synthetic", None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("reassess")
+    );
+    let forwarded = evaluation::assess(
+        &archive,
+        &published,
+        &Query {
+            arguments: vec![delegated],
+            ..query.clone()
+        },
+    )?;
+    assert_eq!(forwarded.result, Some(Standing::Unresolved));
+    assert!(
+        forwarded
+            .obligations
+            .iter()
+            .any(|reason| reason.contains("reassess"))
+    );
+    let current = archive.reassess(published.id()?, previous, &[], None)?;
+    assert_eq!(current.previous, previous);
+    assert_eq!(current.receipt.result, Some(Standing::Unresolved));
+    Ok(())
+}
+
 fn argument_case(
     method: &str,
     claim: Value,

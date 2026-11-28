@@ -108,6 +108,7 @@ fn label_value(
         }
         ensure!(!values.is_empty(), "unknown branch condition");
     } else if let Some(standing) = receipt.result {
+        receipt.check_branch_warrants()?;
         if standing == crate::evaluation::Standing::Supported {
             let mut targets = receipt
                 .branches

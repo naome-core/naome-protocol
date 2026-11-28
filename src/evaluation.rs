@@ -68,12 +68,15 @@ pub enum Standing {
     Contested,
 }
 impl Standing {
-    fn both(pro: bool, con: bool) -> Self {
-        match (pro, con) {
-            (true, true) => Self::Contested,
-            (true, false) => Self::Supported,
-            (false, true) => Self::Refuted,
-            _ => Self::Unresolved,
+    fn combine_evidence(self, other: Self) -> Self {
+        use Standing::*;
+        match (self, other) {
+            (Contested, _) | (_, Contested) | (Supported, Refuted) | (Refuted, Supported) => {
+                Contested
+            }
+            (Unresolved, result) | (result, Unresolved) => result,
+            (Supported, Supported) => Supported,
+            (Refuted, Refuted) => Refuted,
         }
     }
 }
@@ -493,7 +496,20 @@ impl<'db> EvaluationContext<'_, 'db> {
                     return Ok(vec![]);
                 }
                 self.delegated_sources(original, r, &original_view, proof)?;
-                Ok(vec![r.field("result")?])
+                let result = r.field("result")?;
+                let mut outcomes = vec![result];
+                if r.fields.contains_key("original_transcript") {
+                    let transcript: Receipt = r.field("original_transcript")?;
+                    ensure!(
+                        transcript.result == Some(result),
+                        "delegated transcript differs from its verdict"
+                    );
+                    transcript.check_branch_warrants()?;
+                    if let Some(side) = transcript.conditional_side() {
+                        outcomes.push(side);
+                    }
+                }
+                Ok(outcomes)
             }
             method => science::evaluate(
                 method,
@@ -685,8 +701,6 @@ fn assess_in(
             );
         }
         let mut correction_exclusions: BTreeMap<Id, usize> = BTreeMap::new();
-        let mut pro = false;
-        let mut con = false;
         for &arg in &q.arguments {
             let evidence = horizon.explain(&[arg], "read", q.budget, 48);
             // Preserve the archival provenance used to replay historical receipts.
@@ -782,19 +796,17 @@ fn assess_in(
                 Ok(results)
             })();
             match result {
-                Ok(results) => {
-                    let supported = results
-                        .iter()
-                        .any(|r| matches!(r, Standing::Supported | Standing::Contested));
-                    let refuted = results
-                        .iter()
-                        .any(|r| matches!(r, Standing::Refuted | Standing::Contested));
-                    pro |= supported;
-                    con |= refuted;
-                    if !score {
-                        proof.result = Some(Standing::both(supported, refuted));
+                Ok(results) if !score => {
+                    proof.record_alternatives(&results);
+                    if proof.conditional_result.is_some() {
+                        out.unknown(
+                            "argument alternatives",
+                            "the decisive branch requires a choice among admitted alternatives",
+                            &[arg],
+                        );
                     }
                 }
+                Ok(_) => {}
                 Err(e) => out.unknown("argument warrant", &e.to_string(), &[arg]),
             }
             proof.finish(out);
@@ -867,12 +879,13 @@ fn assess_in(
         }
         out.horizon_complete = true;
         if !score {
-            out.result = Some(Standing::both(pro, con));
-            if pro && con {
+            let result = out.claim_standing();
+            out.result = Some(result);
+            if result == Standing::Contested {
                 out.obligations
                     .insert("adjudicate competing admissible accounts".into());
             }
-            if !pro && !con {
+            if result == Standing::Unresolved {
                 out.obligations
                     .insert("no decisive admitted argument".into());
             }

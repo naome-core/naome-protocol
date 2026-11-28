@@ -61,6 +61,9 @@ pub struct ArgumentEvidence {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub uncited_required_tests: BTreeSet<String>,
     pub result: Option<Standing>,
+    /// A one-sided result reached only under a subset of the admitted alternatives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional_result: Option<Standing>,
     /// Half-open ranges into the receipt's ordered checks and branches.
     pub checks: Range<usize>,
     pub branches: Range<usize>,
@@ -88,9 +91,24 @@ impl ArgumentEvidence {
             sources: BTreeSet::new(),
             uncited_required_tests: BTreeSet::new(),
             result: None,
+            conditional_result: None,
             checks: receipt.checks.len()..receipt.checks.len(),
             branches: receipt.branches.len()..receipt.branches.len(),
             reviews: Vec::new(),
+        }
+    }
+
+    pub(super) fn record_alternatives(&mut self, alternatives: &[Standing]) {
+        use Standing::{Refuted, Supported, Unresolved};
+        let observed = alternatives
+            .iter()
+            .copied()
+            .fold(Unresolved, Standing::combine_evidence);
+        if matches!(observed, Supported | Refuted) && alternatives.contains(&Unresolved) {
+            self.result = Some(Unresolved);
+            self.conditional_result = Some(observed);
+        } else {
+            self.result = Some(observed);
         }
     }
 
@@ -148,10 +166,72 @@ impl ArgumentEvidence {
 }
 
 impl Receipt {
+    pub(super) fn claim_standing(&self) -> Standing {
+        let warranted = self
+            .argument_evidence
+            .iter()
+            .filter_map(|arg| arg.result)
+            .fold(Standing::Unresolved, Standing::combine_evidence);
+        let conditional = self.conditional_evidence();
+        // A live counterargument matters even if its conclusion depends on a branch.
+        if warranted.combine_evidence(conditional) == Standing::Contested {
+            Standing::Contested
+        } else {
+            warranted
+        }
+    }
+
+    fn conditional_evidence(&self) -> Standing {
+        self.argument_evidence
+            .iter()
+            .filter_map(|arg| arg.conditional_result)
+            .fold(Standing::Unresolved, Standing::combine_evidence)
+    }
+
+    /// Only a complete, open claim can carry a one-sided conclusion through delegation.
+    pub(super) fn conditional_side(&self) -> Option<Standing> {
+        if !self.horizon_complete || self.result != Some(Standing::Unresolved) {
+            return None;
+        }
+        match self.conditional_evidence() {
+            side @ (Standing::Supported | Standing::Refuted) => Some(side),
+            _ => None,
+        }
+    }
+
+    /// A stored claim-level warrant can be reused only with the scope its branches establish.
+    pub(crate) fn check_branch_warrants(&self) -> Result<()> {
+        use Standing::{Refuted, Supported};
+        for argument in &self.argument_evidence {
+            let Some(side @ (Supported | Refuted)) = argument.result else {
+                continue;
+            };
+            let branches = self
+                .branches
+                .get(argument.branches.clone())
+                .context("invalid argument branch range")?;
+            for outcome in branches.iter().filter_map(|branch| branch.get("physical")) {
+                ensure!(
+                    serde_json::from_value::<Standing>(outcome.clone())? == side,
+                    "recorded argument depends on a branch; reassess before reusing its verdict"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// A delegated result may cite a contributing route for each side of the judgement.
     /// The witness targets the citing record, preserving its access policy and selector.
     pub(super) fn contributing_sources(&self) -> BTreeSet<SourceUse> {
         use Standing::{Contested, Refuted, Supported};
+        if let Some(side) = self.conditional_side() {
+            return self
+                .argument_evidence
+                .iter()
+                .filter(|arg| arg.conditional_result == Some(side) && arg.has_source_basis())
+                .flat_map(|arg| arg.sources.iter().copied())
+                .collect();
+        }
         let mut pro = BTreeSet::new();
         let mut con = BTreeSet::new();
         for arg in self
@@ -159,10 +239,15 @@ impl Receipt {
             .iter()
             .filter(|a| a.has_source_basis())
         {
-            if matches!(arg.result, Some(Supported | Contested)) {
+            let side = if self.result == Some(Contested) {
+                arg.conditional_result.or(arg.result)
+            } else {
+                arg.result
+            };
+            if matches!(side, Some(Supported | Contested)) {
                 pro.extend(&arg.sources);
             }
-            if matches!(arg.result, Some(Refuted | Contested)) {
+            if matches!(side, Some(Refuted | Contested)) {
                 con.extend(&arg.sources);
             }
         }

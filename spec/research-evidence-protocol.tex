@@ -243,16 +243,18 @@ Follow the profile’s required inputs and their dependencies under the query po
 
 An argument needs a passing applicable scientific test and a pass or justified exemption for each required check. A failed required check defeats the argument. An outstanding check or exemption can leave it inconclusive. The receipt identifies the rule and assumptions (Appendix~\ref{app:reviewedwarrant}).
 
-Apply the table once the query's required notice search, applicability and freshness checks are complete. If a required authority's update is unavailable or stale, the claim remains \emph{unresolved} even when an examined argument supports it.
+A branch is one of the mutually exclusive accounts admitted for an argument. Keep its condition and result. An argument gives unconditional support when every admitted branch supports the claim. The same rule applies to refutation. An independent argument can establish either conclusion on its own premises. Complementary partial arguments require an explicit argument covering all cases before they warrant an unconditional conclusion.
+
+Apply the rows in order after the required notice search, applicability and freshness checks. A missing required update leaves the claim \emph{unresolved}.
 
 \small
-\begin{tabularx}{\linewidth}{@{}YYl@{}}
+\begin{tabularx}{\linewidth}{@{}Yl@{}}
 \toprule
-\textbf{Argument for the claim} & \textbf{Argument for its negation} & \textbf{Claim result} \\ \midrule
-Admitted & None admitted & Supported \\
-None admitted & Admitted & Refuted \\
-Admitted & Admitted & Contested \\
-None admitted & None admitted & Unresolved \\
+\textbf{Evidence across the examined arguments} & \textbf{Claim result} \\ \midrule
+Admitted cases give evidence for both the claim and its negation & Contested \\
+At least one argument supports the claim across all its cases & Supported \\
+At least one argument refutes the claim across all its cases & Refuted \\
+All other combinations, including support only under one condition & Unresolved \\
 \bottomrule
 \end{tabularx}
 \normalsize
@@ -344,9 +346,11 @@ Reconciled $S_2$ & After exchange both archives bind $\{N,M\}$ and both supporti
 \end{tabularx}
 \normalsize
 
-Under $M$ the corrected changes are 250 and 240 micrometres. Their hull is $[210,280]$ and their intersection is $[220,270]$. Both planned checks pass and the joint bounds support both physical claims. Under $N$ both checks fail and the joint bounds refute both claims. The notices describe mutually exclusive calibrations. Compute each branch separately. Averaging the biases or intersecting bounds across branches has no warrant.
+Under $M$ the corrected changes are 250 and 240 micrometres. The hull $[210,280]$ passes both planned checks. The joint bounds $[220,270]$ support both physical claims. Under $N$ both checks fail and both claims are refuted. Each calculation uses one calibration throughout.
 
-Traverse reverse dependencies from $K$ within the affected mode and interval. In the fixture, manifest $T$ draws its two score labels and two claim labels from this transition. Model $D$ was trained on $T$. Return those four labels, their source receipts, $T$ and $D$ within the declared search horizon. Exposure alone cannot establish a change in model behaviour. Preserve historical labels with their snapshots. Flag dependent current uses for review and retain both conditional labels. A separate reading $Z$, taken outside the effective interval and labelled independently of this transition, serves as a negative control. It must acquire no review flag from these notices alone. The scientific question remains open until evidence distinguishes the two calibrations. A designated authority may choose one for a particular use. Record that decision and retain the rival account.
+Suppose instead that the rival to $M$ assigns a bias of $+40$ micrometres. Its joint bounds $[190,240]$ leave $C$ open. With either calibration admissible, the overall result for $C$ is \emph{unresolved}. A label naming $M$ may record \emph{supported}. An unconditional positive label would discard the choice of calibration. A separate argument that establishes $C$ under either calibration can still support it outright.
+
+Trace reverse dependencies from $K$ within the affected mode and interval. Return the four affected labels, their source receipts, the training manifest $T$ and its model $D$ for review. Exposure alone cannot establish a change in model behaviour. Preserve the historical labels and both conditional accounts. An independently labelled reading $Z$ outside the interval serves as a negative control. Only evidence distinguishing the calibrations can settle which account applies. If an authority selects one for a particular use, record the selection and retain the rival account.
 
 \partpage{A calibration correction changes two conclusions}\label{sec:bar}
 \textit{Worked example with synthetic readings.} Let $x$ be the axial displacement of one bar between two specified measurement windows. The threshold claim is $C: x>0.200$ mm. The plan makes the categorical forecast $F: x\in[0.210,0.300]$ mm. Both gauges measure this same $x$. Conditional on the applicable calibration, each corrected change is guaranteed to lie within $0.030$ mm of $x$, simultaneously. These closed absolute bounds include common error. No assumption of independent errors is required.
@@ -666,11 +670,11 @@ Stage verified packets and advance the cursor atomically. Reject local ACL confl
 A calculation, an expert reading and an assessor's prior decision can each support the same claim. Their grounds differ. The recipient can specify which predicates require a traceable source and see which argument supplied it.
 
 \topic{A common receipt}
-The ordered \texttt{argument\_evidence} entries identify each examined argument, its method, its basis (computed, reviewed, attested or delegated), the source requirement and its contribution to standing. Half-open index ranges identify its checks and branches in the receipt. Each source use names the citing \texttt{record} and exact \texttt{source}. Readers with access can follow the original edge to its locator. An argument stopped before its method ran can have an empty source list. The two built-in predicates \texttt{score-above} and \texttt{score-within} yield checks alone. Other predicate names, including ones beginning with \texttt{score-}, can express claims.
+The ordered \texttt{argument\_evidence} entries identify each argument, method, basis (computed, reviewed, attested or delegated), source requirement and result. An unresolved argument with a one-sided conditional warrant records that side in \texttt{conditional\_result}. Half-open index ranges identify its checks and branches in the receipt. Each source use names the citing \texttt{record} and exact \texttt{source}. Readers with access can follow the original edge to its locator. An argument stopped before its method ran can have an empty source list. The two built-in predicates \texttt{score-above} and \texttt{score-within} yield checks alone. Other predicate names, including ones beginning with \texttt{score-}, can express claims.
 
 A policy's optional \texttt{source\_required\_for} array lists exact predicate names. For a listed predicate, each contributing argument must bind a readable source. With an empty or omitted list, each method retains its own requirements. Calculations cite the inputs they use, such as readings or a proof. For signed tests, a passing scientific judgement binds sources by its own \texttt{source-input} edges. Each passing required scientific test must carry a citation when the policy requires sources. A citation on a neighbouring argument cannot cover it.
 
-A delegated judgement can cite a source directly in its signed receipt. A local receipt also carries \texttt{source-witness} edges for source-backed contributions to its result. Each targets the original citing record and names the source ID in its qualifier. The recipient checks the binding and availability at the signed horizon. A contested result requires source-backed contributions on both sides to pass their witnesses onwards. Precise locators remain under the citing record's access policy.
+A delegated judgement can cite a source directly in its signed receipt. A local receipt also carries \texttt{source-witness} edges for source-backed contributions to its result. Each targets the original citing record and names the source ID in its qualifier. The recipient checks the binding and availability at the signed horizon. A contested result requires source-backed contributions on both sides to pass their witnesses onwards. A signed, unresolved receipt can forward a conditional contribution with its source witnesses. The link preserves the condition and the citing record’s access policy still governs its locators.
 
 \topic{A source review}
 Under \texttt{reviewed-warrant}, the policy admits a \texttt{warrant-profile} by content ID. This \texttt{profile} has scope \texttt{reviewed-warrant} and specifies the claim's \texttt{predicate}, the argument's \texttt{polarity} (pro or con), the \texttt{reviewer\_role} and a nonempty \texttt{criteria} map from names to definitions. A revised definition receives a new content ID. The argument links the claim, profile and one review per criterion.
