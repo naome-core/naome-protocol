@@ -399,7 +399,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf, f: Format) -> Result<()> {
         ArchiveCommand::MigratedHead { head } => print(reader()?.active_manifest_id(head)?),
         ArchiveCommand::Capabilities => print(json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","local-executor-reservations","custody-stream-tail-extension"],
+            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","local-executor-reservations","custody-stream-tail-extension","paired-count-v2"],
             "kits": {"A":kit::pin(Format::A),"B":kit::pin(Format::B)},
             "profile": Id::blob(profile::PROFILE),
             "measurement_profile": Id::blob(profile::MEASUREMENT_PROFILE),

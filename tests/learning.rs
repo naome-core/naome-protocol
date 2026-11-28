@@ -1081,3 +1081,124 @@ fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
     assert_eq!(leaves, origins);
     Ok(())
 }
+
+#[test]
+fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Result<()> {
+    use naome_protocol::adoption::Adoption;
+    let db = Archive::memory()?;
+    let f = Format::B;
+    let put =
+        |kind, fields, links| fixture::put(&db, f, kind, "study", "paired trial", fields, links);
+    let specimen = put(Kind::Occurrence, json!({"sample":"A"}), vec![])?;
+    let migration = db.migrate(
+        &db.snapshot("original specimen", Default::default())?,
+        Format::A,
+        "specimen registry",
+    )?;
+    let equivalent_specimen = migration.pairs[&specimen];
+    let other = put(Kind::Occurrence, json!({"sample":"B"}), vec![])?;
+    let method = put(Kind::Profile, json!({"method":"common procedure"}), vec![])?;
+    let observed = put(
+        Kind::Occurrence,
+        json!({}),
+        vec![link("sample", specimen), link("procedure", method)],
+    )?;
+    let task = put(
+        Kind::Question,
+        json!({"question":"reading"}),
+        vec![link("observation", observed)],
+    )?;
+    let parent = put(Kind::Model, json!({"controller":"parent"}), vec![])?;
+    let protected = put(Kind::Manifest, json!({}), vec![link("task", task)])?;
+    let keys = [hex::encode(
+        fixture::fixture_key(21).verifying_key().to_bytes(),
+    )]
+    .into();
+    for (role, used, rejection) in [
+        (
+            "sample",
+            specimen,
+            Some("shared training and protected sample"),
+        ),
+        (
+            "sample",
+            equivalent_specimen,
+            Some("shared training and protected sample"),
+        ),
+        ("sample", other, None),
+        ("sample", task, Some("protected task in training lineage")),
+        (
+            "procedure",
+            other,
+            Some("shared training and protected procedure"),
+        ),
+        ("site", other, Some("lacks a declared independence role")),
+        (
+            "sample",
+            Id::blob(b"missing"),
+            Some("unknown training lineage"),
+        ),
+    ] {
+        let training = put(
+            Kind::Manifest,
+            json!({}),
+            vec![link("example", used), link("procedure", method)],
+        )?;
+        let candidate = put(
+            Kind::Model,
+            json!({"controller":"candidate"}),
+            vec![link("training", training), link("parent", parent)],
+        )?;
+        let plan = put(
+            Kind::Plan,
+            json!({"rule":"paired-count-v2","independent_roles":[role],
+            "per_arm_budget":{"steps":1},"minimum_gain":1,"use_range":"named task","reassess_when":"new evidence"}),
+            vec![
+                link("candidate", candidate),
+                link("parent", parent),
+                link("protected", protected),
+                link("mapping", migration.mapping),
+            ],
+        )?;
+        let sealed = db.snapshot("precommit", Default::default())?.id()?;
+        let obs = put(
+            Kind::Occurrence,
+            json!({"concealed_until_test":true,"previous_exposures":0,
+            "candidate_budget":{"steps":1},"parent_budget":{"steps":1},"completed_per_arm":1}),
+            vec![
+                link("candidate", candidate),
+                link("parent", parent),
+                link("protected", protected),
+                link("plan", plan),
+                link("sealed-head", sealed),
+                link("candidate-success", task),
+            ],
+        )?;
+        let sig = fixture::sign(&db, f, obs, "paired trial", "trial-controller", 21)?;
+        let head = db.snapshot("observed", [sealed].into())?;
+        let decision = db.adoption(
+            &head,
+            &Adoption {
+                plan,
+                sealed_head: sealed,
+                observation: obs,
+                signature: sig,
+            },
+            &keys,
+            f,
+        );
+        if let Some(reason) = rejection {
+            let error = decision.expect_err("expected the plan to reject this evidence");
+            assert!(error.to_string().contains(reason), "{role} {used}: {error}");
+        } else {
+            let doc = db.read(
+                &db.snapshot("decision", Default::default())?,
+                decision?,
+                "read",
+            )?;
+            assert!(doc.field::<bool>("adopted")?);
+            assert_eq!(doc.fields["independent_roles"], json!([role]));
+        }
+    }
+    Ok(())
+}
