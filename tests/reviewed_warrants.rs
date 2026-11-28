@@ -439,3 +439,304 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
     assert!(missing.frontier.contains(&source));
     Ok(())
 }
+
+fn alternative(condition: Id, polarity: &str) -> Link {
+    let mut edge = link("alternative", condition);
+    edge.qualifier = polarity.into();
+    edge
+}
+
+#[test]
+fn bridge_ledger_preserves_planned_and_completed_readings_after_exchange() -> Result<()> {
+    check_interpretations_after_exchange(
+        "bridge ledger",
+        "The bridge opened on 3 June.",
+        "3 June: opening. Column heading lost.",
+        (
+            "The column records completed events.",
+            "The entry records the actual opening date.",
+        ),
+        (
+            "The column records planned events.",
+            "A plan leaves the execution date open.",
+        ),
+    )
+}
+
+#[test]
+fn graph_connectivity_depends_on_the_missing_legend_after_exchange() -> Result<()> {
+    check_interpretations_after_exchange(
+        "graph",
+        "The three vertices form a connected graph.",
+        "AB present, AC absent, BC marked X. Legend lost.",
+        (
+            "X means an edge is present.",
+            "AB and BC connect all three vertices.",
+        ),
+        (
+            "X means the pair has not been inspected.",
+            "BC may be absent, leaving C isolated.",
+        ),
+    )
+}
+
+#[test]
+fn survey_majority_depends_on_the_eligibility_of_blank_forms_after_exchange() -> Result<()> {
+    check_interpretations_after_exchange(
+        "survey",
+        "A majority of eligible households favours the proposal.",
+        "Six yes, four no, five blank. Form edition unknown.",
+        ("Blank forms are ineligible.", "Six of ten is a majority."),
+        (
+            "Blank forms are eligible nonresponses.",
+            "Six to eleven of fifteen may favour the proposal.",
+        ),
+    )
+}
+
+fn check_interpretations_after_exchange(
+    subject: &str,
+    proposition: &str,
+    evidence: &str,
+    (a, reason_a): (&str, &str),
+    (b, reason_b): (&str, &str),
+) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Archive::open(root.path().join("trial.sqlite"))?;
+    let public = Id::blob(PUBLIC);
+    let source = db.blob(evidence.as_bytes(), public)?;
+    let scope = "source interpretation";
+    let assumption = |proposition: &str| {
+        put(
+            &db,
+            Kind::Claim,
+            subject,
+            scope,
+            json!({"predicate":"source-interpretation","proposition":proposition}),
+            vec![],
+        )
+    };
+    let first = assumption(a)?;
+    let second = assumption(b)?;
+    let key = |seed| hex::encode(fixture_key(seed).verifying_key().to_bytes());
+    let profile = put(
+        &db,
+        Kind::Profile,
+        subject,
+        "reviewed-alternatives",
+        json!({"predicate":"interpretation","reviewer_role":"reviewer",
+                   "criteria":{"meaning":"Does the source warrant the claim under the named assumption?"}}),
+        vec![alternative(first, "pro"), alternative(second, "pro")],
+    )?;
+    let policy = put(
+        &db,
+        Kind::Policy,
+        subject,
+        "research-policy",
+        json!({
+            "source_required_for": ["interpretation"],
+            "keys": {"reviewer": [key(10)], "data-origin": [key(7)]}
+        }),
+        vec![link("warrant-profile", profile)],
+    )?;
+    let claim = put(
+        &db,
+        Kind::Claim,
+        subject,
+        scope,
+        json!({"predicate":"interpretation","proposition":proposition}),
+        vec![],
+    )?;
+    let signed_review = |condition, status, reason| -> Result<Id> {
+        let doc = Document::new(
+            Kind::Assessment,
+            subject,
+            scope,
+            json!({
+                "criterion": "meaning", "status": status, "observation": evidence,
+                "reason": reason, "assumptions": [], "limits": "Only under the cited interpretation."
+            }),
+            vec![
+                link("claim", claim),
+                link("warrant-profile", profile),
+                link("condition", condition),
+                link("source-input", source),
+            ],
+        )?;
+        let id = db.document(&doc, public)?;
+        sign(&db, id, scope, "reviewer", 10)?;
+        Ok(id)
+    };
+    let yes = signed_review(first, "pass", reason_a)?;
+    let make = |reviews: &[Id]| -> Result<Id> {
+        let mut inputs = vec![link("claim", claim), link("warrant-profile", profile)];
+        inputs.extend(reviews.iter().map(|id| link("review", *id)));
+        let id = put(
+            &db,
+            Kind::Argument,
+            subject,
+            scope,
+            json!({"method":METHOD,"origin":"synthetic"}),
+            inputs,
+        )?;
+        sign(&db, id, scope, "data-origin", 7)?;
+        Ok(id)
+    };
+    let subset = make(&[yes])?;
+    let partial = db.snapshot("first review only", Default::default())?;
+    let open = signed_review(second, "unknown", reason_b)?;
+    let full = make(&[yes, open])?;
+    let complete = db.snapshot("both reviews", [partial.id()?].into())?;
+
+    for (head, arg) in [(partial, subset), (complete, full)] {
+        let peer = tempfile::tempdir()?;
+        let mut recipient = Archive::open(peer.path().join("trial.sqlite"))?;
+        recipient.import(&db.export(&head, "read")?)?;
+        assert_eq!(recipient.read(&head, open, "read").is_ok(), arg == full);
+        let q = query(claim, policy, &[arg])?;
+        let result = assess_cli(peer.path(), head.id()?, &q, true)?;
+        assert_eq!(result, assess_cli(root.path(), head.id()?, &q, true)?);
+        let details = &result["warrant_records"];
+        assert_eq!(details[first.to_string()]["fields"]["proposition"], a);
+        assert_eq!(details[second.to_string()]["fields"]["proposition"], b);
+        let receipt = &result["receipt"];
+        assert_eq!(receipt["result"], "unresolved", "{receipt}");
+        assert_eq!(
+            receipt["argument_evidence"][0]["conditional_result"],
+            "supported"
+        );
+        let reviews = receipt["argument_evidence"][0]["reviews"]
+            .as_array()
+            .unwrap();
+        assert_eq!(reviews.len(), if arg == full { 2 } else { 1 });
+        assert!(
+            reviews
+                .iter()
+                .any(|r| r["review"] == json!(yes) && r["condition"] == json!(first))
+        );
+        assert_eq!(receipt["branches"].as_array().unwrap().len(), 2);
+        let id = result["id"].as_str().unwrap().parse()?;
+        let assessed = recipient.snapshot("assessed", [head.id()?].into())?;
+        for (condition, expected) in [
+            (None, "unresolved"),
+            (Some(first), "supported"),
+            (Some(second), "unresolved"),
+        ] {
+            let label = recipient.label(&assessed, id, "synthetic", None, condition)?;
+            let labels = recipient.snapshot("labels", [assessed.id()?].into())?;
+            let stored = recipient.read(&labels, label, "read")?;
+            assert_eq!(stored.fields["value"], expected);
+            assert_eq!(stored.roles("condition").next(), condition);
+        }
+        assert!(recipient.replay_local_assessment(id)?.matches);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<()> {
+    use Standing::{Contested, Refuted, Supported, Unresolved};
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let ledger = db.blob(b"Entry dates differ under the two calendars.", public)?;
+    let first = db.blob(b"Calendar A", public)?;
+    let second = db.blob(b"Calendar B", public)?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    for (a, b, expected) in [
+        ("pro", "pro", Supported),
+        ("con", "con", Refuted),
+        ("pro", "con", Contested),
+    ] {
+        let profile = put(
+            &db,
+            Kind::Profile,
+            "date conventions",
+            "reviewed-alternatives",
+            json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":{"dating":"Check the claimed opening date against the cited calendar."}}),
+            vec![alternative(first, a), alternative(second, b)],
+        )?;
+        let policy = policy(&db, &[profile], ledger)?;
+        let mut first_review = review(
+            claim,
+            profile,
+            ledger,
+            "",
+            "The ledger supplies a date.",
+            "The calendar conversion yields the declared polarity.",
+        )?;
+        first_review.inputs.push(link("condition", first));
+        let mut second_review = first_review.clone();
+        second_review.inputs.retain(|edge| edge.role != "condition");
+        second_review.inputs.push(link("condition", second));
+        let (signed_first, _) = submit(&db, &first_review, 10)?;
+        let unsigned_second = db.document(&second_review, public)?;
+        let decide = |reviews: &[Id]| -> Result<_> {
+            let arg = argument(&db, claim, profile, reviews)?;
+            assess(
+                &db,
+                &db.snapshot("review", Default::default())?,
+                &query(claim, policy, &[arg])?,
+            )
+        };
+        let unsigned = decide(&[signed_first, unsigned_second])?;
+        assert_eq!(unsigned.result, Some(Unresolved));
+        assert_eq!(
+            unsigned.argument_evidence[0].conditional_result,
+            Some(if a == "pro" { Supported } else { Refuted })
+        );
+        assert!(
+            unsigned
+                .obligations
+                .iter()
+                .any(|s| s.contains("no admissible archivist signature"))
+        );
+        let (signed_second, _) = submit(&db, &second_review, 10)?;
+        assert_eq!(
+            decide(&[signed_first, signed_second])?.result,
+            Some(expected)
+        );
+
+        if expected == Contested {
+            let mut invalid = second_review.clone();
+            invalid.inputs.retain(|edge| edge.role != "source-input");
+            invalid.inputs.push(link("source-input", second));
+            let circular = decide(&[signed_first, submit(&db, &invalid, 10)?.0])?;
+            assert_eq!(circular.result, Some(Unresolved));
+            assert_eq!(
+                circular.argument_evidence[0].conditional_result,
+                Some(Supported)
+            );
+            let unbound = review(
+                claim,
+                profile,
+                ledger,
+                "",
+                "Ledger date.",
+                "Unqualified review.",
+            )?;
+            for condition in [None, Some(ledger), Some(first)] {
+                let mut incorrect = unbound.clone();
+                incorrect
+                    .inputs
+                    .extend(condition.map(|id| link("condition", id)));
+                let rejected = decide(&[signed_first, submit(&db, &incorrect, 10)?.0])?;
+                assert_eq!(rejected.result, Some(Unresolved));
+                assert_eq!(rejected.argument_evidence[0].conditional_result, None);
+                assert!(rejected.branches.is_empty());
+                assert!(rejected.obligations.iter().any(|s| s.contains(
+                    if condition == Some(first) {
+                        "duplicate criterion review"
+                    } else {
+                        "does not match the declared alternatives"
+                    }
+                )));
+            }
+        }
+    }
+    Ok(())
+}

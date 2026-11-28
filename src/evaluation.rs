@@ -15,6 +15,7 @@ mod reviewed_warrant;
 mod science;
 #[cfg(feature = "cli")]
 pub(crate) use argument_evidence::argument_methods;
+pub(crate) use argument_evidence::branch_claim_result;
 pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
 use calibration_identity::CalibrationIdentities;
 use correction::{MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks};
@@ -166,6 +167,7 @@ pub struct EvaluationContext<'a, 'db> {
     policy_id: Id,
     calibration_identities: CalibrationIdentities,
     scoped_corrections: bool,
+    argument_budget: usize,
 }
 impl<'db> EvaluationContext<'_, 'db> {
     fn doc(&self, id: Id, kind: Kind) -> Result<&Document> {
@@ -306,7 +308,7 @@ impl<'db> EvaluationContext<'_, 'db> {
             );
             if status == Status::Pass && rule.scientific.contains(&test) {
                 let cited = proof.signed_sources(id, d, self);
-                if rule.required.contains(&test) && !cited {
+                if rule.required.contains(&test) && cited.is_empty() {
                     proof.uncited_required_tests.insert(test.clone());
                 }
             }
@@ -689,6 +691,7 @@ fn assess_in(
             policy_id: q.policy,
             calibration_identities,
             scoped_corrections: scoped,
+            argument_budget: q.budget,
         };
         let input_corrections =
             admitted_corrections(&view.evidence_view(), &correction_keys(&view.policy)?)?;

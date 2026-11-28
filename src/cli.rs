@@ -276,6 +276,7 @@ pub enum ArchiveCommand {
         origin: String,
         #[arg(long)]
         check: Option<String>,
+        /// Select a reviewed assumption or calibration notice by its content ID.
         #[arg(long)]
         condition: Option<Id>,
     },

@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -71,6 +72,24 @@ pub struct ArgumentEvidence {
     pub reviews: Vec<WarrantReview>,
 }
 
+fn signed_source_targets(document: &Document, excluded: [Id; 2]) -> impl Iterator<Item = Id> + '_ {
+    let mut context: BTreeSet<_> = document
+        .inputs
+        .iter()
+        .filter(|edge| {
+            matches!(
+                edge.role.as_str(),
+                "claim" | "policy" | "snapshot" | "warrant-profile" | "condition"
+            )
+        })
+        .map(|edge| edge.target)
+        .collect();
+    context.extend(excluded);
+    document
+        .roles("source-input")
+        .filter(move |id| !context.contains(id))
+}
+
 impl ArgumentEvidence {
     pub(super) fn new(
         argument: Id,
@@ -122,28 +141,13 @@ impl ArgumentEvidence {
         record: Id,
         document: &Document,
         view: &EvaluationContext<'_, '_>,
-    ) -> bool {
-        let mut context: BTreeSet<_> = document
-            .inputs
-            .iter()
-            .filter(|edge| {
-                matches!(
-                    edge.role.as_str(),
-                    "claim" | "policy" | "snapshot" | "warrant-profile"
-                )
-            })
-            .map(|edge| edge.target)
-            .collect();
-        context.extend([view.policy_id, self.argument]);
-        let mut cited = false;
-        for source in document
-            .roles("source-input")
-            .filter(|id| !context.contains(id))
-        {
+    ) -> Vec<Id> {
+        let sources: Vec<_> =
+            signed_source_targets(document, [view.policy_id, self.argument]).collect();
+        for &source in &sources {
             self.cite(record, source);
-            cited = true;
         }
-        cited
+        sources
     }
 
     fn has_source_basis(&self) -> bool {
@@ -163,6 +167,11 @@ impl ArgumentEvidence {
         self.branches.end = receipt.branches.len();
         receipt.argument_evidence.push(self);
     }
+}
+
+/// Measurement branches retain their physical verdict. Review branches carry the general result.
+pub(crate) fn branch_claim_result(branch: &Value) -> Option<&Value> {
+    branch.get("result").or_else(|| branch.get("physical"))
 }
 
 impl Receipt {
@@ -210,7 +219,7 @@ impl Receipt {
                 .branches
                 .get(argument.branches.clone())
                 .context("invalid argument branch range")?;
-            for outcome in branches.iter().filter_map(|branch| branch.get("physical")) {
+            for outcome in branches.iter().filter_map(branch_claim_result) {
                 ensure!(
                     serde_json::from_value::<Standing>(outcome.clone())? == side,
                     "recorded argument depends on a branch; reassess before reusing its verdict"
@@ -289,35 +298,38 @@ impl EvaluationContext<'_, '_> {
                 .documents
                 .get(&record)
                 .context("source witness unavailable")?;
-            let bound: BTreeSet<_> = witness
-                .inputs
-                .iter()
-                .filter(|e| match witness.kind {
-                    Kind::Assessment => e.role == "source-input",
-                    Kind::Derivation => e.role == "manuscript",
-                    Kind::Occurrence => e.role == "variant-source",
-                    Kind::Argument => matches!(
-                        e.role.as_str(),
-                        "plan"
-                            | "release"
-                            | "calibration"
-                            | "guarantee"
-                            | "reading"
-                            | "stability"
-                            | "outcome"
-                            | "projection"
-                            | "proof"
-                            | "restricted"
-                            | "transcription"
-                            | "response"
-                            | "source-profile"
-                            | "target-profile"
-                            | "trace"
-                    ),
-                    _ => false,
-                })
-                .map(|e| e.target)
-                .collect();
+            let bound: BTreeSet<_> = if witness.kind == Kind::Assessment {
+                signed_source_targets(witness, [claim, self.policy_id]).collect()
+            } else {
+                witness
+                    .inputs
+                    .iter()
+                    .filter(|e| match witness.kind {
+                        Kind::Derivation => e.role == "manuscript",
+                        Kind::Occurrence => e.role == "variant-source",
+                        Kind::Argument => matches!(
+                            e.role.as_str(),
+                            "plan"
+                                | "release"
+                                | "calibration"
+                                | "guarantee"
+                                | "reading"
+                                | "stability"
+                                | "outcome"
+                                | "projection"
+                                | "proof"
+                                | "restricted"
+                                | "transcription"
+                                | "response"
+                                | "source-profile"
+                                | "target-profile"
+                                | "trace"
+                        ),
+                        _ => false,
+                    })
+                    .map(|e| e.target)
+                    .collect()
+            };
             for source in wanted {
                 let target = bound
                     .get(&source)

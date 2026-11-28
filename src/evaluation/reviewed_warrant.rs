@@ -4,8 +4,9 @@ use crate::{
     profile::{Document, Kind},
     wire::Id,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::BTreeMap;
 
 pub(super) const METHOD: &str = "reviewed-warrant";
@@ -16,11 +17,187 @@ pub struct WarrantReview {
     pub argument: Id,
     pub profile: Id,
     pub criterion: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Id>,
     pub review: Id,
     pub signature: Id,
     pub sources: Vec<Id>,
     pub status: Status,
     pub polarity: String,
+}
+
+/// The policy pins the cases with the profile, independently of the reviews submitted.
+struct ReviewCase<'a> {
+    polarity: String,
+    reviews: BTreeMap<String, (Id, &'a Document)>,
+}
+
+impl ReviewCase<'_> {
+    fn new(polarity: &str) -> Result<Self> {
+        ensure!(
+            matches!(polarity, "pro" | "con"),
+            "expected pro or con review polarity"
+        );
+        Ok(Self {
+            polarity: polarity.into(),
+            reviews: BTreeMap::new(),
+        })
+    }
+}
+
+fn declared_cases<'a>(profile: &Document) -> Result<BTreeMap<Option<Id>, ReviewCase<'a>>> {
+    let mut cases = BTreeMap::new();
+    match profile.scope.as_str() {
+        METHOD => {
+            ensure!(
+                profile.roles("alternative").next().is_none(),
+                "alternatives require a reviewed-alternatives profile"
+            );
+            cases.insert(
+                None,
+                ReviewCase::new(&profile.field::<String>("polarity")?)?,
+            );
+        }
+        "reviewed-alternatives" => {
+            ensure!(
+                !profile.fields.contains_key("polarity"),
+                "an alternative declares its own review polarity"
+            );
+            for edge in profile
+                .inputs
+                .iter()
+                .filter(|edge| edge.role == "alternative")
+            {
+                let case = ReviewCase::new(&edge.qualifier)?;
+                ensure!(
+                    cases.insert(Some(edge.target), case).is_none(),
+                    "duplicate review alternative"
+                );
+            }
+            ensure!(
+                cases.len() >= 2,
+                "an exclusive review needs at least two alternatives"
+            );
+        }
+        _ => anyhow::bail!("invalid or inapplicable warrant profile"),
+    }
+    Ok(cases)
+}
+
+struct ReviewCriteria {
+    profile: Id,
+    definitions: BTreeMap<String, String>,
+    reviewer_role: String,
+}
+
+impl ReviewCriteria {
+    fn from_profile(id: Id, profile: &Document, claim: &Document) -> Result<Self> {
+        let criteria: BTreeMap<String, String> = profile.field("criteria")?;
+        let reviewer_role: String = profile.field("reviewer_role")?;
+        let predicate: String = profile.field("predicate")?;
+        ensure!(
+            !predicate.trim().is_empty()
+                && predicate == claim.field::<String>("predicate")?
+                && !reviewer_role.trim().is_empty()
+                && !criteria.is_empty()
+                && criteria
+                    .iter()
+                    .all(|(name, definition)| !name.trim().is_empty()
+                        && !definition.trim().is_empty()),
+            "invalid or inapplicable warrant profile"
+        );
+        Ok(Self {
+            profile: id,
+            definitions: criteria,
+            reviewer_role,
+        })
+    }
+
+    fn evaluate_case(
+        &self,
+        condition: Option<Id>,
+        case: &ReviewCase<'_>,
+        view: &EvaluationContext<'_, '_>,
+        proof: &mut ArgumentEvidence,
+        out: &mut Receipt,
+    ) -> Standing {
+        let profile_id = self.profile;
+        let argument_id = proof.argument;
+        let mut accepted = true;
+        for name in self.definitions.keys() {
+            let criterion_check = match condition {
+                Some(id) => format!("warrant criterion {profile_id}/{id}/{name}"),
+                None => format!("warrant criterion {profile_id}/{name}"),
+            };
+            let Some(&(review_id, review)) = case.reviews.get(name) else {
+                out.unknown(
+                    &criterion_check,
+                    &format!("missing review for {name}"),
+                    &[argument_id, condition.unwrap_or(profile_id)],
+                );
+                accepted = false;
+                continue;
+            };
+            let verified = view.verify_criterion_review(review_id, review, &self.reviewer_role);
+            let (status, signature) = match verified {
+                Ok(judgement) => judgement,
+                Err(error) => {
+                    out.unknown(
+                        &criterion_check,
+                        &error.to_string(),
+                        &[argument_id, profile_id, review_id],
+                    );
+                    accepted = false;
+                    continue;
+                }
+            };
+            out.check(
+                "review signature",
+                Status::Pass,
+                "verified the review signature and role against the policy. The cited source versions are readable at this snapshot",
+                &[argument_id, profile_id, review_id, signature],
+            );
+            let sources = proof.signed_sources(review_id, review, view);
+            if sources.is_empty() {
+                out.unknown(
+                    &criterion_check,
+                    "review requires a cited source distinct from its assumptions and context",
+                    &[argument_id, profile_id, review_id],
+                );
+                accepted = false;
+                continue;
+            }
+            out.check(
+                &criterion_check,
+                status,
+                "reviewer's signed scientific judgement",
+                &[review_id],
+            );
+            proof.reviews.push(WarrantReview {
+                argument: argument_id,
+                profile: profile_id,
+                criterion: name.clone(),
+                condition,
+                review: review_id,
+                signature,
+                sources,
+                status,
+                polarity: case.polarity.clone(),
+            });
+            if status == Status::Unknown {
+                out.obligations
+                    .insert(format!("review left criterion {name} open"));
+            }
+            accepted &= status == Status::Pass;
+        }
+        if !accepted {
+            Standing::Unresolved
+        } else if case.polarity == "pro" {
+            Standing::Supported
+        } else {
+            Standing::Refuted
+        }
+    }
 }
 
 impl EvaluationContext<'_, '_> {
@@ -40,25 +217,15 @@ impl EvaluationContext<'_, '_> {
             "warrant profile not admitted by the selected policy"
         );
         let profile = self.doc(profile_id, Kind::Profile)?;
-        let criteria: BTreeMap<String, String> = profile.field("criteria")?;
-        let reviewer_role: String = profile.field("reviewer_role")?;
-        let polarity: String = profile.field("polarity")?;
-        let predicate: String = profile.field("predicate")?;
-        ensure!(
-            profile.scope == METHOD
-                && !predicate.trim().is_empty()
-                && predicate == claim.field::<String>("predicate")?
-                && matches!(polarity.as_str(), "pro" | "con")
-                && !reviewer_role.trim().is_empty()
-                && !criteria.is_empty()
-                && criteria
-                    .iter()
-                    .all(|(name, definition)| !name.trim().is_empty()
-                        && !definition.trim().is_empty()),
-            "invalid or inapplicable warrant profile"
-        );
+        let criteria = ReviewCriteria::from_profile(profile_id, profile, claim)?;
         let claim_id = argument.one("claim")?;
-        let mut reviews = BTreeMap::new();
+        let mut cases = declared_cases(profile)?;
+        if cases.len() > 1 {
+            ensure!(
+                cases.len() <= self.argument_budget / criteria.definitions.len(),
+                "alternative criterion checks exceed the argument budget"
+            );
+        }
         for id in argument.roles("review") {
             let review = self.doc(id, Kind::Assessment)?;
             let criterion: String = review.field("criterion")?;
@@ -67,90 +234,43 @@ impl EvaluationContext<'_, '_> {
                     && review.scope == claim.scope
                     && review.one("claim")? == claim_id
                     && review.one("warrant-profile")? == profile_id
-                    && criteria.contains_key(&criterion),
+                    && criteria.definitions.contains_key(&criterion),
                 "review does not match the claim, profile or criterion"
             );
+            let mut conditions = review.inputs.iter().filter(|edge| edge.role == "condition");
+            let condition = conditions.next();
             ensure!(
-                reviews.insert(criterion, (id, review)).is_none(),
+                conditions.next().is_none()
+                    && condition.is_none_or(|edge| edge.qualifier.is_empty()),
+                "ambiguous review condition"
+            );
+            let case = cases
+                .get_mut(&condition.map(|edge| edge.target))
+                .context("review condition does not match the declared alternatives")?;
+            ensure!(
+                case.reviews.insert(criterion, (id, review)).is_none(),
                 "duplicate criterion review"
             );
         }
 
+        let mut bindings = vec![argument_id, profile_id];
+        bindings.extend(cases.keys().flatten().copied());
         out.check(
             "warrant profile",
             Status::Pass,
             "verified the policy's exact profile, claim predicate and review bindings",
-            &[argument_id, profile_id],
+            &bindings,
         );
-        let mut accepted = true;
-        for name in criteria.keys() {
-            // Check labels can be selected for training. Bind a disciplinary label to its profile.
-            let criterion_check = format!("warrant criterion {profile_id}/{name}");
-            let Some(&(review_id, review)) = reviews.get(name) else {
-                out.unknown(
-                    &criterion_check,
-                    &format!("missing review for {name}"),
-                    &[argument_id, profile_id],
-                );
-                accepted = false;
-                continue;
-            };
-            let (status, signature) =
-                match self.verify_criterion_review(review_id, review, &reviewer_role) {
-                    Ok(judgement) => judgement,
-                    Err(error) => {
-                        out.unknown(
-                            &criterion_check,
-                            &error.to_string(),
-                            &[argument_id, profile_id, review_id],
-                        );
-                        accepted = false;
-                        continue;
-                    }
-                };
-            out.check(
-                "review signature",
-                Status::Pass,
-                "verified the review signature and role against the policy. The cited source versions are readable at this snapshot",
-                &[argument_id, profile_id, review_id, signature],
-            );
-            out.check(
-                &criterion_check,
-                status,
-                "reviewer's signed scientific judgement",
-                &[review_id],
-            );
-            // Keep the authored reasons and locators in the access-controlled review.
-            let cited = proof.signed_sources(review_id, review, self);
-            ensure!(
-                cited,
-                "review requires a source distinct from its claim and policy"
-            );
-            proof.reviews.push(WarrantReview {
-                argument: argument_id,
-                profile: profile_id,
-                criterion: name.clone(),
-                review: review_id,
-                signature,
-                sources: review.roles("source-input").collect(),
-                status,
-                polarity: polarity.clone(),
-            });
-            if status == Status::Unknown {
-                out.obligations
-                    .insert(format!("review left criterion {name} open"));
+        let mut outcomes = Vec::with_capacity(cases.len());
+        for (condition, case) in cases {
+            let result = criteria.evaluate_case(condition, &case, self, proof, out);
+            if let Some(id) = condition {
+                out.branches
+                    .push(json!({"condition": id, "result": result}));
             }
-            accepted &= status == Status::Pass;
+            outcomes.push(result);
         }
-        Ok(if accepted {
-            vec![if polarity == "pro" {
-                Standing::Supported
-            } else {
-                Standing::Refuted
-            }]
-        } else {
-            Vec::new()
-        })
+        Ok(outcomes)
     }
 
     fn verify_criterion_review(

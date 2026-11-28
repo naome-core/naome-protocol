@@ -91,16 +91,17 @@ fn label_value(
             );
         }
     } else if let Some(id) = condition {
-        let key = if receipt.result.is_some() {
-            "physical"
-        } else {
-            "score"
-        };
+        let condition = json!(id);
         for branch in &receipt.branches {
-            if branch.get("notice") == Some(&json!(id)) {
+            if branch.get("condition").or_else(|| branch.get("notice")) == Some(&condition) {
+                let value = if receipt.result.is_some() {
+                    crate::evaluation::branch_claim_result(branch)
+                } else {
+                    branch.get("score")
+                };
                 values.insert(
-                    branch[key]
-                        .as_str()
+                    value
+                        .and_then(Value::as_str)
                         .context("missing conditional outcome")?
                         .to_owned(),
                 );
