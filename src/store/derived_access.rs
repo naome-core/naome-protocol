@@ -1,5 +1,5 @@
 //! Rights of scientific values derived from a pinned evidence graph.
-use super::{ByteBudget, Closure, InventoryReader, ObjectAvailability};
+use super::{ByteBudget, Closure, InventoryReader, ObjectAvailability, Snapshot};
 use crate::{
     profile::{
         Access, Document, Kind, PUBLIC, READ_ONLY, TrainingAccess, allows, supported_profile,
@@ -10,10 +10,25 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 
 impl InventoryReader<'_> {
-    pub(crate) fn derived_access(&self, sources: &[Id], bytes: &mut ByteBudget) -> Result<Vec<u8>> {
+    fn derived_access(
+        &self,
+        sources: &[Id],
+        bytes: &mut ByteBudget,
+        verified_head: Option<&Snapshot>,
+    ) -> Result<Vec<u8>> {
         let mut access = Access::derived();
         let closure = self.collect_source_grants(sources, &mut access, bytes, |_, _| false)?;
         if !closure.frontier.is_empty() {
+            // A locally verified precommitment can exist only in the head catalog.
+            // It supports a readable decision, but confers no transferable training grant.
+            if let Some(head) = verified_head.map(Snapshot::id).transpose()?
+                && closure.frontier.len() == 1
+                && closure.frontier.contains_key(&head)
+                && !self.contains(head)?
+            {
+                access.restrict_to(READ_ONLY)?;
+                return access.bytes();
+            }
             // A signed classification can stand in for an absent record during
             // notice discovery. It conveys no values or training rights from it.
             let missing_records = closure.frontier.keys().all(|&id| {
@@ -99,18 +114,34 @@ impl InventoryReader<'_> {
                 .context("unavailable projection access descriptor")?
                 .0
         };
-        let sources = self.derived_access(&[receipt], budget)?;
+        let sources = self.derived_access(&[receipt], budget, None)?;
         Access::check_projection(&policy, &sources)?;
         Ok(policy)
+    }
+
+    pub(crate) fn access_for_derivative(
+        &self,
+        doc: &Document,
+        budget: &mut ByteBudget,
+        verified_head: Option<&Snapshot>,
+    ) -> Result<Vec<u8>> {
+        // A receipt's new manifest commits to this inventory and is outside its own horizon.
+        let sources = doc
+            .inputs
+            .iter()
+            .filter(|edge| doc.kind != Kind::Assessment || edge.role != "snapshot")
+            .map(|edge| edge.target)
+            .collect::<Vec<_>>();
+        self.derived_access(&sources, budget, verified_head)
     }
 
     pub(crate) fn deposit_derived(
         &self,
         doc: &Document,
-        sources: &[Id],
         budget: &mut ByteBudget,
+        verified_head: Option<&Snapshot>,
     ) -> Result<Id> {
-        let bytes = self.derived_access(sources, budget)?;
+        let bytes = self.access_for_derivative(doc, budget, verified_head)?;
         let (acl, state) = self.archive.store_blob(&bytes, Id::blob(PUBLIC))?;
         ensure!(
             state == ObjectAvailability::Available,
@@ -147,14 +178,22 @@ impl AccessUse<'_> {
             return Ok(());
         }
         let record = Record::decode(bytes)?;
-        if (record.kind == Kind::Assessment as u64 || record.kind == Kind::Label as u64)
-            && supported_profile(record.profile).is_some()
-        {
+        if supported_profile(record.profile).is_none() {
+            return Ok(());
+        }
+        let adoption = record.kind == Kind::Decision as u64
+            && Document::decode(&record)?
+                .fields
+                .get("rule")
+                .and_then(serde_json::Value::as_str)
+                == Some(crate::adoption::PAIRED_COUNT);
+        if record.kind == Kind::Assessment as u64 || record.kind == Kind::Label as u64 || adoption {
             let sources = record.inputs().collect::<Vec<_>>();
             ensure!(
                 self.permits(&inventory()?.derived_access(
                     &sources,
-                    &mut ByteBudget::new(crate::evaluation::default_byte_limit())
+                    &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
+                    None
                 )?),
                 "use withheld"
             );

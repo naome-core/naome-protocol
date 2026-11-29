@@ -111,6 +111,64 @@ fn issuing_a_label_replays_the_original_evidence_on_each_peer() -> Result<()> {
 }
 
 #[test]
+fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Result<()> {
+    let source = Archive::memory()?;
+    let trial = fixture::seed(&source)?;
+    let mut query = trial.queries[2].clone();
+    query.byte_limit = 64 * 1024;
+    let (receipt, _) = source.assess_and_deposit(trial.s0, &query)?;
+    let small = source.snapshot("assessed", [trial.published].into())?;
+    let mut unindexed = Archive::memory()?;
+    unindexed.import(&source.export(&small, "read")?)?;
+    let expected = unindexed.label(
+        &unindexed.head(small.id()?)?,
+        receipt,
+        "synthetic",
+        None,
+        None,
+    )?;
+
+    for sequence in 0..48 {
+        put(
+            &source,
+            Kind::Occurrence,
+            "independent study",
+            "other equipment",
+            json!({"sequence":sequence,"notes":"x".repeat(8192)}),
+            vec![],
+        )?;
+    }
+    let large = source.snapshot("other observations", [small.id()?].into())?;
+    let head = large.id()?;
+    assert!(!large.objects.contains(&expected));
+    assert_eq!(
+        source.label(&large, receipt, "synthetic", None, None)?,
+        expected
+    );
+
+    let mut receiver = Archive::memory()?;
+    receiver.import(&source.export(&large, "read")?)?;
+    let received = receiver.head(head)?;
+    let before = receiver.snapshot_id("origin lookup", [head].into())?;
+    let error = receiver
+        .label(&received, receipt, "synthetic", None, None)
+        .unwrap_err();
+    assert!(error.to_string().contains("budget exhausted"), "{error}");
+    assert_eq!(
+        receiver.snapshot_id("origin lookup", [head].into())?,
+        before
+    );
+
+    let page = source.export_exchange_page(head, None, 1024)?;
+    assert!(receiver.import_pinned_exchange_page(head, &page)?.complete);
+    assert_eq!(
+        receiver.label(&received, receipt, "synthetic", None, None)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
 fn only_the_current_evaluator_can_replay_reassess_or_label_receipts() -> Result<()> {
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;
@@ -250,9 +308,18 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
     )?;
     let sealed = a.snapshot("precommit", BTreeSet::new())?;
     let sealed_head = a.deposit_manifest(&sealed)?;
-    for exposures in [0, 1] {
-        let observation = put(
+    let scoped = serde_json::to_vec(&json!({"version":1,"purposes":["read","train"],
+        "training":{"project":"trial-methods","not_before":0,"expires":4102444800_u64}}))?;
+    a.blob(&scoped, Id::blob(PUBLIC))?;
+    for (exposures, grant) in [
+        (0, PUBLIC),
+        (0, READ_ONLY),
+        (0, scoped.as_slice()),
+        (1, PUBLIC),
+    ] {
+        let observation = a.document(&Document::new(
             Kind::Occurrence,
+            "successor", "held-out trial",
             json!({"concealed_until_test":true,"previous_exposures":exposures,"candidate_budget":{"steps":100},"parent_budget":{"steps":100},"completed_per_arm":1}),
             vec![
                 link("parent", parent),
@@ -262,7 +329,7 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
                 link("sealed-head", sealed_head),
                 link("candidate-success", task),
             ],
-        )?;
+        )?, Id::blob(grant))?;
         let sig = fixture::sign(&a, observation, "held-out trial", "trial-controller", 21)?;
         let head = a.snapshot("trial", [sealed_head].into())?;
         let request = Adoption {
@@ -281,9 +348,33 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
         );
         if exposures == 0 {
             let id = result?;
-            let outcome = a.read(&a.snapshot("decision", [head.id()?].into())?, id, "read")?;
+            let issued = a.snapshot("decision", [head.id()?].into())?;
+            let outcome = a.read(&issued, id, "read")?;
             assert!(outcome.field::<bool>("adopted")?);
             assert_eq!(outcome.one("rollback")?, parent);
+            // Previous writers used the public descriptor for the same decision.
+            let previous = a.document(&outcome, Id::blob(PUBLIC))?;
+            let published = a.snapshot("trial decisions", [issued.id()?].into())?;
+            let mut receiver = Archive::memory()?;
+            receiver.import(&a.export(&published, "read")?)?;
+            let admitted = [hex::encode(
+                fixture::fixture_key(21).verifying_key().to_bytes(),
+            )]
+            .into();
+            for peer in [&a, &receiver] {
+                let view = peer.head(published.id()?)?;
+                assert_eq!(peer.adoption(&view, &request, &admitted)?, id);
+                assert_eq!(
+                    Record::decode(&peer.resolve(&view, id, "read")?)?.access,
+                    Id::blob(grant)
+                );
+                for decision in [id, previous] {
+                    assert_eq!(
+                        peer.resolve_head(view.id()?, decision, "train").is_ok(),
+                        grant == PUBLIC
+                    );
+                }
+            }
         } else {
             assert!(result.is_err());
         }
@@ -1089,7 +1180,14 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
         )?;
         let mut changed = evaluation::assess(&db, &head, &q)?;
         changed.branches[0]["training_target"] = target(993, 3);
-        let id = evaluation::deposit_receipt(&db, &head, &q, &changed)?;
+        assert!(evaluation::deposit_receipt(&db, &head, &q, &changed).is_err());
+        // A received assessment may still contain a value issued by an older writer.
+        let (valid_id, _) = db.assess_and_deposit(head.id()?, &q)?;
+        let issued = db.snapshot("issued measurement", [head.id()?].into())?;
+        let mut old = db.read(&issued, valid_id, "read")?;
+        old.fields
+            .insert("original_transcript".into(), json!(changed));
+        let id = db.document(&old, Id::blob(PUBLIC))?;
         let tampered = forward_outcome(&db, kind, claim, id)?;
         let signed = db.snapshot("different signed value", [head.id()?].into())?;
         let result = evaluation::assess(

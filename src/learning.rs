@@ -1,3 +1,4 @@
+mod origin;
 mod prospective;
 
 pub use crate::evaluation::Impact;
@@ -173,15 +174,19 @@ struct TrainingTrust {
     inventory: ReadInventory,
 }
 
+fn policy_keys(policy: &Document) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    ensure!(
+        policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
+        "unsupported training policy"
+    );
+    policy.field("keys")
+}
+
 impl TrainingTrust {
     fn load(store: &Archive, head: &Snapshot, policy: Id, retain_for_replay: bool) -> Result<Self> {
         let policy = store.read(head, policy, "read")?;
-        ensure!(
-            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-            "unsupported training policy"
-        );
         Ok(Self {
-            keys: policy.field("keys")?,
+            keys: policy_keys(&policy)?,
             correction_keys: correction_keys(&policy)?,
             inventory: ReadInventory::load(store, head, retain_for_replay)?,
         })
@@ -199,103 +204,6 @@ impl TrainingTrust {
                     .map(|()| sig)
             })
             .collect()
-    }
-
-    fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
-        let arguments: BTreeSet<_> = receipt.roles("argument").collect();
-        if receipt.fields.contains_key("original_query") {
-            let query: crate::evaluation::Query = receipt.field("original_query")?;
-            ensure!(
-                query.target == claim && arguments == query.arguments.into_iter().collect(),
-                "origin evidence differs from the recorded query"
-            );
-        }
-        if let Some(transcript) = receipt.fields.get("original_transcript") {
-            ensure!(
-                !arguments.is_empty(),
-                "origin evidence lacks the original arguments"
-            );
-            if let Some(entries) = transcript.get("argument_evidence") {
-                let entries = entries
-                    .as_array()
-                    .context("invalid receipt argument evidence")?;
-                let recorded = entries
-                    .iter()
-                    .map(|entry| Id::deserialize(&entry["argument"]))
-                    .collect::<Result<BTreeSet<_>, _>>()?;
-                ensure!(
-                    recorded.is_empty() || arguments == recorded,
-                    "origin evidence differs from the recorded assessment"
-                );
-            }
-        }
-        Ok(arguments)
-    }
-
-    fn origin(
-        &self,
-        store: &Archive,
-        head: &Snapshot,
-        receipt: &Document,
-        origin: &str,
-        bound_signatures: Option<&BTreeSet<Id>>,
-    ) -> Result<BTreeSet<Id>> {
-        ensure!(
-            ["observed", "simulated", "synthetic", "inferred"].contains(&origin),
-            "unknown example origin"
-        );
-        let mut signatures = BTreeSet::new();
-        let claim = receipt.one("claim")?;
-        let mut pending: Vec<_> = Self::origin_arguments(receipt, claim)?
-            .into_iter()
-            .collect();
-        let mut visited = BTreeSet::new();
-        let mut receipts = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let argument = store.read(head, id, "read")?;
-            ensure!(
-                argument.kind == Kind::Argument
-                    && argument.subject == receipt.subject
-                    && argument.scope == receipt.scope
-                    && argument.one("claim")? == claim
-                    && argument.field::<String>("origin")? == origin,
-                "requested origin differs from the argument's declared origin"
-            );
-            let candidates = self.signatures(id, &argument.scope, "data-origin");
-            let signature = candidates
-                .into_iter()
-                .find(|candidate| bound_signatures.is_none_or(|bound| bound.contains(candidate)))
-                .context("missing bound, admitted data-origin attestation")?;
-            signatures.insert(signature);
-            if argument.fields.get("method").and_then(Value::as_str) != Some("delegated") {
-                continue;
-            }
-            let original = argument.one("receipt")?;
-            if !receipts.insert(original) {
-                continue;
-            }
-            let prior = store.read(head, original, "read")?;
-            ensure!(
-                prior.kind == Kind::Assessment
-                    && prior.subject == receipt.subject
-                    && prior.scope == receipt.scope
-                    && prior.one("claim")? == claim,
-                "delegated origin belongs to a different claim"
-            );
-            ensure!(
-                prior
-                    .fields
-                    .get("origin")
-                    .is_none_or(|value| value.as_str() == Some(origin)),
-                "requested origin differs from the signed assessment's declared origin"
-            );
-            pending.extend(Self::origin_arguments(&prior, claim)?);
-        }
-        ensure!(!signatures.is_empty(), "no attestable argument origin");
-        Ok(signatures)
     }
 }
 
@@ -425,13 +333,22 @@ impl TrainingReview<'_> {
             "label disagrees with the assessed predicate"
         );
         let bound_signatures = l.roles("origin-attestation").collect::<BTreeSet<_>>();
-        let origins = self.trust.origin(
-            store,
-            after,
+        let arguments = origin::declared_arguments(
+            |id| store.read(after, id, "read"),
             &receipt,
             &l.field::<String>("origin")?,
-            Some(&bound_signatures),
         )?;
+        let origins = arguments
+            .into_iter()
+            .map(|argument| {
+                self.trust
+                    .signatures(argument, &receipt.scope, "data-origin")
+                    .intersection(&bound_signatures)
+                    .next()
+                    .copied()
+                    .context("missing bound, admitted data-origin attestation")
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
         ensure!(
             bound_signatures.len() == origins.len(),
             "ambiguous origin attestations"
@@ -556,16 +473,12 @@ impl Archive {
         let tx = self
             .db
             .is_autocommit()
-            .then(|| {
-                rusqlite::Transaction::new_unchecked(
-                    &self.db,
-                    rusqlite::TransactionBehavior::Immediate,
-                )
-            })
+            .then(|| self.db.unchecked_transaction())
             .transpose()?;
-        let (d, _, mut verified) = self.verified_receipt(s, receipt)?;
-        let trust = TrainingTrust::load(self, s, d.one("policy")?, false)?;
-        let origins = trust.origin(self, s, &d, origin, None)?;
+        let (d, _, verified) = self.verified_receipt(s, receipt)?;
+        let query: crate::evaluation::Query = d.field("original_query")?;
+        let mut budget = crate::store::InventoryReadBudget::with_bytes(verified.bytes_left);
+        let origins = origin::attestations(self, s, &d, origin, &mut budget, query.budget)?;
         let predicate: String = d.field("predicate")?;
         let value = label_value(&verified.receipt, &predicate, check, condition)?;
         let predicate = check.map(str::to_owned).unwrap_or(predicate);
@@ -588,12 +501,11 @@ impl Archive {
         if let Some(id) = condition {
             links.push(link("condition", id));
         }
-        let sources = links.iter().map(|link| link.target).collect::<Vec<_>>();
         let label = Document::new(Kind::Label, &d.subject, &d.scope, fields, links)?;
         let id = crate::store::InventoryReader::materialized(self, s).deposit_derived(
             &label,
-            &sources,
-            &mut verified.bytes_left,
+            budget.bytes_mut(),
+            None,
         )?;
         if let Some(tx) = tx {
             tx.commit()?;

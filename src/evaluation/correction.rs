@@ -12,6 +12,30 @@ pub(crate) struct MeasurementUse<'a> {
 }
 
 impl<'a> MeasurementUse<'a> {
+    /// Read the optional coordinates carried by a measurement or a historical disclosure.
+    pub(crate) fn coordinates(
+        mode: Option<&'a serde_json::Value>,
+        event: Option<&serde_json::Value>,
+    ) -> Result<Self> {
+        Ok(Self {
+            mode: mode
+                .map(|value| value.as_str().context("invalid measurement mode"))
+                .transpose()?,
+            event: event
+                .map(|value| value.as_i64().context("invalid measurement event"))
+                .transpose()?,
+        })
+    }
+
+    pub(crate) fn bind(self, fields: &mut serde_json::Value) {
+        if let Some(mode) = self.mode {
+            fields["mode"] = mode.into();
+        }
+        if let Some(event) = self.event {
+            fields["event"] = event.into();
+        }
+    }
+
     pub(crate) fn from_reading(reading: &'a Document) -> Self {
         let mode = reading.fields.get("mode").and_then(|v| v.as_str());
         Self {
@@ -22,23 +46,21 @@ impl<'a> MeasurementUse<'a> {
 
     pub(crate) fn for_argument(
         argument: &Document,
-        reading: impl FnOnce(Id) -> Option<&'a Document>,
+        lookup: impl FnOnce(Id) -> Option<&'a Document>,
     ) -> Option<Self> {
-        match argument
-            .fields
-            .get("method")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some("recorded-difference" | "simultaneous-bounds") => Some(
-                argument
-                    .roles("reading")
-                    .next()
-                    .and_then(reading)
-                    .map(Self::from_reading)
-                    .unwrap_or_default(),
-            ),
-            _ => None,
-        }
+        let role = match argument.fields.get("method")?.as_str()? {
+            "recorded-difference" | "simultaneous-bounds" => "reading",
+            "certified-hull" => "projection",
+            _ => return None,
+        };
+        Some(
+            argument
+                .roles(role)
+                .next()
+                .and_then(lookup)
+                .map(Self::from_reading)
+                .unwrap_or_default(),
+        )
     }
 
     pub(super) fn measured(mode: &'a str, event: i64) -> Self {

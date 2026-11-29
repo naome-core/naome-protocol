@@ -109,14 +109,14 @@ pub struct Query {
     #[serde(default)]
     pub current_at: Option<u64>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Serialize, Deserialize)]
 pub struct Check {
     pub test: String,
     pub status: Status,
     pub basis: String,
     pub inputs: Vec<Id>,
 }
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Receipt {
     pub checks: Vec<Check>,
     pub result: Option<Standing>,
@@ -136,7 +136,7 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_search: Option<NoticeSearch>,
 }
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct NoticeSearch {
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,7 +432,11 @@ impl<'db> EvaluationContext<'_, 'db> {
                 ensure!(hull[0] <= hull[1], "empty certified hull");
                 let score = Predicate::from_claim(c)?.score(hull);
                 proof.cite(id, p_id);
-                out.branches.push(json!({"hull":hull,"score":score}));
+                let coordinates =
+                    MeasurementUse::coordinates(p.fields.get("mode"), p.fields.get("event"))?;
+                let mut branch = json!({"hull":hull,"score":score});
+                coordinates.bind(&mut branch);
+                out.branches.push(branch);
                 if check_only(&c.field::<String>("predicate")?) {
                     out.check(
                         "certified hull score",
@@ -967,14 +971,10 @@ impl Archive {
             rusqlite::TransactionBehavior::Immediate,
         )?;
         let horizon = self.inventory_reader(head)?;
-        let Assessment {
-            receipt,
-            mut bytes_left,
-            ..
-        } = assess_in(self, &horizon, query, &mut ReadInventory::default())?;
-        let id = deposit_receipt_in(&horizon, query, &receipt, None, &mut bytes_left)?;
+        let mut assessment = assess_in(self, &horizon, query, &mut ReadInventory::default())?;
+        let id = deposit_receipt_in(&horizon, query, &mut assessment, None)?;
         transaction.commit()?;
-        Ok((id, receipt))
+        Ok((id, assessment.receipt))
     }
 }
 
@@ -991,9 +991,13 @@ pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) ->
         })
         .transpose()?;
     let horizon = InventoryReader::materialized(store, s);
-    // A transcript supplied through the split API carries no trusted byte meter.
+    // Only the evaluator can supply both the authoritative transcript and its remaining budget.
     let mut assessment = assess_in(store, &horizon, q, &mut ReadInventory::default())?;
-    let id = deposit_receipt_in(&horizon, q, r, None, &mut assessment.bytes_left)?;
+    ensure!(
+        assessment.receipt == *r,
+        "supplied receipt differs from the evaluated evidence"
+    );
+    let id = deposit_receipt_in(&horizon, q, &mut assessment, None)?;
     if let Some(transaction) = transaction {
         transaction.commit()?;
     }
@@ -1003,22 +1007,12 @@ pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) ->
 fn deposit_receipt_in(
     horizon: &InventoryReader<'_>,
     q: &Query,
-    r: &Receipt,
+    assessment: &mut Assessment,
     predecessor: Option<Id>,
-    bytes_left: &mut ByteBudget,
 ) -> Result<Id> {
     let snapshot_id = horizon.deposit_manifest()?;
-    let document = receipt_document(horizon, snapshot_id, q, r, predecessor)?;
-    horizon.deposit_derived(&document, &receipt_sources(&document), bytes_left)
-}
-// The enclosing snapshot is created as a public commitment and is outside its own inventory.
-fn receipt_sources(document: &Document) -> Vec<Id> {
-    document
-        .inputs
-        .iter()
-        .filter(|link| link.role != "snapshot")
-        .map(|link| link.target)
-        .collect()
+    let document = receipt_document(horizon, snapshot_id, q, &assessment.receipt, predecessor)?;
+    horizon.deposit_derived(&document, &mut assessment.bytes_left, None)
 }
 
 pub(crate) fn receipt_document(

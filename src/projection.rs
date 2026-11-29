@@ -1,5 +1,5 @@
 use crate::{
-    evaluation::{Query, default_byte_limit},
+    evaluation::{Query, correction::MeasurementUse, default_byte_limit},
     profile::{Document, Kind, PROFILE, PUBLIC, READ_ONLY, RESEARCH_POLICY, attest, link},
     store::{Archive, Bundle, InventoryReader, Snapshot},
     wire::Id,
@@ -48,7 +48,9 @@ impl Archive {
             &mut replay.bytes_left,
         )?;
         let original: Query = r.field("original_query")?;
-        let hull: [i64; 2] = serde_json::from_value(verified.branches[0]["hull"].clone())?;
+        let branch = &verified.branches[0];
+        let coordinates = MeasurementUse::coordinates(branch.get("mode"), branch.get("event"))?;
+        let hull: [i64; 2] = serde_json::from_value(branch["hull"].clone())?;
         let c = self.read(&horizon, original.target, "read")?;
         let threshold: i64 = c.field("threshold")?;
         let band: [i64; 2] = c.field("band")?;
@@ -56,6 +58,10 @@ impl Archive {
         let public = Id::blob(PUBLIC);
         let disclosure_access = archive.blob(&grant, public)?;
         let doc = |kind, fields, edges| {
+            let mut fields = fields;
+            if matches!(kind, Kind::Projection | Kind::Claim) {
+                coordinates.bind(&mut fields);
+            }
             archive.document(
                 &Document::new(kind, &c.subject, &c.scope, fields, edges)?,
                 disclosure_access,

@@ -86,7 +86,7 @@ pub(crate) fn rebuild_receipt(
     let identity = if audit_public_id == Some(historical_public_identity) {
         historical_public_identity
     } else {
-        let acl = view.derived_access(&super::receipt_sources(&document), &mut bytes_left)?;
+        let acl = view.access_for_derivative(&document, &mut bytes_left, None)?;
         if acl == PUBLIC {
             historical_public_identity
         } else {
@@ -220,13 +220,9 @@ impl Archive {
             }
         }
         query.current_at = current_at.or(query.current_at);
-        let Assessment {
-            receipt,
-            mut bytes_left,
-            ..
-        } = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
-        let id =
-            super::deposit_receipt_in(&view, &query, &receipt, Some(previous), &mut bytes_left)?;
+        let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
+        let id = super::deposit_receipt_in(&view, &query, &mut assessment, Some(previous))?;
+        let receipt = assessment.receipt;
         let result = Reassessment {
             previous,
             previous_head: recorded.one("snapshot")?,

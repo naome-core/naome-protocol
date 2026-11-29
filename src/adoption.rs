@@ -1,6 +1,6 @@
 use crate::{
-    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, link, verify_attestation},
-    store::{Archive, InventoryReader, Snapshot},
+    profile::{Document, Kind, RESEARCH_POLICY, link, verify_attestation},
+    store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -26,6 +26,11 @@ impl Archive {
         request: &Adoption,
         keys: &BTreeSet<String>,
     ) -> Result<Id> {
+        let transaction = self
+            .db
+            .is_autocommit()
+            .then(|| self.db.unchecked_transaction())
+            .transpose()?;
         let plan = self.read(s, request.plan, "read")?;
         let o = self.read(s, request.observation, "read")?;
         let mut sealed = self.head(request.sealed_head)?;
@@ -135,7 +140,15 @@ impl Archive {
                 link("protected", protected),
             ],
         )?;
-        self.document(&decision, Id::blob(PUBLIC))
+        let id = InventoryReader::materialized(self, s).deposit_derived(
+            &decision,
+            &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
+            Some(&sealed),
+        )?;
+        if let Some(transaction) = transaction {
+            transaction.commit()?;
+        }
+        Ok(id)
     }
 
     fn check_trial_independence(

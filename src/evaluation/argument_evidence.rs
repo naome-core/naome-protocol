@@ -101,7 +101,7 @@ pub struct SourceUse {
     pub source: Id,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Serialize, Deserialize)]
 pub struct ArgumentEvidence {
     pub argument: Id,
     pub method: Option<String>,
@@ -519,6 +519,13 @@ impl EvaluationContext<'_, '_> {
                 ensure!(
                     agrees("event", argument) && agrees("mode", cal),
                     "measurement event or mode differs from the claim"
+                );
+            }
+            "certified-hull" => {
+                let projection = self.doc(argument.one("projection")?, Kind::Projection)?;
+                ensure!(
+                    agrees("event", projection) && agrees("mode", projection),
+                    "certified measurement event or mode differs from the claim"
                 );
             }
             "unit-grid-map" => {

@@ -203,8 +203,16 @@ pub(crate) struct InventoryReadBudget {
 
 impl InventoryReadBudget {
     pub(crate) fn new(bytes: usize) -> Self {
+        Self::with_bytes(ByteBudget::new(bytes))
+    }
+
+    pub(crate) fn bytes_mut(&mut self) -> &mut ByteBudget {
+        &mut self.bytes
+    }
+
+    pub(crate) fn with_bytes(bytes: ByteBudget) -> Self {
         Self {
-            bytes: ByteBudget::new(bytes),
+            bytes,
             read_policies: BTreeMap::new(),
             profiles: BTreeMap::new(),
         }

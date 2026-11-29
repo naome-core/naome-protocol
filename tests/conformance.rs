@@ -254,6 +254,118 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
 }
 
 #[test]
+fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Result<()> {
+    let source = Archive::memory()?;
+    let trial = fixture::seed(&source)?;
+    let key = fixture::fixture_key(3);
+    let mut release =
+        source.project_hull(&source.head(trial.published)?, trial.receipts[0], &key)?;
+    for _ in 0..2 {
+        let mut receiver = Archive::memory()?;
+        let head = receiver.import(&release.packet)?;
+        let view = receiver.head(head)?;
+        let q = &release.queries[0];
+        let claim = receiver.read(&view, q.target, "read")?;
+        let argument = receiver.read(&view, q.arguments[0], "read")?;
+        let hull = receiver.read(&view, argument.one("projection")?, "read")?;
+        for doc in [&claim, &hull] {
+            assert_eq!(doc.field::<i64>("event")?, 1);
+            assert_eq!(doc.field::<String>("mode")?, "axial");
+        }
+        let (id, scored) = receiver.assess_and_deposit(head, q)?;
+        assert_eq!(scored.branches[0]["score"], "pass");
+        let issued = receiver.snapshot("scored disclosure", [head].into())?;
+        assert!(receiver.replay_assessment(&issued, id)?.matches);
+        for (field, other) in [("event", json!(2)), ("mode", json!("radial"))] {
+            let mut different = claim.clone();
+            different.fields.insert(field.into(), other);
+            let target = receiver.document(&different, Id::blob(PUBLIC))?;
+            let mut binding = argument.clone();
+            binding
+                .inputs
+                .iter_mut()
+                .find(|edge| edge.role == "claim")
+                .unwrap()
+                .target = target;
+            let arg = receiver.document(&binding, Id::blob(PUBLIC))?;
+            let checked = receiver.snapshot("requested context", [head].into())?;
+            let result = evaluation::assess(
+                &receiver,
+                &checked,
+                &Query {
+                    target,
+                    arguments: vec![arg],
+                    ..q.clone()
+                },
+            )?;
+            assert!(result.branches.is_empty());
+            assert!(
+                result
+                    .obligations
+                    .iter()
+                    .any(|why| why.contains("event or mode")),
+                "{:?}",
+                result.obligations
+            );
+        }
+        release = receiver.project_hull(&issued, id, &key)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn historical_hull_supports_only_the_coordinates_it_commits_to() -> Result<()> {
+    let archive = Archive::memory()?;
+    let make = |kind, fields, edges| put(&archive, kind, "gauge", "run", fields, edges);
+    let policy = fixture::policy(&archive)?;
+    let hull = make(
+        Kind::Projection,
+        json!({"unit":"um","hull":[220,290],"threshold":200,"band":[210,300]}),
+        vec![],
+    )?;
+    fixture::sign(&archive, hull, "run", "projection", 3)?;
+    for (extra, valid) in [
+        (json!({}), true),
+        (json!({"event":1}), false),
+        (json!({"mode":"axial"}), false),
+    ] {
+        let mut fields = json!({"predicate":"score-above","threshold":200,"band":[210,300]});
+        fields
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let target = make(Kind::Claim, fields, vec![])?;
+        let arg = make(
+            Kind::Argument,
+            json!({"method":"certified-hull"}),
+            vec![link("claim", target), link("projection", hull)],
+        )?;
+        let head = archive.snapshot_id("historical disclosure", Default::default())?;
+        let query = serde_json::from_value(
+            json!({"target":target,"arguments":[arg],"policy":policy,"budget":1000}),
+        )?;
+        let (id, receipt) = archive.assess_and_deposit(head, &query)?;
+        if valid {
+            assert_eq!(
+                receipt.branches,
+                vec![json!({"hull":[220,290],"score":"pass"})]
+            );
+        } else {
+            assert!(receipt.branches.is_empty());
+            assert!(
+                receipt
+                    .obligations
+                    .iter()
+                    .any(|reason| reason.contains("event or mode"))
+            );
+        }
+        let issued = archive.snapshot("historical receipt", [head].into())?;
+        assert!(archive.replay_assessment(&issued, id)?.matches);
+    }
+    Ok(())
+}
+
+#[test]
 fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
     let dir = tempdir()?;
     let results = fixture::trial(dir.path())?;
@@ -626,7 +738,32 @@ fn a_saved_one_sided_verdict_with_an_open_alternative_requires_reassessment() ->
     recorded.result = Some(Standing::Supported);
     recorded.argument_evidence[0].result = recorded.result;
     recorded.argument_evidence[0].conditional_result = None;
-    let previous = evaluation::deposit_receipt(&archive, &initial, query, &recorded)?;
+    let before = archive.snapshot_id("before rejected receipt", Default::default())?;
+    assert!(
+        evaluation::deposit_receipt(&archive, &initial, query, &recorded)
+            .unwrap_err()
+            .to_string()
+            .contains("differs from the evaluated evidence")
+    );
+    assert_eq!(
+        archive.snapshot_id("before rejected receipt", Default::default())?,
+        before
+    );
+
+    // Preserve the historical-reader case independently of the current issuing API.
+    let (valid_id, _) = archive.assess_and_deposit(initial.id()?, query)?;
+    let valid = archive.snapshot("verified assessment", [initial.id()?].into())?;
+    let mut old = archive.read(&valid, valid_id, "read")?;
+    old.fields
+        .insert("original_transcript".into(), json!(recorded));
+    old.fields.insert("result".into(), json!(recorded.result));
+    old.inputs.retain(|edge| edge.role != "source-witness");
+    for source in &recorded.argument_evidence[0].sources {
+        let mut edge = link("source-witness", source.record);
+        edge.qualifier = source.source.to_string();
+        old.inputs.push(edge);
+    }
+    let previous = archive.document(&old, Id::blob(PUBLIC))?;
     fixture::sign(&archive, previous, "transition-1", "assessor", 4)?;
     let delegated = put(
         &archive,

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const METHOD: &str = "reviewed-warrant";
 
 /// Provenance of one signed judgement. The review retains the authored reasoning and locators.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct WarrantReview {
     pub argument: Id,
     pub profile: Id,
