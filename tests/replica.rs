@@ -185,6 +185,42 @@ fn frames_must_match_the_requested_identity_and_inventory_before_commit() -> Res
 }
 
 #[test]
+fn replica_verifies_an_archived_ed25519_attestation() -> Result<()> {
+    // Issued by nao at 790df3b using ed25519-dalek 2.2.0.
+    let source = Archive::memory()?;
+    let access = Id::blob(PUBLIC);
+    let target = source.blob(b"archived calibration", access)?;
+    let issuer = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+    let signature = concat!(
+        "d2d9023ff0168b9b26d9465ef88e869750b0d0e72afddc6c22c55b070cfbfd8e",
+        "c711a53eb0d3e14b89d7dee7b05ff457fab84d693c43ca43f7cc4ac84445f50e"
+    );
+    let document = profile::Document::new(
+        profile::Kind::Attestation,
+        issuer,
+        "bench",
+        serde_json::json!({"scheme":"Ed25519","role":"calibration","context":"research-policy","signature":signature}),
+        vec![profile::link("signed-original", target)],
+    )?;
+    let attestation = source.document(&document, access)?;
+    assert_eq!(
+        attestation.to_string(),
+        "1:0:a4e892c857df54e495a12583d4fc3718a6d2ec97c04e2cf840384e882427e63f"
+    );
+    let snapshot = source.snapshot("signed", Default::default())?;
+    let peer = Archive::memory()?;
+    let head = replica(&source, &snapshot)?.commit(&peer)?;
+    profile::verify_attestation(
+        &peer.read_head(head, attestation, "read")?,
+        target,
+        "bench",
+        "calibration",
+        "research-policy",
+        &[issuer.to_owned()].into(),
+    )
+}
+
+#[test]
 fn access_conflicts_and_bad_signatures_roll_back_the_whole_release() -> Result<()> {
     let source = Archive::memory()?;
     let dest = Archive::memory()?;
