@@ -7,6 +7,82 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The predicate compares the signed endpoint difference to a strict threshold.
+pub(super) struct RawChange {
+    threshold: i64,
+    unit: String,
+}
+
+impl RawChange {
+    pub(super) fn from_claim(claim: &Document) -> Result<Self> {
+        Ok(Self {
+            threshold: claim.field("threshold")?,
+            unit: claim.field("unit")?,
+        })
+    }
+
+    pub(super) fn display_claim(document: &Document) -> Option<String> {
+        if document.kind != Kind::Claim
+            || document.fields.get("predicate")?.as_str()? != "raw-change-above"
+        {
+            return None;
+        }
+        Some(Self::from_claim(document).map_or_else(
+            |_| "Unrecognized recorded change proposition".into(),
+            |change| change.statement(),
+        ))
+    }
+
+    fn statement(&self) -> String {
+        format!(
+            "The final reading minus the initial reading exceeds {} {}.",
+            self.threshold, self.unit
+        )
+    }
+
+    /// A named rise can express the same comparison when the linked question names
+    /// that quantity. A negative threshold would also permit a fall.
+    pub(super) fn check_statement<'a>(
+        &self,
+        claim: &Document,
+        read_question: impl FnOnce(Id) -> Result<&'a Document>,
+    ) -> Result<()> {
+        if !claim.fields.contains_key("statement") {
+            return Ok(());
+        }
+        let statement: String = claim.field("statement")?;
+        if statement == self.statement() {
+            return Ok(());
+        }
+        let question = read_question(claim.one("question")?)?;
+        let quantity = question
+            .fields
+            .get("title")
+            .and_then(|value| value.as_str())
+            .and_then(|title| {
+                title
+                    .strip_prefix("Did the ")?
+                    .strip_suffix(" rise or fall?")
+            });
+        ensure!(
+            question.subject == claim.subject
+                && question.scope == claim.scope
+                && self.threshold >= 0
+                && quantity.is_some_and(|name| {
+                    !name.is_empty()
+                        && name.chars().all(char::is_alphabetic)
+                        && statement
+                            == format!(
+                                "The {name} rose by more than {} {}.",
+                                self.threshold, self.unit
+                            )
+                }),
+            "claim statement differs from the recorded change proposition"
+        );
+        Ok(())
+    }
+}
+
 fn format_micrometres(value: i64) -> String {
     let magnitude = value.unsigned_abs();
     let sign = if value < 0 { "-" } else { "" };
@@ -114,18 +190,19 @@ pub(super) fn evaluate<'a>(
     };
     let conclusion = match (method, pred.as_str()) {
         ("recorded-difference", "raw-change-above") => {
+            let change = RawChange::from_claim(c)?;
             let r = evidence("reading", Kind::Occurrence)?;
             ensure!(
                 r.subject == c.subject
                     && r.scope == c.scope
-                    && r.field::<String>("unit")? == c.field::<String>("unit")?,
+                    && r.field::<String>("unit")? == change.unit,
                 "reading outside scope"
             );
             let [before, after]: [i64; 2] = r.field("positions")?;
             let delta = i128::from(after) - i128::from(before);
             out.branches
                 .push(json!({"raw_difference":delta.to_string()}));
-            if delta > i128::from(c.field::<i64>("threshold")?) {
+            if delta > i128::from(change.threshold) {
                 Standing::Supported
             } else {
                 Standing::Refuted

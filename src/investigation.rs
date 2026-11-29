@@ -291,6 +291,7 @@ impl Archive {
         );
         let losses: Vec<Vec<i64>> = question.field("losses")?;
         let registered_unit = question.fields.get("loss_unit");
+        let registered_objective = question.fields.get("objective");
         let prior: Vec<u64> = question.field("prior_masses")?;
         let prior_total: i128 = prior.iter().copied().map(i128::from).sum();
         ensure!(prior_total > 0, "no prior mass");
@@ -310,6 +311,9 @@ impl Archive {
                 );
                 ensure!(
                     plan.field::<String>("objective")? == request.objective
+                        && registered_objective.is_none_or(
+                            |objective| objective.as_str() == Some(request.objective.as_str())
+                        )
                         && plan.field::<String>("action_type")? == "observation",
                     "incompatible objective or action"
                 );

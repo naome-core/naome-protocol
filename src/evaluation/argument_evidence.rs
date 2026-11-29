@@ -511,7 +511,12 @@ impl EvaluationContext<'_, '_> {
         argument: &Document,
     ) -> Result<()> {
         check_claim_operands(method, claim, argument)?;
-        if claim.fields.get("predicate").and_then(Value::as_str) == Some("training-target") {
+        let predicate = claim.fields.get("predicate").and_then(Value::as_str);
+        if predicate == Some("raw-change-above") {
+            super::science::RawChange::from_claim(claim)?
+                .check_statement(claim, |id| self.doc(id, Kind::Question))?;
+        }
+        if predicate == Some("training-target") {
             let proposition = super::typed_outcome::OutcomeClaim::checked(claim)?;
             if method == "typed-outcome" && claim.fields.contains_key("target") {
                 let outcome = self.doc(argument.one("outcome")?, Kind::Occurrence)?;

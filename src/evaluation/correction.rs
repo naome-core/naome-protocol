@@ -211,6 +211,7 @@ impl<'a> Notice<'a> {
 
     pub(crate) fn calibration_evidence<'b>(
         self,
+        calibrations: impl IntoIterator<Item = Id>,
         read: impl FnOnce(Id) -> Result<&'b Document>,
     ) -> Result<Id> {
         let id = self.0.one("evidence")?;
@@ -222,6 +223,11 @@ impl<'a> Notice<'a> {
                 && report.scope == self.0.scope
                 && report.field::<i64>("bias")? == self.0.field::<i64>("bias")?,
             "notice evidence disagrees"
+        );
+        let reported: BTreeSet<_> = report.roles("calibration").collect();
+        ensure!(
+            reported.is_empty() || calibrations.into_iter().all(|id| reported.contains(&id)),
+            "laboratory report names a different calibration"
         );
         Ok(id)
     }
@@ -308,7 +314,9 @@ impl<'a> LinkedCalibrationNotice<'a> {
             );
             Ok(None)
         } else {
-            self.notice.calibration_evidence(read).map(Some)
+            self.notice
+                .calibration_evidence([self.source], read)
+                .map(Some)
         }
     }
 }

@@ -14,6 +14,8 @@ use tempfile::tempdir;
 
 #[path = "conformance/manuscript.rs"]
 mod manuscript;
+#[path = "conformance/scientific_exchange.rs"]
+mod scientific_exchange;
 
 #[test]
 fn help_uses_nao_with_an_exe_filename() -> Result<()> {

@@ -93,19 +93,22 @@ impl EvaluationContext<'_, '_> {
                 Some(uses) => uses,
                 None => uses.insert(self.delegated_calibration_uses(receipt, claim)?),
             };
-            let mut applies = false;
+            let mut applicable_calibrations = BTreeSet::new();
             for calibration in doc.roles("calibration") {
                 for coordinates in uses.get(&calibration).into_iter().flatten() {
-                    applies |= notice.calibration_applies(&claim.scope, *coordinates)?;
+                    if notice.calibration_applies(&claim.scope, *coordinates)? {
+                        applicable_calibrations.insert(calibration);
+                    }
                 }
             }
-            if !applies {
+            if applicable_calibrations.is_empty() {
                 continue;
             }
             if let Some(signature) = current {
                 out.applicable_notices.insert(id);
-                let report =
-                    notice.calibration_evidence(|source| self.doc(source, Kind::Occurrence))?;
+                let report = notice.calibration_evidence(applicable_calibrations, |source| {
+                    self.doc(source, Kind::Occurrence)
+                })?;
                 if let Some(sig) =
                     signatures.find(|sig| decisions.admitted.contains(&(id, *sig, report)))
                 {
@@ -214,7 +217,7 @@ impl EvaluationContext<'_, '_> {
             }
             let direct = n.roles("calibration").any(|candidate| target == candidate);
             let mut scope = scope;
-            let signature = if direct {
+            let (signature, source_calibration) = if direct {
                 if !Notice(n).calibration_applies(scope, measurement)? {
                     out.check(
                         "notice applicability",
@@ -224,7 +227,7 @@ impl EvaluationContext<'_, '_> {
                     );
                     continue;
                 }
-                self.signed(id, &n.scope, "calibration")
+                (self.signed(id, &n.scope, "calibration"), target)
             } else {
                 let Some(linked_notice) = LinkedCalibrationNotice::parse(n) else {
                     continue;
@@ -290,7 +293,7 @@ impl EvaluationContext<'_, '_> {
                     }
                     WithdrawalApplicability::Applies => {}
                 }
-                Ok(sig)
+                (Ok(sig), linked_notice.source)
             };
             let sig = match signature {
                 Ok(x) => x,
@@ -299,7 +302,8 @@ impl EvaluationContext<'_, '_> {
                     continue;
                 }
             };
-            let report = Notice(n).calibration_evidence(|id| self.doc(id, Kind::Occurrence))?;
+            let report = Notice(n)
+                .calibration_evidence([source_calibration], |id| self.doc(id, Kind::Occurrence))?;
             out.applicable_notices.insert(id);
             out.check(
                 "notice authority",

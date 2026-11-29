@@ -349,6 +349,7 @@ fn question_report(
                 .then(|| document.field("original_transcript").ok())
                 .flatten();
             let text = super::finite_sets::display_claim(&document)
+                .or_else(|| super::science::RawChange::display_claim(&document))
                 .or_else(|| super::typed_outcome::display(&document))
                 .or_else(|| {
                     ["title", "statement", "note", "predicate", "reason"]
