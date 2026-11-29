@@ -220,14 +220,14 @@ impl ArgumentEvidence {
         Ok(())
     }
 
-    pub(super) fn branch_warrant(&self, branch: &Value) -> Result<Option<CaseWarrant>> {
+    pub(super) fn branch_warrant(&self, branch: &Value) -> Result<CaseWarrant> {
         use Standing::{Refuted, Supported, Unresolved};
         // Diagnostic branches from a failed warrant cannot supply evidence.
         if self.result.unwrap_or(Unresolved) == Unresolved && self.conditional_result.is_none() {
-            return Ok(Some(CaseWarrant {
+            return Ok(CaseWarrant {
                 result: Unresolved,
                 conditional_result: None,
-            }));
+            });
         }
         let result = serde_json::from_value(
             branch_claim_result(branch)
@@ -236,9 +236,9 @@ impl ArgumentEvidence {
         )?;
         let conditional_result = match branch.get("conditional_result") {
             Some(side) => serde_json::from_value(side.clone())?,
-            // An older delegated projection recorded only the displayed verdict. An open
-            // case might still contain a one-sided warrant under an independent assumption.
-            None if self.basis == Some(Delegated) => return Ok(None),
+            None if self.basis == Some(Delegated) => {
+                anyhow::bail!("missing delegated conditional result")
+            }
             None => None,
         };
         ensure!(
@@ -247,10 +247,10 @@ impl ArgumentEvidence {
                     && matches!(conditional_result, Some(Supported | Refuted))),
             "invalid conditional warrant"
         );
-        Ok(Some(CaseWarrant {
+        Ok(CaseWarrant {
             result,
             conditional_result,
-        }))
+        })
     }
 
     pub(super) fn cite(&mut self, record: Id, source: Id) {
@@ -394,9 +394,7 @@ impl Receipt {
                 ensure!(seen.insert(id), "ambiguous condition within one argument");
                 let counts = cases.entry(id).or_insert(all);
                 counts.count(ordinary, arg.conditional_result, -1);
-                let Some(warrant) = arg.branch_warrant(branch)? else {
-                    return Ok(None);
-                };
+                let warrant = arg.branch_warrant(branch)?;
                 counts.count(warrant.result, warrant.conditional_result, 1);
             }
             if arg.basis == Some(Delegated)
@@ -404,8 +402,7 @@ impl Receipt {
                 && !arg.unconditional_delegated_conflict
                 && (ordinary == Standing::Contested || arg.conditional_result.is_some())
             {
-                // An older aggregate remains usable at its recorded scope.
-                return Ok(None);
+                anyhow::bail!("delegated aggregate lacks case attribution");
             }
         }
         Ok(Some(

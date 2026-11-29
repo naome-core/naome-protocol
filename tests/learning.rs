@@ -194,7 +194,8 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     let source = Archive::memory()?;
     let trial = fixture::seed(&source)?;
     let mut query = trial.queries[2].clone();
-    query.byte_limit = 64 * 1024;
+    // Include replay, origin lookup and the label's own grant check in the small archive.
+    query.byte_limit = 128 * 1024;
     let (receipt, _) = source.assess_and_deposit(trial.s0, &query)?;
     let small = source.snapshot("assessed", [trial.published].into())?;
     let mut unindexed = Archive::memory()?;
@@ -348,6 +349,7 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
     let record_bytes = records.try_fold(0, |total, &id| -> Result<usize> {
         Ok(total + archive.resolve(&evidence, id, "read")?.len())
     })?;
+    let byte_limit = 4 * record_bytes;
     let queries = [
         query.clone(),
         Query {
@@ -355,7 +357,7 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
             ..query.clone()
         },
         Query {
-            byte_limit: 2 * record_bytes,
+            byte_limit,
             ..query.clone()
         },
     ];
@@ -388,7 +390,7 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
         Kind::Occurrence,
         "later evidence",
         "test",
-        json!({"text": "x".repeat(2 * record_bytes)}),
+        json!({"text": "x".repeat(byte_limit + 1)}),
         vec![],
     )?;
     let labeled = archive.snapshot("labeled", [assessed.id()?].into())?;

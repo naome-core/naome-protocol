@@ -474,7 +474,7 @@ fn question_record(
         reported_standing: record.as_ref().and_then(|receipt| receipt.result),
         open_tasks: record
             .as_mut()
-            .and_then(|receipt| receipt.open_tasks.take()),
+            .map(|receipt| std::mem::take(&mut receipt.open_tasks)),
         open_checks: record.map_or_else(BTreeSet::new, |receipt| receipt.obligations),
     }
 }

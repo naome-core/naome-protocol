@@ -64,6 +64,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
     let proved = db.snapshot("Published proof", Default::default())?;
     add_adjudicated_packet(
         dir,
+        "mathematics",
         "finite-set-proof",
         &db,
         &proved,
@@ -107,6 +108,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
     let revised = db.snapshot("Derivation withdrawn", [proved.id()?].into())?;
     add_adjudicated_packet(
         dir,
+        "mathematics",
         "finite-set-proof-revised",
         &db,
         &revised,

@@ -9,10 +9,11 @@ This repository contains the Rust archive library, the `nao` CLI, the protocol w
 - Keep the whitepaper a standalone research paper about the protocol. Include the problem, model, assumptions, analytical properties, worked examples, related work, limitations and proposed independent evaluation where relevant. Keep benchmark tables, machine-specific measurements, local experiment reports, CI results, release history and troubleshooting out of the paper. Present worked examples and proposed studies as such.
 - Regenerate the checked-in PDF with `python3 tools/ci/whitepaper.py --write` when the TeX changes.
 - Do not add standalone Markdown documentation, implementation notes, handoffs, test reports, benchmark results, logs, sample databases or other run artifacts to the repository or release packages. Put run results in chat, CI logs or an explicitly requested external research record.
-- Keep test fixtures to the minimum bytes that an automated test actually needs. Generate disposable inputs during the test. Check in fixed inputs or expected bytes only when the test depends on that exact historical, compatibility or reference vector. Keep test-only fixtures out of release downloads.
+- Keep test fixtures to the minimum bytes that an automated test actually needs. Generate disposable inputs during the test. Check in fixed inputs or expected bytes only when a test needs an exact reference vector or must reject a specific obsolete encoding. Keep test-only fixtures out of release downloads.
 
 ## Implementation and verification
 
+- Before version 1.0.0, support only the current formats and archive layout. Remove migrations, backfills and backward-compatibility code paths in the same change whenever you encounter them. Test that superseded formats and layouts are rejected.
 - Preserve canonical CBOR record identities, payload identities and access checks. Test replay against the recorded horizon with the current evaluator. Exercise rejection of unsupported formats and archive layouts when changing storage or exchange.
 - Test through the public library or CLI path affected by the change. Cover interruption and retry for changes to admission or replication.
 - Use the pinned Rust toolchain and locked dependencies. The workspace CI runs formatting, Clippy, feature and platform tests. For packaging changes, inspect the built Cargo package and the unpacked native download.

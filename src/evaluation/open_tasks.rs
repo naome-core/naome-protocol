@@ -50,21 +50,19 @@ pub struct OpenTask {
 impl Receipt {
     pub(super) fn open(&mut self, key: OpenTaskKey, message: &str) {
         self.obligations.insert(message.to_owned());
-        self.open_tasks
-            .get_or_insert_with(BTreeSet::new)
-            .insert(OpenTask {
-                key,
-                message: message.to_owned(),
-            });
+        self.open_tasks.insert(OpenTask {
+            key,
+            message: message.to_owned(),
+        });
     }
 
     pub(super) fn finish_argument_tasks(&mut self, argument: Id, mut earlier: BTreeSet<OpenTask>) {
-        for mut task in self.open_tasks.take().unwrap_or_default() {
+        for mut task in std::mem::take(&mut self.open_tasks) {
             task.key.argument = Some(argument);
             task.key.inputs.remove(&argument);
             earlier.insert(task);
         }
-        self.open_tasks = Some(earlier);
+        self.open_tasks = earlier;
     }
 
     pub(super) fn open_named(&mut self, code: &str, inputs: &[Id], message: &str) {

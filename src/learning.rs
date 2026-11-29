@@ -321,10 +321,9 @@ impl TrainingReview<'_> {
             &original,
             &receipt,
             inventory,
-            None,
         )?;
         ensure!(
-            rebuilt.matches(receipt_id),
+            rebuilt.identity == receipt_id,
             "receipt fields or dependencies do not replay"
         );
         let replay = rebuilt.receipt;

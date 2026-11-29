@@ -308,15 +308,11 @@ fn verify_check(
         !mode.is_empty()
             && !time_basis.is_empty()
             && to.field::<String>("event_time_basis")? == time_basis
-            && to.field::<String>("mode")? == mode
-            && [from, to].iter().all(|record| {
-                record
-                    .fields
-                    .get("unit")
-                    .is_none_or(|unit| unit.as_str() == Some("um"))
-            }),
-        "calibration modes, time axes or bias units are incompatible"
+            && to.field::<String>("mode")? == mode,
+        "calibration modes or time axes are incompatible"
     );
+    super::correction::require_micrometres(from)?;
+    super::correction::require_micrometres(to)?;
     let source_original = assertion.one("source-evidence")?;
     let recipient_original = assertion.one("recipient-evidence")?;
     ensure!(

@@ -116,6 +116,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
     };
     add_adjudicated_packet(
         dir,
+        "survey-research",
         "household-survey",
         &db,
         &head,

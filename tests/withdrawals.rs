@@ -833,7 +833,7 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
         Kind::Occurrence,
         SUBJECT,
         SCOPE,
-        json!({"bias":80}),
+        json!({"unit":"um","bias":80}),
         vec![],
     )?;
     let correction = put(
@@ -841,7 +841,7 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
         Kind::Notice,
         SUBJECT,
         SCOPE,
-        json!({"bias":80,"mode":"axial","interval":[1,1]}),
+        json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1]}),
         vec![
             link("calibration", case.calibration),
             link("evidence", report),

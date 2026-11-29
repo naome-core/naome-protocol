@@ -352,11 +352,8 @@ impl<'a> LinkedCalibrationNotice<'a> {
 }
 
 pub(super) fn require_micrometres(doc: &Document) -> Result<()> {
-    // Older records use the profile's implicit micrometre grid.
     ensure!(
-        doc.fields
-            .get("unit")
-            .is_none_or(|unit| unit.as_str() == Some("um")),
+        doc.field::<String>("unit")? == "um",
         "declared unit disagrees with the micrometre grid"
     );
     Ok(())

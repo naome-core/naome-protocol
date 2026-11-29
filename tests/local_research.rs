@@ -1610,33 +1610,20 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
         data[&ids[0]]
     );
 
-    // Recreate the previous on-disk representation of an acknowledged first page.
-    // Those releases kept authenticated witnesses in the shared custody page store.
-    let old = root.join("old-recipient.db");
-    let args = ["import", "first-start", "--paged", "--expected-head", &a];
-    run(&old, root, &args)?;
-    rusqlite::Connection::open(&old)?.execute_batch(
-        "INSERT OR IGNORE INTO custody_pages SELECT id,data FROM archive_exchange_staged_pages;
-         DROP TABLE archive_exchange_staged_pages;
-         DROP TABLE archive_exchange_staging_limit;
-         DROP TABLE archive_exchange_usage;
-         DROP INDEX archive_exchange_staged_object;",
-    )?;
-    let before = run(&old, root, &["import-status", &a])?;
-    assert!(before["staging"]["charged_bytes"].as_u64().unwrap() >= 3 * 1024);
-    assert_eq!(before["staging"]["limit_bytes"], 256 * 1024 * 1024);
-    run(
-        &old,
-        root,
-        &["import", "first-end", "--paged", "--expected-head", &a],
-    )?;
-    assert_eq!(
-        Archive::open_for_read(&old)?.resolve_head(first.id()?, ids[1], "read")?,
-        data[&ids[1]]
-    );
-    assert_eq!(
-        run(&old, root, &["import-status", &a])?["staging"]["charged_bytes"],
-        0
-    );
+    let previous = root.join("layout-one.db");
+    run(&previous, root, &["init"])?;
+    rusqlite::Connection::open(&previous)?.pragma_update(None, "user_version", 1)?;
+    let bytes = fs::read(&previous)?;
+    for args in [
+        vec!["init"],
+        vec!["import-status", &a],
+        vec!["import", "first-start", "--paged", "--expected-head", &a],
+        vec!["import-cancel", &a],
+    ] {
+        let rejected = invoke(&previous, root, &args)?;
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("unsupported archive layout"));
+        assert_eq!(fs::read(&previous)?, bytes);
+    }
     Ok(())
 }

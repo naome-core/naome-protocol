@@ -363,7 +363,6 @@ impl Archive {
         page.manifest.verify(head)?;
         let key = head.to_string();
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        super::staging::prepare(&tx)?;
         let (cursor, seen, complete, prior_supplied): (Option<String>, i64, bool, i64) = tx
             .query_row(
                 "SELECT cursor,seen,complete,supplied FROM archive_exchange_sessions WHERE head=?",

@@ -66,19 +66,13 @@ def deterministic_fields(data):
 
 
 def verify(report):
-    if report.get("archive_format") != "manifest":
-        raise ValueError("use the qualification driver from the measured revision for older layouts")
+    if report.get("archive_format") != "manifest" or report.get("qualification_version") != 3:
+        raise ValueError("unsupported qualification report format")
     samples = report["samples"]
     by_trial = {}
     first = {}
     full = {(p, n) for phases, sizes in WORKLOADS for p in phases for n in sizes}
     quick = {(p, sizes[0]) for phases, sizes in WORKLOADS for p in phases}
-    if report.get("qualification_version", 1) == 1:
-        full = {key for key in full if key[0] != "point"}
-        quick = {key for key in quick if key[0] != "point"}
-    if report.get("qualification_version", 1) < 3:
-        full = {key for key in full if key[0] != "history"}
-        quick = {key for key in quick if key[0] != "history"}
     for row in samples:
         phase, size = key = row["phase"], row["size"]
         seen = by_trial.setdefault(row["repetition"], set())

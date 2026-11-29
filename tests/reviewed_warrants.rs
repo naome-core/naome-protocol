@@ -673,12 +673,15 @@ fn check_interpretations_after_exchange(
 }
 
 #[test]
-fn reassessment_closes_only_the_resolved_review_condition_in_current_and_historical_receipts()
+fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_receipts()
 -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = Archive::open(root.path().join("trial.sqlite"))?;
     let public = Id::blob(PUBLIC);
-    let ledger = db.blob(b"register entry", public)?;
+    let ledger = db.blob(
+        b"register entry",
+        Id::blob(naome_protocol::profile::READ_ONLY),
+    )?;
     let first = db.blob(b"calendar A", public)?;
     let second = db.blob(b"calendar B", public)?;
     let profile = put(
@@ -726,6 +729,8 @@ fn reassessment_closes_only_the_resolved_review_condition_in_current_and_histori
     );
     let view = db.snapshot("written assessment", [original].into())?;
     let mut previous = db.read(&view, current, "read")?;
+    let public_copy = db.document(&previous, public)?;
+    assert_ne!(public_copy, current);
     previous
         .fields
         .get_mut("original_transcript")
@@ -734,60 +739,81 @@ fn reassessment_closes_only_the_resolved_review_condition_in_current_and_histori
         .unwrap()
         .remove("open_tasks");
     let legacy = db.document(&previous, public)?;
-    assert_eq!(
-        naome_protocol::evaluation::deposit_receipt(
-            &db,
-            &db.head(original)?,
-            &query(claim, policy, &[arg])?,
-            &previous.field("original_transcript")?,
-        )?,
-        legacy,
-    );
     sign(&db, first_review, SCOPE, "archivist", 10)?;
     let after = db
         .snapshot_id("first signature", [view.id()?].into())?
         .to_string();
-    for id in [current, legacy] {
-        assert_eq!(
-            cli(
-                root.path(),
-                &[
-                    "replay",
-                    &id.to_string(),
-                    "--head",
-                    &after,
-                    "--require-match"
-                ]
-            )?["matches"],
-            true
-        );
-        let updated = cli(
+    assert!(
+        cli(
             root.path(),
-            &["reassess", &id.to_string(), "--head", &after],
-        )?;
-        let cleared = updated["cleared_open_tasks"].as_array().unwrap();
-        assert!(
-            cleared
-                .iter()
-                .any(|task| task["key"]["condition"] == json!(first))
-        );
-        assert!(
-            cleared
-                .iter()
-                .all(|task| task["key"]["condition"] != json!(second))
-        );
-        let remaining = updated["receipt"]["open_tasks"].as_array().unwrap();
-        assert!(
-            remaining
-                .iter()
-                .any(|task| task["key"]["condition"] == json!(second))
-        );
-        assert!(
-            remaining
-                .iter()
-                .all(|task| task["key"]["condition"] != json!(first))
-        );
-    }
+            &["replay", &legacy.to_string(), "--head", &after]
+        )
+        .is_err()
+    );
+    let status = cli(
+        root.path(),
+        &["replay", &public_copy.to_string(), "--head", &after],
+    )?;
+    assert_eq!(status["matches"], false);
+    assert!(
+        cli(
+            root.path(),
+            &[
+                "replay",
+                &public_copy.to_string(),
+                "--head",
+                &after,
+                "--require-match"
+            ]
+        )
+        .is_err()
+    );
+    assert!(
+        cli(
+            root.path(),
+            &["reassess", &legacy.to_string(), "--head", &after]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        cli(
+            root.path(),
+            &[
+                "replay",
+                &current.to_string(),
+                "--head",
+                &after,
+                "--require-match"
+            ]
+        )?["matches"],
+        true
+    );
+    let updated = cli(
+        root.path(),
+        &["reassess", &current.to_string(), "--head", &after],
+    )?;
+    let cleared = updated["cleared_open_tasks"].as_array().unwrap();
+    assert!(
+        cleared
+            .iter()
+            .any(|task| task["key"]["condition"] == json!(first))
+    );
+    assert!(
+        cleared
+            .iter()
+            .all(|task| task["key"]["condition"] != json!(second))
+    );
+    let remaining = updated["receipt"]["open_tasks"].as_array().unwrap();
+    assert!(
+        remaining
+            .iter()
+            .any(|task| task["key"]["condition"] == json!(second))
+    );
+    assert!(
+        remaining
+            .iter()
+            .all(|task| task["key"]["condition"] != json!(first))
+    );
     Ok(())
 }
 

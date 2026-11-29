@@ -94,7 +94,7 @@ impl Archive {
         for predicate in ["score-above", "score-within", "above", "within"] {
             let target = doc(
                 Kind::Claim,
-                json!({"predicate":predicate,"threshold":threshold,"band":band}),
+                json!({"predicate":predicate,"unit":"um","threshold":threshold,"band":band}),
                 vec![],
             )?;
             let arg = doc(

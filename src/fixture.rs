@@ -121,7 +121,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
     let calibration = bar(
         store,
         Kind::Calibration,
-        json!({"bias":0,"mode":"axial","interval":[1,8]}),
+        json!({"unit":"um","bias":0,"mode":"axial","interval":[1,8]}),
         vec![],
     )?;
     let guarantee = bar(
@@ -173,7 +173,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         let claim = bar(
             store,
             Kind::Claim,
-            json!({"predicate":predicate,"threshold":200,"band":[210,300]}),
+            json!({"unit":"um","predicate":predicate,"threshold":200,"band":[210,300]}),
             vec![],
         )?;
         let argument = bar(
@@ -310,7 +310,7 @@ pub fn notice(store: &Archive, calibration: Id, bias: i64, issuer: u8) -> Result
         Kind::Occurrence,
         &lab,
         SCOPE,
-        json!({"bias":bias,"source":"synthetic reference comparison"}),
+        json!({"unit":"um","bias":bias,"source":"synthetic reference comparison"}),
         vec![],
     )?;
     let id = put(
@@ -318,7 +318,7 @@ pub fn notice(store: &Archive, calibration: Id, bias: i64, issuer: u8) -> Result
         Kind::Notice,
         &lab,
         SCOPE,
-        json!({"bias":bias,"mode":"axial","interval":[1,1],"reason":"shared differential calibration bias"}),
+        json!({"unit":"um","bias":bias,"mode":"axial","interval":[1,1],"reason":"shared differential calibration bias"}),
         vec![link("calibration", calibration), link("evidence", report)],
     )?;
     sign(store, id, SCOPE, "calibration", issuer)?;
@@ -473,9 +473,9 @@ pub fn trial(directory: &Path) -> Result<Value> {
     )?;
     use crate::conformance::{
         AdjudicatedCase, Cases, ExpectedArgument, MEASUREMENT_CASES, RequiredCheck, SuiteKey,
-        add_adjudicated_packet, save_family_cases,
+        add_adjudicated_packet, save_json,
     };
-    let mut measurement = Cases::new();
+    let mut cases = Cases::new();
     let mut key = SuiteKey::default();
     // These expectations come from the two recorded intervals and the specified bias.
     let measured_branch = |bias: i64, notice: Option<Id>, score: &str, physical: &str| {
@@ -591,30 +591,19 @@ pub fn trial(directory: &Path) -> Result<Value> {
         }
         add_adjudicated_packet(
             &case_dir,
+            "metrology",
             name,
             archive,
             view,
             entries,
-            (&mut measurement, &mut key),
+            (&mut cases, &mut key),
         )?;
     }
-    let mut manuscript = Cases::new();
-    let mut proof = Cases::new();
-    let mut survey = Cases::new();
-    manuscript::add_to_suite(&case_dir, &mut manuscript, &mut key)?;
-    proof::add_to_suite(&case_dir, &mut proof, &mut key)?;
-    survey::add_to_suite(&case_dir, &mut survey, &mut key)?;
-    save_family_cases(
-        &case_dir.join("cases.json"),
-        [
-            ("metrology", measurement),
-            ("textual-scholarship", manuscript),
-            ("mathematics", proof),
-            ("survey-research", survey),
-        ],
-    )?;
-    crate::conformance::save_json(&case_dir.join("answers.json"), &key.answers)?;
-    crate::conformance::save_json(&case_dir.join("evidence.json"), &key.evidence)?;
+    manuscript::add_to_suite(&case_dir, &mut cases, &mut key)?;
+    proof::add_to_suite(&case_dir, &mut cases, &mut key)?;
+    survey::add_to_suite(&case_dir, &mut cases, &mut key)?;
+    save_json(&case_dir.join("cases.json"), &cases)?;
+    save_json(&case_dir.join("evidence.json"), &key)?;
     Ok(json!({
         "fixture": i,
         "native_queries": native_queries,

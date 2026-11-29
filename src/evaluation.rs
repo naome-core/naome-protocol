@@ -125,12 +125,9 @@ pub struct Receipt {
     pub result: Option<Standing>,
     pub horizon_complete: bool,
     pub branches: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub argument_evidence: Vec<ArgumentEvidence>,
     pub obligations: BTreeSet<String>,
-    /// None identifies historical transcripts that contain only the unscoped display strings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_tasks: Option<BTreeSet<OpenTask>>,
+    pub open_tasks: BTreeSet<OpenTask>,
     pub dependencies: BTreeSet<Id>,
     pub visible_notices: BTreeSet<Id>,
     pub applicable_notices: BTreeSet<Id>,
@@ -553,6 +550,12 @@ impl<'db> EvaluationContext<'_, 'db> {
                     }
                 } else {
                     ensure!(
+                        !r.fields.contains_key("evaluator")
+                            && !r.fields.contains_key("original_query"),
+                        "native assessment requires a transcript"
+                    );
+                    proof.case_attribution_missing = result == Standing::Contested;
+                    ensure!(
                         !typed || result != Standing::Supported,
                         "delegated training target needs a typed outcome receipt"
                     );
@@ -682,7 +685,6 @@ fn assess_in(
         ..Assessment::default()
     };
     let out = &mut assessment.receipt;
-    out.open_tasks = Some(BTreeSet::new());
     let withdrawals = &mut assessment.withdrawals;
     let target = horizon.read(q.target);
     let score = target
@@ -763,7 +765,7 @@ fn assess_in(
         }
         let mut correction_exclusions: BTreeMap<Id, usize> = BTreeMap::new();
         for &arg in &q.arguments {
-            let earlier_tasks = out.open_tasks.take().unwrap_or_default();
+            let earlier_tasks = std::mem::take(&mut out.open_tasks);
             let evidence = horizon.explain(&[arg], "read", q.budget, 48);
             // Preserve the archival provenance used to replay historical receipts.
             out.dependencies.extend(&evidence.visited);
@@ -1022,10 +1024,6 @@ pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) ->
     let horizon = InventoryReader::materialized(store, s);
     // Only the evaluator can supply both the authoritative transcript and its remaining budget.
     let mut assessment = assess_in(store, &horizon, q, &mut ReadInventory::default())?;
-    if r.open_tasks.is_none() {
-        // A caller may be importing the original, independently verifiable receipt encoding.
-        assessment.receipt.open_tasks = None;
-    }
     ensure!(
         assessment.receipt == *r,
         "supplied receipt differs from the evaluated evidence"

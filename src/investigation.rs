@@ -261,13 +261,7 @@ impl Archive {
         let head = self.snapshot("local-readback", BTreeSet::new())?;
         let readback = self.read(&head, id, "read")?;
         ensure!(readback.scope == decision.scope, "wrong readback scope");
-        // Older external readbacks could record observation without a checked outcome.
-        let result = if readback
-            .fields
-            .get("passed")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
+        let result = if readback.field::<bool>("passed")? {
             "success"
         } else {
             "inconclusive"
@@ -315,8 +309,8 @@ impl Archive {
             "need a question and proposed plans"
         );
         let losses: Vec<Vec<i64>> = question.field("losses")?;
-        let registered_unit = question.fields.get("loss_unit");
-        let registered_objective = question.fields.get("objective");
+        let registered_unit = question.field::<String>("loss_unit")?;
+        let registered_objective = question.field::<String>("objective")?;
         let prior: Vec<u64> = question.field("prior_masses")?;
         let prior_total: i128 = prior.iter().copied().map(i128::from).sum();
         ensure!(prior_total > 0, "no prior mass");
@@ -336,9 +330,7 @@ impl Archive {
                 );
                 ensure!(
                     plan.field::<String>("objective")? == request.objective
-                        && registered_objective.is_none_or(
-                            |objective| objective.as_str() == Some(request.objective.as_str())
-                        )
+                        && registered_objective == request.objective
                         && plan.field::<String>("action_type")? == "observation",
                     "incompatible objective or action"
                 );
@@ -354,10 +346,8 @@ impl Archive {
                     model.loss_unit == request.loss_unit,
                     "incommensurate acquisition cost"
                 );
-                // Earlier questions supplied their unit at selection time. A registered unit
-                // is part of the loss matrix and cannot be overridden by the request.
                 ensure!(
-                    registered_unit.is_none_or(|unit| unit.as_str() == Some(&model.loss_unit)),
+                    registered_unit == model.loss_unit,
                     "loss unit differs from the registered question"
                 );
                 ensure!(model.losses == losses, "different decision problem");

@@ -191,15 +191,13 @@ impl Receipt {
                 let warrant = arg.branch_warrant(branch)?;
                 let explicit;
                 let scoped = match warrant {
-                    None => &None,
-                    Some(case) if !admits_target(Some(case.result)) => &empty,
-                    Some(_)
-                        if arg.basis == Some(WarrantBasis::Delegated)
-                            && !arg.target_cases_checked =>
+                    case if !admits_target(Some(case.result)) => &empty,
+                    _ if arg.basis == Some(WarrantBasis::Delegated)
+                        && !arg.target_cases_checked =>
                     {
                         &None
                     }
-                    Some(_) => match branch.get("training_targets") {
+                    _ => match branch.get("training_targets") {
                         None => &declared,
                         Some(value) => {
                             explicit = serde_json::from_value(value.clone())?;

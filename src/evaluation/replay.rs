@@ -3,7 +3,7 @@ use super::{
     check_receipt_budget, receipt_document,
 };
 use crate::{
-    profile::{Document, Kind, PUBLIC},
+    profile::{Document, Kind},
     store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -32,22 +32,14 @@ pub struct Reassessment {
     pub receipt: Receipt,
     pub new_obligations: BTreeSet<String>,
     pub cleared_obligations: BTreeSet<String>,
-    /// Absent if the older receipt has no recoverable structured task attribution.
-    pub new_open_tasks: Option<BTreeSet<OpenTask>>,
-    pub cleared_open_tasks: Option<BTreeSet<OpenTask>>,
+    pub new_open_tasks: BTreeSet<OpenTask>,
+    pub cleared_open_tasks: BTreeSet<OpenTask>,
 }
 
 pub(crate) struct RebuiltReceipt {
     pub(crate) receipt: Receipt,
     pub(crate) bytes_left: ByteBudget,
-    identity: Id,
-    historical_public_identity: Id,
-}
-
-impl RebuiltReceipt {
-    pub(crate) fn matches(&self, id: Id) -> bool {
-        self.identity == id || self.historical_public_identity == id
-    }
+    pub(crate) identity: Id,
 }
 
 pub(crate) fn rebuild_receipt(
@@ -57,12 +49,12 @@ pub(crate) fn rebuild_receipt(
     query: &Query,
     recorded: &Document,
     inventory: &mut ReadInventory,
-    audit_public_id: Option<Id>,
 ) -> Result<RebuiltReceipt> {
     ensure!(
         historical.id()? == pinned_head,
         "receipt horizon differs from the pinned head"
     );
+    recorded.field::<Receipt>("original_transcript")?;
     let Assessment {
         receipt,
         mut bytes_left,
@@ -81,41 +73,13 @@ pub(crate) fn rebuild_receipt(
         );
     }
     let view = InventoryReader::materialized(store, historical);
-    let mut document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
-    // Replay the original encoding when auditing a receipt written before structured tasks.
-    if recorded
-        .fields
-        .get("original_transcript")
-        .and_then(|value| value.get("open_tasks"))
-        .is_none()
-    {
-        document
-            .fields
-            .get_mut("original_transcript")
-            .and_then(|value| value.as_object_mut())
-            .expect("receipt_document emits an object transcript")
-            .remove("open_tasks");
-    }
-    // The earlier public writer needs only the replayed content for an identity
-    // audit. Issuing a derivative always checks the source grants within budget.
-    let mut expected = document.encode(Id::blob(PUBLIC))?;
-    let historical_public_identity = Id::record(&expected.encode());
-    let identity = if audit_public_id == Some(historical_public_identity) {
-        historical_public_identity
-    } else {
-        let acl = view.access_for_derivative(&document, &mut bytes_left, None)?;
-        if acl == PUBLIC {
-            historical_public_identity
-        } else {
-            expected.access = Id::blob(&acl);
-            Id::record(&expected.encode())
-        }
-    };
+    let document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
+    let grant = view.access_for_derivative(&document, &mut bytes_left, None)?;
+    let identity = Id::record(&document.encode(Id::blob(&grant))?.encode());
     Ok(RebuiltReceipt {
         receipt,
         bytes_left,
         identity,
-        historical_public_identity,
     })
 }
 
@@ -151,10 +115,9 @@ impl Archive {
             &query,
             &recorded,
             &mut ReadInventory::default(),
-            None,
         )?;
         ensure!(
-            rebuilt.matches(id),
+            rebuilt.identity == id,
             "receipt fields or dependencies do not replay; reassessment required"
         );
         Ok((recorded, historical, rebuilt))
@@ -204,13 +167,12 @@ impl Archive {
                 &query,
                 &recorded,
                 &mut ReadInventory::default(),
-                Some(id),
             )?;
             Ok(ReceiptReplay {
                 id,
                 head,
                 evaluator,
-                matches: replay.matches(id),
+                matches: replay.identity == id,
                 recorded_standing: recorded.field("result")?,
                 replayed: replay.receipt,
             })
@@ -231,16 +193,6 @@ impl Archive {
         let mut query: Query = recorded.field("original_query")?;
         check_receipt_budget(&query)?;
         let original: Receipt = recorded.field("original_transcript")?;
-        let historical_tasks = match &original.open_tasks {
-            Some(tasks) => Some(tasks.clone()),
-            None => {
-                // Attribute old strings only when the old content can be independently replayed.
-                self.replay_receipt(Some(self.inventory_reader(head)?), previous)
-                    .ok()
-                    .filter(|audit| audit.matches)
-                    .and_then(|audit| audit.replayed.open_tasks)
-            }
-        };
         for &argument in arguments {
             if !query.arguments.contains(&argument) {
                 query.arguments.push(argument);
@@ -250,20 +202,15 @@ impl Archive {
         let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
         let id = super::deposit_receipt_in(&view, &query, &mut assessment, Some(previous))?;
         let receipt = assessment.receipt;
-        let deltas = historical_tasks
-            .as_ref()
-            .zip(receipt.open_tasks.as_ref())
-            .map(|(old, new)| {
-                let difference = |left: &BTreeSet<OpenTask>, right: &BTreeSet<OpenTask>| {
-                    let keys: BTreeSet<_> = right.iter().map(|task| &task.key).collect();
-                    left.iter()
-                        .filter(|task| !keys.contains(&task.key))
-                        .cloned()
-                        .collect::<BTreeSet<_>>()
-                };
-                (difference(new, old), difference(old, new))
-            });
-        let (new_open_tasks, cleared_open_tasks) = deltas.unzip();
+        let difference = |left: &BTreeSet<OpenTask>, right: &BTreeSet<OpenTask>| {
+            let keys: BTreeSet<_> = right.iter().map(|task| &task.key).collect();
+            left.iter()
+                .filter(|task| !keys.contains(&task.key))
+                .cloned()
+                .collect()
+        };
+        let new_open_tasks = difference(&receipt.open_tasks, &original.open_tasks);
+        let cleared_open_tasks = difference(&original.open_tasks, &receipt.open_tasks);
         let messages =
             |tasks: &BTreeSet<OpenTask>| tasks.iter().map(|task| task.message.clone()).collect();
         let result = Reassessment {
@@ -272,23 +219,8 @@ impl Archive {
             previous_standing: original.result,
             head: view.id()?,
             id,
-            new_obligations: new_open_tasks.as_ref().map(messages).unwrap_or_else(|| {
-                receipt
-                    .obligations
-                    .difference(&original.obligations)
-                    .cloned()
-                    .collect()
-            }),
-            cleared_obligations: cleared_open_tasks
-                .as_ref()
-                .map(messages)
-                .unwrap_or_else(|| {
-                    original
-                        .obligations
-                        .difference(&receipt.obligations)
-                        .cloned()
-                        .collect()
-                }),
+            new_obligations: messages(&new_open_tasks),
+            cleared_obligations: messages(&cleared_open_tasks),
             new_open_tasks,
             cleared_open_tasks,
             receipt,

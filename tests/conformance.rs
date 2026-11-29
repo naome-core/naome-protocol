@@ -65,7 +65,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
     run(&["trial", "trial"])?;
     let submission = run(&["suite", "trial/conformance"])?;
     std::fs::write(root.join("submission.json"), submission)?;
-    run(&["grade", "trial/conformance/answers.json", "submission.json"])?;
+    run(&["grade", "trial/conformance", "submission.json"])?;
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
         .current_dir(root)
@@ -389,7 +389,8 @@ fn historical_hull_supports_only_the_coordinates_it_commits_to() -> Result<()> {
         (json!({"event":1}), false),
         (json!({"mode":"axial"}), false),
     ] {
-        let mut fields = json!({"predicate":"score-above","threshold":200,"band":[210,300]});
+        let mut fields =
+            json!({"predicate":"score-above","unit":"um","threshold":200,"band":[210,300]});
         fields
             .as_object_mut()
             .unwrap()
@@ -1507,7 +1508,7 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
             .arg(&submission)
             .output()
     };
-    let good = grade(&cases.join("answers.json"))?;
+    let good = grade(&cases)?;
     assert!(good.status.success());
     let score: Value = serde_json::from_slice(&good.stdout)?;
     assert_eq!(score["correct"], 37);
@@ -1546,7 +1547,6 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
                 .contains(obligation)
         );
     }
-    assert!(grade(&cases.join("answers.json"))?.status.success());
     let mut reordered = receipts.clone();
     reordered[open]["receipt"]["obligations"]
         .as_array_mut()
@@ -1614,19 +1614,26 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     std::fs::write(&evidence_path, serde_json::to_vec(&older_key)?)?;
     let missing_key = grade(&cases)?;
     assert!(!missing_key.status.success());
-    assert!(String::from_utf8_lossy(&missing_key.stderr).contains("regenerate the suite"));
-    assert!(grade(&cases.join("answers.json"))?.status.success());
+    assert!(String::from_utf8_lossy(&missing_key.stderr).contains("tasks"));
     std::fs::write(&evidence_path, evidence_bytes)?;
 
     let flat = Command::new(nao)
         .args(["suite", "--verdicts-only"])
         .arg(&cases)
         .output()?;
-    assert!(flat.status.success());
-    std::fs::write(&submission, &flat.stdout)?;
+    assert!(!flat.status.success());
+    assert!(String::from_utf8_lossy(&flat.stderr).contains("--verdicts-only"));
+    let verdicts: serde_json::Map<_, _> = receipts
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(id, case)| (id.clone(), case["receipt"]["result"].clone()))
+        .collect();
+    let flat_key = dir.path().join("answers.json");
+    std::fs::write(&flat_key, serde_json::to_vec(&verdicts)?)?;
+    assert!(!grade(&flat_key)?.status.success());
+    std::fs::write(&submission, serde_json::to_vec(&verdicts)?)?;
     assert!(!grade(&cases)?.status.success());
-    assert!(grade(&cases.join("answers.json"))?.status.success());
-    let wrong: Value = serde_json::from_slice(&flat.stdout)?;
     for (case, expected) in [
         ("finite-set-proof/restricted-theorem", "supported"),
         ("finite-set-proof/domain-extension", "refuted"),
@@ -1636,27 +1643,30 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         ("household-survey/majority-completed-ballots", "supported"),
         ("household-survey/majority-all-eligible", "unresolved"),
     ] {
-        assert_eq!(wrong[case], expected, "{case}");
+        assert_eq!(verdicts[case], expected, "{case}");
     }
-    assert_eq!(wrong["manuscript-s0/reading"], "contested");
-    assert_eq!(wrong["manuscript-s1/reading"], "supported");
+    assert_eq!(verdicts["manuscript-s0/reading"], "contested");
+    assert_eq!(verdicts["manuscript-s1/reading"], "supported");
     assert_eq!(
-        wrong["manuscript-second-transcription-s0/reading"],
+        verdicts["manuscript-second-transcription-s0/reading"],
         "contested"
     );
     assert_eq!(
-        wrong["manuscript-second-transcription-s1/reading"],
+        verdicts["manuscript-second-transcription-s1/reading"],
         "supported"
     );
-    assert_eq!(wrong["manuscript-objection-only-s0/reading"], "refuted");
-    assert_eq!(wrong["manuscript-objection-only-s1/reading"], "unresolved");
-    assert_eq!(wrong["manuscript-s0/reversed-reviews"], "contested");
-    assert_eq!(wrong["manuscript-s1/reversed-reviews"], "supported");
+    assert_eq!(verdicts["manuscript-objection-only-s0/reading"], "refuted");
+    assert_eq!(
+        verdicts["manuscript-objection-only-s1/reading"],
+        "unresolved"
+    );
+    assert_eq!(verdicts["manuscript-s0/reversed-reviews"], "contested");
+    assert_eq!(verdicts["manuscript-s1/reversed-reviews"], "supported");
     for key in [
         "manuscript-second-transcription-s0/independent-witnesses",
         "manuscript-second-transcription-s1/independent-witnesses",
     ] {
-        assert_eq!(wrong[key], "refuted");
+        assert_eq!(verdicts[key], "refuted");
     }
     let mut wrong = receipts.clone();
     wrong["household-survey/majority-all-eligible"]["receipt"]["result"] = json!("supported");
@@ -1764,14 +1774,12 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     let run = Command::new(nao).arg("suite").arg(&cases).output()?;
     assert!(run.status.success());
     std::fs::write(&submission, &run.stdout)?;
-    for key in [&cases, &cases.join("answers.json")] {
-        let bad = grade(key)?;
-        assert!(!bad.status.success());
-        let score: Value = serde_json::from_slice(&bad.stdout)?;
-        assert_eq!(score["correct"], 34);
-        for id in open_cases {
-            assert_eq!(score["differences"][id], json!(["unresolved", "unknown"]));
-        }
+    let bad = grade(&cases)?;
+    assert!(!bad.status.success());
+    let score: Value = serde_json::from_slice(&bad.stdout)?;
+    assert_eq!(score["correct"], 34);
+    for id in open_cases {
+        assert_eq!(score["differences"][id], json!(["unresolved", "unknown"]));
     }
     let full = &original["corrected/score-above"];
     let mut record_limited = full.clone();
@@ -1784,18 +1792,24 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         "c-byte-limit": byte_limited,
     });
     std::fs::write(cases_path, serde_json::to_vec(&mixed)?)?;
-    let run = Command::new(nao)
-        .args(["suite", "--verdicts-only"])
-        .arg(cases)
-        .output()?;
+    let run = Command::new(nao).arg("suite").arg(cases).output()?;
     assert!(
         run.status.success(),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
+    let observed: Value = serde_json::from_slice(&run.stdout)?;
     assert_eq!(
-        serde_json::from_slice::<Value>(&run.stdout)?,
-        json!({"a-record-limit": "unknown", "b-full": "fail", "c-byte-limit": "unknown"})
+        observed["a-record-limit"]["receipt"]["horizon_complete"],
+        false
+    );
+    assert_eq!(
+        observed["b-full"]["receipt"]["branches"][0]["score"],
+        "fail"
+    );
+    assert_eq!(
+        observed["c-byte-limit"]["receipt"]["horizon_complete"],
+        false
     );
     Ok(())
 }

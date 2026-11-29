@@ -410,7 +410,7 @@ fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<
 }
 
 #[test]
-fn existing_observed_payload_without_a_checked_result_closes_inconclusively() -> Result<()> {
+fn execute_rejects_a_stored_observation_without_a_checked_result() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("older.sqlite");
     let mut archive = Archive::open(&path)?;
@@ -439,40 +439,24 @@ fn existing_observed_payload_without_a_checked_result_closes_inconclusively() ->
     let seed = dir.path().join("witness.key");
     std::fs::write(&inputs, serde_json::to_vec(&req)?)?;
     std::fs::write(&seed, key.to_bytes())?;
-    let retry = || -> Result<Value> {
-        let output = cli(
-            &path,
-            &[
-                "execute",
-                &head.id()?.to_string(),
-                inputs.to_str().unwrap(),
-                &public_key,
-                seed.to_str().unwrap(),
-            ],
-        )?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(serde_json::from_slice(&output.stdout)?)
-    };
-    let result = retry()?;
-    assert_eq!(result["occurrence"], json!(witness));
-    assert_eq!(retry()?, result);
-    let current = archive.snapshot("closed", [head.id()?].into())?;
-    let closure = serde_json::from_value(result["closure"].clone())?;
-    assert_eq!(
-        archive
-            .read(&current, closure, "read")?
-            .field::<String>("result")?,
-        "inconclusive"
-    );
+    let output = cli(
+        &path,
+        &[
+            "execute",
+            &head.id()?.to_string(),
+            inputs.to_str().unwrap(),
+            &public_key,
+            seed.to_str().unwrap(),
+        ],
+    )?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("passed"));
     Ok(())
 }
 
 #[test]
-fn execution_and_legacy_readbacks_respect_source_rights_during_cli_retrieval() -> Result<()> {
+fn execution_and_externally_supplied_readbacks_respect_source_rights_during_cli_retrieval()
+-> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("rights.sqlite");
     let mut archive = Archive::open(&path)?;
@@ -505,7 +489,7 @@ fn execution_and_legacy_readbacks_respect_source_rights_during_cli_retrieval() -
         let raw = archive.resolve(&current, id, "read")?;
         assert_eq!(naome_protocol::wire::Record::decode(&raw)?.access, readonly);
     }
-    // Earlier releases assigned public grants to these same kinds of generated outputs.
+    // A supplied record may declare wider rights than the inputs permit.
     let old_occurrence = archive.document(&archive.read(&current, occurrence, "read")?, public)?;
     let old_signature = fixture::sign(&archive, old_occurrence, "session", "readback", 8)?;
     let mut old_closure = archive.read(&current, closure, "read")?;
@@ -516,7 +500,7 @@ fn execution_and_legacy_readbacks_respect_source_rights_during_cli_retrieval() -
         .unwrap()
         .target = old_occurrence;
     let old_closure = archive.document(&old_closure, public)?;
-    let mixed = archive.snapshot("with older records", [current.id()?].into())?;
+    let mixed = archive.snapshot("with supplied records", [current.id()?].into())?;
     let seed = dir.path().join("witness.key");
     std::fs::write(&seed, key.to_bytes())?;
     let signed = cli(
@@ -626,7 +610,7 @@ fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
         Kind::Question,
         "reference",
         "one event",
-        json!({"losses":[[0,10],[10,0]],"prior_masses":[1,1]}),
+        json!({"objective":"decision loss","loss_unit":"points","losses":[[0,10],[10,0]],"prior_masses":[1,1]}),
         vec![],
     )?;
     let plan = |cost: u64, joint: Value| {
@@ -672,7 +656,7 @@ fn planner_compares_large_gains_under_the_same_prior() -> Result<()> {
         Kind::Question,
         "choice",
         "test",
-        json!({"losses":losses,"prior_masses":[mass,mass]}),
+        json!({"objective":"loss","loss_unit":"points","losses":losses,"prior_masses":[mass,mass]}),
         vec![],
     )?;
     let plan = |weight, cost| {
@@ -718,7 +702,7 @@ fn scaled_probability_tables_preserve_plan_choice_and_question_history() -> Resu
         Kind::Question,
         "optics",
         "inspection",
-        json!({"losses": losses, "prior_masses":[4,4,0]}),
+        json!({"objective":"decision loss","loss_unit":"points","losses": losses, "prior_masses":[4,4,0]}),
         vec![],
     )?;
     let plan = |weights: [[u64; 3]; 2], cost| {
@@ -800,7 +784,7 @@ fn survey_gain_uses_the_unit_of_the_registered_losses() -> Result<()> {
     let question = record(
         Kind::Question,
         json!({"losses":losses,"prior_masses":[1,1],
-        "loss_unit":"hectare-days"}),
+        "objective":"habitat loss","loss_unit":"hectare-days"}),
         vec![],
     )?;
     for (plan_unit, requested_unit, cost, selected) in [

@@ -51,6 +51,13 @@ CREATE TABLE IF NOT EXISTS archive_exchange_staged(
     head TEXT NOT NULL, id TEXT NOT NULL, access TEXT NOT NULL,
     PRIMARY KEY(head,id)
 ) WITHOUT ROWID;
+CREATE INDEX archive_exchange_staged_object ON archive_exchange_staged(id,head);
+CREATE TABLE archive_exchange_staging_limit(bytes INTEGER NOT NULL);
+INSERT INTO archive_exchange_staging_limit VALUES(256 * 1024 * 1024);
+CREATE TABLE archive_exchange_usage(head TEXT PRIMARY KEY,bytes INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE archive_exchange_staged_pages(
+    head TEXT,id TEXT,data BLOB NOT NULL,PRIMARY KEY(head,id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS archive_exchange_backlinks(
     head TEXT NOT NULL,target TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(head,target,record)
 ) WITHOUT ROWID;

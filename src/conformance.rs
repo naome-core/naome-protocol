@@ -18,11 +18,11 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 pub struct Case {
+    pub family: String,
     pub packet: String,
     pub query: Query,
 }
 pub type Cases = BTreeMap<String, Case>;
-pub type Answers = BTreeMap<String, String>;
 pub fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     let file = File::create_new(path)?;
     let mut writer = BufWriter::new(file);
@@ -30,75 +30,7 @@ pub fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     writer.flush()?;
     Ok(())
 }
-/// Keep the existing flat case IDs so older consumers can read the same packets.
-pub(crate) fn save_family_cases(
-    path: &Path,
-    families: impl IntoIterator<Item = (&'static str, Cases)>,
-) -> Result<()> {
-    #[derive(Serialize)]
-    struct FamilyCase {
-        family: &'static str,
-        #[serde(flatten)]
-        case: Case,
-    }
-    let mut cases = BTreeMap::new();
-    for (family, group) in families {
-        for (id, case) in group {
-            ensure!(
-                cases.insert(id, FamilyCase { family, case }).is_none(),
-                "duplicate case ID across families"
-            );
-        }
-    }
-    save_json(path, &cases)
-}
 pub(crate) const MEASUREMENT_CASES: [&str; 4] = ["score-above", "score-within", "above", "within"];
-pub fn add_cases(
-    dir: &Path,
-    name: &str,
-    archive: &Archive,
-    view: &Snapshot,
-    queries: &[Query],
-    expected: [&str; 4],
-    output: (&mut Cases, &mut Answers),
-) -> Result<()> {
-    ensure!(queries.len() == expected.len(), "wrong fixture size");
-    let entries = MEASUREMENT_CASES
-        .into_iter()
-        .zip(queries)
-        .zip(expected)
-        .map(|((suffix, query), want)| (suffix, query, want));
-    add_packet(dir, name, archive, view, entries, output)
-}
-
-pub(crate) fn add_packet<'a>(
-    dir: &Path,
-    name: &str,
-    archive: &Archive,
-    view: &Snapshot,
-    queries: impl IntoIterator<Item = (&'a str, &'a Query, &'a str)>,
-    (cases, answers): (&mut Cases, &mut Answers),
-) -> Result<()> {
-    let packet = format!("{name}.json");
-    save_json(&dir.join(&packet), &archive.export(view, "read")?)?;
-    for (suffix, query, want) in queries {
-        let key = format!("{name}/{suffix}");
-        answers.insert(key.clone(), want.into());
-        cases.insert(
-            key,
-            Case {
-                packet: packet.clone(),
-                query: query.clone(),
-            },
-        );
-    }
-    Ok(())
-}
-#[derive(Default)]
-pub(crate) struct SuiteKey {
-    pub(crate) answers: Answers,
-    pub(crate) evidence: EvidenceKey,
-}
 pub(crate) struct AdjudicatedCase<'a> {
     pub name: &'a str,
     pub query: &'a Query,
@@ -110,6 +42,7 @@ pub(crate) struct AdjudicatedCase<'a> {
 
 pub(crate) fn add_adjudicated_packet<'a>(
     dir: &Path,
+    family: &str,
     name: &str,
     archive: &Archive,
     view: &Snapshot,
@@ -117,19 +50,31 @@ pub(crate) fn add_adjudicated_packet<'a>(
     (cases, key): (&mut Cases, &mut SuiteKey),
 ) -> Result<()> {
     let head = view.id()?;
-    let queries = entries.into_iter().map(|case| {
-        key.evidence.insert(
-            format!("{name}/{}", case.name),
+    let packet = format!("{name}.json");
+    save_json(&dir.join(&packet), &archive.export(view, "read")?)?;
+    for case in entries {
+        let id = format!("{name}/{}", case.name);
+        ensure!(!cases.contains_key(&id), "duplicate case ID: {id}");
+        cases.insert(
+            id.clone(),
+            Case {
+                family: family.to_owned(),
+                packet: packet.clone(),
+                query: case.query.clone(),
+            },
+        );
+        key.insert(
+            id,
             ExpectedEvidence {
+                verdict: case.verdict.to_owned(),
                 head,
                 checks: case.checks,
                 tasks: case.tasks.into_iter().collect(),
                 arguments: case.arguments,
             },
         );
-        (case.name, case.query, case.verdict)
-    });
-    add_packet(dir, name, archive, view, queries, (cases, &mut key.answers))
+    }
+    Ok(())
 }
 
 /// An independently specified observation in the checks for one submitted argument.
@@ -204,6 +149,7 @@ impl ExpectedArgument {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ExpectedEvidence {
+    verdict: String,
     pub(crate) head: Id,
     pub(crate) checks: Vec<RequiredCheck>,
     tasks: BTreeSet<OpenTaskKey>,
@@ -212,9 +158,7 @@ pub(crate) struct ExpectedEvidence {
 
 impl ExpectedEvidence {
     fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
-        let Some(tasks) = &receipt.open_tasks else {
-            return Some("receipt lacks structured open tasks".into());
-        };
+        let tasks = &receipt.open_tasks;
         if tasks.iter().any(|task| task.message.trim().is_empty()) {
             return Some("a structured open task has no display message".into());
         }
@@ -312,35 +256,18 @@ impl ExpectedEvidence {
         None
     }
 }
-pub(crate) type EvidenceKey = BTreeMap<String, ExpectedEvidence>;
+pub(crate) type SuiteKey = BTreeMap<String, ExpectedEvidence>;
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct CaseReceipt {
+pub struct CaseReceipt {
     head: Id,
     target: Id,
     policy: Id,
     receipt: Receipt,
 }
-pub(crate) type Submissions = BTreeMap<String, CaseReceipt>;
+pub type Submissions = BTreeMap<String, CaseReceipt>;
 
-pub fn run(dir: &Path, cases: &Cases) -> Result<Answers> {
-    run_cases(dir, cases, |_, _, receipt| verdict(&receipt))
-}
-pub(crate) fn run_receipts(dir: &Path, cases: &Cases) -> Result<Submissions> {
-    run_cases(dir, cases, |head, query, receipt| {
-        Ok(CaseReceipt {
-            head,
-            target: query.target,
-            policy: query.policy,
-            receipt,
-        })
-    })
-}
-fn run_cases<T>(
-    dir: &Path,
-    cases: &Cases,
-    project: impl Fn(Id, &Query, Receipt) -> Result<T>,
-) -> Result<BTreeMap<String, T>> {
+pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
     let mut results = BTreeMap::new();
     let mut packets: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for (key, case) in cases {
@@ -367,7 +294,15 @@ fn run_cases<T>(
         for (key, query) in queries {
             let receipt =
                 assess_with_inventory(&archive, &bundle.snapshot, query, &mut inventory)?.receipt;
-            results.insert(key.clone(), project(head, query, receipt)?);
+            results.insert(
+                key.clone(),
+                CaseReceipt {
+                    head,
+                    target: query.target,
+                    policy: query.policy,
+                    receipt,
+                },
+            );
         }
     }
     Ok(results)
@@ -394,24 +329,6 @@ fn verdict(receipt: &Receipt) -> Result<String> {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(crate) enum Submission {
-    Receipts(Submissions),
-    Verdicts(Answers),
-}
-impl Submission {
-    pub(crate) fn verdicts(&self) -> Result<Answers> {
-        match self {
-            Self::Receipts(entries) => entries
-                .iter()
-                .map(|(id, entry)| Ok((id.clone(), verdict(&entry.receipt)?)))
-                .collect(),
-            Self::Verdicts(entries) => Ok(entries.clone()),
-        }
-    }
-}
-
 #[derive(Default, Serialize)]
 pub struct Grade {
     pub total: usize,
@@ -424,7 +341,7 @@ pub struct Grade {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub evidence_failures: BTreeMap<String, String>,
 }
-pub fn grade(answer_key: &Answers, submitted: &Answers) -> Result<Grade> {
+pub(crate) fn grade(answer_key: &SuiteKey, submitted: &Submissions) -> Result<Grade> {
     ensure!(
         !answer_key.is_empty() && answer_key.keys().eq(submitted.keys()),
         "case inventory mismatch"
@@ -443,13 +360,14 @@ pub fn grade(answer_key: &Answers, submitted: &Answers) -> Result<Grade> {
         "unresolved",
         "unknown",
     ];
-    for (id, want) in answer_key {
-        let got = &submitted[id];
+    for (id, expected) in answer_key {
+        let want = &expected.verdict;
+        let got = verdict(&submitted[id].receipt)?;
         ensure!(
             vocabulary.contains(&want.as_str()) && vocabulary.contains(&got.as_str()),
             "unknown outcome"
         );
-        if got == want {
+        if &got == want {
             g.correct += 1;
             continue;
         }
@@ -461,8 +379,7 @@ pub fn grade(answer_key: &Answers, submitted: &Answers) -> Result<Grade> {
                 g.other_disagreements.insert(id.clone());
             }
         }
-        g.differences
-            .insert(id.clone(), (want.clone(), got.clone()));
+        g.differences.insert(id.clone(), (want.clone(), got));
     }
     Ok(g)
 }
@@ -473,16 +390,10 @@ pub(crate) struct FamilyScore {
     correct: usize,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct Classification {
-    family: Option<String>,
-    query: Query,
-}
-
 /// Compare the external receipt with the fixture author's expected evidence at this horizon.
 pub(crate) fn grade_evidence(
-    cases: &BTreeMap<String, Classification>,
-    evidence: &EvidenceKey,
+    cases: &Cases,
+    evidence: &SuiteKey,
     submitted: &Submissions,
     grade: &mut Grade,
 ) -> Result<()> {
@@ -556,14 +467,14 @@ pub(crate) fn grade_evidence(
 
 /// Family membership comes from the suite that owns the answer key.
 pub(crate) fn family_scores(
-    cases: BTreeMap<String, Classification>,
-    key: &Answers,
+    cases: Cases,
+    key: &SuiteKey,
     grade: &Grade,
 ) -> Result<BTreeMap<String, FamilyScore>> {
     ensure!(key.keys().eq(cases.keys()), "case inventory mismatch");
     let mut scores = BTreeMap::<_, FamilyScore>::new();
     for (id, case) in cases {
-        let family = case.family.unwrap_or_else(|| "unclassified".into());
+        let family = case.family;
         ensure!(!family.trim().is_empty(), "empty case family");
         let score = scores.entry(family).or_default();
         score.total += 1;

@@ -51,16 +51,11 @@ pub enum ArchiveCommand {
     /// Run the full synthetic two-archive trial in a fresh directory.
     Trial { directory: PathBuf },
     /// Run public conformance queries in a clean archive per exchange file.
-    Suite {
-        directory: PathBuf,
-        /// Emit the legacy map of verdicts for grading against an answers.json file.
-        #[arg(long)]
-        verdicts_only: bool,
-    },
-    /// Compare an external submission with the adjudicated answer key.
+    Suite { directory: PathBuf },
+    /// Compare submitted receipts with a suite's adjudicated evidence.
     Grade {
-        /// Suite directory for checks, scientific branch values and open obligations, or answers.json for verdicts only.
-        answer_key: PathBuf,
+        /// Directory containing the cases and their expected evidence.
+        directory: PathBuf,
         submission: PathBuf,
     },
     /// Create or open a custody database.
@@ -253,7 +248,7 @@ pub enum ArchiveCommand {
     },
     /// Inspect verified and trusted paged import checkpoints for a snapshot.
     #[command(
-        long_about = "Inspect paged import checkpoints for this snapshot without changing the archive. Supplies and omissions describe the last checkpoint through completion. Older imports may have unknown counts. Completion means the inventory was examined; omitted objects may be unavailable."
+        long_about = "Inspect paged import checkpoints for this snapshot without changing the archive. Supplies and omissions describe the last checkpoint through completion. Completion means the inventory was examined; omitted objects may be unavailable."
     )]
     ImportStatus { head: Id },
     /// Cancel an unfinished paged import and reclaim its unshared staging data.
@@ -427,54 +422,24 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             ensure!(cases.iter().all(|c| c.matches), "vector mismatch");
             Ok(())
         }
-        ArchiveCommand::Suite {
-            directory,
-            verdicts_only,
-        } => {
+        ArchiveCommand::Suite { directory } => {
             let cases = input(&directory.join("cases.json"))?;
-            if verdicts_only {
-                print(crate::conformance::run(&directory, &cases)?)
-            } else {
-                print(crate::conformance::run_receipts(&directory, &cases)?)
-            }
+            print(crate::conformance::run(&directory, &cases)?)
         }
         ArchiveCommand::Grade {
-            answer_key,
+            directory,
             submission,
         } => {
-            use crate::conformance::{Submission, family_scores, grade, grade_evidence};
-            let submitted: Submission = input(&submission)?;
-            let verdicts = submitted.verdicts()?;
-            let report = if answer_key.is_dir() {
-                let Submission::Receipts(receipts) = submitted else {
-                    anyhow::bail!(
-                        "suite grading requires receipts; use answers.json for verdicts only"
-                    );
-                };
-                let key = input(&answer_key.join("answers.json"))?;
-                let mut grade = grade(&key, &verdicts)?;
-                let cases = input(&answer_key.join("cases.json"))?;
-                grade_evidence(
-                    &cases,
-                    &input(&answer_key.join("evidence.json")).context(
-                        "receipt grading requires expected branch values and open obligations in the evidence key; regenerate the suite or use answers.json for verdicts only"
-                    )?,
-                    &receipts,
-                    &mut grade,
-                )?;
-                let families = family_scores(cases, &key, &grade)?;
-                (grade, Some(families))
-            } else {
-                (grade(&input(&answer_key)?, &verdicts)?, None)
-            };
-            let (grade, families) = report;
+            use crate::conformance::{family_scores, grade, grade_evidence};
+            ensure!(directory.is_dir(), "expected a conformance suite directory");
+            let cases = input(&directory.join("cases.json"))?;
+            let expected = input(&directory.join("evidence.json"))?;
+            let receipts = input(&submission)?;
+            let mut grade = grade(&expected, &receipts)?;
+            grade_evidence(&cases, &expected, &receipts, &mut grade)?;
             let mut report = serde_json::to_value(&grade)?;
-            if let Some(families) = families {
-                report["mode"] = json!("receipts");
-                report["by_family"] = serde_json::to_value(families)?;
-            } else {
-                report["mode"] = json!("verdicts_only");
-            }
+            report["mode"] = json!("receipts");
+            report["by_family"] = serde_json::to_value(family_scores(cases, &expected, &grade)?)?;
             print(report)?;
             ensure!(grade.correct == grade.total, "conformance disagreement");
             Ok(())

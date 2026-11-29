@@ -23,19 +23,18 @@ fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
             !arguments.is_empty(),
             "origin evidence lacks the original arguments"
         );
-        if let Some(entries) = transcript.get("argument_evidence") {
-            let entries = entries
-                .as_array()
-                .context("invalid receipt argument evidence")?;
-            let recorded = entries
-                .iter()
-                .map(|entry| Id::deserialize(&entry["argument"]))
-                .collect::<Result<BTreeSet<_>, _>>()?;
-            ensure!(
-                recorded.is_empty() || arguments == recorded,
-                "origin evidence differs from the recorded assessment"
-            );
-        }
+        let entries = transcript["argument_evidence"]
+            .as_array()
+            .context("invalid receipt argument evidence")?;
+        let recorded = entries
+            .iter()
+            .map(|entry| Id::deserialize(&entry["argument"]))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        ensure!(
+            arguments == recorded
+                || (recorded.is_empty() && transcript["horizon_complete"] == false),
+            "origin evidence differs from the recorded assessment"
+        );
     }
     Ok(arguments)
 }

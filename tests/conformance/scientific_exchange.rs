@@ -249,7 +249,7 @@ fn observing_nights_are_valued_for_the_registered_objective() -> Result<()> {
         (Some(spectroscopy), imaging, spectroscopy, false),
         (Some(spectroscopy), spectroscopy, imaging, false),
         (Some(spectroscopy), imaging, imaging, false),
-        (None, imaging, imaging, true),
+        (None, imaging, imaging, false),
     ] {
         let db = Archive::memory()?;
         let record = |kind, fields, links| put(&db, kind, "observatory", "campaign", fields, links);
@@ -275,6 +275,11 @@ fn observing_nights_are_valued_for_the_registered_objective() -> Result<()> {
         let head = db.snapshot("telescope time", Default::default())?;
         let mut peer = Archive::memory()?;
         let imported = peer.import(&db.export(&head, "read")?)?;
+        if registered.is_none() {
+            assert!(db.select(&head, &request).is_err());
+            assert!(peer.select(&peer.head(imported)?, &request).is_err());
+            continue;
+        }
         let decision = db.select(&head, &request)?;
         assert_eq!(peer.select(&peer.head(imported)?, &request)?, decision);
         let published = peer.snapshot("selected", [imported].into())?;

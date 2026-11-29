@@ -56,7 +56,7 @@ pub struct Page {
 }
 // SQLite identifies the file owner separately from its schema revision.
 const APPLICATION_ID: u32 = u32::from_be_bytes(*b"NAOM");
-const ARCHIVE_LAYOUT: u32 = 1;
+const ARCHIVE_LAYOUT: u32 = 2;
 
 pub struct Archive {
     pub(crate) db: Connection,
