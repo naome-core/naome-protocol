@@ -3,6 +3,7 @@ use super::{Archive, InventoryReader};
 use crate::wire::Id;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
+use std::collections::{BTreeMap, BTreeSet};
 
 enum Source {
     Custody(Id),
@@ -18,16 +19,29 @@ impl BacklinkIndex {
     /// The caller checks each candidate against the snapshot and its declared roles.
     pub(crate) fn candidates(
         &self,
-        inventory: &mut InventoryReader<'_>,
+        inventory: &InventoryReader<'_>,
         target: Id,
+        limit: usize,
+    ) -> Result<Vec<Id>> {
+        self.candidates_after(inventory, target, None, limit)
+    }
+
+    fn candidates_after(
+        &self,
+        inventory: &InventoryReader<'_>,
+        target: Id,
+        after: Option<Id>,
         limit: usize,
     ) -> Result<Vec<Id>> {
         match self.source {
             Source::Custody(root) => {
                 let mut found = Vec::new();
-                inventory.tree.get_mut().prefix(
+                let prefix = format!("r/{target}/");
+                let after = after.map(|id| format!("{prefix}{id}"));
+                inventory.tree.borrow_mut().prefix_after(
                     root,
-                    &format!("r/{target}/"),
+                    &prefix,
+                    after.as_deref(),
                     limit,
                     &mut found,
                 )?;
@@ -35,19 +49,49 @@ impl BacklinkIndex {
             }
             Source::Exchange(head) => inventory
                 .tree
-                .get_mut()
+                .borrow()
                 .db
                 .prepare_cached(
                     "SELECT record FROM archive_exchange_backlinks
-                     WHERE head=? AND target=? ORDER BY record LIMIT ?",
+                     WHERE head=? AND target=? AND record>? ORDER BY record LIMIT ?",
                 )?
                 .query_map(
-                    params![head.to_string(), target.to_string(), i64::try_from(limit)?],
+                    params![
+                        head.to_string(),
+                        target.to_string(),
+                        after.map(|id| id.to_string()).unwrap_or_default(),
+                        i64::try_from(limit)?
+                    ],
                     |row| row.get::<_, String>(0),
                 )?
                 .map(|row| row?.parse())
                 .collect(),
         }
+    }
+
+    /// Merge sorted backlink lists, keeping one next record per target.
+    pub(crate) fn ordered_candidates<'a>(
+        &'a self,
+        inventory: &'a InventoryReader<'_>,
+        targets: &BTreeSet<Id>,
+    ) -> impl Iterator<Item = Result<Id>> + 'a {
+        let mut targets = targets.iter().copied().collect::<Vec<_>>();
+        let mut next = BTreeMap::<Id, Vec<Id>>::new();
+        let mut after = None;
+        let mut advance = move || -> Result<Option<Id>> {
+            for target in targets.drain(..) {
+                if let Some(id) = self.candidates_after(inventory, target, after, 1)?.pop() {
+                    next.entry(id).or_default().push(target);
+                }
+            }
+            let Some((id, matched)) = next.pop_first() else {
+                return Ok(None);
+            };
+            targets = matched;
+            after = Some(id);
+            Ok(Some(id))
+        };
+        std::iter::from_fn(move || advance().transpose())
     }
 }
 

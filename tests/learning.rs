@@ -169,6 +169,76 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
 }
 
 #[test]
+fn origin_budget_counts_only_candidates_examined_before_the_witness() -> Result<()> {
+    let source = Archive::memory()?;
+    let trial = fixture::seed(&source)?;
+    let original = source.head(trial.s0)?;
+    let mut query = trial.queries[2].clone();
+    query.budget = original.objects.len();
+    let argument = query.arguments[0];
+    let scope = source.read(&original, argument, "read")?.scope;
+    let witness = fixture::sign(&source, argument, &scope, "data-origin", 7)?;
+    let (receipt, _) = source.assess_and_deposit(trial.s0, &query)?;
+
+    let mut earlier = Vec::new();
+    let mut later = 0;
+    for sequence in 0.. {
+        let record = Document::new(
+            Kind::Occurrence,
+            "follow-up",
+            &scope,
+            json!({"sequence":sequence}),
+            vec![link("argument", argument)],
+        )?
+        .encode(Id::blob(PUBLIC))?;
+        if Id::record(&record.encode()) < witness {
+            if earlier.len() < query.budget {
+                earlier.push(record);
+            }
+        } else if later < query.budget {
+            source.record(&record)?;
+            later += 1;
+        }
+        if earlier.len() == query.budget && later == query.budget {
+            break;
+        }
+    }
+    for exhausted in [false, true] {
+        if exhausted {
+            for record in &earlier {
+                source.record(record)?;
+            }
+        }
+        let head = source.snapshot("origin references", [trial.s0].into())?;
+        let mut receiver = Archive::memory()?;
+        let page = source.export_exchange_page(head.id()?, None, 1024)?;
+        assert!(
+            receiver
+                .import_pinned_exchange_page(head.id()?, &page)?
+                .complete
+        );
+        for peer in [&source, &receiver] {
+            let view = peer.head(head.id()?)?;
+            let result = peer.label(&view, receipt, "synthetic", None, None);
+            if exhausted {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "origin candidate budget exhausted"
+                );
+            } else {
+                let id = result?;
+                let labeled = peer.snapshot("label issued", [head.id()?].into())?;
+                assert_eq!(
+                    peer.read(&labeled, id, "read")?.one("origin-attestation")?,
+                    witness
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn only_the_current_evaluator_can_replay_reassess_or_label_receipts() -> Result<()> {
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;
@@ -349,11 +419,14 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
         if exposures == 0 {
             let id = result?;
             let issued = a.snapshot("decision", [head.id()?].into())?;
-            let outcome = a.read(&issued, id, "read")?;
+            let mut outcome = a.read(&issued, id, "read")?;
             assert!(outcome.field::<bool>("adopted")?);
             assert_eq!(outcome.one("rollback")?, parent);
-            // Previous writers used the public descriptor for the same decision.
-            let previous = a.document(&outcome, Id::blob(PUBLIC))?;
+            let public_decision = a.document(&outcome, Id::blob(PUBLIC))?;
+            outcome.fields.remove("rule");
+            let missing_rule = a.document(&outcome, Id::blob(PUBLIC))?;
+            outcome.fields.insert("rule".into(), json!("unknown"));
+            let unknown_rule = a.document(&outcome, Id::blob(PUBLIC))?;
             let published = a.snapshot("trial decisions", [issued.id()?].into())?;
             let mut receiver = Archive::memory()?;
             receiver.import(&a.export(&published, "read")?)?;
@@ -368,11 +441,18 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
                     Record::decode(&peer.resolve(&view, id, "read")?)?.access,
                     Id::blob(grant)
                 );
-                for decision in [id, previous] {
+                for decision in [id, public_decision] {
                     assert_eq!(
                         peer.resolve_head(view.id()?, decision, "train").is_ok(),
                         grant == PUBLIC
                     );
+                }
+                for decision in [missing_rule, unknown_rule] {
+                    assert!(peer.resolve_head(view.id()?, decision, "read").is_ok());
+                    let err = peer
+                        .resolve_head(view.id()?, decision, "train")
+                        .unwrap_err();
+                    assert_eq!(err.to_string(), "unsupported adoption rule");
                 }
             }
         } else {
@@ -454,11 +534,19 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
 #[derive(Clone, Copy)]
 enum OutcomeStorage {
     Raw,
-    JsonChunks,
+    JsonChunks {
+        raw_suffix: &'static [u8],
+        chunk_prefix: &'static [u8],
+        chunks_at_cutoff: bool,
+    },
     CsvChunks,
 }
 
-fn check_outcome_cutoff(early: bool, use_raw: bool, storage: OutcomeStorage) -> Result<()> {
+fn check_outcome_cutoff(
+    early: bool,
+    use_outcome_feature: bool,
+    storage: OutcomeStorage,
+) -> Result<()> {
     let archive = Archive::memory()?;
     let data = fixture::seed(&archive)?;
     let old = archive.head(data.s0)?;
@@ -468,21 +556,37 @@ fn check_outcome_cutoff(early: bool, use_raw: bool, storage: OutcomeStorage) -> 
     let existing_outcome = argument.roles("reading").next().unwrap();
     let mut outcome = archive.read(&old, existing_outcome, "read")?;
     let raw = serde_json::to_vec(&outcome.fields)?;
-    let exact_observation = archive.blob(&raw, Id::blob(PUBLIC))?;
+    let mut raw_bytes = raw.clone();
+    if let OutcomeStorage::JsonChunks { raw_suffix, .. } = storage {
+        raw_bytes.extend_from_slice(raw_suffix);
+    }
+    let raw_id = archive.blob(&raw_bytes, Id::blob(PUBLIC))?;
     let baseline = archive.blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?;
     let before = archive.head(data.feature_cutoff)?;
     let mut members = before.objects.clone();
     members.insert(baseline);
-    let recorded_payload = match storage {
-        OutcomeStorage::Raw => exact_observation,
-        OutcomeStorage::JsonChunks => {
-            let bytes = [raw.as_slice(), b"\n"].concat();
-            archive.capture(
+    let (exposed, recorded_payload) = match storage {
+        OutcomeStorage::Raw => (raw_id, raw_id),
+        OutcomeStorage::JsonChunks {
+            chunk_prefix,
+            chunks_at_cutoff,
+            ..
+        } => {
+            if !early {
+                members.insert(archive.blob(b"{\"unrelated\":true}\r\n", Id::blob(PUBLIC))?);
+            }
+            let bytes = [chunk_prefix, raw.as_slice()].concat();
+            let captured = archive.capture(
                 bytes.as_slice(),
                 "application/json",
-                raw.len(),
+                raw.len() / 2,
                 Id::blob(PUBLIC),
-            )?
+            )?;
+            if chunks_at_cutoff {
+                (captured, raw_id)
+            } else {
+                (raw_id, captured)
+            }
         }
         OutcomeStorage::CsvChunks => {
             let header = b"id,velocity\n";
@@ -502,11 +606,19 @@ fn check_outcome_cutoff(early: bool, use_raw: bool, storage: OutcomeStorage) -> 
                     .explain(&snapshot, &[captured], "read", 64, 8)
                     .visited,
             );
-            archive.capture(later.as_slice(), "text/csv", header.len(), Id::blob(PUBLIC))?
+            (
+                raw_id,
+                archive.capture(later.as_slice(), "text/csv", header.len(), Id::blob(PUBLIC))?,
+            )
         }
     };
     if early && !matches!(storage, OutcomeStorage::CsvChunks) {
-        members.insert(exact_observation);
+        let snapshot = archive.snapshot("earlier observation", Default::default())?;
+        members.extend(
+            archive
+                .explain(&snapshot, &[exposed], "read", 64, 8)
+                .visited,
+        );
     }
     let before = archive.seal_members(
         "synthetic prospective cutoff",
@@ -553,12 +665,16 @@ fn check_outcome_cutoff(early: bool, use_raw: bool, storage: OutcomeStorage) -> 
         independent_roles: Default::default(),
         binary: true,
         examples: vec![Example {
-            features: vec![if use_raw { exact_observation } else { baseline }],
+            features: vec![if use_outcome_feature {
+                exposed
+            } else {
+                baseline
+            }],
             label,
             partition: "test".into(),
         }],
     })?;
-    if early || use_raw {
+    if early || use_outcome_feature {
         assert!(result.included.is_empty());
         assert_eq!(
             result.withheld[&label],
@@ -578,13 +694,30 @@ fn check_outcome_cutoff(early: bool, use_raw: bool, storage: OutcomeStorage) -> 
 fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Result<()> {
     for storage in [
         OutcomeStorage::Raw,
-        OutcomeStorage::JsonChunks,
+        OutcomeStorage::JsonChunks {
+            raw_suffix: b"",
+            chunk_prefix: b"\n",
+            chunks_at_cutoff: false,
+        },
         OutcomeStorage::CsvChunks,
     ] {
         check_outcome_cutoff(false, false, storage)?;
         check_outcome_cutoff(false, true, storage)?;
         check_outcome_cutoff(true, true, storage)?;
         check_outcome_cutoff(true, false, storage)?;
+    }
+    for chunks_at_cutoff in [false, true] {
+        for (raw_suffix, chunk_prefix) in [(b"\r\n".as_slice(), b"".as_slice()), (b"\t ", b"\n")] {
+            check_outcome_cutoff(
+                true,
+                true,
+                OutcomeStorage::JsonChunks {
+                    raw_suffix,
+                    chunk_prefix,
+                    chunks_at_cutoff,
+                },
+            )?;
+        }
     }
     Ok(())
 }

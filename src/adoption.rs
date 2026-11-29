@@ -10,6 +10,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const PAIRED_COUNT: &str = "paired-count";
 
+/// Trial results must declare a supported rule and bind its observation before reuse.
+pub(crate) fn is_trial_result(decision: &Document) -> Result<bool> {
+    let rule = decision
+        .fields
+        .get("rule")
+        .and_then(serde_json::Value::as_str);
+    if !decision.fields.contains_key("adopted")
+        && decision.roles("assessment-evidence").next().is_none()
+        && rule != Some(PAIRED_COUNT)
+    {
+        return Ok(false);
+    }
+    ensure!(rule == Some(PAIRED_COUNT), "unsupported adoption rule");
+    decision.one("assessment-evidence")?;
+    Ok(true)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Adoption {

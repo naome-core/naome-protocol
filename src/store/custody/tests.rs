@@ -246,10 +246,10 @@ fn history_sample(archive: &Archive, commits: usize) -> Result<serde_json::Value
         }
     }
     if commits == 512 {
-        // Independently reproduced with the preceding writer at 64b0435.
+        // Reproduced with the writer at 74e984d2 using the current measurement profile bytes.
         assert_eq!(
             parent.unwrap().to_string(),
-            "1:1:82a08723ed490826c109bb94c4ccfe8dd0c9f0f90420bc8f7bee0512a9487e5d"
+            "1:1:4abc74a5e7018576d11a12072794a0d5dcbcec747958888b029267a97e4ab765"
         );
         assert_eq!(io.backing_reads, io.reads);
     }

@@ -547,7 +547,7 @@ impl Archive {
             previous_horizons: Default::default(),
             access: &access,
             cutoff_payloads: if request.forecast_plan.is_some() && !request.examples.is_empty() {
-                prospective::CutoffPayloads::load(self, &before)
+                prospective::CutoffPayloads::load(self, &before, &access)
             } else {
                 Default::default()
             },

@@ -166,8 +166,7 @@ impl AccessUse<'_> {
         }
     }
 
-    /// Older envelopes can carry a more permissive grant. Check their source
-    /// permissions before reuse, including after transfer to another archive.
+    /// A derivative's envelope cannot grant broader use than its evidence.
     pub(super) fn check_sources<'a>(
         &self,
         id: Id,
@@ -182,11 +181,7 @@ impl AccessUse<'_> {
             return Ok(());
         }
         let adoption = record.kind == Kind::Decision as u64
-            && Document::decode(&record)?
-                .fields
-                .get("rule")
-                .and_then(serde_json::Value::as_str)
-                == Some(crate::adoption::PAIRED_COUNT);
+            && crate::adoption::is_trial_result(&Document::decode(&record)?)?;
         if record.kind == Kind::Assessment as u64 || record.kind == Kind::Label as u64 || adoption {
             let sources = record.inputs().collect::<Vec<_>>();
             ensure!(

@@ -315,12 +315,28 @@ impl<'a> Tree<'a> {
         limit: usize,
         found: &mut Vec<Id>,
     ) -> Result<()> {
+        self.prefix_after(root, prefix, None, limit, found)
+    }
+
+    /// Scan a prefix in key order, resuming after an optional full key.
+    pub(in crate::store) fn prefix_after(
+        &mut self,
+        root: Id,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        found: &mut Vec<Id>,
+    ) -> Result<()> {
         match self.cached(root)?.as_ref() {
             Page::Leaf(rows) => {
-                for (k, id) in rows {
-                    if k.starts_with(prefix) && found.len() < limit {
-                        found.push(*id);
+                let start = rows.partition_point(|(k, _)| {
+                    k.as_str() < prefix || after.is_some_and(|key| k.as_str() <= key)
+                });
+                for (k, id) in &rows[start..] {
+                    if !k.starts_with(prefix) || found.len() >= limit {
+                        break;
                     }
+                    found.push(*id);
                 }
             }
             Page::Branch(rows) => {
@@ -330,8 +346,11 @@ impl<'a> Tree<'a> {
                     {
                         break;
                     }
-                    if rows.get(i + 1).is_none_or(|(end, _)| end.as_str() > prefix) {
-                        self.prefix(*id, prefix, limit, found)?;
+                    if rows
+                        .get(i + 1)
+                        .is_none_or(|(end, _)| end.as_str() > after.unwrap_or(prefix))
+                    {
+                        self.prefix_after(*id, prefix, after, limit, found)?;
                     }
                 }
             }

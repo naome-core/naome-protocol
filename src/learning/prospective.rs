@@ -6,22 +6,55 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// Index complete payloads by their advertised digest. A matching descriptor must still
 /// materialize successfully before it counts as a verified equivalent at the cutoff.
 #[derive(Default)]
-pub(super) struct CutoffPayloads(BTreeMap<String, Vec<Id>>);
+pub(super) struct CutoffPayloads {
+    descriptors: BTreeMap<String, Vec<Id>>,
+    padded_json_blobs: OnceCell<BTreeSet<Id>>,
+    json_descriptors: Vec<Id>,
+    json_values: OnceCell<BTreeSet<Id>>,
+}
+
+fn json_value_id(bytes: &[u8]) -> Option<Id> {
+    serde_json::from_slice::<serde::de::IgnoredAny>(bytes).ok()?;
+    Some(Id::blob(bytes.trim_ascii()))
+}
+
+// Either grant can establish prior exposure. This lookup only disqualifies examples.
+fn visible_at_cutoff(
+    store: &Archive,
+    before: &Snapshot,
+    id: Id,
+    access: &TrainingAccess<'_>,
+) -> Result<Vec<u8>> {
+    store
+        .resolve(before, id, "read")
+        .or_else(|_| store.resolve_for_training(before, id, access))
+}
 
 impl CutoffPayloads {
-    pub(super) fn load(store: &Archive, before: &Snapshot) -> Self {
+    pub(super) fn load(store: &Archive, before: &Snapshot, access: &TrainingAccess<'_>) -> Self {
         let mut index = Self::default();
         for id in before.records() {
-            if let Ok(doc) = store.read(before, id, "read")
+            if let Ok(doc) =
+                store.read_with(id, |key| visible_at_cutoff(store, before, key, access))
                 && doc.is_chunk_descriptor()
                 && let Ok(digest) = doc.field::<String>("sha256")
             {
-                index.0.entry(digest).or_default().push(id);
+                index.descriptors.entry(digest).or_default().push(id);
+                if doc.subject == "application/json"
+                    && doc
+                        .field::<u64>("length")
+                        .is_ok_and(|n| n <= MAX_BYTES as u64)
+                {
+                    index.json_descriptors.push(id);
+                }
             }
         }
         index
@@ -34,7 +67,7 @@ impl CutoffPayloads {
         access: &TrainingAccess<'_>,
         digest: &str,
     ) -> Result<()> {
-        let Some(candidates) = self.0.get(digest) else {
+        let Some(candidates) = self.descriptors.get(digest) else {
             return Ok(());
         };
         for &id in candidates {
@@ -48,6 +81,59 @@ impl CutoffPayloads {
             }
         }
         anyhow::bail!("equivalent outcome payload unavailable at the feature cutoff")
+    }
+
+    /// Compact JSON already has its blob ID in the inventory. Only padded
+    /// representations need an additional lookup key for this cutoff.
+    fn padded_json_blobs(
+        &self,
+        store: &Archive,
+        before: &Snapshot,
+        access: &TrainingAccess<'_>,
+    ) -> &BTreeSet<Id> {
+        self.padded_json_blobs.get_or_init(|| {
+            before
+                .objects
+                .iter()
+                .filter(|id| !id.is_record())
+                .filter_map(|&id| {
+                    let bytes = visible_at_cutoff(store, before, id, access).ok()?;
+                    if bytes.trim_ascii().len() == bytes.len() {
+                        return None;
+                    }
+                    json_value_id(&bytes)
+                })
+                .collect()
+        })
+    }
+
+    fn check_json_descriptors(
+        &self,
+        store: &Archive,
+        before: &Snapshot,
+        access: &TrainingAccess<'_>,
+        value: Id,
+    ) -> Result<()> {
+        let values = self.json_values.get_or_init(|| {
+            self.json_descriptors
+                .iter()
+                .filter_map(|&id| {
+                    let mut bytes = Vec::new();
+                    let resolve = |key| visible_at_cutoff(store, before, key, access);
+                    store
+                        .read_with(id, resolve)
+                        .ok()?
+                        .materialize(MAX_BYTES as u64, &mut bytes, resolve)
+                        .ok()?;
+                    json_value_id(&bytes)
+                })
+                .collect()
+        });
+        ensure!(
+            !values.contains(&value),
+            "outcome evidence visible at the feature cutoff"
+        );
+        Ok(())
     }
 
     fn check_descriptor(
@@ -68,17 +154,17 @@ impl CutoffPayloads {
                 !before.objects.contains(&Id::blob(&bytes)),
                 "outcome evidence visible at the feature cutoff"
             );
-            if descriptor.subject == "application/json" {
-                // Surrounding JSON whitespace does not conceal an otherwise identical value.
-                let inner = bytes.trim_ascii();
-                if inner.len() < bytes.len()
-                    && serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok()
-                {
-                    ensure!(
-                        !before.objects.contains(&Id::blob(inner)),
-                        "outcome evidence visible at the feature cutoff"
-                    );
-                }
+            if descriptor.subject == "application/json"
+                && let Some(inner) = json_value_id(&bytes)
+            {
+                ensure!(
+                    !before.objects.contains(&inner)
+                        && !self
+                            .padded_json_blobs(store, before, access)
+                            .contains(&inner),
+                    "outcome evidence visible at the feature cutoff"
+                );
+                self.check_json_descriptors(store, before, access, inner)?;
             }
         } else {
             descriptor.materialize(length, std::io::sink(), resolve)?;
@@ -164,7 +250,7 @@ pub(super) fn witnesses(
                 } else {
                     outcomes.extend(evidence.outcome_inputs());
                 }
-            } else if !cutoff_payloads.0.is_empty() {
+            } else if !cutoff_payloads.descriptors.is_empty() {
                 let bytes = store.resolve_for_training(historical, outcome, access)?;
                 cutoff_payloads.check_digest(
                     store,
@@ -172,6 +258,11 @@ pub(super) fn witnesses(
                     access,
                     &hex::encode(Sha256::digest(&bytes)),
                 )?;
+                if !cutoff_payloads.json_descriptors.is_empty()
+                    && let Some(value) = json_value_id(&bytes)
+                {
+                    cutoff_payloads.check_json_descriptors(store, before, access, value)?;
+                }
             }
         }
         witnesses.insert(signature);

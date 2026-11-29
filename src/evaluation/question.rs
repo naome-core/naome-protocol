@@ -183,7 +183,7 @@ impl QuestionWalk<'_> {
                 candidates_left,
             } => {
                 let mut candidates =
-                    index.candidates(&mut self.inventory, target, *candidates_left + 1)?;
+                    index.candidates(&self.inventory, target, *candidates_left + 1)?;
                 if candidates.len() > *candidates_left {
                     self.limited = true;
                     candidates.pop();

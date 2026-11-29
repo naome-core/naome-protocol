@@ -105,7 +105,7 @@ pub(super) fn attestations(
     budget: &mut InventoryReadBudget,
     mut steps: usize,
 ) -> Result<BTreeSet<Id>> {
-    let mut view = InventoryReader::materialized(store, head);
+    let view = InventoryReader::materialized(store, head);
     let mut read = |id| {
         steps = steps
             .checked_sub(1)
@@ -119,30 +119,17 @@ pub(super) fn attestations(
         .context("no admitted data-origin keys")?;
     let mut remaining = declared_arguments(read, receipt, origin)?;
 
-    let indexed = if let Some(index) = store
+    let index = store
         .backlink_index(head.id()?)?
-        .filter(|index| index.complete)
-    {
-        let mut candidates = BTreeSet::new();
-        let mut left = steps;
-        for &target in &remaining {
-            let found = index.candidates(&mut view, target, left + 1)?;
-            left = left
-                .checked_sub(found.len())
-                .context("origin candidate budget exhausted")?;
-            candidates.extend(found);
-        }
-        Some(candidates)
-    } else {
-        None
-    };
-    let candidates: Box<dyn Iterator<Item = Id>> = match indexed {
-        Some(ids) => Box::new(ids.into_iter()),
-        None => Box::new(head.records()),
+        .filter(|index| index.complete);
+    let candidates: Box<dyn Iterator<Item = Result<Id>>> = match &index {
+        Some(index) => Box::new(index.ordered_candidates(&view, &remaining)),
+        None => Box::new(head.records().map(Ok)),
     };
     let mut witnesses = BTreeSet::new();
     for (position, id) in candidates.enumerate() {
         ensure!(position < steps, "origin candidate budget exhausted");
+        let id = id?;
         let document = match view.read_bounded(id, budget) {
             Ok(doc) => doc,
             Err(error) if error.is::<InventoryBudgetExceeded>() => return Err(error),
