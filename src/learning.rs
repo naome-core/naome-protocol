@@ -552,35 +552,47 @@ impl Archive {
                 Default::default()
             },
         };
-        let mut partitions: BTreeMap<(String, Id), String> = BTreeMap::new();
+        // Only eligible rows establish partition assignments. Decide conflicts across
+        // the whole request before admitting any member of a shared group.
+        let mut partitions = BTreeMap::new();
+        let mut conflicts = BTreeSet::new();
+        let mut validated = Vec::with_capacity(request.examples.len());
+        for ex in &request.examples {
+            let row = review.validate(ex);
+            if let Ok(example) = &row {
+                for group in &example.groups {
+                    let assigned = partitions
+                        .entry(group.clone())
+                        .or_insert(ex.partition.as_str());
+                    if *assigned != ex.partition {
+                        conflicts.insert(group.clone());
+                    }
+                }
+            }
+            validated.push(row);
+        }
         let mut included = vec![];
         let mut withheld = BTreeMap::new();
         let mut rows = Vec::with_capacity(request.examples.len());
         let mut links = vec![link("policy", request.policy)];
         let mut release_signatures = BTreeSet::new();
         let mut exact_rows = BTreeSet::new();
-        for ex in &request.examples {
-            let row = review.validate(ex).and_then(|example| {
+        for (ex, row) in request.examples.iter().zip(validated) {
+            let row = row.and_then(|example| {
                 ensure!(
-                    example
-                        .groups
-                        .iter()
-                        .all(|x| partitions.get(x).is_none_or(|p| p == &ex.partition)),
+                    example.groups.is_disjoint(&conflicts),
                     "shared ancestor crosses declared partitions"
                 );
-                let row_key = (ex.label, ex.features.clone());
+                let row_key = (ex.label, &ex.features);
                 ensure!(exact_rows.insert(row_key), "duplicate training example");
                 Ok(example)
             });
             let rejection = match row {
                 Ok(ValidatedExample {
-                    groups: axes,
                     release_attestations: witnesses,
+                    ..
                 }) => {
                     release_signatures.extend(witnesses);
-                    for a in axes {
-                        partitions.insert(a, ex.partition.clone());
-                    }
                     included.push(ex.label);
                     let mut l = link("label", ex.label);
                     l.qualifier = format!("{}:{}", included.len(), ex.partition);

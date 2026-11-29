@@ -44,6 +44,19 @@ impl<'a> MeasurementUse<'a> {
         }
     }
 
+    pub(super) fn from_claim(claim: &'a Document) -> Self {
+        match claim
+            .fields
+            .get("predicate")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("above" | "within" | "score-above" | "score-within" | "raw-change-above") => {
+                Self::from_reading(claim)
+            }
+            _ => Self::default(),
+        }
+    }
+
     pub(crate) fn for_argument(
         argument: &Document,
         lookup: impl FnOnce(Id) -> Option<&'a Document>,
@@ -51,6 +64,15 @@ impl<'a> MeasurementUse<'a> {
         let role = match argument.fields.get("method")?.as_str()? {
             "recorded-difference" | "simultaneous-bounds" => "reading",
             "certified-hull" => "projection",
+            // Forwarding binds the same claim. A restriction on the original
+            // reading alone does not establish the scope of a new use.
+            "delegated" => {
+                return argument
+                    .one("claim")
+                    .ok()
+                    .and_then(lookup)
+                    .map(Self::from_claim);
+            }
             _ => return None,
         };
         Some(
@@ -116,15 +138,6 @@ impl<'a> Notice<'a> {
         premises: &'a BTreeSet<Id>,
     ) -> impl Iterator<Item = Id> + 'a {
         self.targets().filter(move |&id| premises.contains(&id))
-    }
-
-    // Delegated receipts also depend on links in later notices outside the
-    // direct target role, such as a calibration link.
-    pub(super) fn refers_to(self, premises: &BTreeSet<Id>) -> bool {
-        self.0
-            .inputs
-            .iter()
-            .any(|link| premises.contains(&link.target))
     }
 
     pub(crate) fn withdrawal(

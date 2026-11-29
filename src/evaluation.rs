@@ -45,7 +45,7 @@ use crate::{
     store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -486,14 +486,14 @@ impl<'db> EvaluationContext<'_, 'db> {
                     lineage.frontier.is_empty(),
                     "delegated dependencies are incomplete"
                 );
-                for (notice_id, n) in &self.inventory.documents {
-                    if n.kind == Kind::Notice
-                        && !(self.scoped_corrections && DependencyCorrection::is_correction(n))
-                        && !original_view.objects.contains(notice_id)
-                        && Notice(n).refers_to(&lineage.visited)
-                    {
-                        bail!("delegated receipt requires reassessment after a later notice");
-                    }
+                if self.new_calibration_corrections(
+                    c,
+                    original,
+                    &original_view,
+                    &lineage.visited,
+                    out,
+                )? {
+                    return Ok(vec![]);
                 }
                 if self.scoped_corrections
                     && self.linked_calibration_requires_reassessment(
@@ -551,6 +551,55 @@ impl<'db> EvaluationContext<'_, 'db> {
                 proof,
             ),
         }
+    }
+
+    /// Withdrawals and challenges use the target role in `challenged`.
+    /// A local bias correction names the calibration and requires laboratory authority.
+    fn new_calibration_corrections(
+        &self,
+        claim: &Document,
+        receipt: Id,
+        original: &Snapshot,
+        lineage: &BTreeSet<Id>,
+        out: &mut Receipt,
+    ) -> Result<bool> {
+        let keys: BTreeMap<String, BTreeSet<String>> = self.policy.field("keys")?;
+        let Some(trusted) = keys.get("calibration") else {
+            return Ok(false);
+        };
+        let evidence = self.evidence_view();
+        let measurement = MeasurementUse::from_claim(claim);
+        let mut pending = false;
+        for &id in &self.inventory.notices {
+            let doc = &self.inventory.documents[&id];
+            let notice = Notice(doc);
+            if !notice.in_scope(&claim.scope)
+                || (self.scoped_corrections && DependencyCorrection::is_correction(doc))
+                || !doc.roles("calibration").any(|cal| lineage.contains(&cal))
+            {
+                continue;
+            }
+            let mut signatures = evidence.signatures(id, &doc.scope, "calibration", trusted);
+            let Some(signature) = signatures.next() else {
+                continue;
+            };
+            if original.objects.contains(&id)
+                && std::iter::once(signature)
+                    .chain(signatures)
+                    .any(|sig| original.objects.contains(&sig))
+            {
+                continue;
+            }
+            if notice.calibration_applies(&claim.scope, measurement)? {
+                out.unknown(
+                    "delegated calibration applicability",
+                    "delegated receipt requires reassessment after a calibration correction",
+                    &[receipt, id, signature],
+                );
+                pending = true;
+            }
+        }
+        Ok(pending)
     }
 
     fn linked_calibration_requires_reassessment(

@@ -197,7 +197,12 @@ impl Archive {
                     model.kind == Kind::Model,
                     "invalid model ancestry at precommitment"
                 );
-                for manifest in model.roles("training") {
+                let mut manifests = model.roles("training").peekable();
+                ensure!(
+                    manifests.peek().is_some(),
+                    "missing training manifest in model ancestry at precommitment"
+                );
+                for manifest in manifests {
                     ensure!(
                         self.read(sealed, manifest, "read")?.kind == Kind::Manifest,
                         "invalid training manifest in model ancestry"

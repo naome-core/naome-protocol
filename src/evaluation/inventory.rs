@@ -416,13 +416,24 @@ impl EvidenceView<'_, '_> {
         role: &str,
         trusted: &BTreeSet<String>,
     ) -> Option<Id> {
-        self.horizon.resolve(id).ok()?;
+        self.signatures(id, scope, role, trusted).next()
+    }
+
+    pub(super) fn signatures<'a>(
+        &'a self,
+        id: Id,
+        scope: &'a str,
+        role: &'a str,
+        trusted: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = Id> + 'a {
+        let readable = self.horizon.resolve(id).is_ok();
         self.inventory
             .attestations(id)
-            .find_map(|(signature, record)| {
-                verify_attestation(record, id, scope, role, RESEARCH_POLICY, trusted)
-                    .ok()
-                    .map(|()| signature)
+            .filter_map(move |(signature, record)| {
+                (readable
+                    && verify_attestation(record, id, scope, role, RESEARCH_POLICY, trusted)
+                        .is_ok())
+                .then_some(signature)
             })
     }
 }

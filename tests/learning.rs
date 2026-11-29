@@ -46,8 +46,14 @@ fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
         binary: true,
     };
     let m = a.training_manifest(&req)?;
-    assert_eq!(m.included, vec![i.labels[0]]);
-    assert_eq!(m.withheld.len(), 2);
+    assert!(m.included.is_empty());
+    assert_eq!(m.withheld.len(), 3);
+    for label in &i.labels[..2] {
+        assert_eq!(
+            m.withheld[label],
+            "shared ancestor crosses declared partitions"
+        );
+    }
     let mut d = a.read(&s, i.labels[0], "read")?;
     d.fields.insert("value".into(), json!("fail"));
     let wrong = a.document(&d, Id::blob(PUBLIC))?;
@@ -72,6 +78,79 @@ fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
     };
     assert!(a.training_manifest(&req)?.included.is_empty());
     assert!(a.export(&a.head(head)?, "train")?.omitted.contains(&sealed));
+    Ok(())
+}
+
+#[test]
+fn cross_partition_exclusions_are_symmetric_and_ignore_ineligible_rows() -> Result<()> {
+    let db = Archive::memory()?;
+    let case = fixture::seed(&db)?;
+    let feature = |group| {
+        put(
+            &db,
+            Kind::Occurrence,
+            "study",
+            "cohort assignment",
+            json!({}),
+            vec![link("cohort", group)],
+        )
+    };
+    let shared = feature(case.calibration)?;
+    let independent = feature(case.control)?;
+    let head = db
+        .snapshot("recorded cohort assignments", [case.published].into())?
+        .id()?;
+    let row = |index: usize, feature, partition: &str| Example {
+        features: vec![feature],
+        label: case.labels[index],
+        partition: partition.into(),
+    };
+    for (left, right) in [("train", "test"), ("test", "train"), ("B", "A")] {
+        let candidates = [
+            row(0, shared, left),
+            row(1, shared, right),
+            row(2, independent, right),
+            Example {
+                features: vec![independent],
+                label: case.control,
+                partition: left.into(),
+            },
+        ];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
+            let request = TrainingRequest {
+                examples: order.map(|i| candidates[i].clone()).into(),
+                label_head: head,
+                feature_cutoff: head,
+                policy: case.policy,
+                forecast_plan: None,
+                project: None,
+                standing: Default::default(),
+                independent_roles: ["cohort".into()].into(),
+                binary: true,
+            };
+            let split = db.training_manifest(&request)?;
+            assert_eq!(split.included, [case.labels[2]]);
+            assert_eq!(split.rows.len(), order.len());
+            for (row, index) in split.rows.iter().zip(order) {
+                assert_eq!(row.label, candidates[index].label);
+                assert_eq!(
+                    row.rejection.as_deref(),
+                    match index {
+                        0 | 1 => Some("shared ancestor crosses declared partitions"),
+                        2 => None,
+                        _ => Some("expected label"),
+                    }
+                );
+            }
+            let snapshot = db.snapshot("extracted", [head].into())?;
+            let manifest = db.read(&snapshot, split.manifest, "read")?;
+            assert_eq!(
+                manifest.roles("label").collect::<Vec<_>>(),
+                [case.labels[2]]
+            );
+            assert_eq!(manifest.field::<usize>("withheld_count")?, 3);
+        }
+    }
     Ok(())
 }
 
@@ -361,7 +440,11 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
         vec![link("task", task)],
     )?;
     let training = put(Kind::Manifest, json!({"distribution":"other data"}), vec![])?;
-    let parent = put(Kind::Model, json!({"controller":"parent owner"}), vec![])?;
+    let parent = put(
+        Kind::Model,
+        json!({"controller":"parent owner"}),
+        vec![link("training", training)],
+    )?;
     let candidate = put(
         Kind::Model,
         json!({"controller":"candidate owner"}),
@@ -495,8 +578,15 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         binary: true,
     };
     let split = a.training_manifest(&req)?;
-    assert_eq!(split.included, vec![i.labels[2]]);
+    assert!(split.included.is_empty());
     assert!(split.withheld[&i.labels[2]].contains("crosses declared partitions"));
+    req.examples[1].partition = "train".into();
+    let repeated = a.training_manifest(&req)?;
+    assert_eq!(repeated.included, [i.labels[2]]);
+    assert_eq!(
+        repeated.rows[1].rejection.as_deref(),
+        Some("duplicate training example")
+    );
 
     let mut incorrect = a.read(&original, i.labels[2], "read")?;
     incorrect.fields.insert("origin".into(), json!("observed"));
@@ -1459,7 +1549,12 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
         json!({"question":"reading"}),
         vec![link("observation", observed)],
     )?;
-    let parent = put(Kind::Model, json!({"controller":"parent"}), vec![])?;
+    let empty = put(Kind::Manifest, json!({}), vec![])?;
+    let model = |links| put(Kind::Model, json!({"controller":"parent"}), links);
+    let parent = model(vec![link("training", empty)])?;
+    let undocumented = model(vec![])?;
+    let missing_ancestor = model(vec![link("training", empty), link("parent", undocumented)])?;
+    let clean_ancestor = model(vec![link("training", empty), link("parent", parent)])?;
     let protected = put(Kind::Manifest, json!({}), vec![link("task", task)])?;
     let keys = [hex::encode(
         fixture::fixture_key(21).verifying_key().to_bytes(),
@@ -1474,9 +1569,22 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
     let inherited = put(
         Kind::Model,
         json!({"controller":"second lab"}),
-        vec![link("parent", ancestor)],
+        vec![link("parent", ancestor), link("training", empty)],
     )?;
     for (parent, role, used, rejection) in [
+        (
+            undocumented,
+            "sample",
+            other,
+            Some("missing training manifest in model ancestry"),
+        ),
+        (
+            missing_ancestor,
+            "sample",
+            other,
+            Some("missing training manifest in model ancestry"),
+        ),
+        (clean_ancestor, "sample", other, None),
         (
             inherited,
             "sample",

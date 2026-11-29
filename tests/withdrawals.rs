@@ -744,3 +744,158 @@ fn signed_withdrawal(archive: &Archive, target: Id, mut fields: serde_json::Valu
     fixture::sign(archive, id, SCOPE, "notice", 9)?;
     Ok(id)
 }
+
+#[test]
+fn forwarding_honours_the_recipients_notice_authority_scope_and_target() -> Result<()> {
+    let db = Archive::memory()?;
+    let case = fixture::seed(&db)?;
+    let direct = threshold_query(&db, &case)?;
+    let measured = db.snapshot("measurement", Default::default())?;
+    let plan = db
+        .read(&measured, direct.arguments[0], "read")?
+        .one("plan")?;
+    let (receipt, _) = db.assess_and_deposit(measured.id()?, &direct)?;
+    fixture::sign(&db, receipt, SCOPE, "assessor", 4)?;
+    let wrapper = put(
+        &db,
+        Kind::Argument,
+        SUBJECT,
+        SCOPE,
+        json!({"method":"delegated"}),
+        vec![link("claim", direct.target), link("receipt", receipt)],
+    )?;
+    let delegated = Query {
+        arguments: vec![wrapper],
+        ..direct.clone()
+    };
+    let before = db.snapshot("signed assessment", [measured.id()?].into())?;
+    let (prior, _) = db.assess_and_deposit(before.id()?, &delegated)?;
+    for (scope, role, signer, applies) in [
+        ("another study", "target", 9, false),
+        (SCOPE, "evidence", 9, false),
+        (SCOPE, "target", 8, false),
+        (SCOPE, "target", 9, true),
+    ] {
+        let notice = put(
+            &db,
+            Kind::Notice,
+            SUBJECT,
+            scope,
+            json!({"action":"withdraw","reason":"withdraw the named plan for this study"}),
+            vec![link(role, plan)],
+        )?;
+        fixture::sign(&db, notice, scope, "notice", signer)?;
+        let head = db.snapshot("notice received", [before.id()?].into())?;
+        for q in [&direct, &delegated] {
+            let r = assess(&db, &head, q)?;
+            assert_eq!(r.applicable_notices.contains(&notice), applies);
+            assert_eq!(
+                r.result,
+                Some(if applies {
+                    Standing::Unresolved
+                } else {
+                    Standing::Supported
+                }),
+                "{scope} {role} {signer}"
+            );
+        }
+    }
+    assert!(db.replay_local_assessment(prior)?.matches);
+    Ok(())
+}
+
+#[test]
+fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority() -> Result<()> {
+    let db = Archive::memory()?;
+    let case = fixture::seed(&db)?;
+    let base = threshold_query(&db, &case)?;
+    let source = db.head(case.s0)?;
+    let mut claim = db.read(&source, base.target, "read")?;
+    claim.fields.insert("mode".into(), json!("axial"));
+    claim.fields.insert("event".into(), json!(1));
+    let target = db.document(&claim, Id::blob(PUBLIC))?;
+    let mut physical = db.read(&source, base.arguments[0], "read")?;
+    physical
+        .inputs
+        .iter_mut()
+        .find(|edge| edge.role == "claim")
+        .unwrap()
+        .target = target;
+    let plan = physical.one("plan")?;
+    let direct = Query {
+        target,
+        arguments: vec![db.document(&physical, Id::blob(PUBLIC))?],
+        ..base
+    };
+
+    let report = put(
+        &db,
+        Kind::Occurrence,
+        SUBJECT,
+        SCOPE,
+        json!({"bias":80}),
+        vec![],
+    )?;
+    let correction = put(
+        &db,
+        Kind::Notice,
+        SUBJECT,
+        SCOPE,
+        json!({"bias":80,"mode":"axial","interval":[1,1]}),
+        vec![
+            link("calibration", case.calibration),
+            link("evidence", report),
+        ],
+    )?;
+    let forward = |head| -> Result<(Query, Standing)> {
+        let (id, assessed) = db.assess_and_deposit(head, &direct)?;
+        fixture::sign(&db, id, SCOPE, "assessor", 4)?;
+        let argument = put(
+            &db,
+            Kind::Argument,
+            SUBJECT,
+            SCOPE,
+            json!({"method":"delegated"}),
+            vec![link("claim", target), link("receipt", id)],
+        )?;
+        Ok((
+            Query {
+                arguments: vec![argument],
+                ..direct.clone()
+            },
+            assessed.result.unwrap(),
+        ))
+    };
+    let unsigned = db.snapshot_id("unconfirmed calibration", [case.s0].into())?;
+    let (old, initial) = forward(unsigned)?;
+    assert_eq!(initial, Standing::Supported);
+    for restrictions in [json!({"mode":"radial"}), json!({"interval":[2,3]})] {
+        let notice = signed_withdrawal(&db, plan, restrictions)?;
+        let head = db.snapshot("restricted withdrawal", [unsigned].into())?;
+        for mut q in [direct.clone(), old.clone()] {
+            q.required_notices = vec![notice];
+            let r = assess(&db, &head, &q)?;
+            assert!(r.horizon_complete && r.applicable_notices.is_empty());
+            assert_eq!(r.result, Some(Standing::Supported));
+        }
+    }
+    fixture::sign(&db, correction, SCOPE, "calibration", 1)?;
+    let corrected = db.snapshot("admitted correction", [unsigned].into())?;
+    let stale = assess(&db, &corrected, &old)?;
+    assert_eq!(stale.result, Some(Standing::Unresolved));
+    assert!(
+        stale
+            .checks
+            .iter()
+            .any(|c| c.status == Status::Unknown && c.inputs.contains(&correction))
+    );
+    let (updated, revised) = forward(corrected.id()?)?;
+    assert_eq!(revised, Standing::Refuted);
+    fixture::sign(&db, correction, SCOPE, "calibration", 2)?;
+    let confirmed = db.snapshot("second laboratory confirmation", [corrected.id()?].into())?;
+    assert_eq!(
+        assess(&db, &confirmed, &updated)?.result,
+        Some(Standing::Refuted)
+    );
+    Ok(())
+}

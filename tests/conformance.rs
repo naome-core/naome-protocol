@@ -257,6 +257,61 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
 }
 
 #[test]
+fn stability_evidence_matches_the_measured_event_and_mode() -> Result<()> {
+    let db = Archive::memory()?;
+    let case = fixture::seed(&db)?;
+    let source = db.head(case.s0)?;
+    let query = &case.queries[2];
+    let argument = db.read(&source, query.arguments[0], "read")?;
+    let original = db.read(&source, argument.one("stability")?, "read")?;
+    for (fields, warranted) in [
+        (json!({"stable":true}), true),
+        (json!({"stable":true,"event":1,"mode":"axial"}), true),
+        (json!({"stable":true,"event":1,"mode":"radial"}), false),
+        (json!({"stable":true,"event":2,"mode":"axial"}), false),
+        (json!({"stable":true,"event":"1"}), false),
+        (json!({"stable":true,"mode":null}), false),
+        (json!({"stable":false,"event":1,"mode":"axial"}), false),
+    ] {
+        let mut stability = original.clone();
+        stability.fields = serde_json::from_value(fields.clone())?;
+        let record = db.document(&stability, Id::blob(PUBLIC))?;
+        let mut measured = argument.clone();
+        measured
+            .inputs
+            .iter_mut()
+            .find(|edge| edge.role == "stability")
+            .unwrap()
+            .target = record;
+        let q = Query {
+            arguments: vec![db.document(&measured, Id::blob(PUBLIC))?],
+            ..query.clone()
+        };
+        let head = db.snapshot("stability observation", [case.s0].into())?;
+        let (id, r) = db.assess_and_deposit(head.id()?, &q)?;
+        let issued = db.snapshot("assessed observation", [head.id()?].into())?;
+        let mut peer = Archive::memory()?;
+        peer.import(&db.export(&issued, "read")?)?;
+        assert!(
+            peer.replay_assessment(&peer.head(issued.id()?)?, id)?
+                .matches
+        );
+        let expected = if warranted {
+            Standing::Supported
+        } else {
+            Standing::Unresolved
+        };
+        assert_eq!(r.result, Some(expected), "{fields}");
+        if warranted {
+            assert_eq!(r.branches[0]["joint"], json!([230, 280]));
+        } else {
+            assert!(r.branches.is_empty(), "{fields}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Result<()> {
     let source = Archive::memory()?;
     let trial = fixture::seed(&source)?;
