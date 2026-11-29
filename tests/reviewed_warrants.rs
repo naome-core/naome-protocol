@@ -673,6 +673,125 @@ fn check_interpretations_after_exchange(
 }
 
 #[test]
+fn reassessment_closes_only_the_resolved_review_condition_in_current_and_historical_receipts()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Archive::open(root.path().join("trial.sqlite"))?;
+    let public = Id::blob(PUBLIC);
+    let ledger = db.blob(b"register entry", public)?;
+    let first = db.blob(b"calendar A", public)?;
+    let second = db.blob(b"calendar B", public)?;
+    let profile = put(
+        &db,
+        Kind::Profile,
+        "date conventions",
+        "reviewed-alternatives",
+        json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":{"dating":"Verify the opening date."}}),
+        vec![alternative(first, "pro"), alternative(second, "pro")],
+    )?;
+    let policy = policy(&db, &[profile], ledger)?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let unsigned = |condition| -> Result<Id> {
+        let mut doc = review(
+            claim,
+            profile,
+            ledger,
+            "entry",
+            "A date is present.",
+            "The calendar matches.",
+        )?;
+        doc.inputs.push(link("condition", condition));
+        db.document(&doc, public)
+    };
+    let (first_review, second_review) = (unsigned(first)?, unsigned(second)?);
+    let arg = argument(&db, claim, profile, &[first_review, second_review])?;
+    let original = db.snapshot_id("unsigned readings", Default::default())?;
+    let assessed = assess_cli(root.path(), original, &query(claim, policy, &[arg])?, false)?;
+    let current: Id = serde_json::from_value(assessed["id"].clone())?;
+    let open = assessed["receipt"]["open_tasks"].as_array().unwrap();
+    let reviews: Vec<_> = open
+        .iter()
+        .filter(|task| task["key"]["criterion"] == "dating")
+        .collect();
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[0]["message"], reviews[1]["message"]);
+    assert_ne!(
+        reviews[0]["key"]["condition"],
+        reviews[1]["key"]["condition"]
+    );
+    let view = db.snapshot("written assessment", [original].into())?;
+    let mut previous = db.read(&view, current, "read")?;
+    previous
+        .fields
+        .get_mut("original_transcript")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("open_tasks");
+    let legacy = db.document(&previous, public)?;
+    assert_eq!(
+        naome_protocol::evaluation::deposit_receipt(
+            &db,
+            &db.head(original)?,
+            &query(claim, policy, &[arg])?,
+            &previous.field("original_transcript")?,
+        )?,
+        legacy,
+    );
+    sign(&db, first_review, SCOPE, "archivist", 10)?;
+    let after = db
+        .snapshot_id("first signature", [view.id()?].into())?
+        .to_string();
+    for id in [current, legacy] {
+        assert_eq!(
+            cli(
+                root.path(),
+                &[
+                    "replay",
+                    &id.to_string(),
+                    "--head",
+                    &after,
+                    "--require-match"
+                ]
+            )?["matches"],
+            true
+        );
+        let updated = cli(
+            root.path(),
+            &["reassess", &id.to_string(), "--head", &after],
+        )?;
+        let cleared = updated["cleared_open_tasks"].as_array().unwrap();
+        assert!(
+            cleared
+                .iter()
+                .any(|task| task["key"]["condition"] == json!(first))
+        );
+        assert!(
+            cleared
+                .iter()
+                .all(|task| task["key"]["condition"] != json!(second))
+        );
+        let remaining = updated["receipt"]["open_tasks"].as_array().unwrap();
+        assert!(
+            remaining
+                .iter()
+                .any(|task| task["key"]["condition"] == json!(second))
+        );
+        assert!(
+            remaining
+                .iter()
+                .all(|task| task["key"]["condition"] != json!(first))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<()> {
     use Standing::{Contested, Refuted, Supported, Unresolved};
     let db = Archive::memory()?;

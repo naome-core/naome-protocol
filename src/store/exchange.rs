@@ -16,6 +16,7 @@ use std::{
 
 mod member;
 mod page;
+mod staging;
 pub use page::{ExchangeImportStatus, ExchangePage, ExchangeProgress};
 mod stream;
 pub use member::MemberProof;
@@ -71,6 +72,7 @@ struct WireBundle {
 impl TryFrom<WireBundle> for Bundle {
     type Error = anyhow::Error;
     fn try_from(input: WireBundle) -> Result<Self> {
+        input.snapshot.verify(input.head)?;
         let mut snapshot = Snapshot::header(input.snapshot);
         snapshot.hydrate(&input.pages)?;
         let packet_ids: BTreeSet<_> = input.packets.iter().map(|p| p.id).collect();

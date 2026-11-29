@@ -1,5 +1,8 @@
 use crate::{
-    evaluation::{Query, ReadInventory, Receipt, Status, assess_with_inventory},
+    evaluation::{
+        OpenTaskKey, Query, ReadInventory, Receipt, Standing, Status, WarrantBasis,
+        assess_with_inventory,
+    },
     store::{Archive, Bundle, Snapshot},
     wire::Id,
 };
@@ -101,7 +104,8 @@ pub(crate) struct AdjudicatedCase<'a> {
     pub query: &'a Query,
     pub verdict: &'a str,
     pub checks: Vec<RequiredCheck>,
-    pub obligations: &'a [&'a str],
+    pub tasks: Vec<OpenTaskKey>,
+    pub arguments: Vec<ExpectedArgument>,
 }
 
 pub(crate) fn add_adjudicated_packet<'a>(
@@ -119,11 +123,8 @@ pub(crate) fn add_adjudicated_packet<'a>(
             ExpectedEvidence {
                 head,
                 checks: case.checks,
-                obligations: case
-                    .obligations
-                    .iter()
-                    .map(|&item| item.to_owned())
-                    .collect(),
+                tasks: case.tasks.into_iter().collect(),
+                arguments: case.arguments,
             },
         );
         (case.name, case.query, case.verdict)
@@ -180,22 +181,95 @@ impl RequiredCheck {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) struct ExpectedArgument {
+    id: Id,
+    method: String,
+    basis: WarrantBasis,
+    result: Option<Standing>,
+    #[serde(default)]
+    conditional_result: Option<Standing>,
+}
+
+impl ExpectedArgument {
+    pub(crate) fn new(id: Id, method: &str, basis: WarrantBasis, result: Option<Standing>) -> Self {
+        Self {
+            id,
+            method: method.into(),
+            basis,
+            result,
+            conditional_result: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct ExpectedEvidence {
     pub(crate) head: Id,
     pub(crate) checks: Vec<RequiredCheck>,
-    obligations: BTreeSet<String>,
+    tasks: BTreeSet<OpenTaskKey>,
+    arguments: Vec<ExpectedArgument>,
 }
 
 impl ExpectedEvidence {
     fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
-        if self.obligations == receipt.obligations {
-            return None;
+        let Some(tasks) = &receipt.open_tasks else {
+            return Some("receipt lacks structured open tasks".into());
+        };
+        if tasks.iter().any(|task| task.message.trim().is_empty()) {
+            return Some("a structured open task has no display message".into());
         }
-        let missing: Vec<_> = self.obligations.difference(&receipt.obligations).collect();
-        let unexpected: Vec<_> = receipt.obligations.difference(&self.obligations).collect();
-        Some(format!(
-            "open obligations differ: missing {missing:?}, unexpected {unexpected:?}"
-        ))
+        let messages = tasks
+            .iter()
+            .map(|task| task.message.clone())
+            .collect::<BTreeSet<_>>();
+        if receipt.obligations != messages {
+            let missing: Vec<_> = messages.difference(&receipt.obligations).collect();
+            let extra: Vec<_> = receipt.obligations.difference(&messages).collect();
+            return Some(format!(
+                "open task display differs: missing {missing:?}, unexpected {extra:?}"
+            ));
+        }
+        let keys = tasks
+            .iter()
+            .map(|task| task.key.clone())
+            .collect::<BTreeSet<_>>();
+        if keys.len() != tasks.len() {
+            return Some("a structured open task key occurs with conflicting messages".into());
+        }
+        if keys == self.tasks {
+            None
+        } else {
+            let missing: Vec<_> = self.tasks.difference(&keys).collect();
+            let extra: Vec<_> = keys.difference(&self.tasks).collect();
+            Some(format!(
+                "open tasks differ: missing {missing:?}, unexpected {extra:?}"
+            ))
+        }
+    }
+
+    fn argument_failure(&self, receipt: &Receipt) -> Option<String> {
+        for expected in &self.arguments {
+            let matches = receipt.argument_evidence.iter().any(|arg| {
+                arg.argument == expected.id
+                    && arg.method.as_deref() == Some(&expected.method)
+                    && arg.basis == Some(expected.basis)
+                    && arg.result == expected.result
+                    && arg.conditional_result == expected.conditional_result
+            });
+            if !matches {
+                return Some(format!(
+                    "wrong method, basis or standing for argument {}",
+                    expected.id
+                ));
+            }
+        }
+        if receipt
+            .result
+            .is_some_and(|result| receipt.claim_standing(None).ok() != Some(result))
+        {
+            return Some("claim standing differs from its argument contributions".into());
+        }
+        None
     }
 
     fn branch_failure(&self, receipt: &Receipt) -> Option<String> {
@@ -425,6 +499,16 @@ pub(crate) fn grade_evidence(
         let entry = &submitted[id];
         let receipt = &entry.receipt;
         let arguments: BTreeSet<_> = case.query.arguments.iter().copied().collect();
+        ensure!(
+            expected.arguments.len() == arguments.len()
+                && expected
+                    .arguments
+                    .iter()
+                    .map(|arg| arg.id)
+                    .collect::<BTreeSet<_>>()
+                    == arguments,
+            "case {id} lacks adjudicated argument contributions"
+        );
         let examined: BTreeSet<_> = receipt
             .argument_evidence
             .iter()
@@ -458,6 +542,7 @@ pub(crate) fn grade_evidence(
                 })
                 .or_else(|| expected.branch_failure(receipt))
                 .or_else(|| expected.obligation_failure(receipt))
+                .or_else(|| expected.argument_failure(receipt))
         };
         if let Some(reason) = failure {
             if !grade.differences.contains_key(id) {

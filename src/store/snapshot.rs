@@ -129,7 +129,7 @@ impl Snapshot {
     }
     pub(super) fn verify_head(&self, id: Id) -> Result<()> {
         self.validate_header()?;
-        ensure!(self.id()? == id, "invalid snapshot manifest");
+        self.manifest.verify(id)?;
         let (ids, _) = self.manifest.witness(&self.pages)?;
         ensure!(ids == self.objects, "inconsistent snapshot inventory");
         Ok(())
@@ -930,12 +930,13 @@ impl Archive {
 
     pub fn save(&self, s: &Snapshot) -> Result<Id> {
         s.validate_header()?;
+        let id = s.id()?;
+        s.manifest.verify(id)?;
         // A standalone snapshot supplies no historical manifest packets. Store its main proof.
         let (members, pages) = s.manifest().witness(&s.pages)?;
         ensure!(members == s.objects, "inconsistent snapshot inventory");
         inventory::install(&self.db, &pages)?;
         let bytes = s.bytes()?;
-        let id = Id::blob(&bytes);
         self.db.execute(
             "INSERT OR IGNORE INTO heads VALUES(?,?)",
             params![id.to_string(), bytes],

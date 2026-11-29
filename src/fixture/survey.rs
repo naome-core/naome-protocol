@@ -1,8 +1,10 @@
 //! A synthetic household survey. Duplicate forms and blank responses have distinct effects.
 use super::{fixture_key, put, query, sign};
 use crate::{
-    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
-    evaluation::Status,
+    conformance::{
+        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_packet,
+    },
+    evaluation::{OpenTaskKey, Standing, Status, WarrantBasis},
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
 };
@@ -126,24 +128,43 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                     RequiredCheck::new(count_arg, "sample-description", Status::Pass, forms)
                         .with_branches(vec![json!({"unique_reported_units":15})]),
                 ],
-                obligations: &[],
+                tasks: vec![],
+                arguments: vec![ExpectedArgument::new(
+                    count_arg,
+                    "sample-description",
+                    WarrantBasis::Computed,
+                    Some(Standing::Supported),
+                )],
             },
             AdjudicatedCase {
                 name: "majority-completed-ballots",
                 query: &answered,
                 verdict: "supported",
                 checks: reviewed(answered.arguments[0], answered_review, Status::Pass),
-                obligations: &[],
+                tasks: vec![],
+                arguments: vec![ExpectedArgument::new(
+                    answered.arguments[0],
+                    "reviewed-warrant",
+                    WarrantBasis::Reviewed,
+                    Some(Standing::Supported),
+                )],
             },
             AdjudicatedCase {
                 name: "majority-all-eligible",
                 query: &roster,
                 verdict: "unresolved",
                 checks: reviewed(roster.arguments[0], roster_review, Status::Unknown),
-                obligations: &[
-                    "review left criterion majority open",
-                    "no decisive admitted argument",
+                tasks: vec![
+                    OpenTaskKey::new("review-criterion", Some(roster.arguments[0]), &[profile])
+                        .criterion(None, "majority"),
+                    OpenTaskKey::new("establish-warrant", None, &[]),
                 ],
+                arguments: vec![ExpectedArgument::new(
+                    roster.arguments[0],
+                    "reviewed-warrant",
+                    WarrantBasis::Reviewed,
+                    Some(Standing::Unresolved),
+                )],
             },
         ],
         (cases, key),

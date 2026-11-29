@@ -367,7 +367,8 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
         record(&linked["occurrence"]).unwrap()["text"],
         "Independent derivation notes"
     );
-    assert!(record(&plain).is_some());
+    assert_eq!(record(&plain).unwrap()["chunk_availability"], "readable");
+    assert_eq!(record(&assessment["id"]).unwrap()["open_tasks"], json!([]));
     assert!(record(&other_question).is_none() && record(&unrelated).is_none());
     let limited = run(
         &archive,
@@ -415,6 +416,153 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
         .success()
     );
     assert_eq!(fs::read(&archive)?, before);
+    let chunk = Id::blob(b"Retained scratch work").to_string();
+    assert!(
+        invoke(&archive, root, &["withdraw", &chunk])?
+            .status
+            .success()
+    );
+    let withdrawn = run(&archive, root, &question_args)?;
+    let descriptor = withdrawn["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == plain)
+        .unwrap();
+    assert_eq!(descriptor["chunk_availability"], "unavailable");
+    assert_eq!(withdrawn["limited_coverage"], true);
+    assert!(
+        withdrawn["unavailable_inputs"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(chunk))
+    );
+    Ok(())
+}
+
+#[test]
+fn question_distinguishes_unexamined_file_chunks_from_readable_chunks() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let archive = root.join("archive.sqlite");
+    fs::write(root.join("samples"), b"ABCDEFGH")?;
+    let descriptor = run(
+        &archive,
+        root,
+        &["capture", "samples", "text/plain", "--chunk-size", "1"],
+    )?;
+    let question = document(
+        root,
+        &archive,
+        json!({
+            "kind":"question", "subject":"samples", "scope":"capture", "fields":{},
+            "inputs":[{"role":"evidence","target":descriptor}]
+        }),
+    )?;
+    let head = run(&archive, root, &["snapshot", "lab"])?;
+    for (budget, availability, limited) in [("3", "unexamined", true), ("100", "readable", false)] {
+        let view = run(
+            &archive,
+            root,
+            &[
+                "question",
+                identifier(&question),
+                "--head",
+                identifier(&head),
+                "--budget",
+                budget,
+            ],
+        )?;
+        let record = view["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == descriptor)
+            .unwrap();
+        assert_eq!(record["chunk_availability"], availability);
+        assert_eq!(view["limited_coverage"], limited);
+        assert_eq!(view["unavailable_inputs"], json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let archive = root.join("archive.sqlite");
+    let put = |kind, fields, inputs| {
+        document(
+            root,
+            &archive,
+            json!({
+                "kind":kind, "scope":"session", "subject":"instrument", "fields":fields, "inputs":inputs
+            }),
+        )
+    };
+    let question = put("question", json!({}), json!([]))?;
+    let decision = put(
+        "decision",
+        json!({}),
+        json!([{"role":"question","target":question}]),
+    )?;
+    let occurrence = put(
+        "occurrence",
+        json!({"attempt":"one","execution":"not-executed"}),
+        json!([{"role":"decision","target":decision}]),
+    )?;
+    let unsigned = run(&archive, root, &["snapshot", "operator"])?;
+    let signer = run(&archive, root, &["keygen", "witness.key"])?;
+    let signature = run(
+        &archive,
+        root,
+        &[
+            "sign",
+            identifier(&unsigned),
+            identifier(&occurrence),
+            "witness.key",
+            "readback",
+            "session",
+        ],
+    )?;
+    let signed = run(&archive, root, &["snapshot", "--continue"])?;
+    for (head, expected) in [(&unsigned, Value::Null), (&signed, json!([signature]))] {
+        let view = run(
+            &archive,
+            root,
+            &[
+                "question",
+                identifier(&question),
+                "--head",
+                identifier(head),
+            ],
+        )?;
+        let records = view["records"].as_array().unwrap();
+        let record = records.iter().find(|row| row["id"] == occurrence).unwrap();
+        assert_eq!(record["execution_status"], "not-executed");
+        assert_eq!(record["readback_attestations"], expected);
+        let attestation = records.iter().find(|row| row["id"] == signature);
+        assert_eq!(
+            attestation.map(|row| &row["subject"]),
+            (head == &signed).then_some(&signer)
+        );
+    }
+    assert_eq!(
+        run(
+            &archive,
+            root,
+            &[
+                "verify",
+                identifier(&signed),
+                identifier(&signature),
+                identifier(&occurrence),
+                "readback",
+                "session",
+                identifier(&signer)
+            ]
+        )?,
+        "pass"
+    );
     Ok(())
 }
 
@@ -1313,6 +1461,182 @@ fn put_rejects_duplicate_keys_before_deposit_including_inside_arrays() -> Result
     assert_eq!(
         read["fields"],
         json!({"é":[{"threshold":1},{"threshold":2}],"e\u{301}":null})
+    );
+    Ok(())
+}
+
+#[test]
+fn json_import_accepts_only_manifests_the_archive_can_reopen() -> Result<()> {
+    use naome_protocol::store::Manifest;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("recipient.db");
+    let bytes = include_bytes!("../spec/examples/exchange.json");
+    let mut bundle: Value = serde_json::from_slice(bytes)?;
+    let mut manifest: Manifest = serde_json::from_value(bundle["snapshot"].clone())?;
+    manifest.source.clear();
+    bundle["head"] = json!(manifest.id()?);
+    bundle["snapshot"] = json!(manifest);
+    fs::write(root.join("transfer.json"), serde_json::to_vec(&bundle)?)?;
+    let refused = invoke(&path, root, &["import", "transfer.json"])?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid snapshot commitment"));
+    let payload = identifier(&bundle["packets"][1]["id"]);
+    let db = rusqlite::Connection::open(&path)?;
+    let admitted: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)",
+        [payload],
+        |row| row.get(0),
+    )?;
+    assert!(!admitted);
+
+    fs::write(root.join("transfer.json"), bytes)?;
+    let accepted = run(&path, root, &["import", "transfer.json"])?;
+    let reader = Archive::open_for_read(path)?;
+    assert_eq!(
+        reader.head(identifier(&accepted).parse()?)?.source,
+        serde_json::from_slice::<Value>(bytes)?["snapshot"]["source"]
+            .as_str()
+            .unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Result<()> {
+    use std::collections::BTreeMap;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("recipient.db");
+    let source = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let mut data = BTreeMap::new();
+    for n in 0..6u8 {
+        let bytes = vec![n; 1024];
+        data.insert(source.blob(&bytes, public)?, bytes);
+    }
+    let ids: Vec<_> = data.keys().copied().collect();
+    let first = source.seal_members(
+        "first",
+        Default::default(),
+        [public, ids[0], ids[1], ids[2], ids[5]].into(),
+    )?;
+    let second = source.seal_members(
+        "second",
+        Default::default(),
+        [public, ids[0], ids[3], ids[5]].into(),
+    )?;
+    let write_pages = |cut: &naome_protocol::store::Snapshot, name: &str| -> Result<String> {
+        let head = cut.id()?;
+        let start = source.export_exchange_page(head, None, cut.objects.len() - 1)?;
+        let end = source.export_exchange_page(head, start.progress().continuation, 16)?;
+        assert!(!start.progress().complete);
+        assert!(end.progress().complete);
+        fs::write(
+            root.join(format!("{name}-start")),
+            serde_json::to_vec(&start)?,
+        )?;
+        fs::write(root.join(format!("{name}-end")), serde_json::to_vec(&end)?)?;
+        Ok(head.to_string())
+    };
+    let a = write_pages(&first, "first")?;
+    let b = write_pages(&second, "second")?;
+    let status = |head: &str| run(&path, root, &["import-status", head]);
+    let import = |head: &str, file: &str, limit: Option<&str>| {
+        let mut args = vec!["import", file, "--paged", "--expected-head", head];
+        if let Some(limit) = limit {
+            args.extend(["--max-staged-bytes", limit]);
+        }
+        invoke(&path, root, &args)
+    };
+    let concurrent = std::thread::scope(|scope| {
+        let first = scope.spawn(|| import(&a, "first-start", None));
+        let retry = scope.spawn(|| import(&a, "first-start", None));
+        [first.join().unwrap(), retry.join().unwrap()]
+    });
+    for output in concurrent {
+        let output = output?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let charge = status(&a)?["staging"]["charged_bytes"].as_u64().unwrap();
+    assert!(charge > 3 * 1024);
+    assert!(
+        import(&a, "first-start", Some(&charge.to_string()))?
+            .status
+            .success()
+    );
+    assert_eq!(status(&a)?["staging"]["charged_bytes"], charge);
+    let over = import(&b, "second-start", None)?;
+    assert!(!over.status.success());
+    assert!(String::from_utf8_lossy(&over.stderr).contains("archive staging limit exceeded"));
+    assert_eq!(status(&b)?["sessions"], json!([]));
+    assert!(
+        import(&b, "second-start", Some("1000000"))?
+            .status
+            .success()
+    );
+    Archive::open(&path)?.blob(&data[&ids[2]], public)?;
+    let second_charge = status(&b)?["sessions"][0]["staged_bytes"].as_u64().unwrap();
+
+    let cancel = |head: &str| run(&path, root, &["import-cancel", head]);
+    assert_eq!(cancel(&a)?["cancelled"], true);
+    assert_eq!(cancel(&a)?["cancelled"], false);
+    assert_eq!(status(&a)?["sessions"], json!([]));
+    assert_eq!(status(&a)?["staging"]["charged_bytes"], second_charge);
+    let db = rusqlite::Connection::open(&path)?;
+    let retained = |id: Id| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM archive_extents WHERE id=?1)
+             OR EXISTS(SELECT 1 FROM archive_extent_blocks WHERE id=?1)",
+            [id.to_string()],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(retained(ids[0])?);
+    assert!(!retained(ids[1])?);
+    assert!(retained(ids[2])?);
+    let archive = Archive::open(&path)?;
+    let local = archive.snapshot_id("local admission", Default::default())?;
+    assert_eq!(archive.resolve_head(local, ids[2], "read")?, data[&ids[2]]);
+    assert!(import(&b, "second-end", None)?.status.success());
+    assert!(cancel(&b).is_err());
+    assert_eq!(status(&b)?["staging"]["charged_bytes"], 0);
+    assert_eq!(
+        Archive::open_for_read(&path)?.resolve_head(second.id()?, ids[0], "read")?,
+        data[&ids[0]]
+    );
+
+    // Recreate the previous on-disk representation of an acknowledged first page.
+    // Those releases kept authenticated witnesses in the shared custody page store.
+    let old = root.join("old-recipient.db");
+    let args = ["import", "first-start", "--paged", "--expected-head", &a];
+    run(&old, root, &args)?;
+    rusqlite::Connection::open(&old)?.execute_batch(
+        "INSERT OR IGNORE INTO custody_pages SELECT id,data FROM archive_exchange_staged_pages;
+         DROP TABLE archive_exchange_staged_pages;
+         DROP TABLE archive_exchange_staging_limit;
+         DROP TABLE archive_exchange_usage;
+         DROP INDEX archive_exchange_staged_object;",
+    )?;
+    let before = run(&old, root, &["import-status", &a])?;
+    assert!(before["staging"]["charged_bytes"].as_u64().unwrap() >= 3 * 1024);
+    assert_eq!(before["staging"]["limit_bytes"], 256 * 1024 * 1024);
+    run(
+        &old,
+        root,
+        &["import", "first-end", "--paged", "--expected-head", &a],
+    )?;
+    assert_eq!(
+        Archive::open_for_read(&old)?.resolve_head(first.id()?, ids[1], "read")?,
+        data[&ids[1]]
+    );
+    assert_eq!(
+        run(&old, root, &["import-status", &a])?["staging"]["charged_bytes"],
+        0
     );
     Ok(())
 }

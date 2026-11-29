@@ -431,11 +431,14 @@ impl AdmittedCorrection {
                 }
             }
             pending.insert(condition);
+            let mut key = super::OpenTaskKey::new(
+                "reassess-alternative",
+                Some(reviews.argument),
+                &[self.id, reviews.profile],
+            );
+            key.condition = Some(condition);
+            out.open(key, "reassess the indicated review alternatives");
             attributed = true;
-        }
-        if attributed {
-            out.obligations
-                .insert("reassess the indicated review alternatives".into());
         }
         Ok(attributed)
     }

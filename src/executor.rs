@@ -46,6 +46,16 @@ impl Archive {
         keys: &BTreeSet<String>,
         now: u64,
     ) -> Result<Dispatch> {
+        self.reserve_checked(s, r, keys, now, |_| Ok(()))
+    }
+    pub(crate) fn reserve_checked(
+        &mut self,
+        s: &Snapshot,
+        r: &Request,
+        keys: &BTreeSet<String>,
+        now: u64,
+        before_dispatch: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<Dispatch> {
         ensure!(
             !r.attempt.is_empty() && !r.costs.is_empty(),
             "empty attempt or resource request"
@@ -130,6 +140,7 @@ impl Archive {
             );
         }
         drop(spent);
+        before_dispatch(self)?;
         tx.execute(
             "INSERT INTO attempts VALUES(?,?,'execution-unknown',NULL)",
             params![r.attempt, bytes],
@@ -158,10 +169,14 @@ impl Archive {
                     r.get(0)
                 })?;
         let req: Request = serde_json::from_slice(&input)?;
+        // The reservation already authenticated this exact decision. A readback-only
+        // disclosure needs to carry the witness and signature, not a second copy of it.
+        let decision = self.read_with(req.decision, |id| self.resolve_local(id))?;
         let d = self.read(s, occurrence, "read")?;
         ensure!(
             d.kind == Kind::Occurrence
                 && d.subject == req.subject
+                && d.scope == decision.scope
                 && d.field::<String>("attempt")? == attempt
                 && d.one("decision")? == req.decision,
             "wrong readback"
@@ -169,7 +184,7 @@ impl Archive {
         verify_attestation(
             &self.read(s, signature, "read")?,
             occurrence,
-            &d.scope,
+            &decision.scope,
             "readback",
             RESEARCH_POLICY,
             keys,
@@ -179,6 +194,10 @@ impl Archive {
             ["observed", "not-executed"].contains(&state.as_str()),
             "invalid readback"
         );
+        if req.operation == "verify-payload" && state == "observed" {
+            d.field::<bool>("passed")
+                .context("observed payload check requires a boolean passed result")?;
+        }
         let updated = self.db.execute(
             "UPDATE attempts SET state=?,witness=? WHERE id=? AND (witness IS NULL OR witness=?)",
             params![

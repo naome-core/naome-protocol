@@ -10,7 +10,19 @@ use naome_protocol::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
 use tempfile::tempdir;
+
+fn cli(path: &Path, args: &[&str]) -> Result<Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_nao"))
+        .arg("--db")
+        .arg(path)
+        .args(args)
+        .output()?)
+}
 
 #[test]
 fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> {
@@ -218,6 +230,11 @@ fn retry_returns_a_not_executed_readback_after_reopening() -> Result<()> {
         a.snapshot("after retry", BTreeSet::new())?.objects,
         head.objects
     );
+    a.withdraw(Id::blob(b"abc"))?;
+    let after_withdrawal = a.execute_payload_check(&before, &request, &keys, &key, 53)?;
+    assert_eq!(after_withdrawal.state, "not-executed");
+    assert_eq!(after_withdrawal.occurrence, Some(witness));
+    assert!(after_withdrawal.closure.is_none());
     assert_eq!(a.reserve(&head, &follow_up, &keys, 53)?, Dispatch::Reserved);
     Ok(())
 }
@@ -266,6 +283,8 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
         "success"
     );
     let occurrence = first.occurrence.unwrap();
+    assert!(a.read(&head, occurrence, "train").is_ok());
+    assert!(a.read(&head, closed, "train").is_ok());
     let plan = a.read(&head, closed, "read")?.one("plan")?;
     let question = a.read(&head, plan, "read")?.one("question")?;
     let readback_only =
@@ -310,6 +329,247 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
                     .any(|l| l["role"] == "occurrence" && l["target"] == json!(occurrence))
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("research.sqlite");
+    let mut archive = Archive::open(&path)?;
+    let descriptor = archive.capture(&b"data"[..], "text/plain", 4, Id::blob(PUBLIC))?;
+    let req = payload_check_request(&archive, descriptor, "external")?;
+    let key = fixture::fixture_key(8);
+    let public_key = hex::encode(key.verifying_key().to_bytes());
+    let trusted = [public_key.clone()].into();
+    archive.resource("bytes", 16)?;
+    let before = archive.snapshot("reserved", BTreeSet::new())?;
+    assert_eq!(
+        archive.reserve(&before, &req, &trusted, 50)?,
+        Dispatch::Reserved
+    );
+
+    for (scope, passed, error) in [
+        ("other session", Some(true), Some("wrong readback")),
+        ("session", None, Some("requires a boolean passed result")),
+        ("session", Some(false), None),
+    ] {
+        let mut fields = json!({"attempt":req.attempt,"execution":"observed"});
+        if let Some(passed) = passed {
+            fields["passed"] = json!(passed);
+        }
+        let occurrence = put(
+            &archive,
+            Kind::Occurrence,
+            &req.subject,
+            scope,
+            fields,
+            vec![link("decision", req.decision)],
+        )?;
+        let signature = fixture::sign(&archive, occurrence, scope, "readback", 8)?;
+        let head = archive.snapshot("readback", [before.id()?].into())?;
+        let result = cli(
+            &path,
+            &[
+                "readback",
+                &head.id()?.to_string(),
+                &req.attempt,
+                &occurrence.to_string(),
+                &signature.to_string(),
+                &public_key,
+            ],
+        )?;
+        if let Some(message) = error {
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains(message));
+            assert_eq!(
+                archive.reserve(&before, &req, &trusted, 51)?,
+                Dispatch::AlreadyRecorded {
+                    state: "execution-unknown".into(),
+                    witness: None
+                }
+            );
+        } else {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let retry = archive.execute_payload_check(&before, &req, &trusted, &key, 52)?;
+            let current = archive.snapshot("closed", [head.id()?].into())?;
+            assert_eq!(
+                archive
+                    .read(&current, retry.closure.unwrap(), "read")?
+                    .field::<String>("result")?,
+                "inconclusive"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn existing_observed_payload_without_a_checked_result_closes_inconclusively() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("older.sqlite");
+    let mut archive = Archive::open(&path)?;
+    let descriptor = archive.capture(&b"data"[..], "text/plain", 4, Id::blob(PUBLIC))?;
+    let req = payload_check_request(&archive, descriptor, "old")?;
+    let key = fixture::fixture_key(8);
+    let public_key = hex::encode(key.verifying_key().to_bytes());
+    archive.resource("bytes", 8)?;
+    let witness = put(
+        &archive,
+        Kind::Occurrence,
+        &req.subject,
+        "session",
+        json!({"attempt":req.attempt,"execution":"observed"}),
+        vec![link("decision", req.decision)],
+    )?;
+    fixture::sign(&archive, witness, "session", "readback", 8)?;
+    let head = archive.snapshot("older archive", BTreeSet::new())?;
+    archive.reserve(&head, &req, &[public_key.clone()].into(), 50)?;
+    // This is the persisted state produced by older versions after accepting this witness.
+    rusqlite::Connection::open(&path)?.execute(
+        "UPDATE attempts SET state='observed', witness=? WHERE id=?",
+        rusqlite::params![witness.to_string(), req.attempt],
+    )?;
+    let inputs = dir.path().join("request.json");
+    let seed = dir.path().join("witness.key");
+    std::fs::write(&inputs, serde_json::to_vec(&req)?)?;
+    std::fs::write(&seed, key.to_bytes())?;
+    let retry = || -> Result<Value> {
+        let output = cli(
+            &path,
+            &[
+                "execute",
+                &head.id()?.to_string(),
+                inputs.to_str().unwrap(),
+                &public_key,
+                seed.to_str().unwrap(),
+            ],
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let result = retry()?;
+    assert_eq!(result["occurrence"], json!(witness));
+    assert_eq!(retry()?, result);
+    let current = archive.snapshot("closed", [head.id()?].into())?;
+    let closure = serde_json::from_value(result["closure"].clone())?;
+    assert_eq!(
+        archive
+            .read(&current, closure, "read")?
+            .field::<String>("result")?,
+        "inconclusive"
+    );
+    Ok(())
+}
+
+#[test]
+fn execution_and_legacy_readbacks_respect_source_rights_during_cli_retrieval() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("rights.sqlite");
+    let mut archive = Archive::open(&path)?;
+    let readonly = Id::blob(READ_ONLY);
+    let public = Id::blob(PUBLIC);
+    let descriptor = archive.capture(&b"data"[..], "text/plain", 4, readonly)?;
+    let req = payload_check_request(&archive, descriptor, "protected")?;
+    let key = fixture::fixture_key(8);
+    let before = archive.snapshot("before", BTreeSet::new())?;
+    archive.resource("bytes", 8)?;
+    let result = archive.execute_payload_check(
+        &before,
+        &req,
+        &[hex::encode(key.verifying_key().to_bytes())].into(),
+        &key,
+        50,
+    )?;
+    let occurrence = result.occurrence.unwrap();
+    let closure = result.closure.unwrap();
+    let current = archive.snapshot("current", [before.id()?].into())?;
+    let proof = naome_protocol::profile::attest(
+        occurrence,
+        "session",
+        "readback",
+        "research-policy",
+        &key,
+    )?;
+    let signature = Id::record(&proof.encode(readonly)?.encode());
+    for id in [occurrence, signature, closure] {
+        let raw = archive.resolve(&current, id, "read")?;
+        assert_eq!(naome_protocol::wire::Record::decode(&raw)?.access, readonly);
+    }
+    // Earlier releases assigned public grants to these same kinds of generated outputs.
+    let old_occurrence = archive.document(&archive.read(&current, occurrence, "read")?, public)?;
+    let old_signature = fixture::sign(&archive, old_occurrence, "session", "readback", 8)?;
+    let mut old_closure = archive.read(&current, closure, "read")?;
+    old_closure
+        .inputs
+        .iter_mut()
+        .find(|e| e.role == "occurrence")
+        .unwrap()
+        .target = old_occurrence;
+    let old_closure = archive.document(&old_closure, public)?;
+    let mixed = archive.snapshot("with older records", [current.id()?].into())?;
+    let seed = dir.path().join("witness.key");
+    std::fs::write(&seed, key.to_bytes())?;
+    let signed = cli(
+        &path,
+        &[
+            "sign",
+            &mixed.id()?.to_string(),
+            &old_occurrence.to_string(),
+            seed.to_str().unwrap(),
+            "readback",
+            "session",
+        ],
+    )?;
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let new_signature: Id = serde_json::from_slice(&signed.stdout)?;
+    let mixed = archive.snapshot("resigned", [mixed.id()?].into())?;
+    assert_eq!(
+        naome_protocol::wire::Record::decode(&archive.resolve(&mixed, new_signature, "read")?)?
+            .access,
+        readonly
+    );
+    for id in [
+        occurrence,
+        signature,
+        closure,
+        old_occurrence,
+        old_signature,
+        old_closure,
+        new_signature,
+    ] {
+        let show = |purpose| {
+            cli(
+                &path,
+                &[
+                    "show",
+                    &mixed.id()?.to_string(),
+                    &id.to_string(),
+                    "--purpose",
+                    purpose,
+                ],
+            )
+        };
+        assert!(show("read")?.status.success(), "{id}");
+        let blocked = show("train")?;
+        assert!(!blocked.status.success(), "{id}");
+        assert!(
+            String::from_utf8_lossy(&blocked.stderr).contains("withheld"),
+            "{id}"
+        );
     }
     Ok(())
 }

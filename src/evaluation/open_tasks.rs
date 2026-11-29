@@ -1,0 +1,73 @@
+//! Structured identities for unfinished work. Display messages may be translated independently.
+use super::Receipt;
+use crate::wire::Id;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenTaskKey {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criterion: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inputs: BTreeSet<Id>,
+}
+
+impl OpenTaskKey {
+    pub(crate) fn new(code: &str, argument: Option<Id>, inputs: &[Id]) -> Self {
+        Self {
+            code: code.to_owned(),
+            argument,
+            condition: None,
+            criterion: None,
+            inputs: inputs
+                .iter()
+                .copied()
+                .filter(|id| Some(*id) != argument)
+                .collect(),
+        }
+    }
+
+    pub(crate) fn criterion(mut self, condition: Option<Id>, criterion: &str) -> Self {
+        self.condition = condition;
+        self.criterion = Some(criterion.to_owned());
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenTask {
+    pub key: OpenTaskKey,
+    pub message: String,
+}
+
+impl Receipt {
+    pub(super) fn open(&mut self, key: OpenTaskKey, message: &str) {
+        self.obligations.insert(message.to_owned());
+        self.open_tasks
+            .get_or_insert_with(BTreeSet::new)
+            .insert(OpenTask {
+                key,
+                message: message.to_owned(),
+            });
+    }
+
+    pub(super) fn finish_argument_tasks(&mut self, argument: Id, mut earlier: BTreeSet<OpenTask>) {
+        for mut task in self.open_tasks.take().unwrap_or_default() {
+            task.key.argument = Some(argument);
+            task.key.inputs.remove(&argument);
+            earlier.insert(task);
+        }
+        self.open_tasks = Some(earlier);
+    }
+
+    pub(super) fn open_named(&mut self, code: &str, inputs: &[Id], message: &str) {
+        self.open(OpenTaskKey::new(code, None, inputs), message);
+    }
+}

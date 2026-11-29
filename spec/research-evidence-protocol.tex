@@ -418,7 +418,7 @@ Attribution & Custody transfers, attestations, witnessed ordering and independen
 \end{papertable}
 
 \topic{Actuation and partial failure}
-Link the command, acknowledgement and independent readback by attempt. Acknowledgement establishes receipt. Readback can support execution and a separately justified effect. Interrupted execution may remain unknown. Deduplicate retries at the executor and block redispatch without durable state pending reconciliation. Repeating an irreversible action needs a decision accounting for the first attempt. Record known shared actuator and readback failures.
+Bind the signed readback to the attempt, decision and authorised scope. Record confirmed non-execution explicitly. A recipient can verify the readback signature and decide whether it trusts that signer. Execution records derived from restricted inputs inherit their permitted uses. Acknowledgement establishes receipt. Readback can support execution and a separately justified effect. Interrupted execution may remain unknown. Deduplicate retries at the executor and block redispatch without durable state pending reconciliation. Repeating an irreversible action needs a decision accounting for the first attempt. Record known shared actuator and readback failures.
 
 \topic{An observational limit}
 Let $T(w)$ contain all retained evidence about world history $w$. If $T(w_1)=T(w_2)$ but claim $C$ differs in truth, any deterministic verifier of $T$ returns the same answer for both. A randomised verifier with the same conditional law of randomness returns the same distribution. Swapped and correctly labelled specimens can yield identical signed logs. Distinguishing them needs more evidence. A narrower claim holds if true in every history compatible with the trace. Archive any model-based inference about the missing event as a new argument.
@@ -645,13 +645,15 @@ Each packet gives \texttt{id}, \texttt{access} and the exact record or payload b
 \end{flushleft}
 An omitted member may reuse independently admitted bytes with matching, proven access. A point disclosure grants reading at its pinned head. A full release of those bytes requires independent admission.
 
-Stage verified packets and advance the cursor atomically. Reject a local access conflict before acknowledging a new page. If subsequent local admission conflicts with an already staged packet, complete the transfer with that member unavailable at this head. Repeat delivery may add verified witnesses while preserving the cursor and coverage count. The reference exchange accepts at most 1,024 examined members per page, 16\,MiB per object and 72\,MiB per page.
+Apply the same manifest checks at admission and at historical readback. Stage verified packets and advance the cursor atomically. A recipient can bound storage for unfinished transfers and discard an abandoned transfer while preserving material needed by others. Reject a local access conflict before acknowledging a new page. If subsequent local admission conflicts with an already staged packet, complete the transfer with that member unavailable at this head. Repeat delivery may add verified witnesses while preserving the cursor and coverage count. The reference exchange accepts at most 1,024 examined members per page, 16\,MiB per object and 72\,MiB per page.
 
 \Needspace{8\baselineskip}
 \papersection{Evidence for each argument}\label{app:reviewedwarrant}
 
 \topic{A common receipt}
 Each ordered \texttt{argument\_evidence} entry gives the argument, method, basis (computed, reviewed, attested or delegated), source requirement and result. Half-open ranges select its checks and branches. An unresolved argument records any one-sided warrant in \texttt{conditional\_result}. Each citation identifies a \texttt{record} and a \texttt{source}. Authorised readers can follow the edge to its locator. An unevaluated argument may have no citations. Only \texttt{score-above} and \texttt{score-within} are check-only predicates.
+
+A receipt can identify outstanding work in \texttt{open\_tasks}. Each entry pairs a display message with a key. The key gives a task code and, where applicable, the argument, condition, criterion and input identifiers. Two alternatives awaiting review of the same criterion have distinct keys. A recipient compares the keys across reports and may translate the messages. A historical receipt that omits this field makes no claim about task identity.
 
 A policy's optional \texttt{source\_required\_for} array lists exact predicate names. For a listed predicate, each contributing argument must bind a readable source. With an empty or omitted list, each method retains its own requirements. Calculations cite the inputs they use, such as readings or a proof. For signed tests, a passing scientific judgement binds sources by its own \texttt{source-input} edges. Each passing required scientific test must carry a citation when the policy requires sources. A citation on a neighbouring argument cannot cover it.
 

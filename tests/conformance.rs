@@ -1555,13 +1555,62 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     std::fs::write(&submission, serde_json::to_vec(&reordered)?)?;
     assert!(grade(&cases)?.status.success());
 
+    let mut translated = receipts.clone();
+    let receipt = &mut translated[open]["receipt"];
+    let mut translation = Vec::new();
+    for (index, task) in receipt["open_tasks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        let message = format!("Offene Aufgabe {index}");
+        task["message"] = json!(&message);
+        translation.push(message);
+    }
+    receipt["obligations"] = json!(translation);
+    std::fs::write(&submission, serde_json::to_vec(&translated)?)?;
+    assert!(grade(&cases)?.status.success());
+    let mut duplicate = translated.clone();
+    let task = &duplicate[open]["receipt"]["open_tasks"][0];
+    let mut conflicting = task.clone();
+    conflicting["message"] = json!("a second description");
+    let report = &mut duplicate[open]["receipt"];
+    report["open_tasks"]
+        .as_array_mut()
+        .unwrap()
+        .push(conflicting);
+    report["obligations"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("a second description"));
+    std::fs::write(&submission, serde_json::to_vec(&duplicate)?)?;
+    assert!(!grade(&cases)?.status.success());
+    translated[open]["receipt"]["open_tasks"][0]["key"]["code"] = json!("unrelated-task");
+    std::fs::write(&submission, serde_json::to_vec(&translated)?)?;
+    assert!(!grade(&cases)?.status.success());
+
+    let mut misattributed = receipts.clone();
+    let arguments = misattributed["manuscript-s0/reading"]["receipt"]["argument_evidence"]
+        .as_array_mut()
+        .unwrap();
+    let first = arguments[0]["result"].clone();
+    arguments[0]["result"] = arguments[1]["result"].clone();
+    arguments[1]["result"] = first;
+    misattributed[settled]["receipt"]["argument_evidence"][0]["basis"] = json!("reviewed");
+    std::fs::write(&submission, serde_json::to_vec(&misattributed)?)?;
+    let bad = grade(&cases)?;
+    assert!(!bad.status.success());
+    let score: Value = serde_json::from_slice(&bad.stdout)?;
+    assert_eq!(score["correct"], 35);
+    assert_eq!(score["differences"], json!({}));
+    assert!(score["evidence_failures"]["manuscript-s0/reading"].is_string());
+    assert!(score["evidence_failures"][settled].is_string());
+    std::fs::write(&submission, &run.stdout)?;
     let evidence_path = cases.join("evidence.json");
     let evidence_bytes = std::fs::read(&evidence_path)?;
     let mut older_key: Value = serde_json::from_slice(&evidence_bytes)?;
-    older_key[open]
-        .as_object_mut()
-        .unwrap()
-        .remove("obligations");
+    older_key[open].as_object_mut().unwrap().remove("tasks");
     std::fs::write(&evidence_path, serde_json::to_vec(&older_key)?)?;
     let missing_key = grade(&cases)?;
     assert!(!missing_key.status.success());

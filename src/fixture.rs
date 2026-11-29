@@ -1,5 +1,7 @@
 use crate::{
-    evaluation::{Query, Receipt, Standing, Status, assess, deposit_receipt},
+    evaluation::{
+        OpenTaskKey, Query, Receipt, Standing, Status, WarrantBasis, assess, deposit_receipt,
+    },
     learning::{Example, TrainingRequest},
     profile::{Document, Kind, Link, PUBLIC, RESEARCH_POLICY, attest, link},
     store::{Archive, Snapshot},
@@ -17,12 +19,12 @@ mod survey;
 
 const SUBJECT: &str = "bar-7";
 const SCOPE: &str = "transition-1";
-const CONTESTED_OBLIGATIONS: &[&str] = &["adjudicate competing admissible accounts"];
-const WITHDRAWN_WITHOUT_SURVIVOR: &[&str] = &[
-    "argument under an admitted notice",
-    "withdraw requires a fresh warrant for the affected argument",
-    "no decisive admitted argument",
-];
+fn withdrawal_tasks(argument: Id, notice: Id) -> Vec<OpenTaskKey> {
+    vec![
+        OpenTaskKey::new("notice-withdraw", Some(argument), &[notice]),
+        OpenTaskKey::new("check", Some(argument), &[]).criterion(None, "argument warrant"),
+    ]
+}
 pub fn fixture_key(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
 }
@@ -470,8 +472,8 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &["fail"],
     )?;
     use crate::conformance::{
-        AdjudicatedCase, Cases, MEASUREMENT_CASES, RequiredCheck, SuiteKey, add_adjudicated_packet,
-        save_family_cases,
+        AdjudicatedCase, Cases, ExpectedArgument, MEASUREMENT_CASES, RequiredCheck, SuiteKey,
+        add_adjudicated_packet, save_family_cases,
     };
     let mut measurement = Cases::new();
     let mut key = SuiteKey::default();
@@ -553,14 +555,38 @@ pub fn trial(directory: &Path) -> Result<Value> {
                 query: q,
                 verdict: outcome,
                 checks: vec![check.with_branches(branches.clone())],
-                obligations: match outcome {
-                    "contested" => CONTESTED_OBLIGATIONS,
-                    "unresolved" => &[
-                        "missing joint-bound warrant",
-                        "no decisive admitted argument",
+                tasks: match outcome {
+                    "contested" => vec![OpenTaskKey::new("adjudicate-conflict", None, &[])],
+                    "unresolved" => vec![
+                        OpenTaskKey::new(
+                            "joint-bound-warrant",
+                            Some(argument),
+                            &[inputs.one("projection")?],
+                        ),
+                        OpenTaskKey::new("establish-warrant", None, &[]),
                     ],
-                    _ => &[],
+                    _ => vec![],
                 },
+                arguments: vec![ExpectedArgument::new(
+                    argument,
+                    if name == "restricted" {
+                        "certified-hull"
+                    } else {
+                        "simultaneous-bounds"
+                    },
+                    if name == "restricted" {
+                        WarrantBasis::Attested
+                    } else {
+                        WarrantBasis::Computed
+                    },
+                    match outcome {
+                        "supported" => Some(Standing::Supported),
+                        "refuted" => Some(Standing::Refuted),
+                        "unresolved" => Some(Standing::Unresolved),
+                        "contested" => Some(Standing::Contested),
+                        _ => None,
+                    },
+                )],
             });
         }
         add_adjudicated_packet(

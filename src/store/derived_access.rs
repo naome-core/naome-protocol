@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 
 impl InventoryReader<'_> {
-    fn derived_access(
+    pub(crate) fn derived_access(
         &self,
         sources: &[Id],
         bytes: &mut ByteBudget,
@@ -177,12 +177,34 @@ impl AccessUse<'_> {
             return Ok(());
         }
         let record = Record::decode(bytes)?;
-        if supported_profile(record.profile).is_none() {
+        let Some(profile) = supported_profile(record.profile) else {
             return Ok(());
-        }
-        let adoption = record.kind == Kind::Decision as u64
-            && crate::adoption::is_trial_result(&Document::decode(&record)?)?;
-        if record.kind == Kind::Assessment as u64 || record.kind == Kind::Label as u64 || adoption {
+        };
+        let derived = match Kind::decode(record.kind) {
+            Ok(Kind::Assessment | Kind::Label) => true,
+            Ok(Kind::Decision) => crate::adoption::is_trial_result(&Document::decode(&record)?)?,
+            Ok(Kind::Occurrence | Kind::Attestation | Kind::Closure)
+                if profile == crate::profile::PROFILE =>
+            {
+                Document::decode(&record).is_ok_and(|document| match document.kind {
+                    Kind::Occurrence => {
+                        document.fields.contains_key("execution")
+                            && document.roles("decision").next().is_some()
+                    }
+                    Kind::Attestation => {
+                        document
+                            .fields
+                            .get("role")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("readback")
+                    }
+                    Kind::Closure => document.roles("occurrence").next().is_some(),
+                    _ => false,
+                })
+            }
+            _ => false,
+        };
+        if derived {
             let sources = record.inputs().collect::<Vec<_>>();
             ensure!(
                 self.permits(&inventory()?.derived_access(

@@ -1,7 +1,7 @@
 use crate::{
     executor::{Dispatch, Request},
-    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, attest, link},
-    store::{Archive, Snapshot},
+    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, allows, attest, link},
+    store::{Archive, ByteBudget, InventoryReader, ObjectAvailability, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -180,9 +180,26 @@ impl Archive {
             "plan question mismatch"
         );
         let limit = *r.costs.get("bytes").context("need byte reservation")?;
-        if let Dispatch::AlreadyRecorded { state, witness } =
-            self.reserve(s, r, authority_keys, now)?
-        {
+        let mut output_access = None;
+        let dispatch = self.reserve_checked(s, r, authority_keys, now, |archive| {
+            let grant = InventoryReader::materialized(archive, s).derived_access(
+                &[r.decision, target],
+                &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
+                None,
+            )?;
+            ensure!(
+                allows(&grant, "read"),
+                "execution evidence rights unavailable"
+            );
+            let (access, availability) = archive.store_blob(&grant, Id::blob(PUBLIC))?;
+            ensure!(
+                availability == ObjectAvailability::Available,
+                "execution access descriptor unavailable"
+            );
+            output_access = Some(access);
+            Ok(())
+        })?;
+        if let Dispatch::AlreadyRecorded { state, witness } = dispatch {
             let occurrence = witness.map(|x| x.parse()).transpose()?;
             let closure = match (state.as_str(), occurrence) {
                 ("observed", Some(id)) => {
@@ -217,11 +234,11 @@ impl Archive {
             vec![link("decision", r.decision), link("descriptor", target)],
         )?;
         let tx = self.db.unchecked_transaction()?;
-        let public = Id::blob(PUBLIC);
-        let id = self.document(&report, public)?;
+        let access = output_access.context("missing execution access descriptor")?;
+        let id = self.document(&report, access)?;
         let signature = self.document(
             &attest(id, &decision.scope, "readback", RESEARCH_POLICY, witness)?,
-            public,
+            access,
         )?;
         let head = self.snapshot("local-executor", [s.id()?].into())?;
         let trusted = [hex::encode(witness.verifying_key().to_bytes())].into();
@@ -243,12 +260,19 @@ impl Archive {
     ) -> Result<Id> {
         let head = self.snapshot("local-readback", BTreeSet::new())?;
         let readback = self.read(&head, id, "read")?;
-        let result = if readback.field::<bool>("passed")? {
+        ensure!(readback.scope == decision.scope, "wrong readback scope");
+        // Older external readbacks could record observation without a checked outcome.
+        let result = if readback
+            .fields
+            .get("passed")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
             "success"
         } else {
             "inconclusive"
         };
-        self.document(
+        InventoryReader::materialized(self, &head).deposit_derived(
             &Document::new(
                 Kind::Closure,
                 &r.subject,
@@ -267,7 +291,8 @@ impl Archive {
                     link("occurrence", id),
                 ],
             )?,
-            Id::blob(PUBLIC),
+            &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
+            None,
         )
     }
 }

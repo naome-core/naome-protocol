@@ -8,6 +8,7 @@ mod inventory;
 mod manifest_tests;
 mod measurement;
 pub(crate) mod notice_coverage;
+mod open_tasks;
 mod question;
 mod replay;
 mod reviewed_warrant;
@@ -26,7 +27,8 @@ use dependency_correction::{
 pub use impact::Impact;
 pub(crate) use inventory::{EvidenceView, ReadInventory};
 use measurement::Predicate;
-pub use question::{QuestionRecord, QuestionView};
+pub use open_tasks::{OpenTask, OpenTaskKey};
+pub use question::{QuestionRecord, QuestionView, ReadStatus};
 pub(crate) use replay::rebuild_receipt;
 pub use replay::{Reassessment, ReceiptReplay};
 pub(crate) use reviewed_warrant::ReviewDependencies;
@@ -126,6 +128,9 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub argument_evidence: Vec<ArgumentEvidence>,
     pub obligations: BTreeSet<String>,
+    /// None identifies historical transcripts that contain only the unscoped display strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_tasks: Option<BTreeSet<OpenTask>>,
     pub dependencies: BTreeSet<Id>,
     pub visible_notices: BTreeSet<Id>,
     pub applicable_notices: BTreeSet<Id>,
@@ -156,7 +161,10 @@ impl Receipt {
     }
     pub(crate) fn unknown(&mut self, name: &str, reason: &str, ids: &[Id]) {
         self.check(name, Status::Unknown, reason, ids);
-        self.obligations.insert(reason.into());
+        self.open(
+            OpenTaskKey::new("check", None, ids).criterion(None, name),
+            reason,
+        );
     }
 }
 pub type Evaluation<'a> = EvaluationContext<'a, 'a>;
@@ -258,9 +266,11 @@ impl<'db> EvaluationContext<'_, 'db> {
                 matches!(action.as_str(), "withdraw" | "challenge" | "replace"),
                 "unrecognised notice action"
             );
-            out.obligations.insert(format!(
-                "{action} requires a fresh warrant for the affected argument"
-            ));
+            out.open_named(
+                &format!("notice-{action}"),
+                &[id],
+                &format!("{action} requires a fresh warrant for the affected argument"),
+            );
             open = true;
         }
         Ok(open)
@@ -446,10 +456,16 @@ impl<'db> EvaluationContext<'_, 'db> {
                         &[p_id, sig],
                     );
                 } else {
-                    out.unknown(
+                    out.check(
                         "physical warrant",
+                        Status::Unknown,
                         "missing joint-bound warrant",
                         &[p_id, sig],
+                    );
+                    out.open_named(
+                        "joint-bound-warrant",
+                        &[p_id],
+                        "missing joint-bound warrant",
                     );
                 }
                 Ok(vec![])
@@ -666,6 +682,7 @@ fn assess_in(
         ..Assessment::default()
     };
     let out = &mut assessment.receipt;
+    out.open_tasks = Some(BTreeSet::new());
     let withdrawals = &mut assessment.withdrawals;
     let target = horizon.read(q.target);
     let score = target
@@ -746,6 +763,7 @@ fn assess_in(
         }
         let mut correction_exclusions: BTreeMap<Id, usize> = BTreeMap::new();
         for &arg in &q.arguments {
+            let earlier_tasks = out.open_tasks.take().unwrap_or_default();
             let evidence = horizon.explain(&[arg], "read", q.budget, 48);
             // Preserve the archival provenance used to replay historical receipts.
             out.dependencies.extend(&evidence.visited);
@@ -772,6 +790,7 @@ fn assess_in(
                     "argument has missing or restricted inputs",
                     &[arg],
                 );
+                out.finish_argument_tasks(arg, earlier_tasks);
                 proof.finish(out);
                 continue;
             }
@@ -881,6 +900,7 @@ fn assess_in(
                 Ok(_) => {}
                 Err(e) => out.unknown("argument warrant", &e.to_string(), &[arg]),
             }
+            out.finish_argument_tasks(arg, earlier_tasks);
             proof.finish(out);
         }
         if !q.arguments.is_empty() {
@@ -954,12 +974,14 @@ fn assess_in(
             let result = out.claim_standing(None)?;
             out.result = Some(result);
             if result == Standing::Contested {
-                out.obligations
-                    .insert("adjudicate competing admissible accounts".into());
+                out.open_named(
+                    "adjudicate-conflict",
+                    &[],
+                    "adjudicate competing admissible accounts",
+                );
             }
             if result == Standing::Unresolved {
-                out.obligations
-                    .insert("no decisive admitted argument".into());
+                out.open_named("establish-warrant", &[], "no decisive admitted argument");
             }
         }
         Ok(())
@@ -1000,6 +1022,10 @@ pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) ->
     let horizon = InventoryReader::materialized(store, s);
     // Only the evaluator can supply both the authoritative transcript and its remaining budget.
     let mut assessment = assess_in(store, &horizon, q, &mut ReadInventory::default())?;
+    if r.open_tasks.is_none() {
+        // A caller may be importing the original, independently verifiable receipt encoding.
+        assessment.receipt.open_tasks = None;
+    }
     ensure!(
         assessment.receipt == *r,
         "supplied receipt differs from the evaluated evidence"

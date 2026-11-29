@@ -73,13 +73,24 @@ impl<'a> Tree<'a> {
             order: VecDeque::new(),
         }
     }
-    fn backing(&mut self, id: Id) -> Result<Vec<u8>> {
-        let stored: Vec<u8> = self
+    fn backing(&mut self, id: Id, pending: Option<&str>) -> Result<Vec<u8>> {
+        let mut stored: Option<Vec<u8>> = self
             .db
             .prepare_cached("SELECT data FROM custody_pages WHERE id=?")?
             .query_row([id.to_string()], |row| row.get(0))
-            .optional()?
-            .with_context(|| MissingPage(id))?;
+            .optional()?;
+        if stored.is_none()
+            && let Some(head) = pending
+        {
+            stored = self
+                .db
+                .prepare_cached(
+                    "SELECT data FROM archive_exchange_staged_pages WHERE head=? AND id=?",
+                )?
+                .query_row(params![head, id.to_string()], |row| row.get(0))
+                .optional()?;
+        }
+        let stored = stored.with_context(|| MissingPage(id))?;
         ensure!(stored.len() <= MAX_PAGE, "oversized backing page");
         self.io.backing_reads += 1;
         self.io.backing_read_bytes += stored.len() as u64;
@@ -93,7 +104,14 @@ impl<'a> Tree<'a> {
         Ok(bytes)
     }
     pub(in crate::store) fn read(&mut self, id: Id) -> Result<Page> {
-        let bytes = self.backing(id)?;
+        self.read_with_staged(id, None)
+    }
+    pub(in crate::store) fn read_with_staged(
+        &mut self,
+        id: Id,
+        pending: Option<&str>,
+    ) -> Result<Page> {
+        let bytes = self.backing(id, pending)?;
         self.io.reads += 1;
         self.io.read_bytes += bytes.len() as u64;
         Ok(serde_json::from_slice(&bytes)?)

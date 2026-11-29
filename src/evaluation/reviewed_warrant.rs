@@ -247,10 +247,15 @@ impl ReviewCriteria {
                 Some(id) => format!("warrant criterion {profile_id}/{id}/{name}"),
                 None => format!("warrant criterion {profile_id}/{name}"),
             };
+            let key = super::OpenTaskKey::new("review-criterion", Some(argument_id), &[profile_id])
+                .criterion(condition, name);
             let Some(&(review_id, review)) = case.reviews.get(name) else {
-                out.unknown(
+                let message = format!("missing review for {name}");
+                out.open(key, &message);
+                out.check(
                     &criterion_check,
-                    &format!("missing review for {name}"),
+                    Status::Unknown,
+                    &message,
                     &[argument_id, condition.unwrap_or(profile_id)],
                 );
                 accepted = false;
@@ -260,9 +265,12 @@ impl ReviewCriteria {
             let (status, signature) = match verified {
                 Ok(judgement) => judgement,
                 Err(error) => {
-                    out.unknown(
+                    let message = error.to_string();
+                    out.open(key, &message);
+                    out.check(
                         &criterion_check,
-                        &error.to_string(),
+                        Status::Unknown,
+                        &message,
                         &[argument_id, profile_id, review_id],
                     );
                     accepted = false;
@@ -277,9 +285,13 @@ impl ReviewCriteria {
             );
             let sources = proof.signed_sources(review_id, review, view);
             if sources.is_empty() {
-                out.unknown(
+                let message =
+                    "review requires a cited source distinct from its assumptions and context";
+                out.open(key, message);
+                out.check(
                     &criterion_check,
-                    "review requires a cited source distinct from its assumptions and context",
+                    Status::Unknown,
+                    message,
                     &[argument_id, profile_id, review_id],
                 );
                 accepted = false;
@@ -303,8 +315,7 @@ impl ReviewCriteria {
                 polarity: case.polarity.clone(),
             });
             if status == Status::Unknown {
-                out.obligations
-                    .insert(format!("review left criterion {name} open"));
+                out.open(key, &format!("review left criterion {name} open"));
             }
             accepted &= status == Status::Pass;
         }

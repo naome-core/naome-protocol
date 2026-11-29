@@ -264,16 +264,17 @@ pub(super) fn install(db: &Connection, pages: &Pages) -> Result<()> {
 }
 
 pub(super) fn install_page(db: &Connection, id: Id, page: &Page) -> Result<()> {
+    db.prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
+        .execute(params![id.to_string(), stored_page(id, page)?])?;
+    Ok(())
+}
+
+pub(super) fn stored_page(id: Id, page: &Page) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(page)?;
     ensure!(
         bytes.len() <= 16384 && id.blob_digest().is_some(),
         "invalid witness page"
     );
     id.verify(&bytes)?;
-    db.prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
-        .execute(params![
-            id.to_string(),
-            super::custody::tree::encode_page(bytes)
-        ])?;
-    Ok(())
+    Ok(super::custody::tree::encode_page(bytes))
 }

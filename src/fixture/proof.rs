@@ -1,8 +1,10 @@
 //! A finite-set proof, a counterexample to its generalization, and a withdrawn derivation.
-use super::{WITHDRAWN_WITHOUT_SURVIVOR, put, query, sign};
+use super::{put, query, sign, withdrawal_tasks};
 use crate::{
-    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
-    evaluation::Status,
+    conformance::{
+        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_packet,
+    },
+    evaluation::{OpenTaskKey, Standing, Status, WarrantBasis},
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
 };
@@ -71,14 +73,26 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 query: &theorem,
                 verdict: "supported",
                 checks: vec![proof_check],
-                obligations: &[],
+                tasks: vec![],
+                arguments: vec![ExpectedArgument::new(
+                    argument,
+                    "least-zero",
+                    WarrantBasis::Computed,
+                    Some(Standing::Supported),
+                )],
             },
             AdjudicatedCase {
                 name: "domain-extension",
                 query: &coverage,
                 verdict: "refuted",
                 checks: vec![coverage_check()],
-                obligations: &[],
+                tasks: vec![],
+                arguments: vec![ExpectedArgument::new(
+                    counterexample,
+                    "domain-inclusion",
+                    WarrantBasis::Computed,
+                    Some(Standing::Refuted),
+                )],
             },
         ],
         (cases, key),
@@ -107,14 +121,30 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                     Status::Pass,
                     vec![withdrawal],
                 )],
-                obligations: WITHDRAWN_WITHOUT_SURVIVOR,
+                tasks: {
+                    let mut tasks = withdrawal_tasks(argument, withdrawal);
+                    tasks.push(OpenTaskKey::new("establish-warrant", None, &[]));
+                    tasks
+                },
+                arguments: vec![ExpectedArgument::new(
+                    argument,
+                    "least-zero",
+                    WarrantBasis::Computed,
+                    Some(Standing::Unresolved),
+                )],
             },
             AdjudicatedCase {
                 name: "domain-extension",
                 query: &coverage,
                 verdict: "refuted",
                 checks: vec![coverage_check()],
-                obligations: &[],
+                tasks: vec![],
+                arguments: vec![ExpectedArgument::new(
+                    counterexample,
+                    "domain-inclusion",
+                    WarrantBasis::Computed,
+                    Some(Standing::Refuted),
+                )],
             },
         ],
         (cases, key),

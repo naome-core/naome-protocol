@@ -162,8 +162,11 @@ fn source_independence<'a>(
         Ok(Standing::Refuted)
     } else {
         out.branches.push(branch);
-        out.obligations
-            .insert("independent custody and acquisition unknown".into());
+        out.open_named(
+            "independent-custody",
+            &[],
+            "independent custody and acquisition unknown",
+        );
         Ok(Standing::Unresolved)
     }
 }
@@ -283,16 +286,22 @@ pub(super) fn evaluate<'a>(
                 Standing::Supported
             } else {
                 if rider_only {
-                    out.obligations.insert("missing non-rider coverage".into());
+                    out.open_named("non-rider-coverage", &[], "missing non-rider coverage");
                 } else {
-                    out.obligations
-                        .insert("population coverage not established".into());
+                    out.open_named(
+                        "population-coverage",
+                        &[],
+                        "population coverage not established",
+                    );
                 }
                 if a.roles("comparison").next().is_none() {
-                    out.obligations.insert("missing causal comparison".into());
+                    out.open_named("causal-comparison", &[], "missing causal comparison");
                 } else {
-                    out.obligations
-                        .insert("comparison requires a causal identification warrant".into());
+                    out.open_named(
+                        "causal-identification",
+                        &[],
+                        "comparison requires a causal identification warrant",
+                    );
                 }
                 Standing::Unresolved
             }
@@ -361,8 +370,11 @@ pub(super) fn evaluate<'a>(
                     .push(json!({"mapping":"counterexample","witness":w}));
                 Standing::Refuted
             } else if !matches!(uf.as_str(), "endpoint-change" | "peak-to-peak") || mf != uf {
-                out.obligations
-                    .insert("definitions do not establish equivalence".into());
+                out.open_named(
+                    "definition-equivalence",
+                    &[],
+                    "definitions do not establish equivalence",
+                );
                 Standing::Unresolved
             } else if md < ud {
                 out.branches

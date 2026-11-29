@@ -134,6 +134,10 @@ pub enum ArchiveCommand {
         purpose: String,
     },
     /// Inspect a question and its linked plans, selections, evidence, execution and closure records, claims and assessments.
+    ///
+    /// Readback attestations identify signatures valid under the named key. The recipient decides
+    /// which signers to trust. Chunk availability reports read access at this snapshot within the
+    /// scan budget. Materialize the file to verify its complete contents.
     Question(DeferredArgs<research::QuestionArguments>),
     /// Write verified, permitted bytes. The output path must be new.
     Resolve {
@@ -239,6 +243,10 @@ pub enum ArchiveCommand {
         /// Maximum stream input in bytes, including metadata (default 256 MiB).
         #[arg(long, requires = "stream")]
         max_bytes: Option<u64>,
+        /// Set the archive-wide limit for unfinished page imports on success (initially 256 MiB).
+        /// Charges include packets per transfer, witness pages, checkpoints and backlink entries.
+        #[arg(long, requires = "paged")]
+        max_staged_bytes: Option<u64>,
         /// Read a stream from a trusted sender that supplies the blob access policies.
         #[arg(long)]
         stream: bool,
@@ -248,6 +256,8 @@ pub enum ArchiveCommand {
         long_about = "Inspect paged import checkpoints for this snapshot without changing the archive. Supplies and omissions describe the last checkpoint through completion. Older imports may have unknown counts. Completion means the inventory was examined; omitted objects may be unavailable."
     )]
     ImportStatus { head: Id },
+    /// Cancel an unfinished paged import and reclaim its unshared staging data.
+    ImportCancel { head: Id },
     /// Sign a minimal scoring-hull disclosure and write its packet to a new file.
     Project {
         head: Id,
@@ -804,12 +814,22 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             )
         }
         ArchiveCommand::ImportStatus { head } => {
-            print(json!({"head": head, "sessions": reader()?.exchange_import_status(head)?}))
+            let db = reader()?;
+            db.with_read_view(|| {
+                let (charged_bytes, limit_bytes) = db.exchange_staging_budget()?;
+                print(json!({"head": head, "sessions": db.exchange_import_status(head)?,
+                             "staging": {"charged_bytes": charged_bytes, "limit_bytes": limit_bytes}}))
+            })
+        }
+        ArchiveCommand::ImportCancel { head } => {
+            let cancelled = db_path.try_exists()? && open()?.cancel_exchange_import(head)?;
+            print(json!({"head": head, "cancelled": cancelled}))
         }
         ArchiveCommand::Import {
             file,
             stream,
             max_bytes,
+            max_staged_bytes,
             paged,
             member_head,
             expected_head,
@@ -825,7 +845,8 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                     "exchange page does not match expected head"
                 );
                 let mut db = open()?;
-                let progress = db.import_pinned_exchange_page(head, &page)?;
+                let progress =
+                    db.import_pinned_exchange_page_with_limit(head, &page, max_staged_bytes)?;
                 return print(progress);
             }
             let mut db = open()?;
@@ -920,16 +941,23 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 )?);
             }
             db.resolve(&snapshot, id, "read")?;
-            print(db.document(
-                &profile::attest(
-                    id,
-                    &scope,
-                    &role,
-                    profile::RESEARCH_POLICY,
-                    &signing_key(&key)?,
-                )?,
-                public,
-            )?)
+            let attestation = profile::attest(
+                id,
+                &scope,
+                &role,
+                profile::RESEARCH_POLICY,
+                &signing_key(&key)?,
+            )?;
+            let signed = if role == "readback" {
+                crate::store::InventoryReader::materialized(&db, &snapshot).deposit_derived(
+                    &attestation,
+                    &mut crate::store::ByteBudget::new(evaluation::default_byte_limit()),
+                    None,
+                )?
+            } else {
+                db.document(&attestation, public)?
+            };
+            print(signed)
         }
         ArchiveCommand::Verify {
             head,

@@ -1,7 +1,7 @@
-use super::{Receipt, Standing, default_byte_limit};
+use super::{OpenTask, Receipt, Standing, default_byte_limit};
 use crate::{
     payload::CAPTURED_EVIDENCE_SCOPE,
-    profile::{DependencyRole, Document, Kind, Link},
+    profile::{DependencyRole, Document, Kind, Link, RESEARCH_POLICY, verify_attestation},
     store::{
         Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader,
         Snapshot,
@@ -32,8 +32,20 @@ pub struct QuestionRecord {
     pub links: Vec<Link>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_status: Option<String>,
+    /// Signatures over this occurrence that match its scope and the named public key.
+    /// Trust in the signer is a separate decision for the recipient.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub readback_attestations: Vec<Id>,
+    /// Readability of the descriptor's referenced chunks at this horizon.
+    /// Materialization separately checks their sequence, length and digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_availability: Option<ReadStatus>,
     pub reported_standing: Option<Standing>,
     pub open_checks: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_tasks: Option<BTreeSet<OpenTask>>,
 }
 
 fn anchors(document: &Document, role: &str) -> bool {
@@ -49,6 +61,7 @@ fn anchors(document: &Document, role: &str) -> bool {
         Kind::Notice => matches!(role, "target" | "calibration" | "source-version"),
         Kind::Decision => matches!(role, "question" | "plan" | "claim" | "assessment"),
         Kind::Closure => matches!(role, "plan" | "decision" | "occurrence"),
+        Kind::Attestation => role == "signed-original" && is_readback(document),
         _ => false,
     }
 }
@@ -79,11 +92,18 @@ enum QuestionBacklinks {
     Scanned(BTreeMap<Id, BTreeSet<Id>>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecordState {
+/// A known missing input takes precedence over inputs that the budget did not reach.
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadStatus {
     Readable,
-    Unavailable,
     Unexamined,
+    Unavailable,
+}
+
+fn is_readback(document: &Document) -> bool {
+    document.kind == Kind::Attestation
+        && document.fields.get("role").and_then(|role| role.as_str()) == Some("readback")
 }
 
 struct QuestionWalk<'a> {
@@ -93,42 +113,42 @@ struct QuestionWalk<'a> {
     unavailable: BTreeSet<Id>,
     records_left: usize,
     dependency_limit: usize,
-    dependencies: BTreeMap<Id, Option<RecordState>>,
+    dependencies: BTreeMap<Id, Option<ReadStatus>>,
     read_budget: InventoryReadBudget,
     limited: bool,
     unscanned_from: Option<Id>,
 }
 
 impl QuestionWalk<'_> {
-    fn examine(&mut self, id: Id) -> Result<RecordState> {
+    fn examine(&mut self, id: Id) -> Result<ReadStatus> {
         if self.records_left == 0 {
             self.limited = true;
-            return Ok(RecordState::Unexamined);
+            return Ok(ReadStatus::Unexamined);
         }
         self.records_left -= 1;
         match self.inventory.read_bounded(id, &mut self.read_budget) {
             Ok(document) => {
                 self.documents.insert(id, document);
-                Ok(RecordState::Readable)
+                Ok(ReadStatus::Readable)
             }
             Err(error) if error.is::<InventoryBudgetExceeded>() => {
                 self.limited = true;
-                Ok(RecordState::Unexamined)
+                Ok(ReadStatus::Unexamined)
             }
             Err(_) => {
                 self.unavailable.insert(id);
                 self.limited = true;
-                Ok(RecordState::Unavailable)
+                Ok(ReadStatus::Unavailable)
             }
         }
     }
 
-    fn load(&mut self, id: Id) -> Result<RecordState> {
+    fn load(&mut self, id: Id) -> Result<ReadStatus> {
         if self.documents.contains_key(&id) {
-            return Ok(RecordState::Readable);
+            return Ok(ReadStatus::Readable);
         }
         if self.unavailable.contains(&id) {
-            return Ok(RecordState::Unavailable);
+            return Ok(ReadStatus::Unavailable);
         }
         match self.backlinks {
             QuestionBacklinks::Indexed { .. } => self.examine(id),
@@ -136,9 +156,9 @@ impl QuestionWalk<'_> {
                 if self.unscanned_from.is_some_and(|start| id >= start)
                     && self.inventory.contains(id)?
                 {
-                    Ok(RecordState::Unexamined)
+                    Ok(ReadStatus::Unexamined)
                 } else {
-                    Ok(RecordState::Unavailable)
+                    Ok(ReadStatus::Unavailable)
                 }
             }
         }
@@ -157,7 +177,7 @@ impl QuestionWalk<'_> {
                 if self.documents.contains_key(&id) || self.unavailable.contains(&id) {
                     continue;
                 }
-                if self.examine(id)? == RecordState::Unexamined {
+                if self.examine(id)? == ReadStatus::Unexamined {
                     self.unscanned_from = Some(id);
                     break 'scan;
                 }
@@ -201,13 +221,15 @@ impl QuestionWalk<'_> {
         };
         let mut related = Vec::new();
         for id in candidates.into_iter().filter(|id| id.is_record()) {
-            if self.load(id)? == RecordState::Readable {
+            if self.load(id)? == ReadStatus::Readable {
                 let document = &self.documents[&id];
                 if filter(document)
                     && document
                         .inputs
                         .iter()
                         .any(|edge| edge.target == target && anchors(document, &edge.role))
+                    && (document.kind != Kind::Attestation
+                        || self.documents[&target].kind == Kind::Occurrence)
                 {
                     related.push(id);
                 }
@@ -239,14 +261,14 @@ impl QuestionWalk<'_> {
             .collect()
     }
 
-    fn blob_dependency(&mut self, id: Id) -> RecordState {
+    fn blob_dependency(&mut self, id: Id) -> ReadStatus {
         if let Some(state) = self.dependencies[&id] {
             return state;
         }
         let state = match self.inventory.readable_bounded(id, &mut self.read_budget) {
-            Ok(()) => RecordState::Readable,
-            Err(error) if error.is::<InventoryBudgetExceeded>() => RecordState::Unexamined,
-            Err(_) => RecordState::Unavailable,
+            Ok(()) => ReadStatus::Readable,
+            Err(error) if error.is::<InventoryBudgetExceeded>() => ReadStatus::Unexamined,
+            Err(_) => ReadStatus::Unavailable,
         };
         self.dependencies.insert(id, Some(state));
         state
@@ -257,7 +279,7 @@ impl QuestionWalk<'_> {
         let mut queue = VecDeque::from([question]);
         queue.extend(self.claim_dependencies(question));
         while let Some(id) = queue.pop_front() {
-            if self.load(id)? == RecordState::Readable && related.insert(id) {
+            if self.load(id)? == ReadStatus::Readable && related.insert(id) {
                 if self.documents[&id].kind == Kind::Argument {
                     queue.extend(self.claim_dependencies(id));
                 }
@@ -280,16 +302,16 @@ impl QuestionWalk<'_> {
                 }
                 if !target.is_record() {
                     match self.blob_dependency(target) {
-                        RecordState::Readable => {}
-                        RecordState::Unexamined => self.limited = true,
-                        RecordState::Unavailable => {
+                        ReadStatus::Readable => {}
+                        ReadStatus::Unexamined => self.limited = true,
+                        ReadStatus::Unavailable => {
                             unavailable_inputs.insert(target);
                         }
                     }
                     continue;
                 }
                 match self.load(target)? {
-                    RecordState::Readable if related.insert(target) => {
+                    ReadStatus::Readable if related.insert(target) => {
                         queue.push_back(target);
                         for child in self.inbound(target, is_evidence_followup)? {
                             if related.insert(child) {
@@ -297,7 +319,7 @@ impl QuestionWalk<'_> {
                             }
                         }
                     }
-                    RecordState::Unavailable => {
+                    ReadStatus::Unavailable => {
                         unavailable_inputs.insert(target);
                     }
                     _ => {}
@@ -305,6 +327,33 @@ impl QuestionWalk<'_> {
             }
         }
         Ok((related, unavailable_inputs))
+    }
+
+    fn chunk_availability(
+        &mut self,
+        targets: impl Iterator<Item = Id>,
+        unavailable_inputs: &mut BTreeSet<Id>,
+    ) -> ReadStatus {
+        let mut status = ReadStatus::Readable;
+        for target in targets {
+            if !self.consider_dependency(target) {
+                return status.max(ReadStatus::Unexamined);
+            }
+            let state = if target.is_record() {
+                ReadStatus::Unavailable
+            } else {
+                self.blob_dependency(target)
+            };
+            match state {
+                ReadStatus::Unavailable => {
+                    unavailable_inputs.insert(target);
+                }
+                ReadStatus::Unexamined => self.limited = true,
+                ReadStatus::Readable => {}
+            }
+            status = status.max(state);
+        }
+        status
     }
 
     fn report(mut self, head: Id, question: Id) -> Result<QuestionView> {
@@ -316,83 +365,117 @@ impl QuestionWalk<'_> {
             }
             QuestionBacklinks::Scanned(_) => self.scan_remaining()?,
         }
-        let (related, unavailable_inputs) = self.related(question)?;
-        Ok(question_report(
+        let (related, mut unavailable_inputs) = self.related(question)?;
+        let mut signatures: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+        for &id in &related {
+            let document = &self.documents[&id];
+            if is_readback(document)
+                && let Ok(target) = document.one("signed-original")
+                && related.contains(&target)
+                && let Some(occurrence) = self.documents.get(&target)
+                && occurrence.kind == Kind::Occurrence
+                && verify_attestation(
+                    document,
+                    target,
+                    &occurrence.scope,
+                    "readback",
+                    RESEARCH_POLICY,
+                    &[document.subject.clone()].into(),
+                )
+                .is_ok()
+            {
+                signatures.entry(target).or_default().push(id);
+            }
+        }
+        let records = related
+            .iter()
+            .map(|id| {
+                let document = self
+                    .documents
+                    .remove(id)
+                    .expect("related documents were read");
+                let chunk_availability = document.is_chunk_descriptor().then(|| {
+                    self.chunk_availability(document.roles("chunk"), &mut unavailable_inputs)
+                });
+                question_record(
+                    *id,
+                    document,
+                    &related,
+                    signatures.remove(id).unwrap_or_default(),
+                    chunk_availability,
+                )
+            })
+            .collect();
+        Ok(QuestionView {
             head,
             question,
-            self.documents,
-            related,
+            records,
+            limited_coverage: self.limited
+                || self.unscanned_from.is_some()
+                || !unavailable_inputs.is_empty(),
             unavailable_inputs,
-            self.limited,
-            self.unscanned_from,
-        ))
+            unscanned_records_from: self.unscanned_from,
+        })
     }
 }
 
 fn is_evidence_followup(document: &Document) -> bool {
     document.kind == Kind::Notice
+        || is_readback(document)
         || (document.kind == Kind::Occurrence && document.scope == CAPTURED_EVIDENCE_SCOPE)
 }
 
-fn question_report(
-    head: Id,
-    question: Id,
-    mut documents: BTreeMap<Id, Document>,
-    related: BTreeSet<Id>,
-    unavailable_inputs: BTreeSet<Id>,
-    limited: bool,
-    unscanned_records_from: Option<Id>,
-) -> QuestionView {
-    let records = related
-        .iter()
-        .map(|id| {
-            let document = documents.remove(id).expect("related documents were read");
-            let record: Option<Receipt> = (document.kind == Kind::Assessment)
-                .then(|| document.field("original_transcript").ok())
-                .flatten();
-            let text = super::finite_sets::display_claim(&document)
-                .or_else(|| super::science::RawChange::display_claim(&document))
-                .or_else(|| super::typed_outcome::display(&document))
-                .or_else(|| {
-                    ["title", "statement", "note", "predicate", "reason"]
-                        .into_iter()
-                        .find_map(|key| document.field(key).ok())
-                })
-                .or_else(|| match document.kind {
-                    Kind::Occurrence => document.field("detail").ok(),
-                    Kind::Closure => document.field("result").ok(),
-                    _ => None,
-                });
-            QuestionRecord {
-                selection_status: if document.kind == Kind::Selection {
-                    document.field("status").ok()
-                } else {
-                    None
-                },
-                id: *id,
-                kind: document.kind,
-                subject: document.subject,
-                scope: document.scope,
-                text,
-                links: document
-                    .inputs
-                    .into_iter()
-                    .filter(|link| related.contains(&link.target))
-                    .collect(),
-                reported_standing: record.as_ref().and_then(|receipt| receipt.result),
-                open_checks: record.map_or_else(BTreeSet::new, |receipt| receipt.obligations),
-            }
+fn question_record(
+    id: Id,
+    document: Document,
+    related: &BTreeSet<Id>,
+    readback_attestations: Vec<Id>,
+    chunk_availability: Option<ReadStatus>,
+) -> QuestionRecord {
+    let mut record: Option<Receipt> = (document.kind == Kind::Assessment)
+        .then(|| document.field("original_transcript").ok())
+        .flatten();
+    let text = super::finite_sets::display_claim(&document)
+        .or_else(|| super::science::RawChange::display_claim(&document))
+        .or_else(|| super::typed_outcome::display(&document))
+        .or_else(|| {
+            ["title", "statement", "note", "predicate", "reason"]
+                .into_iter()
+                .find_map(|key| document.field(key).ok())
         })
-        .collect();
-    QuestionView {
-        head,
-        question,
-        records,
-        limited_coverage: limited
-            || unscanned_records_from.is_some()
-            || !unavailable_inputs.is_empty(),
-        unavailable_inputs,
-        unscanned_records_from,
+        .or_else(|| match document.kind {
+            Kind::Occurrence => document.field("detail").ok(),
+            Kind::Closure => document.field("result").ok(),
+            _ => None,
+        });
+    QuestionRecord {
+        selection_status: if document.kind == Kind::Selection {
+            document.field("status").ok()
+        } else {
+            None
+        },
+        execution_status: if document.kind == Kind::Occurrence {
+            document.field("execution").ok()
+        } else {
+            None
+        },
+        readback_attestations,
+        chunk_availability,
+        id,
+        kind: document.kind,
+        subject: document.subject,
+        scope: document.scope,
+        text,
+        links: document
+            .inputs
+            .into_iter()
+            .filter(|link| related.contains(&link.target))
+            .collect(),
+        reported_standing: record.as_ref().and_then(|receipt| receipt.result),
+        open_tasks: record
+            .as_mut()
+            .and_then(|receipt| receipt.open_tasks.take()),
+        open_checks: record.map_or_else(BTreeSet::new, |receipt| receipt.obligations),
     }
 }
 

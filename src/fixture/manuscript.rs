@@ -1,8 +1,10 @@
 //! A synthetic critical edition with two readings of a single manuscript passage.
-use super::{CONTESTED_OBLIGATIONS, WITHDRAWN_WITHOUT_SURVIVOR, fixture_key, put, query, sign};
+use super::{fixture_key, put, query, sign, withdrawal_tasks};
 use crate::{
-    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
-    evaluation::{Query, Status},
+    conformance::{
+        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_packet,
+    },
+    evaluation::{OpenTaskKey, Query, Standing, Status, WarrantBasis},
     profile::{Kind, Link, PUBLIC, RESEARCH_POLICY, link},
     store::{Archive, Snapshot},
     wire::Id,
@@ -288,22 +290,48 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 }
                 Ok(checks)
             };
-            let obligations: &[&str] = match want {
-                "contested" => CONTESTED_OBLIGATIONS,
-                "unresolved" => WITHDRAWN_WITHOUT_SURVIVOR,
-                "supported" => &[
-                    "argument under an admitted notice",
-                    "withdraw requires a fresh warrant for the affected argument",
-                ],
-                _ => &[],
+            let objection = *edition
+                .query
+                .arguments
+                .last()
+                .expect("edition always has an objection");
+            let mut tasks = if suffix == "s1" {
+                withdrawal_tasks(objection, edition.erratum)
+            } else {
+                vec![]
             };
+            match want {
+                "contested" => tasks.push(OpenTaskKey::new("adjudicate-conflict", None, &[])),
+                "unresolved" => tasks.push(OpenTaskKey::new("establish-warrant", None, &[])),
+                _ => {}
+            }
             let reading = |name, query| -> Result<_> {
                 Ok(AdjudicatedCase {
                     name,
                     query,
                     verdict: want,
                     checks: reading_evidence()?,
-                    obligations,
+                    tasks: tasks.clone(),
+                    arguments: edition
+                        .query
+                        .arguments
+                        .iter()
+                        .map(|&id| {
+                            let standing = if id != objection {
+                                Standing::Supported
+                            } else if suffix == "s1" {
+                                Standing::Unresolved
+                            } else {
+                                Standing::Refuted
+                            };
+                            ExpectedArgument::new(
+                                id,
+                                METHOD,
+                                WarrantBasis::Reviewed,
+                                Some(standing),
+                            )
+                        })
+                        .collect(),
                 })
             };
             let mut entries = vec![reading("reading", &edition.query)?];
@@ -329,7 +357,13 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                         )
                         .with_branches(vec![json!({"documents":2,"distinct_source_records":1})]),
                     ],
-                    obligations: &[],
+                    tasks: vec![],
+                    arguments: vec![ExpectedArgument::new(
+                        argument,
+                        "source-independence",
+                        WarrantBasis::Computed,
+                        Some(Standing::Refuted),
+                    )],
                 });
             }
             add_adjudicated_packet(

@@ -1,5 +1,5 @@
 use super::{
-    Assessment, Query, ReadInventory, Receipt, Standing, assess_with_inventory,
+    Assessment, OpenTask, Query, ReadInventory, Receipt, Standing, assess_with_inventory,
     check_receipt_budget, receipt_document,
 };
 use crate::{
@@ -32,6 +32,9 @@ pub struct Reassessment {
     pub receipt: Receipt,
     pub new_obligations: BTreeSet<String>,
     pub cleared_obligations: BTreeSet<String>,
+    /// Absent if the older receipt has no recoverable structured task attribution.
+    pub new_open_tasks: Option<BTreeSet<OpenTask>>,
+    pub cleared_open_tasks: Option<BTreeSet<OpenTask>>,
 }
 
 pub(crate) struct RebuiltReceipt {
@@ -78,7 +81,21 @@ pub(crate) fn rebuild_receipt(
         );
     }
     let view = InventoryReader::materialized(store, historical);
-    let document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
+    let mut document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
+    // Replay the original encoding when auditing a receipt written before structured tasks.
+    if recorded
+        .fields
+        .get("original_transcript")
+        .and_then(|value| value.get("open_tasks"))
+        .is_none()
+    {
+        document
+            .fields
+            .get_mut("original_transcript")
+            .and_then(|value| value.as_object_mut())
+            .expect("receipt_document emits an object transcript")
+            .remove("open_tasks");
+    }
     // The earlier public writer needs only the replayed content for an identity
     // audit. Issuing a derivative always checks the source grants within budget.
     let mut expected = document.encode(Id::blob(PUBLIC))?;
@@ -214,6 +231,16 @@ impl Archive {
         let mut query: Query = recorded.field("original_query")?;
         check_receipt_budget(&query)?;
         let original: Receipt = recorded.field("original_transcript")?;
+        let historical_tasks = match &original.open_tasks {
+            Some(tasks) => Some(tasks.clone()),
+            None => {
+                // Attribute old strings only when the old content can be independently replayed.
+                self.replay_receipt(Some(self.inventory_reader(head)?), previous)
+                    .ok()
+                    .filter(|audit| audit.matches)
+                    .and_then(|audit| audit.replayed.open_tasks)
+            }
+        };
         for &argument in arguments {
             if !query.arguments.contains(&argument) {
                 query.arguments.push(argument);
@@ -223,22 +250,47 @@ impl Archive {
         let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
         let id = super::deposit_receipt_in(&view, &query, &mut assessment, Some(previous))?;
         let receipt = assessment.receipt;
+        let deltas = historical_tasks
+            .as_ref()
+            .zip(receipt.open_tasks.as_ref())
+            .map(|(old, new)| {
+                let difference = |left: &BTreeSet<OpenTask>, right: &BTreeSet<OpenTask>| {
+                    let keys: BTreeSet<_> = right.iter().map(|task| &task.key).collect();
+                    left.iter()
+                        .filter(|task| !keys.contains(&task.key))
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                };
+                (difference(new, old), difference(old, new))
+            });
+        let (new_open_tasks, cleared_open_tasks) = deltas.unzip();
+        let messages =
+            |tasks: &BTreeSet<OpenTask>| tasks.iter().map(|task| task.message.clone()).collect();
         let result = Reassessment {
             previous,
             previous_head: recorded.one("snapshot")?,
             previous_standing: original.result,
             head: view.id()?,
             id,
-            new_obligations: receipt
-                .obligations
-                .difference(&original.obligations)
-                .cloned()
-                .collect(),
-            cleared_obligations: original
-                .obligations
-                .difference(&receipt.obligations)
-                .cloned()
-                .collect(),
+            new_obligations: new_open_tasks.as_ref().map(messages).unwrap_or_else(|| {
+                receipt
+                    .obligations
+                    .difference(&original.obligations)
+                    .cloned()
+                    .collect()
+            }),
+            cleared_obligations: cleared_open_tasks
+                .as_ref()
+                .map(messages)
+                .unwrap_or_else(|| {
+                    original
+                        .obligations
+                        .difference(&receipt.obligations)
+                        .cloned()
+                        .collect()
+                }),
+            new_open_tasks,
+            cleared_open_tasks,
             receipt,
         };
         tx.commit()?;
