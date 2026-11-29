@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
 pub mod manuscript;
+mod proof;
+mod survey;
 
 const SUBJECT: &str = "bar-7";
 const SCOPE: &str = "transition-1";
@@ -40,6 +42,12 @@ pub fn sign(store: &Archive, id: Id, scope: &str, role: &str, seed: u8) -> Resul
         Id::blob(PUBLIC),
     )
 }
+fn query(claim: Id, policy: Id, arguments: &[Id]) -> Result<Query> {
+    Ok(serde_json::from_value(
+        json!({"target": claim, "policy": policy, "arguments": arguments, "budget": 1000}),
+    )?)
+}
+
 pub fn policy(store: &Archive) -> Result<Id> {
     let pk = |n| hex::encode(fixture_key(n).verifying_key().to_bytes());
     put(
@@ -455,7 +463,8 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &[[140, 210]],
         &["fail"],
     )?;
-    let mut cases = crate::conformance::Cases::new();
+    use crate::conformance::{Cases, save_family_cases};
+    let mut measurement = Cases::new();
     let mut answers = crate::conformance::Answers::new();
     for (name, archive, view, qs, want) in [
         (
@@ -501,11 +510,24 @@ pub fn trial(directory: &Path) -> Result<Value> {
             view,
             qs,
             want,
-            (&mut cases, &mut answers),
+            (&mut measurement, &mut answers),
         )?;
     }
-    manuscript::add_to_suite(&case_dir, &mut cases, &mut answers)?;
-    crate::conformance::save_json(&case_dir.join("cases.json"), &cases)?;
+    let mut manuscript = Cases::new();
+    let mut proof = Cases::new();
+    let mut survey = Cases::new();
+    manuscript::add_to_suite(&case_dir, &mut manuscript, &mut answers)?;
+    proof::add_to_suite(&case_dir, &mut proof, &mut answers)?;
+    survey::add_to_suite(&case_dir, &mut survey, &mut answers)?;
+    save_family_cases(
+        &case_dir.join("cases.json"),
+        [
+            ("metrology", measurement),
+            ("textual-scholarship", manuscript),
+            ("mathematics", proof),
+            ("survey-research", survey),
+        ],
+    )?;
     crate::conformance::save_json(&case_dir.join("answers.json"), &answers)?;
     Ok(json!({
         "fixture": i,

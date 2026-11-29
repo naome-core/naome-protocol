@@ -6,15 +6,193 @@ use super::{
     },
     dependency_correction::DependencyCorrection,
 };
+use crate::store::{Closure, Snapshot};
 use crate::{
-    profile::{Document, Kind},
+    profile::{DependencyRole, Document, Kind},
     wire::Id,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default)]
+struct CalibrationDecisions {
+    admitted: BTreeSet<(Id, Id, Id)>,
+    excluded: BTreeSet<Id>,
+}
+
+impl CalibrationDecisions {
+    fn at_signed_horizon(transcript: Option<&Receipt>, original: &Snapshot) -> Self {
+        let mut decisions = Self::default();
+        let Some(receipt) = transcript.filter(|t| t.horizon_complete) else {
+            return decisions;
+        };
+        for check in &receipt.checks {
+            if check.test != "notice authority"
+                || !check.inputs.iter().all(|id| original.objects.contains(id))
+            {
+                continue;
+            }
+            match (check.status, check.inputs.as_slice()) {
+                (Status::Pass, &[id, signature, report])
+                    if receipt.visible_notices.contains(&id)
+                        && receipt.applicable_notices.contains(&id) =>
+                {
+                    decisions.admitted.insert((id, signature, report));
+                }
+                (Status::Fail, &[id])
+                    if receipt.visible_notices.contains(&id)
+                        && !receipt.applicable_notices.contains(&id) =>
+                {
+                    decisions.excluded.insert(id);
+                }
+                _ => {}
+            }
+        }
+        decisions
+    }
+}
+
 impl EvaluationContext<'_, '_> {
+    /// A signed judgement may use a different calibration policy even at the same horizon.
+    pub(super) fn calibration_requires_reassessment(
+        &self,
+        claim: &Document,
+        receipt: Id,
+        original: &Snapshot,
+        transcript: Option<&Receipt>,
+        lineage: &Closure,
+        out: &mut Receipt,
+    ) -> Result<bool> {
+        let keys: BTreeMap<String, BTreeSet<String>> = self.policy.field("keys")?;
+        let empty = BTreeSet::new();
+        let trusted = keys.get("calibration").unwrap_or(&empty);
+        let evidence = self.evidence_view();
+        let decisions = CalibrationDecisions::at_signed_horizon(transcript, original);
+        let mut pending = false;
+        let mut uses = None;
+        for &id in &self.inventory.notices {
+            let doc = &self.inventory.documents[&id];
+            let notice = Notice(doc);
+            if !notice.in_scope(&claim.scope)
+                || (self.scoped_corrections && DependencyCorrection::is_correction(doc))
+                || !doc
+                    .roles("calibration")
+                    .any(|cal| lineage.visited.contains(&cal))
+            {
+                continue;
+            }
+            let mut signatures = evidence
+                .signatures(id, &doc.scope, "calibration", trusted)
+                .peekable();
+            let current = signatures.peek().copied();
+            if !original.objects.contains(&id) && current.is_none() {
+                continue;
+            }
+            let uses = match &uses {
+                Some(uses) => uses,
+                None => uses.insert(self.delegated_calibration_uses(receipt, claim)?),
+            };
+            let mut applies = false;
+            for calibration in doc.roles("calibration") {
+                for coordinates in uses.get(&calibration).into_iter().flatten() {
+                    applies |= notice.calibration_applies(&claim.scope, *coordinates)?;
+                }
+            }
+            if !applies {
+                continue;
+            }
+            if let Some(signature) = current {
+                out.applicable_notices.insert(id);
+                let report =
+                    notice.calibration_evidence(|source| self.doc(source, Kind::Occurrence))?;
+                if let Some(sig) =
+                    signatures.find(|sig| decisions.admitted.contains(&(id, *sig, report)))
+                {
+                    out.check("notice authority", Status::Pass,
+                        "recipient verified the calibration authority and evidence cited by the signed assessment",
+                        &[id, sig, report]);
+                    continue;
+                }
+                out.unknown(
+                    "delegated calibration applicability",
+                    "reassess with the calibration correction admitted by the recipient",
+                    &[receipt, id, signature],
+                );
+            } else if decisions.excluded.contains(&id) {
+                out.check("notice authority", Status::Fail,
+                    "both policies excluded the calibration notice for lack of an admitted signature", &[id]);
+                continue;
+            } else {
+                out.unknown(
+                    "delegated calibration applicability",
+                    "reassess because the signed judgement lacks a matching calibration decision under the recipient policy",
+                    &[receipt, id],
+                );
+            }
+            pending = true;
+        }
+        Ok(pending)
+    }
+
+    /// Follow the scientific inputs of the judgement. The inventory of visible notices
+    /// and earlier receipts can also mention calibrations from unrelated studies.
+    fn delegated_calibration_uses<'a>(
+        &'a self,
+        receipt: Id,
+        claim: &'a Document,
+    ) -> Result<BTreeMap<Id, Vec<MeasurementUse<'a>>>> {
+        let mut uses = BTreeMap::<_, Vec<_>>::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![receipt];
+        while let Some(id) = pending.pop() {
+            if !id.is_record() || !seen.insert(id) {
+                continue;
+            }
+            let doc = self
+                .inventory
+                .documents
+                .get(&id)
+                .context("calibration dependency is unavailable")?;
+            match doc.kind {
+                Kind::Calibration => {
+                    uses.entry(id)
+                        .or_default()
+                        .push(MeasurementUse::from_claim(claim));
+                }
+                Kind::Argument
+                    if doc.fields.get("method").and_then(|v| v.as_str())
+                        == Some("simultaneous-bounds") =>
+                {
+                    let cal_id = doc.one("calibration")?;
+                    let calibration = self.doc(cal_id, Kind::Calibration)?;
+                    let coordinates = MeasurementUse::coordinates(
+                        calibration.fields.get("mode"),
+                        doc.fields.get("event"),
+                    )?;
+                    uses.entry(cal_id).or_default().push(coordinates);
+                }
+                // A recorded difference uses the positions on the gauge record directly.
+                Kind::Argument
+                    if doc.fields.get("method").and_then(|v| v.as_str())
+                        == Some("recorded-difference") => {}
+                Kind::Notice | Kind::Policy | Kind::Attestation => {}
+                _ => pending.extend(
+                    doc.inputs
+                        .iter()
+                        .filter(|edge| {
+                            matches!(
+                                doc.dependency_role(edge),
+                                DependencyRole::Evidence | DependencyRole::Outcome
+                            )
+                        })
+                        .map(|edge| edge.target),
+                ),
+            }
+        }
+        Ok(uses)
+    }
+
     fn applicable(
         &self,
         target: Id,

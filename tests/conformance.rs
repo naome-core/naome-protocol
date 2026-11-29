@@ -1336,19 +1336,30 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     );
     let submission = dir.path().join("actual.json");
     std::fs::write(&submission, &run.stdout)?;
-    let grade = || {
+    let grade = |key: &std::path::Path| {
         Command::new(nao)
             .arg("grade")
-            .arg(cases.join("answers.json"))
+            .arg(key)
             .arg(&submission)
             .output()
     };
-    let good = grade()?;
+    let good = grade(&cases.join("answers.json"))?;
     assert!(good.status.success());
     let score: Value = serde_json::from_slice(&good.stdout)?;
-    assert_eq!(score["correct"], 30);
+    assert_eq!(score["correct"], 37);
     assert_eq!(score["incorrect_acceptance"], 0);
     let mut wrong: Value = serde_json::from_slice(&run.stdout)?;
+    for (case, expected) in [
+        ("finite-set-proof/restricted-theorem", "supported"),
+        ("finite-set-proof/domain-extension", "refuted"),
+        ("finite-set-proof-revised/restricted-theorem", "unresolved"),
+        ("finite-set-proof-revised/domain-extension", "refuted"),
+        ("household-survey/distinct-households", "supported"),
+        ("household-survey/majority-completed-ballots", "supported"),
+        ("household-survey/majority-all-eligible", "unresolved"),
+    ] {
+        assert_eq!(wrong[case], expected, "{case}");
+    }
     assert_eq!(wrong["manuscript-s0/reading"], "contested");
     assert_eq!(wrong["manuscript-s1/reading"], "supported");
     assert_eq!(
@@ -1369,12 +1380,19 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     ] {
         assert_eq!(wrong[key], "refuted");
     }
-    wrong["restricted/above"] = json!("supported");
+    wrong["household-survey/majority-all-eligible"] = json!("supported");
     std::fs::write(&submission, serde_json::to_vec(&wrong)?)?;
-    let bad = grade()?;
+    let bad = grade(&cases)?;
     assert!(!bad.status.success());
     let score: Value = serde_json::from_slice(&bad.stdout)?;
     assert_eq!(score["incorrect_acceptance"], 1);
+    assert_eq!(
+        score["by_family"],
+        json!({
+            "metrology":{"correct":20,"total":20}, "textual-scholarship":{"correct":10,"total":10},
+            "mathematics":{"correct":4,"total":4}, "survey-research":{"correct":2,"total":3}
+        })
+    );
 
     let cases_path = cases.join("cases.json");
     let original: Value = serde_json::from_slice(&std::fs::read(&cases_path)?)?;

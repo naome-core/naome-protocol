@@ -486,18 +486,24 @@ impl<'db> EvaluationContext<'_, 'db> {
                     lineage.frontier.is_empty(),
                     "delegated dependencies are incomplete"
                 );
-                if self.new_calibration_corrections(
+                let transcript = r
+                    .fields
+                    .get("original_transcript")
+                    .map(Receipt::deserialize)
+                    .transpose()?;
+                if self.calibration_requires_reassessment(
                     c,
                     original,
                     &original_view,
-                    &lineage.visited,
+                    transcript.as_ref(),
+                    &lineage,
                     out,
                 )? {
                     return Ok(vec![]);
                 }
                 if self.scoped_corrections
                     && self.linked_calibration_requires_reassessment(
-                        r,
+                        transcript.as_ref(),
                         original,
                         &lineage.visited,
                         out,
@@ -509,8 +515,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                 let result = r.field("result")?;
                 let mut outcomes = vec![result];
                 let typed = c.field::<String>("predicate")? == "training-target";
-                if r.fields.contains_key("original_transcript") {
-                    let transcript: Receipt = r.field("original_transcript")?;
+                if let Some(transcript) = transcript {
                     ensure!(
                         transcript.result == Some(result),
                         "delegated transcript differs from its verdict"
@@ -553,64 +558,15 @@ impl<'db> EvaluationContext<'_, 'db> {
         }
     }
 
-    /// Withdrawals and challenges use the target role in `challenged`.
-    /// A local bias correction names the calibration and requires laboratory authority.
-    fn new_calibration_corrections(
-        &self,
-        claim: &Document,
-        receipt: Id,
-        original: &Snapshot,
-        lineage: &BTreeSet<Id>,
-        out: &mut Receipt,
-    ) -> Result<bool> {
-        let keys: BTreeMap<String, BTreeSet<String>> = self.policy.field("keys")?;
-        let Some(trusted) = keys.get("calibration") else {
-            return Ok(false);
-        };
-        let evidence = self.evidence_view();
-        let measurement = MeasurementUse::from_claim(claim);
-        let mut pending = false;
-        for &id in &self.inventory.notices {
-            let doc = &self.inventory.documents[&id];
-            let notice = Notice(doc);
-            if !notice.in_scope(&claim.scope)
-                || (self.scoped_corrections && DependencyCorrection::is_correction(doc))
-                || !doc.roles("calibration").any(|cal| lineage.contains(&cal))
-            {
-                continue;
-            }
-            let mut signatures = evidence.signatures(id, &doc.scope, "calibration", trusted);
-            let Some(signature) = signatures.next() else {
-                continue;
-            };
-            if original.objects.contains(&id)
-                && std::iter::once(signature)
-                    .chain(signatures)
-                    .any(|sig| original.objects.contains(&sig))
-            {
-                continue;
-            }
-            if notice.calibration_applies(&claim.scope, measurement)? {
-                out.unknown(
-                    "delegated calibration applicability",
-                    "delegated receipt requires reassessment after a calibration correction",
-                    &[receipt, id, signature],
-                );
-                pending = true;
-            }
-        }
-        Ok(pending)
-    }
-
     fn linked_calibration_requires_reassessment(
         &self,
-        previous: &Document,
+        transcript: Option<&Receipt>,
         receipt: Id,
         lineage: &BTreeSet<Id>,
         out: &mut Receipt,
     ) -> Result<bool> {
         let mut applied = BTreeSet::new();
-        if let Ok(transcript) = previous.field::<Receipt>("original_transcript") {
+        if let Some(transcript) = transcript {
             applied.extend(transcript.checks.iter().filter_map(|check| {
                 if check.test != CALIBRATION_IDENTITY_CHECK || check.status != Status::Pass {
                     return None;

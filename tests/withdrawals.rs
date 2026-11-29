@@ -899,3 +899,132 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
     );
     Ok(())
 }
+
+#[test]
+fn delegated_calibration_decisions_survive_exchange_only_under_compatible_authority() -> Result<()>
+{
+    let sender = Archive::memory()?;
+    let case = fixture::seed(&sender)?;
+    let direct = &case.queries[2];
+    let mut policy = sender.read_head(case.s0, case.policy, "read")?;
+    policy
+        .fields
+        .get_mut("keys")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("calibration");
+    let excluded = sender.document(&policy, Id::blob(PUBLIC))?;
+    let notice = fixture::notice(&sender, case.calibration, 80, 1)?;
+    let horizon = sender.snapshot_id("same signed notice under both policies", [case.s0].into())?;
+    let delegate = |archive: &Archive, head, query: &Query| -> Result<(Query, Id, Standing)> {
+        let (receipt, transcript) = archive.assess_and_deposit(head, query)?;
+        fixture::sign(archive, receipt, SCOPE, "assessor", 4)?;
+        let argument = put(
+            archive,
+            Kind::Argument,
+            SUBJECT,
+            SCOPE,
+            json!({"method":"delegated"}),
+            vec![link("claim", query.target), link("receipt", receipt)],
+        )?;
+        Ok((
+            Query {
+                arguments: vec![argument],
+                ..query.clone()
+            },
+            receipt,
+            transcript.result.unwrap(),
+        ))
+    };
+    // The recorded change cites the same gauge but uses no calibration adjustment.
+    let argument = sender.read_head(horizon, direct.arguments[0], "read")?;
+    let raw = raw_claim(&sender)?;
+    let raw_query = Query {
+        target: raw,
+        arguments: vec![raw_argument(
+            &sender,
+            raw,
+            argument.roles("reading").next().unwrap(),
+            1,
+        )?],
+        ..direct.clone()
+    };
+    let raw_head = sender.snapshot_id("recorded gauge change", [horizon].into())?;
+    let (forwarded_raw, _, raw_result) = delegate(&sender, raw_head, &raw_query)?;
+    assert_eq!(raw_result, Standing::Supported);
+    let mut originals = Vec::new();
+    for (policy, standing) in [
+        (case.policy, Standing::Refuted),
+        (excluded, Standing::Supported),
+    ] {
+        let (delegation, receipt, result) = delegate(
+            &sender,
+            horizon,
+            &Query {
+                policy,
+                ..direct.clone()
+            },
+        )?;
+        assert_eq!(result, standing);
+        originals.push((delegation, receipt, standing));
+    }
+    let signed = sender.snapshot("both scientific judgements", [horizon].into())?;
+    let mut recipient = Archive::memory()?;
+    recipient.import(&sender.export(&signed, "read")?)?;
+    let raw_readback = assess(
+        &recipient,
+        &signed,
+        &Query {
+            policy: excluded,
+            ..forwarded_raw
+        },
+    )?;
+    assert_eq!(raw_readback.result, Some(Standing::Supported));
+    assert!(!raw_readback.applicable_notices.contains(&notice));
+    for (delegation, receipt, expected) in originals {
+        assert!(recipient.replay_assessment(&signed, receipt)?.matches);
+        let local = if delegation.policy == excluded {
+            case.policy
+        } else {
+            excluded
+        };
+        let expected_direct = if local == case.policy {
+            Standing::Refuted
+        } else {
+            Standing::Supported
+        };
+        let at_recipient = |query: &Query| Query {
+            policy: local,
+            ..query.clone()
+        };
+        assert_eq!(
+            assess(&recipient, &signed, &at_recipient(direct))?.result,
+            Some(expected_direct)
+        );
+        let changed = assess(&recipient, &signed, &at_recipient(&delegation))?;
+        assert_eq!(changed.result, Some(Standing::Unresolved));
+        assert_eq!(
+            changed.applicable_notices.contains(&notice),
+            local == case.policy
+        );
+        assert!(
+            changed
+                .checks
+                .iter()
+                .any(|check| check.status == Status::Unknown
+                    && check.inputs.contains(&receipt)
+                    && check.inputs.contains(&notice))
+        );
+        // The next recipient can verify the reason the first recipient accepted or excluded the notice.
+        let (second, _, forwarded) = delegate(&recipient, signed.id()?, &delegation)?;
+        assert_eq!(forwarded, expected);
+        let next = recipient.snapshot("forwarded again", [signed.id()?].into())?;
+        assert_eq!(assess(&recipient, &next, &second)?.result, Some(expected));
+        assert_eq!(
+            assess(&recipient, &next, &at_recipient(&second))?.result,
+            Some(Standing::Unresolved)
+        );
+    }
+    Ok(())
+}

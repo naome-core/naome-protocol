@@ -1,5 +1,5 @@
 //! A synthetic critical edition with two readings of a single manuscript passage.
-use super::{fixture_key, put, sign};
+use super::{fixture_key, put, query, sign};
 use crate::{
     conformance::{Answers, Cases, add_packet},
     evaluation::Query,
@@ -89,12 +89,6 @@ impl Reading {
             ],
         )
     }
-}
-
-fn query(claim: Id, policy: Id, arguments: &[Id]) -> Result<Query> {
-    Ok(serde_json::from_value(
-        json!({"target": claim, "policy": policy, "arguments": arguments, "budget": 1000}),
-    )?)
 }
 
 fn independent_transcriptions(db: &Archive, policy: Id, first: Id, second: Id) -> Result<Query> {

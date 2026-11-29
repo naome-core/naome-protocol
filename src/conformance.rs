@@ -25,6 +25,28 @@ pub fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     writer.flush()?;
     Ok(())
 }
+/// Keep the existing flat case IDs so older consumers can read the same packets.
+pub(crate) fn save_family_cases(
+    path: &Path,
+    families: impl IntoIterator<Item = (&'static str, Cases)>,
+) -> Result<()> {
+    #[derive(Serialize)]
+    struct FamilyCase {
+        family: &'static str,
+        #[serde(flatten)]
+        case: Case,
+    }
+    let mut cases = BTreeMap::new();
+    for (family, group) in families {
+        for (id, case) in group {
+            ensure!(
+                cases.insert(id, FamilyCase { family, case }).is_none(),
+                "duplicate case ID across families"
+            );
+        }
+    }
+    save_json(path, &cases)
+}
 pub fn add_cases(
     dir: &Path,
     name: &str,
@@ -168,4 +190,33 @@ pub fn grade(answer_key: &Answers, submitted: &Answers) -> Result<Grade> {
             .insert(id.clone(), (want.clone(), got.clone()));
     }
     Ok(g)
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct FamilyScore {
+    total: usize,
+    correct: usize,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Classification {
+    family: Option<String>,
+}
+
+/// The suite owns the family classification. Submissions supply only their verdicts.
+pub(crate) fn family_scores(
+    cases: BTreeMap<String, Classification>,
+    key: &Answers,
+    grade: &Grade,
+) -> Result<BTreeMap<String, FamilyScore>> {
+    ensure!(key.keys().eq(cases.keys()), "case inventory mismatch");
+    let mut scores = BTreeMap::<_, FamilyScore>::new();
+    for (id, case) in cases {
+        let family = case.family.unwrap_or_else(|| "unclassified".into());
+        ensure!(!family.trim().is_empty(), "empty case family");
+        let score = scores.entry(family).or_default();
+        score.total += 1;
+        score.correct += usize::from(!grade.differences.contains_key(&id));
+    }
+    Ok(scores)
 }

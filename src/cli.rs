@@ -54,6 +54,7 @@ pub enum ArchiveCommand {
     Suite { directory: PathBuf },
     /// Compare an external submission with the adjudicated answer key.
     Grade {
+        /// Answer key JSON, or a suite directory to also report results by case family.
         answer_key: PathBuf,
         submission: PathBuf,
     },
@@ -419,9 +420,26 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             answer_key,
             submission,
         } => {
-            let g = crate::conformance::grade(&input(&answer_key)?, &input(&submission)?)?;
-            print(&g)?;
-            ensure!(g.correct == g.total, "conformance disagreement");
+            let suite = answer_key.is_dir().then_some(&answer_key);
+            let key = if let Some(dir) = suite {
+                input(&dir.join("answers.json"))?
+            } else {
+                input(&answer_key)?
+            };
+            let grade = crate::conformance::grade(&key, &input(&submission)?)?;
+            if let Some(dir) = suite {
+                let families = crate::conformance::family_scores(
+                    input(&dir.join("cases.json"))?,
+                    &key,
+                    &grade,
+                )?;
+                let mut report = serde_json::to_value(&grade)?;
+                report["by_family"] = serde_json::to_value(families)?;
+                print(report)?;
+            } else {
+                print(&grade)?;
+            }
+            ensure!(grade.correct == grade.total, "conformance disagreement");
             Ok(())
         }
         ArchiveCommand::Trial { directory } => print(fixture::trial(&directory)?),
