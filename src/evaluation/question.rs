@@ -348,9 +348,11 @@ fn question_report(
             let record: Option<Receipt> = (document.kind == Kind::Assessment)
                 .then(|| document.field("original_transcript").ok())
                 .flatten();
-            let text = ["title", "statement", "note", "predicate", "reason"]
-                .into_iter()
-                .find_map(|key| document.field(key).ok());
+            let text = super::finite_sets::display_claim(&document).or_else(|| {
+                ["title", "statement", "note", "predicate", "reason"]
+                    .into_iter()
+                    .find_map(|key| document.field(key).ok())
+            });
             QuestionRecord {
                 selection_status: if document.kind == Kind::Selection {
                     document.field("status").ok()

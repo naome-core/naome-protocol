@@ -1010,6 +1010,138 @@ fn restricted_proof_does_not_promote_the_theorem() -> Result<()> {
 }
 
 #[test]
+fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Result<()> {
+    let db = Archive::memory()?;
+    let policy = fixture::policy(&db)?;
+    let record =
+        |kind, fields, links| put(&db, kind, "finite sets", "natural order", fields, links);
+    let question = record(
+        Kind::Question,
+        json!({"title":"Which number is least?"}),
+        vec![],
+    )?;
+    let domain = "finite-nat-sets-containing-zero";
+    let zero = json!({"predicate":"least-element","domain":domain,"witness":0});
+    let one = json!({"predicate":"least-element","domain":domain,"witness":1});
+    let canonical = "Zero is the least element of every finite natural-number set containing zero.";
+    let false_statement = "1 is the least element of every set in the declared domain.";
+    let cases = [
+        (zero.clone(), None, Some(zero.clone()), Standing::Supported),
+        (
+            zero.clone(),
+            Some(false_statement),
+            None,
+            Standing::Unresolved,
+        ),
+        (
+            one.clone(),
+            Some(false_statement),
+            Some(one.clone()),
+            Standing::Unresolved,
+        ),
+        (one.clone(), None, Some(zero.clone()), Standing::Unresolved),
+        (zero.clone(), None, Some(one), Standing::Unresolved),
+        // Historical kernel and claim encoding, with its original public statement.
+        (
+            json!({"predicate":"least-element","domain":domain}),
+            Some(canonical),
+            None,
+            Standing::Supported,
+        ),
+    ];
+    for (mut proposition, statement, conclusion, expected) in cases {
+        let display = if proposition["witness"] == 1 {
+            "1 is the least element of every finite natural-number set containing zero."
+        } else {
+            canonical
+        };
+        proposition["title"] = json!("An arbitrary editorial title");
+        if let Some(statement) = statement {
+            proposition["statement"] = json!(statement);
+        }
+        let typed = proposition.get("witness").is_some() || conclusion.is_some();
+        let claim = record(Kind::Claim, proposition, vec![link("question", question)])?;
+        let mut derivation = json!({"kernel":"nat-order-zero","steps":["member-zero","zero-le-every-nat","least-intro"]});
+        if let Some(conclusion) = conclusion {
+            derivation["conclusion"] = conclusion;
+        }
+        let proof = record(Kind::Derivation, derivation, vec![])?;
+        let arg = record(
+            Kind::Argument,
+            json!({"method":"least-zero"}),
+            vec![link("claim", claim), link("proof", proof)],
+        )?;
+        let head = db.snapshot("finite-set proof", Default::default())?;
+        let query = serde_json::from_value(
+            json!({"target":claim,"policy":policy,"arguments":[arg],"budget":1000}),
+        )?;
+        let receipt = evaluation::assess(&db, &head, &query)?;
+        assert!(receipt.horizon_complete);
+        assert_eq!(receipt.result, Some(expected));
+        if typed && expected == Standing::Supported {
+            assert_eq!(receipt.branches[0]["conclusion"], zero);
+        }
+        let view = db.question_view(&head, question, 1000)?;
+        assert_eq!(
+            view.records
+                .iter()
+                .find(|record| record.id == claim)
+                .unwrap()
+                .text
+                .as_deref(),
+            Some(display)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn anonymous_forms_remain_observations_without_an_exact_unit_count() -> Result<()> {
+    for (identities, known, missing) in [
+        ([json!(""), json!("")], 0, 2),
+        ([json!("A"), json!(" \t")], 1, 1),
+        ([Value::Null, Value::Null], 0, 2),
+    ] {
+        let receipt = argument_case(
+            "sample-description",
+            json!({"predicate":"sample-reports","count":1}),
+            |db| {
+                identities
+                    .into_iter()
+                    .enumerate()
+                    .map(|(sheet, identity)| {
+                        let mut fields = json!({"sheet":sheet,"population":"subject"});
+                        if !identity.is_null() {
+                            fields["respondent"] = identity;
+                        }
+                        Ok(link(
+                            "response",
+                            put(db, Kind::Occurrence, "subject", "scope", fields, vec![])?,
+                        ))
+                    })
+                    .collect()
+            },
+            json!({}),
+        )?;
+        assert_eq!(receipt.result, Some(Standing::Unresolved));
+        assert_eq!(
+            receipt.branches,
+            [
+                json!({"response_records":2,"identified_units":known,"unidentified_responses":missing})
+            ]
+        );
+        let check = receipt
+            .checks
+            .iter()
+            .find(|c| c.test == "respondent identity")
+            .unwrap();
+        assert_eq!(check.status, Status::Unknown);
+        assert_eq!(check.inputs.len(), missing);
+    }
+    Ok(())
+}
+
+#[test]
 fn transcription_locators_do_not_multiply_witnesses() -> Result<()> {
     for locators in [vec!["folio 1"], vec!["folio 1", "folio 2"]] {
         let receipt = argument_case(
@@ -1078,6 +1210,11 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
     let p14 = copy("p14", other)?;
     let p6 = copy("p6", other)?;
     // Extend the published example to separate remote shared descent from ambiguous descent.
+    let open = record(Kind::Question, "Which exemplar was used?", vec![])?;
+    let open_a = copy("unknown source A", open)?;
+    let open_b = copy("unknown source B", open)?;
+    let derived_a = copy("later edition A", open_a)?;
+    let derived_b = copy("later edition B", open_b)?;
     let cousin_parent = copy("another copy of p9", original)?;
     let cousin = copy("a later copy", cousin_parent)?;
     let ambiguous = record(
@@ -1100,6 +1237,8 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         (p3, cousin, Standing::Refuted),
         (p3, uncertain, Standing::Unresolved),
         (p3, p14, Standing::Unresolved),
+        (open_a, open_b, Standing::Unresolved),
+        (derived_a, derived_b, Standing::Unresolved),
         (p3, cites, Standing::Unresolved),
     ] {
         let argument = put(
@@ -1116,6 +1255,20 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         )?;
         cases.push((argument, expected));
     }
+    let mixed = put(
+        &author,
+        Kind::Argument,
+        "Parzival",
+        "textual descent",
+        json!({"method":"source-independence"}),
+        vec![
+            link("claim", claim),
+            link("transcription", p3),
+            link("transcription", cousin),
+            link("transcription", open_a),
+        ],
+    )?;
+    cases.push((mixed, Standing::Refuted));
     let head = author.snapshot("witnesses", Default::default())?;
     let mut peer = Archive::memory()?;
     peer.import(&author.export(&head, "read")?)?;
@@ -1126,6 +1279,15 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         let receipt = evaluation::assess(&peer, &head, &q)?;
         assert!(receipt.horizon_complete && receipt.frontier.is_empty());
         assert_eq!(receipt.result, Some(expected));
+        if arg == mixed {
+            assert_eq!(receipt.branches[0]["shared_manuscript"], json!(original));
+            assert!(
+                receipt
+                    .checks
+                    .iter()
+                    .any(|c| c.test == "manuscript descent" && c.inputs.contains(&open))
+            );
+        }
         let id = evaluation::deposit_receipt(&peer, &head, &q, &receipt)?;
         assert!(peer.replay_local_assessment(id)?.matches);
     }
@@ -1348,7 +1510,26 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     let score: Value = serde_json::from_slice(&good.stdout)?;
     assert_eq!(score["correct"], 37);
     assert_eq!(score["incorrect_acceptance"], 0);
-    let mut wrong: Value = serde_json::from_slice(&run.stdout)?;
+    let full_grade = grade(&cases)?;
+    assert!(
+        full_grade.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full_grade.stdout)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&full_grade.stdout)?["mode"],
+        "receipts"
+    );
+    let receipts: Value = serde_json::from_slice(&run.stdout)?;
+    let flat = Command::new(nao)
+        .args(["suite", "--verdicts-only"])
+        .arg(&cases)
+        .output()?;
+    assert!(flat.status.success());
+    std::fs::write(&submission, &flat.stdout)?;
+    assert!(!grade(&cases)?.status.success());
+    assert!(grade(&cases.join("answers.json"))?.status.success());
+    let wrong: Value = serde_json::from_slice(&flat.stdout)?;
     for (case, expected) in [
         ("finite-set-proof/restricted-theorem", "supported"),
         ("finite-set-proof/domain-extension", "refuted"),
@@ -1380,7 +1561,8 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     ] {
         assert_eq!(wrong[key], "refuted");
     }
-    wrong["household-survey/majority-all-eligible"] = json!("supported");
+    let mut wrong = receipts.clone();
+    wrong["household-survey/majority-all-eligible"]["receipt"]["result"] = json!("supported");
     std::fs::write(&submission, serde_json::to_vec(&wrong)?)?;
     let bad = grade(&cases)?;
     assert!(!bad.status.success());
@@ -1396,6 +1578,58 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
 
     let cases_path = cases.join("cases.json");
     let original: Value = serde_json::from_slice(&std::fs::read(&cases_path)?)?;
+    let open_cases = [
+        "finite-set-proof-revised/restricted-theorem",
+        "manuscript-objection-only-s1/reading",
+        "household-survey/majority-all-eligible",
+    ];
+    let mut limited = original.clone();
+    let mut missing_grounds = receipts.clone();
+    for id in open_cases {
+        limited[id]["query"]["budget"] = json!(1);
+        let checks = missing_grounds[id]["receipt"]["checks"]
+            .as_array_mut()
+            .unwrap();
+        for check in checks {
+            if check["test"] == "scoped notice"
+                || check["test"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("warrant criterion ")
+            {
+                // Preserve the verdict, check name and status, but remove the scoped evidence.
+                check["inputs"] = json!([]);
+            }
+        }
+    }
+    std::fs::write(&submission, serde_json::to_vec(&missing_grounds)?)?;
+    let bad = grade(&cases)?;
+    assert!(!bad.status.success());
+    let score: Value = serde_json::from_slice(&bad.stdout)?;
+    assert_eq!(score["correct"], 34);
+    assert_eq!(score["differences"], json!({}));
+    for id in open_cases {
+        assert!(
+            score["evidence_failures"][id]
+                .as_str()
+                .unwrap()
+                .contains("missing")
+        );
+    }
+
+    std::fs::write(&cases_path, serde_json::to_vec(&limited)?)?;
+    let run = Command::new(nao).arg("suite").arg(&cases).output()?;
+    assert!(run.status.success());
+    std::fs::write(&submission, &run.stdout)?;
+    for key in [&cases, &cases.join("answers.json")] {
+        let bad = grade(key)?;
+        assert!(!bad.status.success());
+        let score: Value = serde_json::from_slice(&bad.stdout)?;
+        assert_eq!(score["correct"], 34);
+        for id in open_cases {
+            assert_eq!(score["differences"][id], json!(["unresolved", "unknown"]));
+        }
+    }
     let full = &original["corrected/score-above"];
     let mut record_limited = full.clone();
     record_limited["query"]["budget"] = json!(1);
@@ -1407,7 +1641,10 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         "c-byte-limit": byte_limited,
     });
     std::fs::write(cases_path, serde_json::to_vec(&mixed)?)?;
-    let run = Command::new(nao).arg("suite").arg(cases).output()?;
+    let run = Command::new(nao)
+        .args(["suite", "--verdicts-only"])
+        .arg(cases)
+        .output()?;
     assert!(
         run.status.success(),
         "{}",
@@ -1417,6 +1654,116 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         serde_json::from_slice::<Value>(&run.stdout)?,
         json!({"a-record-limit": "unknown", "b-full": "fail", "c-byte-limit": "unknown"})
     );
+    Ok(())
+}
+
+#[test]
+fn signed_native_scientific_receipts_recheck_the_original_inputs() -> Result<()> {
+    let db = Archive::memory()?;
+    let policy = fixture::policy(&db)?;
+    let record = |kind, fields, links| put(&db, kind, "subject", "scope", fields, links);
+    let question = record(Kind::Question, json!({"title":"Which exemplar?"}), vec![])?;
+    let copy = |name| {
+        record(
+            Kind::Derivation,
+            json!({"edition":name}),
+            vec![link("manuscript", question)],
+        )
+    };
+    let proof = record(
+        Kind::Derivation,
+        json!({"kernel":"nat-order-zero","steps":["member-zero","zero-le-every-nat","least-intro"]}),
+        vec![],
+    )?;
+    let form = record(
+        Kind::Occurrence,
+        json!({"population":"subject","respondent":" "}),
+        vec![],
+    )?;
+    for (method, fields, mut inputs, historical, current) in [
+        (
+            "source-independence",
+            json!({"predicate":"independent-witnesses"}),
+            vec![
+                link("transcription", copy("A")?),
+                link("transcription", copy("B")?),
+            ],
+            Standing::Refuted,
+            Standing::Unresolved,
+        ),
+        (
+            "least-zero",
+            json!({"predicate":"least-element","domain":"finite-nat-sets-containing-zero","witness":1}),
+            vec![link("proof", proof)],
+            Standing::Supported,
+            Standing::Unresolved,
+        ),
+        (
+            "sample-description",
+            json!({"predicate":"sample-reports","count":1}),
+            vec![link("response", form)],
+            Standing::Supported,
+            Standing::Unresolved,
+        ),
+        (
+            "least-zero",
+            json!({"predicate":"least-element","domain":"finite-nat-sets-containing-zero"}),
+            vec![link("proof", proof)],
+            Standing::Supported,
+            Standing::Supported,
+        ),
+    ] {
+        let claim = record(Kind::Claim, fields, vec![])?;
+        inputs.push(link("claim", claim));
+        let arg = record(Kind::Argument, json!({"method":method}), inputs)?;
+        let head = db.snapshot_id("submitted evidence", Default::default())?;
+        let q: Query = serde_json::from_value(
+            json!({"target":claim,"policy":policy,"arguments":[arg],"budget":1000}),
+        )?;
+        let (issued, mut transcript) = db.assess_and_deposit(head, &q)?;
+        assert_eq!(transcript.result, Some(current));
+        // Model a native assessment signed before the source and proposition checks existed.
+        let saved = db.snapshot("current assessment", [head].into())?;
+        let mut old = db.read(&saved, issued, "read")?;
+        transcript.result = Some(historical);
+        transcript.argument_evidence[0].result = Some(historical);
+        old.fields.insert("result".into(), json!(historical));
+        old.fields
+            .insert("original_transcript".into(), json!(transcript));
+        let prior = db.document(&old, Id::blob(PUBLIC))?;
+        fixture::sign(&db, prior, "scope", "assessor", 4)?;
+        let forwarded = record(
+            Kind::Argument,
+            json!({"method":"delegated"}),
+            vec![link("receipt", prior), link("claim", claim)],
+        )?;
+        let latest = db.snapshot("signed historical assessment", [saved.id()?].into())?;
+        let mut peer = Archive::memory()?;
+        peer.import(&db.export(&latest, "read")?)?;
+        assert_eq!(
+            peer.replay_assessment(&latest, prior)?.matches,
+            current == historical
+        );
+        let receipt = evaluation::assess(
+            &peer,
+            &latest,
+            &Query {
+                arguments: vec![forwarded],
+                ..q
+            },
+        )?;
+        assert!(receipt.horizon_complete);
+        assert_eq!(receipt.result, Some(current));
+        assert_eq!(
+            receipt
+                .obligations
+                .iter()
+                .any(|reason| reason.contains("reassess")),
+            current != historical,
+            "{method}: {:?}",
+            receipt.obligations
+        );
+    }
     Ok(())
 }
 

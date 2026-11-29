@@ -24,6 +24,7 @@ fn source_independence<'a>(
     let witnesses: BTreeSet<_> = argument.roles("transcription").collect();
     let mut owners: BTreeMap<_, _> = witnesses.iter().map(|&id| (id, id)).collect();
     let mut immediate = BTreeSet::new();
+    let mut shared_immediate = false;
     let mut shared = None;
     for &witness in &witnesses {
         let doc = source(argument_id, witness)?;
@@ -35,9 +36,19 @@ fn source_independence<'a>(
         );
         let mut child = witness;
         let mut parent = doc.one("manuscript")?;
-        immediate.insert(parent);
         loop {
             let exemplar = source(child, parent)?;
+            if !matches!(exemplar.kind, Kind::Occurrence | Kind::Derivation) {
+                out.unknown(
+                    "manuscript descent",
+                    "the exemplar reference does not identify a manuscript occurrence or derivation",
+                    &[child, parent],
+                );
+                break;
+            }
+            if child == witness {
+                shared_immediate |= !immediate.insert(parent);
+            }
             if let Some(owner) = owners.get(&parent) {
                 if *owner != witness {
                     shared.get_or_insert(parent);
@@ -67,7 +78,7 @@ fn source_independence<'a>(
     let mut branch =
         json!({"documents": witnesses.len(), "distinct_source_records": immediate.len()});
     if let Some(id) = shared {
-        if immediate.len() >= witnesses.len() {
+        if !shared_immediate {
             // The immediate-source counts alone do not show this intersection.
             branch["shared_manuscript"] = json!(id);
         }
@@ -85,10 +96,10 @@ pub(super) fn evaluate<'a>(
     method: &str,
     c: &Document,
     a: &Document,
-    read: impl Fn(Id) -> Result<&'a Document>,
+    mut read: impl FnMut(Id) -> Result<&'a Document>,
     out: &mut Receipt,
     proof: &mut ArgumentEvidence,
-) -> Result<Vec<Standing>> {
+) -> Result<Standing> {
     let pred: String = c.field("predicate")?;
     let argument = proof.argument;
     let mut source = |record, id| -> Result<&'a Document> {
@@ -122,32 +133,26 @@ pub(super) fn evaluate<'a>(
         }
         ("least-zero", "least-element") => {
             let theorem = evidence("proof", Kind::Derivation)?;
-            ensure!(
-                theorem.field::<String>("kernel")? == "nat-order-zero"
-                    && theorem.field::<Vec<String>>("steps")?
-                        == ["member-zero", "zero-le-every-nat", "least-intro"]
-                    && c.field::<String>("domain")? == "finite-nat-sets-containing-zero"
-                    && theorem.subject == c.subject
-                    && theorem.scope == c.scope,
-                "unsupported foundation, proof or domain"
-            );
+            let conclusion = super::finite_sets::Proposition::check_proof(c, theorem)?;
+            // Preserve the transcript encoding of the implicit-witness profile.
+            if c.fields.contains_key("witness") || theorem.fields.contains_key("conclusion") {
+                out.branches.push(json!({"conclusion": conclusion}));
+            }
             Standing::Supported
         }
         ("domain-inclusion", "covers-domain") => {
             let narrow = evidence("restricted", Kind::Claim)?;
-            ensure!(
-                narrow.subject == c.subject
-                    && narrow.scope == c.scope
-                    && narrow.field::<String>("domain")? == "finite-nat-sets-containing-zero"
-                    && c.field::<String>("domain")? == "nonempty-finite-nat-sets",
-                "unknown domain inclusion"
-            );
+            let conclusion = super::finite_sets::Proposition::check_domains(c, narrow)?;
             let witness: Vec<u64> = a.field("witness")?;
             ensure!(
                 !witness.is_empty() && !witness.contains(&0),
                 "invalid coverage counterexample"
             );
-            out.branches.push(json!({"counterexample":witness}));
+            let mut branch = json!({"counterexample":witness});
+            if c.fields.contains_key("restricted_domain") {
+                branch["conclusion"] = json!(conclusion);
+            }
+            out.branches.push(branch);
             Standing::Refuted
         }
         ("source-independence", "independent-witnesses") => {
@@ -157,7 +162,10 @@ pub(super) fn evaluate<'a>(
         | ("survey-identification", "population-effect") => {
             let mut units = BTreeSet::new();
             let mut rider_only = true;
-            for id in a.roles("response") {
+            let responses: BTreeSet<_> = a.roles("response").collect();
+            ensure!(!responses.is_empty(), "empty sample");
+            let mut unidentified = Vec::new();
+            for &id in &responses {
                 let r = source(argument, id)?;
                 ensure!(
                     r.kind == Kind::Occurrence
@@ -167,12 +175,30 @@ pub(super) fn evaluate<'a>(
                 );
                 rider_only &=
                     r.fields.get("sampling_frame").and_then(|v| v.as_str()) == Some("route-riders");
-                units.insert(r.field::<String>("respondent")?);
+                match r.fields.get("respondent").and_then(|value| value.as_str()) {
+                    Some(identity) if !identity.trim().is_empty() => {
+                        units.insert(identity);
+                    }
+                    _ => unidentified.push(id),
+                }
             }
-            ensure!(!units.is_empty(), "empty sample");
-            out.branches
-                .push(json!({"unique_reported_units":units.len()}));
-            if pred == "sample-reports" {
+            if unidentified.is_empty() {
+                out.branches
+                    .push(json!({"unique_reported_units":units.len()}));
+            } else {
+                out.unknown(
+                    "respondent identity",
+                    "respondent identity is unknown",
+                    &unidentified,
+                );
+                out.branches.push(
+                    json!({"response_records":responses.len(), "identified_units":units.len(),
+                    "unidentified_responses":unidentified.len()}),
+                );
+            }
+            if pred == "sample-reports" && !unidentified.is_empty() {
+                Standing::Unresolved
+            } else if pred == "sample-reports" {
                 ensure!(
                     c.field::<usize>("count")? == units.len(),
                     "claimed sample count disagrees"
@@ -282,7 +308,7 @@ pub(super) fn evaluate<'a>(
         basis: "executed pinned research profile rule".into(),
         inputs: a.inputs.iter().map(|i| i.target).collect(),
     });
-    Ok(vec![conclusion])
+    Ok(conclusion)
 }
 
 #[cfg(test)]

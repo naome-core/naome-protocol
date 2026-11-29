@@ -1,7 +1,8 @@
 //! A synthetic household survey. Duplicate forms and blank responses have distinct effects.
 use super::{fixture_key, put, query, sign};
 use crate::{
-    conformance::{Answers, Cases, add_packet},
+    conformance::{Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
+    evaluation::Status,
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
 };
@@ -9,7 +10,7 @@ use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
 
-pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers) -> Result<()> {
+pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) -> Result<()> {
     let db = Archive::memory()?;
     let subject = "Households on the survey roster";
     let scope = "Transport proposal ballot";
@@ -25,14 +26,14 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers)
         }),
         vec![],
     )?;
-    let key = hex::encode(fixture_key(10).verifying_key().to_bytes());
+    let reviewer_key = hex::encode(fixture_key(10).verifying_key().to_bytes());
     let policy = put(
         &db,
         Kind::Policy,
         subject,
         RESEARCH_POLICY,
         json!({
-            "source_required_for":["household-majority"],"keys":{"survey-reviewer":[key]}
+            "source_required_for":["household-majority"],"keys":{"survey-reviewer":[reviewer_key]}
         }),
         vec![link("warrant-profile", profile)],
     )?;
@@ -87,29 +88,60 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers)
                 link("review", review),
             ],
         )?;
-        query(claim, policy, &[arg])
+        Ok((query(claim, policy, &[arg])?, review))
     };
-    let answered = majority(
+    let (answered, answered_review) = majority(
         "Only completed ballots are eligible.",
         "pass",
         "Six of ten completed ballots favour the proposal.",
     )?;
-    let roster = majority(
+    let (roster, roster_review) = majority(
         "All rostered households are eligible.",
         "unknown",
         "Between six and eleven of fifteen may favour the proposal.",
     )?;
     let head = db.snapshot("Household ballot returns", Default::default())?;
-    add_packet(
+    let reviewed = |arg, review, status| {
+        vec![
+            RequiredCheck::new(arg, "review signature", Status::Pass, vec![review]),
+            RequiredCheck::new(
+                arg,
+                format!("warrant criterion {profile}/majority"),
+                status,
+                vec![review],
+            ),
+        ]
+    };
+    add_adjudicated_packet(
         dir,
         "household-survey",
         &db,
         &head,
         [
-            ("distinct-households", &reported, "supported"),
-            ("majority-completed-ballots", &answered, "supported"),
-            ("majority-all-eligible", &roster, "unresolved"),
+            (
+                "distinct-households",
+                &reported,
+                "supported",
+                vec![RequiredCheck::new(
+                    count_arg,
+                    "sample-description",
+                    Status::Pass,
+                    forms,
+                )],
+            ),
+            (
+                "majority-completed-ballots",
+                &answered,
+                "supported",
+                reviewed(answered.arguments[0], answered_review, Status::Pass),
+            ),
+            (
+                "majority-all-eligible",
+                &roster,
+                "unresolved",
+                reviewed(roster.arguments[0], roster_review, Status::Unknown),
+            ),
         ],
-        (cases, answers),
+        (cases, key),
     )
 }

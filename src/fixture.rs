@@ -1,5 +1,5 @@
 use crate::{
-    evaluation::{Query, Receipt, Standing, assess, deposit_receipt},
+    evaluation::{Query, Receipt, Standing, Status, assess, deposit_receipt},
     learning::{Example, TrainingRequest},
     profile::{Document, Kind, Link, PUBLIC, RESEARCH_POLICY, attest, link},
     store::{Archive, Snapshot},
@@ -463,9 +463,12 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &[[140, 210]],
         &["fail"],
     )?;
-    use crate::conformance::{Cases, save_family_cases};
+    use crate::conformance::{
+        Cases, MEASUREMENT_CASES, RequiredCheck, SuiteKey, add_adjudicated_packet,
+        save_family_cases,
+    };
     let mut measurement = Cases::new();
-    let mut answers = crate::conformance::Answers::new();
+    let mut key = SuiteKey::default();
     for (name, archive, view, qs, want) in [
         (
             "source",
@@ -503,22 +506,42 @@ pub fn trial(directory: &Path) -> Result<Value> {
             ["fail", "fail", "unresolved", "unresolved"],
         ),
     ] {
-        crate::conformance::add_cases(
+        let mut entries = Vec::new();
+        for ((suffix, q), outcome) in MEASUREMENT_CASES.into_iter().zip(qs).zip(want) {
+            let argument = q.arguments[0];
+            let inputs = archive.read(view, argument, "read")?;
+            let check = if name == "restricted" {
+                let projection = vec![inputs.one("projection")?];
+                if outcome == "unresolved" {
+                    RequiredCheck::new(argument, "physical warrant", Status::Unknown, projection)
+                } else {
+                    RequiredCheck::new(argument, "certified hull score", Status::Fail, projection)
+                }
+            } else {
+                RequiredCheck::new(
+                    argument,
+                    "arithmetic replay",
+                    Status::Pass,
+                    inputs.roles("reading").collect(),
+                )
+            };
+            entries.push((suffix, q, outcome, vec![check]));
+        }
+        add_adjudicated_packet(
             &case_dir,
             name,
             archive,
             view,
-            qs,
-            want,
-            (&mut measurement, &mut answers),
+            entries,
+            (&mut measurement, &mut key),
         )?;
     }
     let mut manuscript = Cases::new();
     let mut proof = Cases::new();
     let mut survey = Cases::new();
-    manuscript::add_to_suite(&case_dir, &mut manuscript, &mut answers)?;
-    proof::add_to_suite(&case_dir, &mut proof, &mut answers)?;
-    survey::add_to_suite(&case_dir, &mut survey, &mut answers)?;
+    manuscript::add_to_suite(&case_dir, &mut manuscript, &mut key)?;
+    proof::add_to_suite(&case_dir, &mut proof, &mut key)?;
+    survey::add_to_suite(&case_dir, &mut survey, &mut key)?;
     save_family_cases(
         &case_dir.join("cases.json"),
         [
@@ -528,7 +551,8 @@ pub fn trial(directory: &Path) -> Result<Value> {
             ("survey-research", survey),
         ],
     )?;
-    crate::conformance::save_json(&case_dir.join("answers.json"), &answers)?;
+    crate::conformance::save_json(&case_dir.join("answers.json"), &key.answers)?;
+    crate::conformance::save_json(&case_dir.join("evidence.json"), &key.evidence)?;
     Ok(json!({
         "fixture": i,
         "native_queries": native_queries,

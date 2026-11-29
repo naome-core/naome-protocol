@@ -13,6 +13,7 @@ mod replay;
 mod reviewed_warrant;
 mod typed_outcome;
 
+mod finite_sets;
 mod science;
 #[cfg(feature = "cli")]
 pub(crate) use argument_evidence::argument_methods;
@@ -554,7 +555,8 @@ impl<'db> EvaluationContext<'_, 'db> {
                 },
                 out,
                 proof,
-            ),
+            )
+            .map(|standing| vec![standing]),
         }
     }
 

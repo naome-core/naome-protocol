@@ -554,14 +554,44 @@ impl EvaluationContext<'_, '_> {
         Ok(())
     }
 
-    /// Older native assessments can carry decisive results computed without
-    /// checking the claim's operand qualifiers or measurement event.
+    fn verify_computed_rule(
+        &self,
+        method: &str,
+        claim: &Document,
+        argument: &Document,
+        id: Id,
+        remaining: &mut usize,
+    ) -> Result<Option<Standing>> {
+        let mut out = Receipt::default();
+        let mut proof = ArgumentEvidence::new(id, Some(argument), false, &out);
+        if proof.basis != Some(Computed) || method == "simultaneous-bounds" {
+            // Measurement also depends on the recipient's calibration decisions,
+            // which the delegated warrant checks against the signed horizon.
+            return Ok(None);
+        }
+        let read = |input| {
+            *remaining = remaining
+                .checked_sub(1)
+                .context("scientific verification budget exhausted")?;
+            self.inventory
+                .documents
+                .get(&input)
+                .context("missing scientific input")
+        };
+        super::science::evaluate(method, claim, argument, read, &mut out, &mut proof)
+            .map(Some)
+            .context("reassess the recorded scientific warrant")
+    }
+
+    /// A historical signature attests to the recorded decision. Reuse of a native
+    /// computation also requires the current rule to establish the same result.
     pub(super) fn check_forwarded_bindings(
         &self,
         claim: &Document,
         receipt: &Receipt,
     ) -> Result<()> {
-        let mut visited = BTreeSet::new();
+        let mut verified = BTreeMap::new();
+        let mut remaining = self.argument_budget;
         let mut pending = Vec::new();
         let mut inspect = |transcript: &Receipt, pending: &mut Vec<Id>| -> Result<()> {
             for evidence in &transcript.argument_evidence {
@@ -570,14 +600,30 @@ impl EvaluationContext<'_, '_> {
                 {
                     continue;
                 }
-                if !visited.insert(evidence.argument) {
-                    continue;
-                }
-                let arg = self.doc(evidence.argument, Kind::Argument)?;
-                let method: String = arg.field("method")?;
-                self.check_claim_bindings(&method, claim, arg)?;
-                if method == "delegated" {
-                    pending.push(arg.one("receipt")?);
+                let verified = match verified.entry(evidence.argument) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let arg = self.doc(evidence.argument, Kind::Argument)?;
+                        let method: String = arg.field("method")?;
+                        self.check_claim_bindings(&method, claim, arg)?;
+                        if method == "delegated" {
+                            pending.push(arg.one("receipt")?);
+                        }
+                        let verdict = self.verify_computed_rule(
+                            &method,
+                            claim,
+                            arg,
+                            evidence.argument,
+                            &mut remaining,
+                        )?;
+                        *entry.insert(verdict)
+                    }
+                };
+                if let Some(standing) = verified {
+                    ensure!(
+                        evidence.result == Some(standing) && evidence.conditional_result.is_none(),
+                        "recorded scientific warrant differs from the checked evidence; reassess"
+                    );
                 }
             }
             Ok(())

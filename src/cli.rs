@@ -51,10 +51,15 @@ pub enum ArchiveCommand {
     /// Run the full synthetic two-archive trial in a fresh directory.
     Trial { directory: PathBuf },
     /// Run public conformance queries in a clean archive per exchange file.
-    Suite { directory: PathBuf },
+    Suite {
+        directory: PathBuf,
+        /// Emit the legacy map of verdicts for grading against an answers.json file.
+        #[arg(long)]
+        verdicts_only: bool,
+    },
     /// Compare an external submission with the adjudicated answer key.
     Grade {
-        /// Answer key JSON, or a suite directory to also report results by case family.
+        /// Suite directory for receipt and evidence grading, or answers.json for verdicts only.
         answer_key: PathBuf,
         submission: PathBuf,
     },
@@ -412,33 +417,53 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             ensure!(cases.iter().all(|c| c.matches), "vector mismatch");
             Ok(())
         }
-        ArchiveCommand::Suite { directory } => print(crate::conformance::run(
-            &directory,
-            &input(&directory.join("cases.json"))?,
-        )?),
+        ArchiveCommand::Suite {
+            directory,
+            verdicts_only,
+        } => {
+            let cases = input(&directory.join("cases.json"))?;
+            if verdicts_only {
+                print(crate::conformance::run(&directory, &cases)?)
+            } else {
+                print(crate::conformance::run_receipts(&directory, &cases)?)
+            }
+        }
         ArchiveCommand::Grade {
             answer_key,
             submission,
         } => {
-            let suite = answer_key.is_dir().then_some(&answer_key);
-            let key = if let Some(dir) = suite {
-                input(&dir.join("answers.json"))?
-            } else {
-                input(&answer_key)?
-            };
-            let grade = crate::conformance::grade(&key, &input(&submission)?)?;
-            if let Some(dir) = suite {
-                let families = crate::conformance::family_scores(
-                    input(&dir.join("cases.json"))?,
-                    &key,
-                    &grade,
+            use crate::conformance::{Submission, family_scores, grade, grade_evidence};
+            let submitted: Submission = input(&submission)?;
+            let verdicts = submitted.verdicts()?;
+            let report = if answer_key.is_dir() {
+                let Submission::Receipts(receipts) = submitted else {
+                    anyhow::bail!(
+                        "suite grading requires receipts; use answers.json for verdicts only"
+                    );
+                };
+                let key = input(&answer_key.join("answers.json"))?;
+                let mut grade = grade(&key, &verdicts)?;
+                let cases = input(&answer_key.join("cases.json"))?;
+                grade_evidence(
+                    &cases,
+                    &input(&answer_key.join("evidence.json"))?,
+                    &receipts,
+                    &mut grade,
                 )?;
-                let mut report = serde_json::to_value(&grade)?;
-                report["by_family"] = serde_json::to_value(families)?;
-                print(report)?;
+                let families = family_scores(cases, &key, &grade)?;
+                (grade, Some(families))
             } else {
-                print(&grade)?;
+                (grade(&input(&answer_key)?, &verdicts)?, None)
+            };
+            let (grade, families) = report;
+            let mut report = serde_json::to_value(&grade)?;
+            if let Some(families) = families {
+                report["mode"] = json!("receipts");
+                report["by_family"] = serde_json::to_value(families)?;
+            } else {
+                report["mode"] = json!("verdicts_only");
             }
+            print(report)?;
             ensure!(grade.correct == grade.total, "conformance disagreement");
             Ok(())
         }

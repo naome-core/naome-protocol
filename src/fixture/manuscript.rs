@@ -1,8 +1,8 @@
 //! A synthetic critical edition with two readings of a single manuscript passage.
 use super::{fixture_key, put, query, sign};
 use crate::{
-    conformance::{Answers, Cases, add_packet},
-    evaluation::Query,
+    conformance::{Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
+    evaluation::{Query, Status},
     profile::{Kind, Link, PUBLIC, RESEARCH_POLICY, link},
     store::{Archive, Snapshot},
     wire::Id,
@@ -26,6 +26,7 @@ pub enum Reviews {
 pub struct Editions {
     pub original: Snapshot,
     pub corrected: Snapshot,
+    pub erratum: Id,
     pub query: Query,
     pub transcription_independence: Option<Query>,
 }
@@ -228,12 +229,13 @@ pub fn seed(db: &Archive, reviews: Reviews) -> Result<Editions> {
     Ok(Editions {
         original,
         corrected,
+        erratum,
         query,
         transcription_independence,
     })
 }
 
-pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers) -> Result<()> {
+pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) -> Result<()> {
     for (reviews, name, before, after) in [
         (Reviews::Both, "manuscript", "contested", "supported"),
         (
@@ -257,20 +259,64 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers)
             ("s0", &edition.original, before),
             ("s1", &edition.corrected, after),
         ] {
-            let mut entries = vec![("reading", &edition.query, want)];
+            let reading_evidence = || -> Result<Vec<_>> {
+                let mut checks = Vec::new();
+                for &id in &edition.query.arguments {
+                    let arg = db.read(horizon, id, "read")?;
+                    let profile = arg.one("warrant-profile")?;
+                    let review = arg.one("review")?;
+                    if suffix == "s1"
+                        && db
+                            .read(horizon, profile, "read")?
+                            .field::<String>("polarity")?
+                            == "con"
+                    {
+                        checks.push(RequiredCheck::new(
+                            id,
+                            "scoped notice",
+                            Status::Pass,
+                            vec![edition.erratum],
+                        ));
+                    } else {
+                        checks.push(RequiredCheck::new(
+                            id,
+                            format!("warrant criterion {profile}/reading"),
+                            Status::Pass,
+                            vec![review],
+                        ));
+                    }
+                }
+                Ok(checks)
+            };
+            let mut entries = vec![("reading", &edition.query, want, reading_evidence()?)];
             if reviews == Reviews::Both {
-                entries.push(("reversed-reviews", &reversed, want));
+                entries.push(("reversed-reviews", &reversed, want, reading_evidence()?));
             }
             if let Some(independence) = &edition.transcription_independence {
-                entries.push(("independent-witnesses", independence, "refuted"));
+                let argument = independence.arguments[0];
+                let witnesses = db
+                    .read(horizon, argument, "read")?
+                    .roles("transcription")
+                    .collect();
+                entries.push((
+                    "independent-witnesses",
+                    independence,
+                    "refuted",
+                    vec![RequiredCheck::new(
+                        argument,
+                        "source-independence",
+                        Status::Pass,
+                        witnesses,
+                    )],
+                ));
             }
-            add_packet(
+            add_adjudicated_packet(
                 dir,
                 &format!("{name}-{suffix}"),
                 &db,
                 horizon,
                 entries,
-                (cases, answers),
+                (cases, key),
             )?;
         }
     }

@@ -1,7 +1,8 @@
 //! A finite-set proof, a counterexample to its generalization, and a withdrawn derivation.
 use super::{put, query, sign};
 use crate::{
-    conformance::{Answers, Cases, add_packet},
+    conformance::{Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
+    evaluation::Status,
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
 };
@@ -9,27 +10,27 @@ use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
 
-pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers) -> Result<()> {
+pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) -> Result<()> {
     let db = Archive::memory()?;
     let subject = "Least element of a finite set of natural numbers";
     let record = |kind, fields, edges| put(&db, kind, subject, "finite sets", fields, edges);
-    let key = hex::encode(super::fixture_key(9).verifying_key().to_bytes());
+    let notice_key = hex::encode(super::fixture_key(9).verifying_key().to_bytes());
     let policy = put(
         &db,
         Kind::Policy,
         subject,
         RESEARCH_POLICY,
-        json!({"keys":{"notice":[key]}}),
+        json!({"keys":{"notice":[notice_key]}}),
         vec![],
     )?;
     let restricted = record(
         Kind::Claim,
-        json!({"predicate":"least-element","domain":"finite-nat-sets-containing-zero","statement":"Zero is the least element of every finite natural-number set containing zero."}),
+        json!({"predicate":"least-element","domain":"finite-nat-sets-containing-zero","witness":0}),
         vec![],
     )?;
     let proof = record(
         Kind::Derivation,
-        json!({"kernel":"nat-order-zero","steps":["member-zero","zero-le-every-nat","least-intro"]}),
+        json!({"kernel":"nat-order-zero","conclusion":{"predicate":"least-element","domain":"finite-nat-sets-containing-zero","witness":0},"steps":["member-zero","zero-le-every-nat","least-intro"]}),
         vec![],
     )?;
     let argument = record(
@@ -41,7 +42,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers)
 
     let extension = record(
         Kind::Claim,
-        json!({"predicate":"covers-domain","domain":"nonempty-finite-nat-sets","statement":"The proved domain covers every nonempty finite set of natural numbers."}),
+        json!({"predicate":"covers-domain","domain":"nonempty-finite-nat-sets","restricted_domain":"finite-nat-sets-containing-zero"}),
         vec![],
     )?;
     let counterexample = record(
@@ -51,16 +52,36 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers)
     )?;
     let coverage = query(extension, policy, &[counterexample])?;
     let proved = db.snapshot("Published proof", Default::default())?;
-    add_packet(
+    add_adjudicated_packet(
         dir,
         "finite-set-proof",
         &db,
         &proved,
         [
-            ("restricted-theorem", &theorem, "supported"),
-            ("domain-extension", &coverage, "refuted"),
+            (
+                "restricted-theorem",
+                &theorem,
+                "supported",
+                vec![RequiredCheck::new(
+                    argument,
+                    "least-zero",
+                    Status::Pass,
+                    vec![proof],
+                )],
+            ),
+            (
+                "domain-extension",
+                &coverage,
+                "refuted",
+                vec![RequiredCheck::new(
+                    counterexample,
+                    "domain-inclusion",
+                    Status::Pass,
+                    vec![restricted],
+                )],
+            ),
         ],
-        (cases, answers),
+        (cases, key),
     )?;
 
     let withdrawal = record(
@@ -70,15 +91,35 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers)
     )?;
     sign(&db, withdrawal, "finite sets", "notice", 9)?;
     let revised = db.snapshot("Derivation withdrawn", [proved.id()?].into())?;
-    add_packet(
+    add_adjudicated_packet(
         dir,
         "finite-set-proof-revised",
         &db,
         &revised,
         [
-            ("restricted-theorem", &theorem, "unresolved"),
-            ("domain-extension", &coverage, "refuted"),
+            (
+                "restricted-theorem",
+                &theorem,
+                "unresolved",
+                vec![RequiredCheck::new(
+                    argument,
+                    "scoped notice",
+                    Status::Pass,
+                    vec![withdrawal],
+                )],
+            ),
+            (
+                "domain-extension",
+                &coverage,
+                "refuted",
+                vec![RequiredCheck::new(
+                    counterexample,
+                    "domain-inclusion",
+                    Status::Pass,
+                    vec![restricted],
+                )],
+            ),
         ],
-        (cases, answers),
+        (cases, key),
     )
 }
