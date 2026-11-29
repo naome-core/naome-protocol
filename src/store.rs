@@ -7,6 +7,7 @@ mod point;
 
 pub use inventory::Manifest;
 pub mod custody;
+mod schema;
 mod search_index;
 pub mod sharing;
 mod snapshot;
@@ -54,10 +55,6 @@ pub struct Page {
     pub ranking: &'static str,
     pub source: String,
 }
-// SQLite identifies the file owner separately from its schema revision.
-const APPLICATION_ID: u32 = u32::from_be_bytes(*b"NAOM");
-const ARCHIVE_LAYOUT: u32 = 2;
-
 pub struct Archive {
     pub(crate) db: Connection,
 }
@@ -94,18 +91,9 @@ impl Archive {
         }
         Self::init(Connection::open(path)?)
     }
-    /// Open an existing archive in the current layout.
+    /// Open an existing archive with the current schema.
     pub fn open_for_read(path: impl AsRef<Path>) -> Result<Self> {
         Self::custody_reader(path)
-    }
-    fn check_layout(db: &Connection) -> Result<()> {
-        let owner: u32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
-        let revision: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            owner == APPLICATION_ID && revision == ARCHIVE_LAYOUT,
-            "unsupported archive layout"
-        );
-        Ok(())
     }
     pub fn memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
@@ -113,38 +101,28 @@ impl Archive {
     fn init(db: Connection) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(10))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+        // BEGIN IMMEDIATE allocates the first page even on a new database.
+        let empty = db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))? == 0;
         let archive = Self { db };
         let tx = rusqlite::Transaction::new_unchecked(
             &archive.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        let populated: bool =
-            tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
-                row.get(0)
-            })?;
-        if populated {
-            Self::check_layout(&tx)?;
+        // A concurrent opener may have initialized the empty file before we took the lock.
+        let initialize = empty
+            && tx.query_row(
+                "SELECT application_id=0 AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema)
+                 FROM pragma_application_id",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?;
+        if !initialize {
+            schema::check(&tx)?;
             tx.commit()?;
             return Ok(archive);
         }
-        let unclaimed: bool = tx.query_row(
-            "SELECT application_id=0 AND user_version=0 FROM pragma_application_id,pragma_user_version",
-            [], |row| row.get(0))?;
-        ensure!(unclaimed, "unsupported archive layout");
-        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.pragma_update(None, "user_version", ARCHIVE_LAYOUT)?;
-        tx.execute_batch("
-        CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, data BLOB, access TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS heads(id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS rep_imported_heads(head TEXT PRIMARY KEY REFERENCES heads(id));
-        CREATE TABLE IF NOT EXISTS rep_search_selection(singleton INTEGER PRIMARY KEY CHECK(singleton=1), head TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS releases(head TEXT PRIMARY KEY REFERENCES heads(id));
-        CREATE TABLE IF NOT EXISTS suspended_releases(head TEXT PRIMARY KEY REFERENCES releases(head));
-        CREATE VIEW IF NOT EXISTS available_releases AS SELECT head FROM releases EXCEPT SELECT head FROM suspended_releases;
-        CREATE TABLE IF NOT EXISTS limits(resource TEXT PRIMARY KEY, capacity INTEGER NOT NULL CHECK(capacity>=0));
-        CREATE TABLE IF NOT EXISTS revocations(authority TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, request BLOB NOT NULL, state TEXT NOT NULL, witness TEXT);")?;
-        archive.init_custody()?;
+        tx.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
+        tx.execute_batch(schema::ARCHIVE)?;
         for bytes in [PUBLIC, READ_ONLY, PROFILE] {
             archive.blob(bytes, Id::blob(PUBLIC))?;
         }

@@ -1610,20 +1610,72 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
         data[&ids[0]]
     );
 
-    let previous = root.join("layout-one.db");
+    let previous = root.join("previous.db");
     run(&previous, root, &["init"])?;
-    rusqlite::Connection::open(&previous)?.pragma_update(None, "user_version", 1)?;
+    // The preceding release did not create the paged-import accounting schema.
+    rusqlite::Connection::open(&previous)?.execute_batch(
+        "DROP TABLE archive_exchange_staged_pages;
+         DROP TABLE archive_exchange_usage;
+         DROP TABLE archive_exchange_staging_limit;
+         DROP INDEX archive_exchange_staged_object;",
+    )?;
     let bytes = fs::read(&previous)?;
     for args in [
         vec!["init"],
+        vec!["status"],
         vec!["import-status", &a],
         vec!["import", "first-start", "--paged", "--expected-head", &a],
         vec!["import-cancel", &a],
     ] {
         let rejected = invoke(&previous, root, &args)?;
         assert!(!rejected.status.success());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("unsupported archive layout"));
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("unsupported archive schema"));
         assert_eq!(fs::read(&previous)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let current = root.join("current.sqlite");
+    run(&current, root, &["init"])?;
+    let db = rusqlite::Connection::open(&current)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        0
+    );
+    db.pragma_update(None, "user_version", 42)?;
+    drop(db);
+    run(&current, root, &["snapshot", "working"])?;
+    let status = run(&current, root, &["status"])?;
+    run(&current, root, &["prepare-search", "--lexical"])?;
+    assert_eq!(run(&current, root, &["status"])?, status);
+    run(&current, root, &["init"])?;
+
+    for change in [
+        "ALTER TABLE archive_exchange_usage ADD COLUMN obsolete TEXT",
+        "DROP TRIGGER archive_catalog_append",
+        "DROP VIEW available_releases; CREATE VIEW available_releases AS SELECT head FROM releases",
+        "DROP INDEX rep_search_sources_entry",
+        "CREATE TABLE obsolete(value TEXT)",
+        "PRAGMA application_id=0",
+    ] {
+        let path = root.join("incompatible.sqlite");
+        fs::copy(&current, &path)?;
+        rusqlite::Connection::open(&path)?.execute_batch(change)?;
+        let before = fs::read(&path)?;
+        for args in [["status"], ["init"]] {
+            let output = invoke(&path, root, &args)?;
+            assert!(!output.status.success(), "{args:?} accepted {change}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("unsupported archive schema"),
+                "{args:?} with {change}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(fs::read(&path)?, before, "{args:?} changed the archive");
+        }
     }
     Ok(())
 }

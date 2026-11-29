@@ -22,7 +22,6 @@ pub const BLOCK: usize = 256 * 1024;
 pub(super) const MAX_INDEXED_EDGES: usize = 4096;
 pub const MEMBERS: usize = 64;
 pub const BATCH_BYTES: usize = 4 * 1024 * 1024;
-const SCHEMA: &str = include_str!("custody/schema.sql");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,12 +123,9 @@ impl Archive {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
-        Self::check_layout(&db)?;
-        Ok(Self { db })
-    }
-    pub(super) fn init_custody(&self) -> Result<()> {
-        self.db.execute_batch(SCHEMA)?;
-        Ok(())
+        let archive = Self { db };
+        archive.with_read_view(|| super::schema::check(&archive.db))?;
+        Ok(archive)
     }
 
     pub fn custody_head(&self, id: Id) -> Result<Head> {

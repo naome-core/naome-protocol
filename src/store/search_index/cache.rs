@@ -31,10 +31,7 @@ impl Archive {
         }
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         if !current_schema(&tx)? {
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.execute_batch(include_str!("visibility.sql"))?;
-            tx.execute_batch(include_str!("positions.sql"))?;
-            tx.execute_batch(include_str!("vector_visibility.sql"))?;
+            tx.execute_batch(crate::store::schema::SEARCH_INDEX)?;
         }
         tx.commit()?;
         Ok(())

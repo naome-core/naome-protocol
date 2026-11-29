@@ -13,7 +13,8 @@ This repository contains the Rust archive library, the `nao` CLI, the protocol w
 
 ## Implementation and verification
 
-- Before version 1.0.0, support only the current formats and archive layout. Remove migrations, backfills and backward-compatibility code paths in the same change whenever you encounter them. Test that superseded formats and layouts are rejected.
+- Before version 1.0.0, support only the current formats and archive schema. Remove migrations, backfills and backward-compatibility code paths in the same change whenever you encounter them. Test that superseded formats are rejected.
+- Before 1.0.0, validate the SQLite schema directly on every archive open without assigning or incrementing an archive layout version. Verify through read-only and writable CLI commands that rejected archives remain byte-identical.
 - Preserve canonical CBOR record identities, payload identities and access checks. Test replay against the recorded horizon with the current evaluator. Exercise rejection of unsupported formats and archive layouts when changing storage or exchange.
 - Test through the public library or CLI path affected by the change. Cover interruption and retry for changes to admission or replication.
 - Use the pinned Rust toolchain and locked dependencies. The workspace CI runs formatting, Clippy, feature and platform tests. For packaging changes, inspect the built Cargo package and the unpacked native download.
