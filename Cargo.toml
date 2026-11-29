@@ -39,6 +39,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+sqlite3-parser = "0.17"
 tempfile = { version = "3", optional = true }
 unicode-normalization = "0.1"
 unicode-segmentation = "1.12"

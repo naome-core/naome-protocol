@@ -89,20 +89,27 @@ impl Archive {
                 return Err(e.into());
             }
         }
-        Self::init(Connection::open(path)?)
+        Self::init(Connection::open(path)?, true)
     }
+    #[cfg(feature = "cli")]
+    pub(crate) fn open_existing(path: &Path) -> Result<Self> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        Self::init(db, false)
+    }
+
     /// Open an existing archive with the current schema.
     pub fn open_for_read(path: impl AsRef<Path>) -> Result<Self> {
         Self::custody_reader(path)
     }
     pub fn memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, true)
     }
-    fn init(db: Connection) -> Result<Self> {
+    fn init(db: Connection, allow_create: bool) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(10))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
         // BEGIN IMMEDIATE allocates the first page even on a new database.
-        let empty = db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))? == 0;
+        let empty = allow_create
+            && db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))? == 0;
         let archive = Self { db };
         let tx = rusqlite::Transaction::new_unchecked(
             &archive.db,

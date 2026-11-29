@@ -48,8 +48,15 @@ pub struct OpenTask {
 }
 
 impl Receipt {
+    /// Distinct display messages for the structured tasks in this receipt.
+    pub fn obligations(&self) -> BTreeSet<String> {
+        self.open_tasks
+            .iter()
+            .map(|task| task.message.clone())
+            .collect()
+    }
+
     pub(super) fn open(&mut self, key: OpenTaskKey, message: &str) {
-        self.obligations.insert(message.to_owned());
         self.open_tasks.insert(OpenTask {
             key,
             message: message.to_owned(),

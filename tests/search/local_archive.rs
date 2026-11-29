@@ -120,9 +120,9 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
     let direct: serde_json::Value = serde_json::from_slice(&direct.stdout)?;
     assert_eq!(direct["hits"][0]["id"], json!(id));
     assert_eq!(direct["hits"][0]["exact_id"], true);
-    for flag in ["--prepare", "--rebuild-index"] {
-        let result = run(&["find", &id_argument, flag])?;
-        assert!(!result.status.success(), "{flag}");
+    {
+        let result = run(&["find", &id_argument, "--prepare"])?;
+        assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("prepare-search"));
     }
     let index_created: bool = connection.query_row(
@@ -136,8 +136,8 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
     assert!(prepared.index_complete);
     let model = "missing model";
     for args in [
-        &["find", "calibration", "--limit", "0", "--rebuild-index"][..],
-        &["find", "calibration", "--model", model, "--rebuild-index"][..],
+        &["find", "calibration", "--limit", "0", "--prepare"][..],
+        &["find", "calibration", "--model", model, "--prepare"][..],
         &["find", &id_argument, "--rebuild-index"][..],
         &["prepare-search", "--index-budget", "0", "--rebuild-index"][..],
         &["prepare-search", "--model", model, "--rebuild-index"][..],
@@ -164,6 +164,10 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
         input,
         r#"{{"op":"find","query":"calibration","media_type":"text/plain"}}"#
     )?;
+    writeln!(
+        input,
+        r#"{{"op":"find","query":"calibration","rebuild_index":true}}"#
+    )?;
     writeln!(input, r#"{{"op":"find","query":"calibration"}}"#)?;
     drop(input);
     let session = session.wait_with_output()?;
@@ -172,9 +176,15 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
         .lines()
         .map(serde_json::from_str)
         .collect::<serde_json::Result<_>>()?;
-    assert_eq!(output.len(), 2);
+    assert_eq!(output.len(), 3);
     assert_eq!(output[0]["error"], "a media type requires --input FILE");
-    assert_eq!(output[1]["ok"]["hits"][0]["id"], json!(id));
+    assert!(
+        output[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("rebuild_index")
+    );
+    assert_eq!(output[2]["ok"]["hits"][0]["id"], json!(id));
     Ok(())
 }
 

@@ -361,11 +361,11 @@ fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Resul
             assert!(result.branches.is_empty());
             assert!(
                 result
-                    .obligations
+                    .obligations()
                     .iter()
                     .any(|why| why.contains("event or mode")),
                 "{:?}",
-                result.obligations
+                result.obligations()
             );
         }
         release = receiver.project_hull(&issued, id, &key)?;
@@ -415,7 +415,7 @@ fn historical_hull_supports_only_the_coordinates_it_commits_to() -> Result<()> {
             assert!(receipt.branches.is_empty());
             assert!(
                 receipt
-                    .obligations
+                    .obligations()
                     .iter()
                     .any(|reason| reason.contains("event or mode"))
             );
@@ -521,7 +521,7 @@ fn measurement_uses_the_declared_guarantee_unit() -> Result<()> {
             assert_eq!(receipt.branches[0]["joint"], json!(bounds));
         } else {
             assert!(receipt.branches.is_empty());
-            assert!(receipt.obligations.iter().any(|s| s.contains("unit")));
+            assert!(receipt.obligations().iter().any(|s| s.contains("unit")));
         }
     }
     Ok(())
@@ -584,7 +584,7 @@ fn partition_rivals_scope_unknown_and_budget() -> Result<()> {
     let r = evaluation::assess(&a, &both, &q)?;
     assert_eq!(r.result, Some(Standing::Contested));
     assert_eq!(r.applicable_notices.len(), 2);
-    assert!(!r.obligations.is_empty());
+    assert!(!r.obligations().is_empty());
     let impact = a.impact(&both, n, both.objects.len())?;
     assert_eq!(impact.by_kind["label"].len(), 4);
     assert!(
@@ -766,7 +766,12 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
                 .unwrap();
             assert_eq!(measurement.conditional_result, Some(Supported));
             assert_eq!(measurement.result, Some(Unresolved));
-            assert_eq!(receipt.result, Some(expected), "{:?}", receipt.obligations);
+            assert_eq!(
+                receipt.result,
+                Some(expected),
+                "{:?}",
+                receipt.obligations()
+            );
             let id = evaluation::deposit_receipt(&archive, &snapshot, &query, &receipt)?;
             let assessed = archive.snapshot("witnesses", [snapshot.id()?].into())?;
             for (condition, standing) in [(decisive, expected), (open, side)] {
@@ -857,7 +862,7 @@ fn a_saved_one_sided_verdict_with_an_open_alternative_requires_reassessment() ->
     assert_eq!(forwarded.result, Some(Standing::Unresolved));
     assert!(
         forwarded
-            .obligations
+            .obligations()
             .iter()
             .any(|reason| reason.contains("reassess"))
     );
@@ -1178,7 +1183,7 @@ fn transcription_locators_do_not_multiply_witnesses() -> Result<()> {
             json!({}),
         )?;
         assert_eq!(receipt.result, Some(Standing::Unresolved));
-        assert!(receipt.obligations.contains("need more witnesses"));
+        assert!(receipt.obligations().contains("need more witnesses"));
     }
     Ok(())
 }
@@ -1523,32 +1528,66 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         serde_json::from_slice::<Value>(&full_grade.stdout)?["mode"],
         "receipts"
     );
+    let capped = |budget: usize| {
+        Command::new(nao)
+            .arg("suite")
+            .arg(&cases)
+            .arg("--max-bytes")
+            .arg(budget.to_string())
+            .output()
+    };
+    assert_eq!(capped(run.stdout.len())?.stdout, run.stdout);
+    let too_small = capped(run.stdout.len() - 1)?;
+    assert!(!too_small.status.success() && too_small.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&too_small.stderr).contains("--max-bytes"));
+    let mut padded = run.stdout.clone();
+    padded.resize(naome_protocol::wire::MAX_BYTES + 1, b' ');
+    std::fs::write(&submission, &padded)?;
+    assert!(grade(&cases)?.status.success());
+    let rejected = Command::new(nao)
+        .arg("grade")
+        .arg(&cases)
+        .arg(&submission)
+        .arg("--max-bytes")
+        .arg((padded.len() - 1).to_string())
+        .output()?;
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
     let receipts: Value = serde_json::from_slice(&run.stdout)?;
     // Keep every verdict and scientific check, changing only the handoff of open work.
     let open = "restricted/above";
     let settled = "source/above";
+    assert!(
+        receipts
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|case| case["receipt"].get("obligations").is_none())
+    );
+    let mut obsolete = receipts.clone();
+    obsolete[open]["receipt"]["obligations"] = json!(["previous display format"]);
+    std::fs::write(&submission, serde_json::to_vec(&obsolete)?)?;
+    assert!(!grade(&cases)?.status.success());
+
     let mut altered = receipts.clone();
-    altered[open]["receipt"]["obligations"] = json!(["no decisive admitted argument"]);
-    altered[settled]["receipt"]["obligations"] = json!(["repeat the measurement"]);
+    let tasks = altered[open]["receipt"]["open_tasks"].take();
+    altered[open]["receipt"]["open_tasks"] = json!([]);
+    altered[settled]["receipt"]["open_tasks"] = tasks;
     std::fs::write(&submission, serde_json::to_vec(&altered)?)?;
     let incomplete = grade(&cases)?;
     assert!(!incomplete.status.success());
     let score: Value = serde_json::from_slice(&incomplete.stdout)?;
     assert_eq!(score["correct"], 35);
     assert_eq!(score["differences"], json!({}));
-    for (id, obligation) in [
-        (open, "missing joint-bound warrant"),
-        (settled, "repeat the measurement"),
-    ] {
+    for case in [open, settled] {
         assert!(
-            score["evidence_failures"][id]
+            score["evidence_failures"][case]
                 .as_str()
                 .unwrap()
-                .contains(obligation)
+                .contains("open tasks differ")
         );
     }
     let mut reordered = receipts.clone();
-    reordered[open]["receipt"]["obligations"]
+    reordered[open]["receipt"]["open_tasks"]
         .as_array_mut()
         .unwrap()
         .reverse();
@@ -1557,7 +1596,6 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
 
     let mut translated = receipts.clone();
     let receipt = &mut translated[open]["receipt"];
-    let mut translation = Vec::new();
     for (index, task) in receipt["open_tasks"]
         .as_array_mut()
         .unwrap()
@@ -1566,9 +1604,7 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     {
         let message = format!("Offene Aufgabe {index}");
         task["message"] = json!(&message);
-        translation.push(message);
     }
-    receipt["obligations"] = json!(translation);
     std::fs::write(&submission, serde_json::to_vec(&translated)?)?;
     assert!(grade(&cases)?.status.success());
     let mut duplicate = translated.clone();
@@ -1580,10 +1616,6 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         .as_array_mut()
         .unwrap()
         .push(conflicting);
-    report["obligations"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("a second description"));
     std::fs::write(&submission, serde_json::to_vec(&duplicate)?)?;
     assert!(!grade(&cases)?.status.success());
     translated[open]["receipt"]["open_tasks"][0]["key"]["code"] = json!("unrelated-task");
@@ -1913,12 +1945,12 @@ fn signed_native_scientific_receipts_recheck_the_original_inputs() -> Result<()>
         assert_eq!(receipt.result, Some(current));
         assert_eq!(
             receipt
-                .obligations
+                .obligations()
                 .iter()
                 .any(|reason| reason.contains("reassess")),
             current != historical,
             "{method}: {:?}",
-            receipt.obligations
+            receipt.obligations()
         );
     }
     Ok(())

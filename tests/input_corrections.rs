@@ -232,7 +232,12 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
         let mut query = query.clone();
         query.required_notices = vec![admitted];
         let receipt = assess(&archive, &amended_head, &query)?;
-        assert_eq!(receipt.result, Some(standing), "{:?}", receipt.obligations);
+        assert_eq!(
+            receipt.result,
+            Some(standing),
+            "{:?}",
+            receipt.obligations()
+        );
         assert!(
             receipt
                 .checks

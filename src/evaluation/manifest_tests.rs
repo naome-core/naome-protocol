@@ -39,7 +39,7 @@ fn freshness_requires_canonical_manifest_bytes() -> Result<()> {
         } else {
             assert_eq!(new.result, Some(Standing::Unresolved));
             assert!(
-                new.obligations
+                new.obligations()
                     .contains("required notice authority unavailable or stale: West")
             );
         }

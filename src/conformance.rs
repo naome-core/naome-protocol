@@ -7,7 +7,7 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -162,17 +162,6 @@ impl ExpectedEvidence {
         if tasks.iter().any(|task| task.message.trim().is_empty()) {
             return Some("a structured open task has no display message".into());
         }
-        let messages = tasks
-            .iter()
-            .map(|task| task.message.clone())
-            .collect::<BTreeSet<_>>();
-        if receipt.obligations != messages {
-            let missing: Vec<_> = messages.difference(&receipt.obligations).collect();
-            let extra: Vec<_> = receipt.obligations.difference(&messages).collect();
-            return Some(format!(
-                "open task display differs: missing {missing:?}, unexpected {extra:?}"
-            ));
-        }
         let keys = tasks
             .iter()
             .map(|task| task.key.clone())
@@ -269,6 +258,53 @@ pub type Submissions = BTreeMap<String, CaseReceipt>;
 
 pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
     let mut results = BTreeMap::new();
+    visit_cases(dir, cases, |key, receipt| {
+        results.insert(key.to_owned(), receipt);
+        Ok(())
+    })?;
+    Ok(results)
+}
+
+pub(crate) fn report(dir: &Path, cases: &Cases, limit: usize) -> Result<Vec<u8>> {
+    // Stage the report until the full suite and its size check have succeeded.
+    struct Buffer {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit - self.bytes.len() {
+                return Err(std::io::Error::other(
+                    "conformance report exceeds --max-bytes",
+                ));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buf = Buffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    let mut serializer = serde_json::Serializer::pretty(&mut buf);
+    let mut map = serializer.serialize_map(Some(cases.len()))?;
+    visit_cases(dir, cases, |key, receipt| {
+        Ok(map.serialize_entry(key, &receipt)?)
+    })?;
+    map.end()?;
+    buf.write_all(b"\n")?;
+    Ok(buf.bytes)
+}
+
+fn visit_cases(
+    dir: &Path,
+    cases: &Cases,
+    mut visit: impl FnMut(&str, CaseReceipt) -> Result<()>,
+) -> Result<()> {
     let mut packets: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for (key, case) in cases {
         packets
@@ -294,18 +330,18 @@ pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
         for (key, query) in queries {
             let receipt =
                 assess_with_inventory(&archive, &bundle.snapshot, query, &mut inventory)?.receipt;
-            results.insert(
-                key.clone(),
+            visit(
+                key,
                 CaseReceipt {
                     head,
                     target: query.target,
                     policy: query.policy,
                     receipt,
                 },
-            );
+            )?;
         }
     }
-    Ok(results)
+    Ok(())
 }
 fn verdict(receipt: &Receipt) -> Result<String> {
     if !receipt.horizon_complete {

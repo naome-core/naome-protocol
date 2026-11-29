@@ -41,7 +41,7 @@ pub(super) fn invalidate_access_scope(db: &rusqlite::Connection, head: &str) -> 
 pub(crate) enum IndexPreparation {
     Existing,
     Lexical,
-    Full { rebuild: bool },
+    Full,
 }
 
 struct Passage {
@@ -202,7 +202,7 @@ impl Archive {
         let preparation = if options.mode == SearchMode::Lexical {
             IndexPreparation::Lexical
         } else {
-            IndexPreparation::Full { rebuild: false }
+            IndexPreparation::Full
         };
         self.lookup_search(
             InventoryReader::materialized(self, snapshot),
@@ -410,8 +410,8 @@ impl Archive {
                     self.refresh_search(&mut inventory, &head, options.index_budget)?;
                 }
             }
-            IndexPreparation::Full { rebuild } => {
-                self.prepare_lexical_index(&mut inventory, &head, options.index_budget, rebuild)?;
+            IndexPreparation::Full => {
+                self.prepare_lexical_index(&mut inventory, &head, options.index_budget, false)?;
                 if let Some(model) = model {
                     self.refresh_search_vectors(
                         &mut inventory,

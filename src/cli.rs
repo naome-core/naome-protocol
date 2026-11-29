@@ -40,6 +40,26 @@ impl<T: clap::FromArgMatches> clap::FromArgMatches for DeferredArgs<T> {
         self.0.update_from_arg_matches(matches)
     }
 }
+#[derive(clap::Args)]
+pub struct ConformanceLimits {
+    /// Maximum bytes per cases file, evidence key, or serialized submission, including whitespace.
+    #[arg(long, default_value_t = 256 * 1024 * 1024)]
+    max_bytes: usize,
+}
+
+impl ConformanceLimits {
+    fn read<T: DeserializeOwned>(&self, path: &Path) -> Result<T> {
+        let bytes = load(path, self.max_bytes).with_context(|| {
+            format!(
+                "reading {} with --max-bytes {}",
+                path.display(),
+                self.max_bytes
+            )
+        })?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
 #[derive(Subcommand)]
 pub enum ArchiveCommand {
     /// Append, replicate and review bounded archive changes.
@@ -51,12 +71,18 @@ pub enum ArchiveCommand {
     /// Run the full synthetic two-archive trial in a fresh directory.
     Trial { directory: PathBuf },
     /// Run public conformance queries in a clean archive per exchange file.
-    Suite { directory: PathBuf },
+    Suite {
+        directory: PathBuf,
+        #[command(flatten)]
+        limits: ConformanceLimits,
+    },
     /// Compare submitted receipts with a suite's adjudicated evidence.
     Grade {
         /// Directory containing the cases and their expected evidence.
         directory: PathBuf,
         submission: PathBuf,
+        #[command(flatten)]
+        limits: ConformanceLimits,
     },
     /// Create or open a custody database.
     Init,
@@ -345,7 +371,7 @@ pub enum ArchiveCommand {
 fn load(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut b = vec![];
     File::open(path)?
-        .take(limit as u64 + 1)
+        .take((limit as u64).saturating_add(1))
         .read_to_end(&mut b)?;
     ensure!(b.len() <= limit, "file budget exhausted");
     Ok(b)
@@ -422,19 +448,21 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             ensure!(cases.iter().all(|c| c.matches), "vector mismatch");
             Ok(())
         }
-        ArchiveCommand::Suite { directory } => {
-            let cases = input(&directory.join("cases.json"))?;
-            print(crate::conformance::run(&directory, &cases)?)
+        ArchiveCommand::Suite { directory, limits } => {
+            let cases = limits.read(&directory.join("cases.json"))?;
+            let report = crate::conformance::report(&directory, &cases, limits.max_bytes)?;
+            Ok(std::io::stdout().lock().write_all(&report)?)
         }
         ArchiveCommand::Grade {
             directory,
             submission,
+            limits,
         } => {
             use crate::conformance::{family_scores, grade, grade_evidence};
             ensure!(directory.is_dir(), "expected a conformance suite directory");
-            let cases = input(&directory.join("cases.json"))?;
-            let expected = input(&directory.join("evidence.json"))?;
-            let receipts = input(&submission)?;
+            let cases = limits.read(&directory.join("cases.json"))?;
+            let expected = limits.read(&directory.join("evidence.json"))?;
+            let receipts = limits.read(&submission)?;
             let mut grade = grade(&expected, &receipts)?;
             grade_evidence(&cases, &expected, &receipts, &mut grade)?;
             let mut report = serde_json::to_value(&grade)?;
@@ -648,7 +676,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             print(db.search_head_id(None)?)
         }
         ArchiveCommand::PrepareSearch(DeferredArgs(arguments)) => {
-            print(LocalSearch::default().prepare(&open()?, arguments)?)
+            print(LocalSearch::default().prepare(&Archive::open_existing(&db_path)?, arguments)?)
         }
         ArchiveCommand::SearchSession => LocalSearch::default().serve_path(
             &db_path,

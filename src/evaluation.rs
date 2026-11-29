@@ -120,13 +120,13 @@ pub struct Check {
     pub inputs: Vec<Id>,
 }
 #[derive(PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub checks: Vec<Check>,
     pub result: Option<Standing>,
     pub horizon_complete: bool,
     pub branches: Vec<Value>,
     pub argument_evidence: Vec<ArgumentEvidence>,
-    pub obligations: BTreeSet<String>,
     pub open_tasks: BTreeSet<OpenTask>,
     pub dependencies: BTreeSet<Id>,
     pub visible_notices: BTreeSet<Id>,

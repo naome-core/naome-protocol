@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow, ensure};
 use rusqlite::Connection;
+use sqlite3_parser::lexer::{Scanner, sql::Tokenizer};
 use std::sync::LazyLock;
 
 pub(super) const APPLICATION_ID: u32 = u32::from_be_bytes(*b"NAOM");
@@ -30,10 +31,41 @@ fn catalog(db: &Connection) -> Result<Catalog> {
     Ok(db
         .prepare(
             "SELECT sql FROM main.sqlite_schema
-             WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name",
+             WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name COLLATE NOCASE",
         )?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+// Compare the original token spans, including quoting, literals and compound operators.
+// SQLite ignores comments, spacing and ASCII case in unquoted names and keywords.
+fn same_definition(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let mut left_tokens = Scanner::new(Tokenizer::new());
+    let mut right_tokens = Scanner::new(Tokenizer::new());
+    loop {
+        match (
+            left_tokens.scan(left.as_bytes()),
+            right_tokens.scan(right.as_bytes()),
+        ) {
+            (Ok((_, None, _)), Ok((_, None, _))) => return true,
+            (Ok((start, Some(_), end)), Ok((other_start, Some(_), other_end))) => {
+                let token = &left.as_bytes()[start..end];
+                let other = &right.as_bytes()[other_start..other_end];
+                if token != other
+                    && !(token
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        && token.eq_ignore_ascii_case(other))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
 }
 
 pub(super) fn check(db: &Connection) -> Result<()> {
@@ -47,7 +79,13 @@ pub(super) fn check(db: &Connection) -> Result<()> {
         .as_ref()
         .map_err(|e| anyhow!("cannot load the current archive schema: {e}"))?;
     ensure!(
-        &actual == base || &actual == indexed,
+        [base, indexed]
+            .iter()
+            .any(|expected| expected.len() == actual.len()
+                && expected
+                    .iter()
+                    .zip(&actual)
+                    .all(|(a, b)| same_definition(a, b))),
         "unsupported archive schema"
     );
     Ok(())

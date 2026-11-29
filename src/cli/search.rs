@@ -17,6 +17,7 @@ use std::{
 };
 
 #[derive(Args, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FindArguments {
     /// A content identifier, words, or a natural-language query.
     #[arg(required_unless_present = "input", conflicts_with = "input")]
@@ -54,10 +55,6 @@ pub struct FindArguments {
     #[arg(long)]
     #[serde(default)]
     prepare: bool,
-    /// Rebuild and prepare the selected snapshot's view of the derived cache.
-    #[arg(long)]
-    #[serde(default)]
-    rebuild_index: bool,
     #[command(flatten)]
     #[serde(flatten)]
     model: ModelArguments,
@@ -127,7 +124,7 @@ impl SearchArchive<'_> {
     fn write<T>(self, run: impl FnOnce(&Archive) -> Result<T>) -> Result<T> {
         match self {
             Self::Connected(archive) => run(archive),
-            Self::Path(path) => run(&Archive::open(path)?),
+            Self::Path(path) => run(&Archive::open_existing(path)?),
         }
     }
 
@@ -141,7 +138,7 @@ impl SearchArchive<'_> {
     ) -> Result<SearchReport> {
         if let Self::Path(path) = self
             && matches!(preparation, IndexPreparation::Lexical)
-            && let Ok(archive) = Archive::open_for_read(path)
+            && let archive = Archive::open_for_read(path)?
             && let Some(head) = archive.prepared_search_head(head)?
         {
             return archive.find_selected(
@@ -293,8 +290,8 @@ impl LocalSearch {
         };
         let exact_id = input.exact_id().is_some();
         ensure!(
-            !(exact_id && (args.prepare || args.rebuild_index)),
-            "exact ID lookups cannot prepare or rebuild the index; use prepare-search"
+            !(exact_id && args.prepare),
+            "exact ID lookups cannot prepare the index; use prepare-search"
         );
         if let Some(id) = input.exact_id() {
             return archive.read(|db| db.find_id(args.head, id, options));
@@ -306,10 +303,8 @@ impl LocalSearch {
                 directory.context("configure --model or NAOME_SEARCH_MODEL for semantic search")?;
             Some(self.model(directory, args.model.python)?)
         };
-        let preparation = if args.prepare || args.rebuild_index {
-            IndexPreparation::Full {
-                rebuild: args.rebuild_index,
-            }
+        let preparation = if args.prepare {
+            IndexPreparation::Full
         } else if matches!(input, SearchInput::Media(_)) {
             IndexPreparation::Existing
         } else {

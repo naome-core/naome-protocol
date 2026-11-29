@@ -89,7 +89,7 @@ fn withdrawing_the_only_correction_report_leaves_the_claim_unresolved() -> Resul
     assert!(receipt.horizon_complete && receipt.frontier.is_empty());
     assert_eq!(receipt.applicable_notices, [correction, withdrawal].into());
     assert!(receipt.branches.is_empty());
-    assert!(!receipt.obligations.is_empty());
+    assert!(!receipt.obligations().is_empty());
     assert_eq!(
         serde_json::to_value(assess(&archive, &corrected, &query)?)?,
         serde_json::to_value(refutation)?
@@ -174,7 +174,7 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
 
     let arithmetic = assess(&archive, &after, &raw)?;
     assert_eq!(arithmetic.result, Some(Standing::Supported));
-    assert!(arithmetic.horizon_complete && arithmetic.obligations.is_empty());
+    assert!(arithmetic.horizon_complete && arithmetic.obligations().is_empty());
     assert!(arithmetic.visible_notices.contains(&withdrawal));
     assert!(arithmetic.applicable_notices.is_empty());
     assert_eq!(arithmetic.branches, [json!({"raw_difference":"260"})]);
@@ -322,7 +322,7 @@ fn scoped_withdrawal_preserves_other_measurement_modes_and_events() -> Result<()
         } else {
             assert_eq!(receipt.result, prior.result);
             assert_eq!(receipt.branches, prior.branches);
-            assert!(receipt.obligations.is_empty());
+            assert!(receipt.obligations().is_empty());
         }
     }
     Ok(())
@@ -400,7 +400,7 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
     assert!(!mixed_recheck.horizon_complete);
     assert!(
         mixed_recheck
-            .obligations
+            .obligations()
             .contains("required notice applicability unknown")
     );
 

@@ -288,8 +288,16 @@ impl QuestionWalk<'_> {
         }
 
         let mut unavailable_inputs = BTreeSet::new();
-        queue.extend(related.iter().copied());
-        while let Some(id) = queue.pop_front() {
+        // The first pass already inspected incoming links for every anchor.
+        let mut evidence: VecDeque<_> = related.iter().map(|&id| (id, false)).collect();
+        while let Some((id, inspect_followups)) = evidence.pop_front() {
+            if inspect_followups {
+                for child in self.inbound(id, is_evidence_followup)? {
+                    if related.insert(child) {
+                        evidence.push_back((child, true));
+                    }
+                }
+            }
             let inputs: Vec<_> = self.documents[&id]
                 .inputs
                 .iter()
@@ -312,12 +320,7 @@ impl QuestionWalk<'_> {
                 }
                 match self.load(target)? {
                     ReadStatus::Readable if related.insert(target) => {
-                        queue.push_back(target);
-                        for child in self.inbound(target, is_evidence_followup)? {
-                            if related.insert(child) {
-                                queue.push_back(child);
-                            }
-                        }
+                        evidence.push_back((target, true));
                     }
                     ReadStatus::Unavailable => {
                         unavailable_inputs.insert(target);
@@ -432,7 +435,7 @@ fn question_record(
     readback_attestations: Vec<Id>,
     chunk_availability: Option<ReadStatus>,
 ) -> QuestionRecord {
-    let mut record: Option<Receipt> = (document.kind == Kind::Assessment)
+    let record: Option<Receipt> = (document.kind == Kind::Assessment)
         .then(|| document.field("original_transcript").ok())
         .flatten();
     let text = super::finite_sets::display_claim(&document)
@@ -472,10 +475,11 @@ fn question_record(
             .filter(|link| related.contains(&link.target))
             .collect(),
         reported_standing: record.as_ref().and_then(|receipt| receipt.result),
-        open_tasks: record
-            .as_mut()
-            .map(|receipt| std::mem::take(&mut receipt.open_tasks)),
-        open_checks: record.map_or_else(BTreeSet::new, |receipt| receipt.obligations),
+        open_checks: record
+            .as_ref()
+            .map(Receipt::obligations)
+            .unwrap_or_default(),
+        open_tasks: record.map(|receipt| receipt.open_tasks),
     }
 }
 

@@ -351,9 +351,9 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
     let denied = |result: naome_protocol::evaluation::Receipt, reason: &str| {
         assert_eq!(result.result, Some(Standing::Unresolved));
         assert!(
-            result.obligations.iter().any(|s| s.contains(reason)),
+            result.obligations().iter().any(|s| s.contains(reason)),
             "{:?}",
-            result.obligations
+            result.obligations()
         );
     };
     let alien = profile(&db, "pro", json!({"dating":"Different edition criteria."}))?;
@@ -875,7 +875,7 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
         );
         assert!(
             unsigned
-                .obligations
+                .obligations()
                 .iter()
                 .any(|s| s.contains("no admissible archivist signature"))
         );
@@ -912,7 +912,7 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
                 assert_eq!(rejected.result, Some(Unresolved));
                 assert_eq!(rejected.argument_evidence[0].conditional_result, None);
                 assert!(rejected.branches.is_empty());
-                assert!(rejected.obligations.iter().any(|s| s.contains(
+                assert!(rejected.obligations().iter().any(|s| s.contains(
                     if condition == Some(first) {
                         "duplicate criterion review"
                     } else {
@@ -1400,7 +1400,7 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             assert_eq!(received.result, Some(Standing::Unresolved));
             assert!(
                 received
-                    .obligations
+                    .obligations()
                     .iter()
                     .any(|s| s.contains("source witness"))
             );

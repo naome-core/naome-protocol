@@ -60,8 +60,9 @@ def verify_packaged_search(nao, root, environment):
     media = Path(environment["NAOME_MEDIA_FIXTURES"]) / "bridge.png"
     object_id = run("capture", media, "image/png")
     head = run("snapshot", "packaged model search", "--root", object_id)
+    run("prepare-search", "--head", head, "--rebuild-index")
     for query in [["--prepare", "Golden Gate Brücke in San Francisco"],
-                  ["--rebuild-index", "--input", media]]:
+                  ["--input", media]]:
         report = run("find", "--head", head, "--mode", "semantic", *query)
         hits = report["hits"]
         if not report["semantic_index_complete"] or not hits or hits[0]["id"] != object_id:

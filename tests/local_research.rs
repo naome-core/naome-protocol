@@ -702,6 +702,12 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     );
 
     let original = run(&path, root, &["show", identifier(&head), &receipt])?;
+    let mut obsolete = original.clone();
+    obsolete["fields"]["original_transcript"]["obligations"] = json!([]);
+    let obsolete = document(root, &path, obsolete)?;
+    let rejected = invoke(&path, root, &["replay", identifier(&obsolete)])?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("obligations"));
     let mut comparisons = original["fields"]["original_query"].clone();
     comparisons["previous_receipts"] = json!([receipt]);
     fs::write(
@@ -1647,10 +1653,20 @@ fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> R
         0
     );
     db.pragma_update(None, "user_version", 42)?;
+    db.execute_batch(
+        "DROP VIEW available_releases;
+         CREATE VIEW available_releases AS SELECT head FROM releases
+         -- Exclude withdrawn releases.
+         except /* set difference */ SELECT head FROM suspended_releases;",
+    )?;
     drop(db);
     run(&current, root, &["snapshot", "working"])?;
     let status = run(&current, root, &["status"])?;
     run(&current, root, &["prepare-search", "--lexical"])?;
+    rusqlite::Connection::open(&current)?.execute_batch(
+        "DROP INDEX rep_search_sources_entry;
+         CREATE INDEX REP_SEARCH_SOURCES_ENTRY on rep_search_sources ( entry );",
+    )?;
     assert_eq!(run(&current, root, &["status"])?, status);
     run(&current, root, &["init"])?;
 
@@ -1659,6 +1675,9 @@ fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> R
         "DROP TRIGGER archive_catalog_append",
         "DROP VIEW available_releases; CREATE VIEW available_releases AS SELECT head FROM releases",
         "DROP INDEX rep_search_sources_entry",
+        "DROP INDEX custody_restricted_heads;
+         CREATE INDEX custody_restricted_heads ON custody_heads(id)
+         WHERE json_extract(CAST(data AS TEXT),'$.restricted ')=1",
         "CREATE TABLE obsolete(value TEXT)",
         "PRAGMA application_id=0",
     ] {
@@ -1677,5 +1696,125 @@ fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> R
             assert_eq!(fs::read(&path)?, before, "{args:?} changed the archive");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn research_handoffs_include_followups_to_followups_at_the_pinned_horizon() -> Result<()> {
+    for (field, subject, method, first, second) in [
+        (
+            "astronomy",
+            "Orbital period",
+            "Transit timing",
+            "Clock calibration",
+            "Barycentric time adjustment",
+        ),
+        (
+            "epigraphy",
+            "Letter reading",
+            "Compare rubbings",
+            "Revised tracing",
+            "Dating of the revised tracing",
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let source = root.join("source.sqlite");
+        let peer = root.join("peer.sqlite");
+        let put = |kind: &str, text: &str, inputs: Value| {
+            document(
+                root,
+                &source,
+                json!({
+                    "kind": kind, "subject": subject, "scope": field,
+                    "fields": {"statement":text}, "inputs":inputs
+                }),
+            )
+        };
+        let question = put("question", subject, json!([]))?;
+        let proof = put("derivation", method, json!([]))?;
+        let claim = put(
+            "claim",
+            subject,
+            json!([{"role":"question","target":question}]),
+        )?;
+        put(
+            "argument",
+            method,
+            json!([{"role":"claim","target":claim},{"role":"proof","target":proof}]),
+        )?;
+        let notice = put("notice", first, json!([{"role":"target","target":proof}]))?;
+        fs::write(root.join("source.txt"), first)?;
+        let capture = |context| {
+            run(
+                &source,
+                root,
+                &["capture", "source.txt", "text/plain", "--for", context],
+            )
+        };
+        let evidence = capture(identifier(&proof))?;
+        let old = run(&source, root, &["snapshot", field])?;
+        let correction = put("notice", second, json!([{"role":"target","target":notice}]))?;
+        fs::write(root.join("source.txt"), second)?;
+        let followup = capture(identifier(&evidence["occurrence"]))?;
+        let head = run(&source, root, &["snapshot", "--continue"])?;
+        for (cut, name, complete_chain) in
+            [(&old, "first.json", false), (&head, "second.json", true)]
+        {
+            run(&source, root, &["export", identifier(cut), name])?;
+            run(&peer, root, &["import", name])?;
+            for db in [&source, &peer] {
+                let inspect = |budget| {
+                    run(
+                        db,
+                        root,
+                        &[
+                            "question",
+                            identifier(&question),
+                            "--head",
+                            identifier(cut),
+                            "--budget",
+                            budget,
+                        ],
+                    )
+                };
+                let view = inspect("1000")?;
+                assert_eq!(view["limited_coverage"], false);
+                let shown = |id: &Value| {
+                    view["records"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["id"] == *id)
+                };
+                assert!(shown(&notice) && shown(&evidence["occurrence"]));
+                assert_eq!(shown(&correction), complete_chain);
+                assert_eq!(shown(&followup["occurrence"]), complete_chain);
+                assert_eq!(inspect("1")?["limited_coverage"], true);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn search_and_preparation_require_an_existing_archive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("absent.sqlite");
+    for args in [
+        &["find", "stratigraphy"][..],
+        &["find", "stratigraphy", "--prepare"],
+        &["prepare-search", "--lexical", "--rebuild-index"],
+    ] {
+        assert!(!invoke(&path, dir.path(), args)?.status.success());
+        assert!(!path.exists());
+    }
+    fs::write(&path, b"")?;
+    assert!(
+        !invoke(&path, dir.path(), &["find", "stratigraphy"])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::metadata(&path)?.len(), 0);
     Ok(())
 }

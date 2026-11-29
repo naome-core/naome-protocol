@@ -1259,7 +1259,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
     assert_eq!(invalid.result, Some(Standing::Unresolved));
     assert!(
         invalid
-            .obligations
+            .obligations()
             .contains("interval interpretation differs from profile")
     );
 
@@ -1451,7 +1451,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
         assert_eq!(result.result, Some(Standing::Unresolved));
         assert!(
             result
-                .obligations
+                .obligations()
                 .contains("delegated training target lacks its profiled outcome")
         );
     }
@@ -1855,7 +1855,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
             )?;
             assert_eq!(forwarded.result, Some(Unresolved));
             assert!(
-                forwarded.obligations.iter().any(
+                forwarded.obligations().iter().any(
                     |s| s.contains("typed outcome proposition") || s.contains("claimed target")
                 )
             );
