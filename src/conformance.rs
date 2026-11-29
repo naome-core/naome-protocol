@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -121,6 +122,8 @@ pub(crate) struct RequiredCheck {
     test: String,
     status: Status,
     inputs: Vec<Id>,
+    /// Scientific values this check contributes to its argument's branch range.
+    branches: Vec<Value>,
 }
 
 impl RequiredCheck {
@@ -135,7 +138,13 @@ impl RequiredCheck {
             test: test.into(),
             status,
             inputs,
+            branches: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_branches(mut self, branches: Vec<Value>) -> Self {
+        self.branches = branches;
+        self
     }
 
     fn present(&self, receipt: &Receipt) -> bool {
@@ -158,6 +167,48 @@ impl RequiredCheck {
 pub(crate) struct ExpectedEvidence {
     pub(crate) head: Id,
     pub(crate) checks: Vec<RequiredCheck>,
+}
+
+impl ExpectedEvidence {
+    fn branch_failure(&self, receipt: &Receipt) -> Option<String> {
+        let mut expected = BTreeMap::<Id, Vec<&Value>>::new();
+        for check in &self.checks {
+            expected
+                .entry(check.argument)
+                .or_default()
+                .extend(&check.branches);
+        }
+        if expected.values().map(Vec::len).sum::<usize>() != receipt.branches.len() {
+            return Some("wrong number of scientific branches".into());
+        }
+        let mut claimed = vec![false; receipt.branches.len()];
+        for entry in &receipt.argument_evidence {
+            let mut remaining = expected.remove(&entry.argument).unwrap_or_default();
+            let range = entry.branches.clone();
+            let Some(branches) = receipt.branches.get(range.clone()) else {
+                return Some("invalid argument branch range".into());
+            };
+            if remaining.len() != branches.len() {
+                return Some(format!(
+                    "wrong branch count for argument {}",
+                    entry.argument
+                ));
+            }
+            for (index, branch) in range.zip(branches) {
+                if std::mem::replace(&mut claimed[index], true) {
+                    return Some("overlapping argument branch ranges".into());
+                }
+                let Some(matched) = remaining.iter().position(|&wanted| wanted == branch) else {
+                    return Some(format!(
+                        "wrong scientific branch for argument {}",
+                        entry.argument
+                    ));
+                };
+                remaining.swap_remove(matched);
+            }
+        }
+        None
+    }
 }
 pub(crate) type EvidenceKey = BTreeMap<String, ExpectedEvidence>;
 
@@ -351,7 +402,10 @@ pub(crate) fn grade_evidence(
             .iter()
             .map(|arg| arg.argument)
             .collect();
-        let failure = if !receipt.horizon_complete || !receipt.frontier.is_empty() {
+        let failure = if !receipt.horizon_complete
+            || !receipt.frontier.is_empty()
+            || receipt.unscanned_records_from.is_some()
+        {
             Some("incomplete evidence horizon".into())
         } else if entry.head != expected.head
             || entry.target != case.query.target
@@ -374,6 +428,7 @@ pub(crate) fn grade_evidence(
                         check.status, check.test, check.argument
                     )
                 })
+                .or_else(|| expected.branch_failure(receipt))
         };
         if let Some(reason) = failure {
             if !grade.differences.contains_key(id) {

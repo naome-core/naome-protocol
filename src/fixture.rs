@@ -469,13 +469,23 @@ pub fn trial(directory: &Path) -> Result<Value> {
     };
     let mut measurement = Cases::new();
     let mut key = SuiteKey::default();
-    for (name, archive, view, qs, want) in [
+    // These expectations come from the two recorded intervals and the specified bias.
+    let measured_branch = |bias: i64, notice: Option<Id>, score: &str, physical: &str| {
+        json!({"bias":bias,"notice":notice,"mode":"axial","event":1,
+            "intervals":[[230-bias,290-bias],[220-bias,280-bias]],
+            "hull":[220-bias,290-bias],"joint":[230-bias,280-bias],
+            "score":score,"physical":physical})
+    };
+    let original_branch = measured_branch(0, None, "pass", "supported");
+    let corrected_branch = measured_branch(80, Some(n), "fail", "refuted");
+    for (name, archive, view, qs, want, branches) in [
         (
             "source",
             &a,
             &s0,
             i.queries.as_slice(),
             ["pass", "pass", "supported", "supported"],
+            vec![original_branch.clone()],
         ),
         (
             "native",
@@ -483,6 +493,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             &full0,
             native_queries.as_slice(),
             ["pass", "pass", "supported", "supported"],
+            vec![original_branch.clone()],
         ),
         (
             "corrected",
@@ -490,6 +501,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             &s1,
             native_queries.as_slice(),
             ["fail", "fail", "refuted", "refuted"],
+            vec![corrected_branch.clone()],
         ),
         (
             "rivals",
@@ -497,6 +509,10 @@ pub fn trial(directory: &Path) -> Result<Value> {
             &s2,
             original_queries.as_slice(),
             ["fail+pass", "fail+pass", "contested", "contested"],
+            vec![
+                corrected_branch,
+                measured_branch(10, Some(m), "pass", "supported"),
+            ],
         ),
         (
             "restricted",
@@ -504,6 +520,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             &restricted,
             qs.as_slice(),
             ["fail", "fail", "unresolved", "unresolved"],
+            vec![json!({"mode":"axial","event":1,"hull":[140,210],"score":"fail"})],
         ),
     ] {
         let mut entries = Vec::new();
@@ -525,7 +542,12 @@ pub fn trial(directory: &Path) -> Result<Value> {
                     inputs.roles("reading").collect(),
                 )
             };
-            entries.push((suffix, q, outcome, vec![check]));
+            entries.push((
+                suffix,
+                q,
+                outcome,
+                vec![check.with_branches(branches.clone())],
+            ));
         }
         add_adjudicated_packet(
             &case_dir,

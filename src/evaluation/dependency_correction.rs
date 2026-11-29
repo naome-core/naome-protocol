@@ -110,12 +110,7 @@ impl DependencyCorrection {
         let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
         let mut checked = BTreeSet::new();
         for (&id, document) in docs {
-            if id == self.source
-                || matches!(
-                    document.kind,
-                    Kind::Notice | Kind::Mapping | Kind::Attestation | Kind::Policy
-                )
-            {
+            if id == self.source {
                 continue;
             }
             for edge in &document.inputs {

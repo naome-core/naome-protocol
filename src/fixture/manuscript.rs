@@ -302,12 +302,15 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                     "independent-witnesses",
                     independence,
                     "refuted",
-                    vec![RequiredCheck::new(
-                        argument,
-                        "source-independence",
-                        Status::Pass,
-                        witnesses,
-                    )],
+                    vec![
+                        RequiredCheck::new(
+                            argument,
+                            "source-independence",
+                            Status::Pass,
+                            witnesses,
+                        )
+                        .with_branches(vec![json!({"documents":2,"distinct_source_records":1})]),
+                    ],
                 ));
             }
             add_adjudicated_packet(

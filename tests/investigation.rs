@@ -480,3 +480,59 @@ fn scaled_probability_tables_preserve_plan_choice_and_question_history() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn survey_gain_uses_the_unit_of_the_registered_losses() -> Result<()> {
+    use naome_protocol::investigation::Selection;
+
+    let db = Archive::memory()?;
+    let record =
+        |kind, fields, links| put(&db, kind, "marsh habitat", "field survey", fields, links);
+    let losses = [[0, 10], [10, 0]];
+    let question = record(
+        Kind::Question,
+        json!({"losses":losses,"prior_masses":[1,1],
+        "loss_unit":"hectare-days"}),
+        vec![],
+    )?;
+    for (plan_unit, requested_unit, cost, selected) in [
+        ("hectare-days", "hectare-days", 1, true),
+        ("EUR", "hectare-days", 1, false),
+        ("EUR", "EUR", 1, false),
+        ("hectare-days", "EUR", 1, false),
+        ("hectare-days", "hectare-days", 6, false),
+    ] {
+        let plan = record(
+            Kind::Plan,
+            json!({"action_type":"observation","objective":"habitat loss",
+            "costs":{"surveys":1},"observation_model":{"losses":losses,"joint_masses":[[1,0],[0,1]],
+            "loss_unit":plan_unit,"acquisition_cost":cost}}),
+            vec![link("question", question)],
+        )?;
+        let head = db.snapshot("proposed survey", Default::default())?;
+        let id = db.select(
+            &head,
+            &Selection {
+                question,
+                proposals: [plan].into(),
+                ceilings: [("surveys".into(), 1)].into(),
+                objective: "habitat loss".into(),
+                loss_unit: requested_unit.into(),
+            },
+        )?;
+        let result = db.read(&db.snapshot("selection", [head.id()?].into())?, id, "read")?;
+        assert_eq!(result.roles("selected").next(), selected.then_some(plan));
+        assert_eq!(
+            result.fields["status"],
+            if selected { "selected" } else { "abstained" }
+        );
+        let score = &result.fields["scores_in_proposal_order"][0];
+        if plan_unit == "hectare-days" && plan_unit == requested_unit {
+            assert_eq!(score["denominator"], "2");
+            assert_eq!(score["gain_numerator"], if selected { "8" } else { "-2" });
+        } else {
+            assert!(score["open"].is_string() && score.get("gain_numerator").is_none());
+        }
+    }
+    Ok(())
+}

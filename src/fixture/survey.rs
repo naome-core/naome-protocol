@@ -122,12 +122,10 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 "distinct-households",
                 &reported,
                 "supported",
-                vec![RequiredCheck::new(
-                    count_arg,
-                    "sample-description",
-                    Status::Pass,
-                    forms,
-                )],
+                vec![
+                    RequiredCheck::new(count_arg, "sample-description", Status::Pass, forms)
+                        .with_branches(vec![json!({"unique_reported_units":15})]),
+                ],
             ),
             (
                 "majority-completed-ballots",

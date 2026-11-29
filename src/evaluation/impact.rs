@@ -244,10 +244,7 @@ impl Archive {
         let mut excluded_uses = BTreeSet::new();
         let mut direct = BTreeSet::new();
         for (&id, d) in docs {
-            if matches!(
-                d.kind,
-                Kind::Notice | Kind::Mapping | Kind::Attestation | Kind::Policy
-            ) {
+            if matches!(d.kind, Kind::Notice | Kind::Attestation | Kind::Policy) {
                 continue;
             }
             // A different differential bias can change scores and bounds while arithmetic replay passes.

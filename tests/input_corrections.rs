@@ -851,3 +851,127 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
     assert!(impact.needs_reassessment["occurrence"].contains(&disjoint));
     Ok(())
 }
+
+#[test]
+fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() -> Result<()> {
+    let db = Archive::memory()?;
+    let study = Study { archive: &db };
+    let public = Id::blob(PUBLIC);
+    let table = db.blob(b"North inlet station offsets: 120, 170", public)?;
+    let erratum = db.blob(
+        b"The first station belongs to the neighboring inlet.",
+        public,
+    )?;
+    let row = |n| json!({"profile":"table-rows","selector":{"ranges":[[n,n+1]]}});
+    let key = hex::encode(fixture_key(ISSUER).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        SUBJECT,
+        "research-policy",
+        json!({"keys":{"notice":[key]},"input_correction_keys":{SCOPE:{(table.to_string()):[key]}}}),
+        vec![],
+    )?;
+    let claim = study.record(
+        Kind::Claim,
+        json!({"predicate":"raw-change-above","unit":"tick","threshold":100}),
+        vec![],
+    )?;
+    let count = study.record(
+        Kind::Claim,
+        json!({"predicate":"sample-reports","count":1}),
+        vec![],
+    )?;
+    let mut cases = Vec::new();
+    for kind in [Kind::Mapping, Kind::Derivation] {
+        for n in [0, 1] {
+            let transform = study.record(
+                kind,
+                json!({"transform":"historical chart station to surveyed transect"}),
+                vec![study.use_source(table, &row(n))],
+            )?;
+            let q = study.query(
+                claim,
+                policy,
+                link("source-input", transform),
+                [120, 170][n],
+                vec![],
+            )?;
+            // Counting surveyed stations depends on the mapped station identity.
+            let station = study.record(
+                Kind::Occurrence,
+                json!({"population":SUBJECT,"respondent":"North inlet"}),
+                vec![link("source-input", transform)],
+            )?;
+            let count_arg = study.record(
+                Kind::Argument,
+                json!({"method":"sample-description"}),
+                vec![link("claim", count), link("response", station)],
+            )?;
+            let count_query = Query {
+                target: count,
+                arguments: vec![count_arg],
+                ..q.clone()
+            };
+            cases.push((n, transform, q, count_query));
+        }
+    }
+    let original = db.snapshot("original chart", Default::default())?;
+    let (notice, signature) = study.notice(table, &row(0), erratum, ISSUER)?;
+    let after = db.snapshot("corrected chart", [original.id()?].into())?;
+    let mut peer = Archive::memory()?;
+    peer.import(&db.export(&after, "read")?)?;
+    let impact = peer.impact_with_policy(&after, notice, 1000, Some(policy))?;
+    assert_eq!(impact.correction_authority, Some(signature));
+    assert!(impact.frontier.is_empty());
+    // Withdrawing the whole source also follows mappings in the unscoped report.
+    let withdrawal = study.record(
+        Kind::Notice,
+        json!({"action":"withdraw","reason":"chart withdrawn"}),
+        vec![link("target", table)],
+    )?;
+    sign(&db, withdrawal, SCOPE, "notice", ISSUER)?;
+    let withdrawn = db.snapshot("withdrawn chart", [after.id()?].into())?;
+    peer.import(&db.export(&withdrawn, "read")?)?;
+    let whole_table = peer.impact_with_policy(&withdrawn, withdrawal, 1000, Some(policy))?;
+    for (n, transform, query, count_query) in cases {
+        let arg = query.arguments[0];
+        let reading = peer.read(&after, arg, "read")?.one("reading")?;
+        assert_eq!(
+            assess(&db, &original, &query)?.result,
+            Some(Standing::Supported)
+        );
+        let reassessed = assess(&peer, &after, &query)?;
+        assert_eq!(reassessed.applicable_notices.contains(&notice), n == 0);
+        assert_eq!(
+            reassessed.result,
+            Some(if n == 0 {
+                Standing::Unresolved
+            } else {
+                Standing::Supported
+            })
+        );
+        assert_eq!(
+            assess(&db, &original, &count_query)?.result,
+            Some(Standing::Supported)
+        );
+        let withdrawn_count = assess(&peer, &withdrawn, &count_query)?;
+        assert_eq!(withdrawn_count.result, Some(Standing::Unresolved));
+        assert!(whole_table.by_kind["argument"].contains(&count_query.arguments[0]));
+        if n == 1 {
+            assert!(withdrawn_count.applicable_notices.contains(&withdrawal));
+        }
+        let class = if n == 0 {
+            &impact.by_kind
+        } else {
+            &impact.outside_scope
+        };
+        for id in [transform, reading, arg] {
+            assert!(
+                class.values().any(|group| group.contains(&id)),
+                "row {n}: {id}"
+            );
+        }
+    }
+    Ok(())
+}

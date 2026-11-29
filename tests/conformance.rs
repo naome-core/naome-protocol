@@ -1576,6 +1576,52 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         })
     );
 
+    // Alter the scientific observation alone, keeping its verdict, checks and source IDs.
+    for (id, field, replacement) in [
+        (
+            "finite-set-proof/domain-extension",
+            "counterexample",
+            json!([0]),
+        ),
+        (
+            "household-survey/distinct-households",
+            "unique_reported_units",
+            json!(16),
+        ),
+        (
+            "manuscript-second-transcription-s0/independent-witnesses",
+            "distinct_source_records",
+            json!(2),
+        ),
+        ("corrected/above", "hull", json!([220, 290])),
+    ] {
+        let mut altered = receipts.clone();
+        altered[id]["receipt"]["branches"][0][field] = replacement;
+        std::fs::write(&submission, serde_json::to_vec(&altered)?)?;
+        let bad = grade(&cases)?;
+        assert!(!bad.status.success());
+        let score: Value = serde_json::from_slice(&bad.stdout)?;
+        assert_eq!(score["correct"], 36);
+        assert_eq!(score["differences"], json!({}));
+        assert!(
+            score["evidence_failures"][id]
+                .as_str()
+                .unwrap()
+                .contains("branch")
+        );
+    }
+    let rival = "rivals/above";
+    let mut reordered = receipts.clone();
+    reordered[rival]["receipt"]["branches"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    std::fs::write(&submission, serde_json::to_vec(&reordered)?)?;
+    assert!(grade(&cases)?.status.success());
+    reordered[rival]["receipt"]["branches"][0] = reordered[rival]["receipt"]["branches"][1].clone();
+    std::fs::write(&submission, serde_json::to_vec(&reordered)?)?;
+    assert!(!grade(&cases)?.status.success());
+
     let cases_path = cases.join("cases.json");
     let original: Value = serde_json::from_slice(&std::fs::read(&cases_path)?)?;
     let open_cases = [

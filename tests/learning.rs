@@ -1208,6 +1208,31 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
     assert!(b.export(&head, "train")?.omitted.contains(&restricted));
     let query = &queries[1];
     let original_argument = a.read(&source, query.arguments[0], "read")?;
+    // Keep the signed interval fixed while changing the numerical proposition.
+    for (upper, expected) in [(20, Standing::Supported), (21, Standing::Unresolved)] {
+        let mut claim = a.read(&source, query.target, "read")?;
+        claim.fields.insert(
+            "target".into(),
+            json!({"kind":"interval","lower":15,"upper":upper,
+            "scale":2,"unit":"mm","interpretation":{"kind":"absolute_bound"}}),
+        );
+        let target = a.document(&claim, unrestricted)?;
+        let mut argument = original_argument.clone();
+        argument.inputs.retain(|edge| edge.role != "claim");
+        argument.inputs.push(link("claim", target));
+        let arg = a.document(&argument, unrestricted)?;
+        let head = a.snapshot("value-specific interval", [source.id()?].into())?;
+        let assessed = evaluation::assess(
+            &a,
+            &head,
+            &Query {
+                target,
+                arguments: vec![arg],
+                ..query.clone()
+            },
+        )?;
+        assert_eq!(assessed.result, Some(expected));
+    }
     let mut invalid_outcome = a.read(&source, original_argument.one("outcome")?, "read")?;
     invalid_outcome.fields.get_mut("target").unwrap()["interpretation"] =
         json!({"kind":"confidence","level_ppm":950000});
@@ -1680,6 +1705,158 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
             )?;
             assert!(doc.field::<bool>("adopted")?);
             assert_eq!(doc.fields["independent_roles"], json!([role]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Result<()> {
+    use evaluation::Standing::{Supported, Unresolved};
+    let db = Archive::memory()?;
+    let subject = "Ceramic coupon C2";
+    let scope = "case";
+    let record = |kind, fields, inputs| put(&db, kind, subject, scope, fields, inputs);
+    let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        subject,
+        "research-policy",
+        json!({"keys":{"outcome":[key(8)],"data-origin":[key(7)],"assessor":[key(4)]}}),
+        vec![],
+    )?;
+    let profile = put(
+        &db,
+        Kind::Profile,
+        subject,
+        "training-target",
+        json!({"target_type":"time_to_event","unit":"day"}),
+        vec![],
+    )?;
+    let question = record(
+        Kind::Question,
+        json!({"title":"Did coupon C2 fracture on day 30?"}),
+        vec![],
+    )?;
+    let event = json!({"kind":"time_to_event","time":30,"unit":"day","status":"event"});
+    let mut censored = event.clone();
+    censored["status"] = json!("right_censored");
+    let generic = "A source reports an outcome under the declared target profile.";
+    let observed = "Event observed (time = 30, unit = day).";
+    let stopped = "Observation ended without an observed event (time = 30, unit = day).";
+    for (claim_fields, outcome_value, standing, claim_text, observed_text) in [
+        (
+            json!({"statement":"Coupon C2 fractured on day 30."}),
+            &censored,
+            Unresolved,
+            generic,
+            stopped,
+        ),
+        (
+            json!({"target":event}),
+            &censored,
+            Unresolved,
+            observed,
+            stopped,
+        ),
+        (
+            json!({"target":event,"statement":observed}),
+            &event,
+            Supported,
+            observed,
+            observed,
+        ),
+        (json!({}), &event, Supported, generic, observed),
+        (json!({}), &censored, Supported, generic, stopped),
+        (
+            json!({"target":censored}),
+            &censored,
+            Supported,
+            stopped,
+            stopped,
+        ),
+    ] {
+        let mut fields = claim_fields;
+        fields["predicate"] = json!("training-target");
+        let claim = record(
+            Kind::Claim,
+            fields,
+            vec![link("target-profile", profile), link("question", question)],
+        )?;
+        let outcome = record(
+            Kind::Occurrence,
+            json!({"target":outcome_value}),
+            vec![link("target-profile", profile)],
+        )?;
+        fixture::sign(&db, outcome, scope, "outcome", 8)?;
+        let arg = record(
+            Kind::Argument,
+            json!({"method":"typed-outcome","origin":"synthetic"}),
+            vec![link("claim", claim), link("outcome", outcome)],
+        )?;
+        fixture::sign(&db, arg, scope, "data-origin", 7)?;
+        let q: Query = serde_json::from_value(
+            json!({"target":claim,"arguments":[arg],"policy":policy,"budget":1000}),
+        )?;
+        let cut = db.snapshot("fatigue study", Default::default())?;
+        let (receipt, r) = db.assess_and_deposit(cut.id()?, &q)?;
+        assert!(r.horizon_complete);
+        assert_eq!(r.result, Some(standing));
+        let logged = db.snapshot("assessment", [cut.id()?].into())?;
+        let label = db.label(&logged, receipt, "synthetic", None, None)?;
+        let published = db.snapshot("outcome release", [logged.id()?].into())?;
+        let mut peer = Archive::memory()?;
+        peer.import(&db.export(&published, "read")?)?;
+        assert!(peer.replay_assessment(&published, receipt)?.matches);
+        let expected_label = if standing == Supported {
+            outcome_value.clone()
+        } else {
+            json!("unresolved")
+        };
+        assert_eq!(
+            peer.read(&published, label, "read")?.fields["value"],
+            expected_label
+        );
+        let view = peer.question_view(&published, question, 1000)?;
+        let entry = |id| view.records.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(entry(claim).text.as_deref(), Some(claim_text));
+        assert_eq!(entry(outcome).text.as_deref(), Some(observed_text));
+        assert_eq!(entry(receipt).reported_standing, Some(standing));
+        if standing == Unresolved {
+            let mut old = db.read(&logged, receipt, "read")?;
+            let mut historical = json!(r);
+            historical["result"] = json!("supported");
+            historical["branches"] = json!([{"training_target":outcome_value}]);
+            historical["argument_evidence"][0]["result"] = json!("supported");
+            historical["argument_evidence"][0]["branches"] = json!({"start":0,"end":1});
+            historical["argument_evidence"][0]["sources"] =
+                json!([{"record":arg,"source":outcome}]);
+            old.fields.insert("result".into(), json!("supported"));
+            old.fields.insert("original_transcript".into(), historical);
+            old.inputs.push(naome_protocol::profile::Link {
+                qualifier: outcome.to_string(),
+                ..link("source-witness", arg)
+            });
+            let historical = db.document(&old, Id::blob(PUBLIC))?;
+            let delegated = forward_outcome(&db, subject, claim, historical)?;
+            let later = db.snapshot("historical outcome", [published.id()?].into())?;
+            peer.import(&db.export(&later, "read")?)?;
+            assert!(!peer.replay_assessment(&later, historical)?.matches);
+            let forwarded = evaluation::assess(
+                &peer,
+                &later,
+                &Query {
+                    arguments: vec![delegated],
+                    ..q
+                },
+            )?;
+            assert_eq!(forwarded.result, Some(Unresolved));
+            assert!(
+                forwarded.obligations.iter().any(
+                    |s| s.contains("typed outcome proposition") || s.contains("claimed target")
+                )
+            );
         }
     }
     Ok(())

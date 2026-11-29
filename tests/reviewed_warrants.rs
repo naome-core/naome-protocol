@@ -1119,3 +1119,150 @@ fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence() -> Result<()> {
+    let db = Archive::memory()?;
+    let subject = "Pit 14";
+    let scope = "Floor deposition";
+    let rec = |kind, fields, inputs| put(&db, kind, subject, scope, fields, inputs);
+    let assumption = |text| {
+        rec(
+            Kind::Claim,
+            json!({"predicate":"assumption","proposition":text}),
+            vec![],
+        )
+    };
+    let primary = assumption("The fill is primary.")?;
+    let disturbed = assumption("The fill is redeposited.")?;
+    let claim = rec(
+        Kind::Claim,
+        json!({"predicate":"sealed-before-floor"}),
+        vec![],
+    )?;
+    let profile = put(
+        &db,
+        Kind::Profile,
+        subject,
+        "reviewed-alternatives",
+        json!({"predicate":"sealed-before-floor","reviewer_role":"field-reviewer",
+            "criteria":{"seal":"A field observation establishes the sealing relationship."}}),
+        vec![alternative(primary, "pro"), alternative(disturbed, "pro")],
+    )?;
+    let key = |n| hex::encode(fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        subject,
+        "research-policy",
+        json!({"source_required_for":["sealed-before-floor"],"keys":{"field-reviewer":[key(12)],"assessor":[key(4)]}}),
+        vec![link("warrant-profile", profile)],
+    )?;
+    for (citations, grounded) in [
+        ([vec![], vec![]], false),
+        ([vec![primary], vec![disturbed]], false),
+        ([vec![disturbed], vec![primary]], false),
+        ([vec![disturbed], vec![primary]], true),
+        ([vec![], vec![]], true),
+    ] {
+        let drawing = if grounded {
+            Some(rec(
+                Kind::Occurrence,
+                json!({"entry":"The floor seals the pit.","locator":"section E"}),
+                vec![],
+            )?)
+        } else {
+            None
+        };
+        let mut inputs = vec![link("claim", claim), link("warrant-profile", profile)];
+        let mut reviews = vec![];
+        for (condition, sources) in [primary, disturbed].into_iter().zip(&citations) {
+            let mut edges = vec![
+                link("claim", claim),
+                link("warrant-profile", profile),
+                link("condition", condition),
+            ];
+            edges.extend(
+                sources
+                    .iter()
+                    .copied()
+                    .chain(drawing)
+                    .map(|id| link("source-input", id)),
+            );
+            let review = rec(
+                Kind::Assessment,
+                json!({"criterion":"seal","status":"pass",
+                "observation":"The floor is continuous.","reason":"The fill lies beneath the floor.",
+                "assumptions":[],"limits":"This trench only."}),
+                edges,
+            )?;
+            sign(&db, review, scope, "field-reviewer", 12)?;
+            inputs.push(link("review", review));
+            reviews.push(review);
+        }
+        let arg = rec(Kind::Argument, json!({"method":METHOD}), inputs)?;
+        let cut = db.snapshot("stratigraphic reviews", Default::default())?;
+        let q = query(claim, policy, &[arg])?;
+        let (receipt, r) = db.assess_and_deposit(cut.id()?, &q)?;
+        let expected = if grounded {
+            Standing::Supported
+        } else {
+            Standing::Unresolved
+        };
+        assert!(r.horizon_complete);
+        assert_eq!(r.result, Some(expected));
+        assert_eq!(r.branches.len(), 2);
+        assert!(r.branches.iter().all(|b| b["result"] == json!(expected)));
+        assert_eq!(
+            r.argument_evidence[0]
+                .sources
+                .iter()
+                .map(|c| c.source)
+                .collect::<std::collections::BTreeSet<_>>(),
+            drawing.into_iter().collect()
+        );
+
+        if !grounded && citations == [vec![disturbed], vec![primary]] {
+            // The previous evaluator recorded the sibling conditions as signed source witnesses.
+            let head = db.snapshot("recorded verdict", [cut.id()?].into())?;
+            let mut old = db.read(&head, receipt, "read")?;
+            let mut historical = json!(r);
+            for (review, source) in reviews.iter().zip([disturbed, primary]) {
+                old.inputs.push(Link {
+                    qualifier: source.to_string(),
+                    ..link("source-witness", *review)
+                });
+            }
+            for branch in historical["branches"].as_array_mut().unwrap() {
+                branch["result"] = json!("supported");
+            }
+            historical["argument_evidence"][0]["result"] = json!("supported");
+            historical["result"] = json!("supported");
+            old.fields.insert("original_transcript".into(), historical);
+            old.fields.insert("result".into(), json!("supported"));
+            let signed = db.document(&old, Id::blob(PUBLIC))?;
+            sign(&db, signed, scope, "assessor", 4)?;
+            let forwarded = rec(
+                Kind::Argument,
+                json!({"method":"delegated"}),
+                vec![link("claim", claim), link("receipt", signed)],
+            )?;
+            let later = db.snapshot("historical review shared", [head.id()?].into())?;
+            let mut peer = Archive::memory()?;
+            peer.import(&db.export(&later, "read")?)?;
+            assert!(!peer.replay_assessment(&later, signed)?.matches);
+            let received = assess(&peer, &later, &query(claim, policy, &[forwarded])?)?;
+            assert_eq!(received.result, Some(Standing::Unresolved));
+            assert!(
+                received
+                    .obligations
+                    .iter()
+                    .any(|s| s.contains("source witness"))
+            );
+        }
+        let mut peer = Archive::memory()?;
+        peer.import(&db.export(&cut, "read")?)?;
+        assert_eq!(peer.assess_and_deposit(cut.id()?, &q)?, (receipt, r));
+    }
+    Ok(())
+}

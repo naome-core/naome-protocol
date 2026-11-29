@@ -20,6 +20,7 @@ pub(crate) struct ReadInventory {
     inspected: BTreeMap<Id, bool>,
     remaining_cache_bytes: Option<usize>,
     attestations: BTreeMap<Id, BTreeSet<Id>>,
+    pub(super) review_alternatives: BTreeMap<Id, BTreeSet<Id>>,
     identity_checks: BTreeSet<Id>,
     skipped_identity_checks: bool,
     sizes: BTreeMap<Id, usize>,
@@ -145,6 +146,10 @@ impl ReadInventory {
                         return true;
                     }
                     _ => {}
+                }
+                if document.kind == Kind::Profile && document.scope == "reviewed-alternatives" {
+                    self.review_alternatives
+                        .insert(id, document.roles("alternative").collect());
                 }
                 self.documents.insert(id, document);
                 self.inspected.insert(id, false);

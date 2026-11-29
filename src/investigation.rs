@@ -33,7 +33,7 @@ impl ObservationModel {
 
     fn evaluate_with_marginal(&self) -> Result<(ValueOfInformation, Vec<i128>)> {
         ensure!(
-            !self.loss_unit.is_empty()
+            !self.loss_unit.trim().is_empty()
                 && self.acquisition_cost >= 0
                 && !self.losses.is_empty()
                 && !self.joint_masses.is_empty(),
@@ -290,6 +290,7 @@ impl Archive {
             "need a question and proposed plans"
         );
         let losses: Vec<Vec<i64>> = question.field("losses")?;
+        let registered_unit = question.fields.get("loss_unit");
         let prior: Vec<u64> = question.field("prior_masses")?;
         let prior_total: i128 = prior.iter().copied().map(i128::from).sum();
         ensure!(prior_total > 0, "no prior mass");
@@ -323,6 +324,12 @@ impl Archive {
                 ensure!(
                     model.loss_unit == request.loss_unit,
                     "incommensurate acquisition cost"
+                );
+                // Earlier questions supplied their unit at selection time. A registered unit
+                // is part of the loss matrix and cannot be overridden by the request.
+                ensure!(
+                    registered_unit.is_none_or(|unit| unit.as_str() == Some(&model.loss_unit)),
+                    "loss unit differs from the registered question"
                 );
                 ensure!(model.losses == losses, "different decision problem");
                 let (value, marginal) = model.evaluate_with_marginal()?;

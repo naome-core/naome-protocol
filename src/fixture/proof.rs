@@ -51,6 +51,14 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
         vec![link("claim", extension), link("restricted", restricted)],
     )?;
     let coverage = query(extension, policy, &[counterexample])?;
+    let proof_check = RequiredCheck::new(argument, "least-zero", Status::Pass, vec![proof])
+        .with_branches(vec![json!({"conclusion":{"predicate":"least-element",
+            "domain":"finite-nat-sets-containing-zero","witness":0}})]);
+    let coverage_check = || {
+        RequiredCheck::new(counterexample, "domain-inclusion", Status::Pass, vec![restricted])
+        .with_branches(vec![json!({"counterexample":[3],"conclusion":{"predicate":"covers-domain",
+            "domain":"nonempty-finite-nat-sets","restricted_domain":"finite-nat-sets-containing-zero"}})])
+    };
     let proved = db.snapshot("Published proof", Default::default())?;
     add_adjudicated_packet(
         dir,
@@ -62,23 +70,13 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 "restricted-theorem",
                 &theorem,
                 "supported",
-                vec![RequiredCheck::new(
-                    argument,
-                    "least-zero",
-                    Status::Pass,
-                    vec![proof],
-                )],
+                vec![proof_check],
             ),
             (
                 "domain-extension",
                 &coverage,
                 "refuted",
-                vec![RequiredCheck::new(
-                    counterexample,
-                    "domain-inclusion",
-                    Status::Pass,
-                    vec![restricted],
-                )],
+                vec![coverage_check()],
             ),
         ],
         (cases, key),
@@ -112,12 +110,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 "domain-extension",
                 &coverage,
                 "refuted",
-                vec![RequiredCheck::new(
-                    counterexample,
-                    "domain-inclusion",
-                    Status::Pass,
-                    vec![restricted],
-                )],
+                vec![coverage_check()],
             ),
         ],
         (cases, key),

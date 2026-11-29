@@ -133,7 +133,11 @@ pub struct ArgumentEvidence {
     pub reviews: Vec<WarrantReview>,
 }
 
-fn signed_source_targets(document: &Document, excluded: [Id; 2]) -> impl Iterator<Item = Id> + '_ {
+fn signed_source_targets<'a>(
+    document: &'a Document,
+    excluded: [Id; 2],
+    inventory: &'a super::ReadInventory,
+) -> impl Iterator<Item = Id> + 'a {
     let mut context: BTreeSet<_> = document
         .inputs
         .iter()
@@ -146,9 +150,17 @@ fn signed_source_targets(document: &Document, excluded: [Id; 2]) -> impl Iterato
         .map(|edge| edge.target)
         .collect();
     context.extend(excluded);
-    document
-        .roles("source-input")
-        .filter(move |id| !context.contains(id))
+    let profiles: Vec<_> = document.roles("warrant-profile").collect();
+    document.roles("source-input").filter(move |id| {
+        !context.contains(id)
+            && profiles.iter().all(|profile| {
+                inventory.documents.contains_key(profile)
+                    && !inventory
+                        .review_alternatives
+                        .get(profile)
+                        .is_some_and(|cases| cases.contains(id))
+            })
+    })
 }
 
 impl ArgumentEvidence {
@@ -253,7 +265,8 @@ impl ArgumentEvidence {
         view: &EvaluationContext<'_, '_>,
     ) -> Vec<Id> {
         let sources: Vec<_> =
-            signed_source_targets(document, [view.policy_id, self.argument]).collect();
+            signed_source_targets(document, [view.policy_id, self.argument], view.inventory)
+                .collect();
         for &source in &sources {
             self.cite(record, source);
         }
@@ -498,6 +511,13 @@ impl EvaluationContext<'_, '_> {
         argument: &Document,
     ) -> Result<()> {
         check_claim_operands(method, claim, argument)?;
+        if claim.fields.get("predicate").and_then(Value::as_str) == Some("training-target") {
+            let proposition = super::typed_outcome::OutcomeClaim::checked(claim)?;
+            if method == "typed-outcome" && claim.fields.contains_key("target") {
+                let outcome = self.doc(argument.one("outcome")?, Kind::Occurrence)?;
+                proposition.check_value(&outcome.field("target")?)?;
+            }
+        }
         let agrees = |field: &str, source: &Document| {
             claim
                 .fields
@@ -668,7 +688,7 @@ impl EvaluationContext<'_, '_> {
                 .get(&record)
                 .context("source witness unavailable")?;
             let bound: BTreeSet<_> = if witness.kind == Kind::Assessment {
-                signed_source_targets(witness, [claim, self.policy_id]).collect()
+                signed_source_targets(witness, [claim, self.policy_id], self.inventory).collect()
             } else {
                 witness
                     .inputs

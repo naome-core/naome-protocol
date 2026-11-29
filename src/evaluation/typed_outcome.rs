@@ -2,12 +2,84 @@
 use super::{ArgumentEvidence, EvaluationContext, Receipt, Standing, WarrantBasis};
 use crate::{
     profile::{Document, Kind},
-    training_target::AttestedTarget,
+    training_target::{AttestedTarget, EventStatus, TrainingTarget},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Without a target on the claim, the proposition is that an outcome was reported.
+/// A value-specific proposition uses the same typed representation as the observation.
+pub(super) struct OutcomeClaim(Option<TrainingTarget>);
+
+impl OutcomeClaim {
+    fn from_claim(claim: &Document) -> Result<Self> {
+        let target = claim
+            .fields
+            .get("target")
+            .map(|_| claim.field::<TrainingTarget>("target"))
+            .transpose()?;
+        Ok(Self(target))
+    }
+
+    fn statement(&self) -> String {
+        self.0.as_ref().map_or_else(
+            || "A source reports an outcome under the declared target profile.".into(),
+            target_statement,
+        )
+    }
+
+    pub(super) fn checked(claim: &Document) -> Result<Self> {
+        let proposition = Self::from_claim(claim)?;
+        if claim.fields.contains_key("statement") {
+            ensure!(
+                claim.field::<String>("statement")? == proposition.statement(),
+                "claim statement differs from the typed outcome proposition"
+            );
+        }
+        Ok(proposition)
+    }
+
+    pub(super) fn check_value(&self, observed: &TrainingTarget) -> Result<()> {
+        if let Some(expected) = &self.0 {
+            ensure!(
+                expected == observed || expected.clone().reduced() == observed.clone().reduced(),
+                "attested outcome differs from the claimed target"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn target_statement(target: &TrainingTarget) -> String {
+    match target {
+        TrainingTarget::TimeToEvent { time, unit, status } => {
+            let observation = match status {
+                EventStatus::Event => "Event observed",
+                EventStatus::RightCensored => "Observation ended without an observed event",
+            };
+            format!("{observation} (time = {time}, unit = {unit}).")
+        }
+        _ => format!("Reported outcome {}", json!(target)),
+    }
+}
+
+pub(super) fn display(document: &Document) -> Option<String> {
+    match document.kind {
+        Kind::Claim if document.fields.get("predicate")?.as_str()? == "training-target" => {
+            Some(OutcomeClaim::from_claim(document).map_or_else(
+                |_| "Unrecognized typed outcome proposition".into(),
+                |claim| claim.statement(),
+            ))
+        }
+        Kind::Occurrence if document.one("target-profile").is_ok() => document
+            .field("target")
+            .ok()
+            .map(|value| target_statement(&value)),
+        _ => None,
+    }
+}
 
 type Values = BTreeSet<AttestedTarget>;
 // None means a positive source omitted its value. An empty set is a qualitative warrant.
@@ -192,7 +264,17 @@ impl EvaluationContext<'_, '_> {
         if typed {
             targets = transcript.target_projection(None)?;
             let witnessed = self.witnessed_targets(claim, proof)?;
+            let proposition = OutcomeClaim::checked(claim)?;
+            if proposition.0.is_some() && admits_target(transcript.result) {
+                ensure!(
+                    targets.aggregate.is_some(),
+                    "reassess the unbound value-specific outcome"
+                );
+            }
             for values in targets.cases.values().chain([&targets.aggregate]).flatten() {
+                for target in values {
+                    proposition.check_value(&target.value)?;
+                }
                 ensure!(
                     values.is_subset(&witnessed),
                     "delegated training target lacks its profiled outcome"
