@@ -1,7 +1,7 @@
 //! A synthetic household survey. Duplicate forms and blank responses have distinct effects.
 use super::{fixture_key, put, query, sign};
 use crate::{
-    conformance::{Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
+    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
     evaluation::Status,
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
@@ -118,27 +118,33 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
         &db,
         &head,
         [
-            (
-                "distinct-households",
-                &reported,
-                "supported",
-                vec![
+            AdjudicatedCase {
+                name: "distinct-households",
+                query: &reported,
+                verdict: "supported",
+                checks: vec![
                     RequiredCheck::new(count_arg, "sample-description", Status::Pass, forms)
                         .with_branches(vec![json!({"unique_reported_units":15})]),
                 ],
-            ),
-            (
-                "majority-completed-ballots",
-                &answered,
-                "supported",
-                reviewed(answered.arguments[0], answered_review, Status::Pass),
-            ),
-            (
-                "majority-all-eligible",
-                &roster,
-                "unresolved",
-                reviewed(roster.arguments[0], roster_review, Status::Unknown),
-            ),
+                obligations: &[],
+            },
+            AdjudicatedCase {
+                name: "majority-completed-ballots",
+                query: &answered,
+                verdict: "supported",
+                checks: reviewed(answered.arguments[0], answered_review, Status::Pass),
+                obligations: &[],
+            },
+            AdjudicatedCase {
+                name: "majority-all-eligible",
+                query: &roster,
+                verdict: "unresolved",
+                checks: reviewed(roster.arguments[0], roster_review, Status::Unknown),
+                obligations: &[
+                    "review left criterion majority open",
+                    "no decisive admitted argument",
+                ],
+            },
         ],
         (cases, key),
     )

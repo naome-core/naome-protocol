@@ -224,7 +224,9 @@ fn retry_returns_a_not_executed_readback_after_reopening() -> Result<()> {
 
 #[test]
 fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
-    let mut a = Archive::memory()?;
+    let dir = tempdir()?;
+    let path = dir.path().join("research.sqlite");
+    let mut a = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
     let bytes = b"abcabcab";
     let descriptor = a.capture(&bytes[..], "text/plain", 3, public)?;
@@ -263,6 +265,52 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
         a.read(&head, closed, "read")?.field::<String>("result")?,
         "success"
     );
+    let occurrence = first.occurrence.unwrap();
+    let plan = a.read(&head, closed, "read")?.one("plan")?;
+    let question = a.read(&head, plan, "read")?.one("question")?;
+    let readback_only =
+        a.selected_snapshot("readback only", BTreeSet::new(), [occurrence].into())?;
+    for (snapshot, has_readback, has_closure) in [
+        (s.id()?, false, false),
+        (readback_only.id()?, true, false),
+        (head.id()?, true, true),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
+            .arg("--db")
+            .arg(&path)
+            .args([
+                "question",
+                &question.to_string(),
+                "--head",
+                &snapshot.to_string(),
+            ])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let view: Value = serde_json::from_slice(&output.stdout)?;
+        let records = view["records"].as_array().unwrap();
+        let record = |id: Id| records.iter().find(|row| row["id"] == json!(id));
+        assert_eq!(
+            record(occurrence).map(|r| &r["text"]),
+            has_readback.then_some(&json!("verified 8 bytes"))
+        );
+        assert_eq!(
+            record(closed).map(|r| &r["text"]),
+            has_closure.then_some(&json!("success"))
+        );
+        if let Some(closure) = record(closed) {
+            assert!(
+                closure["links"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l["role"] == "occurrence" && l["target"] == json!(occurrence))
+            );
+        }
+    }
     Ok(())
 }
 

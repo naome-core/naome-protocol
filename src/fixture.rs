@@ -17,6 +17,12 @@ mod survey;
 
 const SUBJECT: &str = "bar-7";
 const SCOPE: &str = "transition-1";
+const CONTESTED_OBLIGATIONS: &[&str] = &["adjudicate competing admissible accounts"];
+const WITHDRAWN_WITHOUT_SURVIVOR: &[&str] = &[
+    "argument under an admitted notice",
+    "withdraw requires a fresh warrant for the affected argument",
+    "no decisive admitted argument",
+];
 pub fn fixture_key(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])
 }
@@ -464,7 +470,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &["fail"],
     )?;
     use crate::conformance::{
-        Cases, MEASUREMENT_CASES, RequiredCheck, SuiteKey, add_adjudicated_packet,
+        AdjudicatedCase, Cases, MEASUREMENT_CASES, RequiredCheck, SuiteKey, add_adjudicated_packet,
         save_family_cases,
     };
     let mut measurement = Cases::new();
@@ -542,12 +548,20 @@ pub fn trial(directory: &Path) -> Result<Value> {
                     inputs.roles("reading").collect(),
                 )
             };
-            entries.push((
-                suffix,
-                q,
-                outcome,
-                vec![check.with_branches(branches.clone())],
-            ));
+            entries.push(AdjudicatedCase {
+                name: suffix,
+                query: q,
+                verdict: outcome,
+                checks: vec![check.with_branches(branches.clone())],
+                obligations: match outcome {
+                    "contested" => CONTESTED_OBLIGATIONS,
+                    "unresolved" => &[
+                        "missing joint-bound warrant",
+                        "no decisive admitted argument",
+                    ],
+                    _ => &[],
+                },
+            });
         }
         add_adjudicated_packet(
             &case_dir,

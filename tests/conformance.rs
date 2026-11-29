@@ -1523,6 +1523,52 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         "receipts"
     );
     let receipts: Value = serde_json::from_slice(&run.stdout)?;
+    // Keep every verdict and scientific check, changing only the handoff of open work.
+    let open = "restricted/above";
+    let settled = "source/above";
+    let mut altered = receipts.clone();
+    altered[open]["receipt"]["obligations"] = json!(["no decisive admitted argument"]);
+    altered[settled]["receipt"]["obligations"] = json!(["repeat the measurement"]);
+    std::fs::write(&submission, serde_json::to_vec(&altered)?)?;
+    let incomplete = grade(&cases)?;
+    assert!(!incomplete.status.success());
+    let score: Value = serde_json::from_slice(&incomplete.stdout)?;
+    assert_eq!(score["correct"], 35);
+    assert_eq!(score["differences"], json!({}));
+    for (id, obligation) in [
+        (open, "missing joint-bound warrant"),
+        (settled, "repeat the measurement"),
+    ] {
+        assert!(
+            score["evidence_failures"][id]
+                .as_str()
+                .unwrap()
+                .contains(obligation)
+        );
+    }
+    assert!(grade(&cases.join("answers.json"))?.status.success());
+    let mut reordered = receipts.clone();
+    reordered[open]["receipt"]["obligations"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    std::fs::write(&submission, serde_json::to_vec(&reordered)?)?;
+    assert!(grade(&cases)?.status.success());
+
+    let evidence_path = cases.join("evidence.json");
+    let evidence_bytes = std::fs::read(&evidence_path)?;
+    let mut older_key: Value = serde_json::from_slice(&evidence_bytes)?;
+    older_key[open]
+        .as_object_mut()
+        .unwrap()
+        .remove("obligations");
+    std::fs::write(&evidence_path, serde_json::to_vec(&older_key)?)?;
+    let missing_key = grade(&cases)?;
+    assert!(!missing_key.status.success());
+    assert!(String::from_utf8_lossy(&missing_key.stderr).contains("regenerate the suite"));
+    assert!(grade(&cases.join("answers.json"))?.status.success());
+    std::fs::write(&evidence_path, evidence_bytes)?;
+
     let flat = Command::new(nao)
         .args(["suite", "--verdicts-only"])
         .arg(&cases)

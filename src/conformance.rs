@@ -96,21 +96,37 @@ pub(crate) struct SuiteKey {
     pub(crate) answers: Answers,
     pub(crate) evidence: EvidenceKey,
 }
+pub(crate) struct AdjudicatedCase<'a> {
+    pub name: &'a str,
+    pub query: &'a Query,
+    pub verdict: &'a str,
+    pub checks: Vec<RequiredCheck>,
+    pub obligations: &'a [&'a str],
+}
+
 pub(crate) fn add_adjudicated_packet<'a>(
     dir: &Path,
     name: &str,
     archive: &Archive,
     view: &Snapshot,
-    entries: impl IntoIterator<Item = (&'a str, &'a Query, &'a str, Vec<RequiredCheck>)>,
+    entries: impl IntoIterator<Item = AdjudicatedCase<'a>>,
     (cases, key): (&mut Cases, &mut SuiteKey),
 ) -> Result<()> {
     let head = view.id()?;
-    let queries = entries.into_iter().map(|(suffix, query, want, checks)| {
+    let queries = entries.into_iter().map(|case| {
         key.evidence.insert(
-            format!("{name}/{suffix}"),
-            ExpectedEvidence { head, checks },
+            format!("{name}/{}", case.name),
+            ExpectedEvidence {
+                head,
+                checks: case.checks,
+                obligations: case
+                    .obligations
+                    .iter()
+                    .map(|&item| item.to_owned())
+                    .collect(),
+            },
         );
-        (suffix, query, want)
+        (case.name, case.query, case.verdict)
     });
     add_packet(dir, name, archive, view, queries, (cases, &mut key.answers))
 }
@@ -167,9 +183,21 @@ impl RequiredCheck {
 pub(crate) struct ExpectedEvidence {
     pub(crate) head: Id,
     pub(crate) checks: Vec<RequiredCheck>,
+    obligations: BTreeSet<String>,
 }
 
 impl ExpectedEvidence {
+    fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
+        if self.obligations == receipt.obligations {
+            return None;
+        }
+        let missing: Vec<_> = self.obligations.difference(&receipt.obligations).collect();
+        let unexpected: Vec<_> = receipt.obligations.difference(&self.obligations).collect();
+        Some(format!(
+            "open obligations differ: missing {missing:?}, unexpected {unexpected:?}"
+        ))
+    }
+
     fn branch_failure(&self, receipt: &Receipt) -> Option<String> {
         let mut expected = BTreeMap::<Id, Vec<&Value>>::new();
         for check in &self.checks {
@@ -429,6 +457,7 @@ pub(crate) fn grade_evidence(
                     )
                 })
                 .or_else(|| expected.branch_failure(receipt))
+                .or_else(|| expected.obligation_failure(receipt))
         };
         if let Some(reason) = failure {
             if !grade.differences.contains_key(id) {

@@ -1,7 +1,7 @@
 //! A finite-set proof, a counterexample to its generalization, and a withdrawn derivation.
-use super::{put, query, sign};
+use super::{WITHDRAWN_WITHOUT_SURVIVOR, put, query, sign};
 use crate::{
-    conformance::{Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
+    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
     evaluation::Status,
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
@@ -66,18 +66,20 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
         &db,
         &proved,
         [
-            (
-                "restricted-theorem",
-                &theorem,
-                "supported",
-                vec![proof_check],
-            ),
-            (
-                "domain-extension",
-                &coverage,
-                "refuted",
-                vec![coverage_check()],
-            ),
+            AdjudicatedCase {
+                name: "restricted-theorem",
+                query: &theorem,
+                verdict: "supported",
+                checks: vec![proof_check],
+                obligations: &[],
+            },
+            AdjudicatedCase {
+                name: "domain-extension",
+                query: &coverage,
+                verdict: "refuted",
+                checks: vec![coverage_check()],
+                obligations: &[],
+            },
         ],
         (cases, key),
     )?;
@@ -95,23 +97,25 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
         &db,
         &revised,
         [
-            (
-                "restricted-theorem",
-                &theorem,
-                "unresolved",
-                vec![RequiredCheck::new(
+            AdjudicatedCase {
+                name: "restricted-theorem",
+                query: &theorem,
+                verdict: "unresolved",
+                checks: vec![RequiredCheck::new(
                     argument,
                     "scoped notice",
                     Status::Pass,
                     vec![withdrawal],
                 )],
-            ),
-            (
-                "domain-extension",
-                &coverage,
-                "refuted",
-                vec![coverage_check()],
-            ),
+                obligations: WITHDRAWN_WITHOUT_SURVIVOR,
+            },
+            AdjudicatedCase {
+                name: "domain-extension",
+                query: &coverage,
+                verdict: "refuted",
+                checks: vec![coverage_check()],
+                obligations: &[],
+            },
         ],
         (cases, key),
     )

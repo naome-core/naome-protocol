@@ -59,7 +59,7 @@ pub enum ArchiveCommand {
     },
     /// Compare an external submission with the adjudicated answer key.
     Grade {
-        /// Suite directory for checks and scientific branch values, or answers.json for verdicts only.
+        /// Suite directory for checks, scientific branch values and open obligations, or answers.json for verdicts only.
         answer_key: PathBuf,
         submission: PathBuf,
     },
@@ -133,7 +133,7 @@ pub enum ArchiveCommand {
         #[arg(long, default_value = "read")]
         purpose: String,
     },
-    /// Inspect a question and its linked plans, selections, evidence, claims and assessments.
+    /// Inspect a question and its linked plans, selections, evidence, execution and closure records, claims and assessments.
     Question(DeferredArgs<research::QuestionArguments>),
     /// Write verified, permitted bytes. The output path must be new.
     Resolve {
@@ -447,7 +447,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 grade_evidence(
                     &cases,
                     &input(&answer_key.join("evidence.json")).context(
-                        "receipt grading requires an evidence key with expected branch values; regenerate the suite or use answers.json for verdicts only"
+                        "receipt grading requires expected branch values and open obligations in the evidence key; regenerate the suite or use answers.json for verdicts only"
                     )?,
                     &receipts,
                     &mut grade,

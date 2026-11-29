@@ -40,6 +40,7 @@ fn anchors(document: &Document, role: &str) -> bool {
     match document.kind {
         Kind::Plan | Kind::Selection => role == "question",
         Kind::Claim => matches!(role, "question" | "plan"),
+        Kind::Occurrence if role == "decision" => true,
         Kind::Occurrence | Kind::Derivation => {
             matches!(role, "question" | "plan" | "context" | "occurrence")
         }
@@ -47,6 +48,7 @@ fn anchors(document: &Document, role: &str) -> bool {
         Kind::Assessment => matches!(role, "claim" | "argument"),
         Kind::Notice => matches!(role, "target" | "calibration" | "source-version"),
         Kind::Decision => matches!(role, "question" | "plan" | "claim" | "assessment"),
+        Kind::Closure => matches!(role, "plan" | "decision" | "occurrence"),
         _ => false,
     }
 }
@@ -355,6 +357,11 @@ fn question_report(
                     ["title", "statement", "note", "predicate", "reason"]
                         .into_iter()
                         .find_map(|key| document.field(key).ok())
+                })
+                .or_else(|| match document.kind {
+                    Kind::Occurrence => document.field("detail").ok(),
+                    Kind::Closure => document.field("result").ok(),
+                    _ => None,
                 });
             QuestionRecord {
                 selection_status: if document.kind == Kind::Selection {

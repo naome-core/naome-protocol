@@ -1,7 +1,7 @@
 //! A synthetic critical edition with two readings of a single manuscript passage.
-use super::{fixture_key, put, query, sign};
+use super::{CONTESTED_OBLIGATIONS, WITHDRAWN_WITHOUT_SURVIVOR, fixture_key, put, query, sign};
 use crate::{
-    conformance::{Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
+    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
     evaluation::{Query, Status},
     profile::{Kind, Link, PUBLIC, RESEARCH_POLICY, link},
     store::{Archive, Snapshot},
@@ -288,9 +288,27 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 }
                 Ok(checks)
             };
-            let mut entries = vec![("reading", &edition.query, want, reading_evidence()?)];
+            let obligations: &[&str] = match want {
+                "contested" => CONTESTED_OBLIGATIONS,
+                "unresolved" => WITHDRAWN_WITHOUT_SURVIVOR,
+                "supported" => &[
+                    "argument under an admitted notice",
+                    "withdraw requires a fresh warrant for the affected argument",
+                ],
+                _ => &[],
+            };
+            let reading = |name, query| -> Result<_> {
+                Ok(AdjudicatedCase {
+                    name,
+                    query,
+                    verdict: want,
+                    checks: reading_evidence()?,
+                    obligations,
+                })
+            };
+            let mut entries = vec![reading("reading", &edition.query)?];
             if reviews == Reviews::Both {
-                entries.push(("reversed-reviews", &reversed, want, reading_evidence()?));
+                entries.push(reading("reversed-reviews", &reversed)?);
             }
             if let Some(independence) = &edition.transcription_independence {
                 let argument = independence.arguments[0];
@@ -298,11 +316,11 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                     .read(horizon, argument, "read")?
                     .roles("transcription")
                     .collect();
-                entries.push((
-                    "independent-witnesses",
-                    independence,
-                    "refuted",
-                    vec![
+                entries.push(AdjudicatedCase {
+                    name: "independent-witnesses",
+                    query: independence,
+                    verdict: "refuted",
+                    checks: vec![
                         RequiredCheck::new(
                             argument,
                             "source-independence",
@@ -311,7 +329,8 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                         )
                         .with_branches(vec![json!({"documents":2,"distinct_source_records":1})]),
                     ],
-                ));
+                    obligations: &[],
+                });
             }
             add_adjudicated_packet(
                 dir,
