@@ -11,6 +11,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
+pub mod manuscript;
+
 const SUBJECT: &str = "bar-7";
 const SCOPE: &str = "transition-1";
 pub fn fixture_key(n: u8) -> SigningKey {
@@ -502,6 +504,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             (&mut cases, &mut answers),
         )?;
     }
+    manuscript::add_to_suite(&case_dir, &mut cases, &mut answers)?;
     crate::conformance::save_json(&case_dir.join("cases.json"), &cases)?;
     crate::conformance::save_json(&case_dir.join("answers.json"), &answers)?;
     Ok(json!({

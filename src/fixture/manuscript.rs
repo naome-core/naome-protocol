@@ -1,0 +1,284 @@
+//! A synthetic critical edition with two readings of a single manuscript passage.
+use super::{fixture_key, put, sign};
+use crate::{
+    conformance::{Answers, Cases, add_packet},
+    evaluation::Query,
+    profile::{Kind, Link, PUBLIC, RESEARCH_POLICY, link},
+    store::{Archive, Snapshot},
+    wire::Id,
+};
+use anyhow::Result;
+use serde_json::json;
+use std::path::Path;
+
+const MANUSCRIPT: &str = "MS Alder, Itinerarium";
+const PASSAGE: &str = "fol. 12r, De itinere, line 7";
+const PREDICATE: &str = "belongs-to-main-text";
+const METHOD: &str = "reviewed-warrant";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reviews {
+    Both,
+    SecondTranscription,
+    ObjectionOnly,
+}
+
+pub struct Editions {
+    pub original: Snapshot,
+    pub corrected: Snapshot,
+    pub query: Query,
+    pub transcription_independence: Option<Query>,
+}
+
+fn citation(source: Id, locator: &str) -> Link {
+    Link {
+        qualifier: locator.into(),
+        ..link("source-input", source)
+    }
+}
+
+struct Reading {
+    polarity: &'static str,
+    criterion: &'static str,
+    observation: &'static str,
+    reason: &'static str,
+    text: &'static str,
+    reviewer: u8,
+}
+
+impl Reading {
+    fn profile(&self, db: &Archive) -> Result<Id> {
+        put(
+            db,
+            Kind::Profile,
+            MANUSCRIPT,
+            METHOD,
+            json!({
+                "predicate": PREDICATE, "polarity": self.polarity, "reviewer_role": "editor",
+                "criteria": {"reading": self.criterion}
+            }),
+            vec![],
+        )
+    }
+
+    fn argument(&self, db: &Archive, claim: Id, profile: Id, mut sources: Vec<Link>) -> Result<Id> {
+        sources.extend([link("claim", claim), link("warrant-profile", profile)]);
+        let review = put(
+            db,
+            Kind::Assessment,
+            MANUSCRIPT,
+            PASSAGE,
+            json!({
+                "criterion": "reading", "status": "pass", "reading": self.text,
+                "observation": self.observation, "reason": self.reason,
+                "assumptions": [], "limits": "Only the cited passage is under review."
+            }),
+            sources,
+        )?;
+        sign(db, review, PASSAGE, "editor", self.reviewer)?;
+        put(
+            db,
+            Kind::Argument,
+            MANUSCRIPT,
+            PASSAGE,
+            json!({"method": METHOD}),
+            vec![
+                link("claim", claim),
+                link("warrant-profile", profile),
+                link("review", review),
+            ],
+        )
+    }
+}
+
+fn query(claim: Id, policy: Id, arguments: &[Id]) -> Result<Query> {
+    Ok(serde_json::from_value(
+        json!({"target": claim, "policy": policy, "arguments": arguments, "budget": 1000}),
+    )?)
+}
+
+fn independent_transcriptions(db: &Archive, policy: Id, first: Id, second: Id) -> Result<Query> {
+    let claim = put(
+        db,
+        Kind::Claim,
+        MANUSCRIPT,
+        PASSAGE,
+        json!({
+            "predicate": "independent-witnesses",
+            "statement": "The two transcriptions provide independent manuscript witnesses."
+        }),
+        vec![],
+    )?;
+    let argument = put(
+        db,
+        Kind::Argument,
+        MANUSCRIPT,
+        PASSAGE,
+        json!({"method": "source-independence"}),
+        vec![
+            link("claim", claim),
+            link("transcription", first),
+            link("transcription", second),
+        ],
+    )?;
+    query(claim, policy, &[argument])
+}
+
+/// Deposit two editions in a fresh archive. Both horizons use the same policy and query.
+pub fn seed(db: &Archive, reviews: Reviews) -> Result<Editions> {
+    let inclusion = Reading {
+        polarity: "pro",
+        criterion: "Does the insertion mark place the marginal word in the line?",
+        observation: "The mark beside marginal non matches the caret between iter and patet.",
+        reason: "The paired signs place non at the caret in the main text.",
+        text: "iter non patet",
+        reviewer: 10,
+    };
+    let objection = Reading {
+        polarity: "con",
+        criterion: "Does the apparatus assign the marginal word to a later hand?",
+        observation: "The apparatus entry for this passage attributes non to a later hand.",
+        reason: "Under that attribution, the marginal addition is excluded from the main text.",
+        text: "iter patet",
+        reviewer: 11,
+    };
+    let pro = inclusion.profile(db)?;
+    let con = objection.profile(db)?;
+    let key = |n| hex::encode(fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        db,
+        Kind::Policy,
+        "Critical edition",
+        RESEARCH_POLICY,
+        json!({
+            "acquisition_basis": "admitted-custody", "source_required_for": [PREDICATE],
+            "statement": "One admitted, unchallenged editorial argument suffices for its reading. Opposing admitted arguments leave the passage contested.",
+            "keys": {"editor": [key(inclusion.reviewer), key(objection.reviewer)], "notice": [key(12)]}
+        }),
+        vec![link("warrant-profile", pro), link("warrant-profile", con)],
+    )?;
+    let question = put(
+        db,
+        Kind::Question,
+        MANUSCRIPT,
+        PASSAGE,
+        json!({
+            "title": "Does the marginal word non belong to the main text of this passage?"
+        }),
+        vec![],
+    )?;
+    let claim = put(
+        db,
+        Kind::Claim,
+        MANUSCRIPT,
+        PASSAGE,
+        json!({
+            "predicate": PREDICATE, "statement": "The main text reads iter non patet."
+        }),
+        vec![link("question", question)],
+    )?;
+    let folio = put(
+        db,
+        Kind::Occurrence,
+        MANUSCRIPT,
+        PASSAGE,
+        json!({
+            "line": "iter ^ patet", "margin": "non ^"
+        }),
+        vec![],
+    )?;
+    let transcribe = |text| {
+        put(
+            db,
+            Kind::Derivation,
+            MANUSCRIPT,
+            PASSAGE,
+            json!({"transcription": text}),
+            vec![link("manuscript", folio)],
+        )
+    };
+    let first = transcribe("iter ^ patet [margin: non ^]")?;
+    let note = db.blob(
+        b"Apparatus, fol. 12r, line 7: marginal non is in a later hand.",
+        Id::blob(PUBLIC),
+    )?;
+    let mut citations = vec![citation(folio, PASSAGE), citation(first, PASSAGE)];
+    let transcription_independence = if reviews == Reviews::SecondTranscription {
+        let second = transcribe("iter [caret] patet, marginal non with matching sign")?;
+        citations.push(citation(second, PASSAGE));
+        Some(independent_transcriptions(db, policy, first, second)?)
+    } else {
+        None
+    };
+    let mut arguments = Vec::new();
+    if reviews != Reviews::ObjectionOnly {
+        arguments.push(inclusion.argument(db, claim, pro, citations.clone())?);
+    }
+    citations.push(citation(note, "Apparatus to fol. 12r, line 7"));
+    arguments.push(objection.argument(db, claim, con, citations)?);
+    let query = query(claim, policy, &arguments)?;
+    let original = db.snapshot("Original edition", Default::default())?;
+    let erratum = put(
+        db,
+        Kind::Notice,
+        MANUSCRIPT,
+        PASSAGE,
+        json!({
+            "action": "withdraw",
+            "reason": "The apparatus misplaced the later-hand note under fol. 12r, line 7. It belongs to fol. 13r, line 7."
+        }),
+        vec![link("target", note)],
+    )?;
+    sign(db, erratum, PASSAGE, "notice", 12)?;
+    let corrected = db.snapshot("Corrected edition", [original.id()?].into())?;
+    Ok(Editions {
+        original,
+        corrected,
+        query,
+        transcription_independence,
+    })
+}
+
+pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, answers: &mut Answers) -> Result<()> {
+    for (reviews, name, before, after) in [
+        (Reviews::Both, "manuscript", "contested", "supported"),
+        (
+            Reviews::SecondTranscription,
+            "manuscript-second-transcription",
+            "contested",
+            "supported",
+        ),
+        (
+            Reviews::ObjectionOnly,
+            "manuscript-objection-only",
+            "refuted",
+            "unresolved",
+        ),
+    ] {
+        let db = Archive::memory()?;
+        let edition = seed(&db, reviews)?;
+        let mut reversed = edition.query.clone();
+        reversed.arguments.reverse();
+        for (suffix, horizon, want) in [
+            ("s0", &edition.original, before),
+            ("s1", &edition.corrected, after),
+        ] {
+            let mut entries = vec![("reading", &edition.query, want)];
+            if reviews == Reviews::Both {
+                entries.push(("reversed-reviews", &reversed, want));
+            }
+            if let Some(independence) = &edition.transcription_independence {
+                entries.push(("independent-witnesses", independence, "refuted"));
+            }
+            add_packet(
+                dir,
+                &format!("{name}-{suffix}"),
+                &db,
+                horizon,
+                entries,
+                (cases, answers),
+            )?;
+        }
+    }
+    Ok(())
+}

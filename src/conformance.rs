@@ -34,16 +34,27 @@ pub fn add_cases(
     expected: [&str; 4],
     output: (&mut Cases, &mut Answers),
 ) -> Result<()> {
-    let (cases, answers) = output;
     ensure!(queries.len() == expected.len(), "wrong fixture size");
+    let suffixes = ["score-above", "score-within", "above", "within"];
+    let entries = suffixes
+        .into_iter()
+        .zip(queries)
+        .zip(expected)
+        .map(|((suffix, query), want)| (suffix, query, want));
+    add_packet(dir, name, archive, view, entries, output)
+}
+
+pub(crate) fn add_packet<'a>(
+    dir: &Path,
+    name: &str,
+    archive: &Archive,
+    view: &Snapshot,
+    queries: impl IntoIterator<Item = (&'a str, &'a Query, &'a str)>,
+    (cases, answers): (&mut Cases, &mut Answers),
+) -> Result<()> {
     let packet = format!("{name}.json");
     save_json(&dir.join(&packet), &archive.export(view, "read")?)?;
-    for ((query, want), suffix) in
-        queries
-            .iter()
-            .zip(expected)
-            .zip(["score-above", "score-within", "above", "within"])
-    {
+    for (suffix, query, want) in queries {
         let key = format!("{name}/{suffix}");
         answers.insert(key.clone(), want.into());
         cases.insert(

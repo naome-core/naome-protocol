@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use tempfile::tempdir;
 
+#[path = "conformance/manuscript.rs"]
+mod manuscript;
+
 #[test]
 fn help_uses_nao_with_an_exe_filename() -> Result<()> {
     let directory = tempdir()?;
@@ -1288,9 +1291,29 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     let good = grade()?;
     assert!(good.status.success());
     let score: Value = serde_json::from_slice(&good.stdout)?;
-    assert_eq!(score["correct"], 20);
+    assert_eq!(score["correct"], 30);
     assert_eq!(score["incorrect_acceptance"], 0);
     let mut wrong: Value = serde_json::from_slice(&run.stdout)?;
+    assert_eq!(wrong["manuscript-s0/reading"], "contested");
+    assert_eq!(wrong["manuscript-s1/reading"], "supported");
+    assert_eq!(
+        wrong["manuscript-second-transcription-s0/reading"],
+        "contested"
+    );
+    assert_eq!(
+        wrong["manuscript-second-transcription-s1/reading"],
+        "supported"
+    );
+    assert_eq!(wrong["manuscript-objection-only-s0/reading"], "refuted");
+    assert_eq!(wrong["manuscript-objection-only-s1/reading"], "unresolved");
+    assert_eq!(wrong["manuscript-s0/reversed-reviews"], "contested");
+    assert_eq!(wrong["manuscript-s1/reversed-reviews"], "supported");
+    for key in [
+        "manuscript-second-transcription-s0/independent-witnesses",
+        "manuscript-second-transcription-s1/independent-witnesses",
+    ] {
+        assert_eq!(wrong[key], "refuted");
+    }
     wrong["restricted/above"] = json!("supported");
     std::fs::write(&submission, serde_json::to_vec(&wrong)?)?;
     let bad = grade()?;
