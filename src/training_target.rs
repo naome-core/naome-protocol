@@ -97,22 +97,29 @@ impl AttestedTarget {
         }
     }
 
+    pub(crate) fn reading_sources(document: &Document) -> BTreeMap<String, BTreeSet<Id>> {
+        let mut sources = BTreeMap::<_, BTreeSet<_>>::new();
+        for edge in document
+            .inputs
+            .iter()
+            .filter(|edge| edge.role == "variant-source")
+        {
+            sources
+                .entry(edge.qualifier.clone())
+                .or_default()
+                .insert(edge.target);
+        }
+        sources
+    }
+
     pub(crate) fn from_occurrence(profile: &Document, outcome: &Document) -> Result<Self> {
         let value: TrainingTarget = outcome.field("target")?;
         value.check(profile, outcome)?;
-        let mut reading_sources = BTreeMap::<_, BTreeSet<Id>>::new();
-        if matches!(value, TrainingTarget::Readings { .. }) {
-            for edge in outcome
-                .inputs
-                .iter()
-                .filter(|edge| edge.role == "variant-source")
-            {
-                reading_sources
-                    .entry(edge.qualifier.clone())
-                    .or_default()
-                    .insert(edge.target);
-            }
-        }
+        let reading_sources = if matches!(value, TrainingTarget::Readings { .. }) {
+            Self::reading_sources(outcome)
+        } else {
+            BTreeMap::new()
+        };
         let attested = Self {
             value,
             reading_sources,

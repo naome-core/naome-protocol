@@ -186,6 +186,7 @@ impl CalibrationIdentities {
         }
         let docs = &evidence.inventory.documents;
         let mut unknown_uses = BTreeSet::new();
+        let mut measurements = Vec::new();
         for id in candidates {
             let Some(document) = docs.get(&id) else {
                 continue;
@@ -211,26 +212,32 @@ impl CalibrationIdentities {
                 }
                 _ => None,
             };
-            if let Some(measurement) = measurement {
-                if !measurement.complete() {
-                    unknown_uses.insert(id);
-                } else if measurement.matches_mode(&proof.mode) {
-                    match linked.applicability(measurement) {
-                        WithdrawalApplicability::Applies => {
-                            foreign_uses.insert(id);
-                        }
-                        WithdrawalApplicability::Unknown(_) => {
-                            unknown_uses.insert(id);
-                        }
-                        WithdrawalApplicability::Excluded => {}
+            let Some(measurement) = measurement else {
+                continue;
+            };
+            if !measurement.complete() {
+                unknown_uses.insert(id);
+            } else if !measurement.matches_mode(&proof.mode) {
+                continue;
+            } else {
+                match linked.applicability(measurement) {
+                    WithdrawalApplicability::Applies => {
+                        foreign_uses.insert(id);
                     }
+                    WithdrawalApplicability::Unknown(_) => {
+                        unknown_uses.insert(id);
+                    }
+                    WithdrawalApplicability::Excluded => continue,
                 }
             }
+            measurements.push(measurement);
         }
         if foreign_uses.is_empty() && unknown_uses.is_empty() {
             return Ok(foreign_uses);
         }
-        linked.verify_evidence(|id| docs.get(&id).context("notice evidence unavailable"))?;
+        linked.verify_evidence(measurements, |id| {
+            docs.get(&id).context("notice evidence unavailable")
+        })?;
         let dependencies = evidence
             .horizon
             .explain(&[notice_id, signature], "read", budget, 48);

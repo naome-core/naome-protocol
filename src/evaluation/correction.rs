@@ -201,17 +201,22 @@ impl<'a> Notice<'a> {
         scope: &str,
         measurement: MeasurementUse<'_>,
     ) -> Result<bool> {
-        // Receipt replay checks the interval before scope, and only reads the
-        // mode when this calibration notice has the requested scope.
-        let interval = self.0.field("interval")?;
-        Ok(self.in_scope(scope)
-            && !measurement.outside_mode(&self.0.field::<String>("mode")?)
-            && !measurement.outside_interval(interval))
+        // Historical replay reads the notice interval even when the scope differs.
+        let interval = self.0.field::<[i64; 2]>("interval")?;
+        if !self.in_scope(scope) {
+            return Ok(false);
+        }
+        let mode = self.0.field::<String>("mode")?;
+        ensure!(
+            !mode.is_empty() && interval[0] <= interval[1],
+            "invalid calibration correction scope"
+        );
+        Ok(!measurement.outside_mode(&mode) && !measurement.outside_interval(interval))
     }
 
-    pub(crate) fn calibration_evidence<'b>(
+    pub(crate) fn calibration_evidence<'b, 'm>(
         self,
-        calibrations: impl IntoIterator<Item = Id>,
+        uses: impl IntoIterator<Item = (Id, MeasurementUse<'m>)>,
         read: impl FnOnce(Id) -> Result<&'b Document>,
     ) -> Result<Id> {
         let id = self.0.one("evidence")?;
@@ -225,10 +230,34 @@ impl<'a> Notice<'a> {
             "notice evidence disagrees"
         );
         let reported: BTreeSet<_> = report.roles("calibration").collect();
-        ensure!(
-            reported.is_empty() || calibrations.into_iter().all(|id| reported.contains(&id)),
-            "laboratory report names a different calibration"
-        );
+        let limits = self.calibration_limits()?;
+        if report.fields.contains_key("mode") {
+            ensure!(
+                report.field::<String>("mode")? == limits.mode,
+                "laboratory report does not cover the correction mode"
+            );
+        }
+        let window = report
+            .fields
+            .get("interval")
+            .map(|_| report.field::<[i64; 2]>("interval"))
+            .transpose()?;
+        for (calibration, measurement) in uses {
+            ensure!(
+                reported.is_empty() || reported.contains(&calibration),
+                "laboratory report names a different calibration"
+            );
+            if let Some([first, last]) = window {
+                // Without a recorded event, the report must cover every possible use of this notice.
+                let [start, end] = measurement
+                    .event
+                    .map_or(limits.interval, |event| [event, event]);
+                ensure!(
+                    first <= start && end <= last,
+                    "laboratory report does not cover the measurement interval"
+                );
+            }
+        }
         Ok(id)
     }
 
@@ -303,8 +332,9 @@ impl<'a> LinkedCalibrationNotice<'a> {
         }
     }
 
-    pub(crate) fn verify_evidence<'b>(
+    pub(crate) fn verify_evidence<'b, 'm>(
         &self,
+        measurements: impl IntoIterator<Item = MeasurementUse<'m>>,
         read: impl FnOnce(Id) -> Result<&'b Document>,
     ) -> Result<Option<Id>> {
         if self.withdrawal {
@@ -315,7 +345,7 @@ impl<'a> LinkedCalibrationNotice<'a> {
             Ok(None)
         } else {
             self.notice
-                .calibration_evidence([self.source], read)
+                .calibration_evidence(measurements.into_iter().map(|m| (self.source, m)), read)
                 .map(Some)
         }
     }
@@ -357,6 +387,15 @@ impl CalibrationLimits<'_> {
 pub(crate) struct WithdrawalChecks(BTreeMap<Id, BTreeMap<Id, bool>>);
 
 impl WithdrawalChecks {
+    pub(super) fn record_calibration(&mut self, notice: Id, calibration: Id, applies: bool) {
+        let applicability = if applies {
+            WithdrawalApplicability::Applies
+        } else {
+            WithdrawalApplicability::Excluded
+        };
+        self.record(notice, &[calibration], &applicability);
+    }
+
     pub(super) fn record(
         &mut self,
         notice: Id,

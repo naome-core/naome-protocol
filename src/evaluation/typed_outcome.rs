@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Without a target on the claim, the proposition is that an outcome was reported.
 /// A value-specific proposition uses the same typed representation as the observation.
-pub(super) struct OutcomeClaim(Option<TrainingTarget>);
+pub(super) struct OutcomeClaim {
+    target: Option<TrainingTarget>,
+    reading_sources: BTreeMap<String, BTreeSet<Id>>,
+}
 
 impl OutcomeClaim {
     fn from_claim(claim: &Document) -> Result<Self> {
@@ -20,11 +23,14 @@ impl OutcomeClaim {
             .get("target")
             .map(|_| claim.field::<TrainingTarget>("target"))
             .transpose()?;
-        Ok(Self(target))
+        Ok(Self {
+            target,
+            reading_sources: AttestedTarget::reading_sources(claim),
+        })
     }
 
     fn statement(&self) -> String {
-        self.0.as_ref().map_or_else(
+        self.target.as_ref().map_or_else(
             || "A source reports an outcome under the declared target profile.".into(),
             target_statement,
         )
@@ -41,8 +47,19 @@ impl OutcomeClaim {
         Ok(proposition)
     }
 
-    pub(super) fn check_value(&self, observed: &TrainingTarget) -> Result<()> {
-        if let Some(expected) = &self.0 {
+    pub(super) fn binds_target(&self) -> bool {
+        self.target.is_some() || !self.reading_sources.is_empty()
+    }
+
+    pub(super) fn check_value(&self, attested: &AttestedTarget) -> Result<()> {
+        ensure!(
+            self.reading_sources
+                .iter()
+                .all(|(reading, sources)| attested.reading_sources.get(reading) == Some(sources)),
+            "attested reading sources differ from the claimed editions"
+        );
+        let observed = &attested.value;
+        if let Some(expected) = &self.target {
             ensure!(
                 expected == observed || expected.clone().reduced() == observed.clone().reduced(),
                 "attested outcome differs from the claimed target"
@@ -265,7 +282,7 @@ impl EvaluationContext<'_, '_> {
             targets = transcript.target_projection(None)?;
             let witnessed = self.witnessed_targets(claim, proof)?;
             let proposition = OutcomeClaim::checked(claim)?;
-            if proposition.0.is_some() && admits_target(transcript.result) {
+            if proposition.binds_target() && admits_target(transcript.result) {
                 ensure!(
                     targets.aggregate.is_some(),
                     "reassess the unbound value-specific outcome"
@@ -273,7 +290,7 @@ impl EvaluationContext<'_, '_> {
             }
             for values in targets.cases.values().chain([&targets.aggregate]).flatten() {
                 for target in values {
-                    proposition.check_value(&target.value)?;
+                    proposition.check_value(target)?;
                 }
                 ensure!(
                     values.is_subset(&witnessed),

@@ -494,11 +494,11 @@ impl<'db> EvaluationContext<'_, 'db> {
                     .transpose()?;
                 if self.calibration_requires_reassessment(
                     c,
-                    original,
+                    (original, transcript.as_ref()),
                     &original_view,
-                    transcript.as_ref(),
                     &lineage,
                     out,
+                    withdrawals,
                 )? {
                     return Ok(vec![]);
                 }

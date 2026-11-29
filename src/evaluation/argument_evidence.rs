@@ -518,9 +518,12 @@ impl EvaluationContext<'_, '_> {
         }
         if predicate == Some("training-target") {
             let proposition = super::typed_outcome::OutcomeClaim::checked(claim)?;
-            if method == "typed-outcome" && claim.fields.contains_key("target") {
+            if method == "typed-outcome" && proposition.binds_target() {
                 let outcome = self.doc(argument.one("outcome")?, Kind::Occurrence)?;
-                proposition.check_value(&outcome.field("target")?)?;
+                let profile = self.doc(claim.one("target-profile")?, Kind::Profile)?;
+                proposition.check_value(
+                    &crate::training_target::AttestedTarget::from_occurrence(profile, outcome)?,
+                )?;
             }
         }
         let agrees = |field: &str, source: &Document| {

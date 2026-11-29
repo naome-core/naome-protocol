@@ -1,26 +1,82 @@
 use super::*;
 use naome_protocol::{evaluation::Receipt, investigation::Selection, store::Snapshot};
 
+fn query(claim: Id, argument: Id, policy: Id) -> Result<Query> {
+    Ok(serde_json::from_value(json!({
+        "target": claim, "arguments": [argument], "policy": policy, "budget": 1000
+    }))?)
+}
+
 /// Both sides evaluate the evidence at the same horizon, before either receipt is exchanged.
 fn assess_on_both(
     sender: &Archive,
     head: &Snapshot,
-    claim: Id,
-    argument: Id,
-    policy: Id,
+    query: &Query,
 ) -> Result<(Archive, Id, Receipt)> {
     let mut peer = Archive::memory()?;
     let imported = peer.import(&sender.export(head, "read")?)?;
-    let query: Query = serde_json::from_value(json!({
-        "target": claim, "arguments": [argument], "policy": policy, "budget": 1000
-    }))?;
-    let (receipt, result) = sender.assess_and_deposit(head.id()?, &query)?;
+    let (receipt, result) = sender.assess_and_deposit(head.id()?, query)?;
     assert!(result.horizon_complete && result.frontier.is_empty());
-    let (peer_id, peer_result) = peer.assess_and_deposit(imported, &query)?;
+    let (peer_id, peer_result) = peer.assess_and_deposit(imported, query)?;
     assert_eq!(peer_id, receipt);
     assert_eq!(peer_result, result);
     assert!(peer.replay_local_assessment(peer_id)?.matches);
     Ok((peer, receipt, result))
+}
+
+fn paired_measurement(
+    db: &Archive,
+    subject: &str,
+    scope: &str,
+    mode: &str,
+    measured: Id,
+    changes: [i64; 2],
+) -> Result<Query> {
+    let record = |kind, fields, links| put(db, kind, subject, scope, fields, links);
+    let policy = fixture::policy(db)?;
+    let plan = record(Kind::Plan, json!({"unit":"um","threshold":100}), vec![])?;
+    let release = record(
+        Kind::Occurrence,
+        json!({"sealed":1,"released":2,"concealed":true}),
+        vec![link("plan", plan)],
+    )?;
+    let stable = record(
+        Kind::Occurrence,
+        json!({"stable":true,"mode":mode,"event":2}),
+        vec![],
+    )?;
+    let guarantee = record(
+        Kind::Guarantee,
+        json!({"type":"simultaneous-absolute","radius":5,"unit":"um"}),
+        vec![link("calibration", measured)],
+    )?;
+    let reading = |gauge, end| {
+        record(
+            Kind::Occurrence,
+            json!({"gauge":gauge,"positions":[0,end],"mode":mode,"event":2,"unit":"um"}),
+            vec![link("calibration", measured)],
+        )
+    };
+    let claim = record(
+        Kind::Claim,
+        json!({"predicate":"above","unit":"um","threshold":100}),
+        vec![],
+    )?;
+    let arg = record(
+        Kind::Argument,
+        json!({"method":"simultaneous-bounds","event":2}),
+        vec![
+            link("claim", claim),
+            link("plan", plan),
+            link("release", release),
+            link("stability", stable),
+            link("guarantee", guarantee),
+            link("calibration", measured),
+            link("reading", reading("left", changes[0])?),
+            link("reading", reading("right", changes[1])?),
+        ],
+    )?;
+    query(claim, arg, policy)
 }
 
 #[test]
@@ -46,48 +102,13 @@ fn crevasse_opening_uses_the_report_for_the_measured_calibration() -> Result<()>
             )
         };
         let measured = calibration("EXT-A")?;
-        let policy = fixture::policy(&db)?;
-        let plan = record(Kind::Plan, json!({"unit":"um","threshold":100}), vec![])?;
-        let release = record(
-            Kind::Occurrence,
-            json!({"sealed":1,"released":2,"concealed":true}),
-            vec![link("plan", plan)],
-        )?;
-        let stable = record(
-            Kind::Occurrence,
-            json!({"stable":true,"mode":"axial","event":2}),
-            vec![],
-        )?;
-        let guarantee = record(
-            Kind::Guarantee,
-            json!({"type":"simultaneous-absolute","radius":5,"unit":"um"}),
-            vec![link("calibration", measured)],
-        )?;
-        let reading = |gauge, end| {
-            record(
-                Kind::Occurrence,
-                json!({"gauge":gauge,"positions":[0,end],"mode":"axial","event":2,"unit":"um"}),
-                vec![link("calibration", measured)],
-            )
-        };
-        let claim = record(
-            Kind::Claim,
-            json!({"predicate":"above","unit":"um","threshold":100}),
-            vec![],
-        )?;
-        let arg = record(
-            Kind::Argument,
-            json!({"method":"simultaneous-bounds","event":2}),
-            vec![
-                link("claim", claim),
-                link("plan", plan),
-                link("release", release),
-                link("stability", stable),
-                link("guarantee", guarantee),
-                link("calibration", measured),
-                link("reading", reading("left", 128)?),
-                link("reading", reading("right", 130)?),
-            ],
+        let query = paired_measurement(
+            &db,
+            "Glacier crevasse A",
+            scope,
+            "axial",
+            measured,
+            [128, 130],
         )?;
         let mut notice = None;
         if let Some(bias) = notice_bias {
@@ -107,7 +128,7 @@ fn crevasse_opening_uses_the_report_for_the_measured_calibration() -> Result<()>
             notice = Some(id);
         }
         let head = db.snapshot("crevasse opening", Default::default())?;
-        let (_, _, receipt) = assess_on_both(&db, &head, claim, arg, policy)?;
+        let (_, _, receipt) = assess_on_both(&db, &head, &query)?;
         assert_eq!(
             receipt.result,
             Some(expected),
@@ -186,7 +207,7 @@ fn phonetic_pitch_claims_display_and_label_the_checked_direction() -> Result<()>
         )?;
         fixture::sign(&db, arg, scope, "data-origin", 7)?;
         let head = db.snapshot("pitch measurements", Default::default())?;
-        let (peer, id, receipt) = assess_on_both(&db, &head, claim, arg, policy)?;
+        let (peer, id, receipt) = assess_on_both(&db, &head, &query(claim, arg, policy)?)?;
         assert_eq!(receipt.result, Some(expected), "{statement:?}");
         let assessed = peer.snapshot("assessed", [head.id()?].into())?;
         let view = peer.question_view(&assessed, question, 1000)?;
@@ -270,6 +291,209 @@ fn observing_nights_are_valued_for_the_registered_objective() -> Result<()> {
             );
             assert!(report.roles("selected").next().is_none());
             assert!(scores[0]["open"].as_str().is_some());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dance_score_readings_are_bound_to_the_claimed_edition() -> Result<()> {
+    use Standing::{Supported, Unresolved};
+    let db = Archive::memory()?;
+    let subject = "Study E, phrase 3";
+    let scope = "Kinetography score, count 7";
+    let record = |kind, fields, links| put(&db, kind, subject, scope, fields, links);
+    let original = db.blob(b"Autograph: step right on count 7.", Id::blob(PUBLIC))?;
+    let later = db.blob(b"Reconstruction: step left on count 7.", Id::blob(PUBLIC))?;
+    let profile = put(
+        &db,
+        Kind::Profile,
+        subject,
+        "training-target",
+        json!({"target_type":"readings"}),
+        vec![],
+    )?;
+    let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        subject,
+        "research-policy",
+        json!({"keys":{"outcome":[key(8)],"data-origin":[key(7)]}}),
+        vec![],
+    )?;
+    let target = |text| json!({"kind":"readings","variants":[{"id":"mark","text":text,"selector":"count 7"}]});
+    let source = |id| profile::Link {
+        qualifier: "mark".into(),
+        ..link("variant-source", id)
+    };
+    for (bound, claimed, observed, reported, expected) in [
+        (Some(original), "step left", later, "step left", Unresolved),
+        (
+            Some(original),
+            "step right",
+            original,
+            "step right",
+            Supported,
+        ),
+        (Some(later), "step left", later, "step left", Supported),
+        (
+            Some(original),
+            "step left",
+            original,
+            "step right",
+            Unresolved,
+        ),
+        (Some(later), "step left", original, "step right", Unresolved),
+        (None, "step left", later, "step left", Supported),
+    ] {
+        let mut links = vec![link("target-profile", profile)];
+        links.extend(bound.map(source));
+        let claim = record(
+            Kind::Claim,
+            json!({"predicate":"training-target","target":target(claimed)}),
+            links,
+        )?;
+        let outcome = record(
+            Kind::Occurrence,
+            json!({"target":target(reported)}),
+            vec![link("target-profile", profile), source(observed)],
+        )?;
+        fixture::sign(&db, outcome, scope, "outcome", 8)?;
+        let arg = record(
+            Kind::Argument,
+            json!({"method":"typed-outcome","origin":"synthetic"}),
+            vec![link("claim", claim), link("outcome", outcome)],
+        )?;
+        fixture::sign(&db, arg, scope, "data-origin", 7)?;
+        let head = db.snapshot("score comparison", Default::default())?;
+        let (peer, id, receipt) = assess_on_both(&db, &head, &query(claim, arg, policy)?)?;
+        assert_eq!(receipt.result, Some(expected));
+        let cut = peer.snapshot("assessed", [head.id()?].into())?;
+        let label = peer.label(&cut, id, "synthetic", None, None)?;
+        let labeled = peer.snapshot("labeled", [cut.id()?].into())?;
+        let mut value = json!(expected);
+        if expected == Supported {
+            value = target(reported);
+            value["reading_sources"] = json!({"mark":[observed]});
+        }
+        assert_eq!(peer.read(&labeled, label, "read")?.fields["value"], value);
+    }
+    Ok(())
+}
+
+struct CalibrationTrial<'a> {
+    subject: &'a str,
+    mode: &'a str,
+    notice_mode: &'a str,
+    notice_interval: [i64; 2],
+    report: Value,
+    signed: bool,
+}
+impl CalibrationTrial<'_> {
+    fn archive(&self) -> Result<(Archive, Query, Id, Snapshot)> {
+        let db = Archive::memory()?;
+        let scope = "Instrument campaign";
+        let record = |kind, fields, links| put(&db, kind, self.subject, scope, fields, links);
+        let calibration = record(
+            Kind::Calibration,
+            json!({"asset":"P","unit":"um","bias":0,"mode":self.mode,"interval":[1,20]}),
+            vec![],
+        )?;
+        let q = paired_measurement(&db, self.subject, scope, self.mode, calibration, [132, 134])?;
+        let report = record(
+            Kind::Occurrence,
+            self.report.clone(),
+            vec![link("calibration", calibration)],
+        )?;
+        let notice = record(
+            Kind::Notice,
+            json!({"mode":self.notice_mode,"interval":self.notice_interval,"bias":50,"unit":"um"}),
+            vec![link("calibration", calibration), link("evidence", report)],
+        )?;
+        if self.signed {
+            fixture::sign(&db, notice, scope, "calibration", 1)?;
+        }
+        let head = db.snapshot("instrument campaign", Default::default())?;
+        Ok((db, q, notice, head))
+    }
+}
+
+#[test]
+fn radial_growth_corrections_need_a_report_covering_the_measurement() -> Result<()> {
+    use Standing::{Refuted, Supported, Unresolved};
+    for (mode, interval, bias, signed, expected) in [
+        ("radial", [9, 12], 50, true, Unresolved),
+        ("tangential", [1, 3], 50, true, Unresolved),
+        ("radial", [1, 3], 50, true, Refuted),
+        ("radial", [2, 2], 50, true, Refuted),
+        ("radial", [1, 3], 47, true, Unresolved),
+        ("radial", [1, 3], 50, false, Supported),
+    ] {
+        let trial = CalibrationTrial {
+            subject: "Oak T04 radial growth",
+            mode: "radial",
+            notice_mode: "radial",
+            notice_interval: [1, 3],
+            report: json!({"mode":mode,"interval":interval,"unit":"um","bias":bias}),
+            signed,
+        };
+        let (db, q, notice, head) = trial.archive()?;
+        let (_, _, receipt) = assess_on_both(&db, &head, &q)?;
+        assert_eq!(receipt.result, Some(expected), "{mode} {interval:?}");
+        assert_eq!(
+            receipt.applicable_notices.contains(&notice),
+            expected == Refuted
+        );
+        match expected {
+            Refuted => assert_eq!(receipt.branches[0]["joint"], json!([79, 87])),
+            Supported => assert_eq!(receipt.branches[0]["joint"], json!([129, 137])),
+            _ => assert!(receipt.branches.is_empty()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn yarn_extension_excludes_required_corrections_outside_the_load_cycle() -> Result<()> {
+    use Standing::{Refuted, Supported};
+    for (mode, interval, expected) in [
+        ("tensile", [6, 6], Supported),
+        ("torsional", [2, 2], Supported),
+        ("tensile", [2, 2], Refuted),
+    ] {
+        let trial = CalibrationTrial {
+            subject: "Wool yarn F17 extension",
+            mode: "tensile",
+            notice_mode: mode,
+            notice_interval: interval,
+            report: json!({"mode":mode,"interval":interval,"unit":"um","bias":50}),
+            signed: true,
+        };
+        let (db, mut q, notice, head) = trial.archive()?;
+        for required in [false, true] {
+            if required {
+                q.required_notices.push(notice);
+            }
+            let (_, _, receipt) = assess_on_both(&db, &head, &q)?;
+            assert_eq!(receipt.result, Some(expected));
+            assert_eq!(
+                receipt.applicable_notices.contains(&notice),
+                expected == Refuted
+            );
+            if expected == Supported {
+                assert_eq!(receipt.branches[0]["joint"], json!([129, 137]));
+                assert!(
+                    receipt
+                        .checks
+                        .iter()
+                        .any(|c| c.test == "notice applicability"
+                            && c.inputs.contains(&notice)
+                            && c.status == Status::NotApplicable)
+                );
+            } else {
+                assert_eq!(receipt.branches[0]["joint"], json!([79, 87]));
+            }
         }
     }
     Ok(())

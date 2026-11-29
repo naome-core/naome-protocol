@@ -58,12 +58,13 @@ impl EvaluationContext<'_, '_> {
     pub(super) fn calibration_requires_reassessment(
         &self,
         claim: &Document,
-        receipt: Id,
+        signed_receipt: (Id, Option<&Receipt>),
         original: &Snapshot,
-        transcript: Option<&Receipt>,
         lineage: &Closure,
         out: &mut Receipt,
+        withdrawals: &mut WithdrawalChecks,
     ) -> Result<bool> {
+        let (receipt, transcript) = signed_receipt;
         let keys: BTreeMap<String, BTreeSet<String>> = self.policy.field("keys")?;
         let empty = BTreeSet::new();
         let trusted = keys.get("calibration").unwrap_or(&empty);
@@ -93,22 +94,26 @@ impl EvaluationContext<'_, '_> {
                 Some(uses) => uses,
                 None => uses.insert(self.delegated_calibration_uses(receipt, claim)?),
             };
-            let mut applicable_calibrations = BTreeSet::new();
+            let mut applicable_uses = Vec::new();
             for calibration in doc.roles("calibration") {
                 for coordinates in uses.get(&calibration).into_iter().flatten() {
-                    if notice.calibration_applies(&claim.scope, *coordinates)? {
-                        applicable_calibrations.insert(calibration);
+                    let applies = notice.calibration_applies(&claim.scope, *coordinates)?;
+                    if current.is_some() {
+                        withdrawals.record_calibration(id, calibration, applies);
+                    }
+                    if applies {
+                        applicable_uses.push((calibration, *coordinates));
                     }
                 }
             }
-            if applicable_calibrations.is_empty() {
+            if applicable_uses.is_empty() {
                 continue;
             }
             if let Some(signature) = current {
-                out.applicable_notices.insert(id);
-                let report = notice.calibration_evidence(applicable_calibrations, |source| {
+                let report = notice.calibration_evidence(applicable_uses, |source| {
                     self.doc(source, Kind::Occurrence)
                 })?;
+                out.applicable_notices.insert(id);
                 if let Some(sig) =
                     signatures.find(|sig| decisions.admitted.contains(&(id, *sig, report)))
                 {
@@ -218,7 +223,12 @@ impl EvaluationContext<'_, '_> {
             let direct = n.roles("calibration").any(|candidate| target == candidate);
             let mut scope = scope;
             let (signature, source_calibration) = if direct {
-                if !Notice(n).calibration_applies(scope, measurement)? {
+                let signature = self.signed(id, &n.scope, "calibration");
+                let applies = Notice(n).calibration_applies(scope, measurement)?;
+                if signature.is_ok() {
+                    withdrawals.record_calibration(id, target, applies);
+                }
+                if !applies {
                     out.check(
                         "notice applicability",
                         Status::NotApplicable,
@@ -227,7 +237,7 @@ impl EvaluationContext<'_, '_> {
                     );
                     continue;
                 }
-                (self.signed(id, &n.scope, "calibration"), target)
+                (signature, target)
             } else {
                 let Some(linked_notice) = LinkedCalibrationNotice::parse(n) else {
                     continue;
@@ -281,7 +291,8 @@ impl EvaluationContext<'_, '_> {
                     }
                     WithdrawalApplicability::Unknown(error) => return Err(error),
                     WithdrawalApplicability::Applies if linked_notice.withdrawal => {
-                        linked_notice.verify_evidence(|id| self.doc(id, Kind::Occurrence))?;
+                        linked_notice
+                            .verify_evidence([measurement], |id| self.doc(id, Kind::Occurrence))?;
                         out.applicable_notices.insert(id);
                         out.check(
                             "notice authority",
@@ -303,7 +314,9 @@ impl EvaluationContext<'_, '_> {
                 }
             };
             let report = Notice(n)
-                .calibration_evidence([source_calibration], |id| self.doc(id, Kind::Occurrence))?;
+                .calibration_evidence([(source_calibration, measurement)], |id| {
+                    self.doc(id, Kind::Occurrence)
+                })?;
             out.applicable_notices.insert(id);
             out.check(
                 "notice authority",
