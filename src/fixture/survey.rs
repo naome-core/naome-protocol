@@ -135,12 +135,15 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                     .with_branches(vec![json!({"unique_reported_units":15})]),
                 ],
                 tasks: vec![],
-                arguments: vec![ExpectedArgument::new(
-                    count_arg,
-                    "sample-description",
-                    WarrantBasis::Computed,
-                    Some(Standing::Supported),
-                )],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        count_arg,
+                        "sample-description",
+                        WarrantBasis::Computed,
+                        Some(Standing::Supported),
+                    )
+                    .with_sources(count_arg, forms.iter().copied()),
+                ],
             },
             AdjudicatedCase {
                 name: "majority-completed-ballots",

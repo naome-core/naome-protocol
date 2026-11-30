@@ -75,12 +75,15 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 verdict: "supported",
                 checks: vec![proof_check],
                 tasks: vec![],
-                arguments: vec![ExpectedArgument::new(
-                    argument,
-                    "least-zero",
-                    WarrantBasis::Computed,
-                    Some(Standing::Supported),
-                )],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        argument,
+                        "least-zero",
+                        WarrantBasis::Computed,
+                        Some(Standing::Supported),
+                    )
+                    .with_sources(argument, [proof]),
+                ],
             },
             AdjudicatedCase {
                 name: "domain-extension",
@@ -88,12 +91,15 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 verdict: "refuted",
                 checks: vec![coverage_check()],
                 tasks: vec![],
-                arguments: vec![ExpectedArgument::new(
-                    counterexample,
-                    "domain-inclusion",
-                    WarrantBasis::Computed,
-                    Some(Standing::Refuted),
-                )],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        counterexample,
+                        "domain-inclusion",
+                        WarrantBasis::Computed,
+                        Some(Standing::Refuted),
+                    )
+                    .with_sources(counterexample, [restricted]),
+                ],
             },
         ],
         (cases, key),
@@ -141,12 +147,15 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 verdict: "refuted",
                 checks: vec![coverage_check()],
                 tasks: vec![],
-                arguments: vec![ExpectedArgument::new(
-                    counterexample,
-                    "domain-inclusion",
-                    WarrantBasis::Computed,
-                    Some(Standing::Refuted),
-                )],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        counterexample,
+                        "domain-inclusion",
+                        WarrantBasis::Computed,
+                        Some(Standing::Refuted),
+                    )
+                    .with_sources(counterexample, [restricted]),
+                ],
             },
         ],
         (cases, key),

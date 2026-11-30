@@ -14,6 +14,9 @@ pub struct OpenTaskKey {
     pub condition: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub criterion: Option<String>,
+    /// Named issuer whose notice inventory must be current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub inputs: BTreeSet<Id>,
 }
@@ -25,6 +28,7 @@ impl OpenTaskKey {
             argument,
             condition: None,
             criterion: None,
+            authority: None,
             inputs: inputs
                 .iter()
                 .copied()

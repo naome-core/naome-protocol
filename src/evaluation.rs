@@ -45,7 +45,7 @@ fn check_only(predicate: &str) -> bool {
 
 use crate::{
     profile::{Document, Kind, RESEARCH_POLICY, link},
-    store::{Archive, ByteBudget, InventoryReader, Snapshot},
+    store::{Archive, InventoryReadBudget, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -653,11 +653,10 @@ pub fn assess(store: &Archive, s: &Snapshot, q: &Query) -> Result<Receipt> {
     })
 }
 
-#[derive(Default)]
 pub(crate) struct Assessment {
     pub(crate) receipt: Receipt,
     pub(crate) withdrawals: WithdrawalChecks,
-    bytes_left: ByteBudget,
+    read_budget: InventoryReadBudget,
 }
 
 pub(crate) fn assess_with_inventory(
@@ -681,8 +680,9 @@ fn assess_in(
     inventory: &mut ReadInventory,
 ) -> Result<Assessment> {
     let mut assessment = Assessment {
-        bytes_left: ByteBudget::new(q.byte_limit),
-        ..Assessment::default()
+        receipt: Receipt::default(),
+        withdrawals: WithdrawalChecks::default(),
+        read_budget: InventoryReadBudget::new(q.byte_limit),
     };
     let out = &mut assessment.receipt;
     let withdrawals = &mut assessment.withdrawals;
@@ -722,11 +722,11 @@ fn assess_in(
             horizon,
             q,
             out,
-            &mut assessment.bytes_left,
+            assessment.read_budget.bytes_mut(),
             coverage.as_ref(),
         )?;
         for &id in &q.previous_receipts {
-            let prior = horizon.read(id)?;
+            let prior = horizon.read_bounded(id, &mut assessment.read_budget)?;
             ensure!(
                 prior.kind == Kind::Assessment && prior.one("claim")? == q.target,
                 "previous receipt covers another target"
@@ -965,10 +965,20 @@ fn assess_in(
                         break;
                     }
                 }
-                ensure!(
-                    fresh,
-                    "required notice authority unavailable or stale: {source}"
-                )
+                if !fresh {
+                    let reason =
+                        format!("required notice authority unavailable or stale: {source}");
+                    let inputs = [q.target, q.policy];
+                    out.check("query completeness", Status::Unknown, &reason, &inputs);
+                    out.open(
+                        OpenTaskKey {
+                            authority: Some(source),
+                            ..OpenTaskKey::new("notice-freshness", None, &inputs)
+                        },
+                        &reason,
+                    );
+                    return Ok(());
+                }
             }
         }
         out.horizon_complete = true;
@@ -1043,7 +1053,7 @@ fn deposit_receipt_in(
 ) -> Result<Id> {
     let snapshot_id = horizon.deposit_manifest()?;
     let document = receipt_document(horizon, snapshot_id, q, &assessment.receipt, predecessor)?;
-    horizon.deposit_derived(&document, &mut assessment.bytes_left, None)
+    horizon.deposit_derived(&document, assessment.read_budget.bytes_mut(), None)
 }
 
 pub(crate) fn receipt_document(

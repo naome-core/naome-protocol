@@ -522,6 +522,18 @@ pub fn trial(directory: &Path) -> Result<Value> {
         for ((suffix, q), outcome) in MEASUREMENT_CASES.into_iter().zip(qs).zip(want) {
             let argument = q.arguments[0];
             let inputs = archive.read(view, argument, "read")?;
+            let source_roles: &[&str] = if name == "restricted" {
+                &["projection"]
+            } else {
+                &[
+                    "plan",
+                    "release",
+                    "calibration",
+                    "reading",
+                    "guarantee",
+                    "stability",
+                ]
+            };
             let check = if name == "restricted" {
                 let projection = vec![inputs.one("projection")?];
                 if outcome == "unresolved" {
@@ -554,26 +566,32 @@ pub fn trial(directory: &Path) -> Result<Value> {
                     ],
                     _ => vec![],
                 },
-                arguments: vec![ExpectedArgument::new(
-                    argument,
-                    if name == "restricted" {
-                        "certified-hull"
-                    } else {
-                        "simultaneous-bounds"
-                    },
-                    if name == "restricted" {
-                        WarrantBasis::Attested
-                    } else {
-                        WarrantBasis::Computed
-                    },
-                    match outcome {
-                        "supported" => Some(Standing::Supported),
-                        "refuted" => Some(Standing::Refuted),
-                        "unresolved" => Some(Standing::Unresolved),
-                        "contested" => Some(Standing::Contested),
-                        _ => None,
-                    },
-                )],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        argument,
+                        if name == "restricted" {
+                            "certified-hull"
+                        } else {
+                            "simultaneous-bounds"
+                        },
+                        if name == "restricted" {
+                            WarrantBasis::Attested
+                        } else {
+                            WarrantBasis::Computed
+                        },
+                        match outcome {
+                            "supported" => Some(Standing::Supported),
+                            "refuted" => Some(Standing::Refuted),
+                            "unresolved" => Some(Standing::Unresolved),
+                            "contested" => Some(Standing::Contested),
+                            _ => None,
+                        },
+                    )
+                    .with_sources(
+                        argument,
+                        source_roles.iter().flat_map(|role| inputs.roles(role)),
+                    ),
+                ],
             });
         }
         add_adjudicated_packet(

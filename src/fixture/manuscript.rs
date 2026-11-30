@@ -329,10 +329,21 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
             }
             if let Some(independence) = &edition.transcription_independence {
                 let argument = independence.arguments[0];
-                let witnesses = db
+                let witnesses: Vec<_> = db
                     .read(horizon, argument, "read")?
                     .roles("transcription")
                     .collect();
+                let mut expected = ExpectedArgument::new(
+                    argument,
+                    "source-independence",
+                    WarrantBasis::Computed,
+                    Some(Standing::Refuted),
+                )
+                .with_sources(argument, witnesses.iter().copied());
+                for &transcription in &witnesses {
+                    let manuscript = db.read(horizon, transcription, "read")?.one("manuscript")?;
+                    expected = expected.with_sources(transcription, [manuscript]);
+                }
                 entries.push(AdjudicatedCase {
                     name: "independent-witnesses",
                     query: independence,
@@ -347,12 +358,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                         .with_branches(vec![json!({"documents":2,"distinct_source_records":1})]),
                     ],
                     tasks: vec![],
-                    arguments: vec![ExpectedArgument::new(
-                        argument,
-                        "source-independence",
-                        WarrantBasis::Computed,
-                        Some(Standing::Refuted),
-                    )],
+                    arguments: vec![expected],
                 });
             }
             add_adjudicated_packet(

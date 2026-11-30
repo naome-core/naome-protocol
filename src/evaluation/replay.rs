@@ -93,7 +93,7 @@ pub(crate) fn rebuild_receipt(
     recorded.field::<Receipt>("original_transcript")?;
     let Assessment {
         receipt,
-        mut bytes_left,
+        mut read_budget,
         ..
     } = assess_with_inventory(store, historical, query, inventory)?;
     let predecessor = recorded
@@ -110,11 +110,11 @@ pub(crate) fn rebuild_receipt(
     }
     let view = InventoryReader::materialized(store, historical);
     let document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
-    let grant = view.access_for_derivative(&document, &mut bytes_left, None)?;
+    let grant = view.access_for_derivative(&document, read_budget.bytes_mut(), None)?;
     let identity = Id::record(&document.encode(Id::blob(&grant))?.encode());
     Ok(RebuiltReceipt {
         receipt,
-        bytes_left,
+        bytes_left: read_budget.into_bytes(),
         identity,
     })
 }

@@ -126,6 +126,7 @@ impl RequiredCheck {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ExpectedArgument {
     id: Id,
     method: String,
@@ -133,9 +134,9 @@ pub(crate) struct ExpectedArgument {
     result: Option<Standing>,
     #[serde(default)]
     conditional_result: Option<Standing>,
-    /// Null for optional citations. A withdrawn argument can require sources yet contribute none.
-    #[serde(deserialize_with = "Option::deserialize")]
-    required_sources: Option<BTreeSet<SourceUse>>,
+    source_required: bool,
+    /// Adjudicated citations. When citations are optional, a report may name any subset.
+    sources: BTreeSet<SourceUse>,
 }
 
 impl ExpectedArgument {
@@ -146,7 +147,8 @@ impl ExpectedArgument {
             basis,
             result,
             conditional_result: None,
-            required_sources: None,
+            source_required: false,
+            sources: BTreeSet::new(),
         }
     }
 
@@ -155,11 +157,19 @@ impl ExpectedArgument {
         record: Id,
         sources: impl IntoIterator<Item = Id>,
     ) -> Self {
-        self.required_sources = Some(
+        self.source_required = true;
+        self.with_sources(record, sources)
+    }
+
+    pub(crate) fn with_sources(
+        mut self,
+        record: Id,
+        sources: impl IntoIterator<Item = Id>,
+    ) -> Self {
+        self.sources.extend(
             sources
                 .into_iter()
-                .map(|source| SourceUse { record, source })
-                .collect(),
+                .map(|source| SourceUse { record, source }),
         );
         self
     }
@@ -272,12 +282,13 @@ impl ExpectedEvidence {
                     expected.id
                 ));
             };
-            if arg.source_required != expected.required_sources.is_some()
-                || expected.required_sources.as_ref().is_some_and(|sources| {
-                    arg.sources != *sources
-                        || (!sources.is_empty() && !arg.uncited_required_tests.is_empty())
-                })
-            {
+            let sources_match = if expected.source_required {
+                arg.sources == expected.sources
+                    && (arg.sources.is_empty() || arg.uncited_required_tests.is_empty())
+            } else {
+                arg.sources.is_subset(&expected.sources)
+            };
+            if arg.source_required != expected.source_required || !sources_match {
                 return Some(format!(
                     "wrong source evidence for argument {}",
                     expected.id
@@ -337,17 +348,17 @@ pub(crate) type SuiteKey = BTreeMap<String, ExpectedEvidence>;
 
 #[derive(Serialize, Deserialize)]
 pub struct CaseReceipt {
-    head: Id,
-    target: Id,
-    policy: Id,
-    receipt: Receipt,
+    pub head: Id,
+    pub target: Id,
+    pub policy: Id,
+    pub receipt: Receipt,
 }
 pub type Submissions = BTreeMap<String, CaseReceipt>;
 
 /// Receiver-owned ceilings on the sum of the work requested by all suite cases.
 #[derive(clap::Args)]
 pub struct SuiteWork {
-    /// Maximum sum of requested evaluation steps, charged for the scan and each argument.
+    /// Maximum evaluation steps for scans and arguments, plus one per previous receipt reference.
     #[arg(long, default_value_t = Self::default().max_total_steps)]
     max_total_steps: u64,
     /// Maximum sum of declared evaluation byte budgets for all cases.
@@ -373,6 +384,7 @@ impl SuiteWork {
             check_receipt_budget(q)?;
             let charge = (1 + q.arguments.len() as u64)
                 .checked_mul(q.budget.max(1) as u64)
+                .and_then(|steps| steps.checked_add(q.previous_receipts.len() as u64))
                 .context("suite step charge overflow")?;
             steps = steps
                 .checked_sub(charge)

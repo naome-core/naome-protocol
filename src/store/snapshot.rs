@@ -210,6 +210,10 @@ impl InventoryReadBudget {
         &mut self.bytes
     }
 
+    pub(crate) fn into_bytes(self) -> ByteBudget {
+        self.bytes
+    }
+
     pub(crate) fn with_bytes(bytes: ByteBudget) -> Self {
         Self {
             bytes,

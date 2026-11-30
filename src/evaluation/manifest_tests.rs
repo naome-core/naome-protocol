@@ -48,6 +48,51 @@ fn freshness_requires_canonical_manifest_bytes() -> Result<()> {
 }
 
 #[test]
+fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
+    let archive = Archive::memory()?;
+    let seed = fixture::seed(&archive)?;
+    let mut query = seed.queries[2].clone();
+    let mut policy = archive.read(&archive.head(seed.s0)?, query.policy, "read")?;
+    policy
+        .fields
+        .insert("required_sources".into(), json!(["West", "East"]));
+    query.policy = archive.document(&policy, Id::blob(PUBLIC))?;
+    query.current_at = Some(100);
+    let attest_inventory = |issuer, time| -> Result<()> {
+        let head = archive.snapshot(issuer, Default::default())?;
+        let id = archive.deposit_manifest(&head)?;
+        let witness = fixture::put(
+            &archive,
+            Kind::Occurrence,
+            issuer,
+            "notice-horizon",
+            json!({"time": time}),
+            vec![link("inventory", id)],
+        )?;
+        fixture::sign(&archive, witness, "notice-horizon", "horizon", 5)?;
+        Ok(())
+    };
+    attest_inventory("East", 99)?;
+    let first = archive.snapshot_id("first", Default::default())?;
+    let (previous, _) = archive.assess_and_deposit(first, &query)?;
+    attest_inventory("West", 199)?;
+    let later = archive.snapshot_id("later", [first].into())?;
+    let update = archive.reassess(later, previous, &[], Some(200))?;
+    assert!(!update.receipt.horizon_complete);
+    for (tasks, issuer) in [
+        (&update.cleared_open_tasks, "West"),
+        (&update.new_open_tasks, "East"),
+    ] {
+        assert_eq!(tasks.len(), 1);
+        let key = serde_json::to_value(&tasks.first().unwrap().key)?;
+        assert_eq!(key["authority"], issuer);
+    }
+    assert!(archive.replay_local_assessment(previous)?.matches);
+    assert!(archive.replay_local_assessment(update.id)?.matches);
+    Ok(())
+}
+
+#[test]
 fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
     let archive = Archive::memory()?;
     let put = |kind, scope: &str, fields, links| {
