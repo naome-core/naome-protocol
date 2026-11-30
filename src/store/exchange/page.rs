@@ -86,7 +86,7 @@ impl Archive {
     pub fn exchange_staging_budget(&self) -> Result<(u64, u64)> {
         self.with_read_view(|| {
             Ok((
-                u64::try_from(super::staging::usage(&self.db, None)?)?,
+                u64::try_from(super::staging::usage(&self.db)?)?,
                 u64::try_from(super::staging::limit(&self.db)?)?,
             ))
         })
@@ -102,37 +102,32 @@ impl Archive {
         Ok(cancelled)
     }
 
-    /// Inspect paged imports at this exact head without changing the archive.
-    pub fn exchange_import_status(&self, head: Id) -> Result<Vec<ExchangeImportStatus>> {
-        self.with_read_view(|| {
-            let sql =
-                "SELECT cursor,seen,supplied,complete FROM archive_exchange_sessions WHERE head=?";
-            let mut query = self.db.prepare_cached(sql)?;
-            let mut rows = query.query([head.to_string()])?;
-            let mut sessions = Vec::new();
-            while let Some(row) = rows.next()? {
-                let examined = u64::try_from(row.get::<_, i64>(1)?)?;
-                let supplied = u64::try_from(row.get::<_, i64>(2)?)?;
-                let omitted = examined
-                    .checked_sub(supplied)
-                    .context("invalid exchange packet count")?;
-                sessions.push(ExchangeImportStatus {
-                    cursor: row
-                        .get::<_, Option<String>>(0)?
-                        .map(|id| id.parse())
-                        .transpose()?,
-                    examined,
-                    supplied,
-                    omitted,
-                    complete: row.get(3)?,
-                    staged_bytes: u64::try_from(super::staging::usage(
-                        &self.db,
-                        Some(&head.to_string()),
-                    )?)?,
-                });
-            }
-            Ok(sessions)
-        })
+    /// The last acknowledged checkpoint for this head, including completed imports.
+    pub fn exchange_import_status(&self, head: Id) -> Result<Option<ExchangeImportStatus>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT cursor,seen,supplied,complete,coalesce(u.bytes,0)
+             FROM archive_exchange_sessions s LEFT JOIN archive_exchange_usage u USING(head)
+             WHERE s.head=?",
+        )?;
+        let mut rows = query.query([head.to_string()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let examined = u64::try_from(row.get::<_, i64>(1)?)?;
+        let supplied = u64::try_from(row.get::<_, i64>(2)?)?;
+        Ok(Some(ExchangeImportStatus {
+            cursor: row
+                .get::<_, Option<String>>(0)?
+                .map(|id| id.parse())
+                .transpose()?,
+            examined,
+            supplied,
+            omitted: examined
+                .checked_sub(supplied)
+                .context("invalid exchange packet count")?,
+            complete: row.get(3)?,
+            staged_bytes: u64::try_from(row.get::<_, i64>(4)?)?,
+        }))
     }
 
     /// Export a consecutive range with membership and custody access witnesses.

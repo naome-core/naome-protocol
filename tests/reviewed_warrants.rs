@@ -792,6 +792,8 @@ fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_r
         root.path(),
         &["reassess", &current.to_string(), "--head", &after],
     )?;
+    assert!(updated.get("new_obligations").is_none());
+    assert!(updated.get("cleared_obligations").is_none());
     let cleared = updated["cleared_open_tasks"].as_array().unwrap();
     assert!(
         cleared

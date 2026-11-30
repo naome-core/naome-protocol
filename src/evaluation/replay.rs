@@ -68,8 +68,6 @@ pub struct Reassessment {
     pub head: Id,
     pub id: Id,
     pub receipt: Receipt,
-    pub new_obligations: BTreeSet<String>,
-    pub cleared_obligations: BTreeSet<String>,
     pub new_open_tasks: BTreeSet<OpenTask>,
     pub cleared_open_tasks: BTreeSet<OpenTask>,
 }
@@ -251,8 +249,6 @@ impl Archive {
         };
         let new_open_tasks = difference(&receipt.open_tasks, &original.open_tasks);
         let cleared_open_tasks = difference(&original.open_tasks, &receipt.open_tasks);
-        let messages =
-            |tasks: &BTreeSet<OpenTask>| tasks.iter().map(|task| task.message.clone()).collect();
         let result = Reassessment {
             assessment_scope: AssessmentScope::new(head, &query, Some(previous)),
             previous,
@@ -260,8 +256,6 @@ impl Archive {
             previous_standing: original.result,
             head: view.id()?,
             id,
-            new_obligations: messages(&new_open_tasks),
-            cleared_obligations: messages(&cleared_open_tasks),
             new_open_tasks,
             cleared_open_tasks,
             receipt,

@@ -173,7 +173,7 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         db.custody_range(head.parse()?, stream, 0, data.len())?,
         data
     );
-    run(
+    let exported = run(
         "a.sqlite",
         &[
             "export",
@@ -184,9 +184,11 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         ],
     )?;
     assert_eq!(
-        run("b.sqlite", &["import", "proof.json", "--member-head", head])?["members"][0],
-        serde_json::to_value(stream)?
+        exported,
+        serde_json::json!({"head": head, "members": [stream]})
     );
+    let imported = run("b.sqlite", &["import", "proof.json", "--member-head", head])?;
+    assert_eq!(imported["members"], exported["members"]);
     let b = Archive::open_for_read(dir.path().join("b.sqlite"))?;
     let block = h.delta[0].id.to_string();
     let stream_id = stream.to_string();

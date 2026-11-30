@@ -7,22 +7,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub(super) const ENTRY_BYTES: usize = 208;
 const CHECKPOINT_BYTES: usize = 512;
 
-pub(super) fn usage(db: &Connection, head: Option<&str>) -> Result<i64> {
-    Ok(match head {
-        Some(head) => db
-            .query_row(
-                "SELECT bytes FROM archive_exchange_usage WHERE head=?",
-                [head],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0),
-        None => db.query_row(
-            "SELECT coalesce(sum(bytes),0) FROM archive_exchange_usage",
-            [],
-            |row| row.get(0),
-        )?,
-    })
+pub(super) fn usage(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(sum(bytes),0) FROM archive_exchange_usage",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 pub(super) fn limit(db: &Connection) -> Result<i64> {
@@ -61,10 +51,7 @@ pub(super) fn account(
         )?;
     }
     if !complete || requested_limit.is_some() {
-        ensure!(
-            usage(db, None)? <= limit(db)?,
-            "archive staging limit exceeded"
-        );
+        ensure!(usage(db)? <= limit(db)?, "archive staging limit exceeded");
     }
     Ok(())
 }

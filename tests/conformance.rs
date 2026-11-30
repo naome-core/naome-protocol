@@ -1825,12 +1825,17 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         assert_eq!(verdicts[key], "refuted");
     }
     let mut wrong = receipts.clone();
-    wrong["household-survey/majority-all-eligible"]["receipt"]["result"] = json!("supported");
+    let case = "household-survey/majority-all-eligible";
+    wrong[case]["receipt"]["result"] = json!("supported");
+    wrong[case]["receipt"]["checks"] = json!([]);
     std::fs::write(&submission, serde_json::to_vec(&wrong)?)?;
     let bad = grade(&cases)?;
     assert!(!bad.status.success());
     let score: Value = serde_json::from_slice(&bad.stdout)?;
     assert_eq!(score["incorrect_acceptance"], 1);
+    assert_eq!(score["correct"], 36);
+    assert!(score["differences"][case].is_array());
+    assert!(score["evidence_failures"][case].is_string());
     assert_eq!(
         score["by_family"],
         json!({

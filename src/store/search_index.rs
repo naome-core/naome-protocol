@@ -8,6 +8,7 @@ mod vectors;
 mod visibility;
 
 use self::rank::{SemanticQuery, VectorWork, rank};
+use super::schema::search_installed;
 use super::{Archive, InventoryReader, Snapshot};
 use crate::{
     profile::Document,
@@ -18,7 +19,7 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
-use cache::{INDEX_VERSION, coverage, prepared_cache_version};
+use cache::coverage;
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
 use vectors::{embed_query, missing_vectors};
@@ -26,12 +27,9 @@ use vectors::{embed_query, missing_vectors};
 const MAX_QUERY_PASSAGES: usize = 24;
 
 pub(super) fn invalidate_access_scope(db: &rusqlite::Connection, head: &str) -> Result<()> {
-    let prepared: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rep_search_heads')",
-        [],
-        |row| row.get(0),
-    )?;
-    if prepared && db.execute("DELETE FROM rep_search_heads WHERE head=?", [head])? != 0 {
+    if search_installed(db)?
+        && db.execute("DELETE FROM rep_search_heads WHERE head=?", [head])? != 0
+    {
         db.execute("UPDATE rep_search_revision SET value=value+1", [])?;
     }
     Ok(())
@@ -302,7 +300,7 @@ impl Archive {
     pub(crate) fn prepared_search_head(&self, head: Option<Id>) -> Result<Option<Id>> {
         self.with_read_view(|| {
             let head = self.search_head_id(head)?;
-            if cache::current_schema(&self.db)? && coverage(&self.db, &head.to_string())?.0 {
+            if search_installed(&self.db)? && coverage(&self.db, &head.to_string())?.0 {
                 Ok(Some(head))
             } else {
                 Ok(None)
@@ -381,12 +379,9 @@ impl Archive {
             Some(model.context("semantic search requires a configured local embedding model")?)
         };
         let head = head.to_string();
-        if matches!(preparation, IndexPreparation::Existing) {
-            let Some(version) = prepared_cache_version(&self.db)? else {
-                report.semantic_index_complete = model.as_ref().map(|_| false);
-                return Ok(report);
-            };
-            report.index_version = version;
+        if matches!(preparation, IndexPreparation::Existing) && !search_installed(&self.db)? {
+            report.semantic_index_complete = model.as_ref().map(|_| false);
+            return Ok(report);
         }
         let query_vectors = if let Some(model) = model.as_deref_mut() {
             report.model = Some(model.id());
@@ -612,7 +607,6 @@ impl SearchReport {
         Ok(Self {
             head,
             mode: options.mode,
-            index_version: INDEX_VERSION,
             model: None,
             minimum_similarity: None,
             index_complete: false,

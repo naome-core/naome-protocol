@@ -1,5 +1,3 @@
-CREATE TABLE rep_search_schema(version INTEGER PRIMARY KEY CHECK(version=8));
-INSERT INTO rep_search_schema VALUES(8);
 CREATE TABLE rep_search_revision(value INTEGER NOT NULL);
 INSERT INTO rep_search_revision VALUES(0);
 CREATE TABLE rep_search_heads(
@@ -81,9 +79,9 @@ BEGIN
     UPDATE rep_search_waiting SET ready=1 WHERE source=NEW.id;
 END;
 
-CREATE INDEX IF NOT EXISTS rep_search_media_passages
+CREATE INDEX rep_search_media_passages
     ON rep_search_passages(entry) WHERE semantic AND text='';
-CREATE TABLE IF NOT EXISTS rep_search_vector_progress(
+CREATE TABLE rep_search_vector_progress(
     head TEXT NOT NULL REFERENCES rep_search_heads(head) ON DELETE CASCADE,
     model TEXT NOT NULL,
     cursor INTEGER NOT NULL,

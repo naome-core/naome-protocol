@@ -68,6 +68,16 @@ fn same_definition(left: &str, right: &str) -> bool {
     }
 }
 
+/// Archive open validates the entire catalog. One table distinguishes the optional index.
+pub(super) fn search_installed(db: &Connection) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+         WHERE type='table' AND name='rep_search_heads' COLLATE NOCASE)",
+        )?
+        .query_row([], |row| row.get(0))?)
+}
+
 pub(super) fn check(db: &Connection) -> Result<()> {
     let owner: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     ensure!(

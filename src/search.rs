@@ -224,7 +224,6 @@ pub struct SearchPreparation {
 pub struct SearchReport {
     pub head: Id,
     pub mode: SearchMode,
-    pub index_version: u32,
     pub model: Option<Id>,
     pub minimum_similarity: Option<f32>,
     pub index_complete: bool,

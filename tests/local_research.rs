@@ -201,20 +201,31 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
     let mut supplied = 0;
     for index in 0..16 {
         let file = format!("part-{index}.json");
-        let mut export = vec!["export", &head, &file, "--paged", "--limit", "8"];
+        let mut export = vec!["export", &head, &file, "--limit", "8"];
         if let Some(cursor) = &cursor {
             export.extend(["--after", identifier(cursor)]);
         }
         let sent = run(&sender, root, &export)?;
         if index == 0 {
-            let unpinned = invoke(&receiver, root, &["import", &file, "--paged"])?;
+            for args in [
+                vec!["export", &head, "obsolete.json", "--paged"],
+                vec!["import", &file, "--expected-head", &head, "--paged"],
+            ] {
+                let obsolete = invoke(&receiver, root, &args)?;
+                assert!(!obsolete.status.success());
+                assert!(
+                    String::from_utf8_lossy(&obsolete.stderr)
+                        .contains("unexpected argument '--paged'")
+                );
+            }
+            let unpinned = invoke(&receiver, root, &["import", &file])?;
             assert!(!unpinned.status.success());
             assert!(String::from_utf8_lossy(&unpinned.stderr).contains("--expected-head"));
             let wrong = Id::blob(b"another snapshot").to_string();
             let substituted = invoke(
                 &receiver,
                 root,
-                &["import", &file, "--paged", "--expected-head", &wrong],
+                &["import", &file, "--expected-head", &wrong],
             )?;
             assert!(!substituted.status.success());
             assert!(!receiver.exists());
@@ -222,7 +233,7 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
         let received = run(
             &receiver,
             root,
-            &["import", &file, "--paged", "--expected-head", &head],
+            &["import", &file, "--expected-head", &head],
         )?;
         assert_eq!(received["trust_basis"], "pinned-custody");
         for key in ["head", "continuation", "complete", "packets"] {
@@ -232,7 +243,7 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
             let resumed = run(
                 &receiver,
                 root,
-                &["import", "part-0.json", "--paged", "--expected-head", &head],
+                &["import", "part-0.json", "--expected-head", &head],
             )?;
             assert_eq!(resumed["continuation"], received["continuation"]);
         }
@@ -241,7 +252,8 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
         let status = run(&receiver, root, &["import-status", &head])?;
         assert_eq!(fs::read(&receiver)?, before);
         assert_eq!(status["head"], head);
-        let checkpoint = &status["sessions"][0];
+        assert!(status.get("sessions").is_none());
+        let checkpoint = &status["checkpoint"];
 
         assert_eq!(checkpoint["examined"], supplied);
         assert_eq!(checkpoint["supplied"], supplied);
@@ -1637,7 +1649,7 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
     let b = write_pages(&second, "second")?;
     let status = |head: &str| run(&path, root, &["import-status", head]);
     let import = |head: &str, file: &str, limit: Option<&str>| {
-        let mut args = vec!["import", file, "--paged", "--expected-head", head];
+        let mut args = vec!["import", file, "--expected-head", head];
         if let Some(limit) = limit {
             args.extend(["--max-staged-bytes", limit]);
         }
@@ -1667,19 +1679,19 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
     let over = import(&b, "second-start", None)?;
     assert!(!over.status.success());
     assert!(String::from_utf8_lossy(&over.stderr).contains("archive staging limit exceeded"));
-    assert_eq!(status(&b)?["sessions"], json!([]));
+    assert_eq!(status(&b)?.get("checkpoint"), Some(&Value::Null));
     assert!(
         import(&b, "second-start", Some("1000000"))?
             .status
             .success()
     );
     Archive::open(&path)?.blob(&data[&ids[2]], public)?;
-    let second_charge = status(&b)?["sessions"][0]["staged_bytes"].as_u64().unwrap();
+    let second_charge = status(&b)?["checkpoint"]["staged_bytes"].as_u64().unwrap();
 
     let cancel = |head: &str| run(&path, root, &["import-cancel", head]);
     assert_eq!(cancel(&a)?["cancelled"], true);
     assert_eq!(cancel(&a)?["cancelled"], false);
-    assert_eq!(status(&a)?["sessions"], json!([]));
+    assert_eq!(status(&a)?.get("checkpoint"), Some(&Value::Null));
     assert_eq!(status(&a)?["staging"]["charged_bytes"], second_charge);
     let db = rusqlite::Connection::open(&path)?;
     let retained = |id: Id| {
@@ -1718,7 +1730,7 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
         vec!["init"],
         vec!["status"],
         vec!["import-status", &a],
-        vec!["import", "first-start", "--paged", "--expected-head", &a],
+        vec!["import", "first-start", "--expected-head", &a],
         vec!["import-cancel", &a],
     ] {
         let rejected = invoke(&previous, root, &args)?;
@@ -1767,6 +1779,8 @@ fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> R
         "DROP INDEX custody_restricted_heads;
          CREATE INDEX custody_restricted_heads ON custody_heads(id)
          WHERE json_extract(CAST(data AS TEXT),'$.restricted ')=1",
+        "CREATE TABLE rep_search_schema(version INTEGER PRIMARY KEY CHECK(version=8));
+         INSERT INTO rep_search_schema VALUES(8)",
         "CREATE TABLE obsolete(value TEXT)",
         "PRAGMA application_id=0",
     ] {

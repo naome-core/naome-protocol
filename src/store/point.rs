@@ -4,12 +4,6 @@ use crate::wire::Id;
 use anyhow::{Result, ensure};
 use rusqlite::{CachedStatement, Connection};
 
-fn table_exists(db: &Connection, name: &str) -> Result<bool> {
-    Ok(db
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)")?
-        .query_row([name], |row| row.get(0))?)
-}
-
 pub(super) fn search_entry_check(db: &Connection) -> Result<Option<CachedStatement<'_>>> {
     let has_points: bool = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_point_only)")?
@@ -44,7 +38,7 @@ pub(super) fn promote(db: &Connection, id: &str) -> Result<()> {
              ON CONFLICT(id) DO UPDATE SET serial=excluded.serial",
         )?
         .execute([id])?;
-        if table_exists(db, "rep_search_revision")? {
+        if super::schema::search_installed(db)? {
             db.execute("UPDATE rep_search_revision SET value=value+1", [])?;
             db.prepare_cached("UPDATE rep_search_waiting SET ready=1 WHERE source=?")?
                 .execute([id])?;
@@ -76,7 +70,7 @@ pub(super) fn promote_staged(db: &Connection, head: &str) -> Result<()> {
     if admitted == 0 {
         return Ok(());
     }
-    if table_exists(db, "rep_search_revision")? {
+    if super::schema::search_installed(db)? {
         db.execute("UPDATE rep_search_revision SET value=value+1", [])?;
         db.execute(
             "UPDATE rep_search_waiting SET ready=1 WHERE source IN (

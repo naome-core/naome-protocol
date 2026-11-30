@@ -17,7 +17,6 @@ CREATE VIEW rep_search_visible AS
 CREATE TRIGGER rep_search_release_set AFTER DELETE ON rep_search_head_sets
 WHEN NOT EXISTS(SELECT 1 FROM rep_search_head_sets WHERE set_id=OLD.set_id)
 BEGIN DELETE FROM rep_search_sets WHERE id=OLD.set_id; END;
-DROP TRIGGER IF EXISTS rep_search_object_withdrawal;
 CREATE TRIGGER rep_search_object_withdrawal AFTER UPDATE OF data ON objects
 WHEN OLD.data IS NOT NULL AND NEW.data IS NULL
 BEGIN

@@ -181,7 +181,6 @@ pub enum ArchiveCommand {
         purpose: String,
     },
     /// List typed records by kind, subject or scope within a bounded inventory page.
-    #[command(visible_alias = "search")]
     Discover {
         head: Id,
         #[arg(long)]
@@ -242,17 +241,14 @@ pub enum ArchiveCommand {
     Export {
         head: Id,
         /// Disclose selected readable objects with shared membership and access proofs. Repeat for multiple IDs.
-        #[arg(long,conflicts_with_all=["after","limit","stream","paged"])]
+        #[arg(long, conflicts_with_all = ["after", "limit", "stream"])]
         member: Vec<Id>,
         #[arg(long)]
         after: Option<Id>,
         #[arg(long)]
         limit: Option<usize>,
-        /// Send the next read-only range with witnesses shared across acknowledged pages.
-        #[arg(long, conflicts_with = "stream")]
-        paged: bool,
         /// Write a JSON bundle for recipients who trust the sender's blob access policies.
-        #[arg(long, conflicts_with_all = ["paged", "member", "stream"])]
+        #[arg(long, conflicts_with_all = ["member", "stream"])]
         trusted_bundle: bool,
         /// Write the inventory once, followed by an ordered stream of packets.
         #[arg(long, conflicts_with_all = ["after", "limit"])]
@@ -267,9 +263,6 @@ pub enum ArchiveCommand {
     )]
     Import {
         file: PathBuf,
-        /// Verify and stage the next range, then publish the inventory after the final range.
-        #[arg(long, conflicts_with_all = ["stream", "member_head"])]
-        paged: bool,
         /// Independently obtained snapshot ID. Required for verified paged imports.
         #[arg(long, conflicts_with_all = ["member_head", "trust_sender", "stream"])]
         expected_head: Option<Id>,
@@ -284,15 +277,15 @@ pub enum ArchiveCommand {
         #[arg(long, conflicts_with_all = ["trust_sender", "member_head", "stream"])]
         max_staged_bytes: Option<u64>,
         /// Explicitly trust sender-supplied blob access policies for a JSON bundle or stream.
-        #[arg(long, conflicts_with_all = ["paged", "member_head"])]
+        #[arg(long, conflicts_with = "member_head")]
         trust_sender: bool,
         /// Read a stream from a trusted sender that supplies the blob access policies.
         #[arg(long, requires = "trust_sender")]
         stream: bool,
     },
-    /// Inspect verified and trusted paged import checkpoints for a snapshot.
+    /// Show the verified import checkpoint for a snapshot.
     #[command(
-        long_about = "Inspect paged import checkpoints for this snapshot without changing the archive. Supplies and omissions describe the last checkpoint through completion. Completion means the inventory was examined; omitted objects may be unavailable."
+        long_about = "Show the verified import checkpoint for this snapshot, or null if none exists. Counts cover all acknowledged ranges. A completed import may still omit objects."
     )]
     ImportStatus { head: Id },
     /// Cancel an unfinished paged import and reclaim its unshared staging data.
@@ -488,7 +481,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             expected_suite,
             limits,
         } => {
-            use crate::conformance::{family_scores, grade, grade_evidence};
             ensure!(directory.is_dir(), "expected a conformance suite directory");
             let (cases, cases_id) = limits.identified(&directory.join("cases.json"))?;
             let (expected, evidence_id) = limits.identified(&directory.join("evidence.json"))?;
@@ -504,12 +496,10 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 "conformance suite ID differs from --expected-suite"
             );
             let receipts = serde_json::from_slice(&limits.file(&submission)?)?;
-            let mut grade = grade(&expected, &receipts)?;
-            grade_evidence(&cases, &expected, &receipts, &mut grade)?;
+            let grade = crate::conformance::grade(&cases, &expected, &receipts)?;
             let mut report = serde_json::to_value(&grade)?;
             report["suite_id"] = json!(suite_id);
             report["mode"] = json!("receipts");
-            report["by_family"] = serde_json::to_value(family_scores(cases, &expected, &grade)?)?;
             print(report)?;
             ensure!(grade.correct == grade.total, "conformance disagreement");
             Ok(())
@@ -814,7 +804,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             limit,
             stream,
             trusted_bundle,
-            paged: _,
         } => {
             let db = reader()?;
             if member.is_empty() && !stream && !trusted_bundle {
@@ -831,10 +820,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 );
                 let proof = db.export_members(head, &member)?;
                 output_json(&path, &proof)?;
-                return print(match proof.requested()? {
-                    [id] => json!({"head":head,"member":id}),
-                    ids => json!({"head":head,"members":ids}),
-                });
+                return print(json!({"head": head, "members": proof.requested()?}));
             }
             if stream {
                 let count = publish(&path, |file| {
@@ -860,7 +846,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             let db = reader()?;
             db.with_read_view(|| {
                 let (charged_bytes, limit_bytes) = db.exchange_staging_budget()?;
-                print(json!({"head": head, "sessions": db.exchange_import_status(head)?,
+                print(json!({"head": head, "checkpoint": db.exchange_import_status(head)?,
                              "staging": {"charged_bytes": charged_bytes, "limit_bytes": limit_bytes}}))
             })
         }
@@ -873,7 +859,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             stream,
             max_bytes,
             max_staged_bytes,
-            paged: _,
             trust_sender,
             member_head,
             expected_head,

@@ -157,6 +157,66 @@ pub(crate) struct ExpectedEvidence {
 }
 
 impl ExpectedEvidence {
+    fn evidence_failure(
+        &self,
+        id: &str,
+        case: &Case,
+        entry: &CaseReceipt,
+    ) -> Result<Option<String>> {
+        ensure!(
+            !self.checks.is_empty(),
+            "case {id} lacks adjudicated evidence"
+        );
+        let receipt = &entry.receipt;
+        let arguments: BTreeSet<_> = case.query.arguments.iter().copied().collect();
+        ensure!(
+            self.arguments.len() == arguments.len()
+                && self
+                    .arguments
+                    .iter()
+                    .map(|arg| arg.id)
+                    .collect::<BTreeSet<_>>()
+                    == arguments,
+            "case {id} lacks adjudicated argument contributions"
+        );
+        let examined: BTreeSet<_> = receipt
+            .argument_evidence
+            .iter()
+            .map(|arg| arg.argument)
+            .collect();
+        Ok(
+            if !receipt.horizon_complete
+                || !receipt.frontier.is_empty()
+                || receipt.unscanned_records_from.is_some()
+            {
+                Some("incomplete evidence horizon".into())
+            } else if entry.head != self.head
+                || entry.target != case.query.target
+                || entry.policy != case.query.policy
+                || ![case.query.target, case.query.policy]
+                    .iter()
+                    .all(|id| receipt.dependencies.contains(id))
+            {
+                Some("wrong snapshot, target or policy".into())
+            } else if examined != arguments || examined.len() != receipt.argument_evidence.len() {
+                Some("examined arguments differ from the query".into())
+            } else {
+                self.checks
+                    .iter()
+                    .find(|check| !check.present(receipt))
+                    .map(|check| {
+                        format!(
+                            "missing {:?} check '{}' for argument {}",
+                            check.status, check.test, check.argument
+                        )
+                    })
+                    .or_else(|| self.branch_failure(receipt))
+                    .or_else(|| self.obligation_failure(receipt))
+                    .or_else(|| self.argument_failure(receipt))
+            },
+        )
+    }
+
     fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
         let tasks = &receipt.open_tasks;
         if tasks.iter().any(|task| task.message.trim().is_empty()) {
@@ -475,14 +535,21 @@ pub struct Grade {
     pub differences: BTreeMap<String, (String, String)>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub evidence_failures: BTreeMap<String, String>,
+    pub by_family: BTreeMap<String, FamilyScore>,
 }
-pub(crate) fn grade(answer_key: &SuiteKey, submitted: &Submissions) -> Result<Grade> {
+#[derive(Default, Serialize)]
+pub struct FamilyScore {
+    pub total: usize,
+    pub correct: usize,
+}
+
+pub(crate) fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Result<Grade> {
     ensure!(
-        !answer_key.is_empty() && answer_key.keys().eq(submitted.keys()),
+        !cases.is_empty() && cases.keys().eq(evidence.keys()) && cases.keys().eq(submitted.keys()),
         "case inventory mismatch"
     );
-    let mut g = Grade {
-        total: answer_key.len(),
+    let mut grade = Grade {
+        total: cases.len(),
         ..Grade::default()
     };
     let vocabulary = [
@@ -495,127 +562,39 @@ pub(crate) fn grade(answer_key: &SuiteKey, submitted: &Submissions) -> Result<Gr
         "unresolved",
         "unknown",
     ];
-    for (id, expected) in answer_key {
-        let want = &expected.verdict;
-        let got = verdict(&submitted[id].receipt)?;
+    for (id, case) in cases {
+        ensure!(!case.family.trim().is_empty(), "empty case family");
+        let expected = &evidence[id];
+        let entry = &submitted[id];
+        let got = verdict(&entry.receipt)?;
         ensure!(
-            vocabulary.contains(&want.as_str()) && vocabulary.contains(&got.as_str()),
+            vocabulary.contains(&expected.verdict.as_str()) && vocabulary.contains(&got.as_str()),
             "unknown outcome"
         );
-        if &got == want {
-            g.correct += 1;
-            continue;
-        }
-        match got.as_str() {
-            "pass" | "supported" => g.incorrect_acceptance += 1,
-            "fail" | "refuted" => g.incorrect_rejection += 1,
-            "unknown" | "unresolved" => g.incorrect_abstention += 1,
-            _ => {
-                g.other_disagreements.insert(id.clone());
-            }
-        }
-        g.differences.insert(id.clone(), (want.clone(), got));
-    }
-    Ok(g)
-}
+        let verdict_matches = got == expected.verdict;
+        let failure = expected.evidence_failure(id, case, entry)?;
+        let correct = usize::from(verdict_matches && failure.is_none());
+        grade.correct += correct;
+        let family = grade.by_family.entry(case.family.clone()).or_default();
+        family.total += 1;
+        family.correct += correct;
 
-#[derive(Default, Serialize)]
-pub(crate) struct FamilyScore {
-    total: usize,
-    correct: usize,
-}
-
-/// Compare the external receipt with the fixture author's expected evidence at this horizon.
-pub(crate) fn grade_evidence(
-    cases: &Cases,
-    evidence: &SuiteKey,
-    submitted: &Submissions,
-    grade: &mut Grade,
-) -> Result<()> {
-    ensure!(
-        cases.keys().eq(evidence.keys()) && cases.keys().eq(submitted.keys()),
-        "case inventory mismatch"
-    );
-    for (id, case) in cases {
-        let expected = &evidence[id];
-        ensure!(
-            !expected.checks.is_empty(),
-            "case {id} lacks adjudicated evidence"
-        );
-        let entry = &submitted[id];
-        let receipt = &entry.receipt;
-        let arguments: BTreeSet<_> = case.query.arguments.iter().copied().collect();
-        ensure!(
-            expected.arguments.len() == arguments.len()
-                && expected
-                    .arguments
-                    .iter()
-                    .map(|arg| arg.id)
-                    .collect::<BTreeSet<_>>()
-                    == arguments,
-            "case {id} lacks adjudicated argument contributions"
-        );
-        let examined: BTreeSet<_> = receipt
-            .argument_evidence
-            .iter()
-            .map(|arg| arg.argument)
-            .collect();
-        let failure = if !receipt.horizon_complete
-            || !receipt.frontier.is_empty()
-            || receipt.unscanned_records_from.is_some()
-        {
-            Some("incomplete evidence horizon".into())
-        } else if entry.head != expected.head
-            || entry.target != case.query.target
-            || entry.policy != case.query.policy
-            || ![case.query.target, case.query.policy]
-                .iter()
-                .all(|id| receipt.dependencies.contains(id))
-        {
-            Some("wrong snapshot, target or policy".into())
-        } else if examined != arguments || examined.len() != receipt.argument_evidence.len() {
-            Some("examined arguments differ from the query".into())
-        } else {
-            expected
-                .checks
-                .iter()
-                .find(|check| !check.present(receipt))
-                .map(|check| {
-                    format!(
-                        "missing {:?} check '{}' for argument {}",
-                        check.status, check.test, check.argument
-                    )
-                })
-                .or_else(|| expected.branch_failure(receipt))
-                .or_else(|| expected.obligation_failure(receipt))
-                .or_else(|| expected.argument_failure(receipt))
-        };
         if let Some(reason) = failure {
-            if !grade.differences.contains_key(id) {
-                grade.correct -= 1;
-            }
             grade.evidence_failures.insert(id.clone(), reason);
         }
+        if !verdict_matches {
+            match got.as_str() {
+                "pass" | "supported" => grade.incorrect_acceptance += 1,
+                "fail" | "refuted" => grade.incorrect_rejection += 1,
+                "unknown" | "unresolved" => grade.incorrect_abstention += 1,
+                _ => {
+                    grade.other_disagreements.insert(id.clone());
+                }
+            }
+            grade
+                .differences
+                .insert(id.clone(), (expected.verdict.clone(), got));
+        }
     }
-    Ok(())
-}
-
-/// Family membership comes from the suite that owns the answer key.
-pub(crate) fn family_scores(
-    cases: Cases,
-    key: &SuiteKey,
-    grade: &Grade,
-) -> Result<BTreeMap<String, FamilyScore>> {
-    ensure!(key.keys().eq(cases.keys()), "case inventory mismatch");
-    let mut scores = BTreeMap::<_, FamilyScore>::new();
-    for (id, case) in cases {
-        let family = case.family;
-        ensure!(!family.trim().is_empty(), "empty case family");
-        let score = scores.entry(family).or_default();
-        score.total += 1;
-        score.correct += usize::from(
-            !grade.differences.contains_key(&id) && !grade.evidence_failures.contains_key(&id),
-        );
-    }
-    Ok(scores)
+    Ok(grade)
 }

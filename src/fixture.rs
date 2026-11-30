@@ -1,7 +1,5 @@
 use crate::{
-    evaluation::{
-        OpenTaskKey, Query, Receipt, Standing, Status, WarrantBasis, assess, deposit_receipt,
-    },
+    evaluation::{OpenTaskKey, Query, Receipt, Standing, Status, WarrantBasis, assess},
     learning::{Example, TrainingRequest},
     profile::{Document, Kind, Link, PUBLIC, RESEARCH_POLICY, attest, link},
     store::{Archive, Snapshot},
@@ -203,13 +201,11 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
             current_at: None,
         });
     }
-    let s = store.snapshot("East", [feature_cutoff].into())?;
-    let s0 = s.id()?;
+    let s0 = store.snapshot_id("East", [feature_cutoff].into())?;
     let mut receipts = vec![];
     let mut labels = vec![];
     for q in &queries {
-        let receipt = assess(store, &s, q)?;
-        let id = deposit_receipt(store, &s, q, &receipt)?;
+        let (id, _) = store.assess_and_deposit(s0, q)?;
         sign(store, id, SCOPE, "assessor", 4)?;
         receipts.push(id);
         let receipt_head = store.snapshot("East receipts", [s0].into())?;
@@ -229,12 +225,11 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         arguments: vec![control_arg],
         ..queries[0].clone()
     };
-    let result = assess(store, &s, &control_query)?;
+    let (id, result) = store.assess_and_deposit(s0, &control_query)?;
     ensure!(
         result.result == Some(Standing::Supported),
         "control readback mismatch"
     );
-    let id = deposit_receipt(store, &s, &control_query, &result)?;
     let control_label = store.label(
         &store.snapshot("control readback", [s0].into())?,
         id,
@@ -324,6 +319,31 @@ pub fn notice(store: &Archive, calibration: Id, bias: i64, issuer: u8) -> Result
     sign(store, id, SCOPE, "calibration", issuer)?;
     Ok(id)
 }
+fn check_measurement(
+    index: usize,
+    receipt: &Receipt,
+    expected: Standing,
+    expected_branches: &[([i64; 2], &str)],
+) -> Result<()> {
+    ensure!(
+        (index < 2 && receipt.result.is_none()) || (index >= 2 && receipt.result == Some(expected)),
+        "unexpected assessment: {receipt:?}"
+    );
+    let mut branches: Vec<_> = receipt
+        .branches
+        .iter()
+        .map(|row| (row["hull"].to_string(), row["score"].to_string()))
+        .collect();
+    let mut expected: Vec<_> = expected_branches
+        .iter()
+        .map(|(hull, score)| (json!(hull).to_string(), json!(score).to_string()))
+        .collect();
+    branches.sort();
+    expected.sort();
+    ensure!(branches == expected, "branch disagreement");
+    Ok(())
+}
+
 pub fn trial(directory: &Path) -> Result<Value> {
     std::fs::create_dir_all(directory)?;
     let a_path = directory.join("east.sqlite");
@@ -352,37 +372,15 @@ pub fn trial(directory: &Path) -> Result<Value> {
         })
         .collect();
     let run = |store: &Archive,
-               s: &Snapshot,
-               qs: &[Query],
-               expected: Standing,
-               hulls: &[[i64; 2]],
-               score: &[&str]|
-     -> Result<Vec<Receipt>> {
-        let mut results = vec![];
-        for (idx, q) in qs.iter().enumerate() {
-            let r = assess(store, s, q)?;
-            ensure!(
-                r.branches.len() == hulls.len()
-                    && (idx < 2 && r.result.is_none() || idx >= 2 && r.result == Some(expected)),
-                "unexpected assessment: {:?}",
-                r
-            );
-            let mut branches: Vec<_> = r
-                .branches
-                .iter()
-                .map(|row| (row["hull"].to_string(), row["score"].to_string()))
-                .collect();
-            branches.sort();
-            let mut want: Vec<_> = hulls
-                .iter()
-                .zip(score)
-                .map(|(h, s)| (json!(h).to_string(), json!(s).to_string()))
-                .collect();
-            want.sort();
-            ensure!(branches == want, "branch disagreement");
-            results.push(r);
+               view: &Snapshot,
+               queries: &[Query],
+               expected,
+               branches: &[([i64; 2], &str)]|
+     -> Result<()> {
+        for (index, query) in queries.iter().enumerate() {
+            check_measurement(index, &assess(store, view, query)?, expected, branches)?;
         }
-        Ok(results)
+        Ok(())
     };
     let full0 = b.head(i.published)?;
     run(
@@ -390,24 +388,17 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &full0,
         &native_queries,
         Standing::Supported,
-        &[[220, 290]],
-        &["pass"],
+        &[([220, 290], "pass")],
     )?;
     let n = notice(&a, i.calibration, 80, 1)?;
     let west = a.snapshot("West", [published.id()?].into())?;
     b.import_trusted_bundle(&a.export(&west, "read")?)?;
     let s1 = b.snapshot("reconciled-S1", [west.id()?, full0.id()?].into())?;
-    let changed = run(
-        &b,
-        &s1,
-        &native_queries,
-        Standing::Refuted,
-        &[[140, 210]],
-        &["fail"],
-    )?;
-    let mut new_receipts = vec![];
-    for (q, r) in native_queries.iter().zip(&changed) {
-        new_receipts.push(deposit_receipt(&b, &s1, q, r)?);
+    let mut new_receipts = Vec::new();
+    for (index, query) in native_queries.iter().enumerate() {
+        let (id, receipt) = b.assess_and_deposit(s1.id()?, query)?;
+        check_measurement(index, &receipt, Standing::Refuted, &[([140, 210], "fail")])?;
+        new_receipts.push(id);
     }
     let scored = b.snapshot("West labels", [s1.id()?].into())?;
     for &id in &new_receipts {
@@ -418,16 +409,14 @@ pub fn trial(directory: &Path) -> Result<Value> {
     a.import_trusted_bundle(&b.export(&s2, "read")?)?;
     let original_queries = &i.queries;
     for (archive, queries) in [(&a, original_queries), (&b, &native_queries)] {
-        let conflicts = run(
-            archive,
-            &s2,
-            queries,
-            Standing::Contested,
-            &[[140, 210], [210, 280]],
-            &["fail", "pass"],
-        )?;
-        for (q, r) in queries.iter().zip(&conflicts) {
-            let receipt = deposit_receipt(archive, &s2, q, r)?;
+        for (index, query) in queries.iter().enumerate() {
+            let (receipt, r) = archive.assess_and_deposit(s2.id()?, query)?;
+            check_measurement(
+                index,
+                &r,
+                Standing::Contested,
+                &[([140, 210], "fail"), ([210, 280], "pass")],
+            )?;
             let head = archive.snapshot("conflict receipts", [s2.id()?].into())?;
 
             archive.label(&head, receipt, "synthetic", None, None)?;
@@ -456,8 +445,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &s0,
         &i.queries,
         Standing::Supported,
-        &[[220, 290]],
-        &["pass"],
+        &[([220, 290], "pass")],
     )?;
     let disclosure = b.project_hull(&s2, new_receipts[0], &fixture_key(3))?;
     p.import_trusted_bundle(&disclosure.packet)?;
@@ -468,8 +456,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &restricted,
         &qs,
         Standing::Unresolved,
-        &[[140, 210]],
-        &["fail"],
+        &[([140, 210], "fail")],
     )?;
     use crate::conformance::{
         AdjudicatedCase, Cases, ExpectedArgument, MEASUREMENT_CASES, RequiredCheck, SuiteKey,

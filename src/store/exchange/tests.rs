@@ -163,7 +163,9 @@ fn acknowledged_ranges_resume_after_reopen_and_retry_without_advancing_twice() -
     assert!(receiver.head(head).is_err());
     let initial = receiver.import_pinned_exchange_page(head, &first)?;
     assert_eq!(initial.continuation, first.progress().continuation);
-    let status = &Archive::open_for_read(&path)?.exchange_import_status(head)?[0];
+    let status = Archive::open_for_read(&path)?
+        .exchange_import_status(head)?
+        .unwrap();
 
     assert_eq!(status.cursor, initial.continuation);
     assert_eq!(status.examined, 6);
@@ -193,7 +195,7 @@ fn acknowledged_ranges_resume_after_reopen_and_retry_without_advancing_twice() -
     }
     assert!(receiver.import_pinned_exchange_page(head, &next)?.complete);
     assert!(progress.continuation.is_none());
-    let status = &receiver.exchange_import_status(head)?[0];
+    let status = receiver.exchange_import_status(head)?.unwrap();
     assert!(status.complete);
     assert_eq!(status.examined, snapshot.objects.len() as u64);
     assert_eq!(status.supplied, status.examined - 1);
@@ -413,7 +415,7 @@ fn pending_imports_share_bytes_and_respect_intervening_admission_and_withdrawal(
                 .complete
         );
         assert!(receiver.resolve_head(head, payload, "read").is_err());
-        let status = &receiver.exchange_import_status(head)?[0];
+        let status = receiver.exchange_import_status(head)?.unwrap();
         assert_eq!(status.supplied, status.examined);
     }
     let retained: bool = receiver.db.query_row(
@@ -436,7 +438,7 @@ fn pending_imports_share_bytes_and_respect_intervening_admission_and_withdrawal(
         let last = export(pending.continuation)?;
         assert!(import(&mut conflicted, &last)?.complete);
         assert!(import(&mut conflicted, &initial)?.complete);
-        let status = &conflicted.exchange_import_status(head)?[0];
+        let status = conflicted.exchange_import_status(head)?.unwrap();
         assert_eq!(status.omitted, 1);
         assert_eq!(status.supplied, status.examined - 1);
         assert!(conflicted.resolve_head(head, payload, "read").is_err());
@@ -738,7 +740,7 @@ fn conflicting_packet_does_not_advance_either_exchange_mode() -> Result<()> {
             |receiver: &mut Archive, page: &_| receiver.import_pinned_exchange_page(head, page);
         let page = export(&source)?;
         assert!(import(&mut receiver, &page).is_err());
-        assert!(receiver.exchange_import_status(head)?.is_empty());
+        assert!(receiver.exchange_import_status(head)?.is_none());
         assert!(receiver.head(head).is_err());
     }
     source.withdraw(key)?;

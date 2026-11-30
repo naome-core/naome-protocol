@@ -108,7 +108,7 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
             .success()
     );
     let index_created: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='rep_search_schema')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='rep_search_heads')",
         [],
         |row| row.get(0),
     )?;
@@ -120,13 +120,19 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
     let direct: serde_json::Value = serde_json::from_slice(&direct.stdout)?;
     assert_eq!(direct["hits"][0]["id"], json!(id));
     assert_eq!(direct["hits"][0]["exact_id"], true);
+    assert!(direct.get("index_version").is_none());
+    let old_alias = run(&["search", &snapshot.id()?.to_string()])?;
+    assert!(!old_alias.status.success());
+    assert!(
+        String::from_utf8_lossy(&old_alias.stderr).contains("unrecognized subcommand 'search'")
+    );
     {
         let result = run(&["find", &id_argument, "--prepare"])?;
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("prepare-search"));
     }
     let index_created: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='rep_search_schema')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='rep_search_heads')",
         [],
         |row| row.get(0),
     )?;

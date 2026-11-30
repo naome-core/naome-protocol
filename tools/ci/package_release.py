@@ -27,12 +27,12 @@ PUBLISHED_SELECTORS = {
 def transfer_paged(run, head, prefix, receiver, *, sender=None, limit=16):
     origin = ["--db", sender] if sender else []
     receive = ["--db", receiver, "import"]
-    pin = ["--paged", "--expected-head", head]
+    pin = ["--expected-head", head]
     cursor = None
     for index in range(64):
         page = f"{prefix}-{index}.json"
         after = ["--after", cursor] if cursor else []
-        sent = run(*origin, "export", head, page, "--paged", "--limit", str(limit), *after)
+        sent = run(*origin, "export", head, page, "--limit", str(limit), *after)
         accepted = run(*receive, page, *pin)
         if accepted.pop("trust_basis") != "pinned-custody" or accepted != sent:
             raise ValueError("receiver acknowledged a different exchange range")

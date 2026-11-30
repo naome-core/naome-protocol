@@ -10,7 +10,6 @@ use rusqlite::{
 };
 use std::collections::BTreeSet;
 
-pub(super) const INDEX_VERSION: u32 = 8;
 const BATCH: usize = 16;
 const TEXT_BATCH: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,11 +25,11 @@ enum Record {
 
 impl Archive {
     pub(super) fn init_search(&self) -> Result<()> {
-        if current_schema(&self.db)? {
+        if crate::store::schema::search_installed(&self.db)? {
             return Ok(());
         }
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        if !current_schema(&tx)? {
+        if !crate::store::schema::search_installed(&tx)? {
             tx.execute_batch(crate::store::schema::SEARCH_INDEX)?;
         }
         tx.commit()?;
@@ -161,34 +160,6 @@ impl Archive {
         }
         Ok(())
     }
-}
-
-pub(super) fn current_schema(db: &Connection) -> Result<bool> {
-    Ok(prepared_cache_version(db)?.is_some())
-}
-
-pub(super) fn prepared_cache_version(db: &Connection) -> Result<Option<u32>> {
-    match installed_version(db)? {
-        version @ (Some(INDEX_VERSION) | None) => Ok(version),
-        Some(_) => anyhow::bail!("unsupported local search index version"),
-    }
-}
-
-fn installed_version(db: &Connection) -> Result<Option<u32>> {
-    let found: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='rep_search_schema')",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(if found {
-        Some(
-            db.query_row("SELECT version FROM rep_search_schema", [], |row| {
-                row.get(0)
-            })?,
-        )
-    } else {
-        None
-    })
 }
 
 fn revision(db: &Connection) -> Result<i64> {
