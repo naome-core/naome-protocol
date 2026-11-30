@@ -1838,6 +1838,122 @@ fn grade_requires_the_adjudicated_sources_of_each_argument() -> Result<()> {
 }
 
 #[test]
+fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result<()> {
+    use naome_protocol::conformance::{Case, CaseReceipt, Cases, Submissions, SuiteKey, grade};
+
+    let archive = Archive::memory()?;
+    let policy = put(
+        &archive,
+        Kind::Policy,
+        "recipient",
+        "research-policy",
+        json!({
+            "acquisition_basis":"admitted-custody",
+            "source_required_for":["dated-entry"],
+            "keys":{"reviewer":[hex::encode(fixture::fixture_key(10).verifying_key().to_bytes())]},
+            "rules":{"dating":{"predicate":"dated-entry","polarity":"pro","role":"reviewer",
+                               "scientific":["date","origin"],"required":["date","origin"],"exemptions":{}}}
+        }),
+        vec![],
+    )?;
+    let claim = put(
+        &archive,
+        Kind::Claim,
+        "register",
+        "opening",
+        json!({"predicate":"dated-entry"}),
+        vec![],
+    )?;
+    let source = archive.blob(b"Dated entry", Id::blob(PUBLIC))?;
+    let signed_test = |name, mut inputs: Vec<_>| -> Result<_> {
+        inputs.push(link("claim", claim));
+        let id = put(
+            &archive,
+            Kind::Assessment,
+            "register",
+            "opening",
+            json!({"rule":"dating","test":name,"status":"pass"}),
+            inputs,
+        )?;
+        Ok((id, fixture::sign(&archive, id, "opening", "reviewer", 10)?))
+    };
+    let (date, signature) = signed_test("date", vec![link("source-input", source)])?;
+    let (origin, _) = signed_test("origin", vec![])?;
+    let arg = put(
+        &archive,
+        Kind::Argument,
+        "register",
+        "opening",
+        json!({"method":"signed-tests","rule":"dating"}),
+        vec![
+            link("claim", claim),
+            link("test", date),
+            link("test", origin),
+        ],
+    )?;
+    let query: Query = serde_json::from_value(json!({
+        "target":claim,"policy":policy,"arguments":[arg],"budget":64
+    }))?;
+    let head = archive.snapshot("reading", Default::default())?;
+    let receipt = evaluation::assess(&archive, &head, &query)?;
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert_eq!(
+        receipt.argument_evidence[0].uncited_required_tests,
+        ["origin".to_owned()].into()
+    );
+
+    let name = "reading/dating";
+    let cases: Cases = [(
+        name.into(),
+        Case {
+            family: "reading".into(),
+            packet: "reading.json".into(),
+            query,
+        },
+    )]
+    .into();
+    let key: SuiteKey = serde_json::from_value(json!({
+        (name): {
+            "verdict":"unresolved","head":head.id()?,
+            "checks":[{"argument":arg,"test":"date","status":"pass","inputs":[date,signature],"branches":[]}],
+            "tasks":[
+                {"code":"check","argument":arg,"criterion":"argument warrant"},
+                {"code":"establish-warrant"}
+            ],
+            "arguments":[{
+                "id":arg,"method":"signed-tests","basis":"attested","result":"unresolved",
+                "source_required":true,"sources":[{"record":date,"source":source}],
+                "uncited_required_tests":["origin"]
+            }]
+        }
+    }))?;
+    let mut submissions: Submissions = [(
+        name.into(),
+        CaseReceipt {
+            head: head.id()?,
+            target: claim,
+            policy,
+            receipt,
+        },
+    )]
+    .into();
+    let correct = grade(&cases, &key, &submissions)?;
+    assert_eq!(
+        (correct.total, correct.correct),
+        (1, 1),
+        "{:?}",
+        correct.evidence_failures
+    );
+    submissions.get_mut(name).unwrap().receipt.argument_evidence[0]
+        .uncited_required_tests
+        .clear();
+    let incorrect = grade(&cases, &key, &submissions)?;
+    assert_eq!(incorrect.correct, 0);
+    assert!(incorrect.evidence_failures[name].contains("source"));
+    Ok(())
+}
+
+#[test]
 fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()> {
     use std::process::Command;
     let dir = tempdir()?;

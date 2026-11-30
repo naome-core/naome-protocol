@@ -1058,10 +1058,10 @@ fn deposit_receipt_in(
     horizon: &InventoryReader<'_>,
     q: &Query,
     assessment: &mut Assessment,
-    predecessor: Option<Id>,
+    reassessment: Option<(Id, &BTreeSet<OpenTask>)>,
 ) -> Result<Id> {
     let snapshot_id = horizon.deposit_manifest()?;
-    let document = receipt_document(horizon, snapshot_id, q, &assessment.receipt, predecessor)?;
+    let document = receipt_document(horizon, snapshot_id, q, &assessment.receipt, reassessment)?;
     horizon.deposit_derived(&document, assessment.read_budget.bytes_mut(), None)
 }
 
@@ -1070,7 +1070,7 @@ pub(crate) fn receipt_document(
     snapshot_id: Id,
     q: &Query,
     r: &Receipt,
-    predecessor: Option<Id>,
+    reassessment: Option<(Id, &BTreeSet<OpenTask>)>,
 ) -> Result<Document> {
     let mut edges = vec![
         link("claim", q.target),
@@ -1097,7 +1097,7 @@ pub(crate) fn receipt_document(
             .iter()
             .map(|id| link("previous-receipt", *id)),
     );
-    edges.extend(predecessor.map(|id| link("reassessed-from", id)));
+    edges.extend(reassessment.map(|(id, _)| link("reassessed-from", id)));
     edges.extend(
         q.required_notices
             .iter()
@@ -1108,12 +1108,15 @@ pub(crate) fn receipt_document(
     let scope = claim
         .as_ref()
         .map_or("unresolved interpretation", |c| &c.scope);
-    let fields = json!({
+    let mut fields = json!({
         "predicate": claim.as_ref().and_then(|c|c.field::<String>("predicate").ok()).unwrap_or_else(||"uninterpreted".into()),
         "result": r.result,
         "original_transcript": r,
         "original_query": q,
         "evaluator": EVALUATOR_ID,
     });
+    if let Some((_, tasks)) = reassessment {
+        fields["carried_open_tasks"] = serde_json::to_value(tasks)?;
+    }
     Document::new(Kind::Assessment, subject, scope, fields, edges)
 }

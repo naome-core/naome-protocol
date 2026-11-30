@@ -137,6 +137,8 @@ pub(crate) struct ExpectedArgument {
     source_required: bool,
     /// Adjudicated citations. When citations are optional, a report may name any subset.
     sources: BTreeSet<SourceUse>,
+    /// Required scientific tests that passed without a citation.
+    uncited_required_tests: BTreeSet<String>,
 }
 
 impl ExpectedArgument {
@@ -149,6 +151,7 @@ impl ExpectedArgument {
             conditional_result: None,
             source_required: false,
             sources: BTreeSet::new(),
+            uncited_required_tests: BTreeSet::new(),
         }
     }
 
@@ -285,11 +288,13 @@ impl ExpectedEvidence {
             };
             let sources_match = if expected.source_required {
                 arg.sources == expected.sources
-                    && (arg.sources.is_empty() || arg.uncited_required_tests.is_empty())
             } else {
                 arg.sources.is_subset(&expected.sources)
             };
-            if arg.source_required != expected.source_required || !sources_match {
+            if arg.source_required != expected.source_required
+                || !sources_match
+                || arg.uncited_required_tests != expected.uncited_required_tests
+            {
                 return Some(format!(
                     "wrong source evidence for argument {}",
                     expected.id

@@ -84,6 +84,9 @@ pub struct QuestionRecord {
     pub open_checks: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_tasks: Option<BTreeSet<OpenTask>>,
+    /// Tasks attributed to the assessment's reported predecessor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried_open_tasks: Option<BTreeSet<OpenTask>>,
 }
 
 fn anchors(document: &Document, role: &str) -> bool {
@@ -486,6 +489,9 @@ fn question_record(
     let assessment_scope = record
         .as_ref()
         .and_then(|_| AssessmentScope::reported(&document).ok());
+    let carried_open_tasks = assessment_scope
+        .as_ref()
+        .and_then(|_| super::replay::carried_tasks(&document).ok().flatten());
     let text = super::finite_sets::display_claim(&document)
         .or_else(|| super::science::RawChange::display_claim(&document))
         .or_else(|| super::typed_outcome::display(&document))
@@ -532,6 +538,7 @@ fn question_record(
             .map(Receipt::obligations)
             .unwrap_or_default(),
         open_tasks: record.map(|receipt| receipt.open_tasks),
+        carried_open_tasks,
     }
 }
 

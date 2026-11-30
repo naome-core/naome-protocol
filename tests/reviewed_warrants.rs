@@ -704,12 +704,73 @@ fn reassessment_keeps_an_unexamined_review_open_across_partial_snapshots() -> Re
         assert!(!next.receipt.horizon_complete);
         assert!(next.receipt.unscanned_records_from.is_some());
         assert!(next.receipt.argument_evidence.is_empty());
-        assert!(next.receipt.open_tasks.contains(task));
+        assert!(!next.receipt.open_tasks.contains(task));
+        assert!(next.carried_open_tasks.contains(task));
         assert!(!next.cleared_open_tasks.contains(task));
         assert!(!next.new_open_tasks.contains(task));
-        assert!(db.replay_local_assessment(next.id)?.matches);
+        let replay = db.replay_local_assessment(next.id)?;
+        assert!(replay.matches);
+        assert_eq!(replay.assessment_scope.reassessed_from, Some(previous));
+        assert!(!replay.replayed.open_tasks.contains(task));
+        assert_eq!(replay.carried_open_tasks, next.carried_open_tasks);
         previous = next.id;
     }
+    Ok(())
+}
+
+#[test]
+fn reassessment_keeps_a_check_open_when_a_notice_blocks_its_argument() -> Result<()> {
+    let db = Archive::memory()?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let issuer = hex::encode(fixture_key(10).verifying_key().to_bytes());
+    let policy = put(
+        &db,
+        Kind::Policy,
+        "recipient",
+        "research-policy",
+        json!({
+            "acquisition_basis":"admitted-custody",
+            "keys":{"archivist":[issuer],"notice":[issuer]},
+            "rules":{"dating":{"predicate":"historical-attribution","polarity":"pro","role":"archivist",
+                               "scientific":["date"],"required":["date"],"exemptions":{}}}
+        }),
+        vec![],
+    )?;
+    let arg = record(
+        &db,
+        Kind::Argument,
+        json!({"method":"signed-tests","rule":"dating"}),
+        vec![link("claim", claim)],
+    )?;
+    let head = db.snapshot_id("before challenge", Default::default())?;
+    let (previous, receipt) = db.assess_and_deposit(head, &query(claim, policy, &[arg])?)?;
+    let task = receipt
+        .open_tasks
+        .iter()
+        .find(|task| task.key.criterion.as_deref() == Some("date"))
+        .expect("missing required date check");
+    assert_eq!(task.key.argument, Some(arg));
+
+    let notice = record(
+        &db,
+        Kind::Notice,
+        json!({"action":"challenge","reason":"The warrant is disputed."}),
+        vec![link("target", arg)],
+    )?;
+    sign(&db, notice, SCOPE, "notice", 10)?;
+    let later = db.snapshot_id("after challenge", [head].into())?;
+    let next = db.reassess(later, previous, &[], None)?;
+    assert!(next.receipt.horizon_complete && next.receipt.frontier.is_empty());
+    assert!(next.receipt.applicable_notices.contains(&notice));
+    assert!(!next.cleared_open_tasks.contains(task));
+    assert!(!next.receipt.open_tasks.contains(task));
+    assert!(next.carried_open_tasks.contains(task));
+    assert!(db.replay_local_assessment(next.id)?.matches);
     Ok(())
 }
 

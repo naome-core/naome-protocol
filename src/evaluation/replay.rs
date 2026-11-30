@@ -38,11 +38,7 @@ impl AssessmentScope {
     pub(super) fn reported(document: &Document) -> Result<Self> {
         let head = document.one("snapshot")?;
         let query = document.field("original_query")?;
-        let previous = document
-            .roles("reassessed-from")
-            .next()
-            .map(|_| document.one("reassessed-from"))
-            .transpose()?;
+        let previous = predecessor(document)?;
         Ok(Self::new(head, &query, previous))
     }
 }
@@ -57,6 +53,9 @@ pub struct ReceiptReplay {
     pub assessment_scope: AssessmentScope,
     pub recorded_standing: Option<Standing>,
     pub replayed: Receipt,
+    /// Outstanding tasks reported by the predecessor identified in the assessment scope.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub carried_open_tasks: BTreeSet<OpenTask>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +67,9 @@ pub struct Reassessment {
     pub head: Id,
     pub id: Id,
     pub receipt: Receipt,
+    /// Outstanding tasks from the reported predecessor that this assessment could not revisit.
+    pub carried_open_tasks: BTreeSet<OpenTask>,
+    /// Task-key differences against the reported predecessor.
     pub new_open_tasks: BTreeSet<OpenTask>,
     pub cleared_open_tasks: BTreeSet<OpenTask>,
 }
@@ -76,13 +78,14 @@ pub(crate) struct RebuiltReceipt {
     pub(crate) receipt: Receipt,
     pub(crate) bytes_left: ByteBudget,
     pub(crate) identity: Id,
+    carried_open_tasks: BTreeSet<OpenTask>,
 }
 
 impl Assessment {
-    /// Keep outstanding work from the predecessor when this assessment could not revisit it.
-    fn retain_unchecked_tasks(&mut self, previous: &Receipt) {
-        if previous.open_tasks.is_empty() {
-            return;
+    /// Determine which reported tasks belong in the successor's comparison context.
+    fn unchecked_tasks(&self, previous: &BTreeSet<OpenTask>) -> BTreeSet<OpenTask> {
+        if previous.is_empty() {
+            return BTreeSet::new();
         }
         let mut accounted: BTreeSet<_> = self
             .receipt
@@ -101,7 +104,8 @@ impl Assessment {
             }
         }
         let complete = self.receipt.horizon_complete && self.receipt.frontier.is_empty();
-        for task in &previous.open_tasks {
+        let mut carried = BTreeSet::new();
+        for task in previous {
             let key = &task.key;
             if accounted.contains(key) {
                 continue;
@@ -113,18 +117,42 @@ impl Assessment {
                     .authority
                     .as_ref()
                     .is_some_and(|id| self.fresh_authorities.contains(id)),
-                _ => {
-                    complete
-                        || key
-                            .argument
-                            .is_some_and(|id| self.checked_arguments.contains(&id))
-                }
+                _ => key
+                    .argument
+                    .map_or(complete, |id| self.checked_arguments.contains(&id)),
             };
             if !checked {
-                self.receipt.open_tasks.insert(task.clone());
+                carried.insert(task.clone());
             }
         }
+        carried
     }
+}
+
+fn predecessor(document: &Document) -> Result<Option<Id>> {
+    document
+        .roles("reassessed-from")
+        .next()
+        .map(|_| document.one("reassessed-from"))
+        .transpose()
+}
+
+pub(super) fn carried_tasks(document: &Document) -> Result<Option<BTreeSet<OpenTask>>> {
+    predecessor(document)?
+        .map(|_| document.field("carried_open_tasks"))
+        .transpose()
+}
+
+fn reported_tasks(
+    document: &Document,
+    mut tasks: BTreeSet<OpenTask>,
+) -> Result<BTreeSet<OpenTask>> {
+    if let Some(mut carried) = carried_tasks(document)? {
+        let current: BTreeSet<_> = tasks.iter().map(|task| &task.key).collect();
+        carried.retain(|task| !current.contains(&task.key));
+        tasks.append(&mut carried);
+    }
+    Ok(tasks)
 }
 
 pub(crate) fn rebuild_receipt(
@@ -140,33 +168,39 @@ pub(crate) fn rebuild_receipt(
         "receipt horizon differs from the pinned head"
     );
     recorded.field::<Receipt>("original_transcript")?;
-    let mut assessment = assess_with_inventory(store, historical, query, inventory)?;
-    let predecessor = recorded
-        .roles("reassessed-from")
-        .next()
-        .map(|_| recorded.one("reassessed-from"))
-        .transpose()?;
-    if let Some(predecessor) = predecessor {
+    let assessment = assess_with_inventory(store, historical, query, inventory)?;
+    let predecessor = predecessor(recorded)?;
+    let carried_open_tasks = if let Some(predecessor) = predecessor {
         let prior = saved_assessment(store, historical, predecessor)?;
         ensure!(
             prior.field::<Query>("original_query")?.target == query.target,
             "reassessment predecessor covers another target"
         );
-        assessment.retain_unchecked_tasks(&prior.field("original_transcript")?);
-    }
+        let original: Receipt = prior.field("original_transcript")?;
+        assessment.unchecked_tasks(&reported_tasks(&prior, original.open_tasks)?)
+    } else {
+        BTreeSet::new()
+    };
     let Assessment {
         receipt,
         mut read_budget,
         ..
     } = assessment;
     let view = InventoryReader::materialized(store, historical);
-    let document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
+    let document = receipt_document(
+        &view,
+        pinned_head,
+        query,
+        &receipt,
+        predecessor.map(|id| (id, &carried_open_tasks)),
+    )?;
     let grant = view.access_for_derivative(&document, read_budget.bytes_mut(), None)?;
     let identity = Id::record(&document.encode(Id::blob(&grant))?.encode());
     Ok(RebuiltReceipt {
         receipt,
         bytes_left: read_budget.into_bytes(),
         identity,
+        carried_open_tasks,
     })
 }
 
@@ -264,6 +298,7 @@ impl Archive {
                 matches: replay.identity == id,
                 recorded_standing: recorded.field("result")?,
                 replayed: replay.receipt,
+                carried_open_tasks: replay.carried_open_tasks,
             })
         })
     }
@@ -288,19 +323,28 @@ impl Archive {
             }
         }
         query.current_at = current_at.or(query.current_at);
+        let original_tasks = reported_tasks(&recorded, original.open_tasks)?;
         let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
-        assessment.retain_unchecked_tasks(&original);
-        let id = super::deposit_receipt_in(&view, &query, &mut assessment, Some(previous))?;
+        let carried_open_tasks = assessment.unchecked_tasks(&original_tasks);
+        let id = super::deposit_receipt_in(
+            &view,
+            &query,
+            &mut assessment,
+            Some((previous, &carried_open_tasks)),
+        )?;
         let receipt = assessment.receipt;
-        let difference = |left: &BTreeSet<OpenTask>, right: &BTreeSet<OpenTask>| {
+        let difference = |left: &BTreeSet<OpenTask>, right: &BTreeSet<OpenTask>| -> BTreeSet<_> {
             let keys: BTreeSet<_> = right.iter().map(|task| &task.key).collect();
             left.iter()
                 .filter(|task| !keys.contains(&task.key))
                 .cloned()
                 .collect()
         };
-        let new_open_tasks = difference(&receipt.open_tasks, &original.open_tasks);
-        let cleared_open_tasks = difference(&original.open_tasks, &receipt.open_tasks);
+        let new_open_tasks = difference(&receipt.open_tasks, &original_tasks);
+        let cleared_open_tasks = difference(&original_tasks, &receipt.open_tasks)
+            .difference(&carried_open_tasks)
+            .cloned()
+            .collect();
         let result = Reassessment {
             assessment_scope: AssessmentScope::new(head, &query, Some(previous)),
             previous,
@@ -311,6 +355,7 @@ impl Archive {
             new_open_tasks,
             cleared_open_tasks,
             receipt,
+            carried_open_tasks,
         };
         tx.commit()?;
         Ok(result)
