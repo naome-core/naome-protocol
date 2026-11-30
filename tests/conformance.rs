@@ -1567,6 +1567,27 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
 }
 
 #[test]
+fn library_grades_current_receipts_with_the_adjudicated_key() -> Result<()> {
+    use naome_protocol::conformance::{Cases, SuiteKey, grade, run};
+    let dir = tempdir()?;
+    fixture::trial(dir.path())?;
+    let suite = dir.path().join("conformance");
+    let mut cases: Cases = serde_json::from_slice(&std::fs::read(suite.join("cases.json"))?)?;
+    let mut key: SuiteKey = serde_json::from_slice(&std::fs::read(suite.join("evidence.json"))?)?;
+    let case = "source/above";
+    cases.retain(|id, _| id == case);
+    key.retain(|id, _| id == case);
+    let mut reports = run(&suite, &cases)?;
+    let good = grade(&cases, &key, &reports)?;
+    assert_eq!((good.total, good.correct), (1, 1));
+    reports.get_mut(case).unwrap().head = Id::blob(b"another snapshot");
+    let bad = grade(&cases, &key, &reports)?;
+    assert_eq!(bad.correct, 0);
+    assert!(bad.evidence_failures.contains_key(case));
+    Ok(())
+}
+
+#[test]
 fn suite_library_exposes_the_receipt_and_its_query_context() -> Result<()> {
     use naome_protocol::conformance::{Case, run, save_json};
     let dir = tempdir()?;

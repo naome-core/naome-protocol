@@ -1,6 +1,6 @@
 use super::{
-    Assessment, OpenTask, Query, ReadInventory, Receipt, Standing, assess_with_inventory,
-    check_receipt_budget, receipt_document,
+    Assessment, OpenTask, OpenTaskKey, Query, ReadInventory, Receipt, Standing,
+    assess_with_inventory, check_receipt_budget, receipt_document,
 };
 use crate::{
     profile::{Document, Kind},
@@ -78,6 +78,55 @@ pub(crate) struct RebuiltReceipt {
     pub(crate) identity: Id,
 }
 
+impl Assessment {
+    /// Keep outstanding work from the predecessor when this assessment could not revisit it.
+    fn retain_unchecked_tasks(&mut self, previous: &Receipt) {
+        if previous.open_tasks.is_empty() {
+            return;
+        }
+        let mut accounted: BTreeSet<_> = self
+            .receipt
+            .open_tasks
+            .iter()
+            .map(|task| task.key.clone())
+            .collect();
+        for proof in &self.receipt.argument_evidence {
+            for review in &proof.reviews {
+                accounted.insert(OpenTaskKey::review_criterion(
+                    review.argument,
+                    review.profile,
+                    review.condition,
+                    &review.criterion,
+                ));
+            }
+        }
+        let complete = self.receipt.horizon_complete && self.receipt.frontier.is_empty();
+        for task in &previous.open_tasks {
+            let key = &task.key;
+            if accounted.contains(key) {
+                continue;
+            }
+            let checked = match key.code.as_str() {
+                // A warrant can skip a review alternative even after examining its argument.
+                "review-criterion" => false,
+                "notice-freshness" => key
+                    .authority
+                    .as_ref()
+                    .is_some_and(|id| self.fresh_authorities.contains(id)),
+                _ => {
+                    complete
+                        || key
+                            .argument
+                            .is_some_and(|id| self.checked_arguments.contains(&id))
+                }
+            };
+            if !checked {
+                self.receipt.open_tasks.insert(task.clone());
+            }
+        }
+    }
+}
+
 pub(crate) fn rebuild_receipt(
     store: &Archive,
     historical: &Snapshot,
@@ -91,11 +140,7 @@ pub(crate) fn rebuild_receipt(
         "receipt horizon differs from the pinned head"
     );
     recorded.field::<Receipt>("original_transcript")?;
-    let Assessment {
-        receipt,
-        mut read_budget,
-        ..
-    } = assess_with_inventory(store, historical, query, inventory)?;
+    let mut assessment = assess_with_inventory(store, historical, query, inventory)?;
     let predecessor = recorded
         .roles("reassessed-from")
         .next()
@@ -107,7 +152,13 @@ pub(crate) fn rebuild_receipt(
             prior.field::<Query>("original_query")?.target == query.target,
             "reassessment predecessor covers another target"
         );
+        assessment.retain_unchecked_tasks(&prior.field("original_transcript")?);
     }
+    let Assessment {
+        receipt,
+        mut read_budget,
+        ..
+    } = assessment;
     let view = InventoryReader::materialized(store, historical);
     let document = receipt_document(&view, pinned_head, query, &receipt, predecessor)?;
     let grant = view.access_for_derivative(&document, read_budget.bytes_mut(), None)?;
@@ -238,6 +289,7 @@ impl Archive {
         }
         query.current_at = current_at.or(query.current_at);
         let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
+        assessment.retain_unchecked_tasks(&original);
         let id = super::deposit_receipt_in(&view, &query, &mut assessment, Some(previous))?;
         let receipt = assessment.receipt;
         let difference = |left: &BTreeSet<OpenTask>, right: &BTreeSet<OpenTask>| {

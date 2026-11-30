@@ -247,8 +247,8 @@ impl ReviewCriteria {
                 Some(id) => format!("warrant criterion {profile_id}/{id}/{name}"),
                 None => format!("warrant criterion {profile_id}/{name}"),
             };
-            let key = super::OpenTaskKey::new("review-criterion", Some(argument_id), &[profile_id])
-                .criterion(condition, name);
+            let key =
+                super::OpenTaskKey::review_criterion(argument_id, profile_id, condition, name);
             let Some(&(review_id, review)) = case.reviews.get(name) else {
                 let message = format!("missing review for {name}");
                 out.open(key, &message);

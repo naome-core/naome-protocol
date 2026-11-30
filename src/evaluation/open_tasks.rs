@@ -22,6 +22,15 @@ pub struct OpenTaskKey {
 }
 
 impl OpenTaskKey {
+    pub(super) fn review_criterion(
+        argument: Id,
+        profile: Id,
+        condition: Option<Id>,
+        criterion: &str,
+    ) -> Self {
+        Self::new("review-criterion", Some(argument), &[profile]).criterion(condition, criterion)
+    }
+
     pub(crate) fn new(code: &str, argument: Option<Id>, inputs: &[Id]) -> Self {
         Self {
             code: code.to_owned(),

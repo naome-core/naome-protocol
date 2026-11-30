@@ -673,6 +673,47 @@ fn check_interpretations_after_exchange(
 }
 
 #[test]
+fn reassessment_keeps_an_unexamined_review_open_across_partial_snapshots() -> Result<()> {
+    let db = Archive::memory()?;
+    let ledger = db.blob(b"entry", Id::blob(PUBLIC))?;
+    let profile = profile(&db, "pro", json!({"dating":"Check the date"}))?;
+    let policy = policy(&db, &[profile], ledger)?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let arg = argument(&db, claim, profile, &[])?;
+    let mut q = query(claim, policy, &[arg])?;
+    q.budget = 32;
+    let head = db.snapshot_id("initial", Default::default())?;
+    let (mut previous, receipt) = db.assess_and_deposit(head, &q)?;
+    assert!(receipt.horizon_complete);
+    let task = receipt
+        .open_tasks
+        .iter()
+        .find(|task| task.key.code == "review-criterion")
+        .unwrap();
+    for i in 0..q.budget {
+        record(&db, Kind::Occurrence, json!({"number":i}), vec![])?;
+    }
+    for _ in 0..2 {
+        let larger = db.snapshot_id("expanded", Default::default())?;
+        let next = db.reassess(larger, previous, &[], None)?;
+        assert!(!next.receipt.horizon_complete);
+        assert!(next.receipt.unscanned_records_from.is_some());
+        assert!(next.receipt.argument_evidence.is_empty());
+        assert!(next.receipt.open_tasks.contains(task));
+        assert!(!next.cleared_open_tasks.contains(task));
+        assert!(!next.new_open_tasks.contains(task));
+        assert!(db.replay_local_assessment(next.id)?.matches);
+        previous = next.id;
+    }
+    Ok(())
+}
+
+#[test]
 fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_receipts()
 -> Result<()> {
     let root = tempfile::tempdir()?;

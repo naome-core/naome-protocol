@@ -72,9 +72,30 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
         fixture::sign(&archive, witness, "notice-horizon", "horizon", 5)?;
         Ok(())
     };
+    let empty = archive.snapshot_id("neither issuer", Default::default())?;
+    let (both_missing, receipt) = archive.assess_and_deposit(empty, &query)?;
+    let missing: std::collections::BTreeSet<_> = receipt
+        .open_tasks
+        .iter()
+        .filter_map(|task| task.key.authority.as_deref())
+        .collect();
+    assert_eq!(missing, ["West", "East"].into());
     attest_inventory("East", 99)?;
     let first = archive.snapshot_id("first", Default::default())?;
-    let (previous, _) = archive.assess_and_deposit(first, &query)?;
+    let initial = archive.reassess(first, both_missing, &[], None)?;
+    assert!(initial.new_open_tasks.is_empty());
+    assert_eq!(initial.cleared_open_tasks.len(), 1);
+    assert_eq!(
+        initial
+            .cleared_open_tasks
+            .first()
+            .unwrap()
+            .key
+            .authority
+            .as_deref(),
+        Some("East")
+    );
+    let previous = initial.id;
     attest_inventory("West", 199)?;
     let later = archive.snapshot_id("later", [first].into())?;
     let update = archive.reassess(later, previous, &[], Some(200))?;

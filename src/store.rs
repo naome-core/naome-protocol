@@ -62,6 +62,7 @@ pub struct Page {
 pub enum ArchiveError {
     UnsupportedArchiveSchema,
     UnknownSnapshot,
+    StagingLimitExceeded,
 }
 
 impl std::fmt::Display for ArchiveError {
@@ -69,6 +70,7 @@ impl std::fmt::Display for ArchiveError {
         formatter.write_str(match self {
             Self::UnsupportedArchiveSchema => "unsupported archive schema",
             Self::UnknownSnapshot => "unknown snapshot",
+            Self::StagingLimitExceeded => "archive staging limit exceeded",
         })
     }
 }

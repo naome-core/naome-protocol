@@ -51,7 +51,10 @@ pub(super) fn account(
         )?;
     }
     if !complete || requested_limit.is_some() {
-        ensure!(usage(db)? <= limit(db)?, "archive staging limit exceeded");
+        ensure!(
+            usage(db)? <= limit(db)?,
+            crate::store::ArchiveError::StagingLimitExceeded
+        );
     }
     Ok(())
 }

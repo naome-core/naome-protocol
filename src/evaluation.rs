@@ -657,6 +657,8 @@ pub(crate) struct Assessment {
     pub(crate) receipt: Receipt,
     pub(crate) withdrawals: WithdrawalChecks,
     read_budget: InventoryReadBudget,
+    checked_arguments: BTreeSet<Id>,
+    fresh_authorities: BTreeSet<String>,
 }
 
 pub(crate) fn assess_with_inventory(
@@ -683,6 +685,8 @@ fn assess_in(
         receipt: Receipt::default(),
         withdrawals: WithdrawalChecks::default(),
         read_budget: InventoryReadBudget::new(q.byte_limit),
+        checked_arguments: BTreeSet::new(),
+        fresh_authorities: BTreeSet::new(),
     };
     let out = &mut assessment.receipt;
     let withdrawals = &mut assessment.withdrawals;
@@ -797,10 +801,6 @@ fn assess_in(
                 continue;
             }
             let result = (|| -> Result<Vec<Standing>> {
-                ensure!(
-                    premises.frontier.is_empty(),
-                    "argument has missing or restricted inputs"
-                );
                 let a = argument?;
                 ensure!(
                     a.subject == c.subject && a.scope == c.scope && a.one("claim")? == q.target,
@@ -888,6 +888,9 @@ fn assess_in(
                 proof.require_source()?;
                 Ok(results)
             })();
+            if result.is_ok() {
+                assessment.checked_arguments.insert(arg);
+            }
             match result {
                 Ok(results) if !score => {
                     proof.record_alternatives(&results);
@@ -937,6 +940,7 @@ fn assess_in(
             let max_age: u64 = view.policy.field("max_age")?;
             let sources: Vec<String> = view.policy.field("required_sources")?;
             ensure!(!sources.is_empty(), "no current authority named");
+            let mut all_fresh = true;
             for source in sources {
                 let mut fresh = false;
                 for (&id, d) in &view.inventory.documents {
@@ -965,7 +969,10 @@ fn assess_in(
                         break;
                     }
                 }
-                if !fresh {
+                if fresh {
+                    assessment.fresh_authorities.insert(source);
+                } else {
+                    all_fresh = false;
                     let reason =
                         format!("required notice authority unavailable or stale: {source}");
                     let inputs = [q.target, q.policy];
@@ -977,8 +984,10 @@ fn assess_in(
                         },
                         &reason,
                     );
-                    return Ok(());
                 }
+            }
+            if !all_fresh {
+                return Ok(());
             }
         }
         out.horizon_complete = true;

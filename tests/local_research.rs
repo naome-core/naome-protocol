@@ -1768,7 +1768,9 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
     assert_eq!(status(&a)?["staging"]["charged_bytes"], charge);
     let over = import(&b, "second-start", None)?;
     assert!(!over.status.success());
-    assert!(String::from_utf8_lossy(&over.stderr).contains("archive staging limit exceeded"));
+    let diagnostic: Value = serde_json::from_slice(&over.stderr)?;
+    assert_eq!(diagnostic["code"], "staging_limit_exceeded");
+    assert_eq!(status(&a)?["staging"]["charged_bytes"], charge);
     assert_eq!(status(&b)?.get("checkpoint"), Some(&Value::Null));
     assert!(
         import(&b, "second-start", Some("1000000"))?

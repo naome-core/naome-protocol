@@ -175,8 +175,9 @@ impl ExpectedArgument {
     }
 }
 
+/// The adjudicated expectations for one case in a suite key.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct ExpectedEvidence {
+pub struct ExpectedEvidence {
     verdict: String,
     pub(crate) head: Id,
     pub(crate) checks: Vec<RequiredCheck>,
@@ -344,7 +345,8 @@ impl ExpectedEvidence {
         None
     }
 }
-pub(crate) type SuiteKey = BTreeMap<String, ExpectedEvidence>;
+/// Per-case expectations deserialized from the suite's adjudicated evidence key.
+pub type SuiteKey = BTreeMap<String, ExpectedEvidence>;
 
 #[derive(Serialize, Deserialize)]
 pub struct CaseReceipt {
@@ -583,7 +585,8 @@ pub struct FamilyScore {
     pub correct: usize,
 }
 
-pub(crate) fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Result<Grade> {
+/// Grade current-format receipts against the caller's case catalogue and trusted evidence key.
+pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Result<Grade> {
     ensure!(
         !cases.is_empty() && cases.keys().eq(evidence.keys()) && cases.keys().eq(submitted.keys()),
         "case inventory mismatch"
