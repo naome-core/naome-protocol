@@ -97,8 +97,8 @@
 {\large\tagtext{P}{Recording research evidence and reassessing claims when assumptions change}\par}
 \tagpdfparaOn
 {\sffamily NAOME\par}
-{\small Reference implementation: \href{https://github.com/naome-core/naome-protocol/releases/tag/v0.1.10}{\texttt{nao} v0.1.10}.
-\href{https://github.com/naome-core/naome-protocol/tree/v0.1.10/spec/kits}{Encoding and scientific profiles}.\par}
+{\small Reference implementation: \href{https://github.com/naome-core/naome-protocol/releases/tag/v0.1.11}{\texttt{nao} v0.1.11}.
+\href{https://github.com/naome-core/naome-protocol/tree/v0.1.11/spec/kits}{Encoding and scientific profiles}.\par}
 
 \topic{Abstract}
 When a laboratory withdraws a calibration, which conclusions should another laboratory revise? The NAOME Research Evidence Protocol records the particular evidence, assumptions and inference rules used in a judgement. A recipient can reassess a claim under its own policy and record which premises survived. The same record structure can carry measurements, proofs and interpretations while preserving their different standards of justification.
@@ -280,7 +280,7 @@ Row offsets start at zero. A correction to one column of row~7 overlaps this use
 
 The names \texttt{table-rows} and \texttt{instrument-time} resolve directly to the distributed definitions without a separate edge. When a selector instead names a definition by payload identifier, its citing record must link that identifier by a \texttt{selector-profile} edge and the definition must be readable. A record can use different profiles on different edges. Disclose those edges with the selected source. Unavailable or incompatible definitions and unknown comparison rules leave the result open. A discipline can exchange its selectors before recipients implement the rule.
 
-The built-in \href{https://github.com/naome-core/naome-protocol/blob/v0.1.10/spec/kits/table-rows.txt}{table} and \href{https://github.com/naome-core/naome-protocol/blob/v0.1.10/spec/kits/instrument-time.txt}{instrument-time} selectors use half-open intervals $[a,b)$. Instrument selectors on different clocks are incomparable. On a common clock, disjoint intervals or different modes exclude overlap. The calibration withdrawal in Section~\ref{sec:guarantee} uses a closed interval $[a,b]$. At tick $b$ its time criterion still holds, while the selector has ended. Revised definition bytes have a new identifier.
+The built-in \href{https://github.com/naome-core/naome-protocol/blob/v0.1.11/spec/kits/table-rows.txt}{table} and \href{https://github.com/naome-core/naome-protocol/blob/v0.1.11/spec/kits/instrument-time.txt}{instrument-time} selectors use half-open intervals $[a,b)$. Instrument selectors on different clocks are incomparable. On a common clock, disjoint intervals or different modes exclude overlap. The calibration withdrawal in Section~\ref{sec:guarantee} uses a closed interval $[a,b]$. At tick $b$ its time criterion still holds, while the selector has ended. Revised definition bytes have a new identifier.
 
 \papersubsection{Retrieval, disclosure and reuse}\label{sec:archive}
 A successor can retrieve supporting and contrary evidence for a new investigation. Each query identifies the archives searched, snapshots reached and known coverage gaps. Report missing dependencies as far as permissions allow. The operations use typed provenance and discovery conventions from PROV and FAIR. \src{2,3}
@@ -601,12 +601,12 @@ For a proposed custody trial, hold the question and update fixed across archive 
 Archives exchange the bytes of each disclosed record or payload. Citations, notices and signatures can therefore name the same object across different database layouts. A scientific interpretation also requires the relevant profile.
 
 \topic{Records and payloads}
-A record is one definite-length CBOR array containing, in order, kind, profile reference, body, ordered input edges, access reference and critical extensions. The grammar permits unsigned integers, byte strings, UTF-8 strings and arrays. Each uses its shortest header. A reference contains suite~1, class~0 (record) or~1 (payload), and a 32-byte digest, in that order. The \href{https://github.com/naome-core/naome-protocol/blob/v0.1.10/spec/kits/A.json}{bootstrap kit} starts with \texttt{REP-kit} and \texttt{A} and gives the grammar and test vectors. \src{39}
+A record is one definite-length CBOR array containing, in order, kind, profile reference, body, ordered input edges, access reference and critical extensions. The grammar permits unsigned integers, byte strings, UTF-8 strings and arrays. Each uses its shortest header. A reference contains suite~1, class~0 (record) or~1 (payload), and a 32-byte digest, in that order. The \href{https://github.com/naome-core/naome-protocol/blob/v0.1.11/spec/kits/A.json}{bootstrap kit} starts with \texttt{REP-kit} and \texttt{A} and gives the grammar and test vectors. \src{39}
 
 The digest is SHA-256 of the ASCII domain, one zero octet and the content. The domains are \texttt{REP-record} for canonical record bytes and \texttt{REP-blob} for the original payload bytes. Thus a photograph retains its original encoding. A new review receives its own identifier and may cite the same photograph. \src{40}
 
 \topic{Research body}
-The \href{https://github.com/naome-core/naome-protocol/blob/v0.1.10/spec/kits/research-profile.txt}{research profile} stores a CBOR byte string containing the compact UTF-8 JSON array \texttt{[subject,scope,fields]}, with no byte-order mark, inter-token whitespace or final newline. The subject and scope are nonempty strings. The fields form an object. In each object sort unique decoded keys by UTF-8 bytes. Preserve array order. A typed JSON view includes an explicit \texttt{profile} if automatic encoding would otherwise select the paired-measurement grammar and change the identifier.
+The \href{https://github.com/naome-core/naome-protocol/blob/v0.1.11/spec/kits/research-profile.txt}{research profile} stores a CBOR byte string containing the compact UTF-8 JSON array \texttt{[subject,scope,fields]}, with no byte-order mark, inter-token whitespace or final newline. The subject and scope are nonempty strings. The fields form an object. In each object sort unique decoded keys by UTF-8 bytes. Preserve array order. A typed JSON view includes an explicit \texttt{profile} if automatic encoding would otherwise select the paired-measurement grammar and change the identifier.
 
 Quote strings with ASCII double quotes. Escape a quote as \verb|\"| and a backslash as \verb|\\|. Use \verb|\b|, \verb|\t|, \verb|\n|, \verb|\f| and \verb|\r| for backspace, tab, line feed, form feed and carriage return. Encode the remaining U+0000--U+001F controls as \verb|\u00hh| with lowercase hex digits. Emit all other Unicode scalar values, including slash, directly in UTF-8. Preserve their code-point sequence.
 
