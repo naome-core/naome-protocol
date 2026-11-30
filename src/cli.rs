@@ -909,7 +909,8 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             })
         }
         ArchiveCommand::ImportCancel { head } => {
-            let cancelled = db_path.try_exists()? && open()?.cancel_exchange_import(head)?;
+            let cancelled = db_path.try_exists()?
+                && Archive::open_existing(&db_path)?.cancel_exchange_import(head)?;
             print(json!({"head": head, "cancelled": cancelled}))
         }
         ArchiveCommand::Import {

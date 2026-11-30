@@ -197,7 +197,7 @@ impl Archive {
         drop(spent);
         before_dispatch(self)?;
         tx.execute(
-            "INSERT INTO attempts VALUES(?,?,'execution-unknown',NULL)",
+            "INSERT INTO attempts(id,request,state) VALUES(?,?,'execution-unknown')",
             params![r.attempt, bytes],
         )?;
         tx.commit()?;

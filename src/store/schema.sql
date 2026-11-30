@@ -9,7 +9,7 @@ CREATE TABLE reservation_ledger(singleton INTEGER PRIMARY KEY CHECK(singleton=1)
 INSERT INTO reservation_ledger VALUES(1,lower(hex(randomblob(32))));
 CREATE TABLE limits(resource TEXT PRIMARY KEY, capacity INTEGER NOT NULL CHECK(capacity>=0));
 CREATE TABLE revocations(authority TEXT PRIMARY KEY);
-CREATE TABLE attempts(id TEXT PRIMARY KEY, request BLOB NOT NULL, state TEXT NOT NULL, witness TEXT);
+CREATE TABLE attempts(id TEXT PRIMARY KEY, request BLOB NOT NULL, state TEXT NOT NULL, witness TEXT, closure TEXT);
 
 CREATE TABLE custody_pages(id TEXT PRIMARY KEY NOT NULL, data BLOB NOT NULL);
 CREATE TABLE custody_heads(id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;

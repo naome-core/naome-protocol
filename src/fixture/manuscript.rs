@@ -261,35 +261,6 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
             ("s0", &edition.original, before),
             ("s1", &edition.corrected, after),
         ] {
-            let reading_evidence = || -> Result<Vec<_>> {
-                let mut checks = Vec::new();
-                for &id in &edition.query.arguments {
-                    let arg = db.read(horizon, id, "read")?;
-                    let profile = arg.one("warrant-profile")?;
-                    let review = arg.one("review")?;
-                    if suffix == "s1"
-                        && db
-                            .read(horizon, profile, "read")?
-                            .field::<String>("polarity")?
-                            == "con"
-                    {
-                        checks.push(RequiredCheck::new(
-                            id,
-                            "scoped notice",
-                            Status::Pass,
-                            vec![edition.erratum],
-                        ));
-                    } else {
-                        checks.push(RequiredCheck::new(
-                            id,
-                            format!("warrant criterion {profile}/reading"),
-                            Status::Pass,
-                            vec![review],
-                        ));
-                    }
-                }
-                Ok(checks)
-            };
             let objection = *edition
                 .query
                 .arguments
@@ -306,32 +277,50 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 _ => {}
             }
             let reading = |name, query| -> Result<_> {
+                let mut checks = Vec::new();
+                let mut arguments = Vec::new();
+                for &id in &edition.query.arguments {
+                    let arg = db.read(horizon, id, "read")?;
+                    let review = arg.one("review")?;
+                    let (standing, sources) = if id == objection && suffix == "s1" {
+                        checks.push(RequiredCheck::new(
+                            id,
+                            "scoped notice",
+                            Status::Pass,
+                            vec![edition.erratum],
+                        ));
+                        (Standing::Unresolved, Vec::new())
+                    } else {
+                        let profile = arg.one("warrant-profile")?;
+                        checks.push(RequiredCheck::new(
+                            id,
+                            format!("warrant criterion {profile}/reading"),
+                            Status::Pass,
+                            vec![review],
+                        ));
+                        let sources = db
+                            .read(horizon, review, "read")?
+                            .roles("source-input")
+                            .collect();
+                        let standing = if id == objection {
+                            Standing::Refuted
+                        } else {
+                            Standing::Supported
+                        };
+                        (standing, sources)
+                    };
+                    arguments.push(
+                        ExpectedArgument::new(id, METHOD, WarrantBasis::Reviewed, Some(standing))
+                            .with_required_sources(review, sources),
+                    );
+                }
                 Ok(AdjudicatedCase {
                     name,
                     query,
                     verdict: want,
-                    checks: reading_evidence()?,
+                    checks,
                     tasks: tasks.clone(),
-                    arguments: edition
-                        .query
-                        .arguments
-                        .iter()
-                        .map(|&id| {
-                            let standing = if id != objection {
-                                Standing::Supported
-                            } else if suffix == "s1" {
-                                Standing::Unresolved
-                            } else {
-                                Standing::Refuted
-                            };
-                            ExpectedArgument::new(
-                                id,
-                                METHOD,
-                                WarrantBasis::Reviewed,
-                                Some(standing),
-                            )
-                        })
-                        .collect(),
+                    arguments,
                 })
             };
             let mut entries = vec![reading("reading", &edition.query)?];

@@ -126,8 +126,13 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 query: &reported,
                 verdict: "supported",
                 checks: vec![
-                    RequiredCheck::new(count_arg, "sample-description", Status::Pass, forms)
-                        .with_branches(vec![json!({"unique_reported_units":15})]),
+                    RequiredCheck::new(
+                        count_arg,
+                        "sample-description",
+                        Status::Pass,
+                        forms.clone(),
+                    )
+                    .with_branches(vec![json!({"unique_reported_units":15})]),
                 ],
                 tasks: vec![],
                 arguments: vec![ExpectedArgument::new(
@@ -143,12 +148,15 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 verdict: "supported",
                 checks: reviewed(answered.arguments[0], answered_review, Status::Pass),
                 tasks: vec![],
-                arguments: vec![ExpectedArgument::new(
-                    answered.arguments[0],
-                    "reviewed-warrant",
-                    WarrantBasis::Reviewed,
-                    Some(Standing::Supported),
-                )],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        answered.arguments[0],
+                        "reviewed-warrant",
+                        WarrantBasis::Reviewed,
+                        Some(Standing::Supported),
+                    )
+                    .with_required_sources(answered_review, forms.iter().copied()),
+                ],
             },
             AdjudicatedCase {
                 name: "majority-all-eligible",
@@ -160,12 +168,15 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                         .criterion(None, "majority"),
                     OpenTaskKey::new("establish-warrant", None, &[]),
                 ],
-                arguments: vec![ExpectedArgument::new(
-                    roster.arguments[0],
-                    "reviewed-warrant",
-                    WarrantBasis::Reviewed,
-                    Some(Standing::Unresolved),
-                )],
+                arguments: vec![
+                    ExpectedArgument::new(
+                        roster.arguments[0],
+                        "reviewed-warrant",
+                        WarrantBasis::Reviewed,
+                        Some(Standing::Unresolved),
+                    )
+                    .with_required_sources(roster_review, forms),
+                ],
             },
         ],
         (cases, key),

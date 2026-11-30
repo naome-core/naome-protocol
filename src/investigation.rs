@@ -5,6 +5,7 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
+use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{cmp::Ordering, collections::BTreeSet};
@@ -212,7 +213,10 @@ impl Archive {
             let occurrence = witness.map(|x| x.parse()).transpose()?;
             let closure = match (state.as_str(), occurrence) {
                 ("observed", Some(id)) => {
-                    Some(self.close_payload_check(r, &decision, plan_id, id)?)
+                    let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+                    let closure = self.close_payload_check(&tx, r, &decision, plan_id, id)?;
+                    tx.commit()?;
+                    Some(closure)
                 }
                 _ => None,
             };
@@ -252,7 +256,7 @@ impl Archive {
         let head = self.snapshot("local-executor", [s.id()?].into())?;
         let trusted = [hex::encode(witness.verifying_key().to_bytes())].into();
         self.reconcile_attempt(&head, &r.attempt, id, signature, &trusted)?;
-        let closure = self.close_payload_check(r, &decision, plan_id, id)?;
+        let closure = self.close_payload_check(&tx, r, &decision, plan_id, id)?;
         tx.commit()?;
         Ok(Execution {
             state: "observed".into(),
@@ -262,11 +266,20 @@ impl Archive {
     }
     fn close_payload_check(
         &self,
+        tx: &Transaction<'_>,
         r: &Request,
         decision: &Document,
         plan: Id,
         id: Id,
     ) -> Result<Id> {
+        let saved: Option<String> = tx.query_row(
+            "SELECT closure FROM attempts WHERE id=? AND witness=?",
+            params![r.attempt, id.to_string()],
+            |row| row.get(0),
+        )?;
+        if let Some(closure) = saved {
+            return closure.parse();
+        }
         let head = self.snapshot("local-readback", BTreeSet::new())?;
         let readback = self.read(&head, id, "read")?;
         ensure!(readback.scope == decision.scope, "wrong readback scope");
@@ -275,7 +288,7 @@ impl Archive {
         } else {
             "inconclusive"
         };
-        InventoryReader::materialized(self, &head).deposit_derived(
+        let closure = InventoryReader::materialized(self, &head).deposit_derived(
             &Document::new(
                 Kind::Closure,
                 &r.subject,
@@ -296,7 +309,12 @@ impl Archive {
             )?,
             &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
             None,
-        )
+        )?;
+        tx.execute(
+            "UPDATE attempts SET closure=? WHERE id=?",
+            params![closure.to_string(), r.attempt],
+        )?;
+        Ok(closure)
     }
 }
 

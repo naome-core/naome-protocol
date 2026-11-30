@@ -1624,6 +1624,57 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
 }
 
 #[test]
+fn grade_requires_the_adjudicated_sources_of_each_argument() -> Result<()> {
+    use std::process::Command;
+    let dir = tempdir()?;
+    fixture::trial(dir.path())?;
+    let cases = dir.path().join("conformance");
+    let submission = dir.path().join("submission.json");
+    let nao = env!("CARGO_BIN_EXE_nao");
+    let run = Command::new(nao).arg("suite").arg(&cases).output()?;
+    assert!(run.status.success());
+    let mut reports: Value = serde_json::from_slice(&run.stdout)?;
+    let missing = "manuscript-s0/reading";
+    let misattributed = "manuscript-s0/reversed-reviews";
+    let waived = "household-survey/majority-completed-ballots";
+    reports[missing]["receipt"]["argument_evidence"][0]["sources"] = json!([]);
+    let args = &mut reports[misattributed]["receipt"]["argument_evidence"];
+    args[0]["sources"] = args[1]["sources"].clone();
+    reports[waived]["receipt"]["argument_evidence"][0]["source_required"] = json!(false);
+    std::fs::write(&submission, serde_json::to_vec(&reports)?)?;
+    let grade = || {
+        Command::new(nao)
+            .arg("grade")
+            .arg(&cases)
+            .arg(&submission)
+            .output()
+    };
+    let rejected = grade()?;
+    assert!(!rejected.status.success());
+    let score: Value = serde_json::from_slice(&rejected.stdout)?;
+    assert_eq!(score["differences"], json!({}));
+    let failures = score["evidence_failures"].as_object().unwrap();
+    assert_eq!(failures.len(), 3);
+    for case in [missing, misattributed, waived] {
+        assert!(
+            failures[case].as_str().unwrap().contains("source"),
+            "{case}"
+        );
+    }
+    let key_path = cases.join("evidence.json");
+    let mut old_key: Value = serde_json::from_slice(&std::fs::read(&key_path)?)?;
+    old_key[missing]["arguments"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("required_sources");
+    std::fs::write(key_path, serde_json::to_vec(&old_key)?)?;
+    let refused = grade()?;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("required_sources"));
+    Ok(())
+}
+
+#[test]
 fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()> {
     use std::process::Command;
     let dir = tempdir()?;

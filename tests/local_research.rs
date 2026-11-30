@@ -2,7 +2,7 @@
 
 use anyhow::{Result, ensure};
 use naome_protocol::{
-    evaluation::{assess, default_byte_limit, deposit_receipt},
+    evaluation::{QuestionCoverageReason, ReadStatus, assess, default_byte_limit, deposit_receipt},
     fixture,
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
@@ -575,6 +575,37 @@ fn question_distinguishes_unexamined_file_chunks_from_readable_chunks() -> Resul
         );
         assert_eq!(view["unavailable_inputs"], json!([]));
     }
+    Ok(())
+}
+
+#[test]
+fn question_reports_a_known_missing_chunk_after_the_dependency_budget_is_spent() -> Result<()> {
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let first = archive.capture(&b"AM"[..], "text/plain", 1, public)?;
+    let second = archive.capture(&b"BM"[..], "text/plain", 1, public)?;
+    let question = fixture::put(
+        &archive,
+        Kind::Question,
+        "samples",
+        "capture",
+        json!({}),
+        vec![link("evidence", first), link("evidence", second)],
+    )?;
+    let head = archive.snapshot("samples", Default::default())?;
+    let missing = Id::blob(b"M");
+    archive.withdraw(missing)?;
+    // Two descriptors and the two chunks of whichever descriptor sorts first fill the budget.
+    let view = archive.question_view(&head, question, 4)?;
+    assert_eq!(view.unavailable_inputs, [missing].into());
+    for descriptor in [first, second] {
+        let file = view.records.iter().find(|r| r.id == descriptor).unwrap();
+        assert_eq!(file.chunk_availability, Some(ReadStatus::Unavailable));
+    }
+    assert!(
+        view.coverage_reasons
+            .contains(&QuestionCoverageReason::DependencyBudget)
+    );
     Ok(())
 }
 
@@ -1802,6 +1833,24 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
 }
 
 #[test]
+fn import_cancel_preserves_a_missing_path_and_rejects_an_empty_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("archive.sqlite");
+    let head = Id::blob(b"import head").to_string();
+    let args = ["import-cancel", &head];
+    assert_eq!(run(&path, root, &args)?["cancelled"], false);
+    assert!(!path.exists());
+    fs::File::create_new(&path)?;
+    let rejected = invoke(&path, root, &args)?;
+    assert!(!rejected.status.success());
+    let diagnostic: Value = serde_json::from_slice(&rejected.stderr)?;
+    assert_eq!(diagnostic["code"], "unsupported_archive_schema");
+    assert!(fs::read(&path)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn search_failures_have_the_same_codes_on_stderr_and_in_session_responses() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
@@ -1875,6 +1924,7 @@ fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> R
 
     for change in [
         "ALTER TABLE archive_exchange_usage ADD COLUMN obsolete TEXT",
+        "ALTER TABLE attempts DROP COLUMN closure",
         "DROP TRIGGER archive_catalog_append",
         "DROP TABLE reservation_ledger",
         "DROP VIEW available_releases; CREATE VIEW available_releases AS SELECT head FROM releases",

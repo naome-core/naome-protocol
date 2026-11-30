@@ -1,6 +1,6 @@
 use crate::{
     evaluation::{
-        OpenTaskKey, Query, ReadInventory, Receipt, Standing, Status, WarrantBasis,
+        OpenTaskKey, Query, ReadInventory, Receipt, SourceUse, Standing, Status, WarrantBasis,
         assess_with_inventory, check_receipt_budget,
     },
     store::{Archive, Bundle, Snapshot},
@@ -133,6 +133,9 @@ pub(crate) struct ExpectedArgument {
     result: Option<Standing>,
     #[serde(default)]
     conditional_result: Option<Standing>,
+    /// Null for optional citations. A withdrawn argument can require sources yet contribute none.
+    #[serde(deserialize_with = "Option::deserialize")]
+    required_sources: Option<BTreeSet<SourceUse>>,
 }
 
 impl ExpectedArgument {
@@ -143,7 +146,22 @@ impl ExpectedArgument {
             basis,
             result,
             conditional_result: None,
+            required_sources: None,
         }
+    }
+
+    pub(crate) fn with_required_sources(
+        mut self,
+        record: Id,
+        sources: impl IntoIterator<Item = Id>,
+    ) -> Self {
+        self.required_sources = Some(
+            sources
+                .into_iter()
+                .map(|source| SourceUse { record, source })
+                .collect(),
+        );
+        self
     }
 }
 
@@ -242,16 +260,26 @@ impl ExpectedEvidence {
 
     fn argument_failure(&self, receipt: &Receipt) -> Option<String> {
         for expected in &self.arguments {
-            let matches = receipt.argument_evidence.iter().any(|arg| {
+            let Some(arg) = receipt.argument_evidence.iter().find(|arg| {
                 arg.argument == expected.id
                     && arg.method.as_deref() == Some(&expected.method)
                     && arg.basis == Some(expected.basis)
                     && arg.result == expected.result
                     && arg.conditional_result == expected.conditional_result
-            });
-            if !matches {
+            }) else {
                 return Some(format!(
                     "wrong method, basis or standing for argument {}",
+                    expected.id
+                ));
+            };
+            if arg.source_required != expected.required_sources.is_some()
+                || expected.required_sources.as_ref().is_some_and(|sources| {
+                    arg.sources != *sources
+                        || (!sources.is_empty() && !arg.uncited_required_tests.is_empty())
+                })
+            {
+                return Some(format!(
+                    "wrong source evidence for argument {}",
                     expected.id
                 ));
             }

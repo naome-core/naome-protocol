@@ -365,6 +365,43 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
 }
 
 #[test]
+fn observed_retry_keeps_the_original_closure_after_source_withdrawal() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("research.sqlite");
+    let mut archive = Archive::open(&path)?;
+    let descriptor = archive.capture(&b"data"[..], "text/plain", 4, Id::blob(PUBLIC))?;
+    let request = payload_check_request(&archive, descriptor, "observed")?;
+    let key = fixture::fixture_key(8);
+    let keys = [hex::encode(key.verifying_key().to_bytes())].into();
+    archive.resource("bytes", 8)?;
+    let head = archive.snapshot("before", Default::default())?;
+    let original = archive.execute_payload_check(&head, &request, &keys, &key, 50)?;
+    let closure = original.closure.unwrap();
+    archive.withdraw(Id::blob(b"data"))?;
+    drop(archive);
+
+    let mut reopened = Archive::open(&path)?;
+    let before_retry = reopened.snapshot("withdrawn", Default::default())?;
+    let retry = reopened.execute_payload_check(&head, &request, &keys, &key, 51)?;
+    assert_eq!(retry.state, "observed");
+    assert_eq!(retry.occurrence, original.occurrence);
+    assert_eq!(retry.closure, Some(closure));
+    assert_eq!(
+        reopened
+            .read(&before_retry, closure, "read")?
+            .field::<String>("result")?,
+        "success"
+    );
+    assert_eq!(
+        reopened
+            .snapshot("after retry", Default::default())?
+            .objects,
+        before_retry.objects
+    );
+    Ok(())
+}
+
+#[test]
 fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("research.sqlite");

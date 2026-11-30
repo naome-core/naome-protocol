@@ -380,7 +380,8 @@ impl QuestionWalk<'_> {
         let mut status = ReadStatus::Readable;
         for target in targets {
             if !self.consider_dependency(target) {
-                return status.max(ReadStatus::Unexamined);
+                status = status.max(ReadStatus::Unexamined);
+                continue;
             }
             let state = if target.is_record() {
                 ReadStatus::Unavailable
