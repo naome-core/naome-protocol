@@ -24,6 +24,21 @@ fn invoke(archive: &Path, cwd: &Path, args: &[&str]) -> Result<Output> {
         .output()?)
 }
 
+fn invoke_stdin(archive: &Path, cwd: &Path, args: &[&str], data: &[u8]) -> Result<Output> {
+    use std::{io::Write, process::Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nao"))
+        .current_dir(cwd)
+        .env("NAO_ARCHIVE", archive)
+        .env_remove("NAOME_SEARCH_MODEL")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(data)?;
+    Ok(child.wait_with_output()?)
+}
+
 fn run(archive: &Path, cwd: &Path, args: &[&str]) -> Result<Value> {
     let output = invoke(archive, cwd, args)?;
     ensure!(
@@ -246,6 +261,7 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
                 &["import", "part-0.json", "--expected-head", &head],
             )?;
             assert_eq!(resumed["continuation"], received["continuation"]);
+            assert_eq!(resumed["checkpoint"], received["checkpoint"]);
         }
         supplied += received["packets"].as_u64().unwrap();
         let before = fs::read(&receiver)?;
@@ -254,6 +270,8 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
         assert_eq!(status["head"], head);
         assert!(status.get("sessions").is_none());
         let checkpoint = &status["checkpoint"];
+        assert_eq!(received.get("checkpoint"), Some(checkpoint));
+        assert!(sent.get("checkpoint").is_none());
 
         assert_eq!(checkpoint["examined"], supplied);
         assert_eq!(checkpoint["supplied"], supplied);
@@ -379,6 +397,7 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     let overview = run(&archive, root, &question_args)?;
     assert_eq!(overview["head"], head);
     assert_eq!(overview["limited_coverage"], false);
+    assert_eq!(overview["coverage_reasons"], json!([]));
     let records = overview["records"].as_array().unwrap();
     let record = |id: &Value| records.iter().find(|record| &record["id"] == id);
     assert_eq!(
@@ -403,6 +422,12 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     )?;
     assert_eq!(limited["limited_coverage"], true);
     assert!(limited["unscanned_records_from"].is_null());
+    assert!(
+        limited["coverage_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("candidate_budget"))
+    );
 
     let store = Archive::open(&archive)?;
     for index in 0..128 {
@@ -485,6 +510,12 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     assert_eq!(descriptor["chunk_availability"], "unavailable");
     assert_eq!(withdrawn["limited_coverage"], true);
     assert!(
+        withdrawn["coverage_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unavailable_input"))
+    );
+    assert!(
         withdrawn["unavailable_inputs"]
             .as_array()
             .unwrap()
@@ -534,6 +565,14 @@ fn question_distinguishes_unexamined_file_chunks_from_readable_chunks() -> Resul
             .unwrap();
         assert_eq!(record["chunk_availability"], availability);
         assert_eq!(view["limited_coverage"], limited);
+        assert_eq!(
+            view["coverage_reasons"],
+            if limited {
+                json!(["dependency_budget"])
+            } else {
+                json!([])
+            }
+        );
         assert_eq!(view["unavailable_inputs"], json!([]));
     }
     Ok(())
@@ -1024,7 +1063,14 @@ fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     query.required_notices.pop();
     fs::write(root.join("query.json"), serde_json::to_vec(&query)?)?;
     let receipt = run(&path, root, &["assess", &head, "query.json"])?;
-    assert_eq!(run(&path, root, &["assess", &head, "query.json"])?, receipt);
+    let piped = invoke_stdin(
+        &path,
+        root,
+        &["assess", &head, "-"],
+        &serde_json::to_vec(&query)?,
+    )?;
+    assert!(piped.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&piped.stdout)?, receipt);
     assert_eq!(
         run(
             &path,
@@ -1553,11 +1599,24 @@ fn put_rejects_duplicate_keys_before_deposit_including_inside_arrays() -> Result
         write(fields)?;
         let output = invoke(&db, root, &["put", "doc.json"])?;
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("duplicate key \"threshold\""));
+        let piped = invoke_stdin(&db, root, &["put", "-"], &fs::read(root.join("doc.json"))?)?;
+        assert!(!piped.status.success());
+        let report: Value = serde_json::from_slice(&piped.stderr)?;
+        assert_eq!(piped.stderr, output.stderr);
+        assert_eq!(report["code"], "invalid_json");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains("duplicate key \"threshold\"")
+        );
         assert!(!db.exists());
     }
     write(r#"{"é":[{"threshold":1},{"threshold":2}],"e\u0301":null}"#)?;
     let id = run(&db, root, &["put", "doc.json"])?;
+    let piped = invoke_stdin(&db, root, &["put", "-"], &fs::read(root.join("doc.json"))?)?;
+    assert!(piped.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&piped.stdout)?, id);
     let head = run(&db, root, &["snapshot", "edition"])?;
     let read = run(&db, root, &["show", identifier(&head), identifier(&id)])?;
     assert_eq!(
@@ -1735,8 +1794,52 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
     ] {
         let rejected = invoke(&previous, root, &args)?;
         assert!(!rejected.status.success());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("unsupported archive schema"));
+        let diagnostic: Value = serde_json::from_slice(&rejected.stderr)?;
+        assert_eq!(diagnostic["code"], "unsupported_archive_schema");
         assert_eq!(fs::read(&previous)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn search_failures_have_the_same_codes_on_stderr_and_in_session_responses() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let path = root.join("archive.sqlite");
+    run(&path, root, &["init"])?;
+    let head = Id::blob(b"unregistered snapshot");
+    let query = Id::record(b"exact lookup");
+    let request = serde_json::to_string(&json!({"op":"find","head":head,"query":query}))?;
+    for code in ["unknown_snapshot", "unsupported_archive_schema"] {
+        if code == "unsupported_archive_schema" {
+            rusqlite::Connection::open(&path)?
+                .execute_batch("DROP TABLE archive_exchange_usage")?;
+        }
+        let before = fs::read(&path)?;
+        let failed = invoke(
+            &path,
+            root,
+            &["find", &query.to_string(), "--head", &head.to_string()],
+        )?;
+        assert!(!failed.status.success());
+        let diagnostic: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(diagnostic["code"], code);
+        let session = invoke_stdin(
+            &path,
+            root,
+            &["search-session"],
+            format!("{{}}\n{request}\n").as_bytes(),
+        )?;
+        assert!(session.status.success());
+        let responses = String::from_utf8(session.stdout)?;
+        let responses: Vec<Value> = responses
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0]["code"], "invalid_json");
+        assert_eq!(responses[1], diagnostic);
+        assert_eq!(fs::read(&path)?, before);
     }
     Ok(())
 }

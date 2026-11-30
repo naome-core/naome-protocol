@@ -45,7 +45,11 @@ pub struct ExchangeProgress {
     pub head: Id,
     pub continuation: Option<Id>,
     pub complete: bool,
+    /// Packets in this page, including on redelivery.
     pub packets: usize,
+    /// Cumulative receiver state committed by this import. Absent on export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<ExchangeImportStatus>,
 }
 
 /// Durable checkpoint of a paged import.
@@ -77,6 +81,7 @@ impl ExchangePage {
             continuation: if self.complete { None } else { self.last },
             complete: self.complete,
             packets: self.packets.len(),
+            checkpoint: None,
         }
     }
 }
@@ -454,11 +459,8 @@ impl Archive {
         drop(backlinks);
         witnesses.finish()?;
         let encoded_descriptor = serde_json::to_vec(descriptor)?;
-        let mut progress = page.progress();
         let mut access_changed = false;
         if duplicate {
-            progress.complete = complete;
-            progress.continuation = if complete { None } else { cursor };
             if supplied != 0 {
                 tx.execute(
                     "UPDATE archive_exchange_sessions SET supplied=supplied+?
@@ -518,11 +520,26 @@ impl Archive {
         super::staging::account(
             &tx,
             &key,
-            progress.complete,
+            complete || finished,
             staged_bytes,
             encoded_descriptor.len(),
             max_staged_bytes,
         )?;
+        // Read our own acknowledged state before releasing the writer lock.
+        let checkpoint = self
+            .exchange_import_status(head)?
+            .context("missing exchange checkpoint")?;
+        let progress = ExchangeProgress {
+            head,
+            continuation: if checkpoint.complete {
+                None
+            } else {
+                checkpoint.cursor
+            },
+            complete: checkpoint.complete,
+            packets: page.packets.len(),
+            checkpoint: Some(checkpoint),
+        };
         tx.commit()?;
         Ok(progress)
     }

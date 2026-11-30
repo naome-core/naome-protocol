@@ -52,7 +52,7 @@ pub struct ConformanceLimits {
 
 impl ConformanceLimits {
     fn file(&self, path: &Path) -> Result<Vec<u8>> {
-        load(path, self.max_bytes).with_context(|| {
+        load_json(path, self.max_bytes).with_context(|| {
             format!(
                 "reading {} with --max-bytes {}",
                 path.display(),
@@ -71,10 +71,14 @@ impl ConformanceLimits {
 pub enum ArchiveCommand {
     /// Append, replicate and review bounded archive changes.
     Custody(custody::Arguments),
-    /// Show the canonical record format, evaluator and bootstrap kit digest.
+    /// Show protocol capabilities and the ranked search modes compiled into this binary. Semantic and hybrid search require a separately configured local model.
     Capabilities,
     /// Run all cases in an externally pinned bootstrap package.
-    Kit { file: PathBuf, sha256: String },
+    Kit {
+        /// JSON kit file, or - for standard input.
+        file: PathBuf,
+        sha256: String,
+    },
     /// Run the full synthetic two-archive trial in a fresh directory.
     Trial { directory: PathBuf },
     /// Run public conformance queries in a clean archive per exchange file.
@@ -89,6 +93,7 @@ pub enum ArchiveCommand {
     Grade {
         /// Directory containing the cases and their expected evidence.
         directory: PathBuf,
+        /// JSON submission file, or - for standard input.
         submission: PathBuf,
         /// Require this independently obtained conformance suite ID before grading.
         #[arg(long)]
@@ -115,12 +120,20 @@ pub enum ArchiveCommand {
         bytes: u64,
     },
     /// Evaluate the finite-world expected reduction in decision loss for an observation.
-    Value { model: PathBuf },
+    Value {
+        /// JSON observation model file, or - for standard input. Result integers are decimal strings.
+        model: PathBuf,
+    },
     /// Select an observational plan under an explicit objective and unit-specific ceilings.
-    Select { head: Id, request: PathBuf },
+    Select {
+        head: Id,
+        /// JSON request file, or - for standard input.
+        request: PathBuf,
+    },
     /// Execute a registered local payload-verification attempt and deposit its signed readback.
     Execute {
         head: Id,
+        /// JSON request file, or - for standard input.
         request: PathBuf,
         public_key: String,
         witness_key: PathBuf,
@@ -138,6 +151,7 @@ pub enum ArchiveCommand {
     Wire { file: PathBuf },
     /// Deposit a research document from JSON with unique object keys.
     Put {
+        /// JSON document file, or - for standard input.
         file: PathBuf,
         /// Set the envelope profile ID (see capabilities). An unpinned matching occurrence uses
         /// the paired measurement profile. Other unpinned documents use the research profile.
@@ -171,6 +185,9 @@ pub enum ArchiveCommand {
     /// Readback attestations identify signatures valid under the named key. The recipient decides
     /// which signers to trust. Chunk availability reports read access at this snapshot within the
     /// scan budget. Materialize the file to verify its complete contents.
+    /// coverage_reasons reports candidate_budget, record_budget or dependency_budget when
+    /// --budget limits the result, byte_budget at the fixed byte limit, and
+    /// unavailable_record or unavailable_input when data cannot be read.
     Question(DeferredArgs<research::QuestionArguments>),
     /// Write verified, permitted bytes. The output path must be new.
     Resolve {
@@ -180,7 +197,7 @@ pub enum ArchiveCommand {
         #[arg(long, default_value = "read")]
         purpose: String,
     },
-    /// List typed records by kind, subject or scope within a bounded inventory page.
+    /// Scan a page of record identifiers. Examined counts include filtered and unreadable records. Resume at after until it is null.
     Discover {
         head: Id,
         #[arg(long)]
@@ -227,6 +244,7 @@ pub enum ArchiveCommand {
     /// The evaluator applies that step budget to notice discovery and to each argument separately.
     Assess {
         head: Id,
+        /// JSON query file, or - for standard input.
         query: PathBuf,
         /// Include readable arguments, citing records and review details, keyed by ID.
         /// Source payloads can be retrieved separately with resolve.
@@ -262,6 +280,7 @@ pub enum ArchiveCommand {
         long_about = "Import an exchange file into the archive.\n\nThe default verifies an exchange page against an independently obtained --expected-head. For JSON bundles and streams, --trust-sender explicitly accepts the sender's blob access policies."
     )]
     Import {
+        /// Exchange file, or - for standard input. Verified page imports return the cumulative receiver checkpoint.
         file: PathBuf,
         /// Independently obtained snapshot ID. Required for verified paged imports.
         #[arg(long, conflicts_with_all = ["member_head", "trust_sender", "stream"])]
@@ -317,6 +336,7 @@ pub enum ArchiveCommand {
     /// Record a scoped adoption or rejection from a registered, independently witnessed paired trial.
     Adopt {
         head: Id,
+        /// JSON request file, or - for standard input.
         request: PathBuf,
         controller_key: String,
     },
@@ -332,7 +352,10 @@ pub enum ArchiveCommand {
         condition: Option<Id>,
     },
     /// Extract a dated, permission-checked training manifest.
-    Train { request: PathBuf },
+    Train {
+        /// JSON request file, or - for standard input.
+        request: PathBuf,
+    },
     /// Create an Ed25519 signing seed in a new private file.
     Keygen { output: PathBuf },
     /// Attest to the exact original record under a role and scope.
@@ -364,6 +387,7 @@ pub enum ArchiveCommand {
     /// Reserve an attempt in the single writable ledger named by the signed authority.
     Reserve {
         head: Id,
+        /// JSON request file, or - for standard input.
         request: PathBuf,
         public_key: String,
     },
@@ -380,16 +404,32 @@ pub enum ArchiveCommand {
     /// Erase a payload and persist its local withdrawal marker.
     Withdraw { id: Id },
 }
+fn json_source(path: &Path) -> Result<Box<dyn Read>> {
+    if path == Path::new("-") {
+        Ok(Box::new(std::io::stdin().lock()))
+    } else {
+        Ok(Box::new(File::open(path)?))
+    }
+}
+
+fn load_json(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    read_limited(json_source(path)?, limit)
+}
+
 fn load(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    read_limited(File::open(path)?, limit)
+}
+
+fn read_limited(source: impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut b = vec![];
-    File::open(path)?
+    source
         .take((limit as u64).saturating_add(1))
         .read_to_end(&mut b)?;
     ensure!(b.len() <= limit, "file budget exhausted");
     Ok(b)
 }
 fn input<T: DeserializeOwned>(p: &Path) -> Result<T> {
-    Ok(serde_json::from_slice(&load(p, MAX_BYTES)?)?)
+    Ok(serde_json::from_slice(&load_json(p, MAX_BYTES)?)?)
 }
 fn signing_key(path: &Path) -> Result<SigningKey> {
     let seed: [u8; 32] = load(path, 32)?
@@ -402,6 +442,23 @@ fn unix_time() -> Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs())
+}
+
+/// The same failure envelope is used on CLI stderr and in a search-session response.
+pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
+    let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
+        json!(condition)
+    } else if error.is::<clap::Error>() {
+        json!("invalid_arguments")
+    } else if error
+        .downcast_ref::<serde_json::Error>()
+        .is_some_and(|e| !e.is_io())
+    {
+        json!("invalid_json")
+    } else {
+        json!("command_failed")
+    };
+    json!({"code": code, "error": format!("{error:#}")})
 }
 
 fn print<T: Serialize>(v: T) -> Result<()> {
@@ -439,6 +496,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         ArchiveCommand::Capabilities => print(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "capabilities": ["carrier","archive-custody","profile-reader","evaluator","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
+            "compiled_search_modes": search::COMPILED_MODES,
             "kits": {"A":kit::pin()},
             "profile": Id::blob(profile::PROFILE),
             "measurement_profile": Id::blob(profile::MEASUREMENT_PROFILE),
@@ -455,7 +513,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             "argument_methods": evaluation::argument_methods().collect::<Vec<_>>(),
         })),
         ArchiveCommand::Kit { file, sha256 } => {
-            let cases = kit::test(&load(&file, MAX_BYTES)?, &sha256)?;
+            let cases = kit::test(&load_json(&file, MAX_BYTES)?, &sha256)?;
             print(&cases)?;
             ensure!(cases.iter().all(|c| c.matches), "vector mismatch");
             Ok(())
@@ -863,7 +921,14 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             member_head,
             expected_head,
         } => {
-            let file = File::open(file)?;
+            let limit = max_bytes.unwrap_or(256 * 1024 * 1024);
+            if stream && file != Path::new("-") {
+                ensure!(
+                    std::fs::metadata(&file)?.len() <= limit,
+                    "stream exceeds receiver byte limit"
+                );
+            }
+            let file = json_source(&file)?;
             if !trust_sender && member_head.is_none() {
                 let head = expected_head.context(
                     "verified import requires an independently obtained --expected-head",
@@ -885,11 +950,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 let ids = db.import_members(head, &crate::store::MemberProof::read(file)?)?;
                 print(json!({"head": head, "members": ids, "trust_basis": "pinned-member-proof"}))
             } else if stream {
-                let limit = max_bytes.unwrap_or(256 * 1024 * 1024);
-                ensure!(
-                    file.metadata()?.len() <= limit,
-                    "stream exceeds receiver byte limit"
-                );
                 let head = db.import_trusted_stream_with_limit(BufReader::new(file), limit)?;
                 print(json!({"head":head,"trust_basis":"sender-supplied-blob-access"}))
             } else {

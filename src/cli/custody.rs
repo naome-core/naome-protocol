@@ -30,6 +30,7 @@ pub enum Command {
     /// Admit up to 64 members from a JSON array of {id,access,position,file}.
     Append {
         source: String,
+        /// JSON manifest file, or - for standard input. Member paths are relative to the manifest directory or the working directory for stdin.
         #[arg(required_unless_present = "file", conflicts_with = "file")]
         manifest: Option<PathBuf>,
         /// Admit one file. Use --record for an encoded scientific record.
@@ -104,6 +105,7 @@ pub enum Command {
     },
     /// Trace declared dependents within a pinned federation specified as [{head,db}].
     Review {
+        /// JSON federation file, or - for standard input.
         sources: PathBuf,
         /// Look for notices on the target and its premises.
         #[arg(long)]
@@ -208,7 +210,7 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
         budget,
     } = command
     {
-        let locators: Vec<Locator> = serde_json::from_slice(&load(&sources, 64 * 1024)?)?;
+        let locators: Vec<Locator> = serde_json::from_slice(&load_json(&sources, 64 * 1024)?)?;
         ensure!(
             (1..=64).contains(&locators.len()),
             "invalid federation size"
@@ -281,7 +283,7 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
                 return print(db.custody_append(&source, parent, &[item])?);
             }
             let manifest = manifest.context("missing batch manifest")?;
-            let specs: Vec<Input> = serde_json::from_slice(&load(&manifest, 64 * 1024)?)?;
+            let specs: Vec<Input> = serde_json::from_slice(&load_json(&manifest, 64 * 1024)?)?;
             ensure!((1..=MEMBERS).contains(&specs.len()), "invalid batch size");
             let mut remaining = if specs.len() == 1 {
                 crate::wire::MAX_BYTES

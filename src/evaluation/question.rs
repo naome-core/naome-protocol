@@ -13,6 +13,24 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// Causes that prevented a complete view at the selected snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionCoverageReason {
+    /// More indexed incoming links were available than the candidate limit allowed.
+    CandidateBudget,
+    /// A record could not be examined within the record limit.
+    RecordBudget,
+    /// A distinct dependency exceeded the dependency limit.
+    DependencyBudget,
+    /// A required read exceeded the shared payload and access-check byte limit.
+    ByteBudget,
+    /// A candidate record could not be read or interpreted at this snapshot.
+    UnavailableRecord,
+    /// A linked input was unavailable at this snapshot.
+    UnavailableInput,
+}
+
 #[derive(Serialize)]
 pub struct QuestionView {
     pub head: Id,
@@ -20,6 +38,7 @@ pub struct QuestionView {
     pub records: Vec<QuestionRecord>,
     pub unavailable_inputs: BTreeSet<Id>,
     pub limited_coverage: bool,
+    pub coverage_reasons: BTreeSet<QuestionCoverageReason>,
     pub unscanned_records_from: Option<Id>,
 }
 
@@ -134,14 +153,14 @@ struct QuestionWalk<'a> {
     dependency_limit: usize,
     dependencies: BTreeMap<Id, Option<ReadStatus>>,
     read_budget: InventoryReadBudget,
-    limited: bool,
+    reasons: BTreeSet<QuestionCoverageReason>,
     unscanned_from: Option<Id>,
 }
 
 impl QuestionWalk<'_> {
     fn examine(&mut self, id: Id) -> Result<ReadStatus> {
         if self.records_left == 0 {
-            self.limited = true;
+            self.reasons.insert(QuestionCoverageReason::RecordBudget);
             return Ok(ReadStatus::Unexamined);
         }
         self.records_left -= 1;
@@ -151,12 +170,11 @@ impl QuestionWalk<'_> {
                 Ok(ReadStatus::Readable)
             }
             Err(error) if error.is::<InventoryBudgetExceeded>() => {
-                self.limited = true;
+                self.reasons.insert(QuestionCoverageReason::ByteBudget);
                 Ok(ReadStatus::Unexamined)
             }
             Err(_) => {
                 self.unavailable.insert(id);
-                self.limited = true;
                 Ok(ReadStatus::Unavailable)
             }
         }
@@ -184,7 +202,9 @@ impl QuestionWalk<'_> {
     }
 
     fn scan_remaining(&mut self) -> Result<()> {
-        // Keep all verified candidates already visited and use only the remaining budget.
+        // The scan supersedes the partial index pass. Only limits still affecting
+        // this scan and the subsequent walk should qualify the final report.
+        self.reasons.clear();
         let mut after = None;
         'scan: loop {
             let page = self.inventory.records_after(after, 32)?;
@@ -213,7 +233,6 @@ impl QuestionWalk<'_> {
             }
         }
         self.backlinks = QuestionBacklinks::Scanned(backlinks);
-        self.limited = !self.unavailable.is_empty();
         Ok(())
     }
 
@@ -226,7 +245,7 @@ impl QuestionWalk<'_> {
                 let mut candidates =
                     index.candidates(&self.inventory, target, *candidates_left + 1)?;
                 if candidates.len() > *candidates_left {
-                    self.limited = true;
+                    self.reasons.insert(QuestionCoverageReason::CandidateBudget);
                     candidates.pop();
                 }
                 *candidates_left -= candidates.len();
@@ -262,7 +281,8 @@ impl QuestionWalk<'_> {
             return true;
         }
         if self.dependencies.len() == self.dependency_limit {
-            self.limited = true;
+            self.reasons
+                .insert(QuestionCoverageReason::DependencyBudget);
             return false;
         }
         self.dependencies.insert(target, None);
@@ -281,15 +301,20 @@ impl QuestionWalk<'_> {
     }
 
     fn blob_dependency(&mut self, id: Id) -> ReadStatus {
-        if let Some(state) = self.dependencies[&id] {
-            return state;
+        let state = self
+            .dependencies
+            .get_mut(&id)
+            .expect("dependency was counted");
+        let state = *state.get_or_insert_with(|| {
+            match self.inventory.readable_bounded(id, &mut self.read_budget) {
+                Ok(()) => ReadStatus::Readable,
+                Err(error) if error.is::<InventoryBudgetExceeded>() => ReadStatus::Unexamined,
+                Err(_) => ReadStatus::Unavailable,
+            }
+        });
+        if state == ReadStatus::Unexamined {
+            self.reasons.insert(QuestionCoverageReason::ByteBudget);
         }
-        let state = match self.inventory.readable_bounded(id, &mut self.read_budget) {
-            Ok(()) => ReadStatus::Readable,
-            Err(error) if error.is::<InventoryBudgetExceeded>() => ReadStatus::Unexamined,
-            Err(_) => ReadStatus::Unavailable,
-        };
-        self.dependencies.insert(id, Some(state));
         state
     }
 
@@ -328,12 +353,8 @@ impl QuestionWalk<'_> {
                     break;
                 }
                 if !target.is_record() {
-                    match self.blob_dependency(target) {
-                        ReadStatus::Readable => {}
-                        ReadStatus::Unexamined => self.limited = true,
-                        ReadStatus::Unavailable => {
-                            unavailable_inputs.insert(target);
-                        }
+                    if self.blob_dependency(target) == ReadStatus::Unavailable {
+                        unavailable_inputs.insert(target);
                     }
                     continue;
                 }
@@ -366,12 +387,8 @@ impl QuestionWalk<'_> {
             } else {
                 self.blob_dependency(target)
             };
-            match state {
-                ReadStatus::Unavailable => {
-                    unavailable_inputs.insert(target);
-                }
-                ReadStatus::Unexamined => self.limited = true,
-                ReadStatus::Readable => {}
+            if state == ReadStatus::Unavailable {
+                unavailable_inputs.insert(target);
             }
             status = status.max(state);
         }
@@ -428,13 +445,20 @@ impl QuestionWalk<'_> {
                 )
             })
             .collect();
+        if !self.unavailable.is_empty() {
+            self.reasons
+                .insert(QuestionCoverageReason::UnavailableRecord);
+        }
+        if !unavailable_inputs.is_empty() {
+            self.reasons
+                .insert(QuestionCoverageReason::UnavailableInput);
+        }
         Ok(QuestionView {
             head,
             question,
             records,
-            limited_coverage: self.limited
-                || self.unscanned_from.is_some()
-                || !unavailable_inputs.is_empty(),
+            limited_coverage: !self.reasons.is_empty(),
+            coverage_reasons: self.reasons,
             unavailable_inputs,
             unscanned_records_from: self.unscanned_from,
         })
@@ -573,7 +597,7 @@ impl Archive {
             dependency_limit: budget,
             dependencies: BTreeMap::new(),
             read_budget,
-            limited: false,
+            reasons: BTreeSet::new(),
             unscanned_from: None,
         }
         .report(head, question)
@@ -649,6 +673,10 @@ mod tests {
         );
         let limited = inspect(root_bytes + candidates - 1)?;
         assert_eq!(limited.records.len(), 2);
+        assert_eq!(
+            limited.coverage_reasons,
+            [QuestionCoverageReason::ByteBudget].into()
+        );
         assert!(limited.limited_coverage);
         let complete = inspect(root_bytes + candidates)?;
         assert_eq!(complete.records.len(), 3);

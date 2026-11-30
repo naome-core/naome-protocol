@@ -82,7 +82,7 @@ pub(super) fn check(db: &Connection) -> Result<()> {
     let owner: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     ensure!(
         owner == i64::from(APPLICATION_ID),
-        "unsupported archive schema"
+        super::ArchiveError::UnsupportedArchiveSchema
     );
     let actual = catalog(db)?;
     let (base, indexed) = EXPECTED
@@ -96,7 +96,7 @@ pub(super) fn check(db: &Connection) -> Result<()> {
                     .iter()
                     .zip(&actual)
                     .all(|(a, b)| same_definition(a, b))),
-        "unsupported archive schema"
+        super::ArchiveError::UnsupportedArchiveSchema
     );
     Ok(())
 }

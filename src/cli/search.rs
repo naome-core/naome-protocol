@@ -16,6 +16,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Ranked query modes implemented by this CLI build. Semantic modes additionally require a local model.
+pub(super) const COMPILED_MODES: &[SearchMode] = if cfg!(feature = "semantic-search") {
+    &[
+        SearchMode::Lexical,
+        SearchMode::Semantic,
+        SearchMode::Hybrid,
+    ]
+} else {
+    &[SearchMode::Lexical]
+};
+
 #[derive(Args, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FindArguments {
@@ -61,6 +72,7 @@ pub struct FindArguments {
 }
 
 #[derive(Args, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrepareSearchArguments {
     /// Prepare this snapshot. Defaults to the active search snapshot.
     #[arg(long)]
@@ -351,7 +363,7 @@ impl LocalSearch {
             let response = self.execute_line(archive, &line);
             let response = match response {
                 Ok(value) => json!({"ok":value}),
-                Err(error) => json!({"error":error.to_string()}),
+                Err(error) => super::error_report(&error),
             };
             serde_json::to_writer(&mut output, &response)?;
             output.write_all(b"\n")?;

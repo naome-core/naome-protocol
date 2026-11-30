@@ -1027,7 +1027,7 @@ impl Archive {
             )
             .optional()?;
         if b.is_none()
-            && let Ok(h) = self.custody_head(id)
+            && let Some(h) = self.custody_head_if_present(id)?
         {
             return Ok(Snapshot::header(h.manifest()?));
         }
@@ -1036,7 +1036,7 @@ impl Archive {
             None => {
                 self.raw(id)?
                     .filter(|(_, acl)| *acl == Id::blob(PUBLIC))
-                    .context("unknown snapshot")?
+                    .context(super::ArchiveError::UnknownSnapshot)?
                     .0
             }
         };

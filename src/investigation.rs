@@ -19,11 +19,20 @@ pub struct ObservationModel {
     pub loss_unit: String,
     pub acquisition_cost: i64,
 }
+fn decimal<S: serde::Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
+/// Exact rational scores. JSON encodes each integer as a signed decimal string.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct ValueOfInformation {
+    #[serde(serialize_with = "decimal")]
     pub prior_loss_numerator: i128,
+    #[serde(serialize_with = "decimal")]
     pub posterior_loss_numerator: i128,
+    #[serde(serialize_with = "decimal")]
     pub net_gain_numerator: i128,
+    #[serde(serialize_with = "decimal")]
     pub denominator: i128,
 }
 impl ObservationModel {

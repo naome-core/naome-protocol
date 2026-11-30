@@ -174,6 +174,7 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
         input,
         r#"{{"op":"find","query":"calibration","rebuild_index":true}}"#
     )?;
+    writeln!(input, r#"{{"op":"prepare_search","index_bugdet":1}}"#)?;
     writeln!(input, r#"{{"op":"find","query":"calibration"}}"#)?;
     drop(input);
     let session = session.wait_with_output()?;
@@ -182,7 +183,7 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
         .lines()
         .map(serde_json::from_str)
         .collect::<serde_json::Result<_>>()?;
-    assert_eq!(output.len(), 3);
+    assert_eq!(output.len(), 4);
     assert_eq!(output[0]["error"], "a media type requires --input FILE");
     assert!(
         output[1]["error"]
@@ -190,7 +191,14 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
             .unwrap()
             .contains("rebuild_index")
     );
-    assert_eq!(output[2]["ok"]["hits"][0]["id"], json!(id));
+    assert_eq!(output[2]["code"], "invalid_json");
+    assert!(
+        output[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("index_bugdet")
+    );
+    assert_eq!(output[3]["ok"]["hits"][0]["id"], json!(id));
     Ok(())
 }
 

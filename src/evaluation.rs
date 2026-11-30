@@ -28,7 +28,7 @@ pub use impact::Impact;
 pub(crate) use inventory::{EvidenceView, ReadInventory};
 use measurement::Predicate;
 pub use open_tasks::{OpenTask, OpenTaskKey};
-pub use question::{QuestionRecord, QuestionView, ReadStatus};
+pub use question::{QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus};
 pub(crate) use replay::rebuild_receipt;
 pub use replay::{AssessmentScope, Reassessment, ReceiptReplay};
 pub(crate) use reviewed_warrant::ReviewDependencies;

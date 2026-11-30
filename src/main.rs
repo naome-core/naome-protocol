@@ -1,14 +1,15 @@
 use anyhow::{Result, ensure};
 use clap::Parser;
 use naome_protocol::cli::{self, ArchiveCommand};
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(
     name = "nao",
     bin_name = "nao",
     version,
-    about = "Store, exchange and evaluate immutable research evidence"
+    about = "Store, exchange and evaluate immutable research evidence",
+    after_help = "Command failures report one JSON object with code and error on stderr. Search-session uses the same fields for command failures on stdout."
 )]
 struct Cli {
     /// Local archive path. Defaults to the absolute NAO_ARCHIVE path, or evidence.sqlite in this directory.
@@ -17,8 +18,26 @@ struct Cli {
     #[command(subcommand)]
     command: ArchiveCommand,
 }
-fn main() -> Result<()> {
-    let args = Cli::parse();
+fn main() -> ExitCode {
+    let args = match Cli::try_parse() {
+        Ok(args) => args,
+        Err(error) if !error.use_stderr() => error.exit(),
+        Err(error) => {
+            let status = error.exit_code() as u8;
+            eprintln!("{}", cli::error_report(&error.into()));
+            return ExitCode::from(status);
+        }
+    };
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", cli::error_report(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Cli) -> Result<()> {
     let db = match args.db {
         Some(path) => path,
         None => match std::env::var_os("NAO_ARCHIVE") {

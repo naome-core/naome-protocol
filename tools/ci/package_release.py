@@ -34,14 +34,18 @@ def transfer_paged(run, head, prefix, receiver, *, sender=None, limit=16):
         after = ["--after", cursor] if cursor else []
         sent = run(*origin, "export", head, page, "--limit", str(limit), *after)
         accepted = run(*receive, page, *pin)
+        checkpoint = accepted.pop("checkpoint")
+        if checkpoint != run("--db", receiver, "import-status", head)["checkpoint"]:
+            raise ValueError("import did not return the committed receiver checkpoint")
         if accepted.pop("trust_basis") != "pinned-custody" or accepted != sent:
             raise ValueError("receiver acknowledged a different exchange range")
         if index == 1:
             retry = run(*receive, f"{prefix}-0.json", *pin)
-            if (retry["complete"], retry["continuation"]) != (accepted["complete"], accepted["continuation"]):
+            if (retry["checkpoint"] != checkpoint or retry["complete"] != accepted["complete"]
+                    or retry["continuation"] != accepted["continuation"]):
                 raise ValueError("repeated delivery changed the exchange checkpoint")
         if accepted["complete"]:
-            return
+            return checkpoint
         cursor = accepted["continuation"]
     raise ValueError("paged transfer never completed")
 
@@ -131,7 +135,9 @@ def verify(nao, directory, version):
     retired = run("blob", "README.md")
     transfer_head = run("snapshot", "paged release qualification", "--root", object_id, "--root", retired)
     invoke("withdraw", retired, check=True)
-    transfer_paged(run, transfer_head, "transfer", "continued receiver.sqlite", limit=1)
+    checkpoint = transfer_paged(run, transfer_head, "transfer", "continued receiver.sqlite", limit=1)
+    if checkpoint["omitted"] != 1 or checkpoint["staged_bytes"] != 0:
+        raise ValueError("completed transfer did not account for the withdrawn object")
     invoke("--db", "continued receiver.sqlite", "resolve", transfer_head, object_id,
            "continued-reading.txt", check=True)
     if (directory / "continued-reading.txt").read_bytes() != reading:

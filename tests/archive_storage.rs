@@ -242,6 +242,8 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
     }
     let snapshot = db.snapshot("page comparison", Default::default())?;
     let mut cursor = None;
+    let mut records_examined = 0;
+    let mut pages = 0;
     loop {
         let full = db.discover(&snapshot, None, Some("point page"), None, "read", 7, cursor)?;
         let page = db.discover_head(
@@ -254,10 +256,21 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
             cursor,
         )?;
         assert_eq!(serde_json::to_value(&full)?, serde_json::to_value(&page)?);
+        assert_eq!(page.examined, page.ids.len());
+        records_examined += page.examined;
+        pages += 1;
         cursor = page.after;
         if cursor.is_none() {
             break;
         }
+    }
+    assert_eq!((records_examined, pages), (80, 12));
+    for cursor in [
+        snapshot.objects.iter().copied().rfind(|id| id.is_record()),
+        Some(public),
+    ] {
+        let page = db.discover_head(snapshot.id()?, None, None, None, "read", 1, cursor)?;
+        assert_eq!((page.examined, page.after), (0, None));
     }
     Ok(())
 }

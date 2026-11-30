@@ -2,6 +2,8 @@
 
 This repository contains the Rust archive library, the `nao` CLI, the protocol whitepaper and its interoperable examples. Write repository content in English.
 
+The protocol is designed exclusively for AI agents and other software systems. Design and evaluate the Rust API, CLI and exchange formats for automated decisions. A caller should be able to distinguish success, partial results and failure, and determine its next action from structured data without interpreting human-readable prose.
+
 ## Documentation
 
 - Keep `README.md` to the protocol’s purpose, installation, one working first-use example and pointers to the specification and CLI help. Keep version-specific results, benchmarks, release notes and operational procedures out of the README. Edit it when a change makes those instructions inaccurate or changes what a new user needs to do.

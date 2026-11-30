@@ -145,33 +145,35 @@ impl Manifest {
         if limit == 0 {
             return Ok(records);
         }
-        let first_blob = Id::from_blob_digest([0; 32]);
-        if after.is_none_or(|id| id < first_blob) {
+        self.scan_records_after(tree, after, |id| {
+            records.push(id);
+            Ok(records.len() < limit)
+        })?;
+        Ok(records)
+    }
+
+    /// Visit only records. Return false if the visitor stops before consuming the range.
+    pub(super) fn scan_records_after(
+        &self,
+        tree: &mut Tree<'_>,
+        after: Option<Id>,
+        mut member: impl FnMut(Id) -> Result<bool>,
+    ) -> Result<bool> {
+        let mut finished = true;
+        if after.is_none_or(Id::is_record) {
             self.scan_with(
                 after,
                 |id| Ok(tree.cached(id)?.as_ref().clone()),
                 |id| {
-                    if id >= first_blob {
+                    if !id.is_record() {
                         return Ok(false);
                     }
-                    records.push(id);
-                    Ok(records.len() < limit)
+                    finished = member(id)?;
+                    Ok(finished)
                 },
             )?;
         }
-        Ok(records)
-    }
-
-    /// Seek strictly after the cursor and stop when the caller has enough members.
-    /// This validates the visited intervals; complete inventory verification uses walk().
-    pub(super) fn scan_after(
-        &self,
-        db: &Connection,
-        after: Option<Id>,
-        member: impl FnMut(Id) -> Result<bool>,
-    ) -> Result<bool> {
-        let mut tree = Tree::new(db);
-        self.scan_with(after, |id| tree.read(id), member)
+        Ok(finished)
     }
 
     pub(in crate::store) fn scan_with(

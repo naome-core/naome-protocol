@@ -167,6 +167,7 @@ fn acknowledged_ranges_resume_after_reopen_and_retry_without_advancing_twice() -
         .exchange_import_status(head)?
         .unwrap();
 
+    assert_eq!(initial.checkpoint.as_ref(), Some(&status));
     assert_eq!(status.cursor, initial.continuation);
     assert_eq!(status.examined, 6);
     assert_eq!(status.supplied, initial.packets as u64);
@@ -200,6 +201,13 @@ fn acknowledged_ranges_resume_after_reopen_and_retry_without_advancing_twice() -
     assert_eq!(status.examined, snapshot.objects.len() as u64);
     assert_eq!(status.supplied, status.examined - 1);
     assert_eq!(status.omitted, 1);
+    assert_eq!(progress.checkpoint.as_ref(), Some(&status));
+    assert_eq!(
+        receiver
+            .import_pinned_exchange_page(head, &first)?
+            .checkpoint,
+        Some(status)
+    );
     assert!(receiver.backlink_index(head)?.unwrap().complete);
     assert_eq!(receiver.head(head)?.objects, snapshot.objects);
     assert!(receiver.resolve_head(head, readings[1], "train").is_err());
@@ -249,6 +257,10 @@ fn verified_exchange_with_an_omitted_record_keeps_backlink_coverage_open() -> Re
         )?,
         public,
     )?;
+    sender.document(
+        &Document::new(Kind::Question, "independent", "scope", json!({}), vec![])?,
+        public,
+    )?;
     let head = sender.snapshot_id("notebook", Default::default())?;
     // Model a sender whose inventory is pinned but whose record bytes are unavailable.
     sender.db.execute(
@@ -260,10 +272,18 @@ fn verified_exchange_with_an_omitted_record_keeps_backlink_coverage_open() -> Re
     let page = sender.export_exchange_page(head, None, 64)?;
     assert!(receiver.import_pinned_exchange_page(head, &page)?.complete);
     assert!(!receiver.backlink_index(head)?.unwrap().complete);
+    let limited = receiver.question_at(Some(head), question, 1)?;
+    assert!(limited.unscanned_records_from.is_some());
     assert!(
-        receiver
-            .question_at(Some(head), question, 2)?
-            .limited_coverage
+        limited
+            .coverage_reasons
+            .contains(&crate::evaluation::QuestionCoverageReason::RecordBudget)
+    );
+    let view = receiver.question_at(Some(head), question, 2)?;
+    assert!(view.limited_coverage);
+    assert_eq!(
+        view.coverage_reasons,
+        [crate::evaluation::QuestionCoverageReason::UnavailableRecord].into()
     );
     assert!(receiver.read_head(head, plan, "read").is_err());
     Ok(())

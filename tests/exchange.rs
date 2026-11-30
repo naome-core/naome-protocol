@@ -142,9 +142,9 @@ fn opaque_records_travel_partial_search_reports_frontier_and_withdrawal_survives
     assert!(b.read(&s, id, "read").is_err());
     let limited = b.explain(&s, &[id], "read", 1, 10);
     assert!(limited.frontier.contains_key(&r.profile));
-    let first = b.discover(&s, None, None, None, "read", 1, None)?;
-    let second = b.discover(&s, None, None, None, "read", 1, first.after)?;
-    assert_ne!(first.after, second.after);
+    let page = b.discover(&s, None, None, None, "read", 1, None)?;
+    assert_eq!((page.examined, page.excluded, page.after), (1, 1, None));
+    assert!(page.ids.is_empty());
     b.withdraw(blob)?;
     b.import_trusted_bundle(&bundle)?;
     assert!(b.resolve(&s, blob, "read").is_err());

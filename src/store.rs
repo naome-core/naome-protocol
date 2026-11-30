@@ -35,7 +35,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    ops::Bound::{Excluded, Unbounded},
     path::Path,
     time::Duration,
 };
@@ -50,11 +49,31 @@ pub struct Page {
     pub head: Id,
     pub ids: Vec<Id>,
     pub after: Option<Id>,
+    /// Record identifiers inspected on this page, including filtered and unreadable records.
     pub examined: usize,
     pub excluded: usize,
     pub ranking: &'static str,
     pub source: String,
 }
+/// Archive conditions with a stable identity for automated callers.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ArchiveError {
+    UnsupportedArchiveSchema,
+    UnknownSnapshot,
+}
+
+impl std::fmt::Display for ArchiveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnsupportedArchiveSchema => "unsupported archive schema",
+            Self::UnknownSnapshot => "unknown snapshot",
+        })
+    }
+}
+impl std::error::Error for ArchiveError {}
+
 pub struct Archive {
     pub(crate) db: Connection,
 }
@@ -466,8 +485,7 @@ impl Archive {
         after: Option<Id>,
     ) -> Result<Page> {
         let mut page = Page::start(s.id()?, &s.source, budget)?;
-        let bound = after.map_or(Unbounded, Excluded);
-        let finished = s.objects.range((bound, Unbounded)).all(|&id| {
+        let finished = s.records_after(after).all(|id| {
             page.examine(
                 id,
                 budget,
@@ -496,36 +514,39 @@ impl Archive {
             let manifest = self.active_manifest(head)?;
             let mut page = Page::start(manifest.id()?, &manifest.source, budget)?;
             let mut tree = custody::tree::Tree::new(&self.db);
-            let finished = manifest.scan_after(&self.db, after, |id| {
-                Ok(page.examine(
-                    id,
-                    budget,
-                    || {
-                        ensure!(id.is_record(), "expected record");
-                        let (bytes, _) = self.resolve_inventory_member(
-                            &manifest,
-                            id,
-                            purpose,
-                            purpose == "read",
-                            &mut tree,
-                        )?;
-                        Self::decode_document(&bytes, |profile| {
-                            Ok(self
-                                .resolve_member_in(
-                                    &manifest,
-                                    profile,
-                                    purpose,
-                                    purpose == "read",
-                                    &mut tree,
-                                )?
-                                .0)
-                        })
-                    },
-                    kind,
-                    subject,
-                    scope,
-                ))
-            })?;
+            let finished = manifest.scan_records_after(
+                &mut custody::tree::Tree::new(&self.db),
+                after,
+                |id| {
+                    Ok(page.examine(
+                        id,
+                        budget,
+                        || {
+                            let (bytes, _) = self.resolve_inventory_member(
+                                &manifest,
+                                id,
+                                purpose,
+                                purpose == "read",
+                                &mut tree,
+                            )?;
+                            Self::decode_document(&bytes, |profile| {
+                                Ok(self
+                                    .resolve_member_in(
+                                        &manifest,
+                                        profile,
+                                        purpose,
+                                        purpose == "read",
+                                        &mut tree,
+                                    )?
+                                    .0)
+                            })
+                        },
+                        kind,
+                        subject,
+                        scope,
+                    ))
+                },
+            )?;
             Ok(page.finish(finished))
         })
     }
@@ -558,18 +579,16 @@ impl Page {
         }
         self.examined += 1;
         self.after = Some(id);
-        if id.is_record() {
-            match read() {
-                Ok(d)
-                    if kind.is_none_or(|k| k == d.kind)
-                        && subject.is_none_or(|t| t == d.subject)
-                        && scope.is_none_or(|t| t == d.scope) =>
-                {
-                    self.ids.push(id)
-                }
-                Err(_) => self.excluded += 1,
-                _ => {}
+        match read() {
+            Ok(d)
+                if kind.is_none_or(|k| k == d.kind)
+                    && subject.is_none_or(|t| t == d.subject)
+                    && scope.is_none_or(|t| t == d.scope) =>
+            {
+                self.ids.push(id)
             }
+            Err(_) => self.excluded += 1,
+            _ => {}
         }
         true
     }

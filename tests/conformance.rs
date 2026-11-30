@@ -43,7 +43,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
     std::fs::write(root.join("kit.json"), include_bytes!("../spec/kits/A.json"))?;
     std::fs::write(
         root.join("model.json"),
-        br#"{"losses":[[1]],"joint_masses":[[1]],"loss_unit":"tick","acquisition_cost":0}"#,
+        br#"{"losses":[[0,3002399751580331],[3002399751580331,0]],"joint_masses":[[3,0],[0,3]],"loss_unit":"tick","acquisition_cost":3002399751580331}"#,
     )?;
     let run = |args: &[&str]| -> Result<Vec<u8>> {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
@@ -61,7 +61,14 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
     run(&["capabilities"])?;
     run(&["kit", "kit.json", &naome_protocol::kit::pin()])?;
     run(&["keygen", "seed"])?;
-    run(&["value", "model.json"])?;
+    let value: Value = serde_json::from_slice(&run(&["value", "model.json"])?)?;
+    assert_eq!(
+        value,
+        json!({
+            "prior_loss_numerator":"9007199254740993", "posterior_loss_numerator":"0",
+            "net_gain_numerator":"-9007199254740993", "denominator":"6"
+        })
+    );
     run(&["trial", "trial"])?;
     let submission = run(&["suite", "trial/conformance"])?;
     std::fs::write(root.join("submission.json"), submission)?;
@@ -87,6 +94,12 @@ fn capabilities_identify_the_writer_used_for_each_correction_policy() -> Result<
         String::from_utf8_lossy(&output.stderr)
     );
     let capabilities: Value = serde_json::from_slice(&output.stdout)?;
+    let compiled_modes = if cfg!(feature = "semantic-search") {
+        json!(["lexical", "semantic", "hybrid"])
+    } else {
+        json!(["lexical"])
+    };
+    assert_eq!(capabilities["compiled_search_modes"], compiled_modes);
     let methods: BTreeSet<String> =
         serde_json::from_value(capabilities["argument_methods"].clone())?;
     assert!(methods.contains("reviewed-warrant"));
