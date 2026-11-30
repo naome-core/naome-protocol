@@ -407,7 +407,7 @@ fn publication_and_replication_charge_the_same_linked_witnesses() -> Result<()> 
         used += source.resolve(&sample, id, "read")?.len();
     }
     let mut mirror = Archive::memory()?;
-    mirror.import(&source.export(&linked, "read")?)?;
+    mirror.import_trusted_bundle(&source.export(&linked, "read")?)?;
 
     let remaining = MAX_RELEASE_BYTES - used + 16;
     let exact = select(remaining)?.id()?;

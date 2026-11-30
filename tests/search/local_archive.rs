@@ -208,13 +208,16 @@ fn offline_imports_preserve_search_context_across_reopen() -> Result<()> {
     let mut stream = Vec::new();
     peer.export_stream(&latest, "read", &mut stream)?;
     for recipient in [&mut local, &mut mirror] {
-        assert_eq!(recipient.import(&first_packet)?, first_id);
-        assert_eq!(recipient.import_stream(stream.as_slice())?, latest_id);
+        assert_eq!(recipient.import_trusted_bundle(&first_packet)?, first_id);
+        assert_eq!(
+            recipient.import_trusted_stream(stream.as_slice())?,
+            latest_id
+        );
     }
     assert_eq!(mirror.search_head(None)?.id()?, first_id);
     // A round trip of a local snapshot should not turn it into a remote default.
     let ours = local.export(&work, "read")?;
-    assert_eq!(local.import(&ours)?, work_id);
+    assert_eq!(local.import_trusted_bundle(&ours)?, work_id);
     drop(local);
 
     let local = Archive::open(&database)?;

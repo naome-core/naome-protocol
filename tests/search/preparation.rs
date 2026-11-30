@@ -81,12 +81,12 @@ fn partial_text_import_resumes_and_withdrawal_purges_dependent_postings() -> Res
     subset.packets.retain(|packet| packet.id != chunk);
     subset.omitted.insert(chunk);
     let mut recipient = Archive::memory()?;
-    let head = recipient.import(&subset)?;
+    let head = recipient.import_trusted_bundle(&subset)?;
     let snapshot = recipient.head(head)?;
     let query = "獨特校準資料";
     let partial = recipient.find(&snapshot, query, SearchOptions::default(), None)?;
     assert!(partial.index_complete && partial.limited_coverage && partial.hits.is_empty());
-    recipient.import(&origin.export(&origin.head(head)?, "read")?)?;
+    recipient.import_trusted_bundle(&origin.export(&origin.head(head)?, "read")?)?;
     let complete = recipient.find(&snapshot, query, SearchOptions::default(), None)?;
     assert!(complete.index_complete && !complete.limited_coverage);
     let hit = &complete.hits[0];

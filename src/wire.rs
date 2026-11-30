@@ -33,6 +33,12 @@ impl Id {
     pub fn blob(bytes: &[u8]) -> Self {
         Self::new(1, 1, b"REP-blob", bytes)
     }
+    /// Compute the ordinary blob ID incrementally, without retaining the file.
+    pub fn read_blob_id(mut reader: impl std::io::Read) -> Result<Self> {
+        let mut hash = Sha256::new_with_prefix(b"REP-blob\0");
+        std::io::copy(&mut reader, &mut hash)?;
+        Ok(Self::from_blob_digest(hash.finalize().into()))
+    }
     pub fn blob_digest(self) -> Option<[u8; 32]> {
         (self.class == 1).then_some(self.digest)
     }

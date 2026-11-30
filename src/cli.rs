@@ -45,18 +45,25 @@ pub struct ConformanceLimits {
     /// Maximum bytes per cases file, evidence key, or serialized submission, including whitespace.
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     max_bytes: usize,
+    /// Maximum total bytes of distinct referenced exchange packet files.
+    #[arg(long, default_value_t = crate::conformance::DEFAULT_PACKET_BYTES)]
+    max_packet_bytes: u64,
 }
 
 impl ConformanceLimits {
-    fn read<T: DeserializeOwned>(&self, path: &Path) -> Result<T> {
-        let bytes = load(path, self.max_bytes).with_context(|| {
+    fn file(&self, path: &Path) -> Result<Vec<u8>> {
+        load(path, self.max_bytes).with_context(|| {
             format!(
                 "reading {} with --max-bytes {}",
                 path.display(),
                 self.max_bytes
             )
-        })?;
-        Ok(serde_json::from_slice(&bytes)?)
+        })
+    }
+
+    fn identified<T: DeserializeOwned>(&self, path: &Path) -> Result<(T, Id)> {
+        let bytes = self.file(path)?;
+        Ok((serde_json::from_slice(&bytes)?, Id::blob(&bytes)))
     }
 }
 
@@ -74,6 +81,8 @@ pub enum ArchiveCommand {
     Suite {
         directory: PathBuf,
         #[command(flatten)]
+        work: crate::conformance::SuiteWork,
+        #[command(flatten)]
         limits: ConformanceLimits,
     },
     /// Compare submitted receipts with a suite's adjudicated evidence.
@@ -81,6 +90,9 @@ pub enum ArchiveCommand {
         /// Directory containing the cases and their expected evidence.
         directory: PathBuf,
         submission: PathBuf,
+        /// Require this independently obtained conformance suite ID before grading.
+        #[arg(long)]
+        expected_suite: Option<Id>,
         #[command(flatten)]
         limits: ConformanceLimits,
     },
@@ -222,11 +234,11 @@ pub enum ArchiveCommand {
         #[arg(long)]
         explain_warrants: bool,
     },
-    /// Re-run the recorded evaluator and compare the result with the saved receipt.
+    /// Compare the receipt with a replay on its historical horizon. Use reassess to evaluate a later snapshot.
     Replay(DeferredArgs<research::ReplayArguments>),
     /// Re-evaluate a saved query at the given snapshot and save a linked successor receipt.
     Reassess(DeferredArgs<research::ReassessArguments>),
-    /// Serialize a bounded inventory with its permitted objects for offline exchange.
+    /// Export a verified exchange page by default. Continue with the returned cursor until complete.
     Export {
         head: Id,
         /// Disclose selected readable objects with shared membership and access proofs. Repeat for multiple IDs.
@@ -239,6 +251,9 @@ pub enum ArchiveCommand {
         /// Send the next read-only range with witnesses shared across acknowledged pages.
         #[arg(long, conflicts_with = "stream")]
         paged: bool,
+        /// Write a JSON bundle for recipients who trust the sender's blob access policies.
+        #[arg(long, conflicts_with_all = ["paged", "member", "stream"])]
+        trusted_bundle: bool,
         /// Write the inventory once, followed by an ordered stream of packets.
         #[arg(long, conflicts_with_all = ["after", "limit"])]
         stream: bool,
@@ -248,7 +263,7 @@ pub enum ArchiveCommand {
     },
     /// Import an exchange file into the archive.
     #[command(
-        long_about = "Import an exchange file into the archive.\n\nVerified paged imports require an independently obtained --expected-head. JSON bundles and --stream rely on the sender for blob access policies."
+        long_about = "Import an exchange file into the archive.\n\nThe default verifies an exchange page against an independently obtained --expected-head. For JSON bundles and streams, --trust-sender explicitly accepts the sender's blob access policies."
     )]
     Import {
         file: PathBuf,
@@ -256,7 +271,7 @@ pub enum ArchiveCommand {
         #[arg(long, conflicts_with_all = ["stream", "member_head"])]
         paged: bool,
         /// Independently obtained snapshot ID. Required for verified paged imports.
-        #[arg(long, requires = "paged")]
+        #[arg(long, conflicts_with_all = ["member_head", "trust_sender", "stream"])]
         expected_head: Option<Id>,
         /// Interpret a point disclosure against this independently obtained head.
         #[arg(long, conflicts_with = "stream")]
@@ -266,10 +281,13 @@ pub enum ArchiveCommand {
         max_bytes: Option<u64>,
         /// Set the archive-wide limit for unfinished page imports on success (initially 256 MiB).
         /// Charges include packets per transfer, witness pages, checkpoints and backlink entries.
-        #[arg(long, requires = "paged")]
+        #[arg(long, conflicts_with_all = ["trust_sender", "member_head", "stream"])]
         max_staged_bytes: Option<u64>,
+        /// Explicitly trust sender-supplied blob access policies for a JSON bundle or stream.
+        #[arg(long, conflicts_with_all = ["paged", "member_head"])]
+        trust_sender: bool,
         /// Read a stream from a trusted sender that supplies the blob access policies.
-        #[arg(long)]
+        #[arg(long, requires = "trust_sender")]
         stream: bool,
     },
     /// Inspect verified and trusted paged import checkpoints for a snapshot.
@@ -347,9 +365,10 @@ pub enum ArchiveCommand {
         scope: String,
         public_key: String,
     },
-    /// Define a unit-specific shared resource pool.
+    /// Allocate this unit's capacity once in this archive. Sign the returned reservation_ledger
+    /// into each execution authority. Independent writable archives require disjoint allocations.
     Resource { unit: String, capacity: u64 },
-    /// Reserve one authorised attempt before a facility executes it.
+    /// Reserve an attempt in the single writable ledger named by the signed authority.
     Reserve {
         head: Id,
         request: PathBuf,
@@ -448,24 +467,47 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             ensure!(cases.iter().all(|c| c.matches), "vector mismatch");
             Ok(())
         }
-        ArchiveCommand::Suite { directory, limits } => {
-            let cases = limits.read(&directory.join("cases.json"))?;
-            let report = crate::conformance::report(&directory, &cases, limits.max_bytes)?;
+        ArchiveCommand::Suite {
+            directory,
+            limits,
+            work,
+        } => {
+            let cases = serde_json::from_slice(&limits.file(&directory.join("cases.json"))?)?;
+            let report = crate::conformance::report(
+                &directory,
+                &cases,
+                limits.max_bytes,
+                &work,
+                limits.max_packet_bytes,
+            )?;
             Ok(std::io::stdout().lock().write_all(&report)?)
         }
         ArchiveCommand::Grade {
             directory,
             submission,
+            expected_suite,
             limits,
         } => {
             use crate::conformance::{family_scores, grade, grade_evidence};
             ensure!(directory.is_dir(), "expected a conformance suite directory");
-            let cases = limits.read(&directory.join("cases.json"))?;
-            let expected = limits.read(&directory.join("evidence.json"))?;
-            let receipts = limits.read(&submission)?;
+            let (cases, cases_id) = limits.identified(&directory.join("cases.json"))?;
+            let (expected, evidence_id) = limits.identified(&directory.join("evidence.json"))?;
+            let suite_id = crate::conformance::suite_id(
+                &directory,
+                &cases,
+                cases_id,
+                evidence_id,
+                limits.max_packet_bytes,
+            )?;
+            ensure!(
+                expected_suite.is_none_or(|id| id == suite_id),
+                "conformance suite ID differs from --expected-suite"
+            );
+            let receipts = serde_json::from_slice(&limits.file(&submission)?)?;
             let mut grade = grade(&expected, &receipts)?;
             grade_evidence(&cases, &expected, &receipts, &mut grade)?;
             let mut report = serde_json::to_value(&grade)?;
+            report["suite_id"] = json!(suite_id);
             report["mode"] = json!("receipts");
             report["by_family"] = serde_json::to_value(family_scores(cases, &expected, &grade)?)?;
             print(report)?;
@@ -543,8 +585,10 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             )?)
         }
         ArchiveCommand::Init => {
-            open()?;
-            print(json!({"profile":Id::blob(profile::PROFILE),"public":public}))
+            let db = open()?;
+            print(
+                json!({"profile":Id::blob(profile::PROFILE),"public":public,"reservation_ledger":db.reservation_ledger()?}),
+            )
         }
         ArchiveCommand::Status => {
             let path = std::path::absolute(&db_path)?;
@@ -623,12 +667,17 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             print(reader()?.read_head(head, id, &purpose)?)
         }
         ArchiveCommand::Question(DeferredArgs(research::QuestionArguments {
+            trusted_readback_key,
             id,
             head,
             budget,
         })) => {
             let db = reader()?;
-            print(db.question_at(head, id, budget)?)
+            let mut view = db.question_at(head, id, budget)?;
+            if !trusted_readback_key.is_empty() {
+                view.assess_readback_signers(&trusted_readback_key.into_iter().collect());
+            }
+            print(view)
         }
         ArchiveCommand::Resolve {
             head,
@@ -700,7 +749,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             evaluation::check_receipt_budget(&q)?;
             let db = open()?;
             let (id, r) = db.assess_and_deposit(head, &q)?;
-            let mut output = json!({"id":id,"receipt":r});
+            let mut output = json!({"id":id,"receipt":r,"assessment_scope":evaluation::AssessmentScope::new(head, &q, None)});
             if explain_warrants {
                 let mut details = std::collections::BTreeMap::new();
                 for proof in &r.argument_evidence {
@@ -764,10 +813,11 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             after,
             limit,
             stream,
-            paged,
+            trusted_bundle,
+            paged: _,
         } => {
             let db = reader()?;
-            if paged {
+            if member.is_empty() && !stream && !trusted_bundle {
                 ensure!(purpose == "read", "incremental pages require read purpose");
                 let limit = limit.unwrap_or(64);
                 let page = db.export_exchange_page(head, after, limit)?;
@@ -823,16 +873,17 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             stream,
             max_bytes,
             max_staged_bytes,
-            paged,
+            paged: _,
+            trust_sender,
             member_head,
             expected_head,
         } => {
             let file = File::open(file)?;
-            if paged {
-                let page = crate::store::ExchangePage::read(file)?;
+            if !trust_sender && member_head.is_none() {
                 let head = expected_head.context(
-                    "verified paged import requires an independently obtained --expected-head",
+                    "verified import requires an independently obtained --expected-head",
                 )?;
+                let page = crate::store::ExchangePage::read(file)?;
                 ensure!(
                     page.progress().head == head,
                     "exchange page does not match expected head"
@@ -840,24 +891,25 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 let mut db = open()?;
                 let progress =
                     db.import_pinned_exchange_page_with_limit(head, &page, max_staged_bytes)?;
-                return print(progress);
+                let mut report = serde_json::to_value(progress)?;
+                report["trust_basis"] = json!("pinned-custody");
+                return print(report);
             }
             let mut db = open()?;
             if let Some(head) = member_head {
                 let ids = db.import_members(head, &crate::store::MemberProof::read(file)?)?;
-                match ids.as_slice() {
-                    [id] => print(id),
-                    _ => print(ids),
-                }
+                print(json!({"head": head, "members": ids, "trust_basis": "pinned-member-proof"}))
             } else if stream {
                 let limit = max_bytes.unwrap_or(256 * 1024 * 1024);
                 ensure!(
                     file.metadata()?.len() <= limit,
                     "stream exceeds receiver byte limit"
                 );
-                print(db.import_stream_with_limit(BufReader::new(file), limit)?)
+                let head = db.import_trusted_stream_with_limit(BufReader::new(file), limit)?;
+                print(json!({"head":head,"trust_basis":"sender-supplied-blob-access"}))
             } else {
-                print(db.import(&Bundle::read(file)?)?)
+                let head = db.import_trusted_bundle(&Bundle::read(file)?)?;
+                print(json!({"head":head,"trust_basis":"sender-supplied-blob-access"}))
             }
         }
         ArchiveCommand::Project {
@@ -985,7 +1037,13 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             )?;
             print("pass")
         }
-        ArchiveCommand::Resource { unit, capacity } => open()?.resource(&unit, capacity),
+        ArchiveCommand::Resource { unit, capacity } => {
+            let db = open()?;
+            db.resource(&unit, capacity)?;
+            print(
+                json!({"unit":unit,"capacity":capacity,"reservation_ledger":db.reservation_ledger()?}),
+            )
+        }
         ArchiveCommand::Reserve {
             head,
             request,
@@ -1007,13 +1065,13 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             public_key,
         } => {
             let db = open()?;
-            db.reconcile_attempt(
+            print(db.reconcile_attempt(
                 &db.head(head)?,
                 &attempt,
                 occurrence,
                 signature,
                 &[public_key].into(),
-            )
+            )?)
         }
         ArchiveCommand::Revoke { authority } => open()?.revoke(authority),
         ArchiveCommand::Withdraw { id } => open()?.withdraw(id),

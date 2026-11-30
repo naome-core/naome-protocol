@@ -1,7 +1,8 @@
-use super::{OpenTask, Receipt, Standing, default_byte_limit};
+use super::{AssessmentScope, OpenTask, Receipt, Standing, default_byte_limit};
 use crate::{
+    executor::ReadbackAttestation,
     payload::CAPTURED_EVIDENCE_SCOPE,
-    profile::{DependencyRole, Document, Kind, Link, RESEARCH_POLICY, verify_attestation},
+    profile::{DependencyRole, Document, Kind, Link},
     store::{
         Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader,
         Snapshot,
@@ -22,6 +23,19 @@ pub struct QuestionView {
     pub unscanned_records_from: Option<Id>,
 }
 
+impl QuestionView {
+    /// Apply the recipient's readback signer policy to the signatures verified in this view.
+    pub fn assess_readback_signers(&mut self, trusted: &BTreeSet<String>) {
+        for signature in self
+            .records
+            .iter_mut()
+            .flat_map(|record| &mut record.readback_attestations)
+        {
+            signature.signer_trusted = Some(trusted.contains(&signature.signer));
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct QuestionRecord {
     pub id: Id,
@@ -37,12 +51,17 @@ pub struct QuestionRecord {
     /// Signatures over this occurrence that match its scope and the named public key.
     /// Trust in the signer is a separate decision for the recipient.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub readback_attestations: Vec<Id>,
+    pub readback_attestations: Vec<ReadbackAttestation>,
     /// Readability of the descriptor's referenced chunks at this horizon.
     /// Materialization separately checks their sequence, length and digest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_availability: Option<ReadStatus>,
     pub reported_standing: Option<Standing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assessment_scope: Option<AssessmentScope>,
+    /// Direct reassessments among the readable records reached at the enclosing horizon.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub visible_reassessments: Vec<Id>,
     pub open_checks: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_tasks: Option<BTreeSet<OpenTask>>,
@@ -369,25 +388,24 @@ impl QuestionWalk<'_> {
             QuestionBacklinks::Scanned(_) => self.scan_remaining()?,
         }
         let (related, mut unavailable_inputs) = self.related(question)?;
-        let mut signatures: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+        let mut signatures: BTreeMap<Id, Vec<ReadbackAttestation>> = BTreeMap::new();
+        let mut successors: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
         for &id in &related {
             let document = &self.documents[&id];
+            if document.kind == Kind::Assessment
+                && let Ok(previous) = document.one("reassessed-from")
+            {
+                successors.entry(previous).or_default().push(id);
+            }
             if is_readback(document)
                 && let Ok(target) = document.one("signed-original")
                 && related.contains(&target)
                 && let Some(occurrence) = self.documents.get(&target)
                 && occurrence.kind == Kind::Occurrence
-                && verify_attestation(
-                    document,
-                    target,
-                    &occurrence.scope,
-                    "readback",
-                    RESEARCH_POLICY,
-                    &[document.subject.clone()].into(),
-                )
-                .is_ok()
+                && let Ok(attestation) =
+                    ReadbackAttestation::verify(id, document, target, &occurrence.scope, None)
             {
-                signatures.entry(target).or_default().push(id);
+                signatures.entry(target).or_default().push(attestation);
             }
         }
         let records = related
@@ -405,6 +423,7 @@ impl QuestionWalk<'_> {
                     document,
                     &related,
                     signatures.remove(id).unwrap_or_default(),
+                    successors.remove(id).unwrap_or_default(),
                     chunk_availability,
                 )
             })
@@ -432,12 +451,16 @@ fn question_record(
     id: Id,
     document: Document,
     related: &BTreeSet<Id>,
-    readback_attestations: Vec<Id>,
+    readback_attestations: Vec<ReadbackAttestation>,
+    visible_reassessments: Vec<Id>,
     chunk_availability: Option<ReadStatus>,
 ) -> QuestionRecord {
     let record: Option<Receipt> = (document.kind == Kind::Assessment)
         .then(|| document.field("original_transcript").ok())
         .flatten();
+    let assessment_scope = record
+        .as_ref()
+        .and_then(|_| AssessmentScope::reported(&document).ok());
     let text = super::finite_sets::display_claim(&document)
         .or_else(|| super::science::RawChange::display_claim(&document))
         .or_else(|| super::typed_outcome::display(&document))
@@ -474,7 +497,11 @@ fn question_record(
             .into_iter()
             .filter(|link| related.contains(&link.target))
             .collect(),
-        reported_standing: record.as_ref().and_then(|receipt| receipt.result),
+        reported_standing: assessment_scope
+            .as_ref()
+            .and_then(|_| record.as_ref()?.result),
+        assessment_scope,
+        visible_reassessments,
         open_checks: record
             .as_ref()
             .map(Receipt::obligations)

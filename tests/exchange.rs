@@ -44,7 +44,7 @@ fn published_offline_exchange_matches_native_export_and_import() -> Result<()> {
     );
 
     let mut recipient = Archive::memory()?;
-    let imported = recipient.import(&example)?;
+    let imported = recipient.import_trusted_bundle(&example)?;
     assert_eq!(imported, head.id()?);
     assert_eq!(
         recipient.resolve(&recipient.head(imported)?, id, "read")?,
@@ -71,6 +71,7 @@ fn cli_export_preserves_exchange_bytes_and_existing_files() -> Result<()> {
         .arg("--db")
         .arg(&db)
         .arg("export")
+        .arg("--trusted-bundle")
         .arg(head.id()?.to_string())
         .arg(&path);
     let first = command.output()?;
@@ -136,7 +137,7 @@ fn opaque_records_travel_partial_search_reports_frontier_and_withdrawal_survives
     let blob = a.blob(b"retirable", public)?;
     let s = a.snapshot("archive", BTreeSet::new())?;
     let bundle = a.export(&s, "read")?;
-    b.import(&bundle)?;
+    b.import_trusted_bundle(&bundle)?;
     assert_eq!(b.resolve(&s, id, "read")?, r.encode());
     assert!(b.read(&s, id, "read").is_err());
     let limited = b.explain(&s, &[id], "read", 1, 10);
@@ -145,12 +146,12 @@ fn opaque_records_travel_partial_search_reports_frontier_and_withdrawal_survives
     let second = b.discover(&s, None, None, None, "read", 1, first.after)?;
     assert_ne!(first.after, second.after);
     b.withdraw(blob)?;
-    b.import(&bundle)?;
+    b.import_trusted_bundle(&bundle)?;
     assert!(b.resolve(&s, blob, "read").is_err());
     let mut broken = a.export(&s, "read")?;
     broken.packets.last_mut().unwrap().hex.push_str("01");
     let mut fresh = Archive::memory()?;
-    assert!(fresh.import(&broken).is_err());
+    assert!(fresh.import_trusted_bundle(&broken).is_err());
     assert!(fresh.head(s.id()?).is_err());
     assert!(
         !fresh
@@ -176,7 +177,7 @@ fn custody_exchange_converges_on_the_same_inventory() -> Result<()> {
         let page = a.export_page(&s, "read", after, 2)?;
         assert!(page.packets.len() <= 2);
         assert!(page.packets.iter().all(|p| transferred.insert(p.id)));
-        b.import(&page)?;
+        b.import_trusted_bundle(&page)?;
         after = page.continuation;
         if after.is_none() {
             break;
@@ -202,7 +203,7 @@ fn offline_selection_and_exchange_support_payloads_above_the_network_limit() -> 
     assert!(!snapshot.objects.contains(&unrelated));
 
     let mut receiver = Archive::memory()?;
-    let head = receiver.import(&source.export(&snapshot, "read")?)?;
+    let head = receiver.import_trusted_bundle(&source.export(&snapshot, "read")?)?;
     assert_eq!(
         receiver.resolve(&receiver.head(head)?, selected, "read")?,
         bytes
@@ -229,7 +230,7 @@ fn streaming_exchange_preserves_identity_omissions_and_atomic_import() -> Result
     let mut recipient = Archive::memory()?;
     assert!(
         recipient
-            .import_stream(&stream[..stream.len() - 5])
+            .import_trusted_stream(&stream[..stream.len() - 5])
             .is_err()
     );
     assert!(recipient.head(snapshot.id()?).is_err());
@@ -238,7 +239,7 @@ fn streaming_exchange_preserves_identity_omissions_and_atomic_import() -> Result
             .selected_snapshot("probe", BTreeSet::new(), [payload].into())
             .is_err()
     );
-    let head = recipient.import_stream(stream.as_slice())?;
+    let head = recipient.import_trusted_stream(stream.as_slice())?;
     assert_eq!(head, snapshot.id()?);
     let received = recipient.head(head)?;
     assert_eq!(received.objects, snapshot.objects);
@@ -247,7 +248,7 @@ fn streaming_exchange_preserves_identity_omissions_and_atomic_import() -> Result
         b"permitted content"
     );
     assert!(recipient.resolve(&received, withheld, "read").is_err());
-    assert_eq!(recipient.import_stream(stream.as_slice())?, head);
+    assert_eq!(recipient.import_trusted_stream(stream.as_slice())?, head);
     Ok(())
 }
 
@@ -268,7 +269,7 @@ fn research_numbers_round_trip_through_canonical_bytes_and_offline_exchange() ->
     assert_eq!(Record::decode(&bytes)?.body, Term::Bytes(expected.to_vec()));
 
     let mut receiver = Archive::memory()?;
-    let received = receiver.import(&sender.export(&head, "read")?)?;
+    let received = receiver.import_trusted_bundle(&sender.export(&head, "read")?)?;
     let decoded = receiver.read_head(received, id, "read")?;
     assert_eq!(decoded.encode(public)?.encode(), bytes);
     assert_eq!(receiver.document(&decoded, public)?, id);

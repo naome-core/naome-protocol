@@ -60,6 +60,7 @@ pub struct Archive {
 }
 #[derive(Serialize)]
 pub struct ArchiveStatus {
+    pub reservation_ledger: String,
     pub full_snapshot: Option<WorkingSnapshot>,
     pub search_head: Option<Id>,
     pub search_pinned: bool,

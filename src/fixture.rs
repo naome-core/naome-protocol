@@ -341,7 +341,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
     let i = seed(&a)?;
     let s0 = a.head(i.s0)?;
     let published = a.head(i.published)?;
-    b.import(&a.export(&published, "read")?)?;
+    b.import_trusted_bundle(&a.export(&published, "read")?)?;
     let native_queries: Vec<_> = i
         .queries
         .iter()
@@ -395,7 +395,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
     )?;
     let n = notice(&a, i.calibration, 80, 1)?;
     let west = a.snapshot("West", [published.id()?].into())?;
-    b.import(&a.export(&west, "read")?)?;
+    b.import_trusted_bundle(&a.export(&west, "read")?)?;
     let s1 = b.snapshot("reconciled-S1", [west.id()?, full0.id()?].into())?;
     let changed = run(
         &b,
@@ -415,7 +415,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
     }
     let m = notice(&b, i.calibration, 10, 2)?;
     let s2 = b.snapshot("reconciled-S2", [s1.id()?].into())?;
-    a.import(&b.export(&s2, "read")?)?;
+    a.import_trusted_bundle(&b.export(&s2, "read")?)?;
     let original_queries = &i.queries;
     for (archive, queries) in [(&a, original_queries), (&b, &native_queries)] {
         let conflicts = run(
@@ -460,7 +460,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &["pass"],
     )?;
     let disclosure = b.project_hull(&s2, new_receipts[0], &fixture_key(3))?;
-    p.import(&disclosure.packet)?;
+    p.import_trusted_bundle(&disclosure.packet)?;
     let restricted = disclosure.packet.snapshot;
     let qs = disclosure.queries;
     run(

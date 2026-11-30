@@ -5,6 +5,8 @@ CREATE TABLE IF NOT EXISTS rep_search_selection(singleton INTEGER PRIMARY KEY CH
 CREATE TABLE IF NOT EXISTS releases(head TEXT PRIMARY KEY REFERENCES heads(id));
 CREATE TABLE IF NOT EXISTS suspended_releases(head TEXT PRIMARY KEY REFERENCES releases(head));
 CREATE VIEW IF NOT EXISTS available_releases AS SELECT head FROM releases EXCEPT SELECT head FROM suspended_releases;
+CREATE TABLE reservation_ledger(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL CHECK(length(id)=64 AND id NOT GLOB '*[^0-9a-f]*'));
+INSERT INTO reservation_ledger VALUES(1,lower(hex(randomblob(32))));
 CREATE TABLE IF NOT EXISTS limits(resource TEXT PRIMARY KEY, capacity INTEGER NOT NULL CHECK(capacity>=0));
 CREATE TABLE IF NOT EXISTS revocations(authority TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, request BLOB NOT NULL, state TEXT NOT NULL, witness TEXT);

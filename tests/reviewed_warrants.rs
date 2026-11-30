@@ -268,8 +268,8 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     let reader_dir = tempfile::tempdir()?;
     let mut reader = Archive::open(reader_dir.path().join("trial.sqlite"))?;
     let original_head = db.head(initial)?;
-    reader.import(&db.export(&original_head, "read")?)?;
-    reader.import(&db.export(&amended, "read")?)?;
+    reader.import_trusted_bundle(&db.export(&original_head, "read")?)?;
+    reader.import_trusted_bundle(&db.export(&amended, "read")?)?;
     assert_eq!(
         reader.resolve_head(initial, register, "read")?,
         b"date,event\n1 June,bridge opened\n"
@@ -619,7 +619,7 @@ fn check_interpretations_after_exchange(
     ] {
         let peer = tempfile::tempdir()?;
         let mut recipient = Archive::open(peer.path().join("trial.sqlite"))?;
-        recipient.import(&db.export(head, "read")?)?;
+        recipient.import_trusted_bundle(&db.export(head, "read")?)?;
         assert_eq!(
             recipient.read(head, second_review, "read").is_ok(),
             args.contains(&full)
@@ -1394,7 +1394,7 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             )?;
             let later = db.snapshot("historical review shared", [head.id()?].into())?;
             let mut peer = Archive::memory()?;
-            peer.import(&db.export(&later, "read")?)?;
+            peer.import_trusted_bundle(&db.export(&later, "read")?)?;
             assert!(!peer.replay_assessment(&later, signed)?.matches);
             let received = assess(&peer, &later, &query(claim, policy, &[forwarded])?)?;
             assert_eq!(received.result, Some(Standing::Unresolved));
@@ -1406,7 +1406,7 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             );
         }
         let mut peer = Archive::memory()?;
-        peer.import(&db.export(&cut, "read")?)?;
+        peer.import_trusted_bundle(&db.export(&cut, "read")?)?;
         assert_eq!(peer.assess_and_deposit(cut.id()?, &q)?, (receipt, r));
     }
     Ok(())

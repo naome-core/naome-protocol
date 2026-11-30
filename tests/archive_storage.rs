@@ -184,7 +184,7 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         ],
     )?;
     assert_eq!(
-        run("b.sqlite", &["import", "proof.json", "--member-head", head])?,
+        run("b.sqlite", &["import", "proof.json", "--member-head", head])?["members"][0],
         serde_json::to_value(stream)?
     );
     let b = Archive::open_for_read(dir.path().join("b.sqlite"))?;
@@ -203,7 +203,8 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         ],
     )?;
     let imported = run("b.sqlite", &["import", "group.json", "--member-head", head])?;
-    assert_eq!(imported, exported["members"]);
+    assert_eq!(imported["members"], exported["members"]);
+    assert_eq!(imported["trust_basis"], "pinned-member-proof");
     let origin = Archive::open(dir.path().join("a.sqlite"))?;
     origin.custody_share(head.parse()?, true)?;
     let pull = run(

@@ -148,12 +148,16 @@ impl Archive {
         })
     }
     /// Verify a stream incrementally and commit the entire inventory atomically.
-    pub fn import_stream(&mut self, input: impl BufRead) -> Result<Id> {
-        self.import_stream_with_limit(input, 256 * 1024 * 1024)
+    pub fn import_trusted_stream(&mut self, input: impl BufRead) -> Result<Id> {
+        self.import_trusted_stream_with_limit(input, 256 * 1024 * 1024)
     }
 
     /// Limit all incoming wire bytes, including witnesses, before committing any part.
-    pub fn import_stream_with_limit(&mut self, input: impl BufRead, max_bytes: u64) -> Result<Id> {
+    pub fn import_trusted_stream_with_limit(
+        &mut self,
+        input: impl BufRead,
+        max_bytes: u64,
+    ) -> Result<Id> {
         let mut input = input.take(max_bytes);
         let mut line = Vec::new();
         read_line(&mut input, &mut line, MAX_HEADER)?;

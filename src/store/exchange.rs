@@ -88,6 +88,8 @@ impl TryFrom<WireBundle> for Bundle {
     }
 }
 impl Bundle {
+    pub(crate) const MAX_FILE_BYTES: u64 = 256 << 20;
+
     fn verify_inventory(&self) -> Result<()> {
         self.snapshot
             .verify_head(self.head)
@@ -105,7 +107,7 @@ impl Bundle {
 
     /// Decode one offline exchange packet within the import byte budget.
     pub fn read(reader: impl Read) -> Result<Self> {
-        Self::read_bounded(reader, 256 * 1024 * 1024)
+        Self::read_bounded(reader, Self::MAX_FILE_BYTES)
     }
 
     fn read_bounded(reader: impl Read, limit: u64) -> Result<Self> {
@@ -289,7 +291,7 @@ impl Archive {
         self.packet(s, id, purpose).ok()
     }
 
-    pub fn import(&mut self, b: &Bundle) -> Result<Id> {
+    pub fn import_trusted_bundle(&mut self, b: &Bundle) -> Result<Id> {
         b.verify_inventory()?;
         let tx = self.db.unchecked_transaction()?;
         let witnesses = Witnesses::begin(&tx)?;

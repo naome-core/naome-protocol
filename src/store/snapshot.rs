@@ -768,6 +768,7 @@ impl Archive {
                 .query_row([full.as_ref().map_or(0, |seal| seal.2)], |row| row.get(0))?;
             let (_, current_epoch) = self.archive_revision()?;
             Ok(super::ArchiveStatus {
+                reservation_ledger: self.reservation_ledger()?,
                 search_head,
                 search_pinned: pin.is_some(),
                 pending_objects: u64::try_from(pending_objects)?,

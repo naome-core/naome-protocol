@@ -21,12 +21,23 @@ pub struct CaptureArguments {
 #[derive(Args)]
 pub struct QuestionArguments {
     pub(super) id: Id,
+    /// Public key accepted for readback in this question. Repeat for each trusted signer.
+    #[arg(long, value_parser = readback_key)]
+    pub(super) trusted_readback_key: Vec<String>,
     /// Use this snapshot instead of the active search snapshot.
     #[arg(long)]
     pub(super) head: Option<Id>,
     /// Candidate limit per scan of records, incoming links, or dependencies. Payload reads share a 64 MiB limit.
     #[arg(long, default_value_t = 1000)]
     pub(super) budget: usize,
+}
+
+fn readback_key(value: &str) -> Result<String, String> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(value, &mut bytes)
+        .map_err(|_| "expected a 32-byte hexadecimal readback key")?;
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| "invalid Ed25519 readback key")?;
+    Ok(hex::encode(bytes))
 }
 
 #[derive(Args)]

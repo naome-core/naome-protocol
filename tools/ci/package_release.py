@@ -34,7 +34,7 @@ def transfer_paged(run, head, prefix, receiver, *, sender=None, limit=16):
         after = ["--after", cursor] if cursor else []
         sent = run(*origin, "export", head, page, "--paged", "--limit", str(limit), *after)
         accepted = run(*receive, page, *pin)
-        if accepted != sent:
+        if accepted.pop("trust_basis") != "pinned-custody" or accepted != sent:
             raise ValueError("receiver acknowledged a different exchange range")
         if index == 1:
             retry = run(*receive, f"{prefix}-0.json", *pin)
@@ -112,13 +112,18 @@ def verify(nao, directory, version):
     (directory / "Messung µ.txt").write_bytes(reading)
     object_id = run("blob", "Messung µ.txt")
     head = run("snapshot", "release smoke", "--root", object_id)
-    for mode, options in [("json", []), ("stream", ["--stream"]), ("paged", ["--paged"])]:
+    for mode, export_options, import_options, trust in [
+        ("paged", [], ["--expected-head", head], "pinned-custody"),
+        ("json", ["--trusted-bundle"], ["--trust-sender"], "sender-supplied-blob-access"),
+        ("stream", ["--stream"], ["--stream", "--trust-sender"], "sender-supplied-blob-access"),
+    ]:
         exchange = f"exchange.{mode}"
         receiver = f"{mode} receiver.sqlite"
         resolved = f"{mode} reading.txt"
-        run("export", head, exchange, *options)
-        pin = ["--expected-head", head] if mode == "paged" else []
-        run("--db", receiver, "import", exchange, *options, *pin)
+        run("export", head, exchange, *export_options)
+        imported = run("--db", receiver, "import", exchange, *import_options)
+        if imported["head"] != head or imported["trust_basis"] != trust:
+            raise ValueError(f"{mode} import reported the wrong head or trust basis")
         invoke("--db", receiver, "resolve", head, object_id, resolved, check=True)
         if (directory / resolved).read_bytes() != reading:
             raise ValueError(f"{mode} exchange changed the payload")

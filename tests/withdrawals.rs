@@ -971,7 +971,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
     }
     let signed = sender.snapshot("both scientific judgements", [horizon].into())?;
     let mut recipient = Archive::memory()?;
-    recipient.import(&sender.export(&signed, "read")?)?;
+    recipient.import_trusted_bundle(&sender.export(&signed, "read")?)?;
     let raw_readback = assess(
         &recipient,
         &signed,

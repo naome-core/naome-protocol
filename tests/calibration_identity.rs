@@ -153,7 +153,7 @@ impl Scenario {
         let local_archive = archive.snapshot("South measurement laboratory", Default::default())?;
         let local_inventory = manifest(&archive, &local_archive)?;
         let before = archive.snapshot("South before the notice", [local_archive.id()?].into())?;
-        archive.import(&sender.export(&export, "read")?)?;
+        archive.import_trusted_bundle(&sender.export(&export, "read")?)?;
         let imported = archive.snapshot("South with North evidence", [before.id()?].into())?;
         Ok(Self {
             archive,
@@ -465,7 +465,11 @@ fn cli_assesses_and_traces_after_import_into_fresh_archive() -> Result<()> {
         Ok(serde_json::from_slice(&output.stdout)?)
     };
     let head = head.id()?.to_string();
-    cmd(&["import", file.to_str().context("bundle path")?])?;
+    cmd(&[
+        "import",
+        "--trust-sender",
+        file.to_str().context("bundle path")?,
+    ])?;
     let assessment = cmd(&["assess", &head, query.to_str().context("query path")?])?;
     assert_eq!(assessment["receipt"]["result"], json!("refuted"));
     let impact = cmd(&[

@@ -224,7 +224,10 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
             root,
             &["import", &file, "--paged", "--expected-head", &head],
         )?;
-        assert_eq!(sent, received);
+        assert_eq!(received["trust_basis"], "pinned-custody");
+        for key in ["head", "continuation", "complete", "packets"] {
+            assert_eq!(sent[key], received[key]);
+        }
         if index == 1 {
             let resumed = run(
                 &receiver,
@@ -339,6 +342,13 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
         &["assess", identifier(&first), "query.json"],
     )?;
     let receipt = identifier(&assessment["id"]);
+    assert_eq!(
+        assessment["assessment_scope"],
+        json!({
+            "evidence_head":first,"target":claim,"policy":policy,"selected_arguments":[argument],
+            "freshness_at":null,"reassessed_from":null
+        })
+    );
     let before = fs::read(&archive)?;
     assert_eq!(run(&archive, root, &["replay", receipt])?["matches"], true);
     assert!(
@@ -369,6 +379,10 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     );
     assert_eq!(record(&plain).unwrap()["chunk_availability"], "readable");
     assert_eq!(record(&assessment["id"]).unwrap()["open_tasks"], json!([]));
+    assert_eq!(
+        record(&assessment["id"]).unwrap()["assessment_scope"],
+        assessment["assessment_scope"]
+    );
     assert!(record(&other_question).is_none() && record(&unrelated).is_none());
     let limited = run(
         &archive,
@@ -416,6 +430,33 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
         .success()
     );
     assert_eq!(fs::read(&archive)?, before);
+    let next = run(
+        &archive,
+        root,
+        &["reassess", receipt, "--head", identifier(&head)],
+    )?;
+    let with_next = run(&archive, root, &["snapshot", "--continue"])?;
+    let inspect = |cut: &Value| {
+        run(
+            &archive,
+            root,
+            &["question", identifier(&question), "--head", identifier(cut)],
+        )
+    };
+    for (cut, visible) in [(&head, Value::Null), (&with_next, json!([next["id"]]))] {
+        let view = inspect(cut)?;
+        let rows = view["records"].as_array().unwrap();
+        let original = rows
+            .iter()
+            .find(|row| row["id"] == assessment["id"])
+            .unwrap();
+        assert_eq!(original["visible_reassessments"], visible);
+        if cut == &with_next {
+            let successor = rows.iter().find(|row| row["id"] == next["id"]).unwrap();
+            assert_eq!(successor["assessment_scope"]["reassessed_from"], receipt);
+            assert_eq!(successor["assessment_scope"]["evidence_head"], head);
+        }
+    }
     let chunk = Id::blob(b"Retained scratch work").to_string();
     assert!(
         invoke(&archive, root, &["withdraw", &chunk])?
@@ -526,7 +567,7 @@ fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
         ],
     )?;
     let signed = run(&archive, root, &["snapshot", "--continue"])?;
-    for (head, expected) in [(&unsigned, Value::Null), (&signed, json!([signature]))] {
+    for head in [&unsigned, &signed] {
         let view = run(
             &archive,
             root,
@@ -540,12 +581,37 @@ fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
         let records = view["records"].as_array().unwrap();
         let record = records.iter().find(|row| row["id"] == occurrence).unwrap();
         assert_eq!(record["execution_status"], "not-executed");
-        assert_eq!(record["readback_attestations"], expected);
+        let expected = (head == &signed).then(|| json!([{"id":signature,"signer":signer,"signature_valid":true,"signer_trusted":null}]));
+        assert_eq!(record.get("readback_attestations"), expected.as_ref());
         let attestation = records.iter().find(|row| row["id"] == signature);
         assert_eq!(
             attestation.map(|row| &row["subject"]),
             (head == &signed).then_some(&signer)
         );
+    }
+    let other = run(&archive, root, &["keygen", "another.key"])?;
+    for (trusted, expected) in [(&signer, true), (&other, false)] {
+        let view = run(
+            &archive,
+            root,
+            &[
+                "question",
+                identifier(&question),
+                "--head",
+                identifier(&signed),
+                "--trusted-readback-key",
+                identifier(trusted),
+            ],
+        )?;
+        let row = view["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == occurrence)
+            .unwrap();
+        assert_eq!(row["readback_attestations"][0]["signer_trusted"], expected);
+        assert_eq!(row["readback_attestations"][0]["signature_valid"], true);
+        assert_eq!(row["execution_status"], "not-executed");
     }
     assert_eq!(
         run(
@@ -651,11 +717,20 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     assert_eq!(replay["matches"], true);
     assert_eq!(replay["head"], json!(case.s0));
     assert_eq!(replay["replayed"]["result"], "supported");
+    assert_eq!(replay["verification"], "historical-replay-only");
+    assert_eq!(replay["assessment_scope"]["evidence_head"], json!(case.s0));
+    assert_eq!(
+        replay["assessment_scope"]["selected_arguments"],
+        json!(case.queries[2].arguments)
+    );
+    assert_eq!(replay["assessment_scope"]["reassessed_from"], Value::Null);
     assert_eq!(fs::read(&path)?, before);
 
     let changed = run(&path, root, &["reassess", &receipt, "--head", &corrected])?;
     assert_eq!(changed["previous_standing"], "supported");
     assert_eq!(changed["receipt"]["result"], "refuted");
+    assert_eq!(changed["assessment_scope"]["evidence_head"], corrected);
+    assert_eq!(changed["assessment_scope"]["reassessed_from"], receipt);
     assert_eq!(changed["head"], corrected);
     assert_ne!(changed["id"], receipt);
     assert_eq!(
@@ -871,7 +946,7 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
     let permissions = record_bytes(&graph.visited)? + PUBLIC.len();
     let exact = scan + permissions;
     let mut receiver = Archive::memory()?;
-    receiver.import(&sender.export(&published, "read")?)?;
+    receiver.import_trusted_bundle(&sender.export(&published, "read")?)?;
     let mut receipts = std::collections::BTreeSet::new();
     for peer in [&sender, &receiver] {
         let evidence = peer.head(trial.s0)?;
@@ -1406,7 +1481,16 @@ fn put_respects_explicit_profile_for_identical_observation_fields() -> Result<()
     )?;
     let recipient = root.join("recipient.sqlite");
     assert_eq!(
-        run(&recipient, root, &["import", "observations.json"])?,
+        run(
+            &recipient,
+            root,
+            &[
+                "import",
+                "observations.json",
+                "--expected-head",
+                identifier(&head)
+            ]
+        )?["head"],
         head
     );
     for (id, profile) in [(&research, general), (&paired, measurement)] {
@@ -1484,7 +1568,10 @@ fn json_import_accepts_only_manifests_the_archive_can_reopen() -> Result<()> {
     bundle["head"] = json!(manifest.id()?);
     bundle["snapshot"] = json!(manifest);
     fs::write(root.join("transfer.json"), serde_json::to_vec(&bundle)?)?;
-    let refused = invoke(&path, root, &["import", "transfer.json"])?;
+    let untrusted = invoke(&path, root, &["import", "transfer.json"])?;
+    assert!(!untrusted.status.success() && !path.exists());
+    assert!(String::from_utf8_lossy(&untrusted.stderr).contains("--expected-head"));
+    let refused = invoke(&path, root, &["import", "transfer.json", "--trust-sender"])?;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid snapshot commitment"));
     let payload = identifier(&bundle["packets"][1]["id"]);
@@ -1497,10 +1584,11 @@ fn json_import_accepts_only_manifests_the_archive_can_reopen() -> Result<()> {
     assert!(!admitted);
 
     fs::write(root.join("transfer.json"), bytes)?;
-    let accepted = run(&path, root, &["import", "transfer.json"])?;
+    let accepted = run(&path, root, &["import", "transfer.json", "--trust-sender"])?;
+    assert_eq!(accepted["trust_basis"], "sender-supplied-blob-access");
     let reader = Archive::open_for_read(path)?;
     assert_eq!(
-        reader.head(identifier(&accepted).parse()?)?.source,
+        reader.head(identifier(&accepted["head"]).parse()?)?.source,
         serde_json::from_slice::<Value>(bytes)?["snapshot"]["source"]
             .as_str()
             .unwrap()
@@ -1673,6 +1761,7 @@ fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> R
     for change in [
         "ALTER TABLE archive_exchange_usage ADD COLUMN obsolete TEXT",
         "DROP TRIGGER archive_catalog_append",
+        "DROP TABLE reservation_ledger",
         "DROP VIEW available_releases; CREATE VIEW available_releases AS SELECT head FROM releases",
         "DROP INDEX rep_search_sources_entry",
         "DROP INDEX custody_restricted_heads;
@@ -1762,7 +1851,11 @@ fn research_handoffs_include_followups_to_followups_at_the_pinned_horizon() -> R
             [(&old, "first.json", false), (&head, "second.json", true)]
         {
             run(&source, root, &["export", identifier(cut), name])?;
-            run(&peer, root, &["import", name])?;
+            run(
+                &peer,
+                root,
+                &["import", name, "--expected-head", identifier(cut)],
+            )?;
             for db in [&source, &peer] {
                 let inspect = |budget| {
                     run(

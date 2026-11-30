@@ -37,7 +37,7 @@ fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> 
         Kind::Authority,
         "sample",
         "lab",
-        json!({"actor":"station","operation":"observe","valid":[10,20],"ceilings":{"samples":2}}),
+        json!({"reservation_ledger":a.reservation_ledger()?,"actor":"station","operation":"observe","valid":[10,20],"ceilings":{"samples":2}}),
         vec![],
     )?;
     let sig = fixture::sign(&a, auth, "lab", "executor", 17)?;
@@ -68,9 +68,20 @@ fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> 
         ..serde_json::from_slice(&serde_json::to_vec(&req)?)?
     };
     let s = a.snapshot("station", BTreeSet::new())?;
+    let ledger = a.reservation_ledger()?;
+    let mut peer = Archive::open(dir.path().join("peer.sqlite"))?;
+    assert_ne!(peer.reservation_ledger()?, ledger);
+    peer.resource("samples", 3)?;
+    let peer_head = peer.import_trusted_bundle(&a.export(&s, "read")?)?;
+    let peer_snapshot = peer.head(peer_head)?;
+    let denied = peer
+        .reserve(&peer_snapshot, &prior, &trusted, 12)
+        .unwrap_err();
+    assert!(denied.to_string().contains("different reservation ledger"));
     assert_eq!(a.reserve(&s, &prior, &trusted, 12)?, Dispatch::Reserved);
     drop(a);
     let mut a = Archive::open(&path)?;
+    assert_eq!(a.reservation_ledger()?, ledger);
     assert!(a.reserve(&s, &req, &trusted, 21).is_err());
     // General read access does not grant the public authority required for dispatch.
     let approved = req.decision;
@@ -138,7 +149,7 @@ fn payload_check_request(archive: &Archive, descriptor: Id, attempt: &str) -> Re
         Kind::Authority,
         "sample",
         "session",
-        json!({"actor":"analyst","operation":"verify-payload","valid":[0,100],"ceilings":{"bytes":16}}),
+        json!({"reservation_ledger":archive.reservation_ledger()?,"actor":"analyst","operation":"verify-payload","valid":[0,100],"ceilings":{"bytes":16}}),
         vec![],
     )?;
     let sig = fixture::sign(archive, auth, "session", "executor", 8)?;
@@ -180,7 +191,7 @@ fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
         .unwrap_err();
     assert!(err.to_string().contains("locally withdrawn chunk"), "{err}");
     assert!(err.to_string().contains(&retired.to_string()));
-    archive.import(&bundle)?;
+    archive.import_trusted_bundle(&bundle)?;
     drop(archive);
 
     let archive = Archive::open(&db)?;
@@ -216,7 +227,27 @@ fn retry_returns_a_not_executed_readback_after_reopening() -> Result<()> {
     )?;
     let signature = fixture::sign(&a, witness, "session", "readback", 8)?;
     let head = a.snapshot("readback", [before.id()?].into())?;
-    a.reconcile_attempt(&head, &request.attempt, witness, signature, &keys)?;
+    let reconciled = cli(
+        &db,
+        &[
+            "readback",
+            &head.id()?.to_string(),
+            &request.attempt,
+            &witness.to_string(),
+            &signature.to_string(),
+            &hex::encode(key.verifying_key().to_bytes()),
+        ],
+    )?;
+    assert!(
+        reconciled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reconciled.stderr)
+    );
+    let reconciled: Value = serde_json::from_slice(&reconciled.stdout)?;
+    assert_eq!(reconciled["execution_status"], "not-executed");
+    assert_eq!(reconciled["attestation"]["signature_valid"], true);
+    assert_eq!(reconciled["attestation"]["signer_trusted"], true);
+    assert_eq!(reconciled["occurrence"], json!(witness));
     drop(a);
 
     let mut a = Archive::open(&db)?;
@@ -743,7 +774,7 @@ fn scaled_probability_tables_preserve_plan_choice_and_question_history() -> Resu
     }
     let head = archive.snapshot("selections", [snapshot.id()?].into())?;
     let mut peer = Archive::memory()?;
-    peer.import(&archive.export(&head, "read")?)?;
+    peer.import_trusted_bundle(&archive.export(&head, "read")?)?;
     for db in [&archive, &peer] {
         let view = db.question_view(&db.head(head.id()?)?, question, 1000)?;
         assert!(!view.limited_coverage);

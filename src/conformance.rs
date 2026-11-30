@@ -1,7 +1,7 @@
 use crate::{
     evaluation::{
         OpenTaskKey, Query, ReadInventory, Receipt, Standing, Status, WarrantBasis,
-        assess_with_inventory,
+        assess_with_inventory, check_receipt_budget,
     },
     store::{Archive, Bundle, Snapshot},
     wire::Id,
@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufWriter, Write},
+    io::{BufWriter, Read, Write},
     path::Path,
 };
 
@@ -256,16 +256,120 @@ pub struct CaseReceipt {
 }
 pub type Submissions = BTreeMap<String, CaseReceipt>;
 
+/// Receiver-owned ceilings on the sum of the work requested by all suite cases.
+#[derive(clap::Args)]
+pub struct SuiteWork {
+    /// Maximum sum of requested evaluation steps, charged for the scan and each argument.
+    #[arg(long, default_value_t = Self::default().max_total_steps)]
+    max_total_steps: u64,
+    /// Maximum sum of declared evaluation byte budgets for all cases.
+    #[arg(long, default_value_t = Self::default().max_evaluation_bytes)]
+    max_evaluation_bytes: u64,
+}
+
+impl Default for SuiteWork {
+    fn default() -> Self {
+        Self {
+            max_total_steps: 100_000_000,
+            max_evaluation_bytes: 256 << 30,
+        }
+    }
+}
+impl SuiteWork {
+    fn admit(&self, cases: &Cases) -> Result<()> {
+        ensure!(!cases.is_empty(), "empty conformance suite");
+        let mut steps = self.max_total_steps;
+        let mut bytes = self.max_evaluation_bytes;
+        for case in cases.values() {
+            let q = &case.query;
+            check_receipt_budget(q)?;
+            let charge = (1 + q.arguments.len() as u64)
+                .checked_mul(q.budget.max(1) as u64)
+                .context("suite step charge overflow")?;
+            steps = steps
+                .checked_sub(charge)
+                .context("suite exceeds --max-total-steps")?;
+            bytes = bytes
+                .checked_sub(q.byte_limit as u64)
+                .context("suite exceeds --max-evaluation-bytes")?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) const DEFAULT_PACKET_BYTES: u64 = 1 << 30;
+
+fn with_packet<T>(
+    dir: &Path,
+    name: &str,
+    remaining: &mut u64,
+    read: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<T> {
+    ensure!(
+        !name.is_empty()
+            && !name.starts_with('.')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)),
+        "invalid packet name"
+    );
+    let limit = (*remaining).min(Bundle::MAX_FILE_BYTES);
+    let mut reader = File::open(dir.join(name))?.take(limit + 1);
+    let value = read(&mut reader);
+    let consumed = limit + 1 - reader.limit();
+    ensure!(
+        consumed <= limit,
+        "exchange packet or aggregate packet byte limit exceeded"
+    );
+    *remaining -= consumed;
+    value
+}
+
+pub(crate) fn suite_id(
+    dir: &Path,
+    cases: &Cases,
+    cases_id: Id,
+    evidence_id: Id,
+    mut packet_budget: u64,
+) -> Result<Id> {
+    let names: BTreeSet<_> = cases.values().map(|c| c.packet.as_str()).collect();
+    let mut packets = BTreeMap::new();
+    for name in names {
+        let digest = with_packet(dir, name, &mut packet_budget, |reader| {
+            Id::read_blob_id(reader)
+        })?;
+        packets.insert(name, digest);
+    }
+    Ok(Id::blob(&serde_json::to_vec(&(
+        "REP-conformance-suite",
+        cases_id,
+        evidence_id,
+        packets,
+    ))?))
+}
+
 pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
     let mut results = BTreeMap::new();
-    visit_cases(dir, cases, |key, receipt| {
-        results.insert(key.to_owned(), receipt);
-        Ok(())
-    })?;
+    visit_cases(
+        dir,
+        cases,
+        &SuiteWork::default(),
+        DEFAULT_PACKET_BYTES,
+        |key, receipt| {
+            results.insert(key.to_owned(), receipt);
+            Ok(())
+        },
+    )?;
     Ok(results)
 }
 
-pub(crate) fn report(dir: &Path, cases: &Cases, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn report(
+    dir: &Path,
+    cases: &Cases,
+    limit: usize,
+    work: &SuiteWork,
+    packet_budget: u64,
+) -> Result<Vec<u8>> {
     // Stage the report until the full suite and its size check have succeeded.
     struct Buffer {
         bytes: Vec<u8>,
@@ -292,7 +396,7 @@ pub(crate) fn report(dir: &Path, cases: &Cases, limit: usize) -> Result<Vec<u8>>
     };
     let mut serializer = serde_json::Serializer::pretty(&mut buf);
     let mut map = serializer.serialize_map(Some(cases.len()))?;
-    visit_cases(dir, cases, |key, receipt| {
+    visit_cases(dir, cases, work, packet_budget, |key, receipt| {
         Ok(map.serialize_entry(key, &receipt)?)
     })?;
     map.end()?;
@@ -303,8 +407,11 @@ pub(crate) fn report(dir: &Path, cases: &Cases, limit: usize) -> Result<Vec<u8>>
 fn visit_cases(
     dir: &Path,
     cases: &Cases,
+    work: &SuiteWork,
+    mut packet_budget: u64,
     mut visit: impl FnMut(&str, CaseReceipt) -> Result<()>,
 ) -> Result<()> {
+    work.admit(cases)?;
     let mut packets: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for (key, case) in cases {
         packets
@@ -313,17 +420,9 @@ fn visit_cases(
             .push((key, &case.query));
     }
     for (name, queries) in packets {
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b))
-                && !name.starts_with('.'),
-            "invalid packet name"
-        );
-        let bundle = Bundle::read(File::open(dir.join(name))?)?;
+        let bundle = with_packet(dir, name, &mut packet_budget, |reader| Bundle::read(reader))?;
         let mut archive = Archive::memory()?;
-        archive.import(&bundle)?;
+        archive.import_trusted_bundle(&bundle)?;
         // All queries for this packet read the same isolated archive and snapshot.
         let mut inventory = ReadInventory::default();
         let head = bundle.snapshot.id()?;

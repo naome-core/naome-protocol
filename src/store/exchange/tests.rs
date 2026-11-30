@@ -78,7 +78,7 @@ fn both_offline_writers_share_the_callers_custody_view() -> Result<()> {
         let mut stream = Vec::new();
         reader.export_stream(&snapshot, "read", &mut stream)?;
         let mut recipient = Archive::memory()?;
-        recipient.import_stream(stream.as_slice())?;
+        recipient.import_trusted_stream(stream.as_slice())?;
         assert_eq!(
             recipient.resolve(&snapshot, payload, "read")?,
             b"research observation"
@@ -101,13 +101,13 @@ fn stream_budget_commits_the_complete_input_or_nothing() -> Result<()> {
     let maximum = stream.len() as u64;
     assert!(
         receiver
-            .import_stream_with_limit(stream.as_slice(), maximum - 1)
+            .import_trusted_stream_with_limit(stream.as_slice(), maximum - 1)
             .is_err()
     );
     assert!(receiver.raw(reading)?.is_none());
     assert!(receiver.head(snapshot.id()?).is_err());
     assert_eq!(
-        receiver.import_stream_with_limit(stream.as_slice(), maximum)?,
+        receiver.import_trusted_stream_with_limit(stream.as_slice(), maximum)?,
         snapshot.id()?
     );
     assert_eq!(
@@ -305,12 +305,12 @@ fn disclosed_historical_inventory_is_reachable_in_each_read_exchange() -> Result
         let mut receiver = Archive::memory()?;
         match mode {
             "bundle" => {
-                receiver.import(&origin.export(&disclosure, "read")?)?;
+                receiver.import_trusted_bundle(&origin.export(&disclosure, "read")?)?;
             }
             "stream" => {
                 let mut wire = Vec::new();
                 origin.export_stream_head(head, "read", &mut wire)?;
-                receiver.import_stream(wire.as_slice())?;
+                receiver.import_trusted_stream(wire.as_slice())?;
             }
             _ => {
                 let mut cursor = None;

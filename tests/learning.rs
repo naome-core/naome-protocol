@@ -170,7 +170,7 @@ fn issuing_a_label_replays_the_original_evidence_on_each_peer() -> Result<()> {
     let (receipt, _) = sender.assess_and_deposit(measured, &query)?;
     let publication = sender.snapshot("issued", [measured].into())?;
     let mut receiver = Archive::memory()?;
-    let head = receiver.import(&sender.export(&publication, "read")?)?;
+    let head = receiver.import_trusted_bundle(&sender.export(&publication, "read")?)?;
     let mut labels = BTreeSet::new();
     for peer in [&sender, &receiver] {
         let view = peer.head(head)?;
@@ -199,7 +199,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     let (receipt, _) = source.assess_and_deposit(trial.s0, &query)?;
     let small = source.snapshot("assessed", [trial.published].into())?;
     let mut unindexed = Archive::memory()?;
-    unindexed.import(&source.export(&small, "read")?)?;
+    unindexed.import_trusted_bundle(&source.export(&small, "read")?)?;
     let expected = unindexed.label(
         &unindexed.head(small.id()?)?,
         receipt,
@@ -227,7 +227,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     );
 
     let mut receiver = Archive::memory()?;
-    receiver.import(&source.export(&large, "read")?)?;
+    receiver.import_trusted_bundle(&source.export(&large, "read")?)?;
     let received = receiver.head(head)?;
     let before = receiver.snapshot_id("origin lookup", [head].into())?;
     let error = receiver
@@ -514,7 +514,7 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
             let unknown_rule = a.document(&outcome, Id::blob(PUBLIC))?;
             let published = a.snapshot("trial decisions", [issued.id()?].into())?;
             let mut receiver = Archive::memory()?;
-            receiver.import(&a.export(&published, "read")?)?;
+            receiver.import_trusted_bundle(&a.export(&published, "read")?)?;
             let admitted = [hex::encode(
                 fixture::fixture_key(21).verifying_key().to_bytes(),
             )]
@@ -969,7 +969,7 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
     let shared = common.export(&setup, "read")?;
     for (name, source_grant, observation_grant, expected) in cases {
         let mut sender = Archive::memory()?;
-        sender.import(&shared)?;
+        sender.import_trusted_bundle(&shared)?;
         let source = sender.blob(name.as_bytes(), source_grant)?;
         let outcome = sender.document(
             &Document::new(
@@ -1015,7 +1015,7 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
         }
         let published = sender.snapshot("publication", Default::default())?;
         let mut receiver = Archive::memory()?;
-        let head = receiver.import(&sender.export(&published, "read")?)?;
+        let head = receiver.import_trusted_bundle(&sender.export(&published, "read")?)?;
         for peer in [&sender, &receiver] {
             let snapshot = peer.head(head)?;
             for &(receipt, label) in &records {
@@ -1151,7 +1151,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
     }
     let source = a.snapshot("typed source", [before].into())?;
     let mut b = Archive::memory()?;
-    b.import(&a.export(&source, "read")?)?;
+    b.import_trusted_bundle(&a.export(&source, "read")?)?;
     let imported = b.head(source.id()?)?;
     let mut examples = vec![];
     for ((subject, _, _, original_value), q) in cases.iter().zip(&queries) {
@@ -1809,7 +1809,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
         let label = db.label(&logged, receipt, "synthetic", None, None)?;
         let published = db.snapshot("outcome release", [logged.id()?].into())?;
         let mut peer = Archive::memory()?;
-        peer.import(&db.export(&published, "read")?)?;
+        peer.import_trusted_bundle(&db.export(&published, "read")?)?;
         assert!(peer.replay_assessment(&published, receipt)?.matches);
         let expected_label = if standing == Supported {
             outcome_value.clone()
@@ -1843,7 +1843,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
             let historical = db.document(&old, Id::blob(PUBLIC))?;
             let delegated = forward_outcome(&db, subject, claim, historical)?;
             let later = db.snapshot("historical outcome", [published.id()?].into())?;
-            peer.import(&db.export(&later, "read")?)?;
+            peer.import_trusted_bundle(&db.export(&later, "read")?)?;
             assert!(!peer.replay_assessment(&later, historical)?.matches);
             let forwarded = evaluation::assess(
                 &peer,

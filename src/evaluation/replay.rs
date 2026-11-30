@@ -12,12 +12,49 @@ use rusqlite::{Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
+/// Evidence and argument selection for this judgement. Later snapshots require a new assessment.
+#[derive(Serialize)]
+pub struct AssessmentScope {
+    pub evidence_head: Id,
+    pub target: Id,
+    pub policy: Id,
+    pub selected_arguments: Vec<Id>,
+    pub freshness_at: Option<u64>,
+    pub reassessed_from: Option<Id>,
+}
+
+impl AssessmentScope {
+    pub(crate) fn new(head: Id, query: &Query, previous: Option<Id>) -> Self {
+        Self {
+            evidence_head: head,
+            target: query.target,
+            policy: query.policy,
+            selected_arguments: query.arguments.clone(),
+            freshness_at: query.current_at,
+            reassessed_from: previous,
+        }
+    }
+
+    pub(super) fn reported(document: &Document) -> Result<Self> {
+        let head = document.one("snapshot")?;
+        let query = document.field("original_query")?;
+        let previous = document
+            .roles("reassessed-from")
+            .next()
+            .map(|_| document.one("reassessed-from"))
+            .transpose()?;
+        Ok(Self::new(head, &query, previous))
+    }
+}
+
 #[derive(Serialize)]
 pub struct ReceiptReplay {
     pub id: Id,
     pub head: Id,
     pub evaluator: String,
     pub matches: bool,
+    pub verification: &'static str,
+    pub assessment_scope: AssessmentScope,
     pub recorded_standing: Option<Standing>,
     pub replayed: Receipt,
 }
@@ -25,6 +62,7 @@ pub struct ReceiptReplay {
 #[derive(Serialize)]
 pub struct Reassessment {
     pub previous: Id,
+    pub assessment_scope: AssessmentScope,
     pub previous_head: Id,
     pub previous_standing: Option<Standing>,
     pub head: Id,
@@ -172,6 +210,8 @@ impl Archive {
                 id,
                 head,
                 evaluator,
+                verification: "historical-replay-only",
+                assessment_scope: AssessmentScope::reported(&recorded)?,
                 matches: replay.identity == id,
                 recorded_standing: recorded.field("result")?,
                 replayed: replay.receipt,
@@ -214,6 +254,7 @@ impl Archive {
         let messages =
             |tasks: &BTreeSet<OpenTask>| tasks.iter().map(|task| task.message.clone()).collect();
         let result = Reassessment {
+            assessment_scope: AssessmentScope::new(head, &query, Some(previous)),
             previous,
             previous_head: recorded.one("snapshot")?,
             previous_standing: original.result,

@@ -30,7 +30,7 @@ use measurement::Predicate;
 pub use open_tasks::{OpenTask, OpenTaskKey};
 pub use question::{QuestionRecord, QuestionView, ReadStatus};
 pub(crate) use replay::rebuild_receipt;
-pub use replay::{Reassessment, ReceiptReplay};
+pub use replay::{AssessmentScope, Reassessment, ReceiptReplay};
 pub(crate) use reviewed_warrant::ReviewDependencies;
 pub use reviewed_warrant::WarrantReview;
 

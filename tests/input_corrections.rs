@@ -522,7 +522,7 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     }
     let s = a.snapshot("bounded routing", Default::default())?;
     let mut offline = Archive::memory()?;
-    offline.import(&a.export(&s, "read")?)?;
+    offline.import_trusted_bundle(&a.export(&s, "read")?)?;
     assert!(offline.custody_head(s.id()?).is_err());
     let expected = offline.impact(&s, notice, 1000)?;
     assert!(expected.by_kind["occurrence"].contains(&read));
@@ -665,7 +665,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
             .unwrap()
             .retain(|packet| !omissions.iter().any(|id| packet["id"] == json!(id)));
         let mut receiver = Archive::memory()?;
-        receiver.import(&serde_json::from_value(content)?)?;
+        receiver.import_trusted_bundle(&serde_json::from_value(content)?)?;
         Ok(receiver)
     };
     let receiver = receive(&[omitted])?;
@@ -827,7 +827,7 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
         .into(),
     )?;
     let mut receiver = Archive::memory()?;
-    receiver.import(&archive.export(&head, "read")?)?;
+    receiver.import_trusted_bundle(&archive.export(&head, "read")?)?;
     assert_eq!(
         receiver.resolve(&head, folio, "read")?,
         b"Folio and column coordinates in the critical edition."
@@ -925,7 +925,7 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     let (notice, signature) = study.notice(table, &row(0), erratum, ISSUER)?;
     let after = db.snapshot("corrected chart", [original.id()?].into())?;
     let mut peer = Archive::memory()?;
-    peer.import(&db.export(&after, "read")?)?;
+    peer.import_trusted_bundle(&db.export(&after, "read")?)?;
     let impact = peer.impact_with_policy(&after, notice, 1000, Some(policy))?;
     assert_eq!(impact.correction_authority, Some(signature));
     assert!(impact.frontier.is_empty());
@@ -937,7 +937,7 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     )?;
     sign(&db, withdrawal, SCOPE, "notice", ISSUER)?;
     let withdrawn = db.snapshot("withdrawn chart", [after.id()?].into())?;
-    peer.import(&db.export(&withdrawn, "read")?)?;
+    peer.import_trusted_bundle(&db.export(&withdrawn, "read")?)?;
     let whole_table = peer.impact_with_policy(&withdrawn, withdrawal, 1000, Some(policy))?;
     for (n, transform, query, count_query) in cases {
         let arg = query.arguments[0];
