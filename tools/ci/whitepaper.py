@@ -32,7 +32,7 @@ BUNDLE_DIGEST = "6ffe055852f8faf66c0acbe1a7fb27f87b869a90bad1204f3bf4d9683f597c7
 SOURCE_DATE_EPOCH = "1796083200"  # Edition 1.12, 2026-12-01 00:00 UTC.
 
 
-def build(write):
+def build(write, mismatch_output):
     target, checksum = TECTONIC_ARCHIVES[(platform.system(), platform.machine())]
     url = (
         "https://github.com/tectonic-typesetting/tectonic/releases/download/"
@@ -63,14 +63,23 @@ def build(write):
         checked_in = SPEC / pdf.name
         if write:
             shutil.copyfile(pdf, checked_in)
-        if pdf.read_bytes() != checked_in.read_bytes():
+        generated = pdf.read_bytes()
+        committed = checked_in.read_bytes()
+        digest = hashlib.sha256(generated).hexdigest()
+        if generated != committed:
+            if mismatch_output is not None:
+                shutil.copyfile(pdf, mismatch_output)
             raise ValueError(
-                "whitepaper differs from the checked-in PDF; regenerate with whitepaper.py --write"
+                f"whitepaper differs from the checked-in PDF (generated {digest}, "
+                f"checked in {hashlib.sha256(committed).hexdigest()}); "
+                "regenerate with whitepaper.py --write"
             )
-        print(f"Verified {pdf.name} ({hashlib.sha256(pdf.read_bytes()).hexdigest()})")
+        print(f"Verified {pdf.name} ({digest})")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true", help="replace the checked-in PDF with the build")
-    build(parser.parse_args().write)
+    parser.add_argument("--mismatch-output", type=Path, help="save the generated PDF on a byte mismatch")
+    args = parser.parse_args()
+    build(args.write, args.mismatch_output)

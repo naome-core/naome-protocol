@@ -115,8 +115,18 @@ jobs:
           python-version: '3.12.10'
 
       - name: Rebuild and verify the whitepaper
+        id: whitepaper
         if: ${{ inputs.package_target == 'x86_64-unknown-linux-gnu' }}
-        run: python tools/ci/whitepaper.py
+        run: python tools/ci/whitepaper.py --mismatch-output "$RUNNER_TEMP/whitepaper-mismatch.pdf"
+
+      - name: Retain the mismatched whitepaper for diagnosis
+        if: ${{ failure() && steps.whitepaper.conclusion == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: whitepaper-mismatch
+          path: ${{ runner.temp }}/whitepaper-mismatch.pdf
+          if-no-files-found: ignore
+          retention-days: 1
 
       - name: Install the qualified inference runtime
         if: ${{ inputs.model_search }}
