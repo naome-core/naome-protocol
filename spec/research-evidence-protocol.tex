@@ -15,10 +15,12 @@
 \tagpdfsetup{activate,newattribute={columnhead}{/O /Table /Scope /Column}}
 \definecolor{ink}{HTML}{172D37}
 \definecolor{accent}{HTML}{00665C}
-\newcommand{\edition}{1.11}
+\newcommand{\edition}{1.12}
+\newcommand{\editiondate}{1 December 2026}
+\newcommand{\naorelease}{v0.1.12}
 \hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,linktoc=page,
   pdftitle={NAOME Research Evidence Protocol},pdfauthor={NAOME},
-  pdfsubject={Conditional validity of scientific claims. White paper edition \edition, 29 November 2026.},
+  pdfsubject={Conditional validity of scientific claims. White paper edition \edition, \editiondate.},
   pdfkeywords={research evidence, provenance, conditional validity, reassessment},
   pdflang={en-GB},pdfdisplaydoctitle=true,bookmarksnumbered=true}
 % The prose column is 138 mm. Tables and the calibration diagram extend to the 24 mm margins.
@@ -90,28 +92,28 @@
 
 \thispagestyle{empty}
 \pdfbookmark[1]{Title and abstract}{abstract}
-{\sffamily\small\bfseries\color{accent}\tagtext{P}{PROTOCOL WHITE PAPER \hfill EDITION \edition\enspace / \enspace 29 NOVEMBER 2026}\par}
+{\sffamily\small\bfseries\color{accent}\tagtext{P}{PROTOCOL WHITE PAPER \hfill EDITION \edition\enspace / \enspace \MakeUppercase{\editiondate}}\par}
 \vspace{8mm}
 {\raggedright\fontsize{28}{32}\selectfont\bfseries\color{ink}\tagtext{H1}{NAOME Research\\Evidence Protocol}\par}
 \vspace{2mm}
 {\large\tagtext{P}{Recording research evidence and reassessing claims when assumptions change}\par}
 \tagpdfparaOn
 {\sffamily NAOME\par}
-{\small Reference implementation: \href{https://github.com/naome-core/naome-protocol/releases/tag/v0.1.11}{\texttt{nao} v0.1.11}.
-\href{https://github.com/naome-core/naome-protocol/tree/v0.1.11/spec/kits}{Encoding and scientific profiles}.\par}
+{\small Reference implementation \href{https://github.com/naome-core/naome-protocol/releases/tag/\naorelease}{\texttt{nao} \naorelease}.
+\href{https://github.com/naome-core/naome-protocol/tree/\naorelease/spec/kits}{Encoding and scientific profiles}.\par}
 
 \topic{Abstract}
-When a laboratory withdraws a calibration, which conclusions should another laboratory revise? The NAOME Research Evidence Protocol records the particular evidence, assumptions and inference rules used in a judgement. A recipient can reassess a claim under its own policy and record which premises survived. The same record structure can carry measurements, proofs and interpretations while preserving their different standards of justification.
+When a cited source is corrected or a premise withdrawn, which conclusions should a recipient revise? The NAOME Research Evidence Protocol lets software agents exchange the evidence, assumptions and inference rules behind a judgement and reassess a claim under a recipient's policy. Investigators choose their methods. A shared record structure carries sources and arguments, while profiles describe the criteria that give an interpretation, proof or measurement its warrant.
 
-A verdict applies to the arguments examined at a specified archive snapshot. A query may support a claim even when the archive contains an opposing argument outside the selection. Checks of required correction notices bound the currency of that judgement. A receipt distinguishes a calculation the recipient can repeat from a judgement it accepts on another party's authority.
+A verdict applies to the examined arguments at a specified archive snapshot. A query may support a claim even when the archive contains an opposing argument outside the selection. Checks of required correction notices bound the currency of that judgement. A receipt records the checks performed, the attestations admitted and the obligations still open.
 
-Worked examples derive expected verdicts under stated assumptions. The proposed independent comparison measures whether a second investigator can recover a judgement and its grounds, the effort required to document them, and the consequences of withholding or correcting evidence.
+A disputed entry in a bridge register and a corrected instrument calibration illustrate how reassessment preserves earlier judgements and traces new conclusions to surviving evidence. The proposed independent evaluation tests whether recipients recover the grounds, limits and consequences of each correction within a fixed budget.
 
 \topic{Reading the results}
 \begin{papertable}{Three questions an assessment can answer.}{tab:terms}{2}{F{.27}E{.73}}
 \tablehead{\textbf{Question} & \textbf{Result and example}}
-Does a correction cover this use? & \emph{Affected}, \emph{outside} or \emph{open}. A correction overlaps a cited cell, misses it, or lacks a comparable selector. \\
-Did a check pass? & \emph{Pass}, \emph{fail}, \emph{unknown} or \emph{not applicable}. A scoring rule can fail even when the physical claim remains open. \\
+Does a correction cover this use? & \emph{Affected}, \emph{outside} or \emph{open}. A correction covers the cited passage, falls outside it, or cannot yet be compared. \\
+Did a check pass? & \emph{Pass}, \emph{fail}, \emph{unknown} or \emph{not applicable}. A review's signature can pass verification while its source remains inaccessible. \\
 What do the arguments warrant? & \emph{Supported}, \emph{refuted}, \emph{unresolved} or \emph{contested}. Evidence on opposing sides can yield a contested verdict. \\
 \bottomrule
 \end{papertable}
@@ -124,29 +126,31 @@ What do the arguments warrant? & \emph{Supported}, \emph{refuted}, \emph{unresol
 \papersection{Claims, evidence and the scope of a verdict}\label{sec:guarantee}
 A claim is a proposition about a subject in a stated scope. An argument offers evidence and assumptions for that proposition under an inference rule. Its warrant explains why that rule applies. A profile defines the vocabulary and tests. The recipient's policy determines which rules, evidence and authorities it admits. A snapshot identifies the archive view. The resulting receipt records the checks, dependencies, judgement and open questions.
 
+The protocol separates representing an investigation from assessing its conclusions. An archive can hold original sources, exploratory notes, proofs and competing interpretations. An assessment needs an applicable rule and the evidence or attestations that the recipient's policy requires. A recipient can preserve and forward an unfamiliar profile and leave its interpretation open. Evaluation applies to the requested claim or check under the named rule.
+
 \topic{Validity under stated assumptions}
-Conformance means applying the rules in Section~\ref{sec:receipt} to the named arguments, policy and evidence horizon. Scientific validity additionally requires the premises, interpretation, inference rule and evaluator to be sound for this use. Two simultaneous guaranteed intervals for one displacement imply that it lies in their intersection. Two 95\% confidence intervals require a separate argument about joint coverage.
+Conformance means applying the rules in Section~\ref{sec:receipt} to the named arguments, policy and evidence horizon. Scientific validity additionally requires the premises, interpretation, inference rule and evaluator to be sound for this use. A council order can warrant a claim about authorisation. A claim about execution needs grounds for treating a source as evidence that the order was carried out. Two simultaneous guaranteed intervals for one displacement imply that it lies in their intersection. Two 95\% confidence intervals require a separate argument about joint coverage.
 
 \topic{Withdrawing a premise}
-If two arguments support a claim and one calibration is withdrawn, the other argument may still warrant it. Losing the sole support leaves the claim unresolved. Refutation needs an admitted argument for the negation. Evidence for both sides gives a contested result.
+If two arguments support a claim and a correction defeats one, the other argument may still warrant it. Losing the sole support leaves the claim unresolved. Refutation needs an admitted argument for the negation. Evidence for both sides gives a contested result.
 
 In the paired-measurement example, a signed withdrawal names a target premise. It may restrict the withdrawal to an instrument mode and a closed interval in the declared event-time basis. Both restrictions apply when present. A scoped withdrawal of a laboratory report limits the correction that relied on it in the same way. The evaluator compares the restrictions with the recorded measurement. A known mismatch leaves the argument available. If applicability cannot be established or excluded, the receipt records the open check. An unqualified withdrawal covers every matching use in its declared scope.
 
 A reverse-dependency search finds candidate uses. Reassessment tests which warrants survive. A local successor receipt links its immediate predecessor by \texttt{reassessed-from}. The saved query retains its explicit comparison receipts. An exposed training manifest flags a model for review. Its effect on model behaviour requires a separate test.
 
 \topic{How far the guarantee reaches}
-Unrecorded dependencies limit the search. Apparently independent arguments may share a hidden calibration. Required but unavailable evidence leaves an obligation. The receipt distinguishes access to primary evidence from acceptance of an attested check. The original receipt preserves the recorded judgement. Reproducing its calculation also requires the original rules and access. Native receipts name \texttt{rep-rust-rules} without a release revision. Preserve the producing release or exact source revision separately. The current evaluator can return a different result on the same historical inputs (Appendix~\ref{sec:pagedcustody}).
+Unrecorded dependencies limit the search. Apparently independent arguments may share an undocumented source or calibration. Required but unavailable evidence leaves an obligation. The original receipt preserves the recorded judgement. Reproducing it takes the original rules and access. For reviewed evidence, replay checks the recorded review, its admission and its dependencies. An independent judgement of the source requires access and a fresh review. Native receipts name \texttt{rep-rust-rules} without a release revision. Preserve the producing release or exact source revision separately. The current evaluator can return a different result on the same historical inputs (Appendix~\ref{sec:pagedcustody}).
 
 \papersubsection{Records, identity and dependence}
 An archive holds immutable records and arbitrary payload bytes. A specimen, the record describing it and the issuer responsible for that assertion have separate identities. A reference identifies exact content. A location is a replaceable retrieval hint.
 
 A record envelope carries its kind, profile, body, ordered typed input edges, access descriptor and critical extensions. A consumer may transport an unknown critical extension as opaque data. A check requiring its interpretation is unknown. The profile, body and referenced policy participate in content identity. Issuers attest to that identity in separate envelopes so others can add attestations. Payload descriptors give digest algorithm, digest, byte length and representation type. Ordered chunk manifests bind positions and total length. A reader verifies the bytes it consumes.
 
-The recipient establishes its initial grammar, identity check and recognised profiles through a trusted channel. Profiles specify units, referents and representation equivalence. Appendix~\ref{sec:encoding} defines the bytes. Appendix~\ref{app:exchange} describes the receiver's scientific checks.
+The recipient establishes its initial grammar, identity check and recognised profiles through a trusted channel. A profile can specify source interpretation criteria, a proof calculus or units and representation equivalence. Appendix~\ref{sec:encoding} defines the bytes. Appendix~\ref{app:exchange} describes the receiver's scientific checks.
 
 \begin{papertable}{Record types and the evidence needed for their use.}{tab:kinds}{2}{F{0.19}E{0.81}}
 \tablehead{\textbf{Kind} & \textbf{Content needed for the stated scientific use}}
-Profile & Type grammar, meanings, units, predicates, mandatory inputs, comparison rules, limits and conformance examples. \\
+Profile & Type grammar, meanings, predicates, required inputs, applicable criteria, limits and conformance examples. \\
 Question / Plan & A question states its target, scope and purpose. An executable plan binds the question, design, stopping condition, authority and budget. Prospective scoring also needs the prediction, scoring rule and evidence that the plan preceded access to the outcome. \\
 Occurrence & Identified observation, attempted action, outcome or custody event with subject, time bounds, source, acquisition state and available evidence of execution, including an unknown outcome. \\
 Derivation & Exact inputs, operation, environment, randomness policy, output descriptors and replay criterion. \\
@@ -165,7 +169,7 @@ The verifier records the target $C$, examined argument set $\mathcal A$, evaluat
 Check-only requests omit claim standing. For a claim, the verifier combines the examined arguments after the required notice checks. For example, an instrument calculation can support a threshold while a contrary argument in the same archive remains outside the query. Adding it can change the result without changing the measurements.
 
 \topic{Evaluating an argument}
-Verify dependency sizes, digests, permissions, attestations, roles, subject and scope. Bind each operand by role, identifier and qualifier, including the gauge, mode and event of raw readings and the mode and event of joint bounds. Recheck those bindings for a signed native computation. The rule determines which notices, exposure order, selection, common causes and missing data matter. Imported receipts retain issuers and trust chains. Bound supplied checkers' resources and capabilities.
+Verify dependency sizes, digests, permissions, attestations, roles, subject and scope. Bind each input by role, identifier and qualifier. For a reviewed claim this can identify a passage in a cited edition. For a numerical claim it can identify a reading's gauge, mode and event. Recheck the relevant bindings for a signed native computation. The rule determines which notices, exposure order, selection, common causes and missing data matter. Imported receipts retain issuers and trust chains. Bound supplied checkers' resources and capabilities.
 
 An argument contributes only after an applicable scientific test passes and each required check passes or has a justified exemption. A required failure defeats that argument. An outstanding check can leave it inconclusive. The basis may be computed, reviewed, attested or delegated. Policy can admit an attested test without readable primary evidence. Appendix~\ref{app:reviewedwarrant} gives the source rules.
 
@@ -183,10 +187,29 @@ All other combinations, including support only under one condition & Unresolved 
 \end{papertable}
 
 \topic{Independence is a scientific claim}
-Independence has an axis: specimen, site, observation, operator, instrument, calibration, dataset, model or reasoning implementation. Shared instruments may be appropriate for a new-specimen test. Trace common ancestors, declare hidden lineage and record the residual risk. Copies, quotations and agent forks add no independent weight. \src{1}
+Name the axis of independence, such as a source witness, specimen, observation, reviewer, calibration, dataset or reasoning implementation. Independent reviews of one manuscript can challenge each other's interpretation while sharing the same witness. Shared instruments may be appropriate for a new-specimen test. Trace common ancestors and record unresolved lineage. A copy, quotation or agent fork inherits the dependencies of its source. \src{1}
 
 \topic{Cycles and termination}
 Digest links identify inputs. Circular justification needs a profile with checkable fixed-point or inductive semantics and a valid base. Inverse edges or later assertions can create query cycles. Traversal adds no support. At a resource or disclosure limit, report completed checks and the unvisited frontier.
+
+\papersection{A source correction reopens a historical claim}\label{sec:bridge}
+\emph{Worked example with synthetic sources.} A register for a bridge contains the entry ``3 June: opening''. Its column heading is lost. The claim is that the bridge opened on 3 June. A source review under the completed-event reading supports that date. Under the planned-event reading, the same words leave execution open. At snapshot $L_0$ the two readings remain possible. The receipt records the conditional support, the open case and the cited edition. The date remains unresolved.
+
+\topic{Independent support and its withdrawal}
+At $L_1$ a council order establishes that the opening was authorised. A separately kept watch register describes the opening taking place on 3 June. Assume a signed source review checks the event, bridge identity and dating convention, and the recipient admits that review. The register supplies a separate argument for the opening date under either reading of the ambiguous entry. The council order has its own argument for authorisation.
+
+At $L_2$ a signed erratum, admitted for the watch register, supplies evidence that the cited entry concerns a different bridge. The notice removes that argument's warrant for this bridge. The ambiguous entry still supplies conditional support. The council order still warrants authorisation. The remaining evidence leaves the opening date unresolved.
+
+\begin{papertable}{Historical standing as the source record changes under one recipient policy.}{tab:bridge-views}{4}{F{0.12}M{0.50}E{0.38}}
+\tablehead{\textbf{View} & \textbf{Evidence for the opening date} & \textbf{Standing}}
+$L_0$ & Ambiguous entry with two live readings. & Opening unresolved. \\
+$L_1$ & The watch register supplies a separate warrant. & Opening and authorisation supported. \\
+$L_2$ & The erratum defeats that warrant. The original conditional support remains. & Opening unresolved. Authorisation supported. \\
+\bottomrule
+\end{papertable}
+
+\topic{What a recipient can check}
+Bind each signed review to the claim, criterion, exact source versions, passage, reasons and limits. A recipient can check those bindings and its own admission policy. With the original rules, horizon and permissions it can replay the $L_1$ receipt after learning the erratum and assess the revised claim at $L_2$. A reader who can inspect the sources may also issue a separate review and give grounds for a different reading. Keep both reviews and the dependency of each judgement on the source it used. \src{19}
 
 \papersection{A calibration correction changes two conclusions}\label{sec:bar}
 \emph{Worked example with synthetic readings.} Two gauges measure the same axial displacement $x$ of a bar between two windows. The threshold claim $C$ is $x>200$ micrometres. The forecast $F$ is $x\in[210,300]$ micrometres. Before the station can see the final window, a release service witnesses the plan, including the subject, windows, stability criterion, stopping rule and two scores. The first score passes if $\min H>200$ and the second if $H\subseteq[210,300]$, where $H$ is the smallest interval containing both gauge intervals.
@@ -266,7 +289,7 @@ The selector profile defines how to compare a correction with a recorded use on 
 \item \textbf{Open.} The use is coarse, supporting evidence is unavailable, or the coverage rule cannot be evaluated.
 \end{itemize}
 
-Trace affected and open uses through derivations and mappings to later arguments and decisions. Record where a partial search stopped. A correction confined to one reviewed case reopens that case. A corrected common premise affects every dependent case. A signed reassessment under the same policy may carry forward its treatment of a notice after the recipient checks the notice and authority at the signed horizon and traces any new premises. A new result cites the revised source and selector, the correction, the method and the earlier result. The domain evaluator performs the new calculation.
+Trace affected and open uses through derivations and mappings to later arguments and decisions. Record where a partial search stopped. A correction confined to one reviewed case reopens that case. A corrected common premise affects every dependent case. A signed reassessment under the same policy may carry forward its treatment of a notice after the recipient checks the notice and authority at the signed horizon and traces any new premises. The new assessment cites the revised source and selector when available, the correction, the method and the earlier result. Apply the relevant check to the revised evidence or record the still-open obligation.
 
 \topic{How selectors bind a correction to a use}
 Suppose a researcher used row~7 of a service-count table. The notice's \texttt{coverage} field contains a JSON object. The qualifier of the \texttt{source-input} edge is a text string. The following are the two values for the same whole-row selection, shown in JSON notation. The envelope encodes the second value as CBOR text.
@@ -280,7 +303,7 @@ Row offsets start at zero. A correction to one column of row~7 overlaps this use
 
 The names \texttt{table-rows} and \texttt{instrument-time} resolve directly to the distributed definitions without a separate edge. When a selector instead names a definition by payload identifier, its citing record must link that identifier by a \texttt{selector-profile} edge and the definition must be readable. A record can use different profiles on different edges. Disclose those edges with the selected source. Unavailable or incompatible definitions and unknown comparison rules leave the result open. A discipline can exchange its selectors before recipients implement the rule.
 
-The built-in \href{https://github.com/naome-core/naome-protocol/blob/v0.1.11/spec/kits/table-rows.txt}{table} and \href{https://github.com/naome-core/naome-protocol/blob/v0.1.11/spec/kits/instrument-time.txt}{instrument-time} selectors use half-open intervals $[a,b)$. Instrument selectors on different clocks are incomparable. On a common clock, disjoint intervals or different modes exclude overlap. The calibration withdrawal in Section~\ref{sec:guarantee} uses a closed interval $[a,b]$. At tick $b$ its time criterion still holds, while the selector has ended. Revised definition bytes have a new identifier.
+The built-in \href{https://github.com/naome-core/naome-protocol/blob/\naorelease/spec/kits/table-rows.txt}{table} and \href{https://github.com/naome-core/naome-protocol/blob/\naorelease/spec/kits/instrument-time.txt}{instrument-time} selectors use half-open intervals $[a,b)$. Instrument selectors on different clocks are incomparable. On a common clock, disjoint intervals or different modes exclude overlap. The calibration withdrawal in Section~\ref{sec:guarantee} uses a closed interval $[a,b]$. At tick $b$ its time criterion still holds, while the selector has ended. Revised definition bytes have a new identifier.
 
 \papersubsection{Retrieval, disclosure and reuse}\label{sec:archive}
 A successor can retrieve supporting and contrary evidence for a new investigation. Each query identifies the archives searched, snapshots reached and known coverage gaps. Report missing dependencies as far as permissions allow. The operations use typed provenance and discovery conventions from PROV and FAIR. \src{2,3}
@@ -303,7 +326,7 @@ Trace an admitted correction by its target, scope and reason, then reassess the 
 \topic{Custody and long-term replay}
 A summary specifies its source snapshots, omissions and supported queries. A replay criterion may require exact equality, numerical tolerance or a distributional test with specified sampling and error criteria. Appendix~\ref{sec:pagedcustody} gives the conditions for excluding a dependency.
 
-Report the evidence horizon, selected arguments, policy and any reassessment predecessor with the judgement. Historical replay checks the original result. Reassessment records a new judgement at a named horizon. Concurrent successors may disagree. For replay, retain the original horizon, access context, query, policy and evaluator revision (Section~\ref{sec:guarantee}). Content identity makes these records portable (Appendix~\ref{sec:encoding}). PREMIS provides a precedent for documenting preservation. \src{4}
+Report the evidence horizon, selected arguments, policy and any reassessment predecessor with the judgement. Historical replay compares the reconstructed receipt with the original. Reassessment records a new judgement at a named horizon. Concurrent successors may disagree. Preserve the original horizon, access context, query, policy and evaluator revision (Section~\ref{sec:guarantee}). Content identity makes these records portable (Appendix~\ref{sec:encoding}). PREMIS provides a precedent for documenting preservation. \src{4}
 
 \papersubsection{Identifying a calibration across archives}\label{sec:calibrationidentity}
 Two laboratories can use different names and record identifiers for one calibration. Search supplies candidates. To apply a foreign notice, the recipient needs a warranted assertion linking the two immutable calibration records in source and recipient roles. The assertion states whether it identifies one execution or a session. A campaign certificate may identify a session while leaving its individual executions indistinguishable.
@@ -323,7 +346,7 @@ A proof, a reading and a historical source can share an archive. A recipient mus
 
 The examples draw on the OECD Frascati classification and cross-disciplinary integrity guidance. \src{5,6} Each row links a risk recognised or suggested by the cited practice to a proposed record.
 
-\begin{papertable}{Empirical research practices and proposed recording requirements.}{tab:empirical}{4}{F{0.225}M{0.3875}E{0.3875}}
+\begin{papertable}{Measurement, sampling and simulation practices and proposed evidence records.}{tab:empirical}{4}{F{0.225}M{0.3875}E{0.3875}}
 \tablehead{\textbf{Research practice} & \textbf{Risk to inference or responsible use} & \textbf{Proposed record}}
 Clinical and public health research \src{7}& An endpoint changes after enrolment or loss to follow-up depends on outcome. & Bind the comparison, population, outcome and deviations to the plan. Separately record authority and the justification for participant burden. \\
 Physics and analytical chemistry \src{8,9,10}& Repeated readings share a calibration bias. An assay lacks the precision needed near its intended limit. & Record units, calibration, applicable range, uncertainty, correlations and the precision the decision requires. \\
@@ -336,8 +359,8 @@ Engineering and simulation \src{15}& A numerically verified solver gives mislead
 
 
 \Needspace{10\baselineskip}
-\topic{Formal, social and interpretive research}
-\begin{papertable}{Formal, interpretive and computational practices and proposed recording requirements.}{tab:practices}{4}{F{0.225}M{0.3875}E{0.3875}}
+\topic{Proof, interpretation and inference}
+\begin{papertable}{Proofs, sources, surveys and computational practices and proposed evidence records.}{tab:practices}{4}{F{0.225}M{0.3875}E{0.3875}}
 \tablehead{\textbf{Research practice} & \textbf{Risk to inference or responsible use} & \textbf{Proposed record}}
 Mathematics and theoretical computing \src{16}& A proof checks with an extra axiom or for a weaker statement. & Bind the statement, definitions, axioms, imports, checker and proof. Assess correspondence to the intended claim. \\
 Social and behavioural research \src{17,18}& A survey omits a subgroup. An association is interpreted as an intervention effect. & Record recruitment, nonresponse, constructs, instrument, target population and causal identification assumptions. \\
@@ -376,10 +399,8 @@ An unfamiliar predicate and checker may be assessed by delegation under the reci
 \topic{A proof for a narrower theorem}
 Does every nonempty finite set of natural numbers have a least element? Agent A proves the narrower claim that zero is least in every finite set containing zero. Pin quantifiers, types, kernel and permitted axioms. Render the checked predicate, domain and witness. Substituting one for zero fails on $\{0\}$. The singleton $\{3\}$ refutes coverage of the intended domain. Retain the lemma and seek the wider proof. The positive lemma label and negative coverage label refer to distinct claims. \src{16}
 
-\topic{Two copies of one historical source}
+\topic{Shared witnesses and restricted testimony}
 Two transcriptions date a bridge opening to year $y$. Multiple folio references to one transcription count as one witness. Trace each witness, including itself, through identified manuscript occurrences or derivations. Ambiguous exemplars or shared questions leave identity open. A copy shares ancestry with its exemplar, as do copies of a common ancestor even with different immediate exemplars. A citation alone establishes no descent. Disjoint recorded lineages leave independent acquisition open. A contemporary rival date has its own provenance, genre and uncertainty. Record any calendar convention and ambiguous date interval.
-
-A ledger says “3 June: opening”, but its column heading is lost. Under the admitted profile, a completed-event entry supports 3 June and a planned-event entry leaves execution open. Retain both readings. The first review alone leaves the date unresolved. A council order and independently dated watch register distinguish authorisation from execution. Correcting the register reopens the date while the order remains supported. A source requirement precludes resolving it by uncited sign-off.
 
 A custodian permits confidential oral testimony for one historical inquiry and prohibits training reuse. A permitted reviewer can issue a sealed citation. Public readers can examine its attribution and published argument, leaving content verification open. Retain the conflict, limit the public warrant and exclude the account from training. New sources can change the judgement without recreating the event. \src{19,20}
 
@@ -391,18 +412,18 @@ A survey recruits only riders on a new bus route. Blank identifiers leave the re
 Seek a comparison series or narrow the claim to riders' reported experience. Survey design governs population inference and the comparison requires causal assumptions. \src{17,18} Interview interpretations bind excerpts, coding, context and consent. \src{20} A recommendation also weighs an objective such as access for underserved neighbourhoods, costs and distributional effects. Each objective, effect estimate and descriptive result can be challenged separately.
 
 \papersection{Recording an investigation}\label{sec:attempt}
-Several agents can propose plans for one question. The selecting agent records the objective, alternatives, criterion, rationale, cost ceiling, authority and stopping conditions. Planner, executor and evaluator link what each could observe.
+An investigation records the question, evidence used, scope of its conclusions and reasons for consequential choices. Use the steps that apply to the method and intended claim. When several agents propose executable plans, the selecting agent records the alternatives, selection criteria, rationale, cost ceiling, authority and stopping conditions. Planner, executor and evaluator link what each could observe.
 
 \begin{enumerate}
-\item \textbf{Design.} Record target, scope, current evidence, alternatives, decisive observations and threats to interpretation. Empirical comparisons specify the estimand, eligible units, design, controls, sampling, analysis, potential confounders, missing-data handling and permitted adaptations. Formal work binds conjecture, foundations and success predicate. Exploratory work binds known search scope and selection process.
-\item \textbf{Commit where foresight matters.} Freeze the plan, expected outcomes or predictive distributions, scoring rule and stopping policy. Prospective claims require evidence of commitment before outcome access. Record ordering source, trust assumptions and exposure boundary. Timestamps witness when bytes existed. Controlled release or concealment requires separate evidence of what the author could know. \src{23,29}
-\item \textbf{Authorise and execute.} Bind actor, subject, operation, time, revocation condition and resource ceiling. The executor checks authority and prior attempts immediately before acting. Account separately for money, materials, energy and computation in their own units. Bind the signed authority to one reservation ledger with the field \texttt{reservation\_ledger}. The ledger identifier is a locally generated 32-byte value in lowercase hexadecimal. Use a single writable ledger per shared allocation, including after restoration from backup. Independent ledgers require disjoint allocations from the resource owner. For an execution readback, report its recorded outcome, signature validity and the recipient's trust in the signer separately. Physical facilities specify local interlocks, interruption conditions and safe recovery states.
-\item \textbf{Record what happened.} Append occurrences, observations and deviations. Bind a changed plan to its rationale, dependencies and results then visible. Check adaptations against the original rule. Retain unselected candidates, incomplete attempts, null findings and failures in enough detail to audit selection.
-\item \textbf{Analyse and challenge.} Record the pipeline and scoped claims. Score observed against expected outcomes under the frozen rule. Link each response to its specific counterexample, rival interpretation, reanalysis or proposed discriminating observation.
-\item \textbf{Close and reuse.} Record success, negative finding, inconclusive outcome, cancellation or unresolved physical state. Reopen as a linked attempt. Publish planned and completed counts, exclusions and reasons, costs, available evidence and restrictions on learning or action.
+\item \textbf{Frame the question.} Record the target, scope, current evidence, alternatives and threats to inference. For an empirical comparison, specify the estimand, eligible units, design, controls, sampling, analysis, potential confounders and treatment of missing data. For formal work, bind the conjecture, foundations and success criterion. For source interpretation, identify the corpus or collection, selection, editions, context and plausible readings. For exploratory work, record the known search scope and how candidates were selected.
+\item \textbf{Establish timing where it matters.} A claim of prospective prediction or confirmation requires evidence of commitment before outcome access. Freeze the parts the claim relies on, such as a prediction, scoring rule, analysis plan or stopping policy. Record the ordering source, trust assumptions and exposure boundary. Timestamps witness when bytes existed. Controlled release or concealment requires separate evidence of what the author could know. \src{23,29}
+\item \textbf{Authorise controlled actions.} When an executor acts under a resource grant, bind actor, subject, operation, time, revocation condition and resource ceiling. The executor checks authority and prior attempts immediately before acting. Account separately for money, materials, energy and computation in their own units. Bind the signed authority to one reservation ledger with the field \texttt{reservation\_ledger}. The ledger identifier is a locally generated 32-byte value in lowercase hexadecimal. Use a single writable ledger per shared allocation, including after restoration from backup. Independent ledgers require disjoint allocations from the resource owner. For an execution readback, report its recorded outcome, signature validity and the recipient's trust in the signer separately. Physical facilities specify local interlocks, interruption conditions and safe recovery states.
+\item \textbf{Record what happened.} Record observations, source selections and reasons for changes that affect the claim. Bind a changed plan to its rationale, dependencies and results then visible. When a prior rule limits adaptations, check the change against it. Preserve enough evidence of exclusions, incomplete attempts and negative findings to audit selection, subject to access and retention rules.
+\item \textbf{Analyse and challenge.} Link each conclusion to the evidence and reasoning that warrant it. A prospective score applies the committed rule to the observed outcome. An interpretive review links the version and passage to a reasoned reading and its limits. Preserve rival interpretations and explain the evidence that supports or weakens each. Link a formal objection to its counterexample or failed proof obligation.
+\item \textbf{Close and reuse.} Record the result and outstanding questions, with the evidence and restrictions relevant to further work. Preserve counts and exclusions when they bear on an inference. Record an interrupted action's known or unresolved state. Link subsequent attempts or reassessments to the original.
 \end{enumerate}
 
-For exploratory work, record data visible at hypothesis formation. Prospective confirmation needs an outcome withheld from selection. Analyses reusing discovery data must explain their selection adjustment and the inference it permits.
+For exploratory work, record what was visible as questions and interpretations developed. Prospective confirmation needs an outcome withheld from selection. An analysis reusing discovery data states how it accounts for selection and what inference follows.
 
 \papersubsection{Physical observation and actuation}
 Acquisition links a physical event to its first retained digital trace. Active control and passive observation share a provenance structure but offer different evidence of causation. The W3C/OGC sensor ontology distinguishes feature of interest, observed property, procedure, sampling and result. Assess specimen provenance even when its identifier outlives the sample. \src{12,30}
@@ -426,6 +447,7 @@ Let $T(w)$ contain all retained evidence about world history $w$. If $T(w_1)=T(w
 \papersection{Trust and limits}
 Producers may omit runs, lose keys, inherit errors or benefit from favourable outcomes. Honest investigators also differ over models and acceptable risk. Each verifier selects its trust roots, roles, rights and expiry rules. A signature binds bytes to a credential under a policy. Subject identity, independent control, scientific warrant and continued access each require additional evidence.
 
+\Needspace{10\baselineskip}
 \begin{papertable}{Threats, policy decisions and residual uncertainty.}{tab:trust}{2}{F{0.25}E{0.75}}
 \tablehead{\textbf{Failure or disagreement} & \textbf{Required handling and remaining uncertainty}}
 Selective deposit or hidden trials & A witnessed register can expose missing registered outcomes. State its coverage and audit selection within it. Unregistered work may remain invisible. \\
@@ -455,19 +477,21 @@ Promotion requires an independently fixed policy. Record candidate-controlled se
 
 \papersection{Proposed independent evaluation}\label{sec:tests}
 \papersubsection{Can a second investigator continue the work?}
-The primary endpoint is the proportion of held-out handoffs recovering the adjudicated verdict, required grounds and open obligations within a fixed time and access budget. Include timeouts in the denominator. Match source information, rights, questions, cases and resources. Compare reports with raw files, a provenance graph and a structured argument archive with explicit evidence and objections. For the primary, structured comparator, agree the representation and review workflow with practitioners in advance. Candidate models include Micropublications and SACM. \src{26,27} Time capture, profile or schema preparation, curation and review in each arm.
+The primary endpoint is the proportion of held-out handoffs recovering an admissible verdict, its required grounds and open obligations within a fixed time and access budget. Include timeouts in the denominator. Match source information, rights, questions, cases and resources. Compare reports with raw files, a provenance graph and a structured argument archive with explicit evidence and objections. For the primary, structured comparator, agree the representation and review workflow with practitioners in advance. Candidate models include Micropublications and SACM. \src{26,27} Time capture, profile or schema preparation, curation and review in each arm.
 
-Audit each arm against an independent log of planned, completed and interrupted steps. Count missing links and hand-entered records. Give a new investigator an unseen question. Withdraw a premise with and without independent surviving support, then supply contrary evidence. Check revised standing, historical receipt and unaffected control. Measure handoff time, missed dependencies, manual interventions and correction delay.
+Include investigations with different bases of warrant, such as a critical reading of sources, a checked proof and a measured result. Report outcomes by basis of warrant and by change in evidence or access. For each kind of handoff, check the revised standing, the original receipt and an unaffected claim. Include corrections with and without independent surviving support. Measure handoff time, missed dependencies, manual interventions and correction delay. Count missing links and check the recorded steps against an independent account of what occurred.
 
-For each permitted view, two independent domain reviewers blinded to system outputs specify checks, grounds and one of four verdicts. A named adjudicator resolves differences. Report retained alternative keys. Conceal variants and reference answers. Predeclare sampling unit, size, meaningful effect, adjudication and treatment of dependent cases. Report paired differences and uncertainty across independent investigations. Per arm report the four-verdict confusion matrix, incorrect acceptance and rejection, justified abstention and budget exhaustion. Require zero critical false acceptances on a prespecified set and report its size. Population rates require a sampling design.
+For each permitted view, two independent domain reviewers blinded to system outputs specify the applicable checks, acceptable grounds and warranted verdicts under the stated policy. The adjudicator records disagreements and their grounds. The reference key may admit multiple reasoned answers or require an unresolved or contested verdict. Record which alternatives remain admissible and which evidence would distinguish them. Conceal variants and reference answers. Predeclare the sampling unit, size, meaningful effect, adjudication and treatment of dependent cases. Report paired differences and uncertainty across independent investigations. Per arm report the verdict confusion matrix where the reference is determinate, agreement with admissible answers on other cases, incorrect acceptance and rejection, justified abstention and budget exhaustion. Require zero critical false acceptances on a prespecified set and report its size. Population rates require a sampling design.
 
+\Needspace{12\baselineskip}
 \papersubsection{Scientific checks}
 \begin{papertable}{Scientific fixtures and the observations required of an independent consumer.}{tab:science-fixtures}{2}{F{0.22}E{0.78}}
 \tablehead{\textbf{Fixture} & \textbf{Required observation}}
-Calibrated bar & Recover raw changes, one shared reference, intervals, scores and physical verdicts in Table~\ref{tab:gauge-views}. Test the isolated hull disclosure and restoration specified in Section~\ref{sec:trial}. \\
+Bridge register & Recover the two readings, their reasons, the source correction and the separate authorisation claim in Table~\ref{tab:bridge-views}. Show that copies of the same source leave the witness count unchanged. \\
+Calibrated bar & Recover raw changes, one shared reference, intervals, scores and physical verdicts in Table~\ref{tab:gauge-views}. \\
 Profile mapping & Independently author U and M, verify the inverse and reproduce 0, 0.200 and 0.250 mm. Restrict M to 0.200 mm and flag 250 micrometres as outside its domain. Reproduce the 260 versus 180 excursion counterexample. Withhold definitions and the distinguishing trace and require unknown equivalence. \\
 Restricted theorem & Preserve the narrower proof. Replay the submitted coverage witness $\{3\}$. In independent discovery accept any verified witness to the same gap, including $\{1\}$. \\
-Historical testimony & Identify the common manuscript. Under public access return the permitted attribution and outstanding content check. Exclude the restricted testimony from training exports. \\
+Restricted testimony & Under public access return the permitted attribution and outstanding content check. Exclude the restricted testimony from training exports. \\
 Survey scope & Retain the descriptive result. Identify the missing non-riders and missing causal comparison. Duplicating a respondent record must preserve the independent respondent count. \\
 \bottomrule
 \end{papertable}
@@ -483,11 +507,20 @@ Training leakage & Seed a shared ancestor violating the declared independence po
 \bottomrule
 \end{papertable}
 
-Compare as-of answers at a fixed snapshot and recall against a bounded reference collection. Measure recovered assumptions, audit time and bytes, storage cost and correction latency. Credit abstention only after the required checks identify the outstanding obligation. In the paired case, restoring evidence must change the verdict.
+Compare as-of answers at a fixed snapshot and recall against a bounded reference collection. Measure recovered assumptions, audit time and bytes, storage cost and correction latency. Credit abstention when the completed checks identify the outstanding obligation. Test whether restoring exactly the missing warrant changes the verdict as specified below.
 
 \papersubsection{Acceptance across independent implementations}\label{sec:trial}
-Two independent teams each build a reader and writer from the grammar, bootstrap vectors and profiles. Freeze predicates, scope, key policy, access, budgets and held-out fixtures. Check each system against independent answers before comparing them. Disconnect the sender after exchange. Recipients use only permitted evidence without shared live models or undocumented guidance.
+Two independent teams each build a reader and writer from the grammar, bootstrap vectors and profiles. Freeze the claims, rules, scope, policies, budgets and held-out fixtures. Check each system against independent answers before comparing them. In both trials, disconnect the sender after exchange. Recipients work from the permitted evidence and agreed interpretation rules.
 
+\topic{Bridge register and source correction}
+\begin{enumerate}
+\item Transfer $L_0$. Recover both readings, the exact source version and passage, the conditional warrant and the open execution question. Add a transcription with the same source and check that it supplies no new independent witness.
+\item Supply the council order and watch register at $L_1$. Recover the separate warrants for authorisation and for the date of the opening. Use a policy requiring readable sources for the contributing reviews. Withhold the watch register from a clean recipient while keeping the review and signature visible. Require the missing-source obligation and an unresolved date. Restore the register and require support for the date.
+\item Deliver the erratum at $L_2$. Require the recipient to identify the defeated argument and the surviving conditional warrant. The date becomes unresolved. Authorisation remains supported. Preserve both readings and their source dependencies.
+\item Replay the date assessment at $L_1$ after receiving $L_2$. Compare the receipt, source identities and access decisions with the original. Exchange the newer reassessment in the other direction and repeat the dependency and standing checks.
+\end{enumerate}
+
+\topic{Calibrated bar and competing notices}
 \begin{enumerate}
 \item Transfer $S_0$. Recover both readings, the historical receipt and its row in Table~\ref{tab:gauge-views}. Count the shared $K$ once even if copied.
 \item Deliver $N$ against the original $K$, trace affected arguments and recover the $S_1$ row. Issue a new receipt and replay the original at its horizon.
@@ -499,19 +532,21 @@ A conformance score identifies its suite by a blob digest. Its preimage is a com
 
 Each recipient must identify the evidence for each verdict, exclusions for each restricted view and remaining obligations. Report conformance, handoff utility and setup costs separately.
 
-\topic{Prospective instrument study}
-A subsequent physical study would use two separately held instruments with documented calibration lineage and conceal a calibration change until its scheduled notice. Predefine the independent reference measurement and custodian, uncertainty coverage target, sample-size rationale, authorisation, resource limits, failure and stopping rules. Further studies could test domain change, long retention and contested interpretations. New profiles require independent interpretation rules and tests in their intended settings.
+\topic{Studies with independently held evidence}
+A physical study could use separately held instruments with documented calibration lineage and conceal a calibration change until its scheduled notice. Predefine the independent reference measurement and custodian, uncertainty coverage target, sample size and stopping rules. A documentary study could use separately held editions and custodial records, with source specialists agreeing the scope and access rules before exchange. Test traceability of competing interpretations, selective disclosure and later corrections. Each study needs method-specific reference grounds and tests in its intended setting.
 
 \papersection{Conclusion}
-A recipient can identify a withdrawn premise, a surviving argument and positive evidence against a claim. Its receipt shows which conclusions it can recompute, which sources it can inspect and whose attestations it accepted. Each verdict remains conditional on its arguments, policy and notice horizon. In the bar example the readings survive a calibration withdrawal. A replacement bias and the joint bound supply the warrant for refutation. A rival calibration changes that result to contested while both sets of premises remain inspectable. The record of model exposure identifies a reason to investigate a downstream use. Its practical benefit, documentation cost and recoverability across independent laboratories remain questions for the proposed trials.
+A shared evidence record can support different methods of inquiry. In the bridge case, a source correction reopens the opening date and leaves the separately evidenced authorisation standing. In the bar case, a replacement calibration changes what the numerical bounds warrant. A rival calibration makes the verdict contested and leaves both warrants inspectable. A receipt records what the recipient checked, whose attestations it accepted, and what remains open under its policy and evidence horizon. The worked cases establish what follows from their stated assumptions. The proposed independent studies would test whether investigators can recover and revise those judgements in practice, at what cost, and with which limits across methods.
 
 \appendix
 \papersection{What a recipient can recover from an exchange}\label{app:exchange}
+A carrier checks opaque record identity. A profile reader resolves dependencies and interprets recognised records. A scientific verdict also requires applicable rules and the evidence or attestations admitted by policy. Receipts distinguish local checks, trusted attestations and open obligations.
+
+At $L_2$ disclose the ambiguous entry, its surviving reviews, the council order, watch register and erratum as the access policy permits. Check the review's citation to the exact source version. A fresh review uses the locator to inspect the passage and its context. Check the erratum's target, evidence and issuer's role. Keep the affected date argument distinct from the authorisation argument. A receiver compares the portions of the historical and revised receipts it is permitted to see (Section~\ref{sec:bridge}).
+
 At $S_1$ disclose plan, release witness, readings, stability trace, calibration, error guarantees and notice $N$. Resolve the profile, access reference and typed input edges. Identifier-like strings in research fields remain literals. Following an external source requires its edge.
 
 Verify authorised bytes against their identifiers. Select initial interpretation rules through a trusted channel, check each attestation's issuer and role, verify $N$'s scope and evaluate the four targets at $S_1$ (Table~\ref{tab:gauge-views}). Bind target, admitted argument, dependencies, policy and notice in each receipt. Withholding readings and guarantees yields the restricted exchange in Section~\ref{sec:trial}.
-
-A carrier checks opaque record identity. A profile reader resolves dependencies and interprets recognised records. A scientific verdict also requires applicable rules and the evidence or attestations admitted by policy. Receipts distinguish local checks, trusted attestations and open obligations.
 
 \papersection{Exchange with existing scientific infrastructure}\label{app:mappings}
 An archive can retain evidence in its native format. The proposed mappings below identify information the source can already express and the checks a recipient would perform. Their adequacy requires an exchange trial.
@@ -601,12 +636,12 @@ For a proposed custody trial, hold the question and update fixed across archive 
 Archives exchange the bytes of each disclosed record or payload. Citations, notices and signatures can therefore name the same object across different database layouts. A scientific interpretation also requires the relevant profile.
 
 \topic{Records and payloads}
-A record is one definite-length CBOR array containing, in order, kind, profile reference, body, ordered input edges, access reference and critical extensions. The grammar permits unsigned integers, byte strings, UTF-8 strings and arrays. Each uses its shortest header. A reference contains suite~1, class~0 (record) or~1 (payload), and a 32-byte digest, in that order. The \href{https://github.com/naome-core/naome-protocol/blob/v0.1.11/spec/kits/A.json}{bootstrap kit} starts with \texttt{REP-kit} and \texttt{A} and gives the grammar and test vectors. \src{39}
+A record is one definite-length CBOR array containing, in order, kind, profile reference, body, ordered input edges, access reference and critical extensions. The grammar permits unsigned integers, byte strings, UTF-8 strings and arrays. Each uses its shortest header. A reference contains suite~1, class~0 (record) or~1 (payload), and a 32-byte digest, in that order. The \href{https://github.com/naome-core/naome-protocol/blob/\naorelease/spec/kits/A.json}{bootstrap kit} starts with \texttt{REP-kit} and \texttt{A} and gives the grammar and test vectors. \src{39}
 
 The digest is SHA-256 of the ASCII domain, one zero octet and the content. The domains are \texttt{REP-record} for canonical record bytes and \texttt{REP-blob} for the original payload bytes. Thus a photograph retains its original encoding. A new review receives its own identifier and may cite the same photograph. \src{40}
 
 \topic{Research body}
-The \href{https://github.com/naome-core/naome-protocol/blob/v0.1.11/spec/kits/research-profile.txt}{research profile} stores a CBOR byte string containing the compact UTF-8 JSON array \texttt{[subject,scope,fields]}, with no byte-order mark, inter-token whitespace or final newline. The subject and scope are nonempty strings. The fields form an object. In each object sort unique decoded keys by UTF-8 bytes. Preserve array order. A typed JSON view includes an explicit \texttt{profile} if automatic encoding would otherwise select the paired-measurement grammar and change the identifier.
+The \href{https://github.com/naome-core/naome-protocol/blob/\naorelease/spec/kits/research-profile.txt}{research profile} stores a CBOR byte string containing the compact UTF-8 JSON array \texttt{[subject,scope,fields]}, with no byte-order mark, inter-token whitespace or final newline. The subject and scope are nonempty strings. The fields form an object. In each object sort unique decoded keys by UTF-8 bytes. Preserve array order. A typed JSON view includes an explicit \texttt{profile} if automatic encoding would otherwise select the paired-measurement grammar and change the identifier.
 
 Quote strings with ASCII double quotes. Escape a quote as \verb|\"| and a backslash as \verb|\\|. Use \verb|\b|, \verb|\t|, \verb|\n|, \verb|\f| and \verb|\r| for backspace, tab, line feed, form feed and carriage return. Encode the remaining U+0000--U+001F controls as \verb|\u00hh| with lowercase hex digits. Emit all other Unicode scalar values, including slash, directly in UTF-8. Preserve their code-point sequence.
 
