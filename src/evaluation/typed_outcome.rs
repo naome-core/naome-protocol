@@ -275,6 +275,7 @@ impl EvaluationContext<'_, '_> {
         proof: &mut ArgumentEvidence,
         out: &mut Receipt,
     ) -> Result<()> {
+        let cases = transcript.case_warrants()?;
         let mut targets = TargetProjection::default();
         if typed {
             targets = transcript.target_projection(None)?;
@@ -310,7 +311,7 @@ impl EvaluationContext<'_, '_> {
                 );
             }
         }
-        let Some(cases) = transcript.case_warrants()? else {
+        let Some(cases) = cases else {
             proof.case_attribution_missing = true;
             return Ok(());
         };

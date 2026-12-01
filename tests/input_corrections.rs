@@ -77,6 +77,85 @@ impl Study<'_> {
 }
 
 #[test]
+fn input_corrections_always_use_source_version_authority() -> Result<()> {
+    let archive = Archive::memory()?;
+    let study = Study { archive: &archive };
+    let public = Id::blob(PUBLIC);
+    let original = archive.blob(b"original table", public)?;
+    let evidence = archive.blob(b"comparison identifies a wrong row", public)?;
+    let coverage = json!({"profile":"table-rows","selector":{"ranges":[[7,8]]}});
+    let key = hex::encode(fixture_key(ISSUER).verifying_key().to_bytes());
+    let claim = study.record(
+        Kind::Claim,
+        json!({"predicate":"raw-change-above","unit":"tick","threshold":200}),
+        vec![],
+    )?;
+    let ordinary_policy = json!({"keys":{"notice":[key]}});
+    let policy = put(
+        &archive,
+        Kind::Policy,
+        SUBJECT,
+        "research-policy",
+        ordinary_policy.clone(),
+        vec![],
+    )?;
+    let mut query = study.query(
+        claim,
+        policy,
+        study.use_source(original, &coverage),
+        220,
+        vec![],
+    )?;
+    let notice = study.record(
+        Kind::Notice,
+        json!({"action":"correct-input","reason":"checked input revision","coverage":coverage}),
+        vec![
+            link("source-version", original),
+            link("evidence", evidence),
+            link("target", query.arguments[0]),
+        ],
+    )?;
+    sign(&archive, notice, SCOPE, "notice", ISSUER)?;
+    sign(&archive, notice, SCOPE, "input-correction", ISSUER)?;
+    for (input_keys, expected) in [
+        (None, Standing::Supported),
+        (Some(json!({})), Standing::Supported),
+        (
+            Some(json!({SCOPE:{(original.to_string()):[key]}})),
+            Standing::Unresolved,
+        ),
+    ] {
+        let mut policy = ordinary_policy.clone();
+        if let Some(input_keys) = input_keys {
+            policy["input_correction_keys"] = input_keys;
+        }
+        query.policy = put(
+            &archive,
+            Kind::Policy,
+            SUBJECT,
+            "research-policy",
+            policy,
+            vec![],
+        )?;
+        let head = archive.snapshot("recipient input correction policy", Default::default())?;
+        let receipt = assess(&archive, &head, &query)?;
+        assert!(receipt.horizon_complete && receipt.visible_notices.contains(&notice));
+        assert_eq!(receipt.result, Some(expected));
+        assert_eq!(
+            receipt.applicable_notices.contains(&notice),
+            expected == Standing::Unresolved
+        );
+        assert!(
+            !receipt
+                .checks
+                .iter()
+                .any(|check| check.test == "scoped notice")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn profiles_share_correction_gates_and_preserve_historical_replay() -> Result<()> {
     let rows = |ranges| json!({"profile":"table-rows","selector":{"ranges":ranges,"columns":["Tot_Srvcs"]}});
     let ticks = |start, end, basis| {

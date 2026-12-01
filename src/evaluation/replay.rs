@@ -171,9 +171,9 @@ pub(crate) fn rebuild_receipt(
     let assessment = assess_with_inventory(store, historical, query, inventory)?;
     let predecessor = predecessor(recorded)?;
     let carried_open_tasks = if let Some(predecessor) = predecessor {
-        let prior = saved_assessment(store, historical, predecessor)?;
+        let prior = store.read(historical, predecessor, "read")?;
         ensure!(
-            prior.field::<Query>("original_query")?.target == query.target,
+            native_assessment_query(&prior)?.target == query.target,
             "reassessment predecessor covers another target"
         );
         let original: Receipt = prior.field("original_transcript")?;
@@ -204,17 +204,31 @@ pub(crate) fn rebuild_receipt(
     })
 }
 
-fn saved_assessment(archive: &Archive, view: &Snapshot, receipt: Id) -> Result<Document> {
-    assessment_document(archive.read(view, receipt, "read")?)
-}
-
-fn assessment_document(document: Document) -> Result<Document> {
+pub(crate) fn native_assessment_query(document: &Document) -> Result<Query> {
     ensure!(
         document.kind == Kind::Assessment,
         "expected an assessment receipt"
     );
-    super::require_evaluator(&document.field::<String>("evaluator")?)?;
-    Ok(document)
+    ensure!(
+        document.field::<String>("evaluator")? == super::EVALUATOR_ID,
+        "unsupported receipt evaluator"
+    );
+    let query = document.field("original_query")?;
+    check_receipt_budget(&query)?;
+    Ok(query)
+}
+
+/// A signed external verdict can carry just its standing. A native receipt binds all
+/// three native fields, including when a recipient uses its transcript by delegation.
+pub(super) fn delegated_transcript(document: &Document) -> Result<Option<Receipt>> {
+    if ["evaluator", "original_query", "original_transcript"]
+        .iter()
+        .all(|field| !document.fields.contains_key(*field))
+    {
+        return Ok(None);
+    }
+    native_assessment_query(document)?;
+    Ok(Some(document.field("original_transcript")?))
 }
 
 impl Archive {
@@ -224,9 +238,8 @@ impl Archive {
         view: &Snapshot,
         id: Id,
     ) -> Result<(Document, Snapshot, RebuiltReceipt)> {
-        let recorded = saved_assessment(self, view, id)?;
-        let query: Query = recorded.field("original_query")?;
-        check_receipt_budget(&query)?;
+        let recorded = self.read(view, id, "read")?;
+        let query = native_assessment_query(&recorded)?;
         let head = recorded.one("snapshot")?;
         let historical = self.receipt_horizon(view, head)?;
         let rebuilt = rebuild_receipt(
@@ -270,12 +283,10 @@ impl Archive {
     ) -> Result<ReceiptReplay> {
         self.with_read_view(|| {
             let recorded = match view.as_mut() {
-                Some(view) => assessment_document(view.read(id)?)?,
-                None => assessment_document(self.read_with(id, |key| self.resolve_local(key))?)?,
+                Some(view) => view.read(id)?,
+                None => self.read_with(id, |key| self.resolve_local(key))?,
             };
-            let evaluator: String = recorded.field("evaluator")?;
-            let query = recorded.field("original_query")?;
-            check_receipt_budget(&query)?;
+            let query = native_assessment_query(&recorded)?;
             let head = recorded.one("snapshot")?;
             let historical = match view.as_mut() {
                 Some(view) => self.receipt_horizon_in(view, head)?,
@@ -292,9 +303,9 @@ impl Archive {
             Ok(ReceiptReplay {
                 id,
                 head,
-                evaluator,
+                evaluator: super::EVALUATOR_ID.into(),
                 verification: "historical-replay-only",
-                assessment_scope: AssessmentScope::reported(&recorded)?,
+                assessment_scope: AssessmentScope::new(head, &query, predecessor(&recorded)?),
                 matches: replay.identity == id,
                 recorded_standing: recorded.field("result")?,
                 replayed: replay.receipt,
@@ -313,9 +324,8 @@ impl Archive {
     ) -> Result<Reassessment> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let view = self.inventory_reader(head)?;
-        let recorded = assessment_document(view.read(previous)?)?;
-        let mut query: Query = recorded.field("original_query")?;
-        check_receipt_budget(&query)?;
+        let recorded = view.read(previous)?;
+        let mut query = native_assessment_query(&recorded)?;
         let original: Receipt = recorded.field("original_transcript")?;
         for &argument in arguments {
             if !query.arguments.contains(&argument) {

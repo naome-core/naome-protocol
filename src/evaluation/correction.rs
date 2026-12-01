@@ -177,11 +177,10 @@ impl<'a> Notice<'a> {
         scope: &str,
         measurement: MeasurementUse<'_>,
     ) -> Result<bool> {
-        // Historical replay reads the notice interval even when the scope differs.
-        let interval = self.0.field::<[i64; 2]>("interval")?;
         if !self.in_scope(scope) {
             return Ok(false);
         }
+        let interval = self.0.field::<[i64; 2]>("interval")?;
         let mode = self.0.field::<String>("mode")?;
         ensure!(
             !mode.is_empty() && interval[0] <= interval[1],

@@ -95,7 +95,7 @@ impl EvaluationContext<'_, '_> {
             let doc = &self.inventory.documents[&id];
             let notice = Notice(doc);
             if !notice.in_scope(&claim.scope)
-                || (self.scoped_corrections && DependencyCorrection::is_correction(doc))
+                || DependencyCorrection::is_correction(doc)
                 || !doc
                     .roles("calibration")
                     .any(|cal| lineage.visited.contains(&cal))
@@ -106,8 +106,15 @@ impl EvaluationContext<'_, '_> {
                 .signatures(id, &doc.scope, "calibration", trusted)
                 .peekable();
             let current = signatures.peek().copied();
-            if !original.objects.contains(&id) && current.is_none() {
-                continue;
+            if current.is_none() {
+                if !original.objects.contains(&id) {
+                    continue;
+                }
+                if decisions.excluded.contains(&id) {
+                    out.check("notice authority", Status::Fail,
+                        "both policies excluded the calibration notice for lack of an admitted signature", &[id]);
+                    continue;
+                }
             }
             let uses = match &uses {
                 Some(uses) => uses,
@@ -146,10 +153,6 @@ impl EvaluationContext<'_, '_> {
                     "reassess with the calibration correction admitted by the recipient",
                     &[receipt, id, signature],
                 );
-            } else if decisions.excluded.contains(&id) {
-                out.check("notice authority", Status::Fail,
-                    "both policies excluded the calibration notice for lack of an admitted signature", &[id]);
-                continue;
             } else {
                 out.unknown(
                     "delegated calibration applicability",
@@ -238,14 +241,21 @@ impl EvaluationContext<'_, '_> {
         for &id in &self.inventory.notices {
             let n = &self.inventory.documents[&id];
             out.visible_notices.insert(id);
-            if self.scoped_corrections && DependencyCorrection::is_correction(n) {
+            if DependencyCorrection::is_correction(n) {
                 continue;
             }
             let direct = n.roles("calibration").any(|candidate| target == candidate);
             let mut scope = scope;
-            let (signature, source_calibration) = if direct {
+            let (sig, source_calibration) = if direct {
+                let notice = Notice(n);
                 let signature = self.signed(id, &n.scope, "calibration");
-                let applies = Notice(n).calibration_applies(scope, measurement)?;
+                if let Err(error) = &signature
+                    && notice.in_scope(scope)
+                {
+                    out.check("notice authority", Status::Fail, &error.to_string(), &[id]);
+                    continue;
+                }
+                let applies = notice.calibration_applies(scope, measurement)?;
                 if signature.is_ok() {
                     withdrawals.record_calibration(id, target, applies);
                 }
@@ -258,7 +268,7 @@ impl EvaluationContext<'_, '_> {
                     );
                     continue;
                 }
-                (signature, target)
+                (signature?, target)
             } else {
                 let Some(linked_notice) = LinkedCalibrationNotice::parse(n) else {
                     continue;
@@ -325,14 +335,7 @@ impl EvaluationContext<'_, '_> {
                     }
                     WithdrawalApplicability::Applies => {}
                 }
-                (Ok(sig), linked_notice.source)
-            };
-            let sig = match signature {
-                Ok(x) => x,
-                Err(e) => {
-                    out.check("notice authority", Status::Fail, &e.to_string(), &[id]);
-                    continue;
-                }
+                (sig, linked_notice.source)
             };
             let report = Notice(n)
                 .calibration_evidence([(source_calibration, measurement)], |id| {

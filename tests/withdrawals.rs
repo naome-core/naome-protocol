@@ -189,6 +189,43 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
 }
 
 #[test]
+fn malformed_calibration_notices_require_matching_scope_and_admitted_authority() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = &case.queries[2];
+    for (scope, signer, expected) in [
+        ("other-transition", None, Standing::Supported),
+        ("other-transition", Some(1), Standing::Supported),
+        (SCOPE, None, Standing::Supported),
+        (SCOPE, Some(1), Standing::Unresolved),
+    ] {
+        let notice = put(
+            &archive,
+            Kind::Notice,
+            SUBJECT,
+            scope,
+            json!({"reason":"comparison has no effective interval"}),
+            vec![link("calibration", case.calibration)],
+        )?;
+        if let Some(signer) = signer {
+            fixture::sign(&archive, notice, scope, "calibration", signer)?;
+        }
+        let head = archive.snapshot("candidate calibration correction", [case.s0].into())?;
+        let receipt = assess(&archive, &head, query)?;
+        assert!(receipt.horizon_complete);
+        assert_eq!(receipt.result, Some(expected), "{scope} {signer:?}");
+        assert_eq!(
+            receipt
+                .obligations()
+                .iter()
+                .any(|message| message.contains("missing interval")),
+            expected == Standing::Unresolved
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn only_arguments_using_the_withdrawn_reading_lose_support() -> Result<()> {
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;

@@ -280,7 +280,7 @@ impl ForwardedCorrections {
         }
         let receipt = argument.one("receipt").ok()?;
         let document = view.doc(receipt, Kind::Assessment).ok()?;
-        let transcript: super::Receipt = document.field("original_transcript").ok()?;
+        let transcript = super::replay::delegated_transcript(document).ok()??;
         if document.one("policy").ok() != Some(view.policy_id)
             || !transcript.horizon_complete
             || transcript.argument_evidence.is_empty()

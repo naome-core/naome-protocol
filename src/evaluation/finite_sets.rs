@@ -84,10 +84,9 @@ impl Proposition {
         Ok(conclusion)
     }
 
-    pub(super) fn check_proof(claim: &Document, proof: &Document) -> Result<Self> {
-        let conclusion = Self::checked_claim(claim)?;
+    pub(super) fn check_proof(self, claim: &Document, proof: &Document) -> Result<Self> {
         ensure!(
-            conclusion == Self::ZERO
+            self == Self::ZERO
                 && proof.field::<String>("kernel")? == "nat-order-zero"
                 && proof.field::<Vec<String>>("steps")?
                     == ["member-zero", "zero-le-every-nat", "least-intro"]
@@ -96,21 +95,18 @@ impl Proposition {
             "kernel does not derive the claimed proposition"
         );
         ensure!(
-            proof.field::<Self>("conclusion")? == conclusion,
+            proof.field::<Self>("conclusion")? == self,
             "declared proof conclusion differs from the kernel conclusion"
         );
-        Ok(conclusion)
+        Ok(self)
     }
 
-    pub(super) fn check_domains(claim: &Document, restricted: &Document) -> Result<Self> {
-        let conclusion = Self::checked_claim(claim)?;
+    pub(super) fn check_domains(self, claim: &Document, restricted: &Document) -> Result<Self> {
         ensure!(
-            conclusion
-                == Self::CoversDomain {
-                    domain: NonemptyFiniteNatSets,
-                    restricted_domain: FiniteNatSetsContainingZero
-                }
-                && restricted.subject == claim.subject
+            self == Self::CoversDomain {
+                domain: NonemptyFiniteNatSets,
+                restricted_domain: FiniteNatSetsContainingZero
+            } && restricted.subject == claim.subject
                 && restricted.scope == claim.scope
                 && matches!(
                     Self::checked_claim(restricted)?,
@@ -121,7 +117,7 @@ impl Proposition {
                 ),
             "unknown domain inclusion"
         );
-        Ok(conclusion)
+        Ok(self)
     }
 }
 

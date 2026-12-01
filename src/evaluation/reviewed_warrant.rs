@@ -183,7 +183,7 @@ impl Receipt {
         while let Some(id) = pending.pop() {
             if receipts.insert(id)
                 && let Some(doc) = inventory.documents.get(&id)
-                && let Ok(transcript) = doc.field::<Receipt>("original_transcript")
+                && let Ok(Some(transcript)) = super::replay::delegated_transcript(doc)
             {
                 collect(&transcript, &mut pending);
             }

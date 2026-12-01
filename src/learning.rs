@@ -4,7 +4,7 @@ mod prospective;
 pub use crate::evaluation::Impact;
 use crate::{
     evaluation::{
-        Assessment, EvidenceView, ReadInventory, assess_with_inventory, check_receipt_budget,
+        Assessment, EvidenceView, ReadInventory, assess_with_inventory,
         correction::Notice,
         dependency_correction::{
             CorrectionImpact, CorrectionKeys, DependencyCorrection, admitted_corrections,
@@ -115,9 +115,11 @@ fn label_value(
     } else if let Some(aggregate) = receipt.result {
         let standing = match condition {
             Some(id) => receipt.claim_standing(Some(id))?,
-            None => aggregate,
+            None => {
+                receipt.check_branch_warrants()?;
+                aggregate
+            }
         };
-        receipt.check_branch_warrants()?;
         if predicate == "training-target" && standing == crate::evaluation::Standing::Supported {
             let targets = receipt
                 .training_targets(condition)?
@@ -283,15 +285,12 @@ impl TrainingReview<'_> {
                 && check.unwrap_or(&predicate) == l.field::<String>("predicate")?,
             "label target or horizon differs from its receipt"
         );
-        let original: crate::evaluation::Query = receipt.field("original_query")?;
+        let original = crate::evaluation::native_assessment_query(&receipt)?;
         ensure!(
             original.policy == request.policy,
             "receipt policy differs from admitted training policy"
         );
         let receipt_head = receipt.one("snapshot")?;
-        check_receipt_budget(&original)?;
-        let evaluator: String = receipt.field("evaluator")?;
-        crate::evaluation::require_evaluator(&evaluator)?;
         if self
             .historical
             .as_ref()

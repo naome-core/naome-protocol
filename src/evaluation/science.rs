@@ -175,6 +175,7 @@ pub(super) fn evaluate<'a>(
     method: &str,
     c: &Document,
     a: &Document,
+    finite_set: Option<super::finite_sets::Proposition>,
     mut read: impl FnMut(Id) -> Result<&'a Document>,
     out: &mut Receipt,
     proof: &mut ArgumentEvidence,
@@ -213,13 +214,17 @@ pub(super) fn evaluate<'a>(
         }
         ("least-zero", "least-element") => {
             let theorem = evidence("proof", Kind::Derivation)?;
-            let conclusion = super::finite_sets::Proposition::check_proof(c, theorem)?;
+            let conclusion = finite_set
+                .context("missing finite-set proposition")?
+                .check_proof(c, theorem)?;
             out.branches.push(json!({"conclusion": conclusion}));
             Standing::Supported
         }
         ("domain-inclusion", "covers-domain") => {
             let narrow = evidence("restricted", Kind::Claim)?;
-            let conclusion = super::finite_sets::Proposition::check_domains(c, narrow)?;
+            let conclusion = finite_set
+                .context("missing finite-set proposition")?
+                .check_domains(c, narrow)?;
             let witness: Vec<u64> = a.field("witness")?;
             ensure!(
                 !witness.is_empty() && !witness.contains(&0),

@@ -2388,6 +2388,80 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
 }
 
 #[test]
+fn delegation_and_replay_require_the_same_native_receipt_fields() -> Result<()> {
+    let archive = Archive::memory()?;
+    let policy = fixture::policy(&archive)?;
+    let record = |kind, fields, links| put(&archive, kind, "subject", "scope", fields, links);
+    let claim = record(
+        Kind::Claim,
+        json!({"predicate":"raw-change-above","unit":"um","threshold":10}),
+        vec![],
+    )?;
+    let reading = record(
+        Kind::Occurrence,
+        json!({"positions":[0,20],"unit":"um"}),
+        vec![],
+    )?;
+    let direct = record(
+        Kind::Argument,
+        json!({"method":"recorded-difference"}),
+        vec![link("claim", claim), link("reading", reading)],
+    )?;
+    let query: Query = serde_json::from_value(
+        json!({"target":claim,"policy":policy,"arguments":[direct],"budget":1000}),
+    )?;
+    let original = archive.snapshot_id("recorded evidence", Default::default())?;
+    let (issued, receipt) = archive.assess_and_deposit(original, &query)?;
+    assert_eq!(receipt.result, Some(Standing::Supported));
+    let issued_head = archive.snapshot("issued receipt", [original].into())?;
+    let native = archive.read(&issued_head, issued, "read")?;
+    for missing in [
+        None,
+        Some("evaluator"),
+        Some("original_query"),
+        Some("original_transcript"),
+    ] {
+        let mut document = native.clone();
+        if let Some(field) = missing {
+            assert!(document.fields.remove(field).is_some());
+        }
+        let signed = archive.document(&document, Id::blob(PUBLIC))?;
+        fixture::sign(&archive, signed, "scope", "assessor", 4)?;
+        let argument = record(
+            Kind::Argument,
+            json!({"method":"delegated"}),
+            vec![link("receipt", signed), link("claim", claim)],
+        )?;
+        let head = archive.snapshot("delegated receipt", [issued_head.id()?].into())?;
+        let replay = archive.replay_assessment(&head, signed);
+        let forwarded = evaluation::assess(
+            &archive,
+            &head,
+            &Query {
+                arguments: vec![argument],
+                ..query.clone()
+            },
+        )?;
+        assert!(forwarded.horizon_complete);
+        if let Some(field) = missing {
+            let reason = format!("missing {field}");
+            assert!(replay.err().unwrap().to_string().contains(&reason));
+            assert_eq!(forwarded.result, Some(Standing::Unresolved));
+            assert!(
+                forwarded
+                    .obligations()
+                    .iter()
+                    .any(|message| message.contains(&reason))
+            );
+        } else {
+            assert!(replay?.matches);
+            assert_eq!(forwarded.result, Some(Standing::Supported));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn signed_native_scientific_receipts_recheck_the_original_inputs() -> Result<()> {
     let db = Archive::memory()?;
     let policy = fixture::policy(&db)?;

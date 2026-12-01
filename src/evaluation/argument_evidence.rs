@@ -1,5 +1,8 @@
 //! The part of a receipt attributable to one submitted argument.
-use super::{EvaluationContext, MeasurementCoordinates, Receipt, Standing, WarrantReview};
+use super::{
+    EvaluationContext, MeasurementCoordinates, Receipt, Standing, WarrantReview,
+    finite_sets::Proposition,
+};
 use crate::{
     profile::{Document, Kind},
     store::Snapshot,
@@ -369,6 +372,7 @@ impl Receipt {
         }
         let all = self.warrants();
         let mut cases = BTreeMap::new();
+        let mut missing_attribution = false;
         for arg in &self.argument_evidence {
             let branches = self
                 .branches
@@ -376,10 +380,10 @@ impl Receipt {
                 .context("invalid argument branch range")?;
             arg.check_unconditional_branches(branches)?;
             let ordinary = arg.result.unwrap_or(Standing::Unresolved);
-            if arg.case_attribution_missing
-                && (ordinary != Standing::Unresolved || arg.conditional_result.is_some())
-            {
-                return Ok(None);
+            missing_attribution |= arg.case_attribution_missing
+                && (ordinary != Standing::Unresolved || arg.conditional_result.is_some());
+            if missing_attribution {
+                continue;
             }
             let mut seen = BTreeSet::new();
             for branch in branches {
@@ -405,12 +409,12 @@ impl Receipt {
                 anyhow::bail!("delegated aggregate lacks case attribution");
             }
         }
-        Ok(Some(
+        Ok((!missing_attribution).then(|| {
             cases
                 .into_iter()
                 .map(|(id, counts)| (id, counts.case_warrant()))
-                .collect(),
-        ))
+                .collect()
+        }))
     }
 
     pub(crate) fn claim_standing(&self, condition: Option<Id>) -> Result<Standing> {
@@ -506,16 +510,16 @@ impl EvaluationContext<'_, '_> {
         method: &str,
         claim: &Document,
         argument: &Document,
-    ) -> Result<()> {
+    ) -> Result<Option<Proposition>> {
         check_claim_operands(method, claim, argument)?;
         let predicate = claim.fields.get("predicate").and_then(Value::as_str);
         if predicate == Some("raw-change-above") {
             super::science::RawChange::from_claim(claim)?
                 .check_statement(claim, |id| self.doc(id, Kind::Question))?;
         }
-        if matches!(predicate, Some("least-element" | "covers-domain")) {
-            super::finite_sets::Proposition::checked_claim(claim)?;
-        }
+        let finite_set = matches!(predicate, Some("least-element" | "covers-domain"))
+            .then(|| Proposition::checked_claim(claim))
+            .transpose()?;
         if predicate == Some("training-target") {
             let proposition = super::typed_outcome::OutcomeClaim::checked(claim)?;
             if method == "typed-outcome" && proposition.binds_target() {
@@ -587,7 +591,7 @@ impl EvaluationContext<'_, '_> {
             }
             _ => {}
         }
-        Ok(())
+        Ok(finite_set)
     }
 
     fn verify_computed_rule(
@@ -595,6 +599,7 @@ impl EvaluationContext<'_, '_> {
         method: &str,
         claim: &Document,
         argument: &Document,
+        finite_set: Option<Proposition>,
         id: Id,
         remaining: &mut usize,
     ) -> Result<Option<Standing>> {
@@ -614,9 +619,11 @@ impl EvaluationContext<'_, '_> {
                 .get(&input)
                 .context("missing scientific input")
         };
-        super::science::evaluate(method, claim, argument, read, &mut out, &mut proof)
-            .map(Some)
-            .context("reassess the recorded scientific warrant")
+        super::science::evaluate(
+            method, claim, argument, finite_set, read, &mut out, &mut proof,
+        )
+        .map(Some)
+        .context("reassess the recorded scientific warrant")
     }
 
     /// A historical signature attests to the recorded decision. Reuse of a native
@@ -641,7 +648,7 @@ impl EvaluationContext<'_, '_> {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let arg = self.doc(evidence.argument, Kind::Argument)?;
                         let method: String = arg.field("method")?;
-                        self.check_claim_bindings(&method, claim, arg)?;
+                        let finite_set = self.check_claim_bindings(&method, claim, arg)?;
                         if method == "delegated" {
                             pending.push(arg.one("receipt")?);
                         }
@@ -649,6 +656,7 @@ impl EvaluationContext<'_, '_> {
                             &method,
                             claim,
                             arg,
+                            finite_set,
                             evidence.argument,
                             &mut remaining,
                         )?;
@@ -671,8 +679,8 @@ impl EvaluationContext<'_, '_> {
                 continue;
             }
             let doc = self.doc(id, Kind::Assessment)?;
-            if doc.fields.contains_key("original_transcript") {
-                inspect(&doc.field("original_transcript")?, &mut pending)?;
+            if let Some(transcript) = super::replay::delegated_transcript(doc)? {
+                inspect(&transcript, &mut pending)?;
             }
         }
         Ok(())

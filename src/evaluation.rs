@@ -30,16 +30,12 @@ pub(crate) use measurement::MeasurementCoordinates;
 use measurement::Predicate;
 pub use open_tasks::{OpenTask, OpenTaskKey};
 pub use question::{QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus};
-pub(crate) use replay::rebuild_receipt;
 pub use replay::{AssessmentScope, Reassessment, ReceiptReplay};
+pub(crate) use replay::{native_assessment_query, rebuild_receipt};
 pub(crate) use reviewed_warrant::ReviewDependencies;
 pub use reviewed_warrant::WarrantReview;
 
 pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules";
-pub(crate) fn require_evaluator(evaluator: &str) -> Result<()> {
-    ensure!(evaluator == EVALUATOR_ID, "unsupported receipt evaluator");
-    Ok(())
-}
 fn check_only(predicate: &str) -> bool {
     matches!(predicate, "score-above" | "score-within")
 }
@@ -174,7 +170,6 @@ pub struct EvaluationContext<'a, 'db> {
     policy: Document,
     policy_id: Id,
     calibration_identities: CalibrationIdentities,
-    scoped_corrections: bool,
     argument_budget: usize,
 }
 impl<'db> EvaluationContext<'_, 'db> {
@@ -212,7 +207,7 @@ impl<'db> EvaluationContext<'_, 'db> {
         let mut open = false;
         for &id in &self.inventory.notices {
             let n = &self.inventory.documents[&id];
-            if self.scoped_corrections && DependencyCorrection::is_correction(n) {
+            if DependencyCorrection::is_correction(n) {
                 continue;
             }
             let notice = Notice(n);
@@ -381,7 +376,7 @@ impl<'db> EvaluationContext<'_, 'db> {
     ) -> Result<Vec<Standing>> {
         let id = proof.argument;
         let method: String = a.field("method")?;
-        self.check_claim_bindings(&method, c, a)?;
+        let finite_set = self.check_claim_bindings(&method, c, a)?;
         match method.as_str() {
             "simultaneous-bounds" => {
                 let result = self.measurement(c, a, out, withdrawals)?;
@@ -479,10 +474,8 @@ impl<'db> EvaluationContext<'_, 'db> {
                         && r.field::<String>("predicate")? == c.field::<String>("predicate")?,
                     "delegated receipt target mismatch"
                 );
-                if r.fields.contains_key("evaluator") {
-                    require_evaluator(&r.field::<String>("evaluator")?)?;
-                }
                 let sig = self.signed(original, &c.scope, "assessor")?;
+                let transcript = replay::delegated_transcript(r)?;
                 out.check(
                     "delegated result",
                     Status::Pass,
@@ -502,11 +495,6 @@ impl<'db> EvaluationContext<'_, 'db> {
                     lineage.frontier.is_empty(),
                     "delegated dependencies are incomplete"
                 );
-                let transcript = r
-                    .fields
-                    .get("original_transcript")
-                    .map(Receipt::deserialize)
-                    .transpose()?;
                 if self.calibration_requires_reassessment(
                     c,
                     (original, transcript.as_ref()),
@@ -517,14 +505,12 @@ impl<'db> EvaluationContext<'_, 'db> {
                 )? {
                     return Ok(vec![]);
                 }
-                if self.scoped_corrections
-                    && self.linked_calibration_requires_reassessment(
-                        transcript.as_ref(),
-                        original,
-                        &lineage.visited,
-                        out,
-                    )?
-                {
+                if self.linked_calibration_requires_reassessment(
+                    transcript.as_ref(),
+                    original,
+                    &lineage.visited,
+                    out,
+                )? {
                     return Ok(vec![]);
                 }
                 self.delegated_sources(original, r, &original_view, proof)?;
@@ -536,7 +522,9 @@ impl<'db> EvaluationContext<'_, 'db> {
                         transcript.result == Some(result),
                         "delegated transcript differs from its verdict"
                     );
-                    transcript.check_branch_warrants()?;
+                    if !transcript.horizon_complete {
+                        transcript.check_branch_warrants()?;
+                    }
                     self.check_forwarded_bindings(c, &transcript)?;
                     ensure!(
                         !typed
@@ -551,11 +539,6 @@ impl<'db> EvaluationContext<'_, 'db> {
                         outcomes.push(side);
                     }
                 } else {
-                    ensure!(
-                        !r.fields.contains_key("evaluator")
-                            && !r.fields.contains_key("original_query"),
-                        "native assessment requires a transcript"
-                    );
                     proof.case_attribution_missing = result == Standing::Contested;
                     ensure!(
                         !typed || result != Standing::Supported,
@@ -568,6 +551,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                 method,
                 c,
                 a,
+                finite_set,
                 |id| {
                     self.inventory
                         .documents
@@ -747,8 +731,6 @@ fn assess_in(
             &policy,
             q.budget,
         )?;
-        let input_versions = policy.fields.contains_key("input_correction_keys");
-        let scoped = input_versions || policy.fields.contains_key("foreign_calibration_keys");
         let view = EvaluationContext {
             store,
             horizon,
@@ -756,7 +738,6 @@ fn assess_in(
             policy,
             policy_id: q.policy,
             calibration_identities,
-            scoped_corrections: scoped,
             argument_budget: q.budget,
         };
         let input_corrections =
