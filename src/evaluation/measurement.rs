@@ -12,8 +12,27 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MeasurementCoordinates<'a> {
+    pub(crate) mode: &'a str,
+    pub(crate) event: i64,
+}
+
+impl<'a> MeasurementCoordinates<'a> {
+    pub(crate) fn parse(mode: Option<&'a Value>, event: Option<&Value>) -> Result<Self> {
+        Ok(Self {
+            mode: mode
+                .and_then(Value::as_str)
+                .context("missing or invalid measurement mode")?,
+            event: event
+                .and_then(Value::as_i64)
+                .context("missing or invalid measurement event")?,
+        })
+    }
+}
 
 #[derive(Default)]
 struct CalibrationDecisions {
@@ -174,11 +193,13 @@ impl EvaluationContext<'_, '_> {
                 {
                     let cal_id = doc.one("calibration")?;
                     let calibration = self.doc(cal_id, Kind::Calibration)?;
-                    let coordinates = MeasurementUse::coordinates(
+                    let MeasurementCoordinates { mode, event } = MeasurementCoordinates::parse(
                         calibration.fields.get("mode"),
                         doc.fields.get("event"),
                     )?;
-                    uses.entry(cal_id).or_default().push(coordinates);
+                    uses.entry(cal_id)
+                        .or_default()
+                        .push(MeasurementUse::measured(mode, event));
                 }
                 // A recorded difference uses the positions on the gauge record directly.
                 Kind::Argument
@@ -401,8 +422,8 @@ impl EvaluationContext<'_, '_> {
         let cal_id = a.one("calibration")?;
         let cal = self.doc(cal_id, Kind::Calibration)?;
         require_micrometres(cal)?;
-        let mode: String = cal.field("mode")?;
-        let event: i64 = a.field("event")?;
+        let MeasurementCoordinates { mode, event } =
+            MeasurementCoordinates::parse(cal.fields.get("mode"), a.fields.get("event"))?;
         let [from, to]: [i64; 2] = cal.field("interval")?;
         ensure!(
             cal.scope == c.scope && from <= event && event <= to,
@@ -455,7 +476,7 @@ impl EvaluationContext<'_, '_> {
             &[a.one("release")?],
         );
         out.check("scope and exposure",Status::Pass,"same displacement, shared calibration, simultaneous absolute guarantees and controlled release",&[cal_id,a.one("plan")?,a.one("release")?,a.one("guarantee")?,a.one("stability")?]);
-        let corrected = self.applicable(cal_id, &mode, event, &c.scope, out, withdrawals)?;
+        let corrected = self.applicable(cal_id, mode, event, &c.scope, out, withdrawals)?;
         let mut biases: Vec<_> = corrected.into_iter().map(|(id, b)| (Some(id), b)).collect();
         if biases.is_empty() {
             biases.push((None, cal.field("bias")?))

@@ -12,30 +12,6 @@ pub(crate) struct MeasurementUse<'a> {
 }
 
 impl<'a> MeasurementUse<'a> {
-    /// Read the optional coordinates carried by a measurement or a historical disclosure.
-    pub(crate) fn coordinates(
-        mode: Option<&'a serde_json::Value>,
-        event: Option<&serde_json::Value>,
-    ) -> Result<Self> {
-        Ok(Self {
-            mode: mode
-                .map(|value| value.as_str().context("invalid measurement mode"))
-                .transpose()?,
-            event: event
-                .map(|value| value.as_i64().context("invalid measurement event"))
-                .transpose()?,
-        })
-    }
-
-    pub(crate) fn bind(self, fields: &mut serde_json::Value) {
-        if let Some(mode) = self.mode {
-            fields["mode"] = mode.into();
-        }
-        if let Some(event) = self.event {
-            fields["event"] = event.into();
-        }
-    }
-
     pub(crate) fn from_reading(reading: &'a Document) -> Self {
         let mode = reading.fields.get("mode").and_then(|v| v.as_str());
         Self {

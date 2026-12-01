@@ -314,12 +314,12 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     )?;
     let derivation = put(
         "derivation",
-        json!({"kernel":"nat-order-zero","steps":["member-zero","zero-le-every-nat","least-intro"]}),
+        json!({"kernel":"nat-order-zero","conclusion":{"predicate":"least-element","domain":"finite-nat-sets-containing-zero","witness":0},"steps":["member-zero","zero-le-every-nat","least-intro"]}),
         json!([]),
     )?;
     let claim = put(
         "claim",
-        json!({"predicate":"least-element","domain":"finite-nat-sets-containing-zero"}),
+        json!({"predicate":"least-element","domain":"finite-nat-sets-containing-zero","witness":0}),
         json!([{"role":"question","target":question}]),
     )?;
     let other_claim = put(

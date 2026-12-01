@@ -1,5 +1,5 @@
 use crate::{
-    evaluation::{Query, correction::MeasurementUse, default_byte_limit},
+    evaluation::{MeasurementCoordinates, Query, default_byte_limit},
     profile::{Document, Kind, PROFILE, PUBLIC, READ_ONLY, RESEARCH_POLICY, attest, link},
     store::{Archive, Bundle, InventoryReader, Snapshot},
     wire::Id,
@@ -16,7 +16,7 @@ pub struct Projection {
     pub private_mapping: Id,
 }
 impl Archive {
-    /// The custodian explicitly authorises publishing only the hull, rules, subject and scope.
+    /// The custodian explicitly authorises publishing the hull, rules and measurement context.
     /// Build in a clean archive. Only the source custodian retains the mapping to raw evidence.
     pub fn project_hull(
         &self,
@@ -49,7 +49,8 @@ impl Archive {
         )?;
         let original: Query = r.field("original_query")?;
         let branch = &verified.branches[0];
-        let coordinates = MeasurementUse::coordinates(branch.get("mode"), branch.get("event"))?;
+        let MeasurementCoordinates { mode, event } =
+            MeasurementCoordinates::parse(branch.get("mode"), branch.get("event"))?;
         let hull: [i64; 2] = serde_json::from_value(branch["hull"].clone())?;
         let c = self.read(&horizon, original.target, "read")?;
         let threshold: i64 = c.field("threshold")?;
@@ -58,10 +59,6 @@ impl Archive {
         let public = Id::blob(PUBLIC);
         let disclosure_access = archive.blob(&grant, public)?;
         let doc = |kind, fields, edges| {
-            let mut fields = fields;
-            if matches!(kind, Kind::Projection | Kind::Claim) {
-                coordinates.bind(&mut fields);
-            }
             archive.document(
                 &Document::new(kind, &c.subject, &c.scope, fields, edges)?,
                 disclosure_access,
@@ -69,7 +66,15 @@ impl Archive {
         };
         let projection = doc(
             Kind::Projection,
-            json!({"hull":hull,"unit":"um","threshold":threshold,"band":band,"omissions":["readings","guarantees","calibration","physical verdicts"]}),
+            json!({
+                "hull": hull,
+                "unit": "um",
+                "threshold": threshold,
+                "band": band,
+                "mode": mode,
+                "event": event,
+                "omissions": ["readings", "guarantees", "calibration", "physical verdicts"],
+            }),
             vec![],
         )?;
         archive.document(
@@ -94,7 +99,14 @@ impl Archive {
         for predicate in ["score-above", "score-within", "above", "within"] {
             let target = doc(
                 Kind::Claim,
-                json!({"predicate":predicate,"unit":"um","threshold":threshold,"band":band}),
+                json!({
+                    "predicate": predicate,
+                    "unit": "um",
+                    "threshold": threshold,
+                    "band": band,
+                    "mode": mode,
+                    "event": event,
+                }),
                 vec![],
             )?;
             let arg = doc(

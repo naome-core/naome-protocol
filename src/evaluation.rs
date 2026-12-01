@@ -26,6 +26,7 @@ use dependency_correction::{
 };
 pub use impact::Impact;
 pub(crate) use inventory::{EvidenceView, ReadInventory};
+pub(crate) use measurement::MeasurementCoordinates;
 use measurement::Predicate;
 pub use open_tasks::{OpenTask, OpenTaskKey};
 pub use question::{QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus};
@@ -440,11 +441,12 @@ impl<'db> EvaluationContext<'_, 'db> {
                 ensure!(hull[0] <= hull[1], "empty certified hull");
                 let score = Predicate::from_claim(c)?.score(hull);
                 proof.cite(id, p_id);
-                let coordinates =
-                    MeasurementUse::coordinates(p.fields.get("mode"), p.fields.get("event"))?;
-                let mut branch = json!({"hull":hull,"score":score});
-                coordinates.bind(&mut branch);
-                out.branches.push(branch);
+                out.branches.push(json!({
+                    "hull": hull,
+                    "score": score,
+                    "mode": p.fields["mode"],
+                    "event": p.fields["event"],
+                }));
                 if check_only(&c.field::<String>("predicate")?) {
                     out.check(
                         "certified hull score",

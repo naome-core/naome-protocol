@@ -1,5 +1,5 @@
 //! The part of a receipt attributable to one submitted argument.
-use super::{EvaluationContext, Receipt, Standing, WarrantReview};
+use super::{EvaluationContext, MeasurementCoordinates, Receipt, Standing, WarrantReview};
 use crate::{
     profile::{Document, Kind},
     store::Snapshot,
@@ -513,6 +513,9 @@ impl EvaluationContext<'_, '_> {
             super::science::RawChange::from_claim(claim)?
                 .check_statement(claim, |id| self.doc(id, Kind::Question))?;
         }
+        if matches!(predicate, Some("least-element" | "covers-domain")) {
+            super::finite_sets::Proposition::checked_claim(claim)?;
+        }
         if predicate == Some("training-target") {
             let proposition = super::typed_outcome::OutcomeClaim::checked(claim)?;
             if method == "typed-outcome" && proposition.binds_target() {
@@ -560,8 +563,16 @@ impl EvaluationContext<'_, '_> {
             }
             "certified-hull" => {
                 let projection = self.doc(argument.one("projection")?, Kind::Projection)?;
+                let disclosed = MeasurementCoordinates::parse(
+                    projection.fields.get("mode"),
+                    projection.fields.get("event"),
+                )?;
+                let requested = MeasurementCoordinates::parse(
+                    claim.fields.get("mode"),
+                    claim.fields.get("event"),
+                )?;
                 ensure!(
-                    agrees("event", projection) && agrees("mode", projection),
+                    disclosed == requested,
                     "certified measurement event or mode differs from the claim"
                 );
             }

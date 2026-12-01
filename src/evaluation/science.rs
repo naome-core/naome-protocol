@@ -214,10 +214,7 @@ pub(super) fn evaluate<'a>(
         ("least-zero", "least-element") => {
             let theorem = evidence("proof", Kind::Derivation)?;
             let conclusion = super::finite_sets::Proposition::check_proof(c, theorem)?;
-            // Preserve the transcript encoding of the implicit-witness profile.
-            if c.fields.contains_key("witness") || theorem.fields.contains_key("conclusion") {
-                out.branches.push(json!({"conclusion": conclusion}));
-            }
+            out.branches.push(json!({"conclusion": conclusion}));
             Standing::Supported
         }
         ("domain-inclusion", "covers-domain") => {
@@ -228,11 +225,8 @@ pub(super) fn evaluate<'a>(
                 !witness.is_empty() && !witness.contains(&0),
                 "invalid coverage counterexample"
             );
-            let mut branch = json!({"counterexample":witness});
-            if c.fields.contains_key("restricted_domain") {
-                branch["conclusion"] = json!(conclusion);
-            }
-            out.branches.push(branch);
+            out.branches
+                .push(json!({"counterexample":witness,"conclusion":conclusion}));
             Standing::Refuted
         }
         ("source-independence", "independent-witnesses") => {
