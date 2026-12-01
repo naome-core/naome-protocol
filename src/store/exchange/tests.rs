@@ -312,6 +312,75 @@ fn custody_witness_distinguishes_read_only_and_public_evidence() -> Result<()> {
 }
 
 #[test]
+fn import_preserves_available_history_after_skipping_an_unavailable_witness() -> Result<()> {
+    use crate::{profile::PUBLIC, store::Archive, wire::Id};
+    let origin = Archive::memory()?;
+    let remote = Archive::memory()?;
+    let access = Id::blob(PUBLIC);
+    for sample in 0u8..40 {
+        origin.blob(&[0, sample], access)?;
+        remote.blob(&[1, sample], access)?;
+    }
+    let local = origin.snapshot("available historical inventory", Default::default())?;
+    let local_id = local.id()?;
+    let mut unavailable = None;
+    for attempt in 0..256 {
+        let candidate =
+            remote.snapshot(&format!("remote history {attempt}"), Default::default())?;
+        if candidate.id()? < local_id {
+            unavailable = Some(candidate);
+            break;
+        }
+    }
+    let unavailable = unavailable.expect("a remote manifest sorts before the local manifest");
+    let unavailable_id = unavailable.id()?;
+    assert_eq!(origin.blob(&local.manifest().bytes()?, access)?, local_id);
+    assert_eq!(
+        origin.blob(&unavailable.manifest().bytes()?, access)?,
+        unavailable_id
+    );
+    let current = origin.selected_snapshot(
+        "current inventory",
+        Default::default(),
+        [unavailable_id, local_id].into(),
+    )?;
+    let head = current.id()?;
+
+    let mut paged = Archive::memory()?;
+    let page = origin.export_exchange_page(head, None, 32)?;
+    let done = paged.import_pinned_exchange_page(head, &page)?;
+    assert!(done.complete);
+    assert_eq!(
+        paged.import_pinned_exchange_page(head, &page)?.checkpoint,
+        done.checkpoint
+    );
+
+    let mut bundled = Archive::memory()?;
+    assert_eq!(
+        bundled.import_trusted_bundle(&origin.export(&current, "read")?)?,
+        head
+    );
+    let mut streamed = Archive::memory()?;
+    let mut bytes = Vec::new();
+    origin.export_stream_head(head, "read", &mut bytes)?;
+    assert_eq!(streamed.import_trusted_stream(bytes.as_slice())?, head);
+
+    for recipient in [paged, bundled, streamed] {
+        let imported = recipient.head(head)?;
+        assert_eq!(
+            recipient.linked_snapshot(&imported, local_id)?.id()?,
+            local_id
+        );
+        assert!(
+            recipient
+                .linked_snapshot(&imported, unavailable_id)
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn disclosed_historical_inventory_is_reachable_in_each_read_exchange() -> Result<()> {
     use crate::{profile::PUBLIC, store::Archive, wire::Id};
     let origin = Archive::memory()?;

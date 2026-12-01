@@ -356,7 +356,10 @@ impl CalibrationLimits<'_> {
 /// For each notice and premise, whether every checked use excluded the withdrawal.
 /// An absent entry or any unknown applicability leaves the dependency open.
 #[derive(Default)]
-pub(crate) struct WithdrawalChecks(BTreeMap<Id, BTreeMap<Id, bool>>);
+pub(crate) struct WithdrawalChecks {
+    withdrawals: BTreeMap<Id, BTreeMap<Id, bool>>,
+    calibration_report_corrections: BTreeSet<Id>,
+}
 
 impl WithdrawalChecks {
     pub(super) fn record_calibration(&mut self, notice: Id, calibration: Id, applies: bool) {
@@ -375,7 +378,7 @@ impl WithdrawalChecks {
         applicability: &WithdrawalApplicability,
     ) {
         let excluded = matches!(applicability, WithdrawalApplicability::Excluded);
-        let premises = self.0.entry(notice).or_default();
+        let premises = self.withdrawals.entry(notice).or_default();
         for &target in targets {
             premises
                 .entry(target)
@@ -387,17 +390,25 @@ impl WithdrawalChecks {
     pub(super) fn excludes_notice(&self, notices: &BTreeSet<Id>) -> bool {
         let mut premises = notices
             .iter()
-            .filter_map(|id| self.0.get(id))
+            .filter_map(|id| self.withdrawals.get(id))
             .flat_map(BTreeMap::values)
             .peekable();
         premises.peek().is_some() && premises.all(|&excluded| excluded)
     }
 
     pub(crate) fn excludes_target(&self, notice: Id, target: Id) -> bool {
-        self.0
+        self.withdrawals
             .get(&notice)
             .and_then(|premises| premises.get(&target))
             .copied()
             .unwrap_or(false)
+    }
+
+    pub(super) fn record_calibration_report_correction(&mut self, notice: Id) {
+        self.calibration_report_corrections.insert(notice);
+    }
+
+    pub(super) fn reaches_calibration_report(&self, notice: Id) -> bool {
+        self.calibration_report_corrections.contains(&notice)
     }
 }

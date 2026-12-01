@@ -198,17 +198,9 @@ impl ArgumentEvidence {
     }
 
     pub(super) fn record_alternatives(&mut self, alternatives: &[Standing]) {
-        use Standing::{Refuted, Supported, Unresolved};
-        let observed = alternatives
-            .iter()
-            .copied()
-            .fold(Unresolved, Standing::combine_evidence);
-        if matches!(observed, Supported | Refuted) && alternatives.contains(&Unresolved) {
-            self.result = Some(Unresolved);
-            self.conditional_result = Some(observed);
-        } else {
-            self.result = Some(observed);
-        }
+        let warrant = CaseWarrant::from_alternatives(alternatives);
+        self.result = Some(warrant.result);
+        self.conditional_result = warrant.conditional_result;
     }
 
     fn check_unconditional_branches(&self, branches: &[Value]) -> Result<()> {
@@ -305,6 +297,27 @@ fn branch_claim_result(branch: &Value) -> Option<&Value> {
 pub(super) struct CaseWarrant {
     pub(super) result: Standing,
     pub(super) conditional_result: Option<Standing>,
+}
+
+impl CaseWarrant {
+    fn from_alternatives(alternatives: &[Standing]) -> Self {
+        use Standing::{Refuted, Supported, Unresolved};
+        let observed = alternatives
+            .iter()
+            .copied()
+            .fold(Unresolved, Standing::combine_evidence);
+        if matches!(observed, Supported | Refuted) && alternatives.contains(&Unresolved) {
+            Self {
+                result: Unresolved,
+                conditional_result: Some(observed),
+            }
+        } else {
+            Self {
+                result: observed,
+                conditional_result: None,
+            }
+        }
+    }
 }
 
 /// Counts allow an argument's ordinary contribution to be replaced in every case it covers.
@@ -445,6 +458,15 @@ impl Receipt {
             side @ (Standing::Supported | Standing::Refuted) => Some(side),
             _ => None,
         }
+    }
+
+    pub(super) fn delegated_standings(
+        standing: Standing,
+        transcript: Option<&Self>,
+    ) -> Vec<Standing> {
+        let mut outcomes = vec![standing];
+        outcomes.extend(transcript.and_then(Self::conditional_side));
+        outcomes
     }
 
     /// A stored claim-level warrant can be reused only with the scope its branches establish.
@@ -602,13 +624,25 @@ impl EvaluationContext<'_, '_> {
         finite_set: Option<Proposition>,
         id: Id,
         remaining: &mut usize,
-    ) -> Result<Option<Standing>> {
+    ) -> Result<Option<CheckedWarrant>> {
         let mut out = Receipt::default();
         let mut proof = ArgumentEvidence::new(id, Some(argument), false, &out);
-        if proof.basis != Some(Computed) || method == "simultaneous-bounds" {
-            // Measurement also depends on the recipient's calibration decisions,
-            // which the delegated warrant checks against the signed horizon.
+        if proof.basis != Some(Computed) {
             return Ok(None);
+        }
+        if method == "simultaneous-bounds" {
+            *remaining = remaining
+                .checked_sub(1)
+                .context("scientific verification budget exhausted")?;
+            let alternatives = self
+                .measurement(claim, argument, &mut out, &mut Default::default())
+                .context("reassess the recorded measurement under the recipient policy")?;
+            let warrant = CaseWarrant::from_alternatives(&alternatives);
+            return Ok(Some(CheckedWarrant {
+                standing: warrant.result,
+                conditional: warrant.conditional_result,
+                measurement_branches: Some(out.branches),
+            }));
         }
         let read = |input| {
             *remaining = remaining
@@ -622,7 +656,13 @@ impl EvaluationContext<'_, '_> {
         super::science::evaluate(
             method, claim, argument, finite_set, read, &mut out, &mut proof,
         )
-        .map(Some)
+        .map(|standing| {
+            Some(CheckedWarrant {
+                standing,
+                conditional: None,
+                measurement_branches: None,
+            })
+        })
         .context("reassess the recorded scientific warrant")
     }
 
@@ -630,13 +670,15 @@ impl EvaluationContext<'_, '_> {
     /// computation also requires the current rule to establish the same result.
     pub(super) fn check_forwarded_bindings(
         &self,
+        claim_id: Id,
         claim: &Document,
         receipt: &Receipt,
     ) -> Result<()> {
         let mut verified = BTreeMap::new();
+        let mut nested_warrants = BTreeMap::new();
         let mut remaining = self.argument_budget;
         let mut pending = Vec::new();
-        let mut inspect = |transcript: &Receipt, pending: &mut Vec<Id>| -> Result<()> {
+        let mut inspect = |transcript: &Receipt, pending: &mut Vec<Receipt>| -> Result<()> {
             for evidence in &transcript.argument_evidence {
                 if evidence.result.unwrap_or(Standing::Unresolved) == Standing::Unresolved
                     && evidence.conditional_result.is_none()
@@ -644,46 +686,89 @@ impl EvaluationContext<'_, '_> {
                     continue;
                 }
                 let verified = match verified.entry(evidence.argument) {
-                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let arg = self.doc(evidence.argument, Kind::Argument)?;
+                        ensure!(
+                            arg.one("claim")? == claim_id
+                                && arg.subject == claim.subject
+                                && arg.scope == claim.scope,
+                            "recorded argument targets another claim; reassess"
+                        );
                         let method: String = arg.field("method")?;
-                        let finite_set = self.check_claim_bindings(&method, claim, arg)?;
-                        if method == "delegated" {
-                            pending.push(arg.one("receipt")?);
-                        }
-                        let verdict = self.verify_computed_rule(
-                            &method,
-                            claim,
-                            arg,
-                            finite_set,
-                            evidence.argument,
-                            &mut remaining,
-                        )?;
-                        *entry.insert(verdict)
+                        let verdict = if method == "delegated" {
+                            let (id, nested) = self.delegated_assessment(claim, arg)?;
+                            let warrant = match nested_warrants.entry(id) {
+                                std::collections::btree_map::Entry::Occupied(entry) => {
+                                    entry.into_mut()
+                                }
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    let transcript = super::replay::delegated_transcript(nested)?;
+                                    let outcomes = Receipt::delegated_standings(
+                                        nested.field("result")?,
+                                        transcript.as_ref(),
+                                    );
+                                    pending.extend(transcript);
+                                    entry.insert(CaseWarrant::from_alternatives(&outcomes))
+                                }
+                            };
+                            Some(CheckedWarrant {
+                                standing: warrant.result,
+                                conditional: warrant.conditional_result,
+                                measurement_branches: None,
+                            })
+                        } else {
+                            let finite_set = self.check_claim_bindings(&method, claim, arg)?;
+                            self.verify_computed_rule(
+                                &method,
+                                claim,
+                                arg,
+                                finite_set,
+                                evidence.argument,
+                                &mut remaining,
+                            )?
+                        };
+                        entry.insert(verdict)
                     }
                 };
-                if let Some(standing) = verified {
+                if let Some(computation) = verified {
                     ensure!(
-                        evidence.result == Some(standing) && evidence.conditional_result.is_none(),
-                        "recorded scientific warrant differs from the checked evidence; reassess"
+                        evidence.result == Some(computation.standing)
+                            && evidence.conditional_result == computation.conditional,
+                        "recorded warrant differs from the checked evidence; reassess"
                     );
+                    if let Some(branches) = &computation.measurement_branches {
+                        ensure!(
+                            transcript.branches.get(evidence.branches.clone()) == Some(branches),
+                            "recorded calibration branches differ under the recipient policy; reassess"
+                        );
+                    }
                 }
             }
             Ok(())
         };
         inspect(receipt, &mut pending)?;
-        let mut seen_receipts = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !seen_receipts.insert(id) {
-                continue;
-            }
-            let doc = self.doc(id, Kind::Assessment)?;
-            if let Some(transcript) = super::replay::delegated_transcript(doc)? {
-                inspect(&transcript, &mut pending)?;
-            }
+        while let Some(transcript) = pending.pop() {
+            inspect(&transcript, &mut pending)?;
         }
         Ok(())
+    }
+
+    pub(super) fn delegated_assessment(
+        &self,
+        claim: &Document,
+        argument: &Document,
+    ) -> Result<(Id, &Document)> {
+        let id = argument.one("receipt")?;
+        let receipt = self.doc(id, Kind::Assessment)?;
+        ensure!(
+            receipt.subject == claim.subject
+                && receipt.scope == claim.scope
+                && receipt.one("claim")? == argument.one("claim")?
+                && receipt.field::<String>("predicate")? == claim.field::<String>("predicate")?,
+            "delegated receipt target mismatch"
+        );
+        Ok((id, receipt))
     }
 
     pub(super) fn delegated_sources(
@@ -764,4 +849,10 @@ impl EvaluationContext<'_, '_> {
         }
         Ok(())
     }
+}
+
+struct CheckedWarrant {
+    standing: Standing,
+    conditional: Option<Standing>,
+    measurement_branches: Option<Vec<Value>>,
 }

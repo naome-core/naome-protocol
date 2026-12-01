@@ -361,6 +361,37 @@ pub(crate) struct AdmittedCorrection {
 }
 
 impl AdmittedCorrection {
+    pub(super) fn blocks_use(
+        &self,
+        impact: CorrectionImpact,
+        dependent: Id,
+        premises: &Closure,
+        out: &mut super::Receipt,
+    ) -> bool {
+        let inputs = [self.id, self.signature, dependent];
+        match impact {
+            CorrectionImpact::Outside => return false,
+            CorrectionImpact::Affected => {
+                out.applicable_notices.insert(self.id);
+                out.check(
+                    "input correction applicability",
+                    super::Status::Pass,
+                    "admitted notice overlaps a declared source dependency",
+                    &inputs,
+                );
+            }
+            CorrectionImpact::Open => {
+                out.frontier.extend(premises.frontier.keys());
+                out.unknown(
+                    "input correction applicability",
+                    "declared input coverage cannot exclude this correction",
+                    &inputs,
+                );
+            }
+        }
+        true
+    }
+
     /// Apply the common premises to every alternative and propagate local impacts
     /// only to the cases that use them, including when reviews share ancestry.
     pub(super) fn review_cases(

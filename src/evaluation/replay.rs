@@ -227,8 +227,40 @@ pub(super) fn delegated_transcript(document: &Document) -> Result<Option<Receipt
     {
         return Ok(None);
     }
-    native_assessment_query(document)?;
-    Ok(Some(document.field("original_transcript")?))
+    let query = native_assessment_query(document)?;
+    let binds = |role, expected: &[Id]| {
+        document.roles(role).collect::<BTreeSet<_>>() == expected.iter().copied().collect()
+    };
+    ensure!(
+        document.one("claim")? == query.target
+            && document.one("policy")? == query.policy
+            && binds("argument", &query.arguments)
+            && binds("previous-receipt", &query.previous_receipts)
+            && binds("required-notice", &query.required_notices),
+        "native receipt query differs from its envelope; reassess"
+    );
+    let transcript: Receipt = document.field("original_transcript")?;
+    let selected = transcript
+        .argument_evidence
+        .iter()
+        .map(|proof| proof.argument);
+    ensure!(
+        (!transcript.horizon_complete && transcript.argument_evidence.is_empty())
+            || selected.eq(query.arguments.iter().copied()),
+        "native receipt argument evidence differs from its query; reassess"
+    );
+    let expected = if super::check_only(&document.field::<String>("predicate")?) {
+        None
+    } else if transcript.horizon_complete {
+        Some(transcript.claim_standing(None)?)
+    } else {
+        Some(Standing::Unresolved)
+    };
+    ensure!(
+        transcript.result == expected && document.field::<Option<Standing>>("result")? == expected,
+        "native receipt verdict differs from its argument evidence; reassess"
+    );
+    Ok(Some(transcript))
 }
 
 impl Archive {

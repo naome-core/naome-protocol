@@ -938,6 +938,150 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
 }
 
 #[test]
+fn delegated_calibration_observes_recipient_report_withdrawal_policy() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let recipient = case.queries[2].clone();
+    let mut origin = recipient.clone();
+    let mut policy = archive.read(&archive.head(case.s0)?, origin.policy, "read")?;
+    let withdrawal_public_key = fixture::fixture_key(9).verifying_key().to_bytes();
+    policy.fields.get_mut("keys").unwrap()["notice"] = json!([hex::encode(withdrawal_public_key)]);
+    origin.policy = archive.document(&policy, Id::blob(PUBLIC))?;
+    let first = fixture::notice(&archive, case.calibration, 80, 1)?;
+    fixture::notice(&archive, case.calibration, 10, 2)?;
+    let rival = archive.snapshot("rival corrections", [case.s0].into())?;
+    let report = archive.read(&rival, first, "read")?.one("evidence")?;
+    let withdrawal = put(
+        &archive,
+        Kind::Notice,
+        SUBJECT,
+        SCOPE,
+        json!({"action":"withdraw","reason":"first correction report withdrawn"}),
+        vec![link("target", report)],
+    )?;
+    fixture::sign(&archive, withdrawal, SCOPE, "notice", 9)?;
+    let signed_at = archive.snapshot_id("report withdrawn", [rival.id()?].into())?;
+    let (receipt, original) = archive.assess_and_deposit(signed_at, &origin)?;
+    assert_eq!(original.result, Some(Standing::Supported));
+    fixture::sign(&archive, receipt, SCOPE, "assessor", 4)?;
+    let delegated = put(
+        &archive,
+        Kind::Argument,
+        SUBJECT,
+        SCOPE,
+        json!({"method":"delegated"}),
+        vec![link("claim", origin.target), link("receipt", receipt)],
+    )?;
+    let view = archive.snapshot("receiving signed result", [signed_at].into())?;
+    assert!(archive.replay_assessment(&view, receipt)?.matches);
+    assert_eq!(
+        assess(&archive, &view, &origin)?.result,
+        Some(Standing::Supported)
+    );
+    let direct = assess(&archive, &view, &recipient)?;
+    let forwarded = assess(
+        &archive,
+        &view,
+        &Query {
+            arguments: vec![delegated],
+            ..recipient
+        },
+    )?;
+    assert_eq!(direct.result, Some(Standing::Contested));
+    assert_eq!(forwarded.result, Some(Standing::Unresolved));
+    assert!(forwarded.obligations().iter().any(|obligation| {
+        obligation.contains("under the recipient policy")
+            || obligation.contains("recorded warrant differs")
+    }));
+    Ok(())
+}
+
+#[test]
+fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let mut query = case.queries[2].clone();
+    let public = Id::blob(PUBLIC);
+    let source = archive.blob(b"row 1, looked up in wrong units", public)?;
+    let evidence = archive.blob(b"erratum lists correction to row 1", public)?;
+    let coverage = json!({"profile":"table-rows","selector":{"ranges":[[1,2]]}});
+    let mut input = link("source-input", source);
+    input.qualifier = coverage.to_string();
+    let report = put(
+        &archive,
+        Kind::Occurrence,
+        "calibration lab",
+        SCOPE,
+        json!({"unit":"um","bias":80}),
+        vec![input],
+    )?;
+    let correction = put(
+        &archive,
+        Kind::Notice,
+        "calibration lab",
+        SCOPE,
+        json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1],"reason":"derived from comparison report"}),
+        vec![
+            link("calibration", case.calibration),
+            link("evidence", report),
+        ],
+    )?;
+    fixture::sign(&archive, correction, SCOPE, "calibration", 1)?;
+    let mut policy = archive.read(&archive.head(case.s0)?, query.policy, "read")?;
+    let source_public_key = fixture::fixture_key(9).verifying_key().to_bytes();
+    policy.fields.insert(
+        "input_correction_keys".into(),
+        json!({SCOPE : {(source.to_string()) : [hex::encode(source_public_key)]}}),
+    );
+    query.policy = archive.document(&policy, public)?;
+    let disjoint = put(
+        &archive,
+        Kind::Notice,
+        "calibration lab",
+        SCOPE,
+        json!({
+            "action":"correct-input",
+            "reason":"a different comparison row is erroneous",
+            "coverage":{"profile":"table-rows","selector":{"ranges":[[2,3]]}}
+        }),
+        vec![link("source-version", source), link("evidence", evidence)],
+    )?;
+    fixture::sign(&archive, disjoint, SCOPE, "input-correction", 9)?;
+    let before = archive.snapshot("report with disjoint erratum", [case.s0].into())?;
+    query.required_notices = vec![disjoint];
+    let original = assess(&archive, &before, &query)?;
+    assert_eq!(original.result, Some(Standing::Refuted));
+    assert!(original.horizon_complete && original.obligations().is_empty());
+    assert_eq!(original.applicable_notices, [correction].into());
+    let erratum = put(
+        &archive,
+        Kind::Notice,
+        "calibration lab",
+        SCOPE,
+        json!({"action":"correct-input","reason":"comparison row is erroneous","coverage":coverage}),
+        vec![link("source-version", source), link("evidence", evidence)],
+    )?;
+    fixture::sign(&archive, erratum, SCOPE, "input-correction", 9)?;
+    let after = archive.snapshot("same report after exact erratum", [before.id()?].into())?;
+    query.required_notices = vec![disjoint, erratum];
+    let result = assess(&archive, &after, &query)?;
+    assert!(result.horizon_complete);
+    assert_eq!(result.applicable_notices, [correction, erratum].into());
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|check| check.test == "input correction applicability"
+                && check.status == Status::Pass
+                && check.inputs.contains(&erratum)
+                && check.inputs.contains(&report))
+    );
+    assert!(!result.obligations().is_empty());
+    assert_eq!(result.result, Some(Standing::Unresolved));
+    Ok(())
+}
+
+#[test]
 fn delegated_calibration_decisions_survive_exchange_only_under_compatible_authority() -> Result<()>
 {
     let sender = Archive::memory()?;

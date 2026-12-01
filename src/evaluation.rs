@@ -22,7 +22,8 @@ pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
 use calibration_identity::CalibrationIdentities;
 use correction::{MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks};
 use dependency_correction::{
-    CorrectionImpact, DependencyCorrection, admitted_corrections, correction_keys,
+    AdmittedCorrection, CorrectionImpact, DependencyCorrection, admitted_corrections,
+    correction_keys,
 };
 pub use impact::Impact;
 pub(crate) use inventory::{EvidenceView, ReadInventory};
@@ -170,6 +171,7 @@ pub struct EvaluationContext<'a, 'db> {
     policy: Document,
     policy_id: Id,
     calibration_identities: CalibrationIdentities,
+    input_corrections: Vec<AdmittedCorrection>,
     argument_budget: usize,
 }
 impl<'db> EvaluationContext<'_, 'db> {
@@ -465,15 +467,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                 Ok(vec![])
             }
             "delegated" => {
-                let original = a.one("receipt")?;
-                let r = self.doc(original, Kind::Assessment)?;
-                ensure!(
-                    r.subject == c.subject
-                        && r.scope == c.scope
-                        && r.one("claim")? == a.one("claim")?
-                        && r.field::<String>("predicate")? == c.field::<String>("predicate")?,
-                    "delegated receipt target mismatch"
-                );
+                let (original, r) = self.delegated_assessment(c, a)?;
                 let sig = self.signed(original, &c.scope, "assessor")?;
                 let transcript = replay::delegated_transcript(r)?;
                 out.check(
@@ -515,17 +509,13 @@ impl<'db> EvaluationContext<'_, 'db> {
                 }
                 self.delegated_sources(original, r, &original_view, proof)?;
                 let result = r.field("result")?;
-                let mut outcomes = vec![result];
+                let outcomes = Receipt::delegated_standings(result, transcript.as_ref());
                 let typed = c.field::<String>("predicate")? == "training-target";
                 if let Some(transcript) = transcript {
-                    ensure!(
-                        transcript.result == Some(result),
-                        "delegated transcript differs from its verdict"
-                    );
                     if !transcript.horizon_complete {
                         transcript.check_branch_warrants()?;
                     }
-                    self.check_forwarded_bindings(c, &transcript)?;
+                    self.check_forwarded_bindings(r.one("claim")?, c, &transcript)?;
                     ensure!(
                         !typed
                             || transcript.horizon_complete
@@ -534,9 +524,6 @@ impl<'db> EvaluationContext<'_, 'db> {
                     );
                     if transcript.horizon_complete {
                         self.forward_scoped_evidence(c, typed, &transcript, original, proof, out)?;
-                    }
-                    if let Some(side) = transcript.conditional_side() {
-                        outcomes.push(side);
                     }
                 } else {
                     proof.case_attribution_missing = result == Standing::Contested;
@@ -722,15 +709,14 @@ fn assess_in(
                 "previous receipt covers another target"
             );
         }
-        let calibration_identities = CalibrationIdentities::admit(
-            &EvidenceView {
-                store,
-                horizon,
-                inventory,
-            },
-            &policy,
-            q.budget,
-        )?;
+        let evidence_view = EvidenceView {
+            store,
+            horizon,
+            inventory,
+        };
+        let calibration_identities =
+            CalibrationIdentities::admit(&evidence_view, &policy, q.budget)?;
+        let input_corrections = admitted_corrections(&evidence_view, &correction_keys(&policy)?)?;
         let view = EvaluationContext {
             store,
             horizon,
@@ -738,11 +724,10 @@ fn assess_in(
             policy,
             policy_id: q.policy,
             calibration_identities,
+            input_corrections,
             argument_budget: q.budget,
         };
-        let input_corrections =
-            admitted_corrections(&view.evidence_view(), &correction_keys(&view.policy)?)?;
-        for entry in &input_corrections {
+        for entry in &view.input_corrections {
             out.check(
                 "input correction authority",
                 Status::Pass,
@@ -790,15 +775,14 @@ fn assess_in(
                     "argument targets a different claim"
                 );
                 let mut pending_cases = BTreeSet::new();
-                if !input_corrections.is_empty() {
+                if !view.input_corrections.is_empty() {
                     let alternatives =
                         ReviewDependencies::from_argument(arg, a, &view.inventory.documents);
                     let forwarded =
                         dependency_correction::ForwardedCorrections::from_argument(&view, a);
                     let evidence_view = view.evidence_view();
                     let mut pending = false;
-                    for entry in &input_corrections {
-                        let inputs = [entry.id, entry.signature, arg];
+                    for entry in &view.input_corrections {
                         let impact =
                             entry
                                 .correction
@@ -825,37 +809,10 @@ fn assess_in(
                                 &[entry.id, entry.signature, arg, previous.receipt]);
                             continue;
                         }
-                        match impact {
-                            CorrectionImpact::Affected => {
-                                out.applicable_notices.insert(entry.id);
-                                out.check(
-                                    "input correction applicability",
-                                    Status::Pass,
-                                    "admitted notice overlaps a declared source dependency",
-                                    &inputs,
-                                );
-                                pending = true;
-                            }
-                            CorrectionImpact::Open => {
-                                out.frontier.extend(evidence.frontier.keys());
-                                out.unknown(
-                                    "input correction applicability",
-                                    "declared input coverage cannot exclude this correction",
-                                    &inputs,
-                                );
-                                pending = true;
-                            }
-                            CorrectionImpact::Outside => {
-                                *correction_exclusions.entry(entry.id).or_default() += 1;
-                                if q.required_notices.contains(&entry.id) {
-                                    out.check(
-                                        "input correction applicability",
-                                        Status::NotApplicable,
-                                        "recorded source dependencies exclude the corrected scope",
-                                        &inputs,
-                                    );
-                                }
-                            }
+                        if entry.blocks_use(impact, arg, &evidence, out) {
+                            pending = true;
+                        } else {
+                            *correction_exclusions.entry(entry.id).or_default() += 1;
                         }
                     }
                     ensure!(!pending, "admitted input correction requires reassessment");
@@ -892,9 +849,9 @@ fn assess_in(
             proof.finish(out);
         }
         if !q.arguments.is_empty() {
-            for entry in &input_corrections {
+            for entry in &view.input_corrections {
                 if correction_exclusions.get(&entry.id) == Some(&q.arguments.len())
-                    && !q.required_notices.contains(&entry.id)
+                    && !withdrawals.reaches_calibration_report(entry.id)
                 {
                     out.check(
                         "input correction applicability",
@@ -911,9 +868,10 @@ fn assess_in(
             let excluded = out.frontier.is_empty() && withdrawals.excludes_notice(&endpoints);
             let input_excluded = out.frontier.is_empty()
                 && !q.arguments.is_empty()
-                && endpoints
-                    .iter()
-                    .any(|id| correction_exclusions.get(id) == Some(&q.arguments.len()));
+                && endpoints.iter().any(|id| {
+                    correction_exclusions.get(id) == Some(&q.arguments.len())
+                        && !withdrawals.reaches_calibration_report(*id)
+                });
             ensure!(
                 applies || excluded || input_excluded,
                 "required notice applicability unknown"

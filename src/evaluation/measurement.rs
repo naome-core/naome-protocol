@@ -363,7 +363,20 @@ impl EvaluationContext<'_, '_> {
                 );
                 continue;
             }
-            if self.challenged(scope, &premises.visited, measurement, out, withdrawals)? {
+            let evidence_view = self.evidence_view();
+            let mut report_blocked = false;
+            for entry in &self.input_corrections {
+                let impact = entry
+                    .correction
+                    .exposure(&evidence_view, &[report], &premises)?;
+                if entry.blocks_use(impact, report, &premises, out) {
+                    withdrawals.record_calibration_report_correction(entry.id);
+                    report_blocked = true;
+                }
+            }
+            let report_challenged =
+                self.challenged(scope, &premises.visited, measurement, out, withdrawals)?;
+            if report_blocked || report_challenged {
                 continue;
             }
             if seen.insert(id) {

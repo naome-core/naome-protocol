@@ -2,8 +2,8 @@
 //! the verifier's memory independent of stream length and disappear on rollback or success.
 use super::{Manifest, Page, install_page};
 use crate::{store::custody::tree::Tree, wire::Id};
-use anyhow::{Result, ensure};
-use rusqlite::{Connection, params};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub(in crate::store) struct Witnesses<'a> {
     db: &'a Connection,
@@ -79,26 +79,28 @@ impl<'a> Witnesses<'a> {
     }
 
     pub fn finish(self) -> Result<()> {
-        if self.unused()? {
-            let mut query = self
+        let mut after = String::new();
+        while self.unused()? {
+            // SQLite aborts an active cursor on rollback. Read one header at a
+            // time so the statement is reset before starting the optional walk.
+            let next: Option<(String, Vec<u8>)> = self
                 .db
-                .prepare("SELECT header FROM temp.incoming_horizons")?;
-            let mut rows = query.query([])?;
-            while let Some(row) = rows.next()? {
-                let bytes: Vec<u8> = row.get(0)?;
-                let linked: Manifest = serde_json::from_slice(&bytes)?;
-                // An optional historical view may be unavailable. Only a complete walk
-                // justifies retaining its sidecar pages.
-                self.db.execute_batch("SAVEPOINT linked_witness")?;
-                if self.walk(&linked).is_err() {
-                    self.db.execute_batch("ROLLBACK TO linked_witness")?;
-                }
-                self.db.execute_batch("RELEASE linked_witness")?;
-                if !self.unused()? {
-                    break;
-                }
+                .prepare_cached(
+                    "SELECT id, header FROM temp.incoming_horizons WHERE id > ? ORDER BY id LIMIT 1",
+                )?
+                .query_row([&after], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let Some((id, bytes)) = next else {
+                anyhow::bail!("unreferenced inventory witness");
+            };
+            after = id;
+            let linked: Manifest = serde_json::from_slice(&bytes)?;
+            // Retain a historical inventory's sidecar pages only after a complete walk.
+            self.db.execute_batch("SAVEPOINT linked_witness")?;
+            if self.walk(&linked).is_err() {
+                self.db.execute_batch("ROLLBACK TO linked_witness")?;
             }
-            ensure!(!self.unused()?, "unreferenced inventory witness");
+            self.db.execute_batch("RELEASE linked_witness")?;
         }
         self.db
             .execute_batch("DROP TABLE temp.incoming_horizons; DROP TABLE temp.incoming_pages;")?;

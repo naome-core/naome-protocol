@@ -2388,7 +2388,7 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
 }
 
 #[test]
-fn delegation_and_replay_require_the_same_native_receipt_fields() -> Result<()> {
+fn delegation_rejects_missing_or_inconsistent_native_evidence() -> Result<()> {
     let archive = Archive::memory()?;
     let policy = fixture::policy(&archive)?;
     let record = |kind, fields, links| put(&archive, kind, "subject", "scope", fields, links);
@@ -2415,14 +2415,37 @@ fn delegation_and_replay_require_the_same_native_receipt_fields() -> Result<()> 
     assert_eq!(receipt.result, Some(Standing::Supported));
     let issued_head = archive.snapshot("issued receipt", [original].into())?;
     let native = archive.read(&issued_head, issued, "read")?;
-    for missing in [
-        None,
-        Some("evaluator"),
-        Some("original_query"),
-        Some("original_transcript"),
+    for (field, invalid_value, reason) in [
+        ("", None, None),
+        ("evaluator", None, Some("missing evaluator")),
+        ("original_query", None, Some("missing original_query")),
+        (
+            "original_transcript",
+            None,
+            Some("missing original_transcript"),
+        ),
+        (
+            "original_query",
+            Some(json!({"target":claim,"policy":policy,"arguments":[],"budget":1000})),
+            Some("native receipt query differs from its envelope"),
+        ),
+        (
+            "original_transcript",
+            Some({
+                let mut inconsistent = serde_json::to_value(&receipt)?;
+                inconsistent["result"] = json!("refuted");
+                inconsistent
+            }),
+            Some("native receipt verdict differs from its argument evidence"),
+        ),
     ] {
         let mut document = native.clone();
-        if let Some(field) = missing {
+        if let Some(value) = invalid_value {
+            if field == "original_transcript" {
+                document.fields.insert("result".into(), json!("refuted"));
+            }
+            document.fields.insert(field.into(), value);
+        } else if reason.is_some() {
             assert!(document.fields.remove(field).is_some());
         }
         let signed = archive.document(&document, Id::blob(PUBLIC))?;
@@ -2443,19 +2466,70 @@ fn delegation_and_replay_require_the_same_native_receipt_fields() -> Result<()> 
             },
         )?;
         assert!(forwarded.horizon_complete);
-        if let Some(field) = missing {
-            let reason = format!("missing {field}");
-            assert!(replay.err().unwrap().to_string().contains(&reason));
+        if let Some(reason) = reason {
+            match replay {
+                Ok(replayed) => assert!(!replayed.matches, "{reason}"),
+                Err(error) => assert!(error.to_string().contains(reason)),
+            }
             assert_eq!(forwarded.result, Some(Standing::Unresolved));
             assert!(
                 forwarded
                     .obligations()
                     .iter()
-                    .any(|message| message.contains(&reason))
+                    .any(|message| message.contains(reason))
             );
         } else {
             assert!(replay?.matches);
             assert_eq!(forwarded.result, Some(Standing::Supported));
+
+            let (intermediate, _) = archive.assess_and_deposit(
+                head.id()?,
+                &Query {
+                    arguments: vec![argument],
+                    ..query.clone()
+                },
+            )?;
+            let issued = archive.snapshot("first delegation", [head.id()?].into())?;
+            let mut inconsistent = archive.read(&issued, intermediate, "read")?;
+            inconsistent
+                .fields
+                .insert("result".into(), json!("refuted"));
+            let transcript = inconsistent.fields.get_mut("original_transcript").unwrap();
+            transcript["result"] = json!("refuted");
+            transcript["argument_evidence"][0]["result"] = json!("refuted");
+            let altered = archive.document(&inconsistent, Id::blob(PUBLIC))?;
+            for id in [intermediate, altered] {
+                fixture::sign(&archive, id, "scope", "assessor", 4)?;
+                let argument = record(
+                    Kind::Argument,
+                    json!({"method":"delegated"}),
+                    vec![link("receipt", id), link("claim", claim)],
+                )?;
+                let head = archive.snapshot("second delegation", [issued.id()?].into())?;
+                let forwarded = evaluation::assess(
+                    &archive,
+                    &head,
+                    &Query {
+                        arguments: vec![argument],
+                        ..query.clone()
+                    },
+                )?;
+                let accepted = id == intermediate;
+                assert_eq!(archive.replay_assessment(&head, id)?.matches, accepted);
+                assert!(forwarded.horizon_complete);
+                if accepted {
+                    assert_eq!(forwarded.result, Some(Standing::Supported));
+                    assert!(forwarded.obligations().is_empty());
+                } else {
+                    assert_eq!(forwarded.result, Some(Standing::Unresolved));
+                    assert!(
+                        forwarded
+                            .obligations()
+                            .iter()
+                            .any(|message| message.contains("recorded warrant differs"))
+                    );
+                }
+            }
         }
     }
     Ok(())
