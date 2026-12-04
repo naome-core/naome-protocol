@@ -76,6 +76,18 @@ def verify_research_handoff(run):
         raise ValueError("received correction changed historical replay or label derivation")
 
 
+def verify_readme_targets(read_packaged):
+    readme = (ROOT / "README.md").read_bytes()
+    paths = ["README.md", *dict.fromkeys(re.findall(r"\]\((spec/[^)]+)\)", readme.decode("utf-8")))]
+    for path in paths:
+        try:
+            actual = read_packaged(path)
+        except (FileNotFoundError, KeyError) as error:
+            raise ValueError(f"missing release documentation: {path}") from error
+        if actual != (ROOT / path).read_bytes():
+            raise ValueError(f"altered release documentation: {path}")
+
+
 def verify(nao, directory, version):
     environment = os.environ.copy()
     environment.pop("NAO_ARCHIVE", None)
@@ -86,12 +98,7 @@ def verify(nao, directory, version):
     def run(*args):
         return json.loads(invoke(*args, stdout=subprocess.PIPE, check=True).stdout)
 
-    readme = (directory / "README.md").read_text(encoding="utf-8")
-    for link in re.findall(r"\]\((spec/[^)]+)\)", readme):
-        expected = ROOT / link
-        packaged = directory / link
-        if not packaged.is_file() or packaged.read_bytes() != expected.read_bytes():
-            raise ValueError(f"missing or altered README target in release download: {link}")
+    verify_readme_targets(lambda path: (directory / path).read_bytes())
 
     version_line = invoke("--version", stdout=subprocess.PIPE, text=True, check=True).stdout
     help_text = invoke("--help", stdout=subprocess.PIPE, text=True, check=True).stdout
@@ -203,8 +210,14 @@ def source_package():
     with tarfile.open(archive, "r:gz") as package:
         with package.extractfile(f"{name}/.cargo_vcs_info.json") as info:
             git = json.load(info)["git"]
-    if git.get("sha1") != commit or git.get("dirty"):
-        raise ValueError(f"source package does not match clean checkout {commit}")
+        if git.get("sha1") != commit or git.get("dirty"):
+            raise ValueError(f"source package does not match clean checkout {commit}")
+
+        def read_packaged(path):
+            with package.extractfile(f"{name}/{path}") as member:
+                return member.read()
+
+        verify_readme_targets(read_packaged)
     output = ROOT / "target/source-distribution"
     output.mkdir(exist_ok=True)
     shutil.copy2(archive, output)
