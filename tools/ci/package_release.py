@@ -226,7 +226,7 @@ def source_package():
 
         verify_readme_targets(read_packaged)
     output = ROOT / "target/source-distribution"
-    output.mkdir(exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(archive, output)
     shutil.copy2(ROOT / "spec/research-evidence-protocol.pdf", output)
     print(f"Staged {archive.name} from {commit}")
@@ -245,7 +245,7 @@ def package(target, model):
     archive_format = "zip" if os.name == "nt" else "gztar"
     build_directory = cargo_target_directory() / os.environ.get("CARGO_BUILD_TARGET", "")
     output = ROOT / "target/distribution"
-    output.mkdir(exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nao-release-") as temporary:
         root = Path(temporary)
         staging = root / "staging"
