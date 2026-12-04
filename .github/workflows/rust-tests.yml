@@ -106,6 +106,8 @@ jobs:
           cargo test --lib --release --locked -- store::custody::tests::qualification_sample --exact --ignored --nocapture
 
       - name: Run documentation tests
+        # All release callers also require the same runner's debug job.
+        if: ${{ inputs.profile == 'test' }}
         run: cargo test --workspace --doc --all-features --locked
 
       - name: Set up Python for release verification
