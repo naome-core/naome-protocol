@@ -201,11 +201,18 @@ def verify(nao, directory, version):
     print(f"Verified {nao.name}: published profiles, archive exchange, custody transfer and review, and key generation")
 
 
+def cargo_target_directory():
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=ROOT
+    )
+    return Path(json.loads(metadata)["target_directory"])
+
+
 def source_package():
     with (ROOT / "Cargo.toml").open("rb") as manifest:
         version = tomllib.load(manifest)["package"]["version"]
     name = f"naome-protocol-{version}"
-    archive = ROOT / "target/package" / f"{name}.crate"
+    archive = cargo_target_directory() / "package" / f"{name}.crate"
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with tarfile.open(archive, "r:gz") as package:
         with package.extractfile(f"{name}/.cargo_vcs_info.json") as info:
@@ -236,9 +243,8 @@ def package(target, model):
     version = metadata["version"]
     name = "nao.exe" if os.name == "nt" else "nao"
     archive_format = "zip" if os.name == "nt" else "gztar"
-    target_directory = ROOT / "target"
-    build_directory = target_directory / os.environ.get("CARGO_BUILD_TARGET", "")
-    output = target_directory / "distribution"
+    build_directory = cargo_target_directory() / os.environ.get("CARGO_BUILD_TARGET", "")
+    output = ROOT / "target/distribution"
     output.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nao-release-") as temporary:
         root = Path(temporary)
