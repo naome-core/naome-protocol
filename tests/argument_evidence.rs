@@ -78,7 +78,7 @@ fn delegate(db: &Archive, target: Id, receipt: Id) -> Result<Id> {
 #[test]
 fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
     let db = Archive::memory()?;
-    let source = db.blob(b"date,event\nJune,opening\n", Id::blob(PUBLIC))?;
+    let source = db.blob(b"date,event\nJune,opening\n", Id::blob(PUBLIC))?.id;
     let target = record(
         &db,
         Kind::Claim,
@@ -88,7 +88,7 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
     let strict = policy(&db, json!(["opening-date"]), source, "opening-date")?;
     let optional = policy(&db, json!(["another-predicate"]), source, "opening-date")?;
     let malformed = policy(&db, json!({"opening-date":true}), source, "opening-date")?;
-    let table_rows = db.blob(TABLE_ROWS, Id::blob(PUBLIC))?;
+    let table_rows = db.blob(TABLE_ROWS, Id::blob(PUBLIC))?.id;
     let extent = json!({"profile":table_rows,"selector":{"ranges":[[0,1]],"columns":["date"]}});
     let mut citation = link("source-input", source);
     citation.qualifier = extent.to_string();
@@ -150,7 +150,7 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
         Some(Standing::Supported)
     );
 
-    let revised = db.blob(b"date,event\nJuly,opening\n", Id::blob(PUBLIC))?;
+    let revised = db.blob(b"date,event\nJuly,opening\n", Id::blob(PUBLIC))?.id;
     let notice = record(
         &db,
         Kind::Notice,
@@ -204,7 +204,7 @@ fn a_claim_cannot_supply_its_own_source() -> Result<()> {
 #[test]
 fn only_the_two_native_score_queries_omit_a_claim_result() -> Result<()> {
     let db = Archive::memory()?;
-    let evidence = db.blob(b"source text", Id::blob(PUBLIC))?;
+    let evidence = db.blob(b"source text", Id::blob(PUBLIC))?.id;
     for (predicate, expected) in [
         (PREDICATE, Some(Standing::Supported)),
         ("score-above-local", Some(Standing::Supported)),

@@ -251,16 +251,10 @@ impl ExpectedEvidence {
 
     fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
         let tasks = &receipt.open_tasks;
-        if tasks.iter().any(|task| task.message.trim().is_empty()) {
+        if tasks.values().any(|message| message.trim().is_empty()) {
             return Some("a structured open task has no display message".into());
         }
-        let keys = tasks
-            .iter()
-            .map(|task| task.key.clone())
-            .collect::<BTreeSet<_>>();
-        if keys.len() != tasks.len() {
-            return Some("a structured open task key occurs with conflicting messages".into());
-        }
+        let keys: BTreeSet<_> = tasks.keys().cloned().collect();
         if keys == self.tasks {
             None
         } else {

@@ -64,7 +64,7 @@ impl Archive {
         let band: [i64; 2] = c.field("band")?;
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
-        let disclosure_access = archive.blob(&grant, public)?;
+        let disclosure_access = archive.blob(&grant, public)?.id;
         let doc = |kind, fields, edges| {
             archive.document(
                 &Document::new(kind, &c.subject, &c.scope, fields, edges)?,
@@ -123,7 +123,7 @@ impl Archive {
             )?;
             queries.push(Query {
                 target,
-                arguments: vec![arg],
+                arguments: arg.into(),
                 policy,
                 budget: 10000,
                 byte_limit: default_byte_limit(),
@@ -135,7 +135,9 @@ impl Archive {
         let projected = archive.snapshot("certified hull", BTreeSet::new())?;
         let source_head = self.deposit_manifest(s)?;
         let target_head = self.deposit_manifest(&projected)?;
-        let private = self.blob(br#"{"purposes":["custody"],"version":1}"#, public)?;
+        let private = self
+            .blob(br#"{"purposes":["custody"],"version":1}"#, public)?
+            .id;
         let mapping = self.document(
             &Document::new(
                 Kind::Mapping,

@@ -181,7 +181,7 @@ fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
     let db = dir.path().join("archive.sqlite");
     let mut archive = Archive::open(&db)?;
     let public = Id::blob(PUBLIC);
-    let retired = archive.blob(b"ret", public)?;
+    let retired = archive.blob(b"ret", public)?.id;
     let original =
         archive.selected_snapshot("original chunk", BTreeSet::new(), [retired].into())?;
     let bundle = archive.export(&original, "read")?;

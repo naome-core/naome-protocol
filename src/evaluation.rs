@@ -11,6 +11,9 @@ mod manifest_tests;
 mod measurement;
 pub(crate) mod notice_coverage;
 mod open_tasks;
+mod query;
+pub(crate) use query::QueryInput;
+pub use query::{DuplicateArgument, Query, SelectedArguments};
 mod question;
 mod replay;
 mod reviewed_warrant;
@@ -32,7 +35,7 @@ pub use inventory::UnscannedRecords;
 pub(crate) use inventory::{EvidenceView, ReadInventory};
 pub(crate) use measurement::MeasurementCoordinates;
 use measurement::Predicate;
-pub use open_tasks::{OpenTask, OpenTaskKey};
+pub use open_tasks::{OpenTaskKey, OpenTasks};
 pub use question::{QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus};
 pub use replay::{AssessmentScope, Reassessment, ReceiptReplay};
 pub(crate) use replay::{native_assessment_query, rebuild_receipt};
@@ -106,23 +109,6 @@ pub(crate) fn check_receipt_budget(query: &Query) -> Result<()> {
     );
     Ok(())
 }
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct Query {
-    pub target: Id,
-    pub arguments: Vec<Id>,
-    pub policy: Id,
-    pub budget: usize,
-    #[serde(default = "default_byte_limit")]
-    pub byte_limit: usize,
-    #[serde(default)]
-    pub previous_receipts: Vec<Id>,
-    /// Require a notice to apply or establish a signed withdrawal’s inapplicability.
-    #[serde(default)]
-    pub required_notices: Vec<Id>,
-    #[serde(default)]
-    pub current_at: Option<u64>,
-}
 #[derive(PartialEq, Debug, Serialize, Deserialize)]
 pub struct Check {
     pub test: String,
@@ -138,7 +124,7 @@ pub struct Receipt {
     pub horizon_complete: bool,
     pub branches: Vec<ReceiptBranch>,
     pub argument_evidence: Vec<ArgumentEvidence>,
-    pub open_tasks: BTreeSet<OpenTask>,
+    pub open_tasks: OpenTasks,
     pub dependencies: BTreeSet<Id>,
     pub visible_notices: BTreeSet<Id>,
     pub applicable_notices: BTreeSet<Id>,
@@ -751,7 +737,7 @@ fn assess_in(
             );
         }
         let mut correction_exclusions: BTreeMap<Id, usize> = BTreeMap::new();
-        for &arg in &q.arguments {
+        for &arg in q.arguments.iter() {
             let earlier_tasks = std::mem::take(&mut out.open_tasks);
             let evidence = horizon.explain(&[arg], "read", q.budget, 48);
             // Preserve the archival provenance used to replay historical receipts.
@@ -1014,7 +1000,7 @@ fn deposit_receipt_in(
     horizon: &InventoryReader<'_>,
     q: &Query,
     assessment: &mut Assessment,
-    reassessment: Option<(Id, &BTreeSet<OpenTask>)>,
+    reassessment: Option<(Id, &OpenTasks)>,
 ) -> Result<Id> {
     let snapshot_id = horizon.deposit_manifest()?;
     let document = receipt_document(horizon, snapshot_id, q, &assessment.receipt, reassessment)?;
@@ -1026,7 +1012,7 @@ pub(crate) fn receipt_document(
     snapshot_id: Id,
     q: &Query,
     r: &Receipt,
-    reassessment: Option<(Id, &BTreeSet<OpenTask>)>,
+    reassessment: Option<(Id, &OpenTasks)>,
 ) -> Result<Document> {
     let mut edges = vec![
         link("claim", q.target),

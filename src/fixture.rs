@@ -192,7 +192,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         sign(store, argument, SCOPE, "data-origin", 7)?;
         queries.push(Query {
             target: claim,
-            arguments: vec![argument],
+            arguments: argument.into(),
             policy,
             budget: 10000,
             byte_limit: 64 * 1024 * 1024,
@@ -222,7 +222,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
     }
     let control_query = Query {
         target: control_claim,
-        arguments: vec![control_arg],
+        arguments: control_arg.into(),
         ..queries[0].clone()
     };
     let (id, result) = store.assess_and_deposit(s0, &control_query)?;
@@ -272,10 +272,12 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
             positives += 1;
         }
     }
-    let weights = store.blob(
-        &serde_json::to_vec(&[positives + 1, extraction.included().count() + 2])?,
-        Id::blob(PUBLIC),
-    )?;
+    let weights = store
+        .blob(
+            &serde_json::to_vec(&[positives + 1, extraction.included().count() + 2])?,
+            Id::blob(PUBLIC),
+        )?
+        .id;
     let model = bar(
         store,
         Kind::Model,

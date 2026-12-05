@@ -36,7 +36,7 @@ fn textual_identifiers_accept_only_the_canonical_representation() -> Result<()> 
 fn published_offline_exchange_matches_native_export_and_import() -> Result<()> {
     let example = Bundle::read(&include_bytes!("../spec/examples/exchange.json")[..])?;
     let source = Archive::memory()?;
-    let id = source.blob(b"OK\n", Id::blob(PUBLIC))?;
+    let id = source.blob(b"OK\n", Id::blob(PUBLIC))?.id;
     let head = source.selected_snapshot("bench", BTreeSet::new(), [id].into())?;
     assert_eq!(
         serde_json::to_value(source.export(&head, "read")?)?,
@@ -62,7 +62,7 @@ fn cli_export_preserves_exchange_bytes_and_existing_files() -> Result<()> {
     let db = directory.path().join("source.sqlite");
     let path = directory.path().join("exchange.json");
     let source = Archive::open(&db)?;
-    let id = source.blob(b"OK\n", Id::blob(PUBLIC))?;
+    let id = source.blob(b"OK\n", Id::blob(PUBLIC))?.id;
     let head = source.selected_snapshot("bench", BTreeSet::new(), [id].into())?;
     let example = Bundle::read(&include_bytes!("../spec/examples/exchange.json")[..])?;
     let bytes = serde_json::to_vec(&example)?;
@@ -134,7 +134,7 @@ fn opaque_records_travel_partial_search_reports_frontier_and_withdrawal_survives
         body: Term::Uint(0),
     };
     let id = a.record(&r)?;
-    let blob = a.blob(b"retirable", public)?;
+    let blob = a.blob(b"retirable", public)?.id;
     let s = a.snapshot("archive", BTreeSet::new())?;
     let bundle = a.export(&s, "read")?;
     b.import_trusted_bundle(&bundle)?;
@@ -197,8 +197,8 @@ fn offline_selection_and_exchange_support_payloads_above_the_network_limit() -> 
     let source = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let bytes = vec![1; MAX_MEMBER_BYTES + 1];
-    let selected = source.blob(&bytes, public)?;
-    let unrelated = source.blob(b"unrelated", public)?;
+    let selected = source.blob(&bytes, public)?.id;
+    let unrelated = source.blob(b"unrelated", public)?.id;
     let snapshot = source.selected_snapshot("offline", BTreeSet::new(), [selected].into())?;
     assert!(!snapshot.objects.contains(&unrelated));
 
@@ -220,9 +220,11 @@ fn offline_selection_and_exchange_support_payloads_above_the_network_limit() -> 
 fn streaming_exchange_preserves_identity_omissions_and_atomic_import() -> Result<()> {
     let source = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let private = source.blob(br#"{"purposes":["custody"],"version":1}"#, public)?;
-    let withheld = source.blob(b"withheld content", private)?;
-    let payload = source.blob(b"permitted content", public)?;
+    let private = source
+        .blob(br#"{"purposes":["custody"],"version":1}"#, public)?
+        .id;
+    let withheld = source.blob(b"withheld content", private)?.id;
+    let payload = source.blob(b"permitted content", public)?.id;
     let snapshot = source.snapshot("streaming", BTreeSet::new())?;
     let mut stream = Vec::new();
     let count = source.export_stream(&snapshot, "read", &mut stream)?;

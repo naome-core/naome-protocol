@@ -19,7 +19,7 @@ fn freshness_requires_canonical_manifest_bytes() -> Result<()> {
         } else {
             serde_json::to_vec_pretty(west.manifest())?
         };
-        let id = archive.blob(&bytes, Id::blob(PUBLIC))?;
+        let id = archive.blob(&bytes, Id::blob(PUBLIC))?.id;
         let witness = fixture::put(
             &archive,
             Kind::Occurrence,
@@ -76,8 +76,8 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
     let (both_missing, receipt) = archive.assess_and_deposit(empty, &query)?;
     let missing: std::collections::BTreeSet<_> = receipt
         .open_tasks
-        .iter()
-        .filter_map(|task| task.key.authority.as_deref())
+        .keys()
+        .filter_map(|task| task.authority.as_deref())
         .collect();
     assert_eq!(missing, ["West", "East"].into());
     attest_inventory("East", 99)?;
@@ -88,9 +88,9 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
     assert_eq!(
         initial
             .cleared_open_tasks
-            .first()
+            .keys()
+            .next()
             .unwrap()
-            .key
             .authority
             .as_deref(),
         Some("East")
@@ -105,7 +105,7 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
         (&update.new_open_tasks, "East"),
     ] {
         assert_eq!(tasks.len(), 1);
-        let key = serde_json::to_value(&tasks.first().unwrap().key)?;
+        let key = serde_json::to_value(tasks.keys().next().unwrap())?;
         assert_eq!(key["authority"], issuer);
     }
     assert!(archive.replay_local_assessment(previous)?.matches);

@@ -201,7 +201,10 @@ impl Archive {
                 allows(&grant, "read"),
                 "execution evidence rights unavailable"
             );
-            let (access, availability) = archive.store_blob(&grant, Id::blob(PUBLIC))?;
+            let crate::store::BlobDeposit {
+                id: access,
+                availability,
+            } = archive.blob(&grant, Id::blob(PUBLIC))?;
             ensure!(
                 availability == ObjectAvailability::Available,
                 "execution access descriptor unavailable"

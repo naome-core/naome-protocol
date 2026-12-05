@@ -4,7 +4,9 @@ use super::*;
 fn authorized_snapshot_coverage_controls_results_and_stable_ranking() -> Result<()> {
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let denied = archive.blob(br#"{"purposes":["train"],"version":1}"#, public)?;
+    let denied = archive
+        .blob(br#"{"purposes":["train"],"version":1}"#, public)?
+        .id;
     let allowed = claim(
         &archive,
         "Calibrated interferometer",
@@ -20,7 +22,8 @@ fn authorized_snapshot_coverage_controls_results_and_stable_ranking() -> Result<
     let snapshot = archive.snapshot("initial", BTreeSet::new())?;
     let query = "drift correction";
     let first = archive.find(&snapshot, query, SearchOptions::default(), None)?;
-    assert!(first.index_complete && first.limited_coverage);
+    let ranking = first.ranking().unwrap();
+    assert!(ranking.index_complete && ranking.limited_coverage);
     assert_eq!(
         first.hits.iter().map(|item| item.id).collect::<Vec<_>>(),
         [allowed]
@@ -75,7 +78,8 @@ fn fresh_index_finds_whole_words_across_passage_boundaries() -> Result<()> {
     let snapshot = archive.snapshot("compact JSON", BTreeSet::new())?;
 
     let report = archive.find(&snapshot, "spectralmarker", SearchOptions::default(), None)?;
-    assert!(report.index_complete && !report.limited_coverage);
+    let ranking = report.ranking().unwrap();
+    assert!(ranking.index_complete && !ranking.limited_coverage);
     assert_eq!(
         report.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
         [expected]
@@ -110,7 +114,8 @@ fn lexical_search_keeps_long_words_across_capture_and_index_windows() -> Result<
         }
         for word in [&token, &limit] {
             let report = archive.find(&snapshot, word, SearchOptions::default(), None)?;
-            assert!(report.index_complete && !report.limited_coverage);
+            let ranking = report.ranking().unwrap();
+            assert!(ranking.index_complete && !ranking.limited_coverage);
             let hit = &report.hits[0];
             assert_eq!(hit.id, expected);
             let SearchLocation::Payload { start, end } = hit.location else {
@@ -135,7 +140,8 @@ fn lexical_search_keeps_long_words_across_capture_and_index_windows() -> Result<
             }
             let report =
                 archive.find(&snapshot, "indexedcontrol", SearchOptions::default(), None)?;
-            assert!(report.index_complete && report.limited_coverage);
+            let ranking = report.ranking().unwrap();
+            assert!(ranking.index_complete && ranking.limited_coverage);
             assert_eq!(report.hits[0].id, expected);
         }
     }
@@ -189,7 +195,7 @@ fn text_queries_and_large_captures_use_later_passages() -> Result<()> {
         None,
     )?;
     assert_eq!(file.hits[0].id, street);
-    assert!(!file.query_limited);
+    assert!(!file.ranking().unwrap().query_limited);
     assert_eq!(
         archive
             .find(&snapshot, "ΟΣ", SearchOptions::default(), None)?

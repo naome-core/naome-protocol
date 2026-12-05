@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     profile::{Document, Kind, PublicKey, RESEARCH_POLICY, verify_attestation},
-    store::{Archive, ByteBudget, InventoryReader, Snapshot},
+    store::{Archive, ByteBudget, InventoryReader, RecordCursor, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -30,7 +30,7 @@ pub(crate) struct ReadInventory {
 /// A suffix of the record order in the report's immutable snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct UnscannedRecords {
-    pub after: Option<Id>,
+    pub after: Option<RecordCursor>,
     pub next: Id,
 }
 
@@ -65,6 +65,7 @@ impl ReadInventory {
         horizon: &InventoryReader<'_>,
         budget: usize,
     ) -> Result<(Self, BTreeSet<Id>, Option<UnscannedRecords>)> {
+        let head = horizon.id()?;
         let mut inventory = Self::default();
         let mut frontier = BTreeSet::new();
         let mut remaining = budget;
@@ -83,7 +84,10 @@ impl ReadInventory {
                     return Ok((
                         inventory,
                         frontier,
-                        Some(UnscannedRecords { after, next: id }),
+                        Some(UnscannedRecords {
+                            after: after.map(|record| RecordCursor { head, record }),
+                            next: id,
+                        }),
                     ));
                 }
                 after = Some(id);
@@ -303,7 +307,7 @@ impl Archive {
         purpose: &str,
         budget: usize,
         depth: usize,
-        after: Option<Id>,
+        after: Option<RecordCursor>,
     ) -> Result<Value> {
         self.with_read_view(|| {
             Self::argument_graph_report(
@@ -325,7 +329,7 @@ impl Archive {
         purpose: &str,
         budget: usize,
         depth: usize,
-        after: Option<Id>,
+        after: Option<RecordCursor>,
     ) -> Result<Value> {
         self.with_read_view(|| {
             Self::argument_graph_report(
@@ -345,15 +349,13 @@ impl Archive {
         purpose: &str,
         budget: usize,
         depth: usize,
-        mut after: Option<Id>,
+        after: Option<RecordCursor>,
     ) -> Result<Value> {
         ensure!(budget > 0, "positive page budget required");
-        if let Some(id) = after {
-            ensure!(
-                id.is_record() && inventory.contains(id)?,
-                "scan cursor is outside the snapshot record inventory"
-            );
-        }
+        let head = inventory.id()?;
+        let mut after = after
+            .map(|cursor| cursor.resume(head, |id| inventory.contains(id)))
+            .transpose()?;
         let mut remaining = budget;
         let mut unscanned = None;
         let mut unsearched = BTreeSet::new();
@@ -367,7 +369,10 @@ impl Archive {
             }
             for id in page {
                 if remaining == 0 {
-                    unscanned = Some(UnscannedRecords { after, next: id });
+                    unscanned = Some(UnscannedRecords {
+                        after: after.map(|record| RecordCursor { head, record }),
+                        next: id,
+                    });
                     break 'pages;
                 } else {
                     remaining -= 1;
@@ -401,7 +406,7 @@ impl Archive {
             .map(|(&id, _)| id)
             .collect();
         Ok(json!({
-            "snapshot": inventory.id()?,
+            "snapshot": head,
             "source": inventory.source(),
             "target": target,
             "arguments": arguments,

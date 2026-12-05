@@ -42,7 +42,8 @@ pub struct FindArguments {
     /// Search this snapshot. Defaults to the active search snapshot.
     #[arg(long)]
     head: Option<Id>,
-    /// Defaults to hybrid when a local model is configured, otherwise lexical.
+    /// Ranking mode for non-ID queries. Defaults to hybrid with a configured model, otherwise lexical.
+    /// Exact ID lookups report mode exact_id and omit ranking metrics.
     #[arg(long, value_enum)]
     mode: Option<SearchMode>,
     #[arg(long)]
@@ -300,12 +301,11 @@ impl LocalSearch {
             index_budget: args.index_budget,
             vector_budget: args.vector_budget,
         };
-        let exact_id = input.exact_id().is_some();
-        ensure!(
-            !(exact_id && args.prepare),
-            "exact ID lookups cannot prepare the index; use prepare-search"
-        );
         if let Some(id) = input.exact_id() {
+            ensure!(
+                !args.prepare,
+                "exact ID lookups cannot prepare the index; use prepare-search"
+            );
             return archive.read(|db| db.find_id(args.head, id, options));
         }
         let model = if mode == SearchMode::Lexical {

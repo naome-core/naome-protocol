@@ -163,12 +163,14 @@ fn issuing_a_label_replays_the_original_evidence_on_each_peer() -> Result<()> {
     let trial = fixture::seed(&sender)?;
     let original = sender.head(trial.s0)?;
     let mut query = trial.queries[2].clone();
-    let source = sender.blob(b"archived measurement log", Id::blob(PUBLIC))?;
+    let source = sender
+        .blob(b"archived measurement log", Id::blob(PUBLIC))?
+        .id;
     let mut argument = sender.read(&original, query.arguments[0], "read")?;
     argument.inputs.push(link("evidence", source));
     let id = sender.document(&argument, Id::blob(PUBLIC))?;
     fixture::sign(&sender, id, &argument.scope, "data-origin", 7)?;
-    query.arguments = vec![id];
+    query.arguments = id.into();
     let measured = sender.snapshot_id("measured", [trial.s0].into())?;
     let (receipt, _) = sender.assess_and_deposit(measured, &query)?;
     let publication = sender.snapshot("issued", [measured].into())?;
@@ -721,8 +723,10 @@ fn check_outcome_cutoff(
     if let OutcomeStorage::JsonChunks { raw_suffix, .. } = storage {
         raw_bytes.extend_from_slice(raw_suffix);
     }
-    let raw_id = archive.blob(&raw_bytes, Id::blob(PUBLIC))?;
-    let baseline = archive.blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?;
+    let raw_id = archive.blob(&raw_bytes, Id::blob(PUBLIC))?.id;
+    let baseline = archive
+        .blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?
+        .id;
     let before = archive.head(data.feature_cutoff)?;
     let mut members = before.objects.clone();
     members.insert(baseline);
@@ -734,7 +738,11 @@ fn check_outcome_cutoff(
             ..
         } => {
             if !early {
-                members.insert(archive.blob(b"{\"unrelated\":true}\r\n", Id::blob(PUBLIC))?);
+                members.insert(
+                    archive
+                        .blob(b"{\"unrelated\":true}\r\n", Id::blob(PUBLIC))?
+                        .id,
+                );
             }
             let bytes = [chunk_prefix, raw.as_slice()].concat();
             let captured = archive.capture(
@@ -808,7 +816,7 @@ fn check_outcome_cutoff(
     }
     let revised = archive.document(&argument, Id::blob(PUBLIC))?;
     fixture::sign(&archive, revised, &release.scope, "data-origin", 7)?;
-    q.arguments = vec![revised];
+    q.arguments = revised.into();
     let horizon = archive.snapshot("assessment", [data.s0].into())?;
     let receipt = evaluation::assess(&archive, &horizon, &q)?;
     assert_eq!(receipt.result, Some(Standing::Supported));
@@ -912,7 +920,7 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
         arg.inputs.push(link("release", witness));
         let revised = a.document(&arg, Id::blob(PUBLIC))?;
         fixture::sign(&a, revised, &release.scope, "data-origin", 7)?;
-        q.arguments = vec![revised];
+        q.arguments = revised.into();
         let horizon = a.snapshot("assessment", [i.s0].into())?;
         let receipt = evaluation::assess(&a, &horizon, &q)?;
         assert_eq!(receipt.result, Some(Standing::Supported));
@@ -978,13 +986,15 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
     let public = Id::blob(PUBLIC);
     let read_only = Id::blob(READ_ONLY);
     let grant = |project: &str, start: u64, end: u64| {
-        common.blob(
-            &serde_json::to_vec(&json!({
-                "version":1,"purposes":["read","train"],
-                "training":{"project":project,"not_before":start,"expires":end}
-            }))?,
-            public,
-        )
+        common
+            .blob(
+                &serde_json::to_vec(&json!({
+                    "version":1,"purposes":["read","train"],
+                    "training":{"project":project,"not_before":start,"expires":end}
+                }))?,
+                public,
+            )
+            .map(|deposit| deposit.id)
     };
     let optics = grant("optics", 1, u64::MAX)?;
     let second_interval = grant("optics", 2, u64::MAX - 1)?;
@@ -1039,7 +1049,7 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
     for (name, source_grant, observation_grant, expected) in cases {
         let mut sender = Archive::memory()?;
         sender.import_trusted_bundle(&shared)?;
-        let source = sender.blob(name.as_bytes(), source_grant)?;
+        let source = sender.blob(name.as_bytes(), source_grant)?.id;
         let outcome = sender.document(
             &Document::new(
                 Kind::Occurrence,
@@ -1072,7 +1082,7 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
         let (forwarded, _) = sender.assess_and_deposit(
             sender.snapshot_id("signed", Default::default())?,
             &Query {
-                arguments: vec![forward],
+                arguments: forward.into(),
                 ..query
             },
         )?;
@@ -1123,9 +1133,12 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
             }))?,
             unrestricted,
         )
+        .map(|deposit| deposit.id)
     };
-    let restricted = a.blob(b"synthetic baseline, one participant", grant(u64::MAX)?)?;
-    let expired = a.blob(b"expired baseline", grant(1)?)?;
+    let restricted = a
+        .blob(b"synthetic baseline, one participant", grant(u64::MAX)?)?
+        .id;
+    let expired = a.blob(b"expired baseline", grant(1)?)?.id;
     let keys = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
     let policy = put(
         &a,
@@ -1136,7 +1149,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         vec![],
     )?;
     let ready = a.snapshot("features", BTreeSet::new())?;
-    let before = a.blob(&ready.manifest().bytes()?, unrestricted)?;
+    let before = a.blob(&ready.manifest().bytes()?, unrestricted)?.id;
     let cases = [
         (
             "clinical",
@@ -1184,7 +1197,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         let mut sources = vec![link("target-profile", profile)];
         if *subject == "textual" {
             for (witness, bytes) in [("A", b"transcript A"), ("B", b"transcript B")] {
-                let mut source = link("variant-source", a.blob(bytes, unrestricted)?);
+                let mut source = link("variant-source", a.blob(bytes, unrestricted)?.id);
                 source.qualifier = witness.into();
                 sources.push(source);
             }
@@ -1210,7 +1223,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         queries.push(Query {
             target: claim,
             policy,
-            arguments: vec![argument],
+            arguments: argument.into(),
             budget: 1000,
             byte_limit: 1_048_576,
             previous_receipts: vec![],
@@ -1241,7 +1254,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         let forward = forward_outcome(&b, subject, query.target, id)?;
         let signed = b.snapshot("signed typed outcome", [labeled.id()?].into())?;
         let forwarded_query = Query {
-            arguments: vec![forward],
+            arguments: forward.into(),
             ..query
         };
         let (receipt_id, _) = b.assess_and_deposit(signed.id()?, &forwarded_query)?;
@@ -1298,7 +1311,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
             &head,
             &Query {
                 target,
-                arguments: vec![arg],
+                arguments: arg.into(),
                 ..query.clone()
             },
         )?;
@@ -1321,7 +1334,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         &a,
         &a.snapshot("mismatched semantics", [source.id()?].into())?,
         &Query {
-            arguments: vec![mismatch],
+            arguments: mismatch.into(),
             ..query.clone()
         },
     )?;
@@ -1388,7 +1401,8 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
                                 _ => witness.as_bytes(),
                             },
                             Id::blob(PUBLIC),
-                        )?,
+                        )?
+                        .id,
                     );
                     source.qualifier = witness.into();
                     inputs.push(source);
@@ -1464,7 +1478,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
         }
         // A separate argument can dispute the claim itself while the attested measurement
         // remains available in the signed transcript after successive forwards.
-        let note = db.blob(b"instrument challenge", Id::blob(PUBLIC))?;
+        let note = db.blob(b"instrument challenge", Id::blob(PUBLIC))?.id;
         let horizon = db.snapshot("independent assessment", Default::default())?;
         let attestation = put(
             &db,
@@ -1513,7 +1527,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
             &db,
             &signed,
             &Query {
-                arguments: vec![tampered],
+                arguments: tampered.into(),
                 ..q
             },
         )?;
@@ -1535,12 +1549,12 @@ fn replica_review_admits_only_members_authorized_by_a_selected_source() -> Resul
     let bytes = b"independent bytes with a conflicting access grant";
     let labels = archive.snapshot_id("local labels", Default::default())?;
     let source = Archive::memory()?;
-    let member = source.blob(bytes, Id::blob(READ_ONLY))?;
+    let member = source.blob(bytes, Id::blob(READ_ONLY))?.id;
     let remote = source.snapshot_id("peer custody", Default::default())?;
     let full = source.export_exchange_page(remote, None, 64)?;
     source.withdraw(member)?;
     let omitted = source.export_exchange_page(remote, None, 64)?;
-    assert_eq!(archive.blob(bytes, public)?, member);
+    assert_eq!(archive.blob(bytes, public)?.id, member);
     assert!(
         archive
             .import_pinned_exchange_page(remote, &omitted)?
@@ -1588,7 +1602,7 @@ fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
     let mut origins = BTreeSet::from([labels.id()?]);
     let mut members = labels.objects.clone();
     for n in 0..MAX_MANIFEST_PARENTS {
-        let member = a.blob(&n.to_be_bytes(), public)?;
+        let member = a.blob(&n.to_be_bytes(), public)?.id;
         let release = a.selected_snapshot("peer", Default::default(), [member].into())?;
         a.release(release.id()?)?;
         origins.insert(release.id()?);
@@ -1918,7 +1932,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
                 &peer,
                 &later,
                 &Query {
-                    arguments: vec![delegated],
+                    arguments: delegated.into(),
                     ..q
                 },
             )?;

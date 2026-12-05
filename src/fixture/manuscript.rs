@@ -195,10 +195,12 @@ pub fn seed(db: &Archive, reviews: Reviews) -> Result<Editions> {
         )
     };
     let first = transcribe("iter ^ patet [margin: non ^]")?;
-    let note = db.blob(
-        b"Apparatus, fol. 12r, line 7: marginal non is in a later hand.",
-        Id::blob(PUBLIC),
-    )?;
+    let note = db
+        .blob(
+            b"Apparatus, fol. 12r, line 7: marginal non is in a later hand.",
+            Id::blob(PUBLIC),
+        )?
+        .id;
     let mut citations = vec![citation(folio, PASSAGE), citation(first, PASSAGE)];
     let transcription_independence = if reviews == Reviews::SecondTranscription {
         let second = transcribe("iter [caret] patet, marginal non with matching sign")?;
@@ -279,7 +281,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
             let reading = |name, query| -> Result<_> {
                 let mut checks = Vec::new();
                 let mut arguments = Vec::new();
-                for &id in &edition.query.arguments {
+                for &id in edition.query.arguments.iter() {
                     let arg = db.read(horizon, id, "read")?;
                     let review = arg.one("review")?;
                     let (standing, sources) = if id == objection && suffix == "s1" {

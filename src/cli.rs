@@ -139,12 +139,9 @@ pub enum ArchiveCommand {
         public_key: PublicKey,
         witness_key: PathBuf,
     },
-    /// Deposit exact payload bytes. Print their ID on success or report a prior withdrawal.
+    /// Deposit exact payload bytes and return their ID and local availability.
     Blob {
         file: PathBuf,
-        /// Return the ID and local availability as JSON, including for a withdrawn blob.
-        #[arg(long)]
-        status: bool,
         #[arg(long)]
         access: Option<Id>,
     },
@@ -207,8 +204,9 @@ pub enum ArchiveCommand {
         subject: Option<String>,
         #[arg(long)]
         scope: Option<String>,
-        #[arg(long)]
-        after: Option<Id>,
+        /// Resume after the last examined record using the returned cursor.
+        #[arg(long, value_name = "HEAD/RECORD")]
+        after: Option<crate::store::RecordCursor>,
         #[arg(long, default_value_t = 100)]
         budget: usize,
     },
@@ -230,8 +228,8 @@ pub enum ArchiveCommand {
         head: Id,
         id: Id,
         /// Resume the record scan at the same snapshot.
-        #[arg(long)]
-        after: Option<Id>,
+        #[arg(long, value_name = "HEAD/RECORD")]
+        after: Option<crate::store::RecordCursor>,
         #[arg(long, default_value_t = 1000)]
         budget: usize,
         #[arg(long, default_value_t = 32)]
@@ -242,6 +240,7 @@ pub enum ArchiveCommand {
     /// Save an assessment receipt with checked query limits.
     ///
     /// The query accepts a step budget up to 100,000 and a combined scan, origin lookup and source-permission byte limit up to 64 MiB.
+    /// List each argument once, in evaluation order. Repeated IDs return duplicate_argument.
     /// The evaluator applies that step budget to notice discovery and to each argument separately.
     Assess {
         head: Id,
@@ -454,6 +453,9 @@ pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
             "error": format!("{error:#}"),
         });
     }
+    if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateArgument>() {
+        return json!({"code": "duplicate_argument", "argument": duplicate.0, "error": format!("{error:#}")});
+    }
     let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
         json!(condition)
     } else if error.is::<clap::Error>() {
@@ -660,22 +662,8 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             print(head)
         }
         ArchiveCommand::Heads => print(reader()?.releases()?),
-        ArchiveCommand::Blob {
-            file,
-            access,
-            status,
-        } => {
-            let (id, availability) =
-                open()?.store_blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?;
-            if status {
-                print(json!({"id": id, "availability": availability}))
-            } else {
-                ensure!(
-                    availability == crate::store::ObjectAvailability::Available,
-                    "blob {id} was withdrawn locally"
-                );
-                print(id)
-            }
+        ArchiveCommand::Blob { file, access } => {
+            print(open()?.blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?)
         }
         ArchiveCommand::Wire { file } => {
             let db = open()?;
@@ -801,7 +789,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             query,
             explain_warrants,
         } => {
-            let q = input(&query)?;
+            let q = evaluation::Query::try_from(input::<evaluation::QueryInput>(&query)?)?;
             evaluation::check_receipt_budget(&q)?;
             let db = open()?;
             let (id, r) = db.assess_and_deposit(head, &q)?;

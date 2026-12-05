@@ -4,7 +4,7 @@ mod replication;
 mod review;
 pub(super) mod tree;
 pub use replication::Pull;
-pub use review::{Federation, Review};
+pub use review::{Federation, Review, ReviewOpenReason, ReviewOutcome};
 pub use tree::PageIo;
 
 use super::{Archive, ObjectAvailability, insert, validate};

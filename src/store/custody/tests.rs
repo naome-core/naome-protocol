@@ -59,25 +59,46 @@ fn exact_coverage_corrections_and_historical_receipts() -> Result<()> {
         .custody_append("lab-A", None, &[reading, conclusion, control])?
         .head;
     assert_eq!(
-        view(&[base]).review(&[(&a, base)], read, 100)?.standing,
-        "open"
+        view(&[base]).review(&[(&a, base)], read, 100)?.outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::UnresolvedDependency
+        }
     );
     let closed = a.custody_append("lab-A", Some(base), &[raw])?.head;
     let deps = view(&[closed]).review(&[(&a, closed)], source, 100)?;
     assert_eq!(deps.dependents, BTreeSet::from([read, claim]));
-    assert_eq!(deps.standing, "review");
+    assert_eq!(deps.outcome, ReviewOutcome::Review);
     let review = |head, target, budget| view(&[head]).corrections(&[(&a, head)], target, budget);
+    let missing = review(closed, Id::blob(b"outside"), 100)?;
+    assert_eq!(
+        missing.outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::TargetOutsideView
+        }
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&missing.receipt()?)?["reason"],
+        "target_outside_view"
+    );
     let initial = review(closed, claim, 100)?;
-    assert_eq!(initial.standing, "outside");
+    assert_eq!(initial.outcome, ReviewOutcome::Outside);
     let saved = a.custody_save_receipt(&initial)?;
     let notice = specimen(3, Kind::Notice, Some((source, "source-version")));
     let notice_id = notice.member.id;
     let updated = a.custody_append("lab-A", Some(closed), &[notice])?.head;
     let current = review(updated, claim, 100)?;
     assert_eq!(current.notices, BTreeSet::from([notice_id]));
-    assert_eq!(current.standing, "review");
-    assert_eq!(review(updated, unrelated, 100)?.standing, "outside");
-    assert_eq!(review(updated, claim, 1)?.standing, "open");
+    assert_eq!(current.outcome, ReviewOutcome::Review);
+    assert_eq!(
+        review(updated, unrelated, 100)?.outcome,
+        ReviewOutcome::Outside
+    );
+    assert_eq!(
+        review(updated, claim, 1)?.outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::BudgetExhausted
+        }
+    );
     assert_eq!(
         review(closed, claim, 100)?.receipt()?,
         a.custody_receipt(saved)?
@@ -85,11 +106,18 @@ fn exact_coverage_corrections_and_historical_receipts() -> Result<()> {
     assert_eq!(
         view(&[closed, updated])
             .review(&[(&a, updated)], claim, 100)?
-            .standing,
-        "open"
+            .outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::MissingPinnedSource
+        }
     );
     a.withdraw(source)?;
-    assert_eq!(review(updated, claim, 100)?.standing, "open");
+    assert_eq!(
+        review(updated, claim, 100)?.outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::WithdrawnMember
+        }
+    );
     assert!(a.custody_resolve(closed, source, "read").is_err());
     assert_eq!(a.custody_receipt(saved)?, initial.receipt()?);
     Ok(())
@@ -183,14 +211,18 @@ fn raw_ranges_restrictions_and_failed_admissions() -> Result<()> {
     assert_eq!(
         view(&[restricted])
             .review(&[(&a, restricted)], id, 50)?
-            .standing,
-        "open"
+            .outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::IncompleteCoverage
+        }
     );
     let root = a.custody_head(head)?.tree;
     a.db.execute("DELETE FROM custody_pages WHERE id=?", [root.to_string()])?;
     assert_eq!(
-        view(&[head]).review(&[(&a, head)], id, 50)?.standing,
-        "open"
+        view(&[head]).review(&[(&a, head)], id, 50)?.outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::InventoryUnavailable
+        }
     );
     Ok(())
 }
@@ -418,8 +450,10 @@ fn federation_closes_a_remote_premise_only_when_its_source_is_present() -> Resul
     assert_eq!(
         view(&[second])
             .review(&[(&b, second)], result, 100)?
-            .standing,
-        "open"
+            .outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::UnresolvedDependency
+        }
     );
     let selected = view(&[first, second]);
     let sources = [(&a, first), (&b, second)];
@@ -428,8 +462,8 @@ fn federation_closes_a_remote_premise_only_when_its_source_is_present() -> Resul
         BTreeSet::from([result])
     );
     assert_eq!(
-        selected.corrections(&sources, result, 100)?.standing,
-        "outside"
+        selected.corrections(&sources, result, 100)?.outcome,
+        ReviewOutcome::Outside
     );
     Ok(())
 }
@@ -538,7 +572,7 @@ fn mixed_bursts(directory: &std::path::Path) -> Result<serde_json::Value> {
         "queue_full_events":queue_full,"writer_finish_us":writer_us,"service_pause_ms":3,
         "receiver_reopens":received,"duplicate_deliveries":duplicates,"max_batch_payload":largest,
         "payload_bytes":payload,"descriptor_bytes":desc,"elapsed_ms":start.elapsed().as_secs_f64()*1000.0,
-        "federated_tips":heads,"review_standing":report.standing}),
+        "federated_tips":heads,"review_standing":serde_json::to_value(report.outcome)?["standing"]}),
     )
 }
 
@@ -620,8 +654,10 @@ fn a_pinned_but_incomplete_index_cannot_exclude_a_notice() -> Result<()> {
     assert_eq!(
         view(&[unscoped])
             .corrections(&[(&a, unscoped)], target, 100)?
-            .standing,
-        "open"
+            .outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::IncompleteCoverage
+        }
     );
     Ok(())
 }
@@ -716,7 +752,7 @@ fn confirmed_grant_checks_only_later_withdrawals_and_competing_cursors_recover()
     let first = a.custody_append("origin", None, &[root])?.head;
     let tx = a.db.unchecked_transaction()?;
     for n in 0u32..1030 {
-        let id = a.blob(&n.to_le_bytes(), public())?;
+        let id = a.blob(&n.to_le_bytes(), public())?.id;
         tx.execute("UPDATE objects SET data=NULL WHERE id=?", [id.to_string()])?;
     }
     tx.commit()?;

@@ -159,7 +159,10 @@ impl InventoryReader<'_> {
         verified_head: Option<&Snapshot>,
     ) -> Result<Id> {
         let bytes = self.access_for_derivative(doc, budget, verified_head)?;
-        let (acl, state) = self.archive.store_blob(&bytes, Id::blob(PUBLIC))?;
+        let crate::store::BlobDeposit {
+            id: acl,
+            availability: state,
+        } = self.archive.blob(&bytes, Id::blob(PUBLIC))?;
         ensure!(
             state == ObjectAvailability::Available,
             "derived access descriptor unavailable"

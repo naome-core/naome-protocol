@@ -314,8 +314,12 @@ fn dance_score_readings_are_bound_to_the_claimed_edition() -> Result<()> {
     let subject = "Study E, phrase 3";
     let scope = "Kinetography score, count 7";
     let record = |kind, fields, links| put(&db, kind, subject, scope, fields, links);
-    let original = db.blob(b"Autograph: step right on count 7.", Id::blob(PUBLIC))?;
-    let later = db.blob(b"Reconstruction: step left on count 7.", Id::blob(PUBLIC))?;
+    let original = db
+        .blob(b"Autograph: step right on count 7.", Id::blob(PUBLIC))?
+        .id;
+    let later = db
+        .blob(b"Reconstruction: step left on count 7.", Id::blob(PUBLIC))?
+        .id;
     let profile = put(
         &db,
         Kind::Profile,

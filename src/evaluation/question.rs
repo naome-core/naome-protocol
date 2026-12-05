@@ -1,4 +1,4 @@
-use super::{AssessmentScope, OpenTask, Receipt, Standing, default_byte_limit};
+use super::{AssessmentScope, OpenTasks, Receipt, Standing, default_byte_limit};
 use crate::{
     executor::ReadbackAttestation,
     payload::CAPTURED_EVIDENCE_SCOPE,
@@ -83,10 +83,10 @@ pub struct QuestionRecord {
     pub visible_reassessments: Vec<Id>,
     pub open_checks: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub open_tasks: Option<BTreeSet<OpenTask>>,
+    pub open_tasks: Option<OpenTasks>,
     /// Tasks attributed to the assessment's reported predecessor.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub carried_open_tasks: Option<BTreeSet<OpenTask>>,
+    pub carried_open_tasks: Option<OpenTasks>,
 }
 
 fn anchors(document: &Document, role: &str) -> bool {
@@ -659,7 +659,7 @@ mod tests {
         let public = Id::blob(PUBLIC);
         let policy =
             serde_json::to_vec(&json!({"version": 1, "purposes": ["read", "x".repeat(4096)]}))?;
-        let acl = archive.blob(&policy, public)?;
+        let acl = archive.blob(&policy, public)?.id;
         let question = archive.document(
             &Document::new(Kind::Question, "test question", "test", json!({}), vec![])?,
             acl,

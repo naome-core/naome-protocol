@@ -55,7 +55,11 @@ impl Archive {
             source,
             budget,
         )?;
-        if route.standing == "open" || !route.dependents.contains(&notice) {
+        if matches!(
+            route.outcome,
+            crate::store::custody::ReviewOutcome::Open { .. }
+        ) || !route.dependents.contains(&notice)
+        {
             return Ok(None);
         }
         let mut docs = BTreeMap::new();

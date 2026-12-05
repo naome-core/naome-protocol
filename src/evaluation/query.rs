@@ -1,0 +1,105 @@
+use super::default_byte_limit;
+use crate::wire::Id;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Debug)]
+pub struct DuplicateArgument(pub Id);
+
+impl std::fmt::Display for DuplicateArgument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "argument {} occurs more than once", self.0)
+    }
+}
+
+impl std::error::Error for DuplicateArgument {}
+
+/// The caller's evaluation order, with exactly one contribution per selected argument.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Id>")]
+pub struct SelectedArguments(Vec<Id>);
+
+impl TryFrom<Vec<Id>> for SelectedArguments {
+    type Error = DuplicateArgument;
+
+    fn try_from(ids: Vec<Id>) -> Result<Self, Self::Error> {
+        let mut seen = BTreeSet::new();
+        if let Some(id) = ids.iter().find(|&&id| !seen.insert(id)) {
+            return Err(DuplicateArgument(*id));
+        }
+        Ok(Self(ids))
+    }
+}
+
+impl From<Id> for SelectedArguments {
+    fn from(id: Id) -> Self {
+        Self(vec![id])
+    }
+}
+
+impl std::ops::Deref for SelectedArguments {
+    type Target = [Id];
+
+    fn deref(&self) -> &[Id] {
+        &self.0
+    }
+}
+
+impl SelectedArguments {
+    pub(super) fn include(&mut self, additions: SelectedArguments) {
+        let selected: BTreeSet<_> = self.iter().copied().collect();
+        self.0
+            .extend(additions.0.into_iter().filter(|id| !selected.contains(id)));
+    }
+
+    pub fn reverse(&mut self) {
+        self.0.reverse();
+    }
+
+    pub fn push(&mut self, id: Id) -> Result<(), DuplicateArgument> {
+        if self.contains(&id) {
+            return Err(DuplicateArgument(id));
+        }
+        self.0.push(id);
+        Ok(())
+    }
+}
+
+pub type Query = AssessmentQuery<SelectedArguments>;
+pub(crate) type QueryInput = AssessmentQuery<Vec<Id>>;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AssessmentQuery<A> {
+    pub target: Id,
+    pub arguments: A,
+    pub policy: Id,
+    pub budget: usize,
+    #[serde(default = "default_byte_limit")]
+    pub byte_limit: usize,
+    #[serde(default)]
+    pub previous_receipts: Vec<Id>,
+    /// Require a notice to apply or establish a signed withdrawal’s inapplicability.
+    #[serde(default)]
+    pub required_notices: Vec<Id>,
+    #[serde(default)]
+    pub current_at: Option<u64>,
+}
+
+// Decode raw input at command and replay boundaries to retain the typed rejection.
+impl TryFrom<QueryInput> for Query {
+    type Error = DuplicateArgument;
+
+    fn try_from(raw: QueryInput) -> Result<Self, Self::Error> {
+        Ok(Self {
+            target: raw.target,
+            arguments: raw.arguments.try_into()?,
+            policy: raw.policy,
+            budget: raw.budget,
+            byte_limit: raw.byte_limit,
+            previous_receipts: raw.previous_receipts,
+            required_notices: raw.required_notices,
+            current_at: raw.current_at,
+        })
+    }
+}

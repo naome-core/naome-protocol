@@ -1,5 +1,5 @@
 use super::{
-    Assessment, OpenTask, OpenTaskKey, Query, ReadInventory, Receipt, Standing,
+    Assessment, OpenTaskKey, OpenTasks, Query, ReadInventory, Receipt, Standing,
     assess_with_inventory, check_receipt_budget, receipt_document,
 };
 use crate::{
@@ -18,7 +18,7 @@ pub struct AssessmentScope {
     pub evidence_head: Id,
     pub target: Id,
     pub policy: Id,
-    pub selected_arguments: Vec<Id>,
+    pub selected_arguments: super::SelectedArguments,
     pub freshness_at: Option<u64>,
     pub reassessed_from: Option<Id>,
 }
@@ -37,7 +37,7 @@ impl AssessmentScope {
 
     pub(super) fn reported(document: &Document) -> Result<Self> {
         let head = document.one("snapshot")?;
-        let query = document.field("original_query")?;
+        let query = Query::try_from(document.field::<super::QueryInput>("original_query")?)?;
         let previous = predecessor(document)?;
         Ok(Self::new(head, &query, previous))
     }
@@ -54,8 +54,8 @@ pub struct ReceiptReplay {
     pub recorded_standing: Option<Standing>,
     pub replayed: Receipt,
     /// Outstanding tasks reported by the predecessor identified in the assessment scope.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
-    pub carried_open_tasks: BTreeSet<OpenTask>,
+    #[serde(skip_serializing_if = "OpenTasks::is_empty")]
+    pub carried_open_tasks: OpenTasks,
 }
 
 #[derive(Serialize)]
@@ -68,31 +68,26 @@ pub struct Reassessment {
     pub id: Id,
     pub receipt: Receipt,
     /// Outstanding tasks from the reported predecessor that this assessment could not revisit.
-    pub carried_open_tasks: BTreeSet<OpenTask>,
+    pub carried_open_tasks: OpenTasks,
     /// Task-key differences against the reported predecessor.
-    pub new_open_tasks: BTreeSet<OpenTask>,
-    pub cleared_open_tasks: BTreeSet<OpenTask>,
+    pub new_open_tasks: OpenTasks,
+    pub cleared_open_tasks: OpenTasks,
 }
 
 pub(crate) struct RebuiltReceipt {
     pub(crate) receipt: Receipt,
     pub(crate) bytes_left: ByteBudget,
     pub(crate) identity: Id,
-    carried_open_tasks: BTreeSet<OpenTask>,
+    carried_open_tasks: OpenTasks,
 }
 
 impl Assessment {
     /// Determine which reported tasks belong in the successor's comparison context.
-    fn unchecked_tasks(&self, previous: &BTreeSet<OpenTask>) -> BTreeSet<OpenTask> {
+    fn unchecked_tasks(&self, previous: &OpenTasks) -> OpenTasks {
         if previous.is_empty() {
-            return BTreeSet::new();
+            return OpenTasks::default();
         }
-        let mut accounted: BTreeSet<_> = self
-            .receipt
-            .open_tasks
-            .iter()
-            .map(|task| task.key.clone())
-            .collect();
+        let mut accounted: BTreeSet<_> = self.receipt.open_tasks.keys().cloned().collect();
         for proof in &self.receipt.argument_evidence {
             for review in &proof.reviews {
                 accounted.insert(OpenTaskKey::review_criterion(
@@ -104,9 +99,8 @@ impl Assessment {
             }
         }
         let complete = self.receipt.horizon_complete && self.receipt.frontier.is_empty();
-        let mut carried = BTreeSet::new();
-        for task in previous {
-            let key = &task.key;
+        let mut carried = OpenTasks::default();
+        for (key, message) in previous.iter() {
             if accounted.contains(key) {
                 continue;
             }
@@ -122,7 +116,7 @@ impl Assessment {
                     .map_or(complete, |id| self.checked_arguments.contains(&id)),
             };
             if !checked {
-                carried.insert(task.clone());
+                carried.0.insert(key.clone(), message.clone());
             }
         }
         carried
@@ -137,20 +131,17 @@ fn predecessor(document: &Document) -> Result<Option<Id>> {
         .transpose()
 }
 
-pub(super) fn carried_tasks(document: &Document) -> Result<Option<BTreeSet<OpenTask>>> {
+pub(super) fn carried_tasks(document: &Document) -> Result<Option<OpenTasks>> {
     predecessor(document)?
         .map(|_| document.field("carried_open_tasks"))
         .transpose()
 }
 
-fn reported_tasks(
-    document: &Document,
-    mut tasks: BTreeSet<OpenTask>,
-) -> Result<BTreeSet<OpenTask>> {
-    if let Some(mut carried) = carried_tasks(document)? {
-        let current: BTreeSet<_> = tasks.iter().map(|task| &task.key).collect();
-        carried.retain(|task| !current.contains(&task.key));
-        tasks.append(&mut carried);
+fn reported_tasks(document: &Document, mut tasks: OpenTasks) -> Result<OpenTasks> {
+    if let Some(carried) = carried_tasks(document)? {
+        for (key, message) in carried.0 {
+            tasks.0.entry(key).or_insert(message);
+        }
     }
     Ok(tasks)
 }
@@ -179,7 +170,7 @@ pub(crate) fn rebuild_receipt(
         let original: Receipt = prior.field("original_transcript")?;
         assessment.unchecked_tasks(&reported_tasks(&prior, original.open_tasks)?)
     } else {
-        BTreeSet::new()
+        OpenTasks::default()
     };
     let Assessment {
         receipt,
@@ -213,7 +204,7 @@ pub(crate) fn native_assessment_query(document: &Document) -> Result<Query> {
         document.field::<String>("evaluator")? == super::EVALUATOR_ID,
         "unsupported receipt evaluator"
     );
-    let query = document.field("original_query")?;
+    let query = Query::try_from(document.field::<super::QueryInput>("original_query")?)?;
     check_receipt_budget(&query)?;
     Ok(query)
 }
@@ -359,11 +350,9 @@ impl Archive {
         let recorded = view.read(previous)?;
         let mut query = native_assessment_query(&recorded)?;
         let original: Receipt = recorded.field("original_transcript")?;
-        for &argument in arguments {
-            if !query.arguments.contains(&argument) {
-                query.arguments.push(argument);
-            }
-        }
+        query
+            .arguments
+            .include(super::SelectedArguments::try_from(arguments.to_vec())?);
         query.current_at = current_at.or(query.current_at);
         let original_tasks = reported_tasks(&recorded, original.open_tasks)?;
         let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
@@ -375,18 +364,14 @@ impl Archive {
             Some((previous, &carried_open_tasks)),
         )?;
         let receipt = assessment.receipt;
-        let difference = |left: &BTreeSet<OpenTask>, right: &BTreeSet<OpenTask>| -> BTreeSet<_> {
-            let keys: BTreeSet<_> = right.iter().map(|task| &task.key).collect();
-            left.iter()
-                .filter(|task| !keys.contains(&task.key))
-                .cloned()
-                .collect()
-        };
-        let new_open_tasks = difference(&receipt.open_tasks, &original_tasks);
-        let cleared_open_tasks = difference(&original_tasks, &receipt.open_tasks)
-            .difference(&carried_open_tasks)
-            .cloned()
-            .collect();
+        let mut new_open_tasks = receipt.open_tasks.clone();
+        new_open_tasks
+            .0
+            .retain(|key, _| !original_tasks.contains_key(key));
+        let mut cleared_open_tasks = original_tasks;
+        cleared_open_tasks.0.retain(|key, _| {
+            !receipt.open_tasks.contains_key(key) && !carried_open_tasks.contains_key(key)
+        });
         let result = Reassessment {
             assessment_scope: AssessmentScope::new(head, &query, Some(previous)),
             previous,

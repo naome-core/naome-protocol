@@ -121,7 +121,7 @@ def verify(nao, directory, version):
 
     reading = "Kalibrierung bei 80 µm\n".encode()
     (directory / "Messung µ.txt").write_bytes(reading)
-    object_id = run("blob", "Messung µ.txt")
+    object_id = run("blob", "Messung µ.txt")["id"]
     head = run("snapshot", "release smoke", "--root", object_id)
     for mode, export_options, import_options, trust in [
         ("paged", [], ["--expected-head", head], "pinned-custody"),
@@ -139,7 +139,7 @@ def verify(nao, directory, version):
         if (directory / resolved).read_bytes() != reading:
             raise ValueError(f"{mode} exchange changed the payload")
 
-    retired = run("blob", "README.md")
+    retired = run("blob", "README.md")["id"]
     transfer_head = run("snapshot", "paged release qualification", "--root", object_id, "--root", retired)
     invoke("withdraw", retired, check=True)
     checkpoint = transfer_paged(run, transfer_head, "transfer", "continued receiver.sqlite", limit=1)
@@ -157,7 +157,7 @@ def verify(nao, directory, version):
     verify_research_handoff(run)
 
     (directory / "stream.txt").write_bytes(b"instrument capture stream")
-    stream = run("blob", "stream.txt")
+    stream = run("blob", "stream.txt")["id"]
     manifest = [{"id": stream, "access": capabilities["public"], "file": "stream.txt"}]
     (directory / "members.json").write_text(json.dumps(manifest), encoding="utf-8")
     origin = ["--db", "origin.sqlite", "custody"]

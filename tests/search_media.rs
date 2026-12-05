@@ -104,7 +104,10 @@ fn embeddinggemma_searches_original_media_in_both_directions() -> Result<()> {
                 .map(|hit| (&hit.media_type, hit.semantic_similarity))
                 .collect::<Vec<_>>()
         );
-        ensure!(report.index_complete && report.semantic_index_complete == Some(true));
+        ensure!(
+            report.ranking().unwrap().index_complete
+                && report.ranking().unwrap().semantic_index_complete == Some(true)
+        );
         let Some(hit) = report.hits.iter().take(3).find(|hit| hit.id == *id) else {
             anyhow::bail!("missing original {media_type} for text query {query}");
         };

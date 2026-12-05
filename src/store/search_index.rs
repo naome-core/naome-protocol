@@ -13,8 +13,8 @@ use super::{Archive, InventoryReader, Snapshot};
 use crate::{
     profile::Document,
     search::{
-        Embedder, MAX_MEDIA_BYTES, SearchHit, SearchInput, SearchLocation, SearchMode,
-        SearchOptions, SearchPreparation, SearchReport, native_media,
+        Embedder, MAX_MEDIA_BYTES, SearchExecution, SearchHit, SearchInput, SearchLocation,
+        SearchMode, SearchOptions, SearchPreparation, SearchRanking, SearchReport, native_media,
     },
     wire::Id,
 };
@@ -135,8 +135,10 @@ impl Archive {
     ) -> Result<SearchReport> {
         self.with_read_view(|| {
             let inventory = self.inventory_reader(self.selected_search_id(head)?)?;
-            let report = SearchReport::start(inventory.id()?, options, false)?;
-            Self::exact_report(report, id, options, |key| Ok(inventory.resolve(key)?.0))
+            validate_search_options(options)?;
+            Self::exact_report(inventory.id()?, id, options, |key| {
+                Ok(inventory.resolve(key)?.0)
+            })
         })
     }
 
@@ -364,11 +366,11 @@ impl Archive {
                 (Vec::new(), Some(media), false)
             }
         };
-        let mut report = SearchReport::start(inventory.id()?, options, limited)?;
-        let head = report.head;
+        validate_search_options(options)?;
+        let head_id = inventory.id()?;
         if let Some(id) = input.exact_id() {
             return self.with_read_view(|| {
-                Self::exact_report(report, id, options, |key| Ok(inventory.resolve(key)?.0))
+                Self::exact_report(head_id, id, options, |key| Ok(inventory.resolve(key)?.0))
             });
         }
 
@@ -378,21 +380,35 @@ impl Archive {
         } else {
             Some(model.context("semantic search requires a configured local embedding model")?)
         };
-        let head = head.to_string();
+        let head = head_id.to_string();
+        let mut ranking = SearchRanking {
+            query_limited: limited,
+            ..Default::default()
+        };
+        let mut hits = Vec::new();
+        let finish = |ranking, hits| SearchReport {
+            head: head_id,
+            hits,
+            execution: match mode {
+                SearchMode::Lexical => SearchExecution::Lexical(ranking),
+                SearchMode::Semantic => SearchExecution::Semantic(ranking),
+                SearchMode::Hybrid => SearchExecution::Hybrid(ranking),
+            },
+        };
         if matches!(preparation, IndexPreparation::Existing) && !search_installed(&self.db)? {
-            report.semantic_index_complete = model.as_ref().map(|_| false);
-            return Ok(report);
+            ranking.semantic_index_complete = model.as_ref().map(|_| false);
+            return Ok(finish(ranking, hits));
         }
         let query_vectors = if let Some(model) = model.as_deref_mut() {
-            report.model = Some(model.id());
+            ranking.model = Some(model.id());
             let minimum = model.minimum_similarity();
             ensure!(
                 minimum.is_finite() && (-1.0..=1.0).contains(&minimum),
                 "invalid minimum cosine similarity"
             );
-            report.minimum_similarity = Some(minimum);
+            ranking.minimum_similarity = Some(minimum);
             let (query_vectors, limited) = embed_query(model, &text, media)?;
-            report.query_limited |= limited;
+            ranking.query_limited |= limited;
             Some(query_vectors)
         } else {
             None
@@ -418,14 +434,14 @@ impl Archive {
             }
         }
         let read = self.db.unchecked_transaction()?;
-        (report.index_complete, report.limited_coverage) = coverage(&read, &head)?;
-        let model_key = report.model.map(|id| id.to_string());
-        (report.semantic_index_complete, report.limited_coverage) = semantic_coverage(
+        (ranking.index_complete, ranking.limited_coverage) = coverage(&read, &head)?;
+        let model_key = ranking.model.map(|id| id.to_string());
+        (ranking.semantic_index_complete, ranking.limited_coverage) = semantic_coverage(
             &read,
             &head,
             model_key.as_deref(),
-            report.index_complete,
-            report.limited_coverage,
+            ranking.index_complete,
+            ranking.limited_coverage,
         )?;
         if mode == SearchMode::Lexical {
             let media_exists: bool = read.query_row(
@@ -434,7 +450,7 @@ impl Archive {
                 [&head],
                 |row| row.get(0),
             )?;
-            report.limited_coverage |= media_exists;
+            ranking.limited_coverage |= media_exists;
         }
         let mut work = VectorWork::default();
         let mut access = cache::EntryAccess::new(&read, &inventory)?;
@@ -459,7 +475,7 @@ impl Archive {
             model_key
                 .as_deref()
                 .zip(query_vectors.as_deref())
-                .zip(report.minimum_similarity)
+                .zip(ranking.minimum_similarity)
                 .map(|((model, vector), minimum)| SemanticQuery {
                     model,
                     vectors: vector,
@@ -469,14 +485,14 @@ impl Archive {
             &mut entry_allowed,
         )?;
         drop(access);
-        report.limited_coverage |= rejected_entry;
-        report.vector_budget_exhausted = work.bounded;
-        report.vector_products = work.products;
-        report.vector_rows_examined = work.rows_examined;
-        report.vector_rows_loaded = work.vectors_loaded;
+        ranking.limited_coverage |= rejected_entry;
+        ranking.vector_budget_exhausted = work.bounded;
+        ranking.vector_products = work.products;
+        ranking.vector_rows_examined = work.rows_examined;
+        ranking.vector_rows_loaded = work.vectors_loaded;
         for candidate in candidates {
             let Ok(document) = inventory.read(candidate.id) else {
-                report.limited_coverage = true;
+                ranking.limited_coverage = true;
                 continue;
             };
             let location: String = read.query_row(
@@ -503,7 +519,7 @@ impl Archive {
                         .ok()
                         .flatten()
                 else {
-                    report.limited_coverage = true;
+                    ranking.limited_coverage = true;
                     continue;
                 };
                 Some(snippet)
@@ -519,18 +535,19 @@ impl Archive {
             hit.lexical_rank = candidate.lexical.map(|item| item.rank);
             hit.semantic_rank = candidate.semantic.map(|item| item.rank);
             hit.semantic_similarity = candidate.semantic.and_then(|item| item.similarity);
-            report.hits.push(hit);
+            hits.push(hit);
         }
         read.commit()?;
-        Ok(report)
+        Ok(finish(ranking, hits))
     }
 
     fn exact_report(
-        mut report: SearchReport,
+        head: Id,
         id: Id,
         options: SearchOptions,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<SearchReport> {
+        let mut hits = Vec::new();
         if let Ok(bytes) = resolve(id) {
             let document = id
                 .is_record()
@@ -546,7 +563,7 @@ impl Archive {
                     .scope
                     .is_none_or(|scope| document.as_ref().is_some_and(|d| d.scope == scope))
             {
-                report.hits.push(Self::search_hit(
+                hits.push(Self::search_hit(
                     |key| resolve(key).is_ok(),
                     id,
                     document.as_ref(),
@@ -556,8 +573,11 @@ impl Archive {
                 ));
             }
         }
-        report.index_complete = true;
-        Ok(report)
+        Ok(SearchReport {
+            head,
+            hits,
+            execution: SearchExecution::ExactId,
+        })
     }
 
     fn search_hit(
@@ -594,32 +614,16 @@ impl Archive {
     }
 }
 
-impl SearchReport {
-    fn start(head: Id, options: SearchOptions, limited: bool) -> Result<Self> {
-        ensure!(
-            (1..=100).contains(&options.limit),
-            "search limit must be between 1 and 100"
-        );
-        ensure!(
-            options.index_budget > 0 && options.vector_budget > 0,
-            "positive search budgets required"
-        );
-        Ok(Self {
-            head,
-            mode: options.mode,
-            model: None,
-            minimum_similarity: None,
-            index_complete: false,
-            semantic_index_complete: None,
-            vector_budget_exhausted: false,
-            vector_products: 0,
-            vector_rows_examined: 0,
-            vector_rows_loaded: 0,
-            limited_coverage: false,
-            query_limited: limited,
-            hits: Vec::new(),
-        })
-    }
+fn validate_search_options(options: SearchOptions) -> Result<()> {
+    ensure!(
+        (1..=100).contains(&options.limit),
+        "search limit must be between 1 and 100"
+    );
+    ensure!(
+        options.index_budget > 0 && options.vector_budget > 0,
+        "positive search budgets required"
+    );
+    Ok(())
 }
 
 fn semantic_coverage(

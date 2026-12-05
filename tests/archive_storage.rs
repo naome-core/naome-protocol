@@ -12,12 +12,12 @@ use std::fs;
 fn a_full_parent_seals_only_new_catalog_rows_and_withdrawal_starts_a_new_cut() -> Result<()> {
     let a = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let retained = a.blob(b"before", public)?;
+    let retained = a.blob(b"before", public)?.id;
     for n in 0u64..180 {
         a.blob(&n.to_le_bytes(), public)?;
     }
     let base = a.snapshot_id("lab", Default::default())?;
-    let outside = a.blob(b"withdrawn before sealing", public)?;
+    let outside = a.blob(b"withdrawn before sealing", public)?.id;
     a.withdraw(outside)?;
     let continued = a.continue_snapshot("lab")?;
     let descriptor = a.custody_head(continued)?;
@@ -26,7 +26,7 @@ fn a_full_parent_seals_only_new_catalog_rows_and_withdrawal_starts_a_new_cut() -
     assert!(!a.head(continued)?.objects.contains(&outside));
     assert_eq!(a.continue_snapshot("lab")?, continued);
 
-    let added = a.blob(b"after", public)?;
+    let added = a.blob(b"after", public)?.id;
     let child = a.snapshot_id("lab", [continued].into())?;
     let descriptor = a.custody_head(child)?;
     assert_eq!(descriptor.parent, Some(continued));
@@ -42,7 +42,7 @@ fn a_full_parent_seals_only_new_catalog_rows_and_withdrawal_starts_a_new_cut() -
     assert!(a.head(child)?.objects.contains(&added));
     assert!(a.resolve_head(child, added, "read").is_err());
 
-    a.withdraw(a.blob(b"second withdrawal before sealing", public)?)?;
+    a.withdraw(a.blob(b"second withdrawal before sealing", public)?.id)?;
     let settled = a.continue_snapshot("lab")?;
     // Both the earlier withdrawal and the newer unsealed blob are outside this cut.
     assert_eq!(a.custody_head(settled)?.parent, Some(next));
@@ -91,7 +91,7 @@ fn continuation_reuses_a_unique_full_tip_and_refuses_ambiguity() -> Result<()> {
     let a = Archive::memory()?;
     let first = a.snapshot_id("local", Default::default())?;
     assert_eq!(a.continue_snapshot("local")?, first);
-    let raw = a.blob(b"second", Id::blob(PUBLIC))?;
+    let raw = a.blob(b"second", Id::blob(PUBLIC))?.id;
     let second = a.continue_snapshot("local")?;
     assert_eq!(a.custody_head(second)?.parent, Some(first));
     assert_eq!(a.resolve_head(second, raw, "read")?, b"second");
@@ -265,12 +265,43 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
         }
     }
     assert_eq!((records_examined, pages), (80, 12));
-    for cursor in [
-        snapshot.objects.iter().copied().rfind(|id| id.is_record()),
-        Some(public),
+    let head = snapshot.id()?;
+    let last = snapshot
+        .objects
+        .iter()
+        .copied()
+        .rfind(|id| id.is_record())
+        .unwrap();
+    let cursor = naome_protocol::store::RecordCursor { head, record: last };
+    let page = db.discover_head(head, None, None, None, "read", 1, Some(cursor))?;
+    assert_eq!((page.examined, page.after), (0, None));
+    for invalid in [
+        naome_protocol::store::RecordCursor {
+            head: db.snapshot_id("another view", Default::default())?,
+            ..cursor
+        },
+        naome_protocol::store::RecordCursor {
+            record: public,
+            ..cursor
+        },
+        naome_protocol::store::RecordCursor {
+            record: Id::record(b"outside"),
+            ..cursor
+        },
     ] {
-        let page = db.discover_head(snapshot.id()?, None, None, None, "read", 1, cursor)?;
-        assert_eq!((page.examined, page.after), (0, None));
+        for error in [
+            db.discover_head(head, None, None, None, "read", 1, Some(invalid))
+                .unwrap_err(),
+            db.discover(&snapshot, None, None, None, "read", 1, Some(invalid))
+                .unwrap_err(),
+            db.argument_graph_page(&snapshot, last, "read", 1, 4, Some(invalid))
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                error.downcast_ref(),
+                Some(&naome_protocol::store::ArchiveError::InvalidRecordCursor)
+            );
+        }
     }
     Ok(())
 }
@@ -281,7 +312,7 @@ fn continuation_follows_a_rebuilt_full_seal_but_rejects_a_real_fork() -> Result<
     let file = dir.path().join("archive.sqlite");
     let a = Archive::open(&file)?;
     let public = Id::blob(PUBLIC);
-    let removed = a.blob(b"removed", public)?;
+    let removed = a.blob(b"removed", public)?.id;
     let old = a.snapshot_id("local", Default::default())?;
     a.withdraw(removed)?;
     let rebuilt = a.continue_snapshot("local")?;
@@ -291,7 +322,7 @@ fn continuation_follows_a_rebuilt_full_seal_but_rejects_a_real_fork() -> Result<
     drop(a);
     let a = Archive::open(&file)?;
     assert_eq!(a.continue_snapshot("local")?, rebuilt);
-    let added = a.blob(b"next", public)?;
+    let added = a.blob(b"next", public)?.id;
     let next = a.continue_snapshot("local")?;
     assert_eq!(a.custody_head(next)?.parent, Some(rebuilt));
     assert_eq!(a.resolve_head(next, added, "read")?, b"next");

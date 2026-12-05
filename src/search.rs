@@ -204,8 +204,11 @@ pub struct SearchHit {
     pub location: SearchLocation,
     pub snippet: Option<String>,
     pub exact_id: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lexical_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_similarity: Option<f32>,
     pub links: Vec<crate::profile::Link>,
 }
@@ -223,7 +226,33 @@ pub struct SearchPreparation {
 #[derive(Debug, Serialize)]
 pub struct SearchReport {
     pub head: Id,
-    pub mode: SearchMode,
+    #[serde(flatten)]
+    pub execution: SearchExecution,
+    pub hits: Vec<SearchHit>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SearchExecution {
+    ExactId,
+    Lexical(SearchRanking),
+    Semantic(SearchRanking),
+    Hybrid(SearchRanking),
+}
+
+impl SearchReport {
+    pub fn ranking(&self) -> Option<&SearchRanking> {
+        match &self.execution {
+            SearchExecution::ExactId => None,
+            SearchExecution::Lexical(r)
+            | SearchExecution::Semantic(r)
+            | SearchExecution::Hybrid(r) => Some(r),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct SearchRanking {
     pub model: Option<Id>,
     pub minimum_similarity: Option<f32>,
     pub index_complete: bool,
@@ -236,5 +265,4 @@ pub struct SearchReport {
     pub vector_rows_loaded: usize,
     pub limited_coverage: bool,
     pub query_limited: bool,
-    pub hits: Vec<SearchHit>,
 }

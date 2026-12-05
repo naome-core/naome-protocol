@@ -803,7 +803,7 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     let root = temporary.path();
     let path: PathBuf = root.join("archive.sqlite");
     let archive = Archive::open(&path)?;
-    let unrelated = archive.blob(b"unrelated observation", Id::blob(PUBLIC))?;
+    let unrelated = archive.blob(b"unrelated observation", Id::blob(PUBLIC))?.id;
     let case = fixture::seed(&archive)?;
     fixture::notice(&archive, case.calibration, 80, 1)?;
     let corrected = archive.snapshot_id("local review", [case.published].into())?;
@@ -876,6 +876,28 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     );
 
     let original = run(&path, root, &["show", identifier(&head), &receipt])?;
+    let mut repeated = original.clone();
+    let argument = case.queries[2].arguments[0];
+    let query = &mut repeated["fields"]["original_query"];
+    query["arguments"] = json!([argument, argument]);
+    let invalid_query = serde_json::to_vec(query)?;
+    let repeated = document(root, &path, repeated)?;
+    let before_rejection = fs::read(&path)?;
+    for rejected in [
+        invoke_stdin(
+            &path,
+            root,
+            &["assess", identifier(&head), "-"],
+            &invalid_query,
+        )?,
+        invoke(&path, root, &["replay", identifier(&repeated)])?,
+    ] {
+        assert!(!rejected.status.success());
+        let error: Value = serde_json::from_slice(&rejected.stderr)?;
+        assert_eq!(error["code"], "duplicate_argument");
+        assert_eq!(error["argument"], json!(argument));
+    }
+    assert_eq!(fs::read(&path)?, before_rejection);
     let mut obsolete = original.clone();
     obsolete["fields"]["original_transcript"]["obligations"] = json!([]);
     let obsolete = document(root, &path, obsolete)?;
@@ -1097,7 +1119,7 @@ fn question_finds_source_corrections_for_blob_and_descriptor_inputs() -> Result<
         let data = if captured {
             archive.capture(csv, "text/csv", 1024, Id::blob(PUBLIC))?
         } else {
-            archive.blob(csv, Id::blob(PUBLIC))?
+            archive.blob(csv, Id::blob(PUBLIC))?.id
         };
         let rows =
             json!({"profile":"table-rows","selector":{"ranges":[[1,2]],"columns":["value"]}});
@@ -1109,7 +1131,9 @@ fn question_finds_source_corrections_for_blob_and_descriptor_inputs() -> Result<
             vec![link("question", question), source],
         )?;
         let old = archive.snapshot_id("measurements", Default::default())?;
-        let evidence = archive.blob(b"row 1 was transcribed twice", Id::blob(PUBLIC))?;
+        let evidence = archive
+            .blob(b"row 1 was transcribed twice", Id::blob(PUBLIC))?
+            .id;
         let notice = put(
             Kind::Notice,
             json!({"action":"correct-input","reason":"transcription error","coverage":rows}),
@@ -1277,10 +1301,12 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let public = Id::blob(PUBLIC);
     let case = fixture::seed(&archive)?;
     let mut query = case.queries[2].clone();
-    let evidence = archive.blob(b"Independent measurement evidence", public)?;
+    let evidence = archive
+        .blob(b"Independent measurement evidence", public)?
+        .id;
     let mut argument = archive.read_head(case.s0, query.arguments[0], "read")?;
     argument.inputs.push(link("evidence", evidence));
-    query.arguments = vec![archive.document(&argument, public)?];
+    query.arguments = archive.document(&argument, public)?.into();
     let snapshot = archive.snapshot("receipt budget", Default::default())?;
     let head = snapshot.id()?.to_string();
     let transcript = assess(&archive, &snapshot, &query)?;
@@ -1358,6 +1384,23 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
     let head = snapshot.id()?.to_string();
     let target = claim.to_string();
     let before = fs::read(&path)?;
+    let page = run(&path, root, &["discover", &head, "--budget", "3"])?;
+    let graph = run(&path, root, &["explain", &head, &target, "--budget", "3"])?;
+    assert_eq!(page["after"], graph["unscanned"]["after"]);
+    let cursor = page["after"].as_str().unwrap();
+    let next = run(
+        &path,
+        root,
+        &["discover", &head, "--budget", "3", "--after", cursor],
+    )?;
+    let graph = run(
+        &path,
+        root,
+        &[
+            "explain", &head, &target, "--budget", "3", "--after", cursor,
+        ],
+    )?;
+    assert_eq!(next["after"], graph["unscanned"]["after"]);
     for purpose in ["read", "train"] {
         let mut after = None;
         let mut seen = 0;
@@ -1373,7 +1416,8 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
                 purpose,
             ];
             let mut command = args.to_vec();
-            let cursor = after.map(|id: Id| id.to_string());
+            let cursor =
+                after.map(|cursor: naome_protocol::store::RecordCursor| cursor.to_string());
             if let Some(cursor) = &cursor {
                 command.extend(["--after", cursor]);
             }
@@ -1411,7 +1455,7 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
         &["explain", &head, &target, "--after", &public.to_string()],
     )?;
     assert!(!invalid.status.success());
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("cursor is outside"));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("scan cursor"));
     assert_eq!(fs::read(&path)?, before);
     Ok(())
 }
@@ -1554,33 +1598,16 @@ fn blob_reports_withdrawal_for_inline_and_extent_payloads_after_reopen() -> Resu
     for size in [32, naome_protocol::store::custody::BLOCK + 1] {
         let data = vec![21; size];
         fs::write(root.join("bytes"), &data)?;
-        let id = run(&path, root, &["blob", "bytes"])?;
+        let id = Id::blob(&data).to_string();
         let reported = |availability| json!({"id": id, "availability": availability});
-        assert_eq!(
-            run(&path, root, &["blob", "bytes", "--status"])?,
-            reported("available")
-        );
-        assert!(
-            invoke(&path, root, &["withdraw", identifier(&id)])?
-                .status
-                .success()
-        );
-        let failed = invoke(&path, root, &["blob", "bytes"])?;
-        assert!(!failed.status.success() && failed.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&failed.stderr).contains(identifier(&id)));
-        assert_eq!(
-            run(&path, root, &["blob", "bytes", "--status"])?,
-            reported("withdrawn")
-        );
+        assert_eq!(run(&path, root, &["blob", "bytes"])?, reported("available"));
+        assert!(invoke(&path, root, &["withdraw", &id])?.status.success());
+        assert_eq!(run(&path, root, &["blob", "bytes"])?, reported("withdrawn"));
         let wrong_access = Id::blob(READ_ONLY).to_string();
         assert!(
-            !invoke(
-                &path,
-                root,
-                &["blob", "bytes", "--status", "--access", &wrong_access]
-            )?
-            .status
-            .success()
+            !invoke(&path, root, &["blob", "bytes", "--access", &wrong_access])?
+                .status
+                .success()
         );
     }
     Ok(())
@@ -1605,7 +1632,7 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
             "custody",
             "capture",
             "lab",
-            identifier(&stream),
+            identifier(&stream["id"]),
             "part",
             "--parent",
             head,
@@ -1645,7 +1672,7 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
             "custody",
             "capture",
             "lab",
-            identifier(&stream),
+            identifier(&stream["id"]),
             "part",
             "--parent",
             head,
@@ -1661,7 +1688,7 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
     assert_eq!(continued["start_offset"], BLOCK);
     assert_eq!(continued["end_offset"], BLOCK + 3);
     let final_head = identifier(&continued["head"]);
-    let stream: Id = identifier(&stream).parse()?;
+    let stream: Id = identifier(&stream["id"]).parse()?;
     let read = Archive::open_for_read(&db)?;
     assert_eq!(read.custody_range(head.parse()?, stream, 0, 3)?, b"abc");
     assert!(read.custody_range(head.parse()?, stream, 0, 4).is_err());
@@ -1872,7 +1899,7 @@ fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Re
     let mut data = BTreeMap::new();
     for n in 0..6u8 {
         let bytes = vec![n; 1024];
-        data.insert(source.blob(&bytes, public)?, bytes);
+        data.insert(source.blob(&bytes, public)?.id, bytes);
     }
     let ids: Vec<_> = data.keys().copied().collect();
     let first = source.seal_members(

@@ -104,6 +104,7 @@ pub enum Command {
         output: PathBuf,
     },
     /// Trace declared dependents within a pinned federation specified as [{head,db}].
+    /// An open result gives a reason code, such as budget_exhausted or target_outside_view.
     Review {
         /// JSON federation file, or - for standard input.
         sources: PathBuf,

@@ -143,7 +143,7 @@ impl Scenario {
                     _ => (),
                 }
             }
-            query.arguments = vec![archive.document(&argument, public)?];
+            query.arguments = archive.document(&argument, public)?.into();
             Ok(query)
         };
         let measured = use_at(local_calibration, 1)?;
@@ -627,7 +627,7 @@ fn delegate(
         vec![link("claim", query.target), link("receipt", receipt)],
     )?;
     Ok(Query {
-        arguments: vec![argument],
+        arguments: argument.into(),
         ..query.clone()
     })
 }
