@@ -211,11 +211,7 @@ impl ExpectedEvidence {
                     == arguments,
             "case {id} lacks adjudicated argument contributions"
         );
-        let examined: BTreeSet<_> = receipt
-            .argument_evidence
-            .iter()
-            .map(|arg| arg.argument)
-            .collect();
+        let examined = receipt.argument_evidence.iter().map(|arg| &arg.argument);
         Ok(
             if !receipt.horizon_complete
                 || !receipt.frontier.is_empty()
@@ -230,7 +226,7 @@ impl ExpectedEvidence {
                     .all(|id| receipt.dependencies.contains(id))
             {
                 Some("wrong snapshot, target or policy".into())
-            } else if examined != arguments || examined.len() != receipt.argument_evidence.len() {
+            } else if !examined.eq(case.query.arguments.iter()) {
                 Some("examined arguments differ from the query".into())
             } else {
                 self.checks

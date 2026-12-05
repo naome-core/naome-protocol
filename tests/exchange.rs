@@ -33,6 +33,42 @@ fn textual_identifiers_accept_only_the_canonical_representation() -> Result<()> 
 }
 
 #[test]
+fn logical_parents_require_manifest_ids_even_when_their_history_is_unavailable() -> Result<()> {
+    use naome_protocol::store::{ExchangePage, Manifest, custody::Head};
+
+    let source = Archive::memory()?;
+    let remote = Archive::memory()?.snapshot_id("remote", BTreeSet::new())?;
+    let record = Id::record(b"record class");
+    assert!(source.snapshot_id("sample", [record].into()).is_err());
+    let head = source.snapshot_id("sample", [remote].into())?;
+    let page = source.export_exchange_page(head, None, 1024)?;
+    let mut recipient = Archive::memory()?;
+    let mut wire = serde_json::to_value(&page)?;
+    let mut descriptor: Head = serde_json::from_value(wire["descriptor"].take())?;
+    let mut manifest: Manifest = serde_json::from_value(wire["manifest"].take())?;
+    descriptor.origins = [record].into();
+    manifest.parents = descriptor.origins.clone();
+    manifest.custody = Id::blob(&serde_json::to_vec(&descriptor)?);
+    let invalid = manifest.id()?;
+    assert!(manifest.verify(invalid).is_err());
+    wire["descriptor"] = json!(descriptor);
+    wire["manifest"] = json!(manifest);
+    wire["head"] = json!(invalid);
+    let forged: ExchangePage = serde_json::from_value(wire)?;
+    assert!(
+        recipient
+            .import_pinned_exchange_page(invalid, &forged)
+            .is_err()
+    );
+    assert!(recipient.exchange_import_status(invalid)?.is_none());
+    assert!(recipient.import_pinned_exchange_page(head, &page)?.complete);
+    assert!(recipient.import_pinned_exchange_page(head, &page)?.complete);
+    assert_eq!(recipient.head(head)?.parents, [remote].into());
+    assert!(recipient.head(remote).is_err());
+    Ok(())
+}
+
+#[test]
 fn published_offline_exchange_matches_native_export_and_import() -> Result<()> {
     let example = Bundle::read(&include_bytes!("../spec/examples/exchange.json")[..])?;
     let source = Archive::memory()?;

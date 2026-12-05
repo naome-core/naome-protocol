@@ -322,6 +322,11 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
         "success"
     );
     let occurrence = first.occurrence.unwrap();
+    assert_eq!(
+        a.read(&head, occurrence, "read")?
+            .field::<String>("payload_outcome")?,
+        "verified"
+    );
     assert!(a.read(&head, occurrence, "train").is_ok());
     assert!(a.read(&head, closed, "train").is_ok());
     let plan = a.read(&head, closed, "read")?.one("plan")?;
@@ -413,6 +418,46 @@ fn observed_retry_keeps_the_original_closure_after_source_withdrawal() -> Result
 }
 
 #[test]
+fn payload_checks_distinguish_budget_descriptor_and_integrity_failures() -> Result<()> {
+    for (field, value, budget, outcome) in [
+        ("length", json!(8), 4, "budget-exhausted"),
+        ("sha256", json!("00".repeat(32)), 8, "integrity-mismatch"),
+        ("sha256", json!("bad digest"), 8, "invalid-descriptor"),
+    ] {
+        let mut archive = Archive::memory()?;
+        let public = Id::blob(PUBLIC);
+        let id = archive.capture(&b"abcdefgh"[..], "text/plain", 4, public)?;
+        let mut descriptor =
+            archive.read(&archive.snapshot("input", Default::default())?, id, "read")?;
+        descriptor.fields.insert(field.into(), value);
+        let target = archive.document(&descriptor, public)?;
+        let mut request = payload_check_request(&archive, target, "check")?;
+        request.costs.insert("bytes".into(), budget);
+        archive.resource("bytes", budget)?;
+        let key = fixture::fixture_key(8);
+        let keys = [key.verifying_key().into()].into();
+        let head = archive.snapshot("plan", Default::default())?;
+        let first = archive.execute_payload_check(&head, &request, &keys, &key, 50)?;
+        let retry = archive.execute_payload_check(&head, &request, &keys, &key, 51)?;
+        assert_eq!(
+            (first.occurrence, first.closure),
+            (retry.occurrence, retry.closure)
+        );
+        let result = archive.snapshot("result", Default::default())?;
+        let occurrence = archive.read(&result, first.occurrence.unwrap(), "read")?;
+        assert_eq!(occurrence.field::<String>("payload_outcome")?, outcome);
+        assert!(!occurrence.field::<bool>("passed")?);
+        assert_eq!(
+            archive
+                .read(&result, first.closure.unwrap(), "read")?
+                .field::<String>("result")?,
+            "inconclusive"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("research.sqlite");
@@ -429,14 +474,34 @@ fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<
         Dispatch::Reserved
     );
 
-    for (scope, passed, error) in [
-        ("other session", Some(true), Some("wrong readback")),
-        ("session", None, Some("requires a boolean passed result")),
-        ("session", Some(false), None),
+    for (scope, passed, outcome, error) in [
+        ("other session", Some(true), None, Some("wrong readback")),
+        (
+            "session",
+            None,
+            None,
+            Some("requires a boolean passed result"),
+        ),
+        (
+            "session",
+            Some(true),
+            Some("budget-exhausted"),
+            Some("payload outcome disagrees"),
+        ),
+        (
+            "session",
+            Some(false),
+            Some("unknown-code"),
+            Some("invalid payload_outcome"),
+        ),
+        ("session", Some(false), None, None),
     ] {
         let mut fields = json!({"attempt":req.attempt,"execution":"observed"});
         if let Some(passed) = passed {
             fields["passed"] = json!(passed);
+        }
+        if let Some(outcome) = outcome {
+            fields["payload_outcome"] = json!(outcome);
         }
         let occurrence = put(
             &archive,
@@ -712,16 +777,15 @@ fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
     let restricted = a.document(&a.read(&s, costly, "read")?, Id::blob(READ_ONLY))?;
     let options = a.snapshot("available options", [s.id()?].into())?;
     for (alternative, grant) in [(costly, PUBLIC), (restricted, READ_ONLY)] {
-        let selection = a.select(
-            &options,
-            &Selection {
-                question: q,
-                proposals: [chosen, other, alternative].into(),
-                ceilings: [("samples".into(), 1)].into(),
-                objective: "decision loss".into(),
-                loss_unit: "points".into(),
-            },
-        )?;
+        let request = Selection {
+            question: q,
+            proposals: [chosen, other, alternative].into(),
+            ceilings: [("samples".into(), 1)].into(),
+            objective: "decision loss".into(),
+            loss_unit: "points".into(),
+        };
+        let selection = a.select(&options, &request)?;
+        assert_eq!(a.select_at(options.id()?, &request)?, selection);
         let result = a.snapshot("result", [options.id()?].into())?;
         let d = a.read(&result, selection, "read")?;
         assert_eq!(d.one("selected")?, chosen);

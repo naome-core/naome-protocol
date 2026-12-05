@@ -7,6 +7,18 @@ use std::collections::BTreeSet;
 
 pub const MAX_MANIFEST_PARENTS: usize = 64;
 
+pub(super) fn validate_parents(parents: &BTreeSet<Id>) -> Result<()> {
+    ensure!(
+        parents.len() <= MAX_MANIFEST_PARENTS,
+        "too many snapshot parents"
+    );
+    ensure!(
+        parents.iter().all(|id| id.blob_digest().is_some()),
+        "snapshot parents must be manifest blob identifiers"
+    );
+    Ok(())
+}
+
 /// Seal groups of declared parents until they fit in one manifest.
 pub(super) fn bound_parents(
     mut parents: BTreeSet<Id>,
@@ -52,10 +64,10 @@ impl Manifest {
         Ok(Id::blob(&self.bytes()?))
     }
     pub fn verify(&self, id: Id) -> Result<()> {
+        validate_parents(&self.parents)?;
         ensure!(
             !self.source.is_empty()
                 && self.source.len() <= 256
-                && self.parents.len() <= MAX_MANIFEST_PARENTS
                 && self.inventory.blob_digest().is_some()
                 && self.custody.blob_digest().is_some()
                 && self.id()? == id,

@@ -250,8 +250,7 @@ impl Archive {
             "invalid readback"
         );
         if req.operation == "verify-payload" && state == "observed" {
-            d.field::<bool>("passed")
-                .context("observed payload check requires a boolean passed result")?;
+            d.payload_check_passed()?;
         }
         let updated = self.db.execute(
             "UPDATE attempts SET state=?,witness=? WHERE id=? AND (witness IS NULL OR witness=?)",

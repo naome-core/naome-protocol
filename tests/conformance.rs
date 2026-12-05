@@ -2118,6 +2118,22 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         .output()?;
     assert!(!rejected.status.success() && rejected.stdout.is_empty());
     let receipts: Value = serde_json::from_slice(&run.stdout)?;
+    let reading = "manuscript-s0/reading";
+    let reversed = "manuscript-s0/reversed-reviews";
+    let mut swapped = receipts.clone();
+    swapped[reading] = receipts[reversed].clone();
+    swapped[reversed] = receipts[reading].clone();
+    std::fs::write(&submission, serde_json::to_vec(&swapped)?)?;
+    let rejected = grade(&cases)?;
+    assert!(!rejected.status.success());
+    let score: Value = serde_json::from_slice(&rejected.stdout)?;
+    assert_eq!(score["correct"], 35);
+    for case in [reading, reversed] {
+        assert_eq!(
+            score["evidence_failures"][case],
+            "examined arguments differ from the query"
+        );
+    }
     // Keep every verdict and scientific check, changing only the handoff of open work.
     let open = "restricted/above";
     let settled = "source/above";

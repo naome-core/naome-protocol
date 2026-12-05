@@ -635,7 +635,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         }
         ArchiveCommand::Select { head, request } => {
             let db = open()?;
-            print(db.select(&db.head(head)?, &input(&request)?)?)
+            print(db.select_at(head, &input(&request)?)?)
         }
         ArchiveCommand::Execute {
             head,

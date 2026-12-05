@@ -580,6 +580,7 @@ impl Archive {
     /// Seal all locally available members without materializing the inventory. A compatible
     /// full parent reuses its trees and reads only catalog rows deposited since that parent.
     pub fn snapshot_id(&self, source: &str, parents: BTreeSet<Id>) -> Result<Id> {
+        inventory::validate_parents(&parents)?;
         let tx = if self.db.is_autocommit() {
             Some(rusqlite::Transaction::new_unchecked(
                 &self.db,

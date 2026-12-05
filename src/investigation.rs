@@ -1,5 +1,6 @@
 use crate::{
     executor::{Dispatch, Request},
+    payload::PayloadCheckOutcome,
     profile::{Document, Kind, PUBLIC, PublicKey, RESEARCH_POLICY, allows, attest, link},
     store::{Archive, ByteBudget, InventoryReader, ObjectAvailability, Snapshot},
     wire::Id,
@@ -230,9 +231,16 @@ impl Archive {
             });
         }
         let checked = self.materialize(s, target, "read", limit, std::io::sink());
-        let (passed, detail) = match checked {
-            Ok(n) => (true, format!("verified {n} bytes")),
-            Err(e) => (false, e.to_string()),
+        let (outcome, detail) = match checked {
+            Ok(n) => (PayloadCheckOutcome::Verified, format!("verified {n} bytes")),
+            Err(error) => (
+                error
+                    .downcast_ref()
+                    .copied()
+                    // The sink cannot fail. An unclassified error here is a record decoding error.
+                    .unwrap_or(PayloadCheckOutcome::InvalidDescriptor),
+                format!("{error:#}"),
+            ),
         };
         let report = Document::new(
             Kind::Occurrence,
@@ -242,7 +250,8 @@ impl Archive {
                 "attempt": r.attempt,
                 "execution": "observed",
                 "operation": r.operation,
-                "passed": passed,
+                "passed": outcome == PayloadCheckOutcome::Verified,
+                "payload_outcome": outcome,
                 "detail": detail,
                 "source": "local computation",
                 "time": now,
@@ -286,7 +295,7 @@ impl Archive {
         let head = self.snapshot("local-readback", BTreeSet::new())?;
         let readback = self.read(&head, id, "read")?;
         ensure!(readback.scope == decision.scope, "wrong readback scope");
-        let result = if readback.field::<bool>("passed")? {
+        let result = if readback.payload_check_passed()? {
             "success"
         } else {
             "inconclusive"
@@ -409,12 +418,21 @@ impl std::error::Error for SelectionInputsUnavailable {}
 impl Archive {
     /// Rank observational plans for one decision problem. Execution independently rechecks authority.
     pub fn select(&self, s: &Snapshot, request: &Selection) -> Result<Id> {
+        self.select_in(InventoryReader::materialized(self, s), request)
+    }
+
+    /// Rank proposals at a pinned head using authenticated paths to the inputs.
+    pub fn select_at(&self, head: Id, request: &Selection) -> Result<Id> {
+        self.select_in(self.inventory_reader(head)?, request)
+    }
+
+    fn select_in(&self, inventory: InventoryReader<'_>, request: &Selection) -> Result<Id> {
         let tx = self
             .db
             .is_autocommit()
             .then(|| Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate))
             .transpose()?;
-        let question = self.read(s, request.question, "read")?;
+        let question = inventory.read(request.question)?;
         ensure!(
             question.kind == Kind::Question && !request.proposals.is_empty(),
             "need a question and proposed plans"
@@ -440,7 +458,7 @@ impl Archive {
             links.push(link("proposal", id));
             let evaluation = (|| -> Result<ValueOfInformation, ProposalRejection> {
                 use ProposalRejection::*;
-                let plan = self.read(s, id, "read").map_err(|_| InvalidProposal)?;
+                let plan = inventory.read(id).map_err(|_| InvalidProposal)?;
                 if plan.kind != Kind::Plan
                     || plan.one("question").ok() != Some(request.question)
                     || plan.subject != question.subject
@@ -507,9 +525,9 @@ impl Archive {
         if let Some((id, _)) = best {
             links.push(link("selected", id));
         }
-        let head = self.deposit_manifest(s)?;
+        let head = inventory.deposit_manifest()?;
         links.push(link("snapshot", head));
-        let id = InventoryReader::materialized(self, s).deposit_derived(
+        let id = inventory.deposit_derived(
             &Document::new(
                 Kind::Selection,
                 &question.subject,
