@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::{Context, Result};
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{self, Investigation, put},
@@ -383,7 +384,7 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
     let receipt = deposit_receipt(&archive, &measured, &radial, &original)?;
     fixture::sign(&archive, receipt, SCOPE, "assessor", 4)?;
     let signed = archive.snapshot("signed radial receipt", [measured.id()?].into())?;
-    let radial_label = archive.label(&signed, receipt, "synthetic", None, None)?;
+    let radial_label = archive.label(&signed, receipt, "synthetic", LabelSelector::Claim)?;
 
     let argument = put(
         &archive,
@@ -404,7 +405,12 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
     let delegated_receipt = deposit_receipt(&archive, &before, &delegated, &original_delegate)?;
 
     let assessed = archive.snapshot("delegated assessment", [before.id()?].into())?;
-    let delegated_label = archive.label(&assessed, delegated_receipt, "synthetic", None, None)?;
+    let delegated_label = archive.label(
+        &assessed,
+        delegated_receipt,
+        "synthetic",
+        LabelSelector::Claim,
+    )?;
     let plan = archive
         .read(&before, radial.arguments[0], "read")?
         .one("plan")?;
@@ -728,7 +734,7 @@ fn scoped_withdrawal_rechecks_label_and_feature_uses_independently() -> Result<(
         assert_eq!(result.result, Some(Standing::Supported));
         let id = deposit_receipt(&archive, &before, query, &result)?;
         let assessed = archive.snapshot("assessed", [before.id()?].into())?;
-        archive.label(&assessed, id, "synthetic", None, None)
+        archive.label(&assessed, id, "synthetic", LabelSelector::Claim)
     };
     let axial_label = make_label(&original)?;
     let radial_label = make_label(&radial)?;

@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::{Result, ensure};
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess},
     fixture::{self, fixture_key, put, sign},
@@ -663,7 +664,12 @@ fn check_interpretations_after_exchange(
             (Some(first), "supported"),
             (Some(second), expected),
         ] {
-            let label = recipient.label(&assessed, id, "synthetic", None, condition)?;
+            let label = recipient.label(
+                &assessed,
+                id,
+                "synthetic",
+                condition.map_or(LabelSelector::Claim, LabelSelector::Condition),
+            )?;
             let labels = recipient.snapshot("labels", [assessed.id()?].into())?;
             let stored = recipient.read(&labels, label, "read")?;
             assert_eq!(stored.fields["value"], expected);
@@ -1121,7 +1127,12 @@ fn a_forwarded_review_retains_opposition_under_an_independent_assumption() -> Re
         assert_eq!(receipt.result, Some(Standing::Contested));
         let assessed = db.snapshot("assessed", [head].into())?;
         for (condition, expected) in [(withheld[0], "contested"), (withheld[1], "supported")] {
-            let id = db.label(&assessed, all, "synthetic", None, Some(condition))?;
+            let id = db.label(
+                &assessed,
+                all,
+                "synthetic",
+                LabelSelector::Condition(condition),
+            )?;
             let labels = db.snapshot("labels", [assessed.id()?].into())?;
             assert_eq!(db.read(&labels, id, "read")?.fields["value"], expected);
         }
@@ -1246,13 +1257,23 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
         assert_eq!(carried.applicable_notices, receipt.applicable_notices);
         let assessed = db.snapshot("direct and forwarded reassessment", [signed].into())?;
         for receipt_id in [receipt_id, forwarded] {
-            let pending = db.label(&assessed, receipt_id, "inferred", None, Some(cells[1]))?;
+            let pending = db.label(
+                &assessed,
+                receipt_id,
+                "inferred",
+                LabelSelector::Condition(cells[1]),
+            )?;
             let labeled = db.snapshot("pending label", [assessed.id()?].into())?;
             assert_eq!(
                 db.read(&labeled, pending, "read")?.fields["value"],
                 "unresolved"
             );
-            let label = db.label(&assessed, receipt_id, "inferred", None, Some(cells[0]))?;
+            let label = db.label(
+                &assessed,
+                receipt_id,
+                "inferred",
+                LabelSelector::Condition(cells[0]),
+            )?;
             let labeled = db.snapshot_id("labeled", [assessed.id()?].into())?;
             for (feature, admitted) in [(cells[0], true), (reviews[1], false)] {
                 let request = serde_json::from_value(
@@ -1371,7 +1392,7 @@ fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Re
                 db.assess_and_deposit(signed, &query(claim, policy, &[wrapper])?)?;
             let assessed = db.snapshot("assessed", [signed].into())?;
             for case in cells {
-                let label = db.label(&assessed, forwarded, origin, None, Some(case));
+                let label = db.label(&assessed, forwarded, origin, LabelSelector::Condition(case));
                 if origin == "observed" {
                     assert!(label.unwrap_err().to_string().contains("declared origin"));
                     continue;

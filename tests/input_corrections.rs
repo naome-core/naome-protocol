@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::Result;
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{fixture_key, put, sign},
@@ -233,7 +234,7 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
     assert_eq!(original_receipt.result, Some(Standing::Supported));
     let historical = deposit_receipt(&archive, &original, &affected_query, &original_receipt)?;
     let before = archive.snapshot("original receipt", [original_id].into())?;
-    let label = archive.label(&before, historical, "synthetic", None, None)?;
+    let label = archive.label(&before, historical, "synthetic", LabelSelector::Claim)?;
     let derived = study.record(
         Kind::Derivation,
         json!({"operation":"downstream review"}),

@@ -125,7 +125,8 @@ pub enum ArchiveCommand {
         model: PathBuf,
     },
     /// Select an observational plan under an explicit objective and unit-specific ceilings.
-    /// The selection record contains a score or an ineligibility reason for each proposal.
+    /// The request must match the registered objective and loss unit. A selection_request_mismatch
+    /// identifies the field and prevents deposit. Each proposal in a valid request receives a score or reason.
     Select {
         head: Id,
         /// JSON request file, or - for standard input.
@@ -164,7 +165,8 @@ pub enum ArchiveCommand {
         source: Option<String>,
         #[arg(long)]
         parent: Vec<Id>,
-        /// Continue the sole full local tip, inferring the source if omitted.
+        /// Continue the sole full local tip, inferring the source if omitted. On no_full_tip,
+        /// create a full snapshot. On ambiguous_tip, choose a source or an explicit parent.
         #[arg(long = "continue", conflicts_with_all = ["parent", "root"])]
         continue_tip: bool,
         /// Select an object and its transitive inputs. Repeat for multiple roots.
@@ -183,6 +185,8 @@ pub enum ArchiveCommand {
     /// Readback attestations identify signatures valid under the named key. The recipient decides
     /// which signers to trust. Chunk availability reports read access at this snapshot within the
     /// scan budget. Materialize the file to verify its complete contents.
+    /// assessment_status distinguishes external, native and invalid_native assessment reports.
+    /// Native status describes a readable report. Use replay to verify it.
     /// coverage_reasons reports candidate_budget, record_budget or dependency_budget when
     /// --budget limits the result, byte_budget at the fixed byte limit, and
     /// unavailable_record or unavailable_input when data cannot be read.
@@ -337,7 +341,8 @@ pub enum ArchiveCommand {
         request: PathBuf,
         controller_key: PublicKey,
     },
-    /// Derive a scoped learning label from an immutable receipt.
+    /// Derive a claim, check or conditional label from an immutable receipt.
+    /// Supplying both --check and --condition returns invalid_label_selector.
     Label {
         head: Id,
         receipt: Id,
@@ -453,11 +458,16 @@ pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
             "error": format!("{error:#}"),
         });
     }
+    if let Some(field) = error.downcast_ref::<crate::investigation::SelectionRequestMismatch>() {
+        return json!({"code": "selection_request_mismatch", "field": field, "error": format!("{error:#}")});
+    }
     if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateArgument>() {
         return json!({"code": "duplicate_argument", "argument": duplicate.0, "error": format!("{error:#}")});
     }
     let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
         json!(condition)
+    } else if error.is::<learning::InvalidLabelSelector>() {
+        json!(learning::RejectionCode::InvalidLabelSelector)
     } else if error.is::<clap::Error>() {
         json!("invalid_arguments")
     } else if error
@@ -994,14 +1004,9 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             check,
             condition,
         } => {
+            let selector = learning::LabelSelector::from_parts(check.as_deref(), condition)?;
             let db = open()?;
-            print(db.label(
-                &db.head(head)?,
-                receipt,
-                &origin,
-                check.as_deref(),
-                condition,
-            )?)
+            print(db.label(&db.head(head)?, receipt, &origin, selector)?)
         }
         ArchiveCommand::Train { request } => {
             print(open()?.training_manifest(&input::<learning::TrainingRequest>(&request)?)?)

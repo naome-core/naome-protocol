@@ -34,13 +34,6 @@ impl AssessmentScope {
             reassessed_from: previous,
         }
     }
-
-    pub(super) fn reported(document: &Document) -> Result<Self> {
-        let head = document.one("snapshot")?;
-        let query = Query::try_from(document.field::<super::QueryInput>("original_query")?)?;
-        let previous = predecessor(document)?;
-        Ok(Self::new(head, &query, previous))
-    }
 }
 
 #[derive(Serialize)]
@@ -131,14 +124,14 @@ fn predecessor(document: &Document) -> Result<Option<Id>> {
         .transpose()
 }
 
-pub(super) fn carried_tasks(document: &Document) -> Result<Option<OpenTasks>> {
-    predecessor(document)?
+fn carried_tasks(document: &Document, previous: Option<Id>) -> Result<Option<OpenTasks>> {
+    previous
         .map(|_| document.field("carried_open_tasks"))
         .transpose()
 }
 
 fn reported_tasks(document: &Document, mut tasks: OpenTasks) -> Result<OpenTasks> {
-    if let Some(carried) = carried_tasks(document)? {
+    if let Some(carried) = carried_tasks(document, predecessor(document)?)? {
         for (key, message) in carried.0 {
             tasks.0.entry(key).or_insert(message);
         }
@@ -211,7 +204,7 @@ pub(crate) fn native_assessment_query(document: &Document) -> Result<Query> {
 
 /// A signed external verdict can carry just its standing. A native receipt binds all
 /// three native fields, including when a recipient uses its transcript by delegation.
-pub(super) fn delegated_transcript(document: &Document) -> Result<Option<Receipt>> {
+fn native_transcript(document: &Document) -> Result<Option<(Query, Receipt)>> {
     if ["evaluator", "original_query", "original_transcript"]
         .iter()
         .all(|field| !document.fields.contains_key(*field))
@@ -251,7 +244,32 @@ pub(super) fn delegated_transcript(document: &Document) -> Result<Option<Receipt
         transcript.result == expected && document.field::<Option<Standing>>("result")? == expected,
         "native receipt verdict differs from its argument evidence; reassess"
     );
-    Ok(Some(transcript))
+    Ok(Some((query, transcript)))
+}
+
+pub(super) fn delegated_transcript(document: &Document) -> Result<Option<Receipt>> {
+    Ok(native_transcript(document)?.map(|(_, receipt)| receipt))
+}
+
+pub(super) struct ReportedAssessment {
+    pub receipt: Receipt,
+    pub scope: AssessmentScope,
+    pub carried: Option<OpenTasks>,
+}
+
+impl ReportedAssessment {
+    /// Read the issuer's native report without evaluating its historical evidence.
+    pub fn read(document: &Document) -> Result<Option<Self>> {
+        let Some((query, receipt)) = native_transcript(document)? else {
+            return Ok(None);
+        };
+        let previous = predecessor(document)?;
+        Ok(Some(Self {
+            scope: AssessmentScope::new(document.one("snapshot")?, &query, previous),
+            carried: carried_tasks(document, previous)?,
+            receipt,
+        }))
+    }
 }
 
 impl Archive {

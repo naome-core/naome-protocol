@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::Result;
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{self, Query, Standing},
     fixture::{self, put},
@@ -180,12 +181,12 @@ fn issuing_a_label_replays_the_original_evidence_on_each_peer() -> Result<()> {
     for peer in [&sender, &receiver] {
         let view = peer.head(head)?;
         assert!(peer.replay_assessment(&view, receipt)?.matches);
-        labels.insert(peer.label(&view, receipt, "synthetic", None, None)?);
+        labels.insert(peer.label(&view, receipt, "synthetic", LabelSelector::Claim)?);
         peer.withdraw(source)?;
         assert!(!peer.replay_assessment(&view, receipt)?.matches);
         let before = peer.snapshot_id("after withdrawal", [head].into())?;
         let error = peer
-            .label(&view, receipt, "synthetic", None, None)
+            .label(&view, receipt, "synthetic", LabelSelector::Claim)
             .unwrap_err();
         assert!(error.to_string().contains("do not replay"));
         assert_eq!(peer.snapshot_id("after withdrawal", [head].into())?, before);
@@ -209,8 +210,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
         &unindexed.head(small.id()?)?,
         receipt,
         "synthetic",
-        None,
-        None,
+        LabelSelector::Claim,
     )?;
 
     for sequence in 0..48 {
@@ -227,7 +227,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     let head = large.id()?;
     assert!(!large.objects.contains(&expected));
     assert_eq!(
-        source.label(&large, receipt, "synthetic", None, None)?,
+        source.label(&large, receipt, "synthetic", LabelSelector::Claim)?,
         expected
     );
 
@@ -236,7 +236,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     let received = receiver.head(head)?;
     let before = receiver.snapshot_id("origin lookup", [head].into())?;
     let error = receiver
-        .label(&received, receipt, "synthetic", None, None)
+        .label(&received, receipt, "synthetic", LabelSelector::Claim)
         .unwrap_err();
     assert!(error.to_string().contains("budget exhausted"), "{error}");
     assert_eq!(
@@ -247,7 +247,7 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     let page = source.export_exchange_page(head, None, 1024)?;
     assert!(receiver.import_pinned_exchange_page(head, &page)?.complete);
     assert_eq!(
-        receiver.label(&received, receipt, "synthetic", None, None)?,
+        receiver.label(&received, receipt, "synthetic", LabelSelector::Claim)?,
         expected
     );
     Ok(())
@@ -304,7 +304,7 @@ fn origin_budget_counts_only_candidates_examined_before_the_witness() -> Result<
         );
         for peer in [&source, &receiver] {
             let view = peer.head(head.id()?)?;
-            let result = peer.label(&view, receipt, "synthetic", None, None);
+            let result = peer.label(&view, receipt, "synthetic", LabelSelector::Claim);
             if exhausted {
                 assert_eq!(
                     result.unwrap_err().to_string(),
@@ -335,7 +335,11 @@ fn only_the_current_evaluator_can_replay_reassess_or_label_receipts() -> Result<
     let head = archive.snapshot("received", [case.published].into())?;
     assert!(archive.replay_local_assessment(id).is_err());
     assert!(archive.reassess(head.id()?, id, &[], None).is_err());
-    assert!(archive.label(&head, id, "synthetic", None, None).is_err());
+    assert!(
+        archive
+            .label(&head, id, "synthetic", LabelSelector::Claim)
+            .is_err()
+    );
     assert!(archive.replay_local_assessment(case.receipts[2])?.matches);
     Ok(())
 }
@@ -386,7 +390,7 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
     let assessed = archive.snapshot("assessed", [case.published].into())?;
     let labels = receipts
         .into_iter()
-        .map(|id| archive.label(&assessed, id, "synthetic", None, None))
+        .map(|id| archive.label(&assessed, id, "synthetic", LabelSelector::Claim))
         .collect::<Result<Vec<_>>>()?;
     // The original cut has room for both the scan and grant reads. The later
     // review must still pay for the new evidence even with a warm replay cache.
@@ -586,7 +590,7 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         .read(&original, i.queries[2].arguments[0], "read")?
         .one("plan")?;
     assert!(
-        a.label(&original, i.receipts[2], "observed", None, None)
+        a.label(&original, i.receipts[2], "observed", LabelSelector::Claim)
             .is_err()
     );
 
@@ -627,6 +631,16 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         features: vec![],
         partition: "train".into(),
     });
+    let mut invalid_pair = req.clone();
+    invalid_pair.examples = vec![req.examples[2].clone(); 2];
+    let invalid_rows = a.training_manifest(&invalid_pair)?.rows;
+    assert_eq!(invalid_rows.len(), 2);
+    assert!(
+        invalid_rows.iter().all(
+            |row| row.rejection.as_ref().map(|r| r.code) == Some(RejectionCode::InvalidExample)
+        )
+    );
+
     let review = a.review_releases(&req)?;
     let issued = a.snapshot("review audit", [review.review_horizon].into())?;
     let audit = a.read(&issued, review.review_receipt, "read")?;
@@ -681,7 +695,7 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
     assert_eq!(rec.result, Some(Standing::Refuted));
     let received = evaluation::deposit_receipt(&a, &corrected, &i.queries[2], &rec)?;
     let assessed = a.snapshot("corrected receipt", [corrected.id()?].into())?;
-    let label = a.label(&assessed, received, "synthetic", None, None)?;
+    let label = a.label(&assessed, received, "synthetic", LabelSelector::Claim)?;
     req.label_head = a
         .snapshot("corrected label", [assessed.id()?].into())?
         .id()?;
@@ -822,7 +836,7 @@ fn check_outcome_cutoff(
     assert_eq!(receipt.result, Some(Standing::Supported));
     let receipt_id = evaluation::deposit_receipt(&archive, &horizon, &q, &receipt)?;
     let receipts = archive.snapshot("receipts", [horizon.id()?].into())?;
-    let label = archive.label(&receipts, receipt_id, "synthetic", None, None)?;
+    let label = archive.label(&receipts, receipt_id, "synthetic", LabelSelector::Claim)?;
     let labeled = archive.snapshot("labeled", [receipts.id()?].into())?;
     let result = archive.training_manifest(&TrainingRequest {
         feature_cutoff: cutoff,
@@ -926,7 +940,7 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
         assert_eq!(receipt.result, Some(Standing::Supported));
         let receipt_id = evaluation::deposit_receipt(&a, &horizon, &q, &receipt)?;
         let receipts = a.snapshot("receipts", [horizon.id()?].into())?;
-        let label = a.label(&receipts, receipt_id, "synthetic", None, None)?;
+        let label = a.label(&receipts, receipt_id, "synthetic", LabelSelector::Claim)?;
         let labeled = a.snapshot("labeled", [receipts.id()?].into())?;
         let req = TrainingRequest {
             feature_cutoff: cutoff,
@@ -1089,7 +1103,7 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
         let assessed = sender.snapshot("assessments", Default::default())?;
         let mut records = Vec::new();
         for receipt in [direct, forwarded] {
-            let label = sender.label(&assessed, receipt, "synthetic", None, None)?;
+            let label = sender.label(&assessed, receipt, "synthetic", LabelSelector::Claim)?;
             records.push((receipt, label));
         }
         let published = sender.snapshot("publication", Default::default())?;
@@ -1248,7 +1262,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         assert_eq!(receipt.result, Some(Standing::Supported));
         let id = evaluation::deposit_receipt(&b, &imported, &query, &receipt)?;
         let head = b.snapshot("typed receipts", [source.id()?].into())?;
-        let label = b.label(&head, id, "synthetic", None, None)?;
+        let label = b.label(&head, id, "synthetic", LabelSelector::Claim)?;
         let labeled = b.snapshot("typed labels", [head.id()?].into())?;
         assert_eq!(b.read(&labeled, label, "read")?.fields["value"], expected);
         let forward = forward_outcome(&b, subject, query.target, id)?;
@@ -1259,7 +1273,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         };
         let (receipt_id, _) = b.assess_and_deposit(signed.id()?, &forwarded_query)?;
         let observed = b.snapshot("forwarded typed outcome", [signed.id()?].into())?;
-        let label = b.label(&observed, receipt_id, "synthetic", None, None)?;
+        let label = b.label(&observed, receipt_id, "synthetic", LabelSelector::Claim)?;
         let labels = b.snapshot("forwarded label", [observed.id()?].into())?;
         assert_eq!(b.read(&labels, label, "read")?.fields["value"], expected);
         examples.push(Example {
@@ -1469,7 +1483,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
             let (id, receipt) = db.assess_and_deposit(head.id()?, &q)?;
             assert_eq!(receipt.result, Some(Standing::Supported));
             let observed = db.snapshot("assessed", [head.id()?].into())?;
-            let label = db.label(&observed, id, "synthetic", None, None)?;
+            let label = db.label(&observed, id, "synthetic", LabelSelector::Claim)?;
             let labeled = db.snapshot("label", [observed.id()?].into())?;
             assert_eq!(
                 db.read(&labeled, label, "read")?.fields["value"],
@@ -1889,7 +1903,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
         assert!(r.horizon_complete);
         assert_eq!(r.result, Some(standing));
         let logged = db.snapshot("assessment", [cut.id()?].into())?;
-        let label = db.label(&logged, receipt, "synthetic", None, None)?;
+        let label = db.label(&logged, receipt, "synthetic", LabelSelector::Claim)?;
         let published = db.snapshot("outcome release", [logged.id()?].into())?;
         let mut peer = Archive::memory()?;
         peer.import_trusted_bundle(&db.export(&published, "read")?)?;

@@ -924,7 +924,7 @@ fn survey_gain_uses_the_unit_of_the_registered_losses() -> Result<()> {
             vec![link("question", question)],
         )?;
         let head = db.snapshot("proposed survey", Default::default())?;
-        let id = db.select(
+        let selection = db.select(
             &head,
             &Selection {
                 question,
@@ -933,7 +933,15 @@ fn survey_gain_uses_the_unit_of_the_registered_losses() -> Result<()> {
                 objective: "habitat loss".into(),
                 loss_unit: requested_unit.into(),
             },
-        )?;
+        );
+        if requested_unit != "hectare-days" {
+            assert_eq!(
+                selection.unwrap_err().downcast_ref(),
+                Some(&naome_protocol::investigation::SelectionRequestMismatch::LossUnit)
+            );
+            continue;
+        }
+        let id = selection?;
         let result = db.read(&db.snapshot("selection", [head.id()?].into())?, id, "read")?;
         assert_eq!(result.roles("selected").next(), selected.then_some(plan));
         assert_eq!(

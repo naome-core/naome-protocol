@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::Result;
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{self, Query, Standing, Status},
     fixture::{self, put},
@@ -696,8 +697,12 @@ fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> R
             assert!(recipient.replay_local_assessment(delegated_id)?.matches);
             let assessed = recipient.snapshot("forwarded judgement", [signed.id()?].into())?;
             for (condition, side) in [(first, side_a), (second, side_b)] {
-                let label =
-                    recipient.label(&assessed, delegated_id, "synthetic", None, Some(condition))?;
+                let label = recipient.label(
+                    &assessed,
+                    delegated_id,
+                    "synthetic",
+                    LabelSelector::Condition(condition),
+                )?;
                 let labels = recipient.snapshot("conditional labels", [assessed.id()?].into())?;
                 assert_eq!(
                     recipient.read(&labels, label, "read")?.fields["value"],
@@ -710,7 +715,12 @@ fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> R
             (Some(first), side_a),
             (Some(second), side_b),
         ] {
-            let label = recipient.label(&head, id, "synthetic", None, condition)?;
+            let label = recipient.label(
+                &head,
+                id,
+                "synthetic",
+                condition.map_or(LabelSelector::Claim, LabelSelector::Condition),
+            )?;
             let labels = recipient.snapshot("labelled", [head.id()?].into())?;
             let record = recipient.read(&labels, label, "read")?;
             assert_eq!(record.fields["value"], json!(side));
@@ -834,7 +844,12 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
             let id = evaluation::deposit_receipt(&archive, &snapshot, &query, &receipt)?;
             let assessed = archive.snapshot("witnesses", [snapshot.id()?].into())?;
             for (condition, standing) in [(decisive, expected), (open, side)] {
-                let label = archive.label(&assessed, id, "synthetic", None, Some(condition))?;
+                let label = archive.label(
+                    &assessed,
+                    id,
+                    "synthetic",
+                    LabelSelector::Condition(condition),
+                )?;
                 let labels = archive.snapshot("conditional claim", [assessed.id()?].into())?;
                 assert_eq!(
                     archive.read(&labels, label, "read")?.fields["value"],
@@ -905,7 +920,7 @@ fn a_saved_one_sided_verdict_with_an_open_alternative_requires_reassessment() ->
     assert_eq!(replay.replayed.result, Some(Standing::Unresolved));
     assert!(
         archive
-            .label(&published, previous, "synthetic", None, None)
+            .label(&published, previous, "synthetic", LabelSelector::Claim)
             .unwrap_err()
             .to_string()
             .contains("reassess")

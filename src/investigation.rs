@@ -373,6 +373,25 @@ pub enum ProposalRejection {
     InvalidObservationModel,
 }
 
+/// A selection request names a different decision problem from the registered question.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionRequestMismatch {
+    Objective,
+    LossUnit,
+}
+
+impl std::fmt::Display for SelectionRequestMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Objective => "requested objective differs from the registered question",
+            Self::LossUnit => "requested loss unit differs from the registered question",
+        })
+    }
+}
+
+impl std::error::Error for SelectionRequestMismatch {}
+
 /// Evidence whose access could not be established for a selection at the requested snapshot.
 #[derive(Debug)]
 pub struct SelectionInputsUnavailable {
@@ -403,6 +422,14 @@ impl Archive {
         let losses: Vec<Vec<i64>> = question.field("losses")?;
         let registered_unit = question.field::<String>("loss_unit")?;
         let registered_objective = question.field::<String>("objective")?;
+        ensure!(
+            registered_objective == request.objective,
+            SelectionRequestMismatch::Objective
+        );
+        ensure!(
+            registered_unit == request.loss_unit,
+            SelectionRequestMismatch::LossUnit
+        );
         let prior: Vec<u64> = question.field("prior_masses")?;
         let prior_total: i128 = prior.iter().copied().map(i128::from).sum();
         ensure!(prior_total > 0, "no prior mass");
@@ -421,8 +448,8 @@ impl Archive {
                 {
                     return Err(OutsideQuestion);
                 }
-                if plan.fields.get("objective").and_then(|v| v.as_str()) != Some(&request.objective)
-                    || registered_objective != request.objective
+                if plan.fields.get("objective").and_then(|v| v.as_str())
+                    != Some(&registered_objective)
                 {
                     return Err(ObjectiveMismatch);
                 }
@@ -440,7 +467,7 @@ impl Archive {
                 let model: ObservationModel = plan
                     .field("observation_model")
                     .map_err(|_| InvalidObservationModel)?;
-                if model.loss_unit != request.loss_unit || model.loss_unit != registered_unit {
+                if model.loss_unit != registered_unit {
                     return Err(LossUnitMismatch);
                 }
                 if model.losses != losses {

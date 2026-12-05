@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::{Context, Result};
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{self, put},
@@ -389,7 +390,12 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
         a.read(&receipt_inventory, receipt_id, "read")?.fields["evaluator"],
         json!("rep-rust-rules")
     );
-    let label = a.label(&receipt_inventory, receipt_id, "synthetic", None, None)?;
+    let label = a.label(
+        &receipt_inventory,
+        receipt_id,
+        "synthetic",
+        LabelSelector::Claim,
+    )?;
     let withdrawal = record(
         a,
         Kind::Notice,
@@ -568,7 +574,7 @@ fn foreign_withdrawal_reaches_local_receipt_and_label() -> Result<()> {
     assert_eq!(historical.result, Some(Standing::Supported));
     let receipt = deposit_receipt(archive, &trial.before, &trial.measured, &historical)?;
     let label_horizon = archive.snapshot("deposited local result", [trial.before.id()?].into())?;
-    let label = archive.label(&label_horizon, receipt, "synthetic", None, None)?;
+    let label = archive.label(&label_horizon, receipt, "synthetic", LabelSelector::Claim)?;
     trial.identity(
         trial.local_calibration,
         trial.local_original,

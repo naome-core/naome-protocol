@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Example {
     pub features: Vec<Id>,
@@ -74,6 +74,7 @@ impl Extraction {
 #[serde(rename_all = "snake_case")]
 pub enum RejectionCode {
     InvalidExample,
+    InvalidLabelSelector,
     InvalidEvidence,
     InputUnavailable,
     BinaryValueRequired,
@@ -88,7 +89,7 @@ pub enum RejectionCode {
     MissingIndependenceAxis,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct TrainingRejection {
     pub code: RejectionCode,
     pub detail: String,
@@ -144,21 +145,64 @@ fn reading_sources(value: &Value) -> Result<BTreeSet<(String, Id)>> {
         .collect())
 }
 
+/// The one aspect of a receipt used to derive a learning label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelSelector<'a> {
+    Claim,
+    Check(&'a str),
+    Condition(Id),
+}
+
+#[derive(Debug)]
+pub struct InvalidLabelSelector;
+
+impl std::fmt::Display for InvalidLabelSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a label can select either a check or a condition")
+    }
+}
+
+impl std::error::Error for InvalidLabelSelector {}
+
+impl<'a> LabelSelector<'a> {
+    pub fn from_parts(
+        check: Option<&'a str>,
+        condition: Option<Id>,
+    ) -> Result<Self, InvalidLabelSelector> {
+        match (check, condition) {
+            (None, None) => Ok(Self::Claim),
+            (Some(name), None) => Ok(Self::Check(name)),
+            (None, Some(id)) => Ok(Self::Condition(id)),
+            (Some(_), Some(_)) => Err(InvalidLabelSelector),
+        }
+    }
+
+    fn condition(self) -> Option<Id> {
+        match self {
+            Self::Condition(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn predicate(self, receipt_predicate: &'a str) -> &'a str {
+        match self {
+            Self::Check(name) => name,
+            _ => receipt_predicate,
+        }
+    }
+}
+
 fn label_value(
     receipt: &crate::evaluation::Receipt,
     predicate: &str,
-    check: Option<&str>,
-    condition: Option<Id>,
+    selector: LabelSelector<'_>,
 ) -> Result<Value> {
     if !receipt.horizon_complete {
         return Ok(json!("unknown"));
     }
     let mut values = BTreeSet::new();
-    if let Some(name) = check {
-        ensure!(
-            condition.is_none(),
-            "a check label cannot silently select a branch"
-        );
+    let condition = selector.condition();
+    if let LabelSelector::Check(name) = selector {
         for test in receipt.checks.iter().filter(|test| test.test == name) {
             values.insert(
                 serde_json::to_value(test.status)?
@@ -319,7 +363,9 @@ impl TrainingReview<'_> {
             .get("check")
             .map(|field| field.as_str().context("invalid label check"))
             .transpose()?;
-        let condition = optional_link(&l, "condition")?;
+        let selector = LabelSelector::from_parts(check, optional_link(&l, "condition")?)
+            .map_err(|error| TrainingRejection::new(RejectionCode::InvalidLabelSelector, error))?;
+        let condition = selector.condition();
         ensure!(
             !request.binary
                 || (condition.is_none()
@@ -347,7 +393,7 @@ impl TrainingReview<'_> {
                 && receipt.one("snapshot")? == l.one("snapshot")?
                 && receipt.subject == l.subject
                 && receipt.scope == l.scope
-                && check.unwrap_or(&predicate) == l.field::<String>("predicate")?,
+                && selector.predicate(&predicate) == l.field::<String>("predicate")?,
             "label target or horizon differs from its receipt"
         );
         let original = crate::evaluation::native_assessment_query(&receipt)?;
@@ -398,7 +444,7 @@ impl TrainingReview<'_> {
         );
         let replay = rebuilt.receipt;
         ensure!(
-            &label_value(&replay, &predicate, check, condition)? == value,
+            &label_value(&replay, &predicate, selector)? == value,
             TrainingRejection::new(
                 RejectionCode::ReplayMismatch,
                 "label disagrees with the assessed predicate"
@@ -483,7 +529,7 @@ impl TrainingReview<'_> {
             ensure!(
                 current.horizon_complete
                     && current.frontier.is_empty()
-                    && label_value(&current, &predicate, check, condition)? == *value
+                    && label_value(&current, &predicate, selector)? == *value
                     && current.applicable_notices == replay.applicable_notices,
                 TrainingRejection::new(
                     RejectionCode::ReassessmentRequired,
@@ -569,8 +615,7 @@ impl Archive {
         s: &Snapshot,
         receipt: Id,
         origin: &str,
-        check: Option<&str>,
-        condition: Option<Id>,
+        selector: LabelSelector<'_>,
     ) -> Result<Id> {
         let tx = self
             .db
@@ -582,11 +627,11 @@ impl Archive {
         let mut budget = crate::store::InventoryReadBudget::with_bytes(verified.bytes_left);
         let origins = origin::attestations(self, s, &d, origin, &mut budget, query.budget)?;
         let predicate: String = d.field("predicate")?;
-        let value = label_value(&verified.receipt, &predicate, check, condition)?;
-        let predicate = check.map(str::to_owned).unwrap_or(predicate);
+        let value = label_value(&verified.receipt, &predicate, selector)?;
+        let predicate = selector.predicate(&predicate);
         let sources = reading_sources(&value)?;
         let mut fields = json!({"value":value,"origin":origin,"predicate":predicate});
-        if let Some(c) = check {
+        if let LabelSelector::Check(c) = selector {
             fields["check"] = json!(c);
         }
         let mut links = vec![
@@ -600,7 +645,7 @@ impl Archive {
             links.push(edge);
         }
         links.extend(origins.into_iter().map(|id| link("origin-attestation", id)));
-        if let Some(id) = condition {
+        if let LabelSelector::Condition(id) = selector {
             links.push(link("condition", id));
         }
         let label = Document::new(Kind::Label, &d.subject, &d.scope, fields, links)?;
@@ -658,9 +703,12 @@ impl Archive {
         // the whole request before admitting any member of a shared group.
         let mut partitions = BTreeMap::new();
         let mut conflicts = BTreeSet::new();
-        let mut validated = Vec::with_capacity(request.examples.len());
+        let mut validated = BTreeMap::new();
         for ex in &request.examples {
-            let row = review.validate(ex);
+            let std::collections::btree_map::Entry::Vacant(slot) = validated.entry(ex) else {
+                continue;
+            };
+            let row = review.validate(ex).map_err(TrainingRejection::from_error);
             if let Ok(example) = &row {
                 for group in &example.groups {
                     let assigned = partitions
@@ -671,34 +719,34 @@ impl Archive {
                     }
                 }
             }
-            validated.push(row);
+            slot.insert(row);
         }
         let mut rows = Vec::with_capacity(request.examples.len());
         let mut release_signatures = BTreeSet::new();
         let mut exact_rows = BTreeSet::new();
-        for (ex, row) in request.examples.iter().zip(validated) {
-            let eligible = row.and_then(|example| {
-                ensure!(
-                    example.groups.is_disjoint(&conflicts),
-                    TrainingRejection::new(
+        for ex in &request.examples {
+            let rejection = match &validated[ex] {
+                Err(error) => Some(error.clone()),
+                Ok(example) if !example.groups.is_disjoint(&conflicts) => {
+                    Some(TrainingRejection::new(
                         RejectionCode::PartitionConflict,
-                        "shared ancestor crosses declared partitions"
-                    )
-                );
-                let row_key = (ex.label, &ex.features);
-                ensure!(
-                    exact_rows.insert(row_key),
-                    TrainingRejection::new(
+                        "shared ancestor crosses declared partitions",
+                    ))
+                }
+                Ok(_) if !exact_rows.insert((ex.label, &ex.features)) => {
+                    Some(TrainingRejection::new(
                         RejectionCode::DuplicateExample,
-                        "duplicate training example"
-                    )
-                );
-                release_signatures.extend(example.release_attestations);
-                Ok(())
-            });
+                        "duplicate training example",
+                    ))
+                }
+                Ok(example) => {
+                    release_signatures.extend(example.release_attestations.iter().copied());
+                    None
+                }
+            };
             rows.push(TrainingRow {
                 label: ex.label,
-                rejection: eligible.err().map(TrainingRejection::from_error),
+                rejection,
             });
         }
         let mut links = vec![link("policy", request.policy)];

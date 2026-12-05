@@ -1,6 +1,7 @@
 #![cfg(feature = "cli")]
 
 use anyhow::{Result, ensure};
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{QuestionCoverageReason, ReadStatus, assess, default_byte_limit, deposit_receipt},
     fixture,
@@ -62,6 +63,13 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     fs::create_dir(&other)?;
     assert_eq!(run(&archive, root, &["status"])?["archive"], Value::Null);
     assert!(!archive.exists());
+    run(&archive, root, &["init"])?;
+    let empty = invoke(&archive, root, &["snapshot", "--continue"])?;
+    assert!(!empty.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty.stderr)?["code"],
+        "no_full_tip"
+    );
 
     fs::write(root.join("reading.txt"), "original signal")?;
     let original = run(&archive, root, &["capture", "reading.txt", "text/plain"])?;
@@ -142,7 +150,10 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     let before = fs::read(&archive)?;
     let ambiguous = invoke(&archive, root, &["snapshot", "--continue"])?;
     assert!(!ambiguous.status.success());
-    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("exactly one full local tip"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ambiguous.stderr)?["code"],
+        "ambiguous_tip"
+    );
     assert_eq!(fs::read(&archive)?, before);
     assert_eq!(
         run(&archive, root, &["snapshot", "research", "--continue"])?,
@@ -155,7 +166,10 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     )?;
     let competing = invoke(&archive, root, &["snapshot", "research", "--continue"])?;
     assert!(!competing.status.success());
-    assert!(String::from_utf8_lossy(&competing.stderr).contains("exactly one full local tip"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&competing.stderr)?["code"],
+        "ambiguous_tip"
+    );
     assert!(!invoke(&archive, root, &["snapshot"])?.status.success());
     Ok(())
 }
@@ -1093,7 +1107,7 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
                 let issued = peer.snapshot("at the limit", [trial.s0].into())?;
                 assert!(peer.replay_assessment(&issued, id)?.matches);
                 assert!(
-                    peer.label(&issued, id, "synthetic", None, None)
+                    peer.label(&issued, id, "synthetic", LabelSelector::Claim)
                         .unwrap_err()
                         .to_string()
                         .contains("budget exhausted")
@@ -1230,6 +1244,22 @@ fn select_reports_unavailable_inputs_and_retries_at_a_complete_snapshot() -> Res
     }
     archive.blob(b"calibration", Id::blob(PUBLIC))?;
     let complete = archive.snapshot_id("plans", [incomplete].into())?;
+    for field in ["loss_unit", "objective"] {
+        let mut wrong = request.clone();
+        wrong[field] = json!("unregistered");
+        let before = fs::read(&path)?;
+        let failed = invoke_stdin(
+            &path,
+            root,
+            &["select", &complete.to_string(), "-"],
+            &serde_json::to_vec(&wrong)?,
+        )?;
+        assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(error["code"], "selection_request_mismatch");
+        assert_eq!(error["field"], field);
+        assert_eq!(fs::read(&path)?, before);
+    }
     let selection = run(
         &path,
         root,
@@ -1242,6 +1272,149 @@ fn select_reports_unavailable_inputs_and_retries_at_a_complete_snapshot() -> Res
         &["show", &result.to_string(), identifier(&selection)],
     )?;
     assert_eq!(shown["fields"]["status"], "selected");
+    Ok(())
+}
+
+#[test]
+fn label_selectors_are_exclusive_at_every_horizon_and_on_training_readback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("labels.sqlite");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive)?;
+    let mut query = case.queries[2].clone();
+    query.budget = 8;
+    let (partial, receipt) = archive.assess_and_deposit(case.s0, &query)?;
+    assert!(!receipt.horizon_complete);
+    let view = archive.snapshot("receipts", [case.published].into())?;
+    for id in [partial, case.receipts[2]] {
+        let before = fs::read(&path)?;
+        let failed = invoke(
+            &path,
+            root,
+            &[
+                "label",
+                &view.id()?.to_string(),
+                &id.to_string(),
+                "synthetic",
+                "--check",
+                "arithmetic replay",
+                "--condition",
+                &case.calibration.to_string(),
+            ],
+        )?;
+        assert!(!failed.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&failed.stderr)?["code"],
+            "invalid_label_selector"
+        );
+        assert_eq!(fs::read(&path)?, before);
+    }
+
+    // Reconstruct a label accepted by the former writer on an incomplete horizon.
+    let check = archive.label(
+        &view,
+        partial,
+        "synthetic",
+        LabelSelector::Check("arithmetic replay"),
+    )?;
+    let labels = archive.snapshot("labels", [view.id()?].into())?;
+    let mut mixed = archive.read(&labels, check, "read")?;
+    assert_eq!(mixed.fields["value"], "unknown");
+    mixed.inputs.push(link("condition", case.calibration));
+    let mixed = archive.document(&mixed, Id::blob(PUBLIC))?;
+    let head = archive.snapshot_id("historical labels", [labels.id()?].into())?;
+    let plan = archive
+        .read(&view, query.arguments[0], "read")?
+        .one("plan")?;
+    for standing in ["historical", "current"] {
+        let request = json!({"feature_cutoff":case.feature_cutoff, "label_head":head,
+            "policy":case.policy, "examples":[{"features":[plan], "label":mixed, "partition":"train"}],
+            "standing":standing, "independent_roles":[], "binary":false});
+        let output = invoke_stdin(&path, root, &["train", "-"], &serde_json::to_vec(&request)?)?;
+        assert!(output.status.success());
+        let training: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            training["rows"][0]["rejection"]["code"],
+            "invalid_label_selector"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn question_distinguishes_external_and_malformed_assessments_from_native_reports() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("question.sqlite");
+    let archive = Archive::open(&path)?;
+    let put =
+        |kind, fields, links| fixture::put(&archive, kind, "field survey", "study", fields, links);
+    let policy = fixture::put(
+        &archive,
+        Kind::Policy,
+        "review",
+        "research-policy",
+        json!({"keys":{}}),
+        vec![],
+    )?;
+    let question = put(
+        Kind::Question,
+        json!({"title":"What does the survey establish?"}),
+        vec![],
+    )?;
+    let claim = put(
+        Kind::Claim,
+        json!({"predicate":"observed"}),
+        vec![link("question", question)],
+    )?;
+    let original = archive.snapshot_id("original", Default::default())?;
+    let q = serde_json::from_value(
+        json!({"target":claim,"arguments":[],"policy":policy,"budget":100}),
+    )?;
+    let (native, _) = archive.assess_and_deposit(original, &q)?;
+    let head = archive.snapshot("receipt", [original].into())?;
+    let mut malformed = archive.read(&head, native, "read")?;
+    let entries = malformed.fields.get_mut("original_transcript").unwrap()["open_tasks"]
+        .as_array_mut()
+        .unwrap();
+    entries.push(entries[0].clone());
+    let invalid = archive.document(&malformed, Id::blob(PUBLIC))?;
+    let external = put(
+        Kind::Assessment,
+        json!({"predicate":"observed","result":"unresolved"}),
+        vec![link("claim", claim)],
+    )?;
+    let head = archive.snapshot_id("reports", [head.id()?].into())?;
+    let view = run(
+        &path,
+        root,
+        &[
+            "question",
+            &question.to_string(),
+            "--head",
+            &head.to_string(),
+        ],
+    )?;
+    assert_eq!(view["coverage_reasons"], json!([]));
+    assert_eq!(view["limited_coverage"], false);
+    for (id, status) in [
+        (external, "external"),
+        (native, "native"),
+        (invalid, "invalid_native"),
+    ] {
+        let record = view["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == json!(id))
+            .unwrap();
+        assert_eq!(record["assessment_status"], status);
+        assert_eq!(
+            record["reported_standing"].as_str(),
+            (id == native).then_some("unresolved")
+        );
+    }
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 //! Snapshot identity, local catalog storage, and scoped manifest reads.
-use super::Archive;
+use super::{Archive, ArchiveError};
 use crate::{
     profile::PUBLIC,
     wire::{Id, Record},
@@ -701,15 +701,11 @@ impl Archive {
         )?;
         let mut rows = query.query([source])?;
         let mut full = None;
-        let ambiguity = if source.is_some() {
-            "continuation requires exactly one full local tip; select --parent explicitly"
-        } else {
-            "continuation requires exactly one full local tip; specify the source or --parent"
-        };
+        let mut competing_append = false;
         while let Some(row) = rows.next()? {
             let id: Id = row.get::<_, String>(0)?.parse()?;
             if let Some(water) = row.get::<_, Option<i64>>(1)? {
-                ensure!(full.is_none(), "{ambiguity}");
+                ensure!(full.is_none(), ArchiveError::AmbiguousTip);
                 full = Some((id, water, row.get::<_, i64>(2)?, row.get::<_, String>(3)?));
             } else {
                 let tip = self.custody_head(id)?;
@@ -719,11 +715,12 @@ impl Archive {
                     || tip.parent.is_some_and(|parent| {
                         tip.origins.len() == 1 && tip.origins.contains(&parent)
                     });
-                ensure!(!append, "{ambiguity}");
+                competing_append |= append;
             }
         }
         drop(rows);
-        let (parent, water, epoch, source) = full.context(ambiguity)?;
+        let (parent, water, epoch, source) = full.ok_or(ArchiveError::NoFullTip)?;
+        ensure!(!competing_append, ArchiveError::AmbiguousTip);
         let head = if (water, epoch) == self.archive_revision()? {
             parent
         } else {

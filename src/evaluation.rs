@@ -36,7 +36,9 @@ pub(crate) use inventory::{EvidenceView, ReadInventory};
 pub(crate) use measurement::MeasurementCoordinates;
 use measurement::Predicate;
 pub use open_tasks::{OpenTaskKey, OpenTasks};
-pub use question::{QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus};
+pub use question::{
+    AssessmentStatus, QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus,
+};
 pub use replay::{AssessmentScope, Reassessment, ReceiptReplay};
 pub(crate) use replay::{native_assessment_query, rebuild_receipt};
 pub(crate) use reviewed_warrant::ReviewDependencies;

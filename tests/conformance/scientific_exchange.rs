@@ -1,4 +1,5 @@
 use super::*;
+use naome_protocol::learning::LabelSelector;
 use naome_protocol::{evaluation::Receipt, investigation::Selection, store::Snapshot};
 
 fn query(claim: Id, argument: Id, policy: Id) -> Result<Query> {
@@ -227,7 +228,7 @@ fn phonetic_pitch_claims_display_and_label_the_checked_direction() -> Result<()>
                 .iter()
                 .any(|edge| edge.role == "claim" && edge.target == claim)
         );
-        let label = peer.label(&assessed, id, "synthetic", None, None)?;
+        let label = peer.label(&assessed, id, "synthetic", LabelSelector::Claim)?;
         let labeled = peer.snapshot("labeled", [assessed.id()?].into())?;
         assert_eq!(
             peer.read(&labeled, label, "read")?.fields["value"],
@@ -278,6 +279,16 @@ fn observing_nights_are_valued_for_the_registered_objective() -> Result<()> {
         if registered.is_none() {
             assert!(db.select(&head, &request).is_err());
             assert!(peer.select(&peer.head(imported)?, &request).is_err());
+            continue;
+        }
+        if registered != Some(requested) {
+            for (archive, snapshot) in [(&db, &head), (&peer, &peer.head(imported)?)] {
+                let error = archive.select(snapshot, &request).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref(),
+                    Some(&naome_protocol::investigation::SelectionRequestMismatch::Objective)
+                );
+            }
             continue;
         }
         let decision = db.select(&head, &request)?;
@@ -385,7 +396,7 @@ fn dance_score_readings_are_bound_to_the_claimed_edition() -> Result<()> {
         let (peer, id, receipt) = assess_on_both(&db, &head, &query(claim, arg, policy)?)?;
         assert_eq!(receipt.result, Some(expected));
         let cut = peer.snapshot("assessed", [head.id()?].into())?;
-        let label = peer.label(&cut, id, "synthetic", None, None)?;
+        let label = peer.label(&cut, id, "synthetic", LabelSelector::Claim)?;
         let labeled = peer.snapshot("labeled", [cut.id()?].into())?;
         let mut value = json!(expected);
         if expected == Supported {

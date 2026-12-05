@@ -1,3 +1,4 @@
+use crate::learning::LabelSelector;
 use crate::{
     evaluation::{OpenTaskKey, Query, Receipt, Standing, Status, WarrantBasis, assess},
     learning::{Example, TrainingRequest},
@@ -209,14 +210,13 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         sign(store, id, SCOPE, "assessor", 4)?;
         receipts.push(id);
         let receipt_head = store.snapshot("East receipts", [s0].into())?;
-        labels.push(store.label(&receipt_head, id, "synthetic", None, None)?);
+        labels.push(store.label(&receipt_head, id, "synthetic", LabelSelector::Claim)?);
         if labels.len() == 1 {
             store.label(
                 &receipt_head,
                 id,
                 "synthetic",
-                Some("arithmetic replay"),
-                None,
+                LabelSelector::Check("arithmetic replay"),
             )?;
         }
     }
@@ -234,8 +234,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         &store.snapshot("control readback", [s0].into())?,
         id,
         "synthetic",
-        None,
-        None,
+        LabelSelector::Claim,
     )?;
     let labeled = store.snapshot("East", [s0].into())?;
     let extraction = store.training_manifest(&TrainingRequest {
@@ -407,7 +406,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
     }
     let scored = b.snapshot("West labels", [s1.id()?].into())?;
     for &id in &new_receipts {
-        b.label(&scored, id, "synthetic", None, None)?;
+        b.label(&scored, id, "synthetic", LabelSelector::Claim)?;
     }
     let m = notice(&b, i.calibration, 10, 2)?;
     let s2 = b.snapshot("reconciled-S2", [s1.id()?].into())?;
@@ -424,10 +423,15 @@ pub fn trial(directory: &Path) -> Result<Value> {
             )?;
             let head = archive.snapshot("conflict receipts", [s2.id()?].into())?;
 
-            archive.label(&head, receipt, "synthetic", None, None)?;
+            archive.label(&head, receipt, "synthetic", LabelSelector::Claim)?;
             for branch in &r.branches {
                 let condition: Id = branch.condition().context("missing calibration notice")?;
-                archive.label(&head, receipt, "synthetic", None, Some(condition))?;
+                archive.label(
+                    &head,
+                    receipt,
+                    "synthetic",
+                    LabelSelector::Condition(condition),
+                )?;
             }
         }
     }

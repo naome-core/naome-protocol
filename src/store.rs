@@ -117,6 +117,8 @@ pub struct Page {
 pub enum ArchiveError {
     UnsupportedArchiveSchema,
     UnknownSnapshot,
+    NoFullTip,
+    AmbiguousTip,
     InvalidRecordCursor,
     StagingLimitExceeded,
 }
@@ -126,6 +128,8 @@ impl std::fmt::Display for ArchiveError {
         formatter.write_str(match self {
             Self::UnsupportedArchiveSchema => "unsupported archive schema",
             Self::InvalidRecordCursor => "scan cursor is outside the snapshot record inventory",
+            Self::NoFullTip => "no full local tip to continue",
+            Self::AmbiguousTip => "multiple local tips compete for continuation; select a source or an explicit parent",
             Self::UnknownSnapshot => "unknown snapshot",
             Self::StagingLimitExceeded => "archive staging limit exceeded",
         })
