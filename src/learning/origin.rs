@@ -14,7 +14,7 @@ fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
     if receipt.fields.contains_key("original_query") {
         let query: crate::evaluation::Query = receipt.field("original_query")?;
         ensure!(
-            query.target == claim && arguments == query.arguments.into_iter().collect(),
+            query.target == claim && arguments == query.arguments.iter().copied().collect(),
             "origin evidence differs from the recorded query"
         );
     }

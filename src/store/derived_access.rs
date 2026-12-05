@@ -67,7 +67,7 @@ impl InventoryReader<'_> {
             .walk_dependencies(sources, 100_000, 48, value_only, |id| {
                 // A head-specific point disclosure cannot confer transferable rights.
                 let acl = self.read_access(id, false)?;
-                if checked.insert(acl) {
+                if !checked.contains(&acl) {
                     budget.charge(self.archive.size(acl)?)?;
                     let (bytes, parent) = self
                         .archive
@@ -78,6 +78,7 @@ impl InventoryReader<'_> {
                         "invalid source access policy"
                     );
                     access.restrict_to(&bytes)?;
+                    checked.insert(acl);
                 }
                 if id.is_record() {
                     budget.charge(self.archive.size(id)?)?;
@@ -125,13 +126,29 @@ impl InventoryReader<'_> {
         budget: &mut ByteBudget,
         verified_head: Option<&Snapshot>,
     ) -> Result<Vec<u8>> {
-        // A receipt's new manifest commits to this inventory and is outside its own horizon.
+        // The newly deposited manifest commits to this inventory and is outside its own horizon.
         let sources = doc
             .inputs
             .iter()
-            .filter(|edge| doc.kind != Kind::Assessment || edge.role != "snapshot")
+            .filter(|edge| {
+                !matches!(doc.kind, Kind::Assessment | Kind::Selection) || edge.role != "snapshot"
+            })
             .map(|edge| edge.target)
             .collect::<Vec<_>>();
+        if doc.kind == Kind::Selection {
+            // Ranking can record an ineligible plan. Issuing that
+            // selection still requires a readable grant covering every cited source.
+            let mut access = Access::derived();
+            let closure =
+                self.collect_source_grants(&sources, &mut access, budget, |_, _| false)?;
+            ensure!(
+                closure.frontier.is_empty(),
+                crate::investigation::SelectionInputsUnavailable {
+                    inputs: closure.frontier.into_keys().collect(),
+                }
+            );
+            return access.bytes();
+        }
         self.derived_access(&sources, budget, verified_head)
     }
 
@@ -142,7 +159,10 @@ impl InventoryReader<'_> {
         verified_head: Option<&Snapshot>,
     ) -> Result<Id> {
         let bytes = self.access_for_derivative(doc, budget, verified_head)?;
-        let (acl, state) = self.archive.store_blob(&bytes, Id::blob(PUBLIC))?;
+        let crate::store::BlobDeposit {
+            id: acl,
+            availability: state,
+        } = self.archive.blob(&bytes, Id::blob(PUBLIC))?;
         ensure!(
             state == ObjectAvailability::Available,
             "derived access descriptor unavailable"
@@ -181,7 +201,7 @@ impl AccessUse<'_> {
             return Ok(());
         };
         let derived = match Kind::decode(record.kind) {
-            Ok(Kind::Assessment | Kind::Label) => true,
+            Ok(Kind::Assessment | Kind::Label | Kind::Selection) => true,
             Ok(Kind::Decision) => crate::adoption::is_trial_result(&Document::decode(&record)?)?,
             Ok(Kind::Occurrence | Kind::Attestation | Kind::Closure)
                 if profile == crate::profile::PROFILE =>

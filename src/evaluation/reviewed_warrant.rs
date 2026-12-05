@@ -6,7 +6,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const METHOD: &str = "reviewed-warrant";
@@ -141,7 +140,6 @@ impl Receipt {
         let mut receipts = BTreeSet::from([receipt]);
         let mut excluded_reviews = BTreeSet::new();
         let mut pending = Vec::new();
-        let selected = json!(condition);
         let mut collect = |transcript: &Receipt, pending: &mut Vec<Id>| {
             for proof in &transcript.argument_evidence {
                 let Some(branches) = transcript.branches.get(proof.branches.clone()) else {
@@ -149,7 +147,7 @@ impl Receipt {
                 };
                 if !branches
                     .iter()
-                    .any(|branch| branch.get("condition") == Some(&selected))
+                    .any(|branch| matches!(branch, super::ReceiptBranch::Review { condition: id, .. } | super::ReceiptBranch::Delegated { condition: id, .. } if *id == condition))
                 {
                     continue;
                 }
@@ -399,8 +397,10 @@ impl EvaluationContext<'_, '_> {
                 criteria.evaluate_case(condition, &case, self, proof, out)
             };
             if let Some(id) = condition {
-                out.branches
-                    .push(json!({"condition": id, "result": result}));
+                out.branches.push(super::ReceiptBranch::Review {
+                    condition: id,
+                    result,
+                });
             }
             outcomes.push(result);
         }

@@ -31,7 +31,9 @@ fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> 
     let mut a = Archive::open(&path)?;
     a.resource("samples", 3)?;
     let key = fixture::fixture_key(17);
-    let trusted = BTreeSet::from([hex::encode(key.verifying_key().to_bytes())]);
+    let trusted = BTreeSet::from([naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]);
     let auth = put(
         &a,
         Kind::Authority,
@@ -179,7 +181,7 @@ fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
     let db = dir.path().join("archive.sqlite");
     let mut archive = Archive::open(&db)?;
     let public = Id::blob(PUBLIC);
-    let retired = archive.blob(b"ret", public)?;
+    let retired = archive.blob(b"ret", public)?.id;
     let original =
         archive.selected_snapshot("original chunk", BTreeSet::new(), [retired].into())?;
     let bundle = archive.export(&original, "read")?;
@@ -212,7 +214,10 @@ fn retry_returns_a_not_executed_readback_after_reopening() -> Result<()> {
     let follow_up = payload_check_request(&a, descriptor, "follow-up")?;
     assert_eq!(request.authority, follow_up.authority);
     let key = fixture::fixture_key(8);
-    let keys = [hex::encode(key.verifying_key().to_bytes())].into();
+    let keys = [naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]
+    .into();
     a.resource("bytes", 16)?;
 
     let before = a.snapshot("fixture", BTreeSet::new())?;
@@ -280,7 +285,10 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
     let descriptor = a.capture(&bytes[..], "text/plain", 3, public)?;
     let req = payload_check_request(&a, descriptor, "capture-1")?;
     let key = fixture::fixture_key(8);
-    let keys = [hex::encode(key.verifying_key().to_bytes())].into();
+    let keys = [naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]
+    .into();
     a.resource("bytes", 8)?;
     let s = a.snapshot("fixture", BTreeSet::new())?;
     let mut output = vec![];
@@ -372,7 +380,10 @@ fn observed_retry_keeps_the_original_closure_after_source_withdrawal() -> Result
     let descriptor = archive.capture(&b"data"[..], "text/plain", 4, Id::blob(PUBLIC))?;
     let request = payload_check_request(&archive, descriptor, "observed")?;
     let key = fixture::fixture_key(8);
-    let keys = [hex::encode(key.verifying_key().to_bytes())].into();
+    let keys = [naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]
+    .into();
     archive.resource("bytes", 8)?;
     let head = archive.snapshot("before", Default::default())?;
     let original = archive.execute_payload_check(&head, &request, &keys, &key, 50)?;
@@ -410,7 +421,7 @@ fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<
     let req = payload_check_request(&archive, descriptor, "external")?;
     let key = fixture::fixture_key(8);
     let public_key = hex::encode(key.verifying_key().to_bytes());
-    let trusted = [public_key.clone()].into();
+    let trusted = [public_key.parse()?].into();
     archive.resource("bytes", 16)?;
     let before = archive.snapshot("reserved", BTreeSet::new())?;
     assert_eq!(
@@ -497,7 +508,7 @@ fn execute_rejects_a_stored_observation_without_a_checked_result() -> Result<()>
     )?;
     fixture::sign(&archive, witness, "session", "readback", 8)?;
     let head = archive.snapshot("older archive", BTreeSet::new())?;
-    archive.reserve(&head, &req, &[public_key.clone()].into(), 50)?;
+    archive.reserve(&head, &req, &[public_key.parse()?].into(), 50)?;
     // This is the persisted state produced by older versions after accepting this witness.
     rusqlite::Connection::open(&path)?.execute(
         "UPDATE attempts SET state='observed', witness=? WHERE id=?",
@@ -538,7 +549,10 @@ fn execution_and_externally_supplied_readbacks_respect_source_rights_during_cli_
     let result = archive.execute_payload_check(
         &before,
         &req,
-        &[hex::encode(key.verifying_key().to_bytes())].into(),
+        &[naome_protocol::profile::PublicKey::from(
+            key.verifying_key(),
+        )]
+        .into(),
         &key,
         50,
     )?;
@@ -671,7 +685,7 @@ fn observation_value_reduces_equivalent_masses_when_raw_losses_overflow() -> Res
 
 #[test]
 fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
-    use naome_protocol::investigation::Selection;
+    use naome_protocol::investigation::{ProposalOutcome, ProposalRejection, Selection};
     let a = Archive::memory()?;
     let q = put(
         &a,
@@ -695,19 +709,59 @@ fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
     let other = plan(1, json!([[1, 1]]))?;
     let costly = plan(3, json!([[1, 0], [0, 1]]))?;
     let s = a.snapshot("selection", BTreeSet::new())?;
-    let selection = a.select(
-        &s,
-        &Selection {
-            question: q,
-            proposals: [chosen, other, costly].into(),
-            ceilings: [("samples".into(), 1)].into(),
-            objective: "decision loss".into(),
-            loss_unit: "points".into(),
-        },
-    )?;
-    let d = a.read(&a.snapshot("result", [s.id()?].into())?, selection, "read")?;
-    assert_eq!(d.one("selected")?, chosen);
-    assert_eq!(d.roles("proposal").count(), 3);
+    let restricted = a.document(&a.read(&s, costly, "read")?, Id::blob(READ_ONLY))?;
+    let options = a.snapshot("available options", [s.id()?].into())?;
+    for (alternative, grant) in [(costly, PUBLIC), (restricted, READ_ONLY)] {
+        let selection = a.select(
+            &options,
+            &Selection {
+                question: q,
+                proposals: [chosen, other, alternative].into(),
+                ceilings: [("samples".into(), 1)].into(),
+                objective: "decision loss".into(),
+                loss_unit: "points".into(),
+            },
+        )?;
+        let result = a.snapshot("result", [options.id()?].into())?;
+        let d = a.read(&result, selection, "read")?;
+        assert_eq!(d.one("selected")?, chosen);
+        let outcomes: Vec<ProposalOutcome> = d.field("proposal_outcomes")?;
+        assert_eq!(outcomes.len(), 3);
+        let mut proposals = [chosen, other, alternative];
+        proposals.sort();
+        assert!(d.roles("proposal").eq(proposals));
+        for (proposal, outcome) in proposals.into_iter().zip(outcomes) {
+            let expected = if proposal == alternative {
+                ProposalOutcome::Ineligible {
+                    reason: ProposalRejection::ResourceCeiling,
+                }
+            } else {
+                ProposalOutcome::Scored {
+                    gain_numerator: if proposal == chosen { 8 } else { -2 },
+                    denominator: 2u128.try_into()?,
+                }
+            };
+            assert_eq!(outcome, expected);
+        }
+        assert_eq!(
+            naome_protocol::wire::Record::decode(&a.resolve(&result, selection, "read")?)?.access,
+            Id::blob(grant)
+        );
+        // Older selections can carry a public envelope even for restricted proposals.
+        let public_envelope = a.document(&d, Id::blob(PUBLIC))?;
+        let exported = a.snapshot("training export", [result.id()?].into())?;
+        let training = a.export(&exported, "train")?;
+        for id in [selection, public_envelope] {
+            assert_eq!(
+                a.resolve_head(exported.id()?, id, "train").is_ok(),
+                grant == PUBLIC
+            );
+            assert_eq!(
+                training.packets.iter().any(|packet| packet.id == id),
+                grant == PUBLIC
+            );
+        }
+    }
     Ok(())
 }
 
@@ -886,13 +940,36 @@ fn survey_gain_uses_the_unit_of_the_registered_losses() -> Result<()> {
             result.fields["status"],
             if selected { "selected" } else { "abstained" }
         );
-        let score = &result.fields["scores_in_proposal_order"][0];
+        let score = &result.fields["proposal_outcomes"][0];
         if plan_unit == "hectare-days" && plan_unit == requested_unit {
+            assert_eq!(score["outcome"], "scored");
             assert_eq!(score["denominator"], "2");
             assert_eq!(score["gain_numerator"], if selected { "8" } else { "-2" });
         } else {
-            assert!(score["open"].is_string() && score.get("gain_numerator").is_none());
+            assert_eq!(
+                score,
+                &json!({"outcome":"ineligible","reason":"loss_unit_mismatch"})
+            );
         }
     }
     Ok(())
+}
+
+#[test]
+fn proposal_scores_require_canonical_integers_and_a_positive_denominator() {
+    use naome_protocol::investigation::ProposalOutcome;
+    for (numerator, denominator) in [
+        ("00", "1"),
+        ("-0", "1"),
+        ("1", "+2"),
+        ("1", "0"),
+        ("1", "-2"),
+    ] {
+        assert!(
+            serde_json::from_value::<ProposalOutcome>(json!({
+                "outcome":"scored", "gain_numerator":numerator, "denominator":denominator
+            }))
+            .is_err()
+        );
+    }
 }

@@ -1,5 +1,5 @@
 //! Keep conditional target values and omissions attached to the warrants that supplied them.
-use super::{ArgumentEvidence, EvaluationContext, Receipt, Standing, WarrantBasis};
+use super::{ArgumentEvidence, EvaluationContext, Receipt, ReceiptBranch, Standing, WarrantBasis};
 use crate::{
     profile::{Document, Kind},
     training_target::{AttestedTarget, EventStatus, TrainingTarget},
@@ -168,9 +168,11 @@ impl Receipt {
                 .context("invalid argument branch range")?;
             let values: Values = branches
                 .iter()
-                .filter_map(|branch| branch.get("training_target"))
-                .map(|value| serde_json::from_value(value.clone()))
-                .collect::<serde_json::Result<_>>()?;
+                .filter_map(|branch| match branch {
+                    ReceiptBranch::Target { training_target } => Some(training_target.clone()),
+                    _ => None,
+                })
+                .collect();
             let declared = (!values.is_empty()
                 || (arg.basis == Some(WarrantBasis::Delegated) && arg.qualitative_only))
                 .then_some(values);
@@ -181,15 +183,19 @@ impl Receipt {
             };
             total.add(ordinary, 1);
             for branch in branches {
-                let Some(id) = branch.get("condition") else {
-                    continue;
+                let (id, case_targets) = match branch {
+                    ReceiptBranch::Review { condition, .. } => (*condition, None),
+                    ReceiptBranch::Delegated {
+                        condition,
+                        training_targets,
+                        ..
+                    } => (*condition, training_targets.as_ref()),
+                    _ => continue,
                 };
-                let id: Id = serde_json::from_value(id.clone())?;
                 if selected.is_some_and(|wanted| wanted != id) {
                     continue;
                 }
                 let warrant = arg.branch_warrant(branch)?;
-                let explicit;
                 let scoped = match warrant {
                     case if !admits_target(Some(case.result)) => &empty,
                     _ if arg.basis == Some(WarrantBasis::Delegated)
@@ -197,13 +203,7 @@ impl Receipt {
                     {
                         &None
                     }
-                    _ => match branch.get("training_targets") {
-                        None => &declared,
-                        Some(value) => {
-                            explicit = serde_json::from_value(value.clone())?;
-                            &explicit
-                        }
-                    },
+                    _ => case_targets.unwrap_or(&declared),
                 };
                 if ordinary != scoped {
                     let change = changes.entry(id).or_default();
@@ -301,7 +301,8 @@ impl EvaluationContext<'_, '_> {
                 out.branches.extend(
                     values
                         .iter()
-                        .map(|target| json!({"training_target":target})),
+                        .cloned()
+                        .map(|training_target| ReceiptBranch::Target { training_target }),
                 );
             } else if transcript.result == Some(Standing::Supported) {
                 out.unknown(
@@ -320,11 +321,12 @@ impl EvaluationContext<'_, '_> {
             && !transcript.argument_evidence.is_empty();
         proof.target_cases_checked = typed && !cases.is_empty();
         for (condition, case) in cases {
-            let mut branch = json!({"condition":condition,"result":case.result,"conditional_result":case.conditional_result});
-            if let Some(values) = targets.cases.remove(&condition) {
-                branch["training_targets"] = serde_json::to_value(values)?;
-            }
-            out.branches.push(branch);
+            out.branches.push(ReceiptBranch::Delegated {
+                condition,
+                conditional_result: case.conditional_result,
+                result: case.result,
+                training_targets: targets.cases.remove(&condition),
+            });
         }
         Ok(())
     }

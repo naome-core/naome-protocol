@@ -28,12 +28,12 @@ fn replica(source: &Archive, s: &Snapshot) -> Result<Replica> {
 fn only_released_readable_members_are_served_and_mirrors_preserve_rights() -> Result<()> {
     let source = Archive::memory()?;
     let dest = Archive::memory()?;
-    let id = source.blob(b"read-only specimen", Id::blob(READ_ONLY))?;
+    let id = source.blob(b"read-only specimen", Id::blob(READ_ONLY))?.id;
     let s = source.snapshot("lab", Default::default())?;
     let head = s.id()?;
     assert!(source.released_member(head, id).is_err());
     source.release(head)?;
-    let outside = source.blob(b"not released", Id::blob(PUBLIC))?;
+    let outside = source.blob(b"not released", Id::blob(PUBLIC))?.id;
     assert!(source.released_member(head, outside).is_err());
     assert_eq!(
         replica(&source, &source.released_manifest(head)?)?.commit(&dest)?,
@@ -52,7 +52,9 @@ fn only_released_readable_members_are_served_and_mirrors_preserve_rights() -> Re
     assert!(replica(&source, &s)?.commit(&dest).is_err());
     assert!(dest.resolve(&s, id, "read").is_err());
 
-    let denied = source.blob(br#"{"purposes":[],"version":1}"#, Id::blob(PUBLIC))?;
+    let denied = source
+        .blob(br#"{"purposes":[],"version":1}"#, Id::blob(PUBLIC))?
+        .id;
     let unrestricted_head = source.snapshot("lab with another descriptor", [head].into())?;
     let mut direct = Replica::new(unrestricted_head.id()?, unrestricted_head.clone())?;
     for packet in source.export(&unrestricted_head, "read")?.packets {
@@ -84,9 +86,9 @@ fn only_released_readable_members_are_served_and_mirrors_preserve_rights() -> Re
 fn selection_rejects_denied_and_unavailable_dependencies() -> Result<()> {
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let private = archive.blob(br#"{"purposes":[],"version":1}"#, public)?;
-    let denied = archive.blob(b"private reading", private)?;
-    let erased = archive.blob(b"erased reading", public)?;
+    let private = archive.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
+    let denied = archive.blob(b"private reading", private)?.id;
+    let erased = archive.blob(b"erased reading", public)?.id;
     archive.withdraw(erased)?;
     for (dependency, reason) in [
         (denied, "use withheld"),
@@ -115,7 +117,7 @@ fn frames_must_match_the_requested_identity_and_inventory_before_commit() -> Res
     let source = Archive::memory()?;
     let dest = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let id = source.blob(b"measurement", public)?;
+    let id = source.blob(b"measurement", public)?.id;
     let s = source.snapshot("lab", Default::default())?;
     let head = s.id()?;
     source.release(head)?;
@@ -189,7 +191,7 @@ fn replica_verifies_an_archived_ed25519_attestation() -> Result<()> {
     // Issued by nao at 790df3b using ed25519-dalek 2.2.0.
     let source = Archive::memory()?;
     let access = Id::blob(PUBLIC);
-    let target = source.blob(b"archived calibration", access)?;
+    let target = source.blob(b"archived calibration", access)?.id;
     let issuer = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
     let signature = concat!(
         "d2d9023ff0168b9b26d9465ef88e869750b0d0e72afddc6c22c55b070cfbfd8e",
@@ -216,7 +218,7 @@ fn replica_verifies_an_archived_ed25519_attestation() -> Result<()> {
         "bench",
         "calibration",
         "research-policy",
-        &[issuer.to_owned()].into(),
+        &[issuer.parse()?].into(),
     )
 }
 
@@ -225,8 +227,8 @@ fn access_conflicts_and_bad_signatures_roll_back_the_whole_release() -> Result<(
     let source = Archive::memory()?;
     let dest = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let id = source.blob(b"prior protected sample", public)?;
-    let new = source.blob(b"another sample", public)?;
+    let id = source.blob(b"prior protected sample", public)?.id;
+    let new = source.blob(b"another sample", public)?.id;
     dest.blob(b"prior protected sample", Id::blob(READ_ONLY))?;
     let s = source.snapshot("first", Default::default())?;
     assert!(replica(&source, &s)?.commit(&dest).is_err());
@@ -387,11 +389,11 @@ fn publication_and_replication_charge_the_same_linked_witnesses() -> Result<()> 
     let link = source.deposit_manifest(&linked)?;
     let mut roots = BTreeSet::from([link]);
     for n in 0..15 {
-        roots.insert(source.blob(&vec![n; MAX_MEMBER_BYTES], public)?);
+        roots.insert(source.blob(&vec![n; MAX_MEMBER_BYTES], public)?.id);
     }
     let select = |size| -> Result<Snapshot> {
         let mut members = roots.clone();
-        members.insert(source.blob(&vec![0xff; size], public)?);
+        members.insert(source.blob(&vec![0xff; size], public)?.id);
         source.selected_snapshot("release", Default::default(), members)
     };
     // All main inventory keys have fixed width and fit in a single leaf.

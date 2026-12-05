@@ -2,8 +2,8 @@ mod profiles;
 
 use super::{EvidenceView, ReadInventory};
 use crate::{
-    profile::{Document, Kind, Link},
-    store::{Archive, Closure, Snapshot},
+    profile::{Document, Kind, Link, PublicKey},
+    store::{Closure, InventoryReader},
     wire::Id,
 };
 use anyhow::Result;
@@ -31,10 +31,7 @@ impl DependencyCorrection {
             && notice.fields.get("action").and_then(|value| value.as_str()) == Some(ACTION)
     }
 
-    pub(crate) fn parse(
-        notice: &Document,
-        horizon: &crate::store::InventoryReader<'_>,
-    ) -> Result<Self> {
+    pub(crate) fn parse(notice: &Document, horizon: &InventoryReader<'_>) -> Result<Self> {
         anyhow::ensure!(Self::is_correction(notice), "expected an input correction");
         let source = notice.one("source-version")?;
         let source_readable = horizon.readable(source).is_ok();
@@ -84,8 +81,7 @@ impl DependencyCorrection {
 
     pub(crate) fn downstream(
         &self,
-        store: &Archive,
-        snapshot: &Snapshot,
+        horizon: &InventoryReader<'_>,
         inventory: &ReadInventory,
         frontier: &mut BTreeSet<Id>,
     ) -> BTreeMap<Id, CorrectionImpact> {
@@ -93,7 +89,7 @@ impl DependencyCorrection {
             if id.is_record() {
                 inventory.documents.contains_key(&id)
             } else {
-                store.readable(snapshot, id).is_ok()
+                horizon.readable(id).is_ok()
             }
         })
     }
@@ -238,7 +234,7 @@ impl DependencyCorrection {
     }
 }
 
-pub(crate) type CorrectionKeys = BTreeMap<String, BTreeMap<Id, BTreeSet<String>>>;
+pub(crate) type CorrectionKeys = BTreeMap<String, BTreeMap<Id, BTreeSet<PublicKey>>>;
 
 pub(crate) fn correction_keys(policy: &Document) -> Result<CorrectionKeys> {
     match policy.fields.get("input_correction_keys") {
@@ -247,19 +243,29 @@ pub(crate) fn correction_keys(policy: &Document) -> Result<CorrectionKeys> {
     }
 }
 
-pub(crate) fn correction_signature(
-    view: &EvidenceView<'_, '_>,
+pub(super) fn correction_signature<'a>(
+    horizon: &InventoryReader<'_>,
     keys: &CorrectionKeys,
     id: Id,
     notice: &Document,
+    mut candidates: impl Iterator<Item = (Id, &'a Document)>,
 ) -> Option<Id> {
-    let versions = keys.get(&notice.scope)?;
-    view.signature(
-        id,
-        &notice.scope,
-        "input-correction",
-        versions.get(&notice.one("source-version").ok()?)?,
-    )
+    let trusted = keys
+        .get(&notice.scope)?
+        .get(&notice.one("source-version").ok()?)?;
+    horizon.resolve(id).ok()?;
+    candidates.find_map(|(signature, document)| {
+        crate::profile::verify_attestation(
+            document,
+            id,
+            &notice.scope,
+            "input-correction",
+            crate::profile::RESEARCH_POLICY,
+            trusted,
+        )
+        .is_ok()
+        .then_some(signature)
+    })
 }
 
 /// Corrections evaluated by a signed assessment on its own evidence and policy.
@@ -486,7 +492,13 @@ pub(crate) fn admitted_corrections(
             if !DependencyCorrection::is_correction(notice) {
                 continue;
             }
-            if let Some(signature) = correction_signature(view, keys, id, notice) {
+            if let Some(signature) = correction_signature(
+                view.horizon,
+                keys,
+                id,
+                notice,
+                view.inventory.attestations(id),
+            ) {
                 admitted.push(AdmittedCorrection {
                     id,
                     signature,

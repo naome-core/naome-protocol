@@ -258,7 +258,7 @@ impl<'a> InventoryReader<'a> {
         match &self.view {
             InventoryView::Materialized(snapshot) => self.archive.deposit_manifest(snapshot),
             InventoryView::Paged(manifest) => {
-                self.archive.blob(&manifest.bytes()?, Id::blob(PUBLIC))
+                Ok(self.archive.blob(&manifest.bytes()?, Id::blob(PUBLIC))?.id)
             }
         }
     }
@@ -570,7 +570,7 @@ impl Archive {
     }
 
     pub fn deposit_manifest(&self, snapshot: &Snapshot) -> Result<Id> {
-        self.blob(&snapshot.manifest.bytes()?, Id::blob(PUBLIC))
+        Ok(self.blob(&snapshot.manifest.bytes()?, Id::blob(PUBLIC))?.id)
     }
 
     pub fn snapshot(&self, source: &str, parents: BTreeSet<Id>) -> Result<Snapshot> {
@@ -1092,8 +1092,8 @@ mod tests {
     fn an_earlier_cut_inherits_withheld_evidence_from_the_review_view() -> Result<()> {
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
-        let sample = archive.blob(b"protected sample", public)?;
-        let method = archive.blob(b"shared method", public)?;
+        let sample = archive.blob(b"protected sample", public)?.id;
+        let method = archive.blob(b"shared method", public)?.id;
         let mut sealed = archive.snapshot("precommitment", Default::default())?;
         let review = archive.seal_members_withheld(
             "review",

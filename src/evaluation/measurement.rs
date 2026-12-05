@@ -8,11 +8,11 @@ use super::{
 };
 use crate::store::{Closure, Snapshot};
 use crate::{
-    profile::{DependencyRole, Document, Kind},
+    profile::{DependencyRole, Document, Kind, PublicKey},
     wire::Id,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,7 +84,7 @@ impl EvaluationContext<'_, '_> {
         withdrawals: &mut WithdrawalChecks,
     ) -> Result<bool> {
         let (receipt, transcript) = signed_receipt;
-        let keys: BTreeMap<String, BTreeSet<String>> = self.policy.field("keys")?;
+        let keys: BTreeMap<String, BTreeSet<PublicKey>> = self.policy.field("keys")?;
         let empty = BTreeSet::new();
         let trusted = keys.get("calibration").unwrap_or(&empty);
         let evidence = self.evidence_view();
@@ -515,17 +515,17 @@ impl EvaluationContext<'_, '_> {
             }
             let score = spec.score(hull);
             let standing = spec.claim(joint);
-            out.branches.push(json!({
-                "notice": notice,
-                "bias": bias,
-                "mode": mode,
-                "event": event,
-                "intervals": intervals,
-                "hull": hull,
-                "joint": joint,
-                "score": score,
-                "physical": standing,
-            }));
+            out.branches.push(super::ReceiptBranch::Measurement {
+                notice,
+                bias,
+                mode: mode.to_owned(),
+                event,
+                intervals,
+                hull,
+                joint,
+                score,
+                physical: standing,
+            });
             out.check(
                 "arithmetic replay",
                 Status::Pass,

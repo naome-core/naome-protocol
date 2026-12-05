@@ -251,16 +251,10 @@ impl ExpectedEvidence {
 
     fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
         let tasks = &receipt.open_tasks;
-        if tasks.iter().any(|task| task.message.trim().is_empty()) {
+        if tasks.values().any(|message| message.trim().is_empty()) {
             return Some("a structured open task has no display message".into());
         }
-        let keys = tasks
-            .iter()
-            .map(|task| task.key.clone())
-            .collect::<BTreeSet<_>>();
-        if keys.len() != tasks.len() {
-            return Some("a structured open task key occurs with conflicting messages".into());
-        }
+        let keys: BTreeSet<_> = tasks.keys().cloned().collect();
         if keys == self.tasks {
             None
         } else {
@@ -338,7 +332,8 @@ impl ExpectedEvidence {
                 if std::mem::replace(&mut claimed[index], true) {
                     return Some("overlapping argument branch ranges".into());
                 }
-                let Some(matched) = remaining.iter().position(|&wanted| wanted == branch) else {
+                let encoded = serde_json::json!(branch);
+                let Some(matched) = remaining.iter().position(|&wanted| wanted == &encoded) else {
                     return Some(format!(
                         "wrong scientific branch for argument {}",
                         entry.argument
@@ -562,7 +557,7 @@ fn verdict(receipt: &Receipt) -> Result<String> {
     let scores: BTreeSet<_> = receipt
         .branches
         .iter()
-        .filter_map(|b| b["score"].as_str())
+        .filter_map(|branch| branch.score().map(|s| s.as_str()))
         .collect();
     if scores.is_empty() {
         Ok("unknown".into())

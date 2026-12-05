@@ -15,6 +15,41 @@ impl Federation {
         Ok(Id::blob(&serde_json::to_vec(self)?))
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "standing", rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    Outside,
+    Review,
+    Open { reason: ReviewOpenReason },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOpenReason {
+    MissingPinnedSource,
+    IncompleteCoverage,
+    WithdrawnMember,
+    TargetOutsideView,
+    BudgetExhausted,
+    UnresolvedDependency,
+    InventoryUnavailable,
+}
+
+impl std::fmt::Display for ReviewOpenReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MissingPinnedSource => "missing pinned source",
+            Self::IncompleteCoverage => "restricted, opaque or incomplete coverage",
+            Self::WithdrawnMember => "withdrawn member in the selected inventory",
+            Self::TargetOutsideView => "target outside the selected view",
+            Self::BudgetExhausted => "review budget exhausted",
+            Self::UnresolvedDependency => "unresolved declared dependency",
+            Self::InventoryUnavailable => "inventory unavailable",
+        })
+    }
+}
+impl std::error::Error for ReviewOpenReason {}
+
 #[derive(Serialize)]
 pub struct Review {
     pub correction_search: bool,
@@ -24,9 +59,9 @@ pub struct Review {
     pub evaluator: &'static str,
     pub target: Id,
     pub budget: usize,
-    pub standing: &'static str,
+    #[serde(flatten)]
+    pub outcome: ReviewOutcome,
     pub dependents: BTreeSet<Id>,
-    pub reason: Option<String>,
     pub io: PageIo,
 }
 
@@ -48,9 +83,10 @@ impl Archive {
         while let Some(row) = rows.next()? {
             checked += 1;
             let id: Id = row.get::<_, String>(0)?.parse()?;
+            ensure!(checked <= budget, ReviewOpenReason::BudgetExhausted);
             ensure!(
-                checked <= budget && tree.get(h.tree, &object(id))?.is_none(),
-                "withdrawal or incomplete custody coverage"
+                tree.get(h.tree, &object(id))?.is_none(),
+                ReviewOpenReason::WithdrawnMember
             );
         }
         Ok(())
@@ -78,19 +114,8 @@ impl Federation {
         corrections: bool,
     ) -> Result<Review> {
         ensure!((1..=100_000).contains(&budget), "invalid review budget");
-        let mut report = Review {
-            correction_search: corrections,
-            notices: BTreeSet::new(),
-            view: self.id()?,
-            heads: self.heads.clone(),
-            evaluator: "rep/declared-dependencies",
-            target,
-            budget,
-            standing: "open",
-            dependents: BTreeSet::new(),
-            reason: None,
-            io: PageIo::default(),
-        };
+        let mut notices = BTreeSet::new();
+        let mut dependents = BTreeSet::new();
         ensure!(stores.len() <= 64, "too many sources");
         let mut ordered = stores.to_vec();
         ordered.sort_by_key(|(_, id)| *id);
@@ -109,49 +134,51 @@ impl Federation {
                 (1..=64).contains(&self.heads.len())
                     && stores.len() == self.heads.len()
                     && stores.iter().map(|(_, id)| *id).collect::<BTreeSet<_>>() == self.heads,
-                "missing pinned source"
+                ReviewOpenReason::MissingPinnedSource
             );
 
             let mut present = false;
             let mut unresolved = BTreeSet::new();
             for &(store, id) in stores {
-                let h = store.custody_head(id)?;
+                let h = store
+                    .custody_head_if_present(id)?
+                    .ok_or(ReviewOpenReason::MissingPinnedSource)?;
                 inventories.push((h, Tree::new(&store.db)));
                 let (h, tree) = inventories.last_mut().unwrap();
                 ensure!(
                     !h.restricted && h.opaque == 0 && h.missing == h.unresolved.len() as u64,
-                    "restricted, opaque or incomplete coverage"
+                    ReviewOpenReason::IncompleteCoverage
                 );
                 unresolved.extend(h.unresolved.iter().copied());
                 store.check_withdrawals(h, tree, budget)?;
                 present |= tree.get(h.tree, &object(target))?.is_some();
             }
-            ensure!(present, "target outside the selected view");
+            ensure!(present, ReviewOpenReason::TargetOutsideView);
             let mut pending = VecDeque::from([target]);
             let mut visited = BTreeSet::from([target]);
             let mut remaining = budget;
             for id in unresolved {
                 let mut found = false;
                 for (h, tree) in &mut inventories {
-                    ensure!(remaining > 0, "cross-lab coverage budget exhausted");
+                    ensure!(remaining > 0, ReviewOpenReason::BudgetExhausted);
                     remaining -= 1;
                     if tree.get(h.tree, &object(id))?.is_some() {
                         found = true;
                         break;
                     }
                 }
-                ensure!(found, "unresolved declared dependency");
+                ensure!(found, ReviewOpenReason::UnresolvedDependency);
             }
             while let Some(parent) = pending.pop_front() {
                 for (h, tree) in &mut inventories {
-                    ensure!(remaining > 0, "dependency review budget exhausted");
+                    ensure!(remaining > 0, ReviewOpenReason::BudgetExhausted);
                     remaining -= 1;
                     let mut ids = Vec::new();
                     if corrections {
                         tree.prefix(h.tree, &format!("c/{parent}/"), remaining + 1, &mut ids)?;
-                        ensure!(ids.len() <= remaining, "correction review budget exhausted");
+                        ensure!(ids.len() <= remaining, ReviewOpenReason::BudgetExhausted);
                         remaining -= ids.len();
-                        report.notices.extend(ids.drain(..));
+                        notices.extend(ids.drain(..));
                     }
                     let direction = if corrections { "f" } else { "r" };
                     tree.prefix(
@@ -160,12 +187,12 @@ impl Federation {
                         remaining + 1,
                         &mut ids,
                     )?;
-                    ensure!(ids.len() <= remaining, "dependency review budget exhausted");
+                    ensure!(ids.len() <= remaining, ReviewOpenReason::BudgetExhausted);
                     remaining -= ids.len();
                     for id in ids {
                         if visited.insert(id) {
                             if !corrections {
-                                report.dependents.insert(id);
+                                dependents.insert(id);
                             }
                             pending.push_back(id);
                         }
@@ -175,27 +202,39 @@ impl Federation {
 
             Ok(())
         })();
+        let mut io = PageIo::default();
         for (_, tree) in inventories {
-            report.io += tree.io;
+            io += tree.io;
         }
-        match result {
-            Ok(()) => {
-                report.standing = if report.dependents.is_empty() && report.notices.is_empty() {
-                    "outside"
-                } else {
-                    "review"
+        let outcome = match result {
+            Ok(()) if dependents.is_empty() && notices.is_empty() => ReviewOutcome::Outside,
+            Ok(()) => ReviewOutcome::Review,
+            Err(error) => {
+                dependents.clear();
+                notices.clear();
+                ReviewOutcome::Open {
+                    reason: error
+                        .downcast_ref()
+                        .copied()
+                        .unwrap_or(ReviewOpenReason::InventoryUnavailable),
                 }
             }
-            Err(e) => {
-                report.reason = Some(e.to_string());
-                report.dependents.clear();
-                report.notices.clear();
-            }
-        }
+        };
         for guard in guards {
             guard.commit()?;
         }
-        Ok(report)
+        Ok(Review {
+            correction_search: corrections,
+            notices,
+            dependents,
+            view: self.id()?,
+            heads: self.heads.clone(),
+            evaluator: "rep/declared-dependencies",
+            target,
+            budget,
+            outcome,
+            io,
+        })
     }
 }
 
@@ -207,10 +246,12 @@ impl Review {
         } else {
             &self.dependents
         };
+        let outcome = serde_json::to_value(self.outcome)?;
         Ok(serde_json::to_vec(&serde_json::json!({
-            "evaluator":self.evaluator,"view":self.view,"heads":self.heads,"target":self.target,
-            "correction_search":self.correction_search,"budget":self.budget,"standing":self.standing,
-            "reason":self.reason,"result_count":matches.len(),"result_digest":Id::blob(&serde_json::to_vec(matches)?)
+            "evaluator": self.evaluator, "view": self.view, "heads": self.heads, "target": self.target,
+            "correction_search": self.correction_search, "budget": self.budget,
+            "standing": outcome["standing"], "reason": outcome.get("reason"),
+            "result_count": matches.len(), "result_digest": Id::blob(&serde_json::to_vec(matches)?)
         }))?)
     }
 }

@@ -44,11 +44,66 @@ pub struct Closure {
     pub visited: BTreeSet<Id>,
     pub frontier: BTreeMap<Id, String>,
 }
+/// An exclusive resume position in a particular snapshot's ordered record inventory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct RecordCursor {
+    pub head: Id,
+    pub record: Id,
+}
+
+impl std::fmt::Display for RecordCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.head, self.record)
+    }
+}
+
+impl std::str::FromStr for RecordCursor {
+    type Err = anyhow::Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let (head, record) = text
+            .split_once('/')
+            .context("expected a HEAD/RECORD scan cursor")?;
+        let cursor = Self {
+            head: head.parse()?,
+            record: record.parse()?,
+        };
+        ensure!(
+            !cursor.head.is_record() && cursor.record.is_record(),
+            "expected a snapshot and record in scan cursor"
+        );
+        Ok(cursor)
+    }
+}
+
+impl TryFrom<String> for RecordCursor {
+    type Error = anyhow::Error;
+    fn try_from(text: String) -> Result<Self> {
+        text.parse()
+    }
+}
+
+impl From<RecordCursor> for String {
+    fn from(cursor: RecordCursor) -> Self {
+        cursor.to_string()
+    }
+}
+
+impl RecordCursor {
+    pub(crate) fn resume(self, head: Id, contains: impl FnOnce(Id) -> Result<bool>) -> Result<Id> {
+        ensure!(
+            self.head == head && self.record.is_record() && contains(self.record)?,
+            ArchiveError::InvalidRecordCursor
+        );
+        Ok(self.record)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Page {
     pub head: Id,
     pub ids: Vec<Id>,
-    pub after: Option<Id>,
+    pub after: Option<RecordCursor>,
     /// Record identifiers inspected on this page, including filtered and unreadable records.
     pub examined: usize,
     pub excluded: usize,
@@ -62,6 +117,7 @@ pub struct Page {
 pub enum ArchiveError {
     UnsupportedArchiveSchema,
     UnknownSnapshot,
+    InvalidRecordCursor,
     StagingLimitExceeded,
 }
 
@@ -69,6 +125,7 @@ impl std::fmt::Display for ArchiveError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::UnsupportedArchiveSchema => "unsupported archive schema",
+            Self::InvalidRecordCursor => "scan cursor is outside the snapshot record inventory",
             Self::UnknownSnapshot => "unknown snapshot",
             Self::StagingLimitExceeded => "archive staging limit exceeded",
         })
@@ -169,15 +226,14 @@ impl Archive {
         Ok(result)
     }
 
-    pub fn blob(&self, bytes: &[u8], access: Id) -> Result<Id> {
-        self.store_blob(bytes, access).map(|(id, _)| id)
-    }
-
     /// Deposit bytes and report whether the archive can supply them under their original access policy.
-    pub fn store_blob(&self, bytes: &[u8], access: Id) -> Result<(Id, ObjectAvailability)> {
+    pub fn blob(&self, bytes: &[u8], access: Id) -> Result<BlobDeposit> {
         check_object_bounds(bytes, access)?;
         let id = Id::blob(bytes);
-        Ok((id, insert(&self.db, id, bytes, access)?))
+        Ok(BlobDeposit {
+            id,
+            availability: insert(&self.db, id, bytes, access)?,
+        })
     }
     pub fn document(&self, d: &Document, access: Id) -> Result<Id> {
         let record = d.encode(access)?;
@@ -484,9 +540,12 @@ impl Archive {
         scope: Option<&str>,
         purpose: &str,
         budget: usize,
-        after: Option<Id>,
+        after: Option<RecordCursor>,
     ) -> Result<Page> {
         let mut page = Page::start(s.id()?, &s.source, budget)?;
+        let after = after
+            .map(|cursor| cursor.resume(page.head, |id| Ok(s.objects.contains(&id))))
+            .transpose()?;
         let finished = s.records_after(after).all(|id| {
             page.examine(
                 id,
@@ -510,12 +569,19 @@ impl Archive {
         scope: Option<&str>,
         purpose: &str,
         budget: usize,
-        after: Option<Id>,
+        after: Option<RecordCursor>,
     ) -> Result<Page> {
         self.with_read_view(|| {
             let manifest = self.active_manifest(head)?;
             let mut page = Page::start(manifest.id()?, &manifest.source, budget)?;
             let mut tree = custody::tree::Tree::new(&self.db);
+            let after = after
+                .map(|cursor| {
+                    cursor.resume(page.head, |id| {
+                        Ok(tree.get(manifest.inventory, &id.to_string())? == Some(id))
+                    })
+                })
+                .transpose()?;
             let finished = manifest.scan_records_after(
                 &mut custody::tree::Tree::new(&self.db),
                 after,
@@ -580,7 +646,10 @@ impl Page {
             return false;
         }
         self.examined += 1;
-        self.after = Some(id);
+        self.after = Some(RecordCursor {
+            head: self.head,
+            record: id,
+        });
         match read() {
             Ok(d)
                 if kind.is_none_or(|k| k == d.kind)
@@ -619,6 +688,12 @@ fn validate(id: Id, b: &[u8], access: Id) -> Result<Option<Record>> {
     }
     Ok(None)
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BlobDeposit {
+    pub id: Id,
+    pub availability: ObjectAvailability,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectAvailability {

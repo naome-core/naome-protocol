@@ -1,8 +1,8 @@
-use super::{AssessmentScope, OpenTask, Receipt, Standing, default_byte_limit};
+use super::{AssessmentScope, OpenTasks, Receipt, Standing, default_byte_limit};
 use crate::{
     executor::ReadbackAttestation,
     payload::CAPTURED_EVIDENCE_SCOPE,
-    profile::{DependencyRole, Document, Kind, Link},
+    profile::{DependencyRole, Document, Kind, Link, PublicKey},
     store::{
         Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader,
         Snapshot,
@@ -44,7 +44,7 @@ pub struct QuestionView {
 
 impl QuestionView {
     /// Apply the recipient's readback signer policy to the signatures verified in this view.
-    pub fn assess_readback_signers(&mut self, trusted: &BTreeSet<String>) {
+    pub fn assess_readback_signers(&mut self, trusted: &BTreeSet<PublicKey>) {
         for signature in self
             .records
             .iter_mut()
@@ -83,10 +83,10 @@ pub struct QuestionRecord {
     pub visible_reassessments: Vec<Id>,
     pub open_checks: BTreeSet<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub open_tasks: Option<BTreeSet<OpenTask>>,
+    pub open_tasks: Option<OpenTasks>,
     /// Tasks attributed to the assessment's reported predecessor.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub carried_open_tasks: Option<BTreeSet<OpenTask>>,
+    pub carried_open_tasks: Option<OpenTasks>,
 }
 
 fn anchors(document: &Document, role: &str) -> bool {
@@ -270,7 +270,10 @@ impl QuestionWalk<'_> {
                         .iter()
                         .any(|edge| edge.target == target && anchors(document, &edge.role))
                     && (document.kind != Kind::Attestation
-                        || self.documents[&target].kind == Kind::Occurrence)
+                        || self
+                            .documents
+                            .get(&target)
+                            .is_some_and(|doc| doc.kind == Kind::Occurrence))
                 {
                     related.push(id);
                 }
@@ -335,6 +338,7 @@ impl QuestionWalk<'_> {
         }
 
         let mut unavailable_inputs = BTreeSet::new();
+        let mut blob_sources = BTreeSet::new();
         // The first pass already inspected incoming links for every anchor.
         let mut evidence: VecDeque<_> = related.iter().map(|&id| (id, false)).collect();
         while let Some((id, inspect_followups)) = evidence.pop_front() {
@@ -344,6 +348,10 @@ impl QuestionWalk<'_> {
                         evidence.push_back((child, true));
                     }
                 }
+            }
+            // Blobs have no document to expand, but notices can cite their exact version.
+            if !id.is_record() {
+                continue;
             }
             let inputs: Vec<_> = self.documents[&id]
                 .inputs
@@ -356,8 +364,14 @@ impl QuestionWalk<'_> {
                     break;
                 }
                 if !target.is_record() {
-                    if self.blob_dependency(target) == ReadStatus::Unavailable {
-                        unavailable_inputs.insert(target);
+                    match self.blob_dependency(target) {
+                        ReadStatus::Readable if blob_sources.insert(target) => {
+                            evidence.push_back((target, true));
+                        }
+                        ReadStatus::Unavailable => {
+                            unavailable_inputs.insert(target);
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -645,7 +659,7 @@ mod tests {
         let public = Id::blob(PUBLIC);
         let policy =
             serde_json::to_vec(&json!({"version": 1, "purposes": ["read", "x".repeat(4096)]}))?;
-        let acl = archive.blob(&policy, public)?;
+        let acl = archive.blob(&policy, public)?.id;
         let question = archive.document(
             &Document::new(Kind::Question, "test question", "test", json!({}), vec![])?,
             acl,

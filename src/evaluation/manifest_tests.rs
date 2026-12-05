@@ -19,7 +19,7 @@ fn freshness_requires_canonical_manifest_bytes() -> Result<()> {
         } else {
             serde_json::to_vec_pretty(west.manifest())?
         };
-        let id = archive.blob(&bytes, Id::blob(PUBLIC))?;
+        let id = archive.blob(&bytes, Id::blob(PUBLIC))?.id;
         let witness = fixture::put(
             &archive,
             Kind::Occurrence,
@@ -76,8 +76,8 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
     let (both_missing, receipt) = archive.assess_and_deposit(empty, &query)?;
     let missing: std::collections::BTreeSet<_> = receipt
         .open_tasks
-        .iter()
-        .filter_map(|task| task.key.authority.as_deref())
+        .keys()
+        .filter_map(|task| task.authority.as_deref())
         .collect();
     assert_eq!(missing, ["West", "East"].into());
     attest_inventory("East", 99)?;
@@ -88,9 +88,9 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
     assert_eq!(
         initial
             .cleared_open_tasks
-            .first()
+            .keys()
+            .next()
             .unwrap()
-            .key
             .authority
             .as_deref(),
         Some("East")
@@ -105,7 +105,7 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
         (&update.new_open_tasks, "East"),
     ] {
         assert_eq!(tasks.len(), 1);
-        let key = serde_json::to_value(&tasks.first().unwrap().key)?;
+        let key = serde_json::to_value(tasks.keys().next().unwrap())?;
         assert_eq!(key["authority"], issuer);
     }
     assert!(archive.replay_local_assessment(previous)?.matches);
@@ -166,11 +166,53 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
     let transcript = assess(&archive, &head, &query)?;
     assert_eq!(transcript.result, Some(Standing::Refuted));
     assert_eq!(
-        transcript.branches[0]["reference_cases"][0]["target_mm"],
+        json!(transcript.branches[0])["reference_cases"][0]["target_mm"],
         expected_mm
     );
-    assert_eq!(transcript.branches[1]["witness"]["target_um"], -125);
+    assert_eq!(json!(transcript.branches[1])["witness"]["target_um"], -125);
     let id = super::deposit_receipt(&archive, &head, &query, &transcript)?;
     assert!(archive.replay_local_assessment(id)?.matches);
+    Ok(())
+}
+
+#[test]
+fn impact_at_a_head_reads_only_the_needed_inventory_pages() -> Result<()> {
+    let archive = Archive::memory()?;
+    archive.db.set_prepared_statement_cache_capacity(128);
+    let public = Id::blob(PUBLIC);
+    for value in 0..2048_u32 {
+        archive.blob(&value.to_le_bytes(), public)?;
+    }
+    let claim = fixture::put(&archive, Kind::Claim, "sample", "review", json!({}), vec![])?;
+    let notice = fixture::put(
+        &archive,
+        Kind::Notice,
+        "sample",
+        "review",
+        json!({"action":"withdraw"}),
+        vec![link("target", claim)],
+    )?;
+    let head = archive
+        .snapshot("impact review", Default::default())?
+        .id()?;
+    // Count calls to the archive's page backing store, including repeated reads.
+    let page_reads = || -> Result<i32> {
+        Ok(archive
+            .db
+            .prepare_cached("SELECT data FROM custody_pages WHERE id=?")?
+            .reset_status(rusqlite::StatementStatus::Run))
+    };
+    page_reads()?;
+    let materialized = archive.impact_with_policy(&archive.head(head)?, notice, 1, None)?;
+    let full_reads = page_reads()?;
+    let paged = archive.impact_head(head, notice, 1, None)?;
+    let bounded_reads = page_reads()?;
+    eprintln!("Impact inventory page reads: {bounded_reads} paged, {full_reads} materialized");
+    assert_eq!(materialized, paged);
+    assert!(paged.unscanned.is_some());
+    assert!(
+        bounded_reads > 0 && bounded_reads < full_reads,
+        "bounded {bounded_reads}, materialized {full_reads}"
+    );
     Ok(())
 }

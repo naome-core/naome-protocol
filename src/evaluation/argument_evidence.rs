@@ -203,11 +203,11 @@ impl ArgumentEvidence {
         self.conditional_result = warrant.conditional_result;
     }
 
-    fn check_unconditional_branches(&self, branches: &[Value]) -> Result<()> {
+    fn check_unconditional_branches(&self, branches: &[super::ReceiptBranch]) -> Result<()> {
         if let Some(side @ (Standing::Supported | Standing::Refuted)) = self.result {
-            for outcome in branches.iter().filter_map(branch_claim_result) {
+            for outcome in branches.iter().filter_map(super::ReceiptBranch::standing) {
                 ensure!(
-                    serde_json::from_value::<Standing>(outcome.clone())? == side,
+                    outcome == side,
                     "recorded argument depends on a branch; reassess before reusing its verdict"
                 );
             }
@@ -215,7 +215,7 @@ impl ArgumentEvidence {
         Ok(())
     }
 
-    pub(super) fn branch_warrant(&self, branch: &Value) -> Result<CaseWarrant> {
+    pub(super) fn branch_warrant(&self, branch: &super::ReceiptBranch) -> Result<CaseWarrant> {
         use Standing::{Refuted, Supported, Unresolved};
         // Diagnostic branches from a failed warrant cannot supply evidence.
         if self.result.unwrap_or(Unresolved) == Unresolved && self.conditional_result.is_none() {
@@ -224,17 +224,15 @@ impl ArgumentEvidence {
                 conditional_result: None,
             });
         }
-        let result = serde_json::from_value(
-            branch_claim_result(branch)
-                .context("missing conditional outcome")?
-                .clone(),
-        )?;
-        let conditional_result = match branch.get("conditional_result") {
-            Some(side) => serde_json::from_value(side.clone())?,
-            None if self.basis == Some(Delegated) => {
+        let result = branch.standing().context("missing conditional outcome")?;
+        let conditional_result = match branch {
+            super::ReceiptBranch::Delegated {
+                conditional_result, ..
+            } => *conditional_result,
+            _ if self.basis == Some(Delegated) => {
                 anyhow::bail!("missing delegated conditional result")
             }
-            None => None,
+            _ => None,
         };
         ensure!(
             conditional_result.is_none()
@@ -285,11 +283,6 @@ impl ArgumentEvidence {
         self.branches.end = receipt.branches.len();
         receipt.argument_evidence.push(self);
     }
-}
-
-/// Measurement branches retain their physical verdict. Review branches carry the general result.
-fn branch_claim_result(branch: &Value) -> Option<&Value> {
-    branch.get("result").or_else(|| branch.get("physical"))
 }
 
 /// A selected case can still depend on another argument's unresolved alternatives.
@@ -400,14 +393,9 @@ impl Receipt {
             }
             let mut seen = BTreeSet::new();
             for branch in branches {
-                let Some(id) = branch
-                    .get("condition")
-                    .or_else(|| branch.get("notice"))
-                    .filter(|v| !v.is_null())
-                else {
+                let Some(id) = branch.condition() else {
                     continue;
                 };
-                let id: Id = serde_json::from_value(id.clone())?;
                 ensure!(seen.insert(id), "ambiguous condition within one argument");
                 let counts = cases.entry(id).or_insert(all);
                 counts.count(ordinary, arg.conditional_result, -1);
@@ -854,5 +842,5 @@ impl EvaluationContext<'_, '_> {
 struct CheckedWarrant {
     standing: Standing,
     conditional: Option<Standing>,
-    measurement_branches: Option<Vec<Value>>,
+    measurement_branches: Option<Vec<super::ReceiptBranch>>,
 }

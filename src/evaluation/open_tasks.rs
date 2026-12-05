@@ -2,7 +2,7 @@
 use super::Receipt;
 use crate::wire::Id;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,34 +53,67 @@ impl OpenTaskKey {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// One display message per task identity, serialized in key order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenTasks(pub(super) BTreeMap<OpenTaskKey, String>);
+
+impl OpenTasks {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::ops::Deref for OpenTasks {
+    type Target = BTreeMap<OpenTaskKey, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OpenTask {
-    pub key: OpenTaskKey,
-    pub message: String,
+struct TaskEntry<K, M> {
+    key: K,
+    message: M,
+}
+
+impl Serialize for OpenTasks {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter().map(|(key, message)| TaskEntry { key, message }))
+    }
+}
+
+impl<'de> Deserialize<'de> for OpenTasks {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        let mut tasks = Self::default();
+        for entry in Vec::<TaskEntry<OpenTaskKey, String>>::deserialize(decoder)? {
+            if tasks.0.insert(entry.key, entry.message).is_some() {
+                return Err(serde::de::Error::custom("duplicate open task key"));
+            }
+        }
+        Ok(tasks)
+    }
 }
 
 impl Receipt {
     /// Distinct display messages for the structured tasks in this receipt.
     pub fn obligations(&self) -> BTreeSet<String> {
-        self.open_tasks
-            .iter()
-            .map(|task| task.message.clone())
-            .collect()
+        self.open_tasks.values().cloned().collect()
     }
 
     pub(super) fn open(&mut self, key: OpenTaskKey, message: &str) {
-        self.open_tasks.insert(OpenTask {
-            key,
-            message: message.to_owned(),
-        });
+        self.open_tasks
+            .0
+            .entry(key)
+            .or_insert_with(|| message.to_owned());
     }
 
-    pub(super) fn finish_argument_tasks(&mut self, argument: Id, mut earlier: BTreeSet<OpenTask>) {
-        for mut task in std::mem::take(&mut self.open_tasks) {
-            task.key.argument = Some(argument);
-            task.key.inputs.remove(&argument);
-            earlier.insert(task);
+    pub(super) fn finish_argument_tasks(&mut self, argument: Id, mut earlier: OpenTasks) {
+        for (mut key, message) in std::mem::take(&mut self.open_tasks.0) {
+            key.argument = Some(argument);
+            key.inputs.remove(&argument);
+            earlier.0.entry(key).or_insert(message);
         }
         self.open_tasks = earlier;
     }

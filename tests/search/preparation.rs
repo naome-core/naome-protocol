@@ -23,7 +23,7 @@ fn preparation_reuses_objects_across_snapshots_and_keeps_queries_read_only() -> 
         options,
         Some(&mut model),
     )?;
-    assert!(!report.index_complete && report.hits.is_empty());
+    assert!(!report.ranking().unwrap().index_complete && report.hits.is_empty());
     assert_eq!(model.embedded_passages, 0);
     let first_state = archive.prepare_search(&first, 100, Some(&mut model))?;
     assert_eq!(first_state.semantic_index_complete, Some(true));
@@ -49,7 +49,9 @@ fn preparation_reuses_objects_across_snapshots_and_keeps_queries_read_only() -> 
         first_id
     );
 
-    let acl = archive.blob(br#"{"purposes":["read"],"version":1}"#, public)?;
+    let acl = archive
+        .blob(br#"{"purposes":["read"],"version":1}"#, public)?
+        .id;
     let protected = claim(&archive, "other", "Vibration", acl)?;
     let full = archive.snapshot("with policy", [second.id()?].into())?;
     archive.prepare_search(&full, 100, Some(&mut model))?;
@@ -63,7 +65,7 @@ fn preparation_reuses_objects_across_snapshots_and_keeps_queries_read_only() -> 
             .collect(),
     )?;
     let result = archive.find(&restricted, "Vibration", options, Some(&mut model))?;
-    assert!(result.limited_coverage);
+    assert!(result.ranking().unwrap().limited_coverage);
     assert!(result.hits.iter().all(|hit| hit.id != protected));
     Ok(())
 }
@@ -85,10 +87,12 @@ fn partial_text_import_resumes_and_withdrawal_purges_dependent_postings() -> Res
     let snapshot = recipient.head(head)?;
     let query = "獨特校準資料";
     let partial = recipient.find(&snapshot, query, SearchOptions::default(), None)?;
-    assert!(partial.index_complete && partial.limited_coverage && partial.hits.is_empty());
+    let ranking = partial.ranking().unwrap();
+    assert!(ranking.index_complete && ranking.limited_coverage && partial.hits.is_empty());
     recipient.import_trusted_bundle(&origin.export(&origin.head(head)?, "read")?)?;
     let complete = recipient.find(&snapshot, query, SearchOptions::default(), None)?;
-    assert!(complete.index_complete && !complete.limited_coverage);
+    let ranking = complete.ranking().unwrap();
+    assert!(ranking.index_complete && !ranking.limited_coverage);
     let hit = &complete.hits[0];
     assert_eq!(hit.id, descriptor);
     let SearchLocation::Payload { start, end } = hit.location else {
@@ -97,7 +101,8 @@ fn partial_text_import_resumes_and_withdrawal_purges_dependent_postings() -> Res
     assert_eq!(hit.snippet.as_deref(), text.get(start..end));
     recipient.withdraw(chunk)?;
     let removed = recipient.find(&snapshot, query, SearchOptions::default(), None)?;
-    assert!(removed.index_complete && removed.limited_coverage && removed.hits.is_empty());
+    let ranking = removed.ranking().unwrap();
+    assert!(ranking.index_complete && ranking.limited_coverage && removed.hits.is_empty());
     let metadata = recipient.find(&snapshot, "text/plain", SearchOptions::default(), None)?;
     assert_eq!(metadata.hits[0].id, descriptor);
     assert!(matches!(
@@ -175,7 +180,7 @@ fn withdrawal_during_embedding_cannot_restore_derived_payload() -> Result<()> {
         options,
         Some(&mut model),
     )?;
-    assert!(report.limited_coverage && report.hits.is_empty());
+    assert!(report.ranking().unwrap().limited_coverage && report.hits.is_empty());
     let db = rusqlite::Connection::open(&path)?;
     for query in [
         "SELECT count(*) FROM rep_search_terms WHERE term='unicoderetrievalsecret'",
@@ -232,7 +237,7 @@ fn withdrawing_a_large_text_chunk_discards_its_prepared_passages() -> Result<()>
     for cut in [&snapshot, &next] {
         assert!(archive.prepare_search(cut, 8, None)?.limited_coverage);
         let report = archive.search_prepared(cut, query, options, None)?;
-        assert!(report.limited_coverage && report.hits.is_empty());
+        assert!(report.ranking().unwrap().limited_coverage && report.hits.is_empty());
     }
     Ok(())
 }

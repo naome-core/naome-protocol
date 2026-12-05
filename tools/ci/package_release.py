@@ -76,6 +76,18 @@ def verify_research_handoff(run):
         raise ValueError("received correction changed historical replay or label derivation")
 
 
+def verify_readme_targets(read_packaged):
+    readme = (ROOT / "README.md").read_bytes()
+    paths = ["README.md", *dict.fromkeys(re.findall(r"\]\((spec/[^)]+)\)", readme.decode("utf-8")))]
+    for path in paths:
+        try:
+            actual = read_packaged(path)
+        except (FileNotFoundError, KeyError) as error:
+            raise ValueError(f"missing release documentation: {path}") from error
+        if actual != (ROOT / path).read_bytes():
+            raise ValueError(f"altered release documentation: {path}")
+
+
 def verify(nao, directory, version):
     environment = os.environ.copy()
     environment.pop("NAO_ARCHIVE", None)
@@ -86,12 +98,7 @@ def verify(nao, directory, version):
     def run(*args):
         return json.loads(invoke(*args, stdout=subprocess.PIPE, check=True).stdout)
 
-    readme = (directory / "README.md").read_text(encoding="utf-8")
-    for link in re.findall(r"\]\((spec/[^)]+)\)", readme):
-        expected = ROOT / link
-        packaged = directory / link
-        if not packaged.is_file() or packaged.read_bytes() != expected.read_bytes():
-            raise ValueError(f"missing or altered README target in release download: {link}")
+    verify_readme_targets(lambda path: (directory / path).read_bytes())
 
     version_line = invoke("--version", stdout=subprocess.PIPE, text=True, check=True).stdout
     help_text = invoke("--help", stdout=subprocess.PIPE, text=True, check=True).stdout
@@ -114,7 +121,7 @@ def verify(nao, directory, version):
 
     reading = "Kalibrierung bei 80 µm\n".encode()
     (directory / "Messung µ.txt").write_bytes(reading)
-    object_id = run("blob", "Messung µ.txt")
+    object_id = run("blob", "Messung µ.txt")["id"]
     head = run("snapshot", "release smoke", "--root", object_id)
     for mode, export_options, import_options, trust in [
         ("paged", [], ["--expected-head", head], "pinned-custody"),
@@ -132,7 +139,7 @@ def verify(nao, directory, version):
         if (directory / resolved).read_bytes() != reading:
             raise ValueError(f"{mode} exchange changed the payload")
 
-    retired = run("blob", "README.md")
+    retired = run("blob", "README.md")["id"]
     transfer_head = run("snapshot", "paged release qualification", "--root", object_id, "--root", retired)
     invoke("withdraw", retired, check=True)
     checkpoint = transfer_paged(run, transfer_head, "transfer", "continued receiver.sqlite", limit=1)
@@ -150,7 +157,7 @@ def verify(nao, directory, version):
     verify_research_handoff(run)
 
     (directory / "stream.txt").write_bytes(b"instrument capture stream")
-    stream = run("blob", "stream.txt")
+    stream = run("blob", "stream.txt")["id"]
     manifest = [{"id": stream, "access": capabilities["public"], "file": "stream.txt"}]
     (directory / "members.json").write_text(json.dumps(manifest), encoding="utf-8")
     origin = ["--db", "origin.sqlite", "custody"]
@@ -194,19 +201,32 @@ def verify(nao, directory, version):
     print(f"Verified {nao.name}: published profiles, archive exchange, custody transfer and review, and key generation")
 
 
+def cargo_target_directory():
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=ROOT
+    )
+    return Path(json.loads(metadata)["target_directory"])
+
+
 def source_package():
     with (ROOT / "Cargo.toml").open("rb") as manifest:
         version = tomllib.load(manifest)["package"]["version"]
     name = f"naome-protocol-{version}"
-    archive = ROOT / "target/package" / f"{name}.crate"
+    archive = cargo_target_directory() / "package" / f"{name}.crate"
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with tarfile.open(archive, "r:gz") as package:
         with package.extractfile(f"{name}/.cargo_vcs_info.json") as info:
             git = json.load(info)["git"]
-    if git.get("sha1") != commit or git.get("dirty"):
-        raise ValueError(f"source package does not match clean checkout {commit}")
+        if git.get("sha1") != commit or git.get("dirty"):
+            raise ValueError(f"source package does not match clean checkout {commit}")
+
+        def read_packaged(path):
+            with package.extractfile(f"{name}/{path}") as member:
+                return member.read()
+
+        verify_readme_targets(read_packaged)
     output = ROOT / "target/source-distribution"
-    output.mkdir(exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(archive, output)
     shutil.copy2(ROOT / "spec/research-evidence-protocol.pdf", output)
     print(f"Staged {archive.name} from {commit}")
@@ -223,10 +243,9 @@ def package(target, model):
     version = metadata["version"]
     name = "nao.exe" if os.name == "nt" else "nao"
     archive_format = "zip" if os.name == "nt" else "gztar"
-    target_directory = ROOT / "target"
-    build_directory = target_directory / os.environ.get("CARGO_BUILD_TARGET", "")
-    output = target_directory / "distribution"
-    output.mkdir(exist_ok=True)
+    build_directory = cargo_target_directory() / os.environ.get("CARGO_BUILD_TARGET", "")
+    output = ROOT / "target/distribution"
+    output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nao-release-") as temporary:
         root = Path(temporary)
         staging = root / "staging"

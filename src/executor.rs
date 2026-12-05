@@ -1,5 +1,5 @@
 use crate::{
-    profile::{Document, Kind, RESEARCH_POLICY, verify_attestation},
+    profile::{Document, Kind, PublicKey, RESEARCH_POLICY, verify_attestation},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -31,7 +31,7 @@ pub enum Dispatch {
 #[derive(Serialize)]
 pub struct ReadbackAttestation {
     pub id: Id,
-    pub signer: String,
+    pub signer: PublicKey,
     pub signature_valid: bool,
     /// None until the recipient supplies its trusted readback keys for this question.
     pub signer_trusted: Option<bool>,
@@ -43,20 +43,21 @@ impl ReadbackAttestation {
         document: &Document,
         target: Id,
         scope: &str,
-        required_keys: Option<&BTreeSet<String>>,
+        required_keys: Option<&BTreeSet<PublicKey>>,
     ) -> Result<Self> {
-        let signer;
+        let signer: PublicKey = document.subject.parse()?;
+        let declared;
         let keys = match required_keys {
             Some(keys) => keys,
             None => {
-                signer = BTreeSet::from([document.subject.clone()]);
-                &signer
+                declared = BTreeSet::from([signer]);
+                &declared
             }
         };
         verify_attestation(document, target, scope, "readback", RESEARCH_POLICY, keys)?;
         Ok(Self {
             id,
-            signer: document.subject.clone(),
+            signer,
             signature_valid: true,
             signer_trusted: required_keys.map(|_| true),
         })
@@ -94,7 +95,7 @@ impl Archive {
         &mut self,
         s: &Snapshot,
         r: &Request,
-        keys: &BTreeSet<String>,
+        keys: &BTreeSet<PublicKey>,
         now: u64,
     ) -> Result<Dispatch> {
         self.reserve_checked(s, r, keys, now, |_| Ok(()))
@@ -103,7 +104,7 @@ impl Archive {
         &mut self,
         s: &Snapshot,
         r: &Request,
-        keys: &BTreeSet<String>,
+        keys: &BTreeSet<PublicKey>,
         now: u64,
         before_dispatch: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<Dispatch> {
@@ -216,7 +217,7 @@ impl Archive {
         attempt: &str,
         occurrence: Id,
         signature: Id,
-        keys: &BTreeSet<String>,
+        keys: &BTreeSet<PublicKey>,
     ) -> Result<ReconciledReadback> {
         let input: Vec<u8> =
             self.db

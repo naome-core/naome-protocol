@@ -1,4 +1,6 @@
 mod argument_evidence;
+mod branch;
+pub use branch::ReceiptBranch;
 pub(crate) mod calibration_identity;
 pub(crate) mod correction;
 pub(crate) mod dependency_correction;
@@ -9,6 +11,9 @@ mod manifest_tests;
 mod measurement;
 pub(crate) mod notice_coverage;
 mod open_tasks;
+mod query;
+pub(crate) use query::QueryInput;
+pub use query::{DuplicateArgument, Query, SelectedArguments};
 mod question;
 mod replay;
 mod reviewed_warrant;
@@ -26,10 +31,11 @@ use dependency_correction::{
     correction_keys,
 };
 pub use impact::Impact;
+pub use inventory::UnscannedRecords;
 pub(crate) use inventory::{EvidenceView, ReadInventory};
 pub(crate) use measurement::MeasurementCoordinates;
 use measurement::Predicate;
-pub use open_tasks::{OpenTask, OpenTaskKey};
+pub use open_tasks::{OpenTaskKey, OpenTasks};
 pub use question::{QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus};
 pub use replay::{AssessmentScope, Reassessment, ReceiptReplay};
 pub(crate) use replay::{native_assessment_query, rebuild_receipt};
@@ -42,7 +48,7 @@ fn check_only(predicate: &str) -> bool {
 }
 
 use crate::{
-    profile::{Document, Kind, RESEARCH_POLICY, link},
+    profile::{Document, Kind, PublicKey, RESEARCH_POLICY, link},
     store::{Archive, InventoryReadBudget, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -61,6 +67,16 @@ pub enum Status {
     Fail,
     Unknown,
     NotApplicable,
+}
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Unknown => "unknown",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,23 +109,6 @@ pub(crate) fn check_receipt_budget(query: &Query) -> Result<()> {
     );
     Ok(())
 }
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct Query {
-    pub target: Id,
-    pub arguments: Vec<Id>,
-    pub policy: Id,
-    pub budget: usize,
-    #[serde(default = "default_byte_limit")]
-    pub byte_limit: usize,
-    #[serde(default)]
-    pub previous_receipts: Vec<Id>,
-    /// Require a notice to apply or establish a signed withdrawal’s inapplicability.
-    #[serde(default)]
-    pub required_notices: Vec<Id>,
-    #[serde(default)]
-    pub current_at: Option<u64>,
-}
 #[derive(PartialEq, Debug, Serialize, Deserialize)]
 pub struct Check {
     pub test: String,
@@ -123,9 +122,9 @@ pub struct Receipt {
     pub checks: Vec<Check>,
     pub result: Option<Standing>,
     pub horizon_complete: bool,
-    pub branches: Vec<Value>,
+    pub branches: Vec<ReceiptBranch>,
     pub argument_evidence: Vec<ArgumentEvidence>,
-    pub open_tasks: BTreeSet<OpenTask>,
+    pub open_tasks: OpenTasks,
     pub dependencies: BTreeSet<Id>,
     pub visible_notices: BTreeSet<Id>,
     pub applicable_notices: BTreeSet<Id>,
@@ -192,7 +191,7 @@ impl<'db> EvaluationContext<'_, 'db> {
         }
     }
     fn signed(&self, id: Id, scope: &str, role: &str) -> Result<Id> {
-        let keys: BTreeMap<String, BTreeSet<String>> = self.policy.field("keys")?;
+        let keys: BTreeMap<String, BTreeSet<PublicKey>> = self.policy.field("keys")?;
         let trusted = keys.get(role).context("no admitted authority for role")?;
         self.evidence_view()
             .signature(id, scope, role, trusted)
@@ -419,7 +418,9 @@ impl<'db> EvaluationContext<'_, 'db> {
                 for source in outcome.roles("variant-source") {
                     proof.cite(outcome_id, source);
                 }
-                out.branches.push(json!({"training_target":target}));
+                out.branches.push(ReceiptBranch::Target {
+                    training_target: target,
+                });
                 Ok(vec![Standing::Supported])
             }
             "certified-hull" => {
@@ -438,12 +439,12 @@ impl<'db> EvaluationContext<'_, 'db> {
                 ensure!(hull[0] <= hull[1], "empty certified hull");
                 let score = Predicate::from_claim(c)?.score(hull);
                 proof.cite(id, p_id);
-                out.branches.push(json!({
-                    "hull": hull,
-                    "score": score,
-                    "mode": p.fields["mode"],
-                    "event": p.fields["event"],
-                }));
+                out.branches.push(ReceiptBranch::CertifiedHull {
+                    hull,
+                    score,
+                    mode: p.field("mode")?,
+                    event: p.field("event")?,
+                });
                 if check_only(&c.field::<String>("predicate")?) {
                     out.check(
                         "certified hull score",
@@ -736,7 +737,7 @@ fn assess_in(
             );
         }
         let mut correction_exclusions: BTreeMap<Id, usize> = BTreeMap::new();
-        for &arg in &q.arguments {
+        for &arg in q.arguments.iter() {
             let earlier_tasks = std::mem::take(&mut out.open_tasks);
             let evidence = horizon.explain(&[arg], "read", q.budget, 48);
             // Preserve the archival provenance used to replay historical receipts.
@@ -999,7 +1000,7 @@ fn deposit_receipt_in(
     horizon: &InventoryReader<'_>,
     q: &Query,
     assessment: &mut Assessment,
-    reassessment: Option<(Id, &BTreeSet<OpenTask>)>,
+    reassessment: Option<(Id, &OpenTasks)>,
 ) -> Result<Id> {
     let snapshot_id = horizon.deposit_manifest()?;
     let document = receipt_document(horizon, snapshot_id, q, &assessment.receipt, reassessment)?;
@@ -1011,7 +1012,7 @@ pub(crate) fn receipt_document(
     snapshot_id: Id,
     q: &Query,
     r: &Receipt,
-    reassessment: Option<(Id, &BTreeSet<OpenTask>)>,
+    reassessment: Option<(Id, &OpenTasks)>,
 ) -> Result<Document> {
     let mut edges = vec![
         link("claim", q.target),

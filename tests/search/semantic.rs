@@ -38,14 +38,16 @@ fn hybrid_search_resumes_vector_index_and_reuses_only_matching_models() -> Resul
     };
     assert!(archive.find(&snapshot, "Vibration", options, None).is_err());
     let first = archive.find(&snapshot, "Vibration", options, Some(&mut model))?;
-    assert!(!first.index_complete && first.semantic_index_complete == Some(false));
+    let ranking = first.ranking().unwrap();
+    assert!(!ranking.index_complete && ranking.semantic_index_complete == Some(false));
     let options = SearchOptions {
         index_budget: 100,
         ..options
     };
     let complete = archive.find(&snapshot, "Vibration", options, Some(&mut model))?;
-    assert!(complete.index_complete && complete.semantic_index_complete == Some(true));
-    assert!(complete.vector_budget_exhausted);
+    let ranking = complete.ranking().unwrap();
+    assert!(ranking.index_complete && ranking.semantic_index_complete == Some(true));
+    assert!(ranking.vector_budget_exhausted);
     let options = SearchOptions {
         vector_budget: 100,
         ..options
@@ -67,7 +69,10 @@ fn hybrid_search_resumes_vector_index_and_reuses_only_matching_models() -> Resul
         embedded_passages: 0,
     };
     let result = archive.find(&snapshot, "Vibration", options, Some(&mut other_model))?;
-    assert_ne!(result.model, warm.model);
+    assert_ne!(
+        result.ranking().unwrap().model,
+        warm.ranking().unwrap().model
+    );
     assert_eq!(other_model.embedded_passages, embedded);
     Ok(())
 }
@@ -133,7 +138,10 @@ fn unified_search_accepts_media_queries_and_returns_resolvable_media_parts() -> 
     };
     let mut model = SyntheticMedia(b"synthetic multimodal test");
     let report = archive.find(&snapshot, "bridge", options, Some(&mut model))?;
-    assert_eq!(report.semantic_index_complete, Some(true));
+    assert_eq!(
+        report.ranking().unwrap().semantic_index_complete,
+        Some(true)
+    );
     let hit = report.hits.iter().find(|hit| hit.id == video).unwrap();
     assert_eq!(hit.media_type.as_deref(), Some("Video/MP4"));
     assert_eq!(
@@ -165,7 +173,9 @@ fn unified_search_accepts_media_queries_and_returns_resolvable_media_parts() -> 
     let chunk = archive.read(&snapshot, video, "read")?.inputs[0].target;
     archive.withdraw(chunk)?;
     let report = archive.find_input(&snapshot, input, options, Some(&mut model))?;
-    assert!(report.limited_coverage && report.hits.iter().all(|hit| hit.id != video));
+    assert!(
+        report.ranking().unwrap().limited_coverage && report.hits.iter().all(|hit| hit.id != video)
+    );
     Ok(())
 }
 
@@ -183,7 +193,7 @@ fn media_search_respects_imported_chunk_access_even_with_a_prepared_cache() -> R
     let local = receiver.snapshot("local media", BTreeSet::new())?;
     let descriptor = receiver.read(&local, video, "read")?;
     let chunk = descriptor.inputs[0].target;
-    assert_eq!(source.blob(bytes, Id::blob(READ_ONLY))?, chunk);
+    assert_eq!(source.blob(bytes, Id::blob(READ_ONLY))?.id, chunk);
     assert_eq!(source.document(&descriptor, public)?, video);
     let remote = source.snapshot_id("remote media", BTreeSet::new())?;
     source.withdraw(chunk)?;
@@ -206,7 +216,7 @@ fn media_search_respects_imported_chunk_access_even_with_a_prepared_cache() -> R
     let warm = receiver.find(&local, "bridge", options, Some(&mut model))?;
     assert_eq!(warm.hits.first().map(|hit| hit.id), Some(video));
     let scoped_report = receiver.find(&scoped, "bridge", options, Some(&mut model))?;
-    assert!(scoped_report.limited_coverage && scoped_report.hits.is_empty());
+    assert!(scoped_report.ranking().unwrap().limited_coverage && scoped_report.hits.is_empty());
 
     // Recreate visibility left by an older prepared search, without preparing it again.
     receiver.clear_search_index(remote)?;
@@ -227,8 +237,9 @@ fn media_search_respects_imported_chunk_access_even_with_a_prepared_cache() -> R
         options,
         Some(&mut model),
     )?;
-    assert!(stale.limited_coverage && stale.hits.is_empty());
-    assert_eq!(stale.vector_products, 0);
+    let ranking = stale.ranking().unwrap();
+    assert!(ranking.limited_coverage && stale.hits.is_empty());
+    assert_eq!(ranking.vector_products, 0);
     let hybrid = SearchOptions {
         mode: SearchMode::Hybrid,
         ..options
@@ -271,7 +282,7 @@ fn verified_import_rechecks_prepared_text_sources_before_ranking_and_embedding()
     let local = receiver.snapshot("local notes", BTreeSet::new())?;
     let descriptor = receiver.read(&local, text, "read")?;
     let chunk = descriptor.inputs[0].target;
-    assert_eq!(source.blob(bytes, Id::blob(READ_ONLY))?, chunk);
+    assert_eq!(source.blob(bytes, Id::blob(READ_ONLY))?.id, chunk);
     assert_eq!(source.document(&descriptor, public)?, text);
     let head = source.snapshot_id("peer notes", BTreeSet::new())?;
     source.withdraw(chunk)?;
@@ -310,7 +321,7 @@ fn verified_import_rechecks_prepared_text_sources_before_ranking_and_embedding()
         )
     };
     let invalidated = stale_query(&mut model)?;
-    assert!(!invalidated.index_complete && invalidated.hits.is_empty());
+    assert!(!invalidated.ranking().unwrap().index_complete && invalidated.hits.is_empty());
 
     // A prepared set shared across heads must still respect the receiving head’s ACLs.
     let db = rusqlite::Connection::open(path)?;
@@ -325,8 +336,9 @@ fn verified_import_rechecks_prepared_text_sources_before_ranking_and_embedding()
     )?;
     assert!(shared > 0);
     let stale = stale_query(&mut model)?;
-    assert!(stale.limited_coverage && stale.hits.is_empty());
-    assert_eq!(stale.vector_products, 0);
+    let ranking = stale.ranking().unwrap();
+    assert!(ranking.limited_coverage && stale.hits.is_empty());
+    assert_eq!(ranking.vector_products, 0);
     let metadata = receiver.search_prepared(
         &scoped,
         SearchInput::Text("text/plain"),
@@ -389,13 +401,14 @@ fn sparse_semantic_search_fills_denied_slots_with_readable_vectors() -> Result<(
             SearchOptions { kind, ..budget },
             Some(&mut model),
         )?;
+        let ranking = report.ranking().unwrap();
         assert_eq!(
             report.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
             [allowed]
         );
-        assert!(report.limited_coverage);
-        assert_eq!(report.vector_products, model.dimensions());
-        assert_eq!(report.vector_rows_loaded, 1);
+        assert!(ranking.limited_coverage);
+        assert_eq!(ranking.vector_products, model.dimensions());
+        assert_eq!(ranking.vector_rows_loaded, 1);
     }
     Ok(())
 }
@@ -444,9 +457,10 @@ fn prepared_sparse_refill_does_not_walk_the_whole_vector_index() -> Result<()> {
         },
         Some(&mut model),
     )?;
-    assert!(report.limited_coverage && report.vector_budget_exhausted);
-    assert_eq!(report.vector_rows_examined, 129);
-    assert_eq!(report.vector_rows_loaded, 0);
+    let ranking = report.ranking().unwrap();
+    assert!(ranking.limited_coverage && ranking.vector_budget_exhausted);
+    assert_eq!(ranking.vector_rows_examined, 129);
+    assert_eq!(ranking.vector_rows_loaded, 0);
     assert!(report.hits.is_empty());
     Ok(())
 }
@@ -608,17 +622,19 @@ fn projected_search_finds_late_candidates_under_an_actual_comparison_budget() ->
     };
     let reference = archive.find(&snapshot, "target", exact, Some(&mut model))?;
     assert_eq!(reference.hits[0].id, wanted);
-    assert!(!reference.vector_budget_exhausted);
+    assert!(!reference.ranking().unwrap().vector_budget_exhausted);
     let bounded = SearchOptions {
         vector_budget: 16,
         ..exact
     };
     let report = archive.find(&snapshot, "target", bounded, Some(&mut model))?;
+    let report_ranking = report.ranking().unwrap();
     assert_eq!(report.hits[0].id, wanted);
     assert!(
-        report.vector_budget_exhausted && report.vector_products <= bounded.vector_budget * 128
+        report_ranking.vector_budget_exhausted
+            && report_ranking.vector_products <= bounded.vector_budget * 128
     );
-    assert!(report.vector_products < reference.vector_products);
+    assert!(report_ranking.vector_products < reference.ranking().unwrap().vector_products);
     assert!(ids.iter().all(|id| *id != wanted));
     Ok(())
 }
@@ -670,12 +686,13 @@ fn limited_semantic_results_survive_different_cache_histories() -> Result<()> {
             ..Default::default()
         };
         let result = archive.find(&snapshot, "query", options, Some(&mut model))?;
+        let ranking = result.ranking().unwrap();
         assert_eq!(
             result.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
             [records[2].0]
         );
-        assert_eq!(result.vector_rows_loaded, 1);
-        assert_eq!(result.vector_rows_examined, result.vector_rows_loaded);
+        assert_eq!(ranking.vector_rows_loaded, 1);
+        assert_eq!(ranking.vector_rows_examined, ranking.vector_rows_loaded);
         // All records are claims. This equivalent filter exercises the ordered scan.
         let filtered = archive.search_prepared(
             &snapshot,
@@ -686,12 +703,13 @@ fn limited_semantic_results_survive_different_cache_histories() -> Result<()> {
             },
             Some(&mut model),
         )?;
+        let filtered_ranking = filtered.ranking().unwrap();
         assert_eq!(
             serde_json::to_value(&result.hits)?,
             serde_json::to_value(&filtered.hits)?
         );
-        assert_eq!(result.vector_products, filtered.vector_products);
-        assert!(filtered.vector_rows_examined > result.vector_rows_examined);
+        assert_eq!(ranking.vector_products, filtered_ranking.vector_products);
+        assert!(filtered_ranking.vector_rows_examined > ranking.vector_rows_examined);
         if let Some(head) = expected {
             assert_eq!(result.head, head);
         }

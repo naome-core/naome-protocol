@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{self, Investigation, put},
-    learning::{Example, TrainingRequest},
+    learning::{Example, RejectionCode, TrainingRequest},
     profile::{Kind, PUBLIC, link},
     store::Archive,
     wire::Id,
@@ -120,8 +120,8 @@ fn a_rival_correction_survives_withdrawal_of_the_other_labs_report() -> Result<(
         [first, second, withdrawal].into()
     );
     assert_eq!(receipt.branches.len(), 1);
-    assert_eq!(receipt.branches[0]["notice"], json!(second));
-    assert_eq!(receipt.branches[0]["joint"], json!([220, 270]));
+    assert_eq!(json!(receipt.branches[0])["notice"], json!(second));
+    assert_eq!(json!(receipt.branches[0])["joint"], json!([220, 270]));
     Ok(())
 }
 
@@ -139,11 +139,11 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
     let target = raw_claim(&archive)?;
     let raw = Query {
         target,
-        arguments: vec![raw_argument(&archive, target, reading, 1)?],
+        arguments: raw_argument(&archive, target, reading, 1)?.into(),
         ..physical.clone()
     };
     let conditional = Query {
-        arguments: vec![put(
+        arguments: put(
             &archive,
             Kind::Argument,
             SUBJECT,
@@ -154,7 +154,8 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
                 link("reading", reading),
                 link("assumption", case.calibration),
             ],
-        )?],
+        )?
+        .into(),
         ..raw.clone()
     };
 
@@ -177,7 +178,10 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
     assert!(arithmetic.horizon_complete && arithmetic.obligations().is_empty());
     assert!(arithmetic.visible_notices.contains(&withdrawal));
     assert!(arithmetic.applicable_notices.is_empty());
-    assert_eq!(arithmetic.branches, [json!({"raw_difference":"260"})]);
+    assert_eq!(
+        json!(arithmetic.branches),
+        json!([{"raw_difference":"260"}])
+    );
     let contingent = assess(&archive, &after, &conditional)?;
     assert_eq!(contingent.result, Some(Standing::Unresolved));
     assert!(contingent.applicable_notices.contains(&withdrawal));
@@ -236,7 +240,8 @@ fn only_arguments_using_the_withdrawn_reading_lose_support() -> Result<()> {
     query.arguments = vec![
         raw_argument(&archive, query.target, readings[0], 1)?,
         raw_argument(&archive, query.target, readings[0], 2)?,
-    ];
+    ]
+    .try_into()?;
     let independent = raw_argument(&archive, query.target, readings[1], 1)?;
     let before = archive.snapshot("both readings", Default::default())?;
     assert_eq!(
@@ -248,10 +253,10 @@ fn only_arguments_using_the_withdrawn_reading_lose_support() -> Result<()> {
     let shared = assess(&archive, &after, &query)?;
     assert_eq!(shared.result, Some(Standing::Unresolved));
     assert!(shared.branches.is_empty());
-    query.arguments.push(independent);
+    query.arguments.push(independent)?;
     let surviving = assess(&archive, &after, &query)?;
     assert_eq!(surviving.result, Some(Standing::Supported));
-    assert_eq!(surviving.branches, [json!({"raw_difference":"250"})]);
+    assert_eq!(json!(surviving.branches), json!([{"raw_difference":"250"}]));
     Ok(())
 }
 
@@ -292,7 +297,7 @@ fn measurement_at(
         }
     }
     Ok(Query {
-        arguments: vec![archive.document(&argument, public)?],
+        arguments: archive.document(&argument, public)?.into(),
         ..query.clone()
     })
 }
@@ -390,7 +395,7 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
     )?;
     fixture::sign(&archive, argument, SCOPE, "data-origin", 7)?;
     let delegated = Query {
-        arguments: vec![argument],
+        arguments: argument.into(),
         ..radial.clone()
     };
     let before = archive.snapshot("delegated radial receipt", [measured.id()?].into())?;
@@ -423,7 +428,7 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
     );
 
     let mixed = Query {
-        arguments: vec![radial.arguments[0], argument],
+        arguments: vec![radial.arguments[0], argument].try_into()?,
         required_notices: vec![notice],
         ..radial.clone()
     };
@@ -474,13 +479,19 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
         binary: true,
     };
     let current = archive.training_manifest(&request)?;
-    assert_eq!(current.included, [radial_label]);
-    assert!(current.withheld[&delegated_label].contains("reassessment"));
+    assert_eq!(current.included().collect::<Vec<_>>(), [radial_label]);
+    assert_eq!(
+        current.rows[1].rejection.as_ref().map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
+    );
 
     request.standing = naome_protocol::learning::LabelStanding::Historical;
     let historical = archive.training_manifest(&request)?;
-    assert_eq!(historical.included, [radial_label, delegated_label]);
-    assert!(historical.withheld.is_empty());
+    assert_eq!(
+        historical.included().collect::<Vec<_>>(),
+        [radial_label, delegated_label]
+    );
+    assert!(historical.rows.iter().all(|row| row.rejection.is_none()));
     assert_eq!(
         deposit_receipt(
             &archive,
@@ -602,7 +613,7 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
         json!({"positions":[0,260],"unit":"um"}),
         vec![],
     )?;
-    query.arguments = vec![raw_argument(&archive, query.target, reading, 1)?];
+    query.arguments = raw_argument(&archive, query.target, reading, 1)?.into();
     let before = archive.snapshot("unqualified reading", Default::default())?;
     assert_eq!(
         assess(&archive, &before, &query)?.result,
@@ -739,7 +750,10 @@ fn scoped_withdrawal_rechecks_label_and_feature_uses_independently() -> Result<(
         binary: true,
     };
     assert_eq!(
-        archive.training_manifest(&request)?.included,
+        archive
+            .training_manifest(&request)?
+            .included()
+            .collect::<Vec<_>>(),
         [radial_label]
     );
     signed_withdrawal(
@@ -751,18 +765,30 @@ fn scoped_withdrawal_rechecks_label_and_feature_uses_independently() -> Result<(
         .snapshot("axial withdrawal", [labeled.id()?].into())?
         .id()?;
     assert_eq!(
-        archive.training_manifest(&request)?.included,
+        archive
+            .training_manifest(&request)?
+            .included()
+            .collect::<Vec<_>>(),
         [radial_label]
     );
 
     request.examples[0].label = axial_label;
-    assert!(archive.training_manifest(&request)?.withheld[&axial_label].contains("reassessment"));
+    assert_eq!(
+        archive.training_manifest(&request)?.rows[0]
+            .rejection
+            .as_ref()
+            .map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
+    );
 
     request.examples[0].label = radial_label;
     request.examples[0].features.push(case.calibration);
-    assert!(
-        archive.training_manifest(&request)?.withheld[&radial_label]
-            .contains("training dependency")
+    assert_eq!(
+        archive.training_manifest(&request)?.rows[0]
+            .rejection
+            .as_ref()
+            .map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
     );
     Ok(())
 }
@@ -802,7 +828,7 @@ fn forwarding_honours_the_recipients_notice_authority_scope_and_target() -> Resu
         vec![link("claim", direct.target), link("receipt", receipt)],
     )?;
     let delegated = Query {
-        arguments: vec![wrapper],
+        arguments: wrapper.into(),
         ..direct.clone()
     };
     let before = db.snapshot("signed assessment", [measured.id()?].into())?;
@@ -861,7 +887,7 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
     let plan = physical.one("plan")?;
     let direct = Query {
         target,
-        arguments: vec![db.document(&physical, Id::blob(PUBLIC))?],
+        arguments: db.document(&physical, Id::blob(PUBLIC))?.into(),
         ..base
     };
 
@@ -897,7 +923,7 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
         )?;
         Ok((
             Query {
-                arguments: vec![argument],
+                arguments: argument.into(),
                 ..direct.clone()
             },
             assessed.result.unwrap(),
@@ -983,7 +1009,7 @@ fn delegated_calibration_observes_recipient_report_withdrawal_policy() -> Result
         &archive,
         &view,
         &Query {
-            arguments: vec![delegated],
+            arguments: delegated.into(),
             ..recipient
         },
     )?;
@@ -1002,8 +1028,10 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
     let case = fixture::seed(&archive)?;
     let mut query = case.queries[2].clone();
     let public = Id::blob(PUBLIC);
-    let source = archive.blob(b"row 1, looked up in wrong units", public)?;
-    let evidence = archive.blob(b"erratum lists correction to row 1", public)?;
+    let source = archive.blob(b"row 1, looked up in wrong units", public)?.id;
+    let evidence = archive
+        .blob(b"erratum lists correction to row 1", public)?
+        .id;
     let coverage = json!({"profile":"table-rows","selector":{"ranges":[[1,2]]}});
     let mut input = link("source-input", source);
     input.qualifier = coverage.to_string();
@@ -1111,7 +1139,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
         )?;
         Ok((
             Query {
-                arguments: vec![argument],
+                arguments: argument.into(),
                 ..query.clone()
             },
             receipt,
@@ -1123,12 +1151,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
     let raw = raw_claim(&sender)?;
     let raw_query = Query {
         target: raw,
-        arguments: vec![raw_argument(
-            &sender,
-            raw,
-            argument.roles("reading").next().unwrap(),
-            1,
-        )?],
+        arguments: raw_argument(&sender, raw, argument.roles("reading").next().unwrap(), 1)?.into(),
         ..direct.clone()
     };
     let raw_head = sender.snapshot_id("recorded gauge change", [horizon].into())?;

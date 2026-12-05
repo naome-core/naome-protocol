@@ -1,6 +1,8 @@
 use crate::{
-    evaluation::{MeasurementCoordinates, Query, default_byte_limit},
-    profile::{Document, Kind, PROFILE, PUBLIC, READ_ONLY, RESEARCH_POLICY, attest, link},
+    evaluation::{Query, default_byte_limit},
+    profile::{
+        Document, Kind, PROFILE, PUBLIC, PublicKey, READ_ONLY, RESEARCH_POLICY, attest, link,
+    },
     store::{Archive, Bundle, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -48,16 +50,21 @@ impl Archive {
             &mut replay.bytes_left,
         )?;
         let original: Query = r.field("original_query")?;
-        let branch = &verified.branches[0];
-        let MeasurementCoordinates { mode, event } =
-            MeasurementCoordinates::parse(branch.get("mode"), branch.get("event"))?;
-        let hull: [i64; 2] = serde_json::from_value(branch["hull"].clone())?;
+        let (mode, event, hull) = match &verified.branches[0] {
+            crate::evaluation::ReceiptBranch::Measurement {
+                mode, event, hull, ..
+            }
+            | crate::evaluation::ReceiptBranch::CertifiedHull {
+                mode, event, hull, ..
+            } => (mode, event, hull),
+            _ => anyhow::bail!("projection requires a measurement hull"),
+        };
         let c = self.read(&horizon, original.target, "read")?;
         let threshold: i64 = c.field("threshold")?;
         let band: [i64; 2] = c.field("band")?;
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
-        let disclosure_access = archive.blob(&grant, public)?;
+        let disclosure_access = archive.blob(&grant, public)?.id;
         let doc = |kind, fields, edges| {
             archive.document(
                 &Document::new(kind, &c.subject, &c.scope, fields, edges)?,
@@ -81,7 +88,7 @@ impl Archive {
             &attest(projection, &c.scope, "projection", RESEARCH_POLICY, key)?,
             disclosure_access,
         )?;
-        let signer = hex::encode(key.verifying_key().to_bytes());
+        let signer = PublicKey::from(key.verifying_key()).to_string();
         let policy = archive.document(
             &Document::new(
                 Kind::Policy,
@@ -116,7 +123,7 @@ impl Archive {
             )?;
             queries.push(Query {
                 target,
-                arguments: vec![arg],
+                arguments: arg.into(),
                 policy,
                 budget: 10000,
                 byte_limit: default_byte_limit(),
@@ -128,7 +135,9 @@ impl Archive {
         let projected = archive.snapshot("certified hull", BTreeSet::new())?;
         let source_head = self.deposit_manifest(s)?;
         let target_head = self.deposit_manifest(&projected)?;
-        let private = self.blob(br#"{"purposes":["custody"],"version":1}"#, public)?;
+        let private = self
+            .blob(br#"{"purposes":["custody"],"version":1}"#, public)?
+            .id;
         let mapping = self.document(
             &Document::new(
                 Kind::Mapping,

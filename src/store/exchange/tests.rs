@@ -67,7 +67,7 @@ fn both_offline_writers_share_the_callers_custody_view() -> Result<()> {
     let reader = Archive::open(&path)?;
     reader.db.pragma_update(None, "journal_mode", "WAL")?;
     let writer = Archive::open(&path)?;
-    let payload = reader.blob(b"research observation", Id::blob(PUBLIC))?;
+    let payload = reader.blob(b"research observation", Id::blob(PUBLIC))?.id;
     let snapshot = reader.snapshot("custody view", Default::default())?;
 
     reader.with_read_view(|| {
@@ -93,7 +93,7 @@ fn both_offline_writers_share_the_callers_custody_view() -> Result<()> {
 fn stream_budget_commits_the_complete_input_or_nothing() -> Result<()> {
     use crate::{profile::PUBLIC, store::Archive, wire::Id};
     let source = Archive::memory()?;
-    let reading = source.blob(b"reading at noon", Id::blob(PUBLIC))?;
+    let reading = source.blob(b"reading at noon", Id::blob(PUBLIC))?.id;
     let snapshot = source.snapshot("wire budget", Default::default())?;
     let mut stream = Vec::new();
     source.export_stream(&snapshot, "read", &mut stream)?;
@@ -134,7 +134,7 @@ fn acknowledged_ranges_resume_after_reopen_and_retry_without_advancing_twice() -
         } else {
             public
         };
-        readings.push(origin.blob(&ordinal.to_be_bytes(), access)?);
+        readings.push(origin.blob(&ordinal.to_be_bytes(), access)?.id);
     }
     let snapshot = origin.snapshot("paged read", Default::default())?;
     let head = snapshot.id()?;
@@ -298,7 +298,7 @@ fn custody_witness_distinguishes_read_only_and_public_evidence() -> Result<()> {
     };
     let archive = Archive::memory()?;
     let read_only = Id::blob(READ_ONLY);
-    let reading = archive.blob(b"permitted for reading", read_only)?;
+    let reading = archive.blob(b"permitted for reading", read_only)?.id;
     let snapshot =
         archive.selected_snapshot("access check", Default::default(), [reading].into())?;
     let descriptor = archive.custody_head(snapshot.id()?)?;
@@ -334,9 +334,12 @@ fn import_preserves_available_history_after_skipping_an_unavailable_witness() ->
     }
     let unavailable = unavailable.expect("a remote manifest sorts before the local manifest");
     let unavailable_id = unavailable.id()?;
-    assert_eq!(origin.blob(&local.manifest().bytes()?, access)?, local_id);
     assert_eq!(
-        origin.blob(&unavailable.manifest().bytes()?, access)?,
+        origin.blob(&local.manifest().bytes()?, access)?.id,
+        local_id
+    );
+    assert_eq!(
+        origin.blob(&unavailable.manifest().bytes()?, access)?.id,
         unavailable_id
     );
     let current = origin.selected_snapshot(
@@ -461,7 +464,7 @@ fn pending_imports_share_bytes_and_respect_intervening_admission_and_withdrawal(
     let mut payloads = std::collections::BTreeMap::new();
     for n in 0..10u8 {
         let bytes = vec![n; 24];
-        payloads.insert(source.blob(&bytes, public)?, bytes);
+        payloads.insert(source.blob(&bytes, public)?.id, bytes);
     }
     let (&payload, bytes) = payloads.first_key_value().unwrap();
     let first = source.snapshot("first transfer", Default::default())?;
@@ -488,7 +491,7 @@ fn pending_imports_share_bytes_and_respect_intervening_admission_and_withdrawal(
     )?;
     assert_eq!(copies, 1);
 
-    assert_eq!(receiver.blob(bytes, public)?, payload);
+    assert_eq!(receiver.blob(bytes, public)?.id, payload);
     assert_eq!(&receiver.resolve_local(payload)?, bytes);
     receiver.withdraw(payload)?;
     for (head, (initial, last)) in heads.into_iter().zip(&pages) {
@@ -551,7 +554,7 @@ fn omitted_blobs_cannot_inherit_a_conflicting_local_acl() -> Result<()> {
     };
     let source = Archive::memory()?;
     let bytes = b"read-only from the publisher, public only in the local archive";
-    let payload = source.blob(bytes, Id::blob(READ_ONLY))?;
+    let payload = source.blob(bytes, Id::blob(READ_ONLY))?.id;
     let historical = source.snapshot("publisher historical snapshot", Default::default())?;
     let historical_id = source.deposit_manifest(&historical)?;
     let cut = source.snapshot("publisher", [historical_id].into())?;
@@ -559,7 +562,7 @@ fn omitted_blobs_cannot_inherit_a_conflicting_local_acl() -> Result<()> {
     source.withdraw(payload)?;
 
     let mut receiver = Archive::memory()?;
-    assert_eq!(receiver.blob(bytes, Id::blob(PUBLIC))?, payload);
+    assert_eq!(receiver.blob(bytes, Id::blob(PUBLIC))?.id, payload);
     let local = receiver.snapshot("local", Default::default())?;
     let page = source.export_exchange_page(head, None, 64)?;
     assert!(receiver.import_pinned_exchange_page(head, &page)?.complete);
@@ -583,7 +586,7 @@ fn point_grant_restores_only_read_access_after_verified_paged_import() -> Result
     let mut payloads = std::collections::BTreeMap::new();
     for n in 0..160 {
         let bytes = format!("supplemental observation {n}").into_bytes();
-        payloads.insert(source.blob(&bytes, Id::blob(PUBLIC))?, bytes);
+        payloads.insert(source.blob(&bytes, Id::blob(PUBLIC))?.id, bytes);
     }
     let head = source.snapshot_id("supplemental point grant", Default::default())?;
     let disclosures: Vec<_> = payloads
@@ -609,7 +612,7 @@ fn point_grant_restores_only_read_access_after_verified_paged_import() -> Result
         })
         .expect("a custody leaf omitted from the paged exchange");
     let bytes = &payloads[&payload];
-    assert_eq!(receiver.blob(bytes, Id::blob(PUBLIC))?, payload);
+    assert_eq!(receiver.blob(bytes, Id::blob(PUBLIC))?.id, payload);
     assert!(receiver.resolve_head(head, payload, "read").is_err());
     let status = receiver.exchange_import_status(head)?;
 
@@ -635,7 +638,7 @@ fn point_only_bytes_do_not_become_independently_admitted_until_a_full_packet_arr
     use crate::{profile::PUBLIC, store::Archive, wire::Id};
     let source = Archive::memory()?;
     let bytes = b"omitted observation with its ACL already authenticated";
-    let id = source.blob(bytes, Id::blob(PUBLIC))?;
+    let id = source.blob(bytes, Id::blob(PUBLIC))?.id;
     let head = source.snapshot_id("complete disclosure", Default::default())?;
     let other = source.snapshot_id("separate disclosure", Default::default())?;
     let admission = source.snapshot_id("independent admission", Default::default())?;
@@ -804,6 +807,8 @@ fn a_completed_page_retry_refreshes_prepared_search_gaps() -> Result<()> {
     assert!(
         receiver
             .search_prepared(&snapshot, query, options, None)?
+            .ranking()
+            .unwrap()
             .index_complete
     );
     Ok(())
@@ -818,7 +823,7 @@ fn conflicting_packet_does_not_advance_either_exchange_mode() -> Result<()> {
     };
     let source = Archive::memory()?;
     let bytes = b"access conflict before the first page";
-    let key = source.blob(bytes, Id::blob(READ_ONLY))?;
+    let key = source.blob(bytes, Id::blob(READ_ONLY))?.id;
     let cut = source.snapshot("source", Default::default())?;
     let head = cut.id()?;
     {

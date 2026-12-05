@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, RESEARCH_POLICY},
-    store::{Archive, Snapshot},
+    store::{Archive, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -26,16 +26,12 @@ impl Archive {
         notice: Id,
         budget: usize,
         policy: Option<Id>,
-        compact: bool,
-    ) -> Result<Value> {
+    ) -> Result<Impact> {
         self.with_read_view(|| {
-            let (impact, tail) =
-                if let Some(report) = self.indexed_input_impact(head, notice, budget, policy)? {
-                    (report, None)
-                } else {
-                    self.scan_impact(&self.head(head)?, notice, budget, policy, compact)?
-                };
-            impact_json(head, impact, tail, compact)
+            if let Some(report) = self.indexed_input_impact(head, notice, budget, policy)? {
+                return Ok(report);
+            }
+            self.scan_impact(&self.inventory_reader(head)?, notice, budget, policy)
         })
     }
 
@@ -59,14 +55,19 @@ impl Archive {
             source,
             budget,
         )?;
-        if route.standing == "open" || !route.dependents.contains(&notice) {
+        if matches!(
+            route.outcome,
+            crate::store::custody::ReviewOutcome::Open { .. }
+        ) || !route.dependents.contains(&notice)
+        {
             return Ok(None);
         }
         let mut docs = BTreeMap::new();
         for id in route.dependents.iter().copied().filter(|id| id.is_record()) {
             docs.insert(id, self.read_head(head, id, "read")?);
         }
-        let correction = DependencyCorrection::parse(&n, &self.inventory_reader(head)?)?;
+        let horizon = self.inventory_reader(head)?;
+        let correction = DependencyCorrection::parse(&n, &horizon)?;
         let authority = if let Some(id) = policy {
             let policy = self.read_head(head, id, "read")?;
             ensure!(
@@ -74,30 +75,20 @@ impl Archive {
                 "unsupported impact policy"
             );
             let keys = correction_keys(&policy)?;
-            keys.get(&n.scope)
-                .and_then(|scopes| scopes.get(&source))
-                .and_then(|trusted| {
-                    docs.iter().find_map(|(&id, d)| {
-                        (d.kind == Kind::Attestation
-                            && crate::profile::verify_attestation(
-                                d,
-                                notice,
-                                &n.scope,
-                                "input-correction",
-                                RESEARCH_POLICY,
-                                trusted,
-                            )
-                            .is_ok())
-                        .then_some(id)
-                    })
-                })
+            correction_signature(
+                &horizon,
+                &keys,
+                notice,
+                &n,
+                docs.iter().map(|(&id, d)| (id, d)),
+            )
         } else {
             None
         };
         let mut frontier = BTreeSet::new();
         let impacts = correction.trace_documents(&docs, &mut frontier, |_| true);
         Ok(Some(input_report(
-            notice, &docs, impacts, frontier, true, authority,
+            head, notice, &docs, impacts, frontier, None, authority,
         )?))
     }
 
@@ -114,57 +105,32 @@ impl Archive {
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Impact> {
-        self.impact_report(s, notice, budget, policy, false)
-            .map(|(impact, _)| impact)
-    }
-
-    /// Report a bounded impact scan without individually listing the unscanned record suffix.
-    pub fn impact_compact(
-        &self,
-        s: &Snapshot,
-        notice: Id,
-        budget: usize,
-        policy: Option<Id>,
-    ) -> Result<Value> {
-        let (impact, unscanned) = self.impact_report(s, notice, budget, policy, true)?;
-        impact_json(s.id()?, impact, unscanned, true)
-    }
-
-    fn impact_report(
-        &self,
-        s: &Snapshot,
-        notice: Id,
-        budget: usize,
-        policy: Option<Id>,
-        compact: bool,
-    ) -> Result<(Impact, Option<UnscannedRecords>)> {
         self.with_read_view(|| {
             if let Some(impact) = self.indexed_input_impact(s.id()?, notice, budget, policy)? {
-                Ok((impact, None))
+                Ok(impact)
             } else {
-                self.scan_impact(s, notice, budget, policy, compact)
+                self.scan_impact(
+                    &InventoryReader::materialized(self, s),
+                    notice,
+                    budget,
+                    policy,
+                )
             }
         })
     }
 
     fn scan_impact(
         &self,
-        s: &Snapshot,
+        horizon: &InventoryReader<'_>,
         notice: Id,
         budget: usize,
         policy: Option<Id>,
-        compact: bool,
-    ) -> Result<(Impact, Option<UnscannedRecords>)> {
-        let n = self.read(s, notice, "read")?;
+    ) -> Result<Impact> {
+        let n = horizon.read(notice)?;
         ensure!(n.kind == Kind::Notice, "expected notice");
         let correction_notice = Notice(&n);
         let input_correction = DependencyCorrection::is_correction(&n)
-            .then(|| {
-                DependencyCorrection::parse(
-                    &n,
-                    &crate::store::InventoryReader::materialized(self, s),
-                )
-            })
+            .then(|| DependencyCorrection::parse(&n, horizon))
             .transpose()?;
         let calibration = input_correction.is_none() && n.roles("calibration").next().is_some();
         let (initial, correction) = if calibration {
@@ -181,10 +147,7 @@ impl Archive {
         };
         let withdrawal =
             !calibration && n.fields.get("action").and_then(Value::as_str) == Some("withdraw");
-        let (inventory, mut frontier, unscanned) = ReadInventory::bounded(self, s, budget);
-        if !compact && let Some(tail) = unscanned {
-            tail.expand(s, &mut frontier);
-        }
+        let (inventory, mut frontier, unscanned) = ReadInventory::bounded(horizon, budget)?;
         let docs = &inventory.documents;
         let mut foreign_uses = BTreeSet::new();
         let mut correction_authority = None;
@@ -192,20 +155,25 @@ impl Archive {
             && unscanned.is_none()
             && (frontier.is_empty() || input_correction.is_some())
         {
-            let policy = self.read(s, policy_id, "read")?;
+            let policy = horizon.read(policy_id)?;
             ensure!(
                 policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
                 "unsupported impact policy"
             );
-            let evidence = EvidenceView {
-                store: self,
-                horizon: &crate::store::InventoryReader::materialized(self, s),
-                inventory: &inventory,
-            };
             if input_correction.is_some() {
-                correction_authority =
-                    correction_signature(&evidence, &correction_keys(&policy)?, notice, &n);
+                correction_authority = correction_signature(
+                    horizon,
+                    &correction_keys(&policy)?,
+                    notice,
+                    &n,
+                    inventory.attestations(notice),
+                );
             } else {
+                let evidence = EvidenceView {
+                    store: self,
+                    horizon,
+                    inventory: &inventory,
+                };
                 let identities = CalibrationIdentities::admit(&evidence, &policy, budget)?;
                 foreign_uses = identities.affected_uses(
                     &evidence,
@@ -218,18 +186,16 @@ impl Archive {
             }
         }
         if let Some(correction) = input_correction {
-            let impacts = correction.downstream(self, s, &inventory, &mut frontier);
-            return Ok((
-                input_report(
-                    notice,
-                    docs,
-                    impacts,
-                    frontier,
-                    unscanned.is_none(),
-                    correction_authority,
-                )?,
+            let impacts = correction.downstream(horizon, &inventory, &mut frontier);
+            return input_report(
+                horizon.id()?,
+                notice,
+                docs,
+                impacts,
+                frontier,
                 unscanned,
-            ));
+                correction_authority,
+            );
         }
         let argument_excluded = |id: Id, argument: &Document| {
             !foreign_uses.contains(&id)
@@ -328,40 +294,26 @@ impl Archive {
                 }
             }
         }
-        Ok((
-            Impact {
-                notice,
-                by_kind: group_impact(docs, affected.difference(&initial).chain(&direct))?,
-                needs_reassessment: BTreeMap::new(),
-                outside_scope: BTreeMap::new(),
-                correction_authority: None,
-                frontier,
-            },
+        Ok(Impact {
+            snapshot: horizon.id()?,
             unscanned,
-        ))
+            notice,
+            by_kind: group_impact(docs, affected.difference(&initial).chain(&direct))?,
+            needs_reassessment: BTreeMap::new(),
+            outside_scope: BTreeMap::new(),
+            correction_authority: None,
+            frontier,
+        })
     }
-}
-
-fn impact_json(
-    head: Id,
-    impact: Impact,
-    tail: Option<UnscannedRecords>,
-    compact: bool,
-) -> Result<Value> {
-    let mut value = serde_json::to_value(impact)?;
-    if compact {
-        value["snapshot"] = serde_json::to_value(head)?;
-        value["unscanned"] = serde_json::to_value(tail)?;
-    }
-    Ok(value)
 }
 
 fn input_report(
+    snapshot: Id,
     notice: Id,
     docs: &BTreeMap<Id, Document>,
     impacts: BTreeMap<Id, CorrectionImpact>,
     frontier: BTreeSet<Id>,
-    scanned: bool,
+    unscanned: Option<UnscannedRecords>,
     correction_authority: Option<Id>,
 ) -> Result<Impact> {
     let matching = |status| {
@@ -370,10 +322,12 @@ fn input_report(
             .filter_map(move |(id, &impact)| (impact == status).then_some(id))
     };
     Ok(Impact {
+        snapshot,
+        unscanned,
         notice,
         by_kind: group_impact(docs, matching(CorrectionImpact::Affected))?,
         needs_reassessment: group_impact(docs, matching(CorrectionImpact::Open))?,
-        outside_scope: if scanned && frontier.is_empty() {
+        outside_scope: if unscanned.is_none() && frontier.is_empty() {
             group_impact(docs, matching(CorrectionImpact::Outside))?
         } else {
             BTreeMap::new()
@@ -404,8 +358,11 @@ fn group_impact<'a>(
     Ok(groups)
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Impact {
+    pub snapshot: Id,
+    /// Unexamined suffix of the snapshot’s record order.
+    pub unscanned: Option<UnscannedRecords>,
     pub notice: Id,
     pub by_kind: BTreeMap<String, BTreeSet<Id>>,
     /// Possible uses whose declared input coverage cannot exclude the change.

@@ -127,7 +127,10 @@ fn archive_retrieval_in_both_language_directions() -> Result<()> {
     let start = Instant::now();
     let warmup = archive.find(&snapshot, &cases[0].same, hybrid, Some(&mut model))?;
     let cold_index = start.elapsed();
-    ensure!(warmup.index_complete && warmup.semantic_index_complete == Some(true));
+    ensure!(
+        warmup.ranking().unwrap().index_complete
+            && warmup.ranking().unwrap().semantic_index_complete == Some(true)
+    );
     let mut results = [
         [Score::default(), Score::default()],
         [Score::default(), Score::default()],
@@ -180,8 +183,11 @@ fn archive_retrieval_in_both_language_directions() -> Result<()> {
                 },
                 Some(&mut model),
             )?;
-            bounded_comparisons += limited.vector_products;
-            ensure!(limited.vector_budget_exhausted && limited.vector_products <= 16 * 768);
+            bounded_comparisons += limited.ranking().unwrap().vector_products;
+            ensure!(
+                limited.ranking().unwrap().vector_budget_exhausted
+                    && limited.ranking().unwrap().vector_products <= 16 * 768
+            );
             bounded_scores[set].add(
                 limited
                     .hits
@@ -212,7 +218,7 @@ fn archive_retrieval_in_both_language_directions() -> Result<()> {
         .count();
     println!(
         "model {:?}; open {model_open:?}; cold index + first query {cold_index:?}",
-        warmup.model
+        warmup.ranking().unwrap().model
     );
     let count = cases.len() as f64;
     for (i, (scores, times)) in results.iter().zip(&mut times).enumerate() {
@@ -386,8 +392,8 @@ fn confusable_measurements(model: &mut EmbeddingGemma) -> Result<()> {
                 },
                 Some(model),
             )?;
-            ensure!(report.vector_budget_exhausted == (budget == 16));
-            ensure!(report.vector_products <= budget * 768);
+            ensure!(report.ranking().unwrap().vector_budget_exhausted == (budget == 16));
+            ensure!(report.ranking().unwrap().vector_products <= budget * 768);
             score.add(
                 report
                     .hits

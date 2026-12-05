@@ -73,7 +73,7 @@ mod tests {
     fn restoring_a_historical_cut_preserves_its_selected_access_context() -> Result<()> {
         let source = Archive::memory()?;
         let evidence = b"historical observation held under a different local grant";
-        let id = source.blob(evidence, Id::blob(READ_ONLY))?;
+        let id = source.blob(evidence, Id::blob(READ_ONLY))?.id;
         let historical = source.snapshot("historical cut", Default::default())?;
         let historical_id = source.deposit_manifest(&historical)?;
         let published = source.snapshot_id("published cut", [historical_id].into())?;

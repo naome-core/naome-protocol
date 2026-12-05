@@ -138,7 +138,7 @@ impl Archive {
                 "chunk manifest limit; use larger chunks"
             );
             let chunk = &buf[..count];
-            let (id, availability) = self.store_blob(chunk, access)?;
+            let crate::store::BlobDeposit { id, availability } = self.blob(chunk, access)?;
             ensure!(
                 availability == ObjectAvailability::Available,
                 "payload contains a locally withdrawn chunk {id}"

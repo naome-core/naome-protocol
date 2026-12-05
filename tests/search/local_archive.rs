@@ -120,7 +120,20 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
     let direct: serde_json::Value = serde_json::from_slice(&direct.stdout)?;
     assert_eq!(direct["hits"][0]["id"], json!(id));
     assert_eq!(direct["hits"][0]["exact_id"], true);
-    assert!(direct.get("index_version").is_none());
+    assert!(direct["hits"][0].get("semantic_rank").is_none());
+    assert_eq!(direct["mode"], "exact_id");
+    assert_eq!(direct.as_object().unwrap().len(), 3); // head, mode and hits
+    let absent = run(&[
+        "find",
+        &Id::blob(b"outside").to_string(),
+        "--mode",
+        "hybrid",
+    ])?;
+    assert!(absent.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&absent.stdout)?,
+        json!({"head": snapshot.id()?, "mode": "exact_id", "hits": []})
+    );
     let old_alias = run(&["search", &snapshot.id()?.to_string()])?;
     assert!(!old_alias.status.success());
     assert!(
@@ -156,7 +169,7 @@ fn invalid_cli_search_preserves_the_index_and_session_validation() -> Result<()>
             SearchOptions::default(),
             None,
         )?;
-        assert!(report.index_complete, "{args:?}");
+        assert!(report.ranking().unwrap().index_complete, "{args:?}");
         assert_eq!(report.hits.first().map(|hit| hit.id), Some(id), "{args:?}");
     }
 
