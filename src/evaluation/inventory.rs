@@ -62,23 +62,42 @@ impl ReadInventory {
     }
 
     pub(super) fn bounded(
-        store: &Archive,
-        snapshot: &Snapshot,
+        horizon: &InventoryReader<'_>,
         budget: usize,
-    ) -> (Self, BTreeSet<Id>, Option<UnscannedRecords>) {
-        let horizon = InventoryReader::materialized(store, snapshot);
-        let mut records = snapshot.records();
+        compact: bool,
+    ) -> Result<(Self, BTreeSet<Id>, Option<UnscannedRecords>)> {
         let mut inventory = Self::default();
         let mut frontier = BTreeSet::new();
+        let mut remaining = budget;
         let mut after = None;
-        for id in records.by_ref().take(budget) {
-            after = Some(id);
-            if !inventory.read(&horizon, id, true) {
-                frontier.insert(id);
+        let mut unscanned = None;
+        loop {
+            let limit = if compact {
+                remaining.saturating_add(1).min(128)
+            } else {
+                128
+            };
+            let page = horizon.records_after(after, limit)?;
+            let finished = page.len() < limit;
+            for id in page {
+                if remaining > 0 {
+                    remaining -= 1;
+                    if !inventory.read(horizon, id, true) {
+                        frontier.insert(id);
+                    }
+                } else {
+                    unscanned.get_or_insert(UnscannedRecords { after, next: id });
+                    if compact {
+                        return Ok((inventory, frontier, unscanned));
+                    }
+                    frontier.insert(id);
+                }
+                after = Some(id);
+            }
+            if finished {
+                return Ok((inventory, frontier, unscanned));
             }
         }
-        let unscanned = records.next().map(|next| UnscannedRecords { after, next });
-        (inventory, frontier, unscanned)
     }
 
     pub(crate) fn notice_search_complete(&self) -> bool {
@@ -269,12 +288,6 @@ fn coverage_report(classified: BTreeMap<Id, Id>, unresolved_records: BTreeSet<Id
     }
 }
 
-impl UnscannedRecords {
-    pub(super) fn expand(self, snapshot: &Snapshot, frontier: &mut BTreeSet<Id>) {
-        frontier.extend(snapshot.records_after(self.after));
-    }
-}
-
 impl Archive {
     /// Include arguments citing the target and candidate defeaters in the declared inventory.
     pub fn argument_graph(
@@ -340,6 +353,7 @@ impl Archive {
         depth: usize,
         mut after: Option<Id>,
     ) -> Result<Value> {
+        ensure!(budget > 0, "positive page budget required");
         if let Some(id) = after {
             ensure!(
                 id.is_record() && inventory.contains(id)?,

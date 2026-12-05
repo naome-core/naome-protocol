@@ -174,3 +174,45 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
     assert!(archive.replay_local_assessment(id)?.matches);
     Ok(())
 }
+
+#[test]
+fn compact_impact_at_a_head_reads_only_the_needed_inventory_pages() -> Result<()> {
+    let archive = Archive::memory()?;
+    archive.db.set_prepared_statement_cache_capacity(128);
+    let public = Id::blob(PUBLIC);
+    for value in 0..2048_u32 {
+        archive.blob(&value.to_le_bytes(), public)?;
+    }
+    let claim = fixture::put(&archive, Kind::Claim, "sample", "review", json!({}), vec![])?;
+    let notice = fixture::put(
+        &archive,
+        Kind::Notice,
+        "sample",
+        "review",
+        json!({"action":"withdraw"}),
+        vec![link("target", claim)],
+    )?;
+    let head = archive
+        .snapshot("impact review", Default::default())?
+        .id()?;
+    // Count calls to the archive's page backing store, including repeated reads.
+    let page_reads = || -> Result<i32> {
+        Ok(archive
+            .db
+            .prepare_cached("SELECT data FROM custody_pages WHERE id=?")?
+            .reset_status(rusqlite::StatementStatus::Run))
+    };
+    page_reads()?;
+    let materialized = archive.impact_compact(&archive.head(head)?, notice, 1, None)?;
+    let full_reads = page_reads()?;
+    let paged = archive.impact_head(head, notice, 1, None, true)?;
+    let bounded_reads = page_reads()?;
+    eprintln!("Impact inventory page reads: {bounded_reads} paged, {full_reads} materialized");
+    assert_eq!(materialized, paged);
+    assert!(!paged["unscanned"].is_null());
+    assert!(
+        bounded_reads > 0 && bounded_reads < full_reads,
+        "bounded {bounded_reads}, materialized {full_reads}"
+    );
+    Ok(())
+}

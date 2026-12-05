@@ -1242,6 +1242,14 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
         assert!(finished);
         assert_eq!(seen, usize::from(purpose == "train"));
     }
+    let zero = invoke(&path, root, &["explain", &head, &target, "--budget", "0"])?;
+    assert!(!zero.status.success());
+    assert!(String::from_utf8_lossy(&zero.stderr).contains("positive page budget"));
+    assert!(
+        archive
+            .argument_graph(&snapshot, claim, "read", 0, 32)
+            .is_err()
+    );
     let invalid = invoke(
         &path,
         root,

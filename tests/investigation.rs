@@ -695,19 +695,42 @@ fn planner_keeps_infeasible_and_uninformative_alternatives() -> Result<()> {
     let other = plan(1, json!([[1, 1]]))?;
     let costly = plan(3, json!([[1, 0], [0, 1]]))?;
     let s = a.snapshot("selection", BTreeSet::new())?;
-    let selection = a.select(
-        &s,
-        &Selection {
-            question: q,
-            proposals: [chosen, other, costly].into(),
-            ceilings: [("samples".into(), 1)].into(),
-            objective: "decision loss".into(),
-            loss_unit: "points".into(),
-        },
-    )?;
-    let d = a.read(&a.snapshot("result", [s.id()?].into())?, selection, "read")?;
-    assert_eq!(d.one("selected")?, chosen);
-    assert_eq!(d.roles("proposal").count(), 3);
+    let restricted = a.document(&a.read(&s, costly, "read")?, Id::blob(READ_ONLY))?;
+    let options = a.snapshot("available options", [s.id()?].into())?;
+    for (alternative, grant) in [(costly, PUBLIC), (restricted, READ_ONLY)] {
+        let selection = a.select(
+            &options,
+            &Selection {
+                question: q,
+                proposals: [chosen, other, alternative].into(),
+                ceilings: [("samples".into(), 1)].into(),
+                objective: "decision loss".into(),
+                loss_unit: "points".into(),
+            },
+        )?;
+        let result = a.snapshot("result", [options.id()?].into())?;
+        let d = a.read(&result, selection, "read")?;
+        assert_eq!(d.one("selected")?, chosen);
+        assert_eq!(d.roles("proposal").count(), 3);
+        assert_eq!(
+            naome_protocol::wire::Record::decode(&a.resolve(&result, selection, "read")?)?.access,
+            Id::blob(grant)
+        );
+        // Older selections can carry a public envelope even for restricted proposals.
+        let public_envelope = a.document(&d, Id::blob(PUBLIC))?;
+        let exported = a.snapshot("training export", [result.id()?].into())?;
+        let training = a.export(&exported, "train")?;
+        for id in [selection, public_envelope] {
+            assert_eq!(
+                a.resolve_head(exported.id()?, id, "train").is_ok(),
+                grant == PUBLIC
+            );
+            assert_eq!(
+                training.packets.iter().any(|packet| packet.id == id),
+                grant == PUBLIC
+            );
+        }
+    }
     Ok(())
 }
 

@@ -590,6 +590,27 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         Some("duplicate training example")
     );
 
+    req.examples.push(Example {
+        label: i.labels[2],
+        features: vec![],
+        partition: "train".into(),
+    });
+    let review = a.review_releases(&req)?;
+    let issued = a.snapshot("review audit", [review.review_horizon].into())?;
+    let audit = a.read(&issued, review.review_receipt, "read")?;
+    let rows = &audit.fields["rows"];
+    assert_eq!(*rows, serde_json::to_value(&review.extraction.rows)?);
+    assert_eq!(rows[0], json!({"label":i.labels[2]}));
+    assert_eq!(rows[1]["rejection"], "duplicate training example");
+    assert_eq!(rows[2]["rejection"], "empty features or partition");
+    let rejected: Vec<_> = audit
+        .inputs
+        .iter()
+        .filter(|e| e.role == "withheld-label")
+        .map(|edge| (edge.target, edge.qualifier.as_str()))
+        .collect();
+    assert_eq!(rejected, [(i.labels[2], "1"), (i.labels[2], "2")]);
+
     let mut incorrect = a.read(&original, i.labels[2], "read")?;
     incorrect.fields.insert("origin".into(), json!("observed"));
     let incorrect_id = a.document(&incorrect, Id::blob(PUBLIC))?;

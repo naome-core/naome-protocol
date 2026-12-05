@@ -330,6 +330,11 @@ pub struct Selection {
 impl Archive {
     /// Rank observational plans for one decision problem. Execution independently rechecks authority.
     pub fn select(&self, s: &Snapshot, request: &Selection) -> Result<Id> {
+        let tx = self
+            .db
+            .is_autocommit()
+            .then(|| Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate))
+            .transpose()?;
         let question = self.read(s, request.question, "read")?;
         ensure!(
             question.kind == Kind::Question && !request.proposals.is_empty(),
@@ -409,7 +414,7 @@ impl Archive {
         }
         let head = self.deposit_manifest(s)?;
         links.push(link("snapshot", head));
-        self.document(
+        let id = InventoryReader::materialized(self, s).deposit_derived(
             &Document::new(
                 Kind::Selection,
                 &question.subject,
@@ -425,7 +430,12 @@ impl Archive {
                 }),
                 links,
             )?,
-            Id::blob(PUBLIC),
-        )
+            &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
+            None,
+        )?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(id)
     }
 }

@@ -116,7 +116,7 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
         ],
     )?;
     sign(&archive, notice, SCOPE, "notice", ISSUER)?;
-    sign(&archive, notice, SCOPE, "input-correction", ISSUER)?;
+    let signature = sign(&archive, notice, SCOPE, "input-correction", ISSUER)?;
     for (input_keys, expected) in [
         (None, Standing::Supported),
         (Some(json!({})), Standing::Supported),
@@ -139,6 +139,14 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
         )?;
         let head = archive.snapshot("recipient input correction policy", Default::default())?;
         let receipt = assess(&archive, &head, &query)?;
+        let mut peer = Archive::memory()?;
+        peer.import_trusted_bundle(&archive.export(&head, "read")?)?;
+        let expected_authority = (expected == Standing::Unresolved).then_some(signature);
+        for db in [&archive, &peer] {
+            let impact =
+                db.impact_head(head.id()?, notice, query.budget, Some(query.policy), true)?;
+            assert_eq!(impact["correction_authority"], json!(expected_authority));
+        }
         assert!(receipt.horizon_complete && receipt.visible_notices.contains(&notice));
         assert_eq!(receipt.result, Some(expected));
         assert_eq!(
@@ -605,6 +613,16 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     assert!(offline.custody_head(s.id()?).is_err());
     let expected = offline.impact(&s, notice, 1000)?;
     assert!(expected.by_kind["occurrence"].contains(&read));
+    for budget in [0, 1, 16, 1000] {
+        assert_eq!(
+            offline.impact_head(s.id()?, notice, budget, None, true)?,
+            offline.impact_compact(&s, notice, budget, None)?
+        );
+        assert_eq!(
+            offline.impact_head(s.id()?, notice, budget, None, false)?,
+            serde_json::to_value(offline.impact(&s, notice, budget)?)?
+        );
+    }
     let routed = a.impact_head(s.id()?, notice, 16, None, false)?;
     assert_eq!(routed, serde_json::to_value(&expected)?);
     assert_eq!(routed, serde_json::to_value(a.impact(&s, notice, 16)?)?);

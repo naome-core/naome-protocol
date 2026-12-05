@@ -125,11 +125,13 @@ impl InventoryReader<'_> {
         budget: &mut ByteBudget,
         verified_head: Option<&Snapshot>,
     ) -> Result<Vec<u8>> {
-        // A receipt's new manifest commits to this inventory and is outside its own horizon.
+        // The newly deposited manifest commits to this inventory and is outside its own horizon.
         let sources = doc
             .inputs
             .iter()
-            .filter(|edge| doc.kind != Kind::Assessment || edge.role != "snapshot")
+            .filter(|edge| {
+                !matches!(doc.kind, Kind::Assessment | Kind::Selection) || edge.role != "snapshot"
+            })
             .map(|edge| edge.target)
             .collect::<Vec<_>>();
         self.derived_access(&sources, budget, verified_head)
@@ -181,7 +183,7 @@ impl AccessUse<'_> {
             return Ok(());
         };
         let derived = match Kind::decode(record.kind) {
-            Ok(Kind::Assessment | Kind::Label) => true,
+            Ok(Kind::Assessment | Kind::Label | Kind::Selection) => true,
             Ok(Kind::Decision) => crate::adoption::is_trial_result(&Document::decode(&record)?)?,
             Ok(Kind::Occurrence | Kind::Attestation | Kind::Closure)
                 if profile == crate::profile::PROFILE =>

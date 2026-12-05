@@ -499,16 +499,18 @@ impl Archive {
             crate::profile::link("extraction", extraction.manifest),
             crate::profile::link("label-horizon", horizon),
         ];
-        for (&label, reason) in &extraction.withheld {
-            let mut edge = crate::profile::link("withheld-label", label);
-            edge.qualifier = reason.clone();
-            links.push(edge);
+        for (index, row) in extraction.rows.iter().enumerate() {
+            if row.rejection.is_some() {
+                let mut edge = crate::profile::link("withheld-label", row.label);
+                edge.qualifier = index.to_string();
+                links.push(edge);
+            }
         }
         let audit = Document::new(
             Kind::Manifest,
             "local training review",
             "replica-review",
-            serde_json::json!({"request":request}),
+            serde_json::json!({"request":request, "rows":extraction.rows}),
             links,
         )?;
         let review_receipt = self.document(&audit, Id::blob(crate::profile::PUBLIC))?;

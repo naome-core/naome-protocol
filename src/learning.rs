@@ -569,49 +569,42 @@ impl Archive {
             }
             validated.push(row);
         }
-        let mut included = vec![];
-        let mut withheld = BTreeMap::new();
         let mut rows = Vec::with_capacity(request.examples.len());
-        let mut links = vec![link("policy", request.policy)];
         let mut release_signatures = BTreeSet::new();
         let mut exact_rows = BTreeSet::new();
         for (ex, row) in request.examples.iter().zip(validated) {
-            let row = row.and_then(|example| {
+            let eligible = row.and_then(|example| {
                 ensure!(
                     example.groups.is_disjoint(&conflicts),
                     "shared ancestor crosses declared partitions"
                 );
                 let row_key = (ex.label, &ex.features);
                 ensure!(exact_rows.insert(row_key), "duplicate training example");
-                Ok(example)
+                release_signatures.extend(example.release_attestations);
+                Ok(())
             });
-            let rejection = match row {
-                Ok(ValidatedExample {
-                    release_attestations: witnesses,
-                    ..
-                }) => {
-                    release_signatures.extend(witnesses);
-                    included.push(ex.label);
-                    let mut l = link("label", ex.label);
-                    l.qualifier = format!("{}:{}", included.len(), ex.partition);
-                    links.push(l);
-                    for (i, &id) in ex.features.iter().enumerate() {
-                        let mut l = link("feature", id);
-                        l.qualifier = format!("{}:{i}", included.len());
-                        links.push(l);
-                    }
-                    None
-                }
-                Err(error) => {
-                    let reason = error.to_string();
-                    withheld.insert(ex.label, reason.clone());
-                    Some(reason)
-                }
-            };
             rows.push(TrainingRow {
                 label: ex.label,
-                rejection,
+                rejection: eligible.err().map(|error| error.to_string()),
             });
+        }
+        let mut links = vec![link("policy", request.policy)];
+        let mut included = vec![];
+        let mut withheld = BTreeMap::new();
+        for (ex, row) in request.examples.iter().zip(&rows) {
+            if let Some(reason) = &row.rejection {
+                withheld.insert(row.label, reason.clone());
+                continue;
+            }
+            included.push(row.label);
+            let mut label = link("label", row.label);
+            label.qualifier = format!("{}:{}", included.len(), ex.partition);
+            links.push(label);
+            for (i, &id) in ex.features.iter().enumerate() {
+                let mut feature = link("feature", id);
+                feature.qualifier = format!("{}:{i}", included.len());
+                links.push(feature);
+            }
         }
         for (role, s) in [("feature-cutoff", &before), ("label-horizon", &after)] {
             let id = self.deposit_manifest(s)?;
