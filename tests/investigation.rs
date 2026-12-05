@@ -458,6 +458,65 @@ fn payload_checks_distinguish_budget_descriptor_and_integrity_failures() -> Resu
 }
 
 #[test]
+fn payload_length_is_checked_before_the_next_extent_is_read() -> Result<()> {
+    use naome_protocol::payload::PayloadCheckOutcome;
+
+    let dir = tempdir()?;
+    let path = dir.path().join("payload.sqlite");
+    let archive = Archive::open(&path)?;
+    let public = Id::blob(PUBLIC);
+    let chunk_size = naome_protocol::store::custody::BLOCK + 1;
+    let first = vec![1_u8; chunk_size];
+    let last = vec![2_u8; chunk_size];
+    let bytes = [first.as_slice(), last.as_slice()].concat();
+    let budget = bytes.len() as u64;
+    let original = archive.capture(&bytes[..], "application/octet-stream", first.len(), public)?;
+    let before = archive.snapshot("input", Default::default())?;
+    let mut document = archive.read(&before, original, "read")?;
+    document.fields.insert("length".into(), json!(budget - 1));
+    let shorter = archive.document(&document, public)?;
+    let head = archive.snapshot("lengths", [before.id()?].into())?;
+
+    // A missing physical block makes a fetch observable while its length is still indexed.
+    let db = rusqlite::Connection::open(&path)?;
+    assert_eq!(
+        db.execute(
+            "DELETE FROM archive_extent_blocks WHERE id=? AND ordinal=1",
+            [Id::blob(&last).to_string()]
+        )?,
+        1
+    );
+    for (descriptor, expected) in [
+        (shorter, PayloadCheckOutcome::IntegrityMismatch),
+        (original, PayloadCheckOutcome::InputUnavailable),
+    ] {
+        let mut output = Vec::new();
+        let error = archive
+            .materialize(&head, descriptor, "read", budget, &mut output)
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&expected), "{error:#}");
+        assert_eq!(output, first);
+    }
+
+    let destination = dir.path().join("recovered");
+    let result = cli(
+        &path,
+        &[
+            "recover",
+            &head.id()?.to_string(),
+            &shorter.to_string(),
+            destination.to_str().unwrap(),
+            "--bytes",
+            &budget.to_string(),
+        ],
+    )?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("digest or length disagrees"));
+    assert!(!destination.exists());
+    Ok(())
+}
+
+#[test]
 fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("research.sqlite");
@@ -554,7 +613,75 @@ fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<
 }
 
 #[test]
-fn execute_rejects_a_stored_observation_without_a_checked_result() -> Result<()> {
+fn readback_reconciliation_checks_explicit_action_and_payload_before_recording() -> Result<()> {
+    let mut archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let descriptor = archive.capture(&b"sample A"[..], "text/plain", 4, public)?;
+    let other = archive.capture(&b"sample B"[..], "text/plain", 4, public)?;
+    let request = payload_check_request(&archive, descriptor, "paired samples")?;
+    let witness = fixture::fixture_key(8);
+    let trusted = [witness.verifying_key().into()].into();
+    archive.resource("bytes", 8)?;
+    let before = archive.snapshot("reservation", BTreeSet::new())?;
+    assert_eq!(
+        archive.reserve(&before, &request, &trusted, 50)?,
+        Dispatch::Reserved
+    );
+
+    for (operation, descriptors, expected_error) in [
+        ("observe", vec![descriptor], Some("operation differs")),
+        ("verify-payload", vec![other], Some("descriptor differs")),
+        (
+            "verify-payload",
+            vec![descriptor, other],
+            Some("ambiguous descriptor"),
+        ),
+        ("verify-payload", vec![descriptor], None),
+    ] {
+        let mut links = vec![link("decision", request.decision)];
+        links.extend(descriptors.into_iter().map(|id| link("descriptor", id)));
+        let report = put(
+            &archive,
+            Kind::Occurrence,
+            &request.subject,
+            "session",
+            json!({"attempt":request.attempt,"execution":"observed","passed":true,"operation":operation}),
+            links,
+        )?;
+        let signature = fixture::sign(&archive, report, "session", "readback", 8)?;
+        let head = archive.snapshot("readback", [before.id()?].into())?;
+        let result =
+            archive.reconcile_attempt(&head, &request.attempt, report, signature, &trusted);
+        if let Some(message) = expected_error {
+            let err = result
+                .err()
+                .expect("contradictory readback must stay pending");
+            assert!(err.to_string().contains(message), "{err:#}");
+            assert_eq!(
+                archive.reserve(&before, &request, &trusted, 51)?,
+                Dispatch::AlreadyRecorded {
+                    state: "execution-unknown".into(),
+                    witness: None
+                }
+            );
+        } else {
+            assert_eq!(result?.occurrence, report);
+            let retry = archive.execute_payload_check(&before, &request, &trusted, &witness, 52)?;
+            assert_eq!(retry.occurrence, Some(report));
+            let current = archive.snapshot("completed", [head.id()?].into())?;
+            assert_eq!(
+                archive
+                    .read(&current, retry.closure.unwrap(), "read")?
+                    .field::<String>("result")?,
+                "success"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn execute_revalidates_stored_observations_before_returning_a_closure() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("older.sqlite");
     let mut archive = Archive::open(&path)?;
@@ -563,7 +690,7 @@ fn execute_rejects_a_stored_observation_without_a_checked_result() -> Result<()>
     let key = fixture::fixture_key(8);
     let public_key = hex::encode(key.verifying_key().to_bytes());
     archive.resource("bytes", 8)?;
-    let witness = put(
+    let incomplete = put(
         &archive,
         Kind::Occurrence,
         &req.subject,
@@ -571,30 +698,60 @@ fn execute_rejects_a_stored_observation_without_a_checked_result() -> Result<()>
         json!({"attempt":req.attempt,"execution":"observed"}),
         vec![link("decision", req.decision)],
     )?;
-    fixture::sign(&archive, witness, "session", "readback", 8)?;
+    let another = archive.capture(&b"other"[..], "text/plain", 4, Id::blob(PUBLIC))?;
+    let contradictory = put(
+        &archive,
+        Kind::Occurrence,
+        &req.subject,
+        "session",
+        json!({"attempt":req.attempt,"execution":"observed","passed":true}),
+        vec![link("decision", req.decision), link("descriptor", another)],
+    )?;
+    for witness in [incomplete, contradictory] {
+        fixture::sign(&archive, witness, "session", "readback", 8)?;
+    }
+    let cached = put(
+        &archive,
+        Kind::Closure,
+        &req.subject,
+        "session",
+        json!({"result":"success"}),
+        vec![link("occurrence", contradictory)],
+    )?;
     let head = archive.snapshot("older archive", BTreeSet::new())?;
     archive.reserve(&head, &req, &[public_key.parse()?].into(), 50)?;
-    // This is the persisted state produced by older versions after accepting this witness.
-    rusqlite::Connection::open(&path)?.execute(
-        "UPDATE attempts SET state='observed', witness=? WHERE id=?",
-        rusqlite::params![witness.to_string(), req.attempt],
-    )?;
     let inputs = dir.path().join("request.json");
     let seed = dir.path().join("witness.key");
     std::fs::write(&inputs, serde_json::to_vec(&req)?)?;
     std::fs::write(&seed, key.to_bytes())?;
-    let output = cli(
-        &path,
-        &[
-            "execute",
-            &head.id()?.to_string(),
-            inputs.to_str().unwrap(),
-            &public_key,
-            seed.to_str().unwrap(),
-        ],
-    )?;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("passed"));
+    let db = rusqlite::Connection::open(&path)?;
+    for (witness, closure, error) in [
+        (incomplete, None, "passed"),
+        (contradictory, None, "descriptor differs"),
+        (
+            contradictory,
+            Some(cached.to_string()),
+            "descriptor differs",
+        ),
+    ] {
+        // Model the previously persisted attempt, including an already cached closure.
+        db.execute(
+            "UPDATE attempts SET state='observed', witness=?, closure=? WHERE id=?",
+            rusqlite::params![witness.to_string(), closure, req.attempt],
+        )?;
+        let output = cli(
+            &path,
+            &[
+                "execute",
+                &head.id()?.to_string(),
+                inputs.to_str().unwrap(),
+                &public_key,
+                seed.to_str().unwrap(),
+            ],
+        )?;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+    }
     Ok(())
 }
 

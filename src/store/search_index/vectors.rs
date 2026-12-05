@@ -3,7 +3,7 @@ use crate::{
         EmbeddedMedia, Embedder, EmbeddingInput, MAX_MEDIA_BYTES, MediaInput, MediaSpan,
         SearchLocation,
     },
-    store::{Archive, InventoryReader},
+    store::{AccessUse, Archive, InventoryReader},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -270,8 +270,10 @@ impl Archive {
                     .ok()?;
                 let mut bytes = Vec::new();
                 if document
-                    .materialize(MAX_MEDIA_BYTES, &mut bytes, |id| {
-                        Ok(inventory.resolve(id)?.0)
+                    .materialize(MAX_MEDIA_BYTES, &mut bytes, |id, remaining| {
+                        Ok(inventory
+                            .resolve_chunk(id, remaining, AccessUse::Purpose("read"))?
+                            .0)
                     })
                     .is_err()
                 {

@@ -387,6 +387,35 @@ impl<'a> InventoryReader<'a> {
         self.resolve_for(id, "read")
     }
 
+    /// Check the grant and stored length before fetching any bytes of an ordered chunk.
+    pub(crate) fn resolve_chunk(
+        &self,
+        id: Id,
+        remaining: u64,
+        usage: super::AccessUse<'_>,
+    ) -> Result<(Vec<u8>, Id)> {
+        use crate::payload::PayloadCheckOutcome::{
+            InputUnavailable, IntegrityMismatch, InvalidDescriptor,
+        };
+        ensure!(!id.is_record(), InvalidDescriptor);
+        self.archive.with_read_view(|| {
+            let access = self
+                .read_access(id, matches!(usage, super::AccessUse::Purpose("read")))
+                .context(InputUnavailable)?;
+            self.archive
+                .check_access(access, |policy| usage.permits(policy))
+                .context(InputUnavailable)?;
+            ensure!(
+                self.archive.size(id).context(InputUnavailable)? as u64 <= remaining,
+                IntegrityMismatch
+            );
+            self.archive
+                .raw_catalog_bytes(id)
+                .context(InputUnavailable)?
+                .context(InputUnavailable)
+        })
+    }
+
     fn resolve_for(&self, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
         match &self.view {
             InventoryView::Materialized(snapshot) => self.archive.resolve_with(

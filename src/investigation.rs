@@ -218,7 +218,8 @@ impl Archive {
             let closure = match (state.as_str(), occurrence) {
                 ("observed", Some(id)) => {
                     let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-                    let closure = self.close_payload_check(&tx, r, &decision, plan_id, id)?;
+                    let closure =
+                        self.close_payload_check(&tx, r, &decision, plan_id, target, id)?;
                     tx.commit()?;
                     Some(closure)
                 }
@@ -268,7 +269,7 @@ impl Archive {
         let head = self.snapshot("local-executor", [s.id()?].into())?;
         let trusted = [PublicKey::from(witness.verifying_key())].into();
         self.reconcile_attempt(&head, &r.attempt, id, signature, &trusted)?;
-        let closure = self.close_payload_check(&tx, r, &decision, plan_id, id)?;
+        let closure = self.close_payload_check(&tx, r, &decision, plan_id, target, id)?;
         tx.commit()?;
         Ok(Execution {
             state: "observed".into(),
@@ -282,6 +283,7 @@ impl Archive {
         r: &Request,
         decision: &Document,
         plan: Id,
+        descriptor: Id,
         id: Id,
     ) -> Result<Id> {
         let saved: Option<String> = tx.query_row(
@@ -289,13 +291,18 @@ impl Archive {
             params![r.attempt, id.to_string()],
             |row| row.get(0),
         )?;
+        let check_readback = |readback: Document| -> Result<bool> {
+            ensure!(readback.scope == decision.scope, "wrong readback scope");
+            readback.check_reported_action(&r.operation, || Ok(descriptor))?;
+            readback.payload_check_passed()
+        };
         if let Some(closure) = saved {
+            // Revalidate the recorded witness without sealing a new head on a retry.
+            check_readback(self.read_with(id, |key| self.resolve_local(key))?)?;
             return closure.parse();
         }
         let head = self.snapshot("local-readback", BTreeSet::new())?;
-        let readback = self.read(&head, id, "read")?;
-        ensure!(readback.scope == decision.scope, "wrong readback scope");
-        let result = if readback.payload_check_passed()? {
+        let result = if check_readback(self.read(&head, id, "read")?)? {
             "success"
         } else {
             "inconclusive"

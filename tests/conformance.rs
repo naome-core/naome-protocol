@@ -1764,6 +1764,48 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         );
         assert!(String::from_utf8_lossy(&refused.stderr).contains("--expected-suite"));
         std::fs::write(&file, original)?;
+
+        #[cfg(any(unix, windows))]
+        {
+            // Even a link to identical, valid bytes inside the suite is not a regular entry.
+            let backing = cases.join("regular-input.json");
+            std::fs::rename(&file, &backing)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("regular-input.json", &file)?;
+            #[cfg(windows)]
+            if let Err(error) = std::os::windows::fs::symlink_file("regular-input.json", &file) {
+                use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+                if error.raw_os_error() != Some(ERROR_PRIVILEGE_NOT_HELD as i32) {
+                    return Err(error.into());
+                }
+                // Windows may require a privilege to create symlinks. Exercise the
+                // regular-file requirement with a directory on those installations.
+                std::fs::create_dir(&file)?;
+            }
+            let check = |output: std::process::Output| {
+                assert!(
+                    !output.status.success() && output.stdout.is_empty(),
+                    "{name}"
+                );
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    error.contains(&format!("opening suite file {name}"))
+                        || error.contains("expected a regular suite file")
+                        || error.contains("unexpected reparse point"),
+                    "{error}"
+                );
+            };
+            check(pinned_grade()?);
+            if name != "evidence.json" {
+                check(Command::new(nao).arg("suite").arg(&cases).output()?);
+            }
+            if file.is_dir() {
+                std::fs::remove_dir(&file)?;
+            } else {
+                std::fs::remove_file(&file)?;
+            }
+            std::fs::rename(backing, file)?;
+        }
     }
     let files: BTreeSet<_> = all_cases
         .as_object()

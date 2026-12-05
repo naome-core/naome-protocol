@@ -6,7 +6,7 @@ use super::{
 use crate::{
     profile::Document,
     search::{MAX_MEDIA_BYTES, MediaSpan, SearchLocation, media_type, native_media, text_media},
-    store::{Archive, InventoryReader},
+    store::{AccessUse, Archive, InventoryReader},
     wire::Id,
 };
 use anyhow::Result;
@@ -123,7 +123,7 @@ impl Archive {
     ) -> IndexedRecord {
         let mut dependencies = Dependencies::default();
         let Ok(document) = self.read_with(id, |id| {
-            self.search_source(inventory, id, &mut dependencies)
+            self.search_source(inventory, id, &mut dependencies, None)
         }) else {
             return IndexedRecord {
                 document: None,
@@ -222,7 +222,8 @@ impl Archive {
         dependencies: &mut Dependencies,
     ) -> Result<(IndexedSection, bool)> {
         let length: u64 = document.field("length")?;
-        let mut resolve = |id| self.search_source(inventory, id, dependencies);
+        let mut resolve =
+            |id, remaining| self.search_source(inventory, id, dependencies, Some(remaining));
         let (passages, pending_text, limited) = if length <= MAX_PAYLOAD {
             let mut bytes = Vec::new();
             document.materialize(MAX_PAYLOAD, &mut bytes, &mut resolve)?;
@@ -282,8 +283,13 @@ impl Archive {
         inventory: &mut InventoryReader<'_>,
         id: Id,
         dependencies: &mut Dependencies,
+        remaining: Option<u64>,
     ) -> Result<Vec<u8>> {
-        match inventory.resolve(id) {
+        let source = match remaining {
+            Some(limit) => inventory.resolve_chunk(id, limit, AccessUse::Purpose("read")),
+            None => inventory.resolve(id),
+        };
+        match source {
             Ok((bytes, access)) => {
                 dependencies.available.extend([id, access]);
                 Ok(bytes)

@@ -61,8 +61,21 @@ impl ConformanceLimits {
         })
     }
 
-    fn identified<T: DeserializeOwned>(&self, path: &Path) -> Result<(T, Id)> {
-        let bytes = self.file(path)?;
+    fn suite_file(
+        &self,
+        directory: &crate::conformance::SuiteDirectory,
+        name: &str,
+    ) -> Result<Vec<u8>> {
+        read_limited(directory.file(name)?, self.max_bytes)
+            .with_context(|| format!("reading {name} with --max-bytes {}", self.max_bytes))
+    }
+
+    fn identified<T: DeserializeOwned>(
+        &self,
+        directory: &crate::conformance::SuiteDirectory,
+        name: &str,
+    ) -> Result<(T, Id)> {
+        let bytes = self.suite_file(directory, name)?;
         Ok((serde_json::from_slice(&bytes)?, Id::blob(&bytes)))
     }
 }
@@ -543,7 +556,8 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             limits,
             work,
         } => {
-            let cases = serde_json::from_slice(&limits.file(&directory.join("cases.json"))?)?;
+            let directory = crate::conformance::SuiteDirectory::open(&directory)?;
+            let cases = serde_json::from_slice(&limits.suite_file(&directory, "cases.json")?)?;
             let report = crate::conformance::report(
                 &directory,
                 &cases,
@@ -559,9 +573,10 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             expected_suite,
             limits,
         } => {
-            ensure!(directory.is_dir(), "expected a conformance suite directory");
-            let (cases, cases_id) = limits.identified(&directory.join("cases.json"))?;
-            let (expected, evidence_id) = limits.identified(&directory.join("evidence.json"))?;
+            let directory = crate::conformance::SuiteDirectory::open(&directory)
+                .context("expected a conformance suite directory")?;
+            let (cases, cases_id) = limits.identified(&directory, "cases.json")?;
+            let (expected, evidence_id) = limits.identified(&directory, "evidence.json")?;
             let suite_id = crate::conformance::suite_id(
                 &directory,
                 &cases,

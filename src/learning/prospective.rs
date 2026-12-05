@@ -1,7 +1,7 @@
 use super::{RejectionCode, TrainingRejection, TrainingReview};
 use crate::{
     profile::{Document, Kind, TrainingAccess},
-    store::{Archive, Snapshot},
+    store::{AccessUse, Archive, InventoryReader, Snapshot},
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
@@ -71,9 +71,12 @@ impl CutoffPayloads {
             return Ok(());
         };
         for &id in candidates {
+            let inventory = InventoryReader::materialized(store, before);
             let verified = store.read_for_training(before, id, access).and_then(|doc| {
-                doc.materialize(u64::MAX, std::io::sink(), |chunk| {
-                    store.resolve_for_training(before, chunk, access)
+                doc.materialize(u64::MAX, std::io::sink(), |chunk, remaining| {
+                    Ok(inventory
+                        .resolve_chunk(chunk, remaining, AccessUse::Training(access))?
+                        .0)
                 })
             });
             if verified.is_ok() {
@@ -126,10 +129,22 @@ impl CutoffPayloads {
                 .filter_map(|&id| {
                     let mut bytes = Vec::new();
                     let resolve = |key| visible_at_cutoff(store, before, key, access);
+                    let inventory = InventoryReader::materialized(store, before);
                     store
                         .read_with(id, resolve)
                         .ok()?
-                        .materialize(MAX_BYTES as u64, &mut bytes, resolve)
+                        .materialize(MAX_BYTES as u64, &mut bytes, |chunk, remaining| {
+                            Ok(inventory
+                                .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))
+                                .or_else(|_| {
+                                    inventory.resolve_chunk(
+                                        chunk,
+                                        remaining,
+                                        AccessUse::Training(access),
+                                    )
+                                })?
+                                .0)
+                        })
                         .ok()?;
                     json_value_id(&bytes)
                 })
@@ -154,7 +169,12 @@ impl CutoffPayloads {
         descriptor: &Document,
     ) -> Result<()> {
         let length: u64 = descriptor.field("length")?;
-        let resolve = |chunk| store.resolve_for_training(historical, chunk, access);
+        let inventory = InventoryReader::materialized(store, historical);
+        let resolve = |chunk, remaining| {
+            Ok(inventory
+                .resolve_chunk(chunk, remaining, AccessUse::Training(access))?
+                .0)
+        };
         if length <= MAX_BYTES as u64 {
             // A payload that fits in a single archive object may also have been deposited raw.
             let mut bytes = Vec::new();

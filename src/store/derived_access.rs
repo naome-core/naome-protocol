@@ -171,7 +171,7 @@ impl InventoryReader<'_> {
     }
 }
 
-pub(super) enum AccessUse<'a> {
+pub(crate) enum AccessUse<'a> {
     Purpose(&'a str),
     Training(&'a TrainingAccess<'a>),
     Public,

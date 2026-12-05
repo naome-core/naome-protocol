@@ -397,22 +397,56 @@ impl SuiteWork {
 
 pub(crate) const DEFAULT_PACKET_BYTES: u64 = 1 << 30;
 
+pub(crate) struct SuiteDirectory(cap_std::fs::Dir);
+
+impl SuiteDirectory {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        Ok(Self(cap_std::fs::Dir::open_ambient_dir(
+            path,
+            cap_std::ambient_authority(),
+        )?))
+    }
+
+    pub(crate) fn file(&self, name: &str) -> Result<File> {
+        use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsFollowExt, OpenOptionsSyncExt};
+        ensure!(
+            !name.is_empty()
+                && !name.starts_with('.')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)),
+            "invalid packet name"
+        );
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let file = self
+            .0
+            .open_with(name, &options)
+            .with_context(|| format!("opening suite file {name}"))?
+            .into_std();
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "expected a regular suite file");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            ensure!(
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "unexpected reparse point in suite"
+            );
+        }
+        Ok(file)
+    }
+}
+
 fn with_packet<T>(
-    dir: &Path,
+    dir: &SuiteDirectory,
     name: &str,
     remaining: &mut u64,
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
-    ensure!(
-        !name.is_empty()
-            && !name.starts_with('.')
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)),
-        "invalid packet name"
-    );
     let limit = (*remaining).min(Bundle::MAX_FILE_BYTES);
-    let mut reader = File::open(dir.join(name))?.take(limit + 1);
+    let mut reader = dir.file(name)?.take(limit + 1);
     let value = read(&mut reader);
     let consumed = limit + 1 - reader.limit();
     ensure!(
@@ -424,7 +458,7 @@ fn with_packet<T>(
 }
 
 pub(crate) fn suite_id(
-    dir: &Path,
+    dir: &SuiteDirectory,
     cases: &Cases,
     cases_id: Id,
     evidence_id: Id,
@@ -449,7 +483,7 @@ pub(crate) fn suite_id(
 pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
     let mut results = BTreeMap::new();
     visit_cases(
-        dir,
+        &SuiteDirectory::open(dir)?,
         cases,
         &SuiteWork::default(),
         DEFAULT_PACKET_BYTES,
@@ -462,7 +496,7 @@ pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
 }
 
 pub(crate) fn report(
-    dir: &Path,
+    dir: &SuiteDirectory,
     cases: &Cases,
     limit: usize,
     work: &SuiteWork,
@@ -503,7 +537,7 @@ pub(crate) fn report(
 }
 
 fn visit_cases(
-    dir: &Path,
+    dir: &SuiteDirectory,
     cases: &Cases,
     work: &SuiteWork,
     mut packet_budget: u64,

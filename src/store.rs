@@ -30,7 +30,7 @@ use crate::{
     wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, bail, ensure};
-use derived_access::AccessUse;
+pub(crate) use derived_access::AccessUse;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{

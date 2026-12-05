@@ -71,6 +71,28 @@ pub struct ReconciledReadback {
     pub attestation: ReadbackAttestation,
 }
 
+impl Document {
+    pub(crate) fn check_reported_action(
+        &self,
+        operation: &str,
+        planned_descriptor: impl FnOnce() -> Result<Id>,
+    ) -> Result<()> {
+        if let Some(reported) = self.fields.get("operation") {
+            ensure!(
+                reported.as_str() == Some(operation),
+                "readback operation differs from reservation"
+            );
+        }
+        if operation == "verify-payload" && self.roles("descriptor").next().is_some() {
+            ensure!(
+                self.one("descriptor")? == planned_descriptor()?,
+                "readback descriptor differs from plan"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Archive {
     /// Stable identity of the single writable ledger for locally allocated resources.
     pub fn reservation_ledger(&self) -> Result<String> {
@@ -245,6 +267,10 @@ impl Archive {
             Some(keys),
         )?;
         let state: String = d.field("execution")?;
+        d.check_reported_action(&req.operation, || {
+            self.read_with(decision.one("plan")?, |id| self.resolve_local(id))?
+                .one("descriptor")
+        })?;
         ensure!(
             ["observed", "not-executed"].contains(&state.as_str()),
             "invalid readback"

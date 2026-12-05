@@ -1,6 +1,6 @@
 use crate::{
     profile::{Document, Kind, PUBLIC, allows, link},
-    store::{Archive, ObjectAvailability, Snapshot},
+    store::{AccessUse, Archive, InventoryReader, ObjectAvailability, Snapshot},
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
@@ -201,8 +201,13 @@ impl Archive {
             self.resolve(s, input, purpose)
                 .context(PayloadCheckOutcome::InputUnavailable)
         };
+        let inventory = InventoryReader::materialized(self, s);
         self.read_with(id, resolve)?
-            .materialize(budget, output, resolve)
+            .materialize(budget, output, |chunk, remaining| {
+                Ok(inventory
+                    .resolve_chunk(chunk, remaining, AccessUse::Purpose(purpose))?
+                    .0)
+            })
     }
 
     #[cfg(feature = "cli")]
@@ -219,8 +224,10 @@ impl Archive {
             Ok((inventory, descriptor))
         })?;
         // Output I/O can take arbitrarily long. Release each read view before writing.
-        descriptor.materialize(budget, output, |chunk| {
-            self.with_read_view(|| Ok(inventory.resolve(chunk)?.0))
+        descriptor.materialize(budget, output, |chunk, remaining| {
+            Ok(inventory
+                .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))?
+                .0)
         })
     }
 }
@@ -248,7 +255,7 @@ impl Document {
         &self,
         budget: u64,
         mut output: impl Write,
-        mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
+        mut resolve: impl FnMut(Id, u64) -> Result<Vec<u8>>,
     ) -> Result<u64> {
         use PayloadCheckOutcome::{BudgetExhausted, IntegrityMismatch, InvalidDescriptor};
         ensure!(
@@ -278,7 +285,7 @@ impl Document {
                 e.role == "chunk" && e.qualifier == offset.to_string() && !e.target.is_record(),
                 InvalidDescriptor
             );
-            let b = resolve(e.target)?;
+            let b = resolve(e.target, length - offset)?;
             ensure!(!b.is_empty(), InvalidDescriptor);
             offset = offset
                 .checked_add(b.len() as u64)
