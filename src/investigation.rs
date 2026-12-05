@@ -327,6 +327,20 @@ pub struct Selection {
     pub objective: String,
     pub loss_unit: String,
 }
+/// Evidence whose access could not be established for a selection at the requested snapshot.
+#[derive(Debug)]
+pub struct SelectionInputsUnavailable {
+    pub inputs: BTreeSet<Id>,
+}
+
+impl std::fmt::Display for SelectionInputsUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("selection inputs unavailable at the requested snapshot")
+    }
+}
+
+impl std::error::Error for SelectionInputsUnavailable {}
+
 impl Archive {
     /// Rank observational plans for one decision problem. Execution independently rechecks authority.
     pub fn select(&self, s: &Snapshot, request: &Selection) -> Result<Id> {

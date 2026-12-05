@@ -1067,6 +1067,144 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
 }
 
 #[test]
+fn question_finds_source_corrections_for_blob_and_descriptor_inputs() -> Result<()> {
+    for captured in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("archive.sqlite");
+        let archive = Archive::open(&path)?;
+        let put =
+            |kind, fields, links| fixture::put(&archive, kind, "series", "lab", fields, links);
+        let question = put(Kind::Question, json!({}), vec![])?;
+        let csv = b"sample,value\n1,6\n".as_slice();
+        let data = if captured {
+            archive.capture(csv, "text/csv", 1024, Id::blob(PUBLIC))?
+        } else {
+            archive.blob(csv, Id::blob(PUBLIC))?
+        };
+        let rows =
+            json!({"profile":"table-rows","selector":{"ranges":[[1,2]],"columns":["value"]}});
+        let mut source = link("source-input", data);
+        source.qualifier = rows.to_string();
+        let observation = put(
+            Kind::Occurrence,
+            json!({}),
+            vec![link("question", question), source],
+        )?;
+        let old = archive.snapshot_id("measurements", Default::default())?;
+        let evidence = archive.blob(b"row 1 was transcribed twice", Id::blob(PUBLIC))?;
+        let notice = put(
+            Kind::Notice,
+            json!({"action":"correct-input","reason":"transcription error","coverage":rows}),
+            vec![link("source-version", data), link("evidence", evidence)],
+        )?;
+        let signature = fixture::sign(&archive, notice, "lab", "input-correction", 1)?;
+        let key = hex::encode(fixture::fixture_key(1).verifying_key().to_bytes());
+        let policy = fixture::put(
+            &archive,
+            Kind::Policy,
+            "series",
+            "research-policy",
+            json!({"input_correction_keys":{"lab":{(data.to_string()):[key]}}}),
+            vec![],
+        )?;
+        let corrected = archive.snapshot_id("measurements", [old].into())?;
+        let impact = archive.impact_head(corrected, notice, 100, Some(policy), false)?;
+        assert_eq!(impact["correction_authority"], json!(signature));
+        assert_eq!(impact["by_kind"]["occurrence"], json!([observation]));
+        let inspect = |head: Id, budget| {
+            run(
+                &path,
+                root,
+                &[
+                    "question",
+                    &question.to_string(),
+                    "--head",
+                    &head.to_string(),
+                    "--budget",
+                    budget,
+                ],
+            )
+        };
+        for (head, expected) in [(old, false), (corrected, true)] {
+            let report = inspect(head, "100")?;
+            assert_eq!(report["limited_coverage"], false);
+            let records = report["records"].as_array().unwrap();
+            assert!(records.iter().any(|r| r["id"] == json!(observation)));
+            assert_eq!(records.iter().any(|r| r["id"] == json!(notice)), expected);
+        }
+        let limited = inspect(corrected, "1")?;
+        assert_eq!(limited["limited_coverage"], true);
+        // Reading the descriptor costs a record. The raw blob instead reaches the backlink scan.
+        let expected_limit = if captured {
+            "record_budget"
+        } else {
+            "candidate_budget"
+        };
+        assert!(
+            limited["coverage_reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(expected_limit))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn select_reports_unavailable_inputs_and_retries_at_a_complete_snapshot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let put = |kind, fields, links| fixture::put(&archive, kind, "series", "lab", fields, links);
+    let question = put(
+        Kind::Question,
+        json!({"objective":"loss","loss_unit":"points","losses":[[0,10],[10,0]],"prior_masses":[1,1]}),
+        vec![],
+    )?;
+    let plan = json!({"action_type":"observation","objective":"loss","costs":{},
+        "observation_model":{"losses":[[0,10],[10,0]],"joint_masses":[[1,0],[0,1]],
+        "loss_unit":"points","acquisition_cost":1}});
+    let first = put(Kind::Plan, plan.clone(), vec![link("question", question)])?;
+    let original = archive.snapshot_id("plans", Default::default())?;
+    let source = Id::blob(b"calibration");
+    let second = put(
+        Kind::Plan,
+        plan,
+        vec![link("question", question), link("source-input", source)],
+    )?;
+    let incomplete = archive.snapshot_id("plans", [original].into())?;
+    let request = json!({"question":question,"proposals":[first,second],"ceilings":{},
+        "objective":"loss","loss_unit":"points"});
+    fs::write(root.join("request.json"), serde_json::to_vec(&request)?)?;
+    for (head, missing) in [(original, second), (incomplete, source)] {
+        let before = run(&path, root, &["status"])?;
+        let failed = invoke(&path, root, &["select", &head.to_string(), "request.json"])?;
+        assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(error["code"], "selection_inputs_unavailable");
+        assert_eq!(error["inputs"], json!([missing]));
+        assert_eq!(run(&path, root, &["status"])?, before);
+    }
+    archive.blob(b"calibration", Id::blob(PUBLIC))?;
+    let complete = archive.snapshot_id("plans", [incomplete].into())?;
+    let selection = run(
+        &path,
+        root,
+        &["select", &complete.to_string(), "request.json"],
+    )?;
+    let result = archive.snapshot_id("plans", [complete].into())?;
+    let shown = run(
+        &path,
+        root,
+        &["show", &result.to_string(), identifier(&selection)],
+    )?;
+    assert_eq!(shown["fields"]["status"], "selected");
+    Ok(())
+}
+
+#[test]
 fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();

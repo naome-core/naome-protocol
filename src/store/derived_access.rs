@@ -67,7 +67,7 @@ impl InventoryReader<'_> {
             .walk_dependencies(sources, 100_000, 48, value_only, |id| {
                 // A head-specific point disclosure cannot confer transferable rights.
                 let acl = self.read_access(id, false)?;
-                if checked.insert(acl) {
+                if !checked.contains(&acl) {
                     budget.charge(self.archive.size(acl)?)?;
                     let (bytes, parent) = self
                         .archive
@@ -78,6 +78,7 @@ impl InventoryReader<'_> {
                         "invalid source access policy"
                     );
                     access.restrict_to(&bytes)?;
+                    checked.insert(acl);
                 }
                 if id.is_record() {
                     budget.charge(self.archive.size(id)?)?;
@@ -134,6 +135,20 @@ impl InventoryReader<'_> {
             })
             .map(|edge| edge.target)
             .collect::<Vec<_>>();
+        if doc.kind == Kind::Selection {
+            // Ranking can retain an open score for an ineligible plan. Issuing that
+            // selection still requires a readable grant covering every cited source.
+            let mut access = Access::derived();
+            let closure =
+                self.collect_source_grants(&sources, &mut access, budget, |_, _| false)?;
+            ensure!(
+                closure.frontier.is_empty(),
+                crate::investigation::SelectionInputsUnavailable {
+                    inputs: closure.frontier.into_keys().collect(),
+                }
+            );
+            return access.bytes();
+        }
         self.derived_access(&sources, budget, verified_head)
     }
 

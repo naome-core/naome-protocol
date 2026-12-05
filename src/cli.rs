@@ -446,6 +446,15 @@ fn unix_time() -> Result<u64> {
 
 /// The same failure envelope is used on CLI stderr and in a search-session response.
 pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
+    if let Some(condition) =
+        error.downcast_ref::<crate::investigation::SelectionInputsUnavailable>()
+    {
+        return json!({
+            "code": "selection_inputs_unavailable",
+            "inputs": condition.inputs,
+            "error": format!("{error:#}"),
+        });
+    }
     let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
         json!(condition)
     } else if error.is::<clap::Error>() {
