@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{self, Investigation, put},
-    learning::{Example, TrainingRequest},
+    learning::{Example, RejectionCode, TrainingRequest},
     profile::{Kind, PUBLIC, link},
     store::Archive,
     wire::Id,
@@ -120,8 +120,8 @@ fn a_rival_correction_survives_withdrawal_of_the_other_labs_report() -> Result<(
         [first, second, withdrawal].into()
     );
     assert_eq!(receipt.branches.len(), 1);
-    assert_eq!(receipt.branches[0]["notice"], json!(second));
-    assert_eq!(receipt.branches[0]["joint"], json!([220, 270]));
+    assert_eq!(json!(receipt.branches[0])["notice"], json!(second));
+    assert_eq!(json!(receipt.branches[0])["joint"], json!([220, 270]));
     Ok(())
 }
 
@@ -177,7 +177,10 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
     assert!(arithmetic.horizon_complete && arithmetic.obligations().is_empty());
     assert!(arithmetic.visible_notices.contains(&withdrawal));
     assert!(arithmetic.applicable_notices.is_empty());
-    assert_eq!(arithmetic.branches, [json!({"raw_difference":"260"})]);
+    assert_eq!(
+        json!(arithmetic.branches),
+        json!([{"raw_difference":"260"}])
+    );
     let contingent = assess(&archive, &after, &conditional)?;
     assert_eq!(contingent.result, Some(Standing::Unresolved));
     assert!(contingent.applicable_notices.contains(&withdrawal));
@@ -251,7 +254,7 @@ fn only_arguments_using_the_withdrawn_reading_lose_support() -> Result<()> {
     query.arguments.push(independent);
     let surviving = assess(&archive, &after, &query)?;
     assert_eq!(surviving.result, Some(Standing::Supported));
-    assert_eq!(surviving.branches, [json!({"raw_difference":"250"})]);
+    assert_eq!(json!(surviving.branches), json!([{"raw_difference":"250"}]));
     Ok(())
 }
 
@@ -474,13 +477,19 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
         binary: true,
     };
     let current = archive.training_manifest(&request)?;
-    assert_eq!(current.included, [radial_label]);
-    assert!(current.withheld[&delegated_label].contains("reassessment"));
+    assert_eq!(current.included().collect::<Vec<_>>(), [radial_label]);
+    assert_eq!(
+        current.rows[1].rejection.as_ref().map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
+    );
 
     request.standing = naome_protocol::learning::LabelStanding::Historical;
     let historical = archive.training_manifest(&request)?;
-    assert_eq!(historical.included, [radial_label, delegated_label]);
-    assert!(historical.withheld.is_empty());
+    assert_eq!(
+        historical.included().collect::<Vec<_>>(),
+        [radial_label, delegated_label]
+    );
+    assert!(historical.rows.iter().all(|row| row.rejection.is_none()));
     assert_eq!(
         deposit_receipt(
             &archive,
@@ -739,7 +748,10 @@ fn scoped_withdrawal_rechecks_label_and_feature_uses_independently() -> Result<(
         binary: true,
     };
     assert_eq!(
-        archive.training_manifest(&request)?.included,
+        archive
+            .training_manifest(&request)?
+            .included()
+            .collect::<Vec<_>>(),
         [radial_label]
     );
     signed_withdrawal(
@@ -751,18 +763,30 @@ fn scoped_withdrawal_rechecks_label_and_feature_uses_independently() -> Result<(
         .snapshot("axial withdrawal", [labeled.id()?].into())?
         .id()?;
     assert_eq!(
-        archive.training_manifest(&request)?.included,
+        archive
+            .training_manifest(&request)?
+            .included()
+            .collect::<Vec<_>>(),
         [radial_label]
     );
 
     request.examples[0].label = axial_label;
-    assert!(archive.training_manifest(&request)?.withheld[&axial_label].contains("reassessment"));
+    assert_eq!(
+        archive.training_manifest(&request)?.rows[0]
+            .rejection
+            .as_ref()
+            .map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
+    );
 
     request.examples[0].label = radial_label;
     request.examples[0].features.push(case.calibration);
-    assert!(
-        archive.training_manifest(&request)?.withheld[&radial_label]
-            .contains("training dependency")
+    assert_eq!(
+        archive.training_manifest(&request)?.rows[0]
+            .rejection
+            .as_ref()
+            .map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
     );
     Ok(())
 }

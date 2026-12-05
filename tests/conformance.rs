@@ -171,7 +171,10 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
     let readonly = Id::blob(READ_ONLY);
     let scoped = sender.blob(br#"{"purposes":["read","train"],"training":{"project":"optics","not_before":0,"expires":4102444800},"version":1}"#, public)?;
     let key = fixture::fixture_key(3);
-    let signers = [hex::encode(key.verifying_key().to_bytes())].into();
+    let signers = [naome_protocol::profile::PublicKey::from(
+        key.verifying_key(),
+    )]
+    .into();
     let mut restricted_query = trial.queries[0].clone();
     let original = sender.head(trial.s0)?;
     let argument = sender.read(&original, restricted_query.arguments[0], "read")?;
@@ -318,7 +321,7 @@ fn stability_evidence_matches_the_measured_event_and_mode() -> Result<()> {
         };
         assert_eq!(r.result, Some(expected), "{fields}");
         if warranted {
-            assert_eq!(r.branches[0]["joint"], json!([230, 280]));
+            assert_eq!(json!(r.branches[0])["joint"], json!([230, 280]));
         } else {
             assert!(r.branches.is_empty(), "{fields}");
         }
@@ -346,7 +349,7 @@ fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Resul
             assert_eq!(doc.field::<String>("mode")?, "axial");
         }
         let (id, scored) = receiver.assess_and_deposit(head, q)?;
-        assert_eq!(scored.branches[0]["score"], "pass");
+        assert_eq!(json!(scored.branches[0])["score"], "pass");
         let issued = receiver.snapshot("scored disclosure", [head].into())?;
         assert!(receiver.replay_assessment(&issued, id)?.matches);
         for (field, other) in [("event", json!(2)), ("mode", json!("radial"))] {
@@ -481,7 +484,7 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
     let qs: Vec<Query> = serde_json::from_value(results["native_queries"].clone())?;
     let r = evaluation::assess(&west, &s1, &qs[2])?;
     assert_eq!(r.result, Some(Standing::Refuted));
-    assert_eq!(r.branches[0]["joint"], json!([150, 200]));
+    assert_eq!(json!(r.branches[0])["joint"], json!([150, 200]));
     let old = west.head(serde_json::from_value(results["fixture"]["s0"].clone())?)?;
     let original: Vec<Query> = serde_json::from_value(results["fixture"]["queries"].clone())?;
     assert_eq!(
@@ -514,7 +517,7 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
         message.as_bytes(),
         &ed25519_dalek::Signature::from_slice(&signature)?,
     )?;
-    let trusted = [public].into();
+    let trusted = [public.parse()?].into();
     profile::verify_attestation(
         &sig,
         id,
@@ -564,7 +567,7 @@ fn measurement_uses_the_declared_guarantee_unit() -> Result<()> {
         let receipt = evaluation::assess(&archive, &inventory, &query)?;
         assert_eq!(receipt.result, Some(standing), "{unit}");
         if let Some(bounds) = joint {
-            assert_eq!(receipt.branches[0]["joint"], json!(bounds));
+            assert_eq!(json!(receipt.branches[0])["joint"], json!(bounds));
         } else {
             assert!(receipt.branches.is_empty());
             assert!(receipt.obligations().iter().any(|s| s.contains("unit")));
@@ -622,7 +625,7 @@ fn partition_rivals_scope_unknown_and_budget() -> Result<()> {
     fixture::notice(&a, i.calibration, 10, 2)?;
     let only_m = a.snapshot("east", [i.s0].into())?;
     assert_eq!(
-        evaluation::assess(&a, &only_m, &q)?.branches[0]["joint"],
+        json!(evaluation::assess(&a, &only_m, &q)?.branches[0])["joint"],
         json!([220, 270])
     );
     let n = fixture::notice(&a, i.calibration, 80, 1)?;
@@ -733,7 +736,15 @@ fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> R
                 };
                 let extraction = recipient.training_manifest(&request)?;
                 assert_eq!(
-                    extraction.withheld[&label],
+                    extraction
+                        .rows
+                        .iter()
+                        .find(|row| row.label == label)
+                        .unwrap()
+                        .rejection
+                        .as_ref()
+                        .unwrap()
+                        .detail,
                     "label has no single unconditional binary value"
                 );
             }
@@ -1012,8 +1023,8 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
         )?;
         assert_eq!(r.result, Some(expected));
         if turning && functional == "peak-to-peak" {
-            assert_eq!(r.branches[1]["witness"]["target_um"], 260);
-            assert_eq!(r.branches[1]["witness"]["source_um"], 180);
+            assert_eq!(json!(r.branches[1])["witness"]["target_um"], 260);
+            assert_eq!(json!(r.branches[1])["witness"]["source_um"], 180);
         }
     }
     Ok(())
@@ -1075,8 +1086,8 @@ fn restricted_proof_does_not_promote_the_theorem() -> Result<()> {
         assert_eq!(coverage.result, Some(expected));
         if expected == Standing::Refuted {
             assert_eq!(
-                coverage.branches,
-                vec![json!({"counterexample":[3],"conclusion":current_claim})]
+                json!(coverage.branches),
+                json!([{"counterexample":[3],"conclusion":current_claim}])
             );
         } else {
             assert!(coverage.branches.is_empty());
@@ -1167,7 +1178,7 @@ fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Res
         assert!(receipt.horizon_complete);
         assert_eq!(receipt.result, Some(expected));
         if expected == Standing::Supported {
-            assert_eq!(receipt.branches[0]["conclusion"], zero);
+            assert_eq!(json!(receipt.branches[0])["conclusion"], zero);
         } else {
             assert!(receipt.branches.is_empty());
         }
@@ -1215,10 +1226,8 @@ fn anonymous_forms_remain_observations_without_an_exact_unit_count() -> Result<(
         )?;
         assert_eq!(receipt.result, Some(Standing::Unresolved));
         assert_eq!(
-            receipt.branches,
-            [
-                json!({"response_records":2,"identified_units":known,"unidentified_responses":missing})
-            ]
+            json!(receipt.branches),
+            json!([{"response_records":2,"identified_units":known,"unidentified_responses":missing}])
         );
         let check = receipt
             .checks
@@ -1370,7 +1379,10 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         assert!(receipt.horizon_complete && receipt.frontier.is_empty());
         assert_eq!(receipt.result, Some(expected));
         if arg == mixed {
-            assert_eq!(receipt.branches[0]["shared_manuscript"], json!(original));
+            assert_eq!(
+                json!(receipt.branches[0])["shared_manuscript"],
+                json!(original)
+            );
             assert!(
                 receipt
                     .checks
@@ -1449,7 +1461,7 @@ fn manuscript_and_survey_evidence_observes_shared_origins() -> Result<()> {
             json!({}),
         )?;
         assert_eq!(r.result, Some(want));
-        assert_eq!(r.branches[0]["unique_reported_units"], 2);
+        assert_eq!(json!(r.branches[0])["unique_reported_units"], 2);
     }
     Ok(())
 }
@@ -2862,7 +2874,7 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
         let received = receiver.import_trusted_bundle(&serde_json::from_value(bundle.clone())?)?;
         assert_eq!(received, head.id()?);
         let pinned = receiver.head(received)?;
-        receiver.verify_notice_search_exclusion(&pinned, missing, sig, &[key.clone()].into())?;
+        receiver.verify_notice_search_exclusion(&pinned, missing, sig, &[key.parse()?].into())?;
 
         let other = evaluation::assess(&receiver, &pinned, complete)?;
         assert_eq!(other.result, Some(standing));

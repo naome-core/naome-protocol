@@ -2,7 +2,7 @@ mod profiles;
 
 use super::{EvidenceView, ReadInventory};
 use crate::{
-    profile::{Document, Kind, Link},
+    profile::{Document, Kind, Link, PublicKey},
     store::{Closure, InventoryReader},
     wire::Id,
 };
@@ -234,7 +234,7 @@ impl DependencyCorrection {
     }
 }
 
-pub(crate) type CorrectionKeys = BTreeMap<String, BTreeMap<Id, BTreeSet<String>>>;
+pub(crate) type CorrectionKeys = BTreeMap<String, BTreeMap<Id, BTreeSet<PublicKey>>>;
 
 pub(crate) fn correction_keys(policy: &Document) -> Result<CorrectionKeys> {
     match policy.fields.get("input_correction_keys") {

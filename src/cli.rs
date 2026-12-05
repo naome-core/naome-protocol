@@ -7,7 +7,7 @@ pub use search::{FindArguments, LocalSearch, PrepareSearchArguments, SearchReque
 
 use crate::{
     evaluation, executor, fixture, kit, learning,
-    profile::{self, Document, Kind, PUBLIC},
+    profile::{self, Document, Kind, PUBLIC, PublicKey},
     store::{Archive, Bundle},
     wire::{Id, MAX_BYTES, Record},
 };
@@ -125,6 +125,7 @@ pub enum ArchiveCommand {
         model: PathBuf,
     },
     /// Select an observational plan under an explicit objective and unit-specific ceilings.
+    /// The selection record contains a score or an ineligibility reason for each proposal.
     Select {
         head: Id,
         /// JSON request file, or - for standard input.
@@ -135,7 +136,7 @@ pub enum ArchiveCommand {
         head: Id,
         /// JSON request file, or - for standard input.
         request: PathBuf,
-        public_key: String,
+        public_key: PublicKey,
         witness_key: PathBuf,
     },
     /// Deposit exact payload bytes. Print their ID on success or report a prior withdrawal.
@@ -319,13 +320,10 @@ pub enum ArchiveCommand {
         #[arg(long)]
         access: Option<Id>,
     },
-    /// Trace a correction through labels, manifests and descendants.
+    /// Trace a correction. The report separates unresolved IDs from the unscanned snapshot suffix.
     Impact {
         head: Id,
         notice: Id,
-        /// Report the unscanned range separately from unresolved dependency IDs.
-        #[arg(long)]
-        compact: bool,
         /// Check cross-archive identity or input correction authority under a recipient policy.
         #[arg(long)]
         policy: Option<Id>,
@@ -338,7 +336,7 @@ pub enum ArchiveCommand {
         head: Id,
         /// JSON request file, or - for standard input.
         request: PathBuf,
-        controller_key: String,
+        controller_key: PublicKey,
     },
     /// Derive a scoped learning label from an immutable receipt.
     Label {
@@ -352,6 +350,7 @@ pub enum ArchiveCommand {
         condition: Option<Id>,
     },
     /// Extract a dated, permission-checked training manifest.
+    /// Returns one row per requested example in input order. Rejected rows include a reason code.
     Train {
         /// JSON request file, or - for standard input.
         request: PathBuf,
@@ -379,7 +378,7 @@ pub enum ArchiveCommand {
         target: Id,
         role: String,
         scope: String,
-        public_key: String,
+        public_key: PublicKey,
     },
     /// Allocate this unit's capacity once in this archive. Sign the returned reservation_ledger
     /// into each execution authority. Independent writable archives require disjoint allocations.
@@ -389,7 +388,7 @@ pub enum ArchiveCommand {
         head: Id,
         /// JSON request file, or - for standard input.
         request: PathBuf,
-        public_key: String,
+        public_key: PublicKey,
     },
     /// Reconcile an ambiguous attempt against a signed occurrence witness.
     Readback {
@@ -397,7 +396,7 @@ pub enum ArchiveCommand {
         attempt: String,
         occurrence: Id,
         signature: Id,
-        public_key: String,
+        public_key: PublicKey,
     },
     /// Revoke a local executor authority.
     Revoke { authority: Id },
@@ -581,7 +580,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             windows_key::publish_seed(&path, &seed)?;
             #[cfg(not(windows))]
             output(&path, &seed)?;
-            print(hex::encode(key.verifying_key().to_bytes()))
+            print(PublicKey::from(key.verifying_key()))
         }
         ArchiveCommand::Value { model } => {
             print(input::<crate::investigation::ObservationModel>(&model)?.evaluate()?)
@@ -991,8 +990,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             notice,
             policy,
             budget,
-            compact,
-        } => print(reader()?.impact_head(head, notice, budget, policy, compact)?),
+        } => print(reader()?.impact_head(head, notice, budget, policy)?),
         ArchiveCommand::Adopt {
             head,
             request,

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{self, put},
-    learning::{Example, LabelStanding, TrainingRequest},
+    learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, Link, PUBLIC, link},
     store::{Archive, Snapshot},
     wire::Id,
@@ -286,7 +286,7 @@ fn admitted_identity_changes_only_the_dependent_in_interval_use() -> Result<()> 
     assert!(current.dependencies.contains(&identity));
     assert!(current.dependencies.contains(&trial.source_original));
     assert!(current.dependencies.contains(&trial.local_original));
-    assert_eq!(current.branches[0]["joint"], json!([150, 200]));
+    assert_eq!(json!(current.branches[0])["joint"], json!([150, 200]));
     assert_eq!(trial.impact(&after)?, [trial.measured.arguments[0]].into());
     assert!(
         !a.impact(&after, trial.correction, 10_000)?
@@ -423,11 +423,19 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
         binary: true,
     };
     let historical = a.training_manifest(&request)?;
-    assert_eq!(historical.included, [label], "{:?}", historical.withheld);
+    assert_eq!(
+        historical.included().collect::<Vec<_>>(),
+        [label],
+        "{:?}",
+        historical.rows
+    );
     request.standing = LabelStanding::Current;
     let current = a.training_manifest(&request)?;
-    assert!(current.included.is_empty());
-    assert!(current.withheld[&label].contains("requires reassessment"));
+    assert!(current.included().next().is_none());
+    assert_eq!(
+        current.rows[0].rejection.as_ref().map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
+    );
     Ok(())
 }
 

@@ -12,7 +12,7 @@ use crate::{
         },
         rebuild_receipt,
     },
-    profile::{Document, Kind, PUBLIC, RESEARCH_POLICY, link, verify_attestation},
+    profile::{Document, Kind, PUBLIC, PublicKey, RESEARCH_POLICY, link, verify_attestation},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -56,17 +56,72 @@ pub enum LabelStanding {
 #[derive(Debug, Serialize)]
 pub struct Extraction {
     pub manifest: Id,
-    pub included: Vec<Id>,
-    pub withheld: BTreeMap<Id, String>,
     /// Decisions corresponding positionally to the request examples.
     pub rows: Vec<TrainingRow>,
 }
+
+impl Extraction {
+    /// Accepted labels in example order, including repeated labels from distinct feature rows.
+    pub fn included(&self) -> impl Iterator<Item = Id> + '_ {
+        self.rows
+            .iter()
+            .filter(|row| row.rejection.is_none())
+            .map(|row| row.label)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionCode {
+    InvalidExample,
+    InvalidEvidence,
+    InputUnavailable,
+    BinaryValueRequired,
+    ReplayMismatch,
+    PolicyMismatch,
+    OriginUnverified,
+    ReleaseUnverified,
+    OutcomeExposed,
+    ReassessmentRequired,
+    PartitionConflict,
+    DuplicateExample,
+    MissingIndependenceAxis,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrainingRejection {
+    pub code: RejectionCode,
+    pub detail: String,
+}
+
+impl TrainingRejection {
+    fn new(code: RejectionCode, detail: impl std::fmt::Display) -> Self {
+        Self {
+            code,
+            detail: detail.to_string(),
+        }
+    }
+
+    fn from_error(error: anyhow::Error) -> Self {
+        error
+            .downcast()
+            .unwrap_or_else(|error| Self::new(RejectionCode::InvalidEvidence, error))
+    }
+}
+
+impl std::fmt::Display for TrainingRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for TrainingRejection {}
 
 #[derive(Debug, Serialize)]
 pub struct TrainingRow {
     pub label: Id,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rejection: Option<String>,
+    pub rejection: Option<TrainingRejection>,
 }
 
 fn reading_sources(value: &Value) -> Result<BTreeSet<(String, Id)>> {
@@ -138,15 +193,15 @@ fn label_value(
         }
         return Ok(serde_json::to_value(standing)?);
     } else if let Some(id) = condition {
-        let condition = json!(id);
         for branch in &receipt.branches {
-            if branch.get("notice") == Some(&condition) {
-                values.insert(
-                    branch["score"]
-                        .as_str()
-                        .context("missing conditional outcome")?
-                        .to_owned(),
-                );
+            if let crate::evaluation::ReceiptBranch::Measurement {
+                notice: Some(notice),
+                score,
+                ..
+            } = branch
+                && *notice == id
+            {
+                values.insert(score.as_str().to_owned());
             }
         }
         ensure!(!values.is_empty(), "unknown branch condition");
@@ -155,7 +210,7 @@ fn label_value(
             receipt
                 .branches
                 .iter()
-                .filter_map(|branch| branch["score"].as_str().map(str::to_owned)),
+                .filter_map(|branch| branch.score().map(|score| score.as_str().to_owned())),
         );
     }
     Ok(match values.len() {
@@ -171,12 +226,12 @@ struct ValidatedExample {
 }
 
 struct TrainingTrust {
-    keys: BTreeMap<String, BTreeSet<String>>,
+    keys: BTreeMap<String, BTreeSet<PublicKey>>,
     correction_keys: CorrectionKeys,
     inventory: ReadInventory,
 }
 
-fn policy_keys(policy: &Document) -> Result<BTreeMap<String, BTreeSet<String>>> {
+fn policy_keys(policy: &Document) -> Result<BTreeMap<String, BTreeSet<PublicKey>>> {
     ensure!(
         policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
         "unsupported training policy"
@@ -241,8 +296,13 @@ impl TrainingReview<'_> {
             access,
             ..
         } = *self;
-        let l = store.read_for_training(after, ex.label, access)?;
-        ensure!(l.kind == Kind::Label, "expected label");
+        let l = store
+            .read_for_training(after, ex.label, access)
+            .map_err(|e| TrainingRejection::new(RejectionCode::InputUnavailable, e))?;
+        ensure!(
+            l.kind == Kind::Label,
+            TrainingRejection::new(RejectionCode::InvalidExample, "expected label")
+        );
         let value = l.fields.get("value").context("missing label value")?;
         let sources: BTreeSet<_> = l
             .inputs
@@ -266,14 +326,19 @@ impl TrainingReview<'_> {
                     && value
                         .as_str()
                         .is_some_and(|v| ["pass", "fail", "supported", "refuted"].contains(&v))),
-            "label has no single unconditional binary value"
+            TrainingRejection::new(
+                RejectionCode::BinaryValueRequired,
+                "label has no single unconditional binary value"
+            )
         );
         ensure!(
             !ex.features.is_empty() && !ex.partition.is_empty(),
-            "empty features or partition"
+            TrainingRejection::new(RejectionCode::InvalidExample, "empty features or partition")
         );
         let receipt_id = l.one("receipt")?;
-        let receipt = store.read_for_training(after, receipt_id, access)?;
+        let receipt = store
+            .read_for_training(after, receipt_id, access)
+            .map_err(|e| TrainingRejection::new(RejectionCode::InputUnavailable, e))?;
         let claim = l.one("claim")?;
         let predicate: String = receipt.field("predicate")?;
         ensure!(
@@ -288,7 +353,10 @@ impl TrainingReview<'_> {
         let original = crate::evaluation::native_assessment_query(&receipt)?;
         ensure!(
             original.policy == request.policy,
-            "receipt policy differs from admitted training policy"
+            TrainingRejection::new(
+                RejectionCode::PolicyMismatch,
+                "receipt policy differs from admitted training policy"
+            )
         );
         let receipt_head = receipt.one("snapshot")?;
         if self
@@ -323,19 +391,26 @@ impl TrainingReview<'_> {
         )?;
         ensure!(
             rebuilt.identity == receipt_id,
-            "receipt fields or dependencies do not replay"
+            TrainingRejection::new(
+                RejectionCode::ReplayMismatch,
+                "receipt fields or dependencies do not replay"
+            )
         );
         let replay = rebuilt.receipt;
         ensure!(
             &label_value(&replay, &predicate, check, condition)? == value,
-            "label disagrees with the assessed predicate"
+            TrainingRejection::new(
+                RejectionCode::ReplayMismatch,
+                "label disagrees with the assessed predicate"
+            )
         );
         let bound_signatures = l.roles("origin-attestation").collect::<BTreeSet<_>>();
         let arguments = origin::declared_arguments(
             |id| store.read(after, id, "read"),
             &receipt,
             &l.field::<String>("origin")?,
-        )?;
+        )
+        .map_err(|e| TrainingRejection::new(RejectionCode::OriginUnverified, e))?;
         let origins = arguments
             .into_iter()
             .map(|argument| {
@@ -344,12 +419,21 @@ impl TrainingReview<'_> {
                     .intersection(&bound_signatures)
                     .next()
                     .copied()
-                    .context("missing bound, admitted data-origin attestation")
+                    .ok_or_else(|| {
+                        TrainingRejection::new(
+                            RejectionCode::OriginUnverified,
+                            "missing bound, admitted data-origin attestation",
+                        )
+                        .into()
+                    })
             })
             .collect::<Result<BTreeSet<_>>>()?;
         ensure!(
             bound_signatures.len() == origins.len(),
-            "ambiguous origin attestations"
+            TrainingRejection::new(
+                RejectionCode::OriginUnverified,
+                "ambiguous origin attestations"
+            )
         );
         let witnesses = prospective::witnesses(self, &receipt, &original.arguments)?;
         let mut axes = BTreeSet::from([("claim".to_owned(), claim)]);
@@ -357,7 +441,10 @@ impl TrainingReview<'_> {
         let label = store.explain_for_training(after, &[ex.label], access);
         ensure!(
             features.frontier.is_empty() && label.frontier.is_empty(),
-            "unavailable, late, or prohibited training input"
+            TrainingRejection::new(
+                RejectionCode::InputUnavailable,
+                "unavailable, late, or prohibited training input"
+            )
         );
         for id in features
             .visited
@@ -370,7 +457,9 @@ impl TrainingReview<'_> {
             } else {
                 after
             };
-            let doc = store.read_for_training(horizon, id, access)?;
+            let doc = store
+                .read_for_training(horizon, id, access)
+                .map_err(|e| TrainingRejection::new(RejectionCode::InputUnavailable, e))?;
             for edge in doc.inputs {
                 if request.independent_roles.contains(&edge.role) {
                     axes.insert((edge.role, edge.target));
@@ -381,7 +470,10 @@ impl TrainingReview<'_> {
             let trust = &mut self.trust;
             ensure!(
                 trust.inventory.notice_search_complete(),
-                "requested notice horizon has unreadable notices or records of unknown kind"
+                TrainingRejection::new(
+                    RejectionCode::InputUnavailable,
+                    "requested notice horizon has unreadable notices or records of unknown kind"
+                )
             );
             let Assessment {
                 receipt: current,
@@ -393,7 +485,10 @@ impl TrainingReview<'_> {
                     && current.frontier.is_empty()
                     && label_value(&current, &predicate, check, condition)? == *value
                     && current.applicable_notices == replay.applicable_notices,
-                "label requires reassessment at the requested notice horizon"
+                TrainingRejection::new(
+                    RejectionCode::ReassessmentRequired,
+                    "label requires reassessment at the requested notice horizon"
+                )
             );
             let evidence = EvidenceView {
                 store,
@@ -421,7 +516,10 @@ impl TrainingReview<'_> {
                                 edge.target
                             ))
                         )? == CorrectionImpact::Outside,
-                    "an admitted input correction requires reassessment of a training dependency"
+                    TrainingRejection::new(
+                        RejectionCode::ReassessmentRequired,
+                        "an admitted input correction requires reassessment of a training dependency"
+                    )
                 );
             }
             for &id in &trust.inventory.notices {
@@ -442,14 +540,20 @@ impl TrainingReview<'_> {
                         .matching_targets(&label.visited)
                         .any(|target| !withdrawals.excludes_target(id, target));
                 if affects_training && !trust.signatures(id, &notice.scope, "notice").is_empty() {
-                    anyhow::bail!("an admitted notice affects a training dependency");
+                    anyhow::bail!(TrainingRejection::new(
+                        RejectionCode::ReassessmentRequired,
+                        "an admitted notice affects a training dependency"
+                    ));
                 }
             }
         }
         for axis in &request.independent_roles {
             ensure!(
                 axes.iter().any(|(role, _)| role == axis),
-                "unknown independence axis {axis}"
+                TrainingRejection::new(
+                    RejectionCode::MissingIndependenceAxis,
+                    format!("unknown independence axis {axis}")
+                )
             );
         }
         Ok(ValidatedExample {
@@ -576,33 +680,40 @@ impl Archive {
             let eligible = row.and_then(|example| {
                 ensure!(
                     example.groups.is_disjoint(&conflicts),
-                    "shared ancestor crosses declared partitions"
+                    TrainingRejection::new(
+                        RejectionCode::PartitionConflict,
+                        "shared ancestor crosses declared partitions"
+                    )
                 );
                 let row_key = (ex.label, &ex.features);
-                ensure!(exact_rows.insert(row_key), "duplicate training example");
+                ensure!(
+                    exact_rows.insert(row_key),
+                    TrainingRejection::new(
+                        RejectionCode::DuplicateExample,
+                        "duplicate training example"
+                    )
+                );
                 release_signatures.extend(example.release_attestations);
                 Ok(())
             });
             rows.push(TrainingRow {
                 label: ex.label,
-                rejection: eligible.err().map(|error| error.to_string()),
+                rejection: eligible.err().map(TrainingRejection::from_error),
             });
         }
         let mut links = vec![link("policy", request.policy)];
-        let mut included = vec![];
-        let mut withheld = BTreeMap::new();
+        let mut included_count = 0;
         for (ex, row) in request.examples.iter().zip(&rows) {
-            if let Some(reason) = &row.rejection {
-                withheld.insert(row.label, reason.clone());
+            if row.rejection.is_some() {
                 continue;
             }
-            included.push(row.label);
+            included_count += 1;
             let mut label = link("label", row.label);
-            label.qualifier = format!("{}:{}", included.len(), ex.partition);
+            label.qualifier = format!("{}:{}", included_count, ex.partition);
             links.push(label);
             for (i, &id) in ex.features.iter().enumerate() {
                 let mut feature = link("feature", id);
-                feature.qualifier = format!("{}:{i}", included.len());
+                feature.qualifier = format!("{}:{i}", included_count);
                 links.push(feature);
             }
         }
@@ -629,12 +740,12 @@ impl Archive {
                 "project": request.project,
                 "permission_checked_at": access.checked_at(),
                 "split_identity": "claim and declared dependency roles",
-                "exposure": if included.is_empty() { "no eligible examples" }
+                "exposure": if included_count == 0 { "no eligible examples" }
                     else if request.forecast_plan.is_some() { "controlled release" }
                     else { "retrospective or unknown" },
                 "binary": request.binary,
                 "independent_roles": request.independent_roles,
-                "withheld_count": request.examples.len()-included.len(),
+                "withheld_count": request.examples.len()-included_count,
                 "requested": request.examples.len(),
             }),
             links,
@@ -643,11 +754,6 @@ impl Archive {
         if let Some(transaction) = transaction {
             transaction.commit()?;
         }
-        Ok(Extraction {
-            manifest,
-            included,
-            withheld,
-            rows,
-        })
+        Ok(Extraction { manifest, rows })
     }
 }

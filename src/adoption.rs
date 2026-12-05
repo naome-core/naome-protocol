@@ -1,5 +1,5 @@
 use crate::{
-    profile::{Document, Kind, RESEARCH_POLICY, link, verify_attestation},
+    profile::{Document, Kind, PublicKey, RESEARCH_POLICY, link, verify_attestation},
     store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -41,7 +41,7 @@ impl Archive {
         &self,
         s: &Snapshot,
         request: &Adoption,
-        keys: &BTreeSet<String>,
+        keys: &BTreeSet<PublicKey>,
     ) -> Result<Id> {
         let transaction = self
             .db
@@ -80,13 +80,15 @@ impl Archive {
         let parent = plan.one("parent")?;
         let model = self.read(s, candidate, "read")?;
         let baseline = self.read(s, parent, "read")?;
+        let trial_signer = attestation.subject.parse::<PublicKey>()?;
+        // A controller may be named directly or identified by its Ed25519 key.
         ensure!(
             candidate != parent
                 && model.kind == Kind::Model
                 && baseline.kind == Kind::Model
                 && model.one("parent")? == parent
-                && model.field::<String>("controller")? != attestation.subject
-                && baseline.field::<String>("controller")? != attestation.subject,
+                && model.field::<String>("controller")?.parse().ok() != Some(trial_signer)
+                && baseline.field::<String>("controller")?.parse().ok() != Some(trial_signer),
             "independent trial control not established"
         );
         let training = model.one("training")?;

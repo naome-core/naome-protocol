@@ -338,7 +338,8 @@ impl ExpectedEvidence {
                 if std::mem::replace(&mut claimed[index], true) {
                     return Some("overlapping argument branch ranges".into());
                 }
-                let Some(matched) = remaining.iter().position(|&wanted| wanted == branch) else {
+                let encoded = serde_json::json!(branch);
+                let Some(matched) = remaining.iter().position(|&wanted| wanted == &encoded) else {
                     return Some(format!(
                         "wrong scientific branch for argument {}",
                         entry.argument
@@ -562,7 +563,7 @@ fn verdict(receipt: &Receipt) -> Result<String> {
     let scores: BTreeSet<_> = receipt
         .branches
         .iter()
-        .filter_map(|b| b["score"].as_str())
+        .filter_map(|branch| branch.score().map(|s| s.as_str()))
         .collect();
     if scores.is_empty() {
         Ok("unknown".into())

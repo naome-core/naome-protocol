@@ -194,8 +194,8 @@ fn review_order_and_another_transcription_preserve_the_reading_and_its_single_wi
                 let result = assess(&reader, &local, check)?;
                 assert_eq!(result.result, Some(Standing::Refuted));
                 assert_eq!(
-                    result.branches,
-                    [json!({"documents": 2, "distinct_source_records": 1})]
+                    json!(result.branches),
+                    json!([{"documents": 2, "distinct_source_records": 1}])
                 );
             }
         }

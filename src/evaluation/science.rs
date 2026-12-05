@@ -158,10 +158,10 @@ fn source_independence<'a>(
             // The immediate-source counts alone do not show this intersection.
             branch["shared_manuscript"] = json!(id);
         }
-        out.branches.push(branch);
+        out.branches.push(super::ReceiptBranch::Diagnostic(branch));
         Ok(Standing::Refuted)
     } else {
-        out.branches.push(branch);
+        out.branches.push(super::ReceiptBranch::Diagnostic(branch));
         out.open_named(
             "independent-custody",
             &[],
@@ -204,8 +204,9 @@ pub(super) fn evaluate<'a>(
             );
             let [before, after]: [i64; 2] = r.field("positions")?;
             let delta = i128::from(after) - i128::from(before);
-            out.branches
-                .push(json!({"raw_difference":delta.to_string()}));
+            out.branches.push(super::ReceiptBranch::Diagnostic(
+                json!({"raw_difference":delta.to_string()}),
+            ));
             if delta > i128::from(change.threshold) {
                 Standing::Supported
             } else {
@@ -217,7 +218,9 @@ pub(super) fn evaluate<'a>(
             let conclusion = finite_set
                 .context("missing finite-set proposition")?
                 .check_proof(c, theorem)?;
-            out.branches.push(json!({"conclusion": conclusion}));
+            out.branches.push(super::ReceiptBranch::Diagnostic(
+                json!({"conclusion": conclusion}),
+            ));
             Standing::Supported
         }
         ("domain-inclusion", "covers-domain") => {
@@ -230,8 +233,9 @@ pub(super) fn evaluate<'a>(
                 !witness.is_empty() && !witness.contains(&0),
                 "invalid coverage counterexample"
             );
-            out.branches
-                .push(json!({"counterexample":witness,"conclusion":conclusion}));
+            out.branches.push(super::ReceiptBranch::Diagnostic(
+                json!({"counterexample":witness,"conclusion":conclusion}),
+            ));
             Standing::Refuted
         }
         ("source-independence", "independent-witnesses") => {
@@ -262,18 +266,19 @@ pub(super) fn evaluate<'a>(
                 }
             }
             if unidentified.is_empty() {
-                out.branches
-                    .push(json!({"unique_reported_units":units.len()}));
+                out.branches.push(super::ReceiptBranch::Diagnostic(
+                    json!({"unique_reported_units":units.len()}),
+                ));
             } else {
                 out.unknown(
                     "respondent identity",
                     "respondent identity is unknown",
                     &unidentified,
                 );
-                out.branches.push(
+                out.branches.push(super::ReceiptBranch::Diagnostic(
                     json!({"response_records":responses.len(), "identified_units":units.len(),
                     "unidentified_responses":unidentified.len()}),
-                );
+                ));
             }
             if pred == "sample-reports" && !unidentified.is_empty() {
                 Standing::Unresolved
@@ -363,10 +368,13 @@ pub(super) fn evaluate<'a>(
                     counter = Some(json!({"trace":trace,"source_um":x,"target_um":y}));
                 }
             }
-            out.branches.push(json!({"reference_cases":cases}));
+            out.branches.push(super::ReceiptBranch::Diagnostic(
+                json!({"reference_cases":cases}),
+            ));
             if let Some(w) = counter {
-                out.branches
-                    .push(json!({"mapping":"counterexample","witness":w}));
+                out.branches.push(super::ReceiptBranch::Diagnostic(
+                    json!({"mapping":"counterexample","witness":w}),
+                ));
                 Standing::Refuted
             } else if !matches!(uf.as_str(), "endpoint-change" | "peak-to-peak") || mf != uf {
                 out.open_named(
@@ -376,11 +384,12 @@ pub(super) fn evaluate<'a>(
                 );
                 Standing::Unresolved
             } else if md < ud {
-                out.branches
-                    .push(json!({"mapping":"partial","domain_um":[0,md],"first_excluded_um":md+1}));
+                out.branches.push(super::ReceiptBranch::Diagnostic(
+                    json!({"mapping":"partial","domain_um":[0,md],"first_excluded_um":md+1}),
+                ));
                 Standing::Refuted
             } else {
-                out.branches.push(json!({"mapping":"exact","domain_um":[0,ud],"inverse":"multiply millimetres by 1000 on the declared lattice"}));
+                out.branches.push(super::ReceiptBranch::Diagnostic(json!({"mapping":"exact","domain_um":[0,ud],"inverse":"multiply millimetres by 1000 on the declared lattice"})));
                 Standing::Supported
             }
         }

@@ -2,7 +2,7 @@ use super::{AssessmentScope, OpenTask, Receipt, Standing, default_byte_limit};
 use crate::{
     executor::ReadbackAttestation,
     payload::CAPTURED_EVIDENCE_SCOPE,
-    profile::{DependencyRole, Document, Kind, Link},
+    profile::{DependencyRole, Document, Kind, Link, PublicKey},
     store::{
         Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader,
         Snapshot,
@@ -44,7 +44,7 @@ pub struct QuestionView {
 
 impl QuestionView {
     /// Apply the recipient's readback signer policy to the signatures verified in this view.
-    pub fn assess_readback_signers(&mut self, trusted: &BTreeSet<String>) {
+    pub fn assess_readback_signers(&mut self, trusted: &BTreeSet<PublicKey>) {
         for signature in self
             .records
             .iter_mut()

@@ -15,9 +15,9 @@
 \tagpdfsetup{activate,newattribute={columnhead}{/O /Table /Scope /Column}}
 \definecolor{ink}{HTML}{172D37}
 \definecolor{accent}{HTML}{00665C}
-\newcommand{\edition}{1.12}
-\newcommand{\editiondate}{1 December 2026}
-\newcommand{\naorelease}{v0.1.12}
+\newcommand{\edition}{1.13}
+\newcommand{\editiondate}{5 December 2026}
+\newcommand{\naorelease}{v0.1.13}
 \hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,linktoc=page,
   pdftitle={NAOME Research Evidence Protocol},pdfauthor={NAOME},
   pdfsubject={Conditional validity of scientific claims. White paper edition \edition, \editiondate.},
@@ -300,7 +300,7 @@ The selector profile defines how to compare a correction with a recorded use on 
 \paperitem \textbf{Open.} The use is coarse, supporting evidence is unavailable, or the coverage rule cannot be evaluated.
 \end{paperbullets}
 
-Trace affected and open uses through derivations and mappings to later arguments and decisions. Record where a partial search stopped. A correction confined to one reviewed case reopens that case. A corrected common premise affects every dependent case. A signed reassessment under the same policy may carry forward its treatment of a notice after the recipient checks the notice and authority at the signed horizon and traces any new premises. The new assessment cites the revised source and selector when available, the correction, the method and the earlier result. Apply the relevant check to the revised evidence or record the still-open obligation.
+Trace affected and open uses through derivations and mappings to later arguments and decisions. An impact report identifies the snapshot. Its \texttt{frontier} lists unresolved objects individually. Its \texttt{unscanned} field is null or identifies the unexamined suffix by its first record and the preceding cursor. A correction confined to one reviewed case reopens that case. A corrected common premise affects every dependent case. A signed reassessment under the same policy may carry forward its treatment of a notice after the recipient checks the notice and authority at the signed horizon and traces any new premises. The new assessment cites the revised source and selector when available, the correction, the method and the earlier result. Apply the relevant check to the revised evidence or record the still-open obligation.
 
 \topic{How selectors bind a correction to a use}
 Suppose a researcher used row~7 of a service-count table. The notice's \texttt{coverage} field contains a JSON object. The qualifier of the \texttt{source-input} edge is a text string. The following are the two values for the same whole-row selection, shown in JSON notation. The envelope encodes the second value as CBOR text.
@@ -589,14 +589,14 @@ For feasible decisions $d$, world states $w$, loss $L(d,w)$ and evidence $S$, an
 \paperformula{Expected value of sample information equals the minimum expected loss given current evidence minus the expected minimum loss after observing the outcome.}{\min_d \mathbb{E}[L(d,w)\mid S]-
 \mathbb{E}_{Y\mid S,a}\!\left[\min_d \mathbb{E}[L(d,w)\mid S,a,Y]\right].}
 
-Assume finite expected losses, attained minima, fixed feasible decisions and a specified outcome distribution. Given $S$, choosing $a$ reveals nothing further about $w$ and leaves the payoff-relevant state unchanged. Interventions require causal transitions and direct consequences. Subtract only costs in loss units. The question registers both \texttt{objective} and \texttt{loss\_unit}. Plan and request must match them. Otherwise keep costs and constraints separate. Record estimate, uncertainty and objective. Deductive or interpretive investigations may choose another policy.
+Assume finite expected losses, attained minima, fixed feasible decisions and a specified outcome distribution. Given $S$, choosing $a$ reveals nothing further about $w$ and leaves the payoff-relevant state unchanged. Interventions require causal transitions and direct consequences. Subtract only costs in loss units. The question registers both \texttt{objective} and \texttt{loss\_unit}. Plan and request must match them. Otherwise keep costs and constraints separate. The selection records one outcome per proposal edge in ascending identifier order. Each entry in \texttt{proposal\_outcomes} carries either \texttt{scored} with an exact gain numerator and positive denominator in decimal strings, or \texttt{ineligible} with a reason code. Only positive gains qualify for selection. Record estimate, uncertainty and objective. Deductive or interpretive investigations may choose another policy.
 
 Copying readings improves custody but retains their calibration. Independently checking the old reference may resolve the conflict. A new transition tests class-specific repeatability. Rank feasible actions by what they can reveal.
 
 A successor needs an interpretable question, scoped claim, path to its grounds, unresolved alternatives and means or limitations of checking them. It can revise the ranking rule, preserve a perishable sample or postpone action until the rights holder grants permission.
 
 \papersection{Cross-disciplinary training contract}\label{app:learning}
-The same archive can carry a clinical table, instrument trace or critical edition. An extraction binds two inventories, one for features and one for labels, and a policy independently admitted by the recipient. Inputs must be in their designated inventory and permitted for training through their dependency closure.
+The same archive can carry a clinical table, instrument trace or critical edition. An extraction binds two inventories, one for features and one for labels, and a policy independently admitted by the recipient. Inputs must be in their designated inventory and permitted for training through their dependency closure. The extraction returns one decision per requested example in input order. A withheld row records a rejection code and detail. Examples sharing a label can receive different decisions.
 
 \Needspace{8\baselineskip}
 \begin{papertable}{Rules for admitting examples into a training manifest.}{tab:training}{2}{F{0.2}E{0.8}}

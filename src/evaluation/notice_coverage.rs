@@ -2,7 +2,7 @@
 
 use crate::{
     profile::{
-        CALIBRATION_EVENT_IDENTITY, Document, Kind, PUBLIC, RESEARCH_POLICY, attest,
+        CALIBRATION_EVENT_IDENTITY, Document, Kind, PUBLIC, PublicKey, RESEARCH_POLICY, attest,
         verify_attestation,
     },
     store::{Archive, Snapshot},
@@ -71,7 +71,7 @@ fn verify_record(document: &Document) -> Result<()> {
     Ok(())
 }
 
-fn trusted_keys(policy: &Document) -> Result<BTreeSet<String>> {
+fn trusted_keys(policy: &Document) -> Result<BTreeSet<PublicKey>> {
     policy
         .fields
         .get("keys")
@@ -81,7 +81,11 @@ fn trusted_keys(policy: &Document) -> Result<BTreeSet<String>> {
         .map(Option::unwrap_or_default)
 }
 
-fn verify_signature(attestation: &Document, target: Id, trusted: &BTreeSet<String>) -> Result<()> {
+fn verify_signature(
+    attestation: &Document,
+    target: Id,
+    trusted: &BTreeSet<PublicKey>,
+) -> Result<()> {
     ensure!(target.is_record(), "expected a record identifier");
     verify_attestation(attestation, target, SCOPE, ROLE, RESEARCH_POLICY, trusted)
 }
@@ -98,14 +102,17 @@ pub(crate) fn is_classification(record: &crate::wire::Record) -> bool {
     let Ok(target) = doc.one("signed-original") else {
         return false;
     };
+    let Ok(signer) = doc.subject.parse() else {
+        return false;
+    };
     doc.scope == SCOPE
         && doc.fields.len() == 4
         && doc.inputs[0].qualifier.is_empty()
-        && verify_signature(&doc, target, &[doc.subject.clone()].into()).is_ok()
+        && verify_signature(&doc, target, &[signer].into()).is_ok()
 }
 
 pub(super) struct CoverageAuthority {
-    keys: BTreeSet<String>,
+    keys: BTreeSet<PublicKey>,
 }
 
 impl CoverageAuthority {
@@ -144,7 +151,7 @@ impl Archive {
         snapshot: &Snapshot,
         target: Id,
         signature: Id,
-        trusted: &BTreeSet<String>,
+        trusted: &BTreeSet<PublicKey>,
     ) -> Result<()> {
         self.with_read_view(|| {
             ensure!(

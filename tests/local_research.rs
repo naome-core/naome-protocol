@@ -671,8 +671,25 @@ fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
             (head == &signed).then_some(&signer)
         );
     }
+    let uppercase = json!(identifier(&signer).to_ascii_uppercase());
+    assert_eq!(
+        run(
+            &archive,
+            root,
+            &[
+                "verify",
+                identifier(&signed),
+                identifier(&signature),
+                identifier(&occurrence),
+                "readback",
+                "session",
+                identifier(&uppercase)
+            ]
+        )?,
+        "pass"
+    );
     let other = run(&archive, root, &["keygen", "another.key"])?;
-    for (trusted, expected) in [(&signer, true), (&other, false)] {
+    for (trusted, expected) in [(&signer, true), (&uppercase, true), (&other, false)] {
         let view = run(
             &archive,
             root,
@@ -1109,9 +1126,9 @@ fn question_finds_source_corrections_for_blob_and_descriptor_inputs() -> Result<
             vec![],
         )?;
         let corrected = archive.snapshot_id("measurements", [old].into())?;
-        let impact = archive.impact_head(corrected, notice, 100, Some(policy), false)?;
-        assert_eq!(impact["correction_authority"], json!(signature));
-        assert_eq!(impact["by_kind"]["occurrence"], json!([observation]));
+        let impact = archive.impact_head(corrected, notice, 100, Some(policy))?;
+        assert_eq!(impact.correction_authority, Some(signature));
+        assert_eq!(impact.by_kind["occurrence"], [observation].into());
         let inspect = |head: Id, budget| {
             run(
                 &path,

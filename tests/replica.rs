@@ -216,7 +216,7 @@ fn replica_verifies_an_archived_ed25519_attestation() -> Result<()> {
         "bench",
         "calibration",
         "research-policy",
-        &[issuer.to_owned()].into(),
+        &[issuer.parse()?].into(),
     )
 }
 

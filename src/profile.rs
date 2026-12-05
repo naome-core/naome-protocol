@@ -1,4 +1,6 @@
 mod measurement;
+mod public_key;
+pub use public_key::PublicKey;
 pub(crate) mod unique_json;
 
 use crate::wire::{Edge, Id, Record, Term};
@@ -468,7 +470,7 @@ pub fn attest(
     key: &ed25519_dalek::SigningKey,
 ) -> Result<Document> {
     use ed25519_dalek::Signer;
-    let public = hex::encode(key.verifying_key().to_bytes());
+    let public = PublicKey::from(key.verifying_key()).to_string();
     let msg = signature_message(target, &public, scope, role, context)?;
     Document::new(
         Kind::Attestation,
@@ -501,24 +503,20 @@ pub fn verify_attestation(
     scope: &str,
     role: &str,
     context: &str,
-    trusted: &BTreeSet<String>,
+    trusted: &BTreeSet<PublicKey>,
 ) -> Result<()> {
     ensure!(
         d.kind == Kind::Attestation && d.one("signed-original")? == target && d.scope == scope,
         "wrong attestation target or scope"
     );
+    let key = public_key::verifying_key(&d.subject)?;
     ensure!(
         d.field::<String>("scheme")? == "Ed25519"
             && d.field::<String>("role")? == role
             && d.field::<String>("context")? == context
-            && trusted.contains(&d.subject),
+            && trusted.contains(&key.into()),
         "untrusted credential or context"
     );
-    let key = ed25519_dalek::VerifyingKey::from_bytes(
-        &hex::decode(&d.subject)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("wrong key length"))?,
-    )?;
     let sig = ed25519_dalek::Signature::from_slice(&hex::decode(d.field::<String>("signature")?)?)?;
     key.verify_strict(
         &signature_message(target, &d.subject, scope, role, context)?,

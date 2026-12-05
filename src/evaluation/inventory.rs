@@ -3,7 +3,7 @@ use super::{
     notice_coverage::{CoverageAuthority, SearchRole, search_role},
 };
 use crate::{
-    profile::{Document, Kind, RESEARCH_POLICY, verify_attestation},
+    profile::{Document, Kind, PublicKey, RESEARCH_POLICY, verify_attestation},
     store::{Archive, ByteBudget, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -28,10 +28,10 @@ pub(crate) struct ReadInventory {
 }
 
 /// A suffix of the record order in the report's immutable snapshot.
-#[derive(Clone, Copy, Serialize)]
-pub(super) struct UnscannedRecords {
-    after: Option<Id>,
-    next: Id,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UnscannedRecords {
+    pub after: Option<Id>,
+    pub next: Id,
 }
 
 impl ReadInventory {
@@ -64,19 +64,13 @@ impl ReadInventory {
     pub(super) fn bounded(
         horizon: &InventoryReader<'_>,
         budget: usize,
-        compact: bool,
     ) -> Result<(Self, BTreeSet<Id>, Option<UnscannedRecords>)> {
         let mut inventory = Self::default();
         let mut frontier = BTreeSet::new();
         let mut remaining = budget;
         let mut after = None;
-        let mut unscanned = None;
         loop {
-            let limit = if compact {
-                remaining.saturating_add(1).min(128)
-            } else {
-                128
-            };
+            let limit = remaining.saturating_add(1).min(128);
             let page = horizon.records_after(after, limit)?;
             let finished = page.len() < limit;
             for id in page {
@@ -86,16 +80,16 @@ impl ReadInventory {
                         frontier.insert(id);
                     }
                 } else {
-                    unscanned.get_or_insert(UnscannedRecords { after, next: id });
-                    if compact {
-                        return Ok((inventory, frontier, unscanned));
-                    }
-                    frontier.insert(id);
+                    return Ok((
+                        inventory,
+                        frontier,
+                        Some(UnscannedRecords { after, next: id }),
+                    ));
                 }
                 after = Some(id);
             }
             if finished {
-                return Ok((inventory, frontier, unscanned));
+                return Ok((inventory, frontier, None));
             }
         }
     }
@@ -433,7 +427,7 @@ impl EvidenceView<'_, '_> {
         id: Id,
         scope: &str,
         role: &str,
-        trusted: &BTreeSet<String>,
+        trusted: &BTreeSet<PublicKey>,
     ) -> Option<Id> {
         self.signatures(id, scope, role, trusted).next()
     }
@@ -443,7 +437,7 @@ impl EvidenceView<'_, '_> {
         id: Id,
         scope: &'a str,
         role: &'a str,
-        trusted: &'a BTreeSet<String>,
+        trusted: &'a BTreeSet<PublicKey>,
     ) -> impl Iterator<Item = Id> + 'a {
         let readable = self.horizon.resolve(id).is_ok();
         self.inventory

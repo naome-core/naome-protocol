@@ -1209,13 +1209,15 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
             receipt
                 .branches
                 .iter()
-                .any(|b| b["condition"] == json!(cells[0]) && b["result"] == "supported")
+                .any(|b| b.condition() == Some(cells[0])
+                    && b.standing() == Some(Standing::Supported))
         );
         assert!(
             receipt
                 .branches
                 .iter()
-                .all(|b| b["condition"] != json!(cells[1]) || b["result"] == "unresolved")
+                .all(|b| b.condition() != Some(cells[1])
+                    || b.standing() == Some(Standing::Unresolved))
         );
         let assessed = db.snapshot("assessed", [head.id()?].into())?;
         sign(&db, receipt_id, SCOPE, "assessor", 4)?;
@@ -1247,7 +1249,9 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
                 "examples":[{"features":[feature],"label":label,"partition":"test"}]}),
                 )?;
                 assert_eq!(
-                    db.training_manifest(&request)?.included.contains(&label),
+                    db.training_manifest(&request)?
+                        .included()
+                        .any(|id| id == label),
                     admitted
                 );
             }
@@ -1461,7 +1465,7 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
         assert!(r.horizon_complete);
         assert_eq!(r.result, Some(expected));
         assert_eq!(r.branches.len(), 2);
-        assert!(r.branches.iter().all(|b| b["result"] == json!(expected)));
+        assert!(r.branches.iter().all(|b| b.standing() == Some(expected)));
         assert_eq!(
             r.argument_evidence[0]
                 .sources

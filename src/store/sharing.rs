@@ -410,7 +410,7 @@ impl Archive {
                         &d.scope,
                         &d.field::<String>("role")?,
                         &d.field::<String>("context")?,
-                        &[d.subject.clone()].into(),
+                        &[d.subject.parse()?].into(),
                     )?;
                 }
             }

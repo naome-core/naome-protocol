@@ -5,14 +5,14 @@ use super::{
     inventory::EvidenceView,
 };
 use crate::{
-    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind},
+    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, PublicKey},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-type Keys = BTreeMap<String, BTreeSet<String>>;
+type Keys = BTreeMap<String, BTreeSet<PublicKey>>;
 
 impl EvidenceView<'_, '_> {
     fn calibration(&self, id: Id) -> Result<&Document> {

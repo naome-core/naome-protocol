@@ -166,17 +166,17 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
     let transcript = assess(&archive, &head, &query)?;
     assert_eq!(transcript.result, Some(Standing::Refuted));
     assert_eq!(
-        transcript.branches[0]["reference_cases"][0]["target_mm"],
+        json!(transcript.branches[0])["reference_cases"][0]["target_mm"],
         expected_mm
     );
-    assert_eq!(transcript.branches[1]["witness"]["target_um"], -125);
+    assert_eq!(json!(transcript.branches[1])["witness"]["target_um"], -125);
     let id = super::deposit_receipt(&archive, &head, &query, &transcript)?;
     assert!(archive.replay_local_assessment(id)?.matches);
     Ok(())
 }
 
 #[test]
-fn compact_impact_at_a_head_reads_only_the_needed_inventory_pages() -> Result<()> {
+fn impact_at_a_head_reads_only_the_needed_inventory_pages() -> Result<()> {
     let archive = Archive::memory()?;
     archive.db.set_prepared_statement_cache_capacity(128);
     let public = Id::blob(PUBLIC);
@@ -203,13 +203,13 @@ fn compact_impact_at_a_head_reads_only_the_needed_inventory_pages() -> Result<()
             .reset_status(rusqlite::StatementStatus::Run))
     };
     page_reads()?;
-    let materialized = archive.impact_compact(&archive.head(head)?, notice, 1, None)?;
+    let materialized = archive.impact_with_policy(&archive.head(head)?, notice, 1, None)?;
     let full_reads = page_reads()?;
-    let paged = archive.impact_head(head, notice, 1, None, true)?;
+    let paged = archive.impact_head(head, notice, 1, None)?;
     let bounded_reads = page_reads()?;
     eprintln!("Impact inventory page reads: {bounded_reads} paged, {full_reads} materialized");
     assert_eq!(materialized, paged);
-    assert!(!paged["unscanned"].is_null());
+    assert!(paged.unscanned.is_some());
     assert!(
         bounded_reads > 0 && bounded_reads < full_reads,
         "bounded {bounded_reads}, materialized {full_reads}"

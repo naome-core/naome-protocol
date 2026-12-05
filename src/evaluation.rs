@@ -1,4 +1,6 @@
 mod argument_evidence;
+mod branch;
+pub use branch::ReceiptBranch;
 pub(crate) mod calibration_identity;
 pub(crate) mod correction;
 pub(crate) mod dependency_correction;
@@ -26,6 +28,7 @@ use dependency_correction::{
     correction_keys,
 };
 pub use impact::Impact;
+pub use inventory::UnscannedRecords;
 pub(crate) use inventory::{EvidenceView, ReadInventory};
 pub(crate) use measurement::MeasurementCoordinates;
 use measurement::Predicate;
@@ -42,7 +45,7 @@ fn check_only(predicate: &str) -> bool {
 }
 
 use crate::{
-    profile::{Document, Kind, RESEARCH_POLICY, link},
+    profile::{Document, Kind, PublicKey, RESEARCH_POLICY, link},
     store::{Archive, InventoryReadBudget, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -61,6 +64,16 @@ pub enum Status {
     Fail,
     Unknown,
     NotApplicable,
+}
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Unknown => "unknown",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,7 +136,7 @@ pub struct Receipt {
     pub checks: Vec<Check>,
     pub result: Option<Standing>,
     pub horizon_complete: bool,
-    pub branches: Vec<Value>,
+    pub branches: Vec<ReceiptBranch>,
     pub argument_evidence: Vec<ArgumentEvidence>,
     pub open_tasks: BTreeSet<OpenTask>,
     pub dependencies: BTreeSet<Id>,
@@ -192,7 +205,7 @@ impl<'db> EvaluationContext<'_, 'db> {
         }
     }
     fn signed(&self, id: Id, scope: &str, role: &str) -> Result<Id> {
-        let keys: BTreeMap<String, BTreeSet<String>> = self.policy.field("keys")?;
+        let keys: BTreeMap<String, BTreeSet<PublicKey>> = self.policy.field("keys")?;
         let trusted = keys.get(role).context("no admitted authority for role")?;
         self.evidence_view()
             .signature(id, scope, role, trusted)
@@ -419,7 +432,9 @@ impl<'db> EvaluationContext<'_, 'db> {
                 for source in outcome.roles("variant-source") {
                     proof.cite(outcome_id, source);
                 }
-                out.branches.push(json!({"training_target":target}));
+                out.branches.push(ReceiptBranch::Target {
+                    training_target: target,
+                });
                 Ok(vec![Standing::Supported])
             }
             "certified-hull" => {
@@ -438,12 +453,12 @@ impl<'db> EvaluationContext<'_, 'db> {
                 ensure!(hull[0] <= hull[1], "empty certified hull");
                 let score = Predicate::from_claim(c)?.score(hull);
                 proof.cite(id, p_id);
-                out.branches.push(json!({
-                    "hull": hull,
-                    "score": score,
-                    "mode": p.fields["mode"],
-                    "event": p.fields["event"],
-                }));
+                out.branches.push(ReceiptBranch::CertifiedHull {
+                    hull,
+                    score,
+                    mode: p.field("mode")?,
+                    event: p.field("event")?,
+                });
                 if check_only(&c.field::<String>("predicate")?) {
                     out.check(
                         "certified hull score",

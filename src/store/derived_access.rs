@@ -136,7 +136,7 @@ impl InventoryReader<'_> {
             .map(|edge| edge.target)
             .collect::<Vec<_>>();
         if doc.kind == Kind::Selection {
-            // Ranking can retain an open score for an ineligible plan. Issuing that
+            // Ranking can record an ineligible plan. Issuing that
             // selection still requires a readable grant covering every cited source.
             let mut access = Access::derived();
             let closure =

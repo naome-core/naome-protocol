@@ -4,7 +4,7 @@ use anyhow::Result;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{fixture_key, put, sign},
-    learning::{Example, LabelStanding, TrainingRequest},
+    learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, Link, PUBLIC, link},
     store::Archive,
     wire::Id,
@@ -143,9 +143,8 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
         peer.import_trusted_bundle(&archive.export(&head, "read")?)?;
         let expected_authority = (expected == Standing::Unresolved).then_some(signature);
         for db in [&archive, &peer] {
-            let impact =
-                db.impact_head(head.id()?, notice, query.budget, Some(query.policy), true)?;
-            assert_eq!(impact["correction_authority"], json!(expected_authority));
+            let impact = db.impact_head(head.id()?, notice, query.budget, Some(query.policy))?;
+            assert_eq!(impact.correction_authority, expected_authority);
         }
         assert!(receipt.horizon_complete && receipt.visible_notices.contains(&notice));
         assert_eq!(receipt.result, Some(expected));
@@ -287,8 +286,8 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
     assert!(!amended_head.objects.contains(&missing));
     let impact = archive.impact_with_policy(&amended_head, admitted, 1000, Some(policy))?;
     assert_eq!(
-        archive.impact_head(amended_head.id()?, admitted, 1000, Some(policy), false)?,
-        serde_json::to_value(&impact)?
+        archive.impact_head(amended_head.id()?, admitted, 1000, Some(policy))?,
+        impact
     );
     assert!(impact.frontier.is_empty());
     assert_eq!(impact.correction_authority, Some(authority));
@@ -358,9 +357,18 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
         binary: true,
     };
     let current = archive.training_manifest(&training)?;
-    assert!(current.withheld[&label].contains("reassessment"));
+    assert_eq!(
+        current.rows[0].rejection.as_ref().map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
+    );
     training.standing = LabelStanding::Historical;
-    assert_eq!(archive.training_manifest(&training)?.included, [label]);
+    assert_eq!(
+        archive
+            .training_manifest(&training)?
+            .included()
+            .collect::<Vec<_>>(),
+        [label]
+    );
 
     let revised = study.query(
         claim,
@@ -572,11 +580,13 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
     assert_eq!(limited.frontier.len(), 1);
     assert!(limited.frontier.iter().all(|id| id.is_record()));
     let next = *limited.frontier.first().unwrap();
-    let compact = archive.impact_compact(&larger, notice, query.budget, Some(query.policy))?;
-    assert_eq!(compact["snapshot"], json!(larger.id()?));
-    assert_eq!(compact["unscanned"]["next"], json!(next));
-    assert!(compact.get("outside_scope").is_none());
-    assert!(compact.get("correction_authority").is_none());
+    let impact = archive.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?;
+    assert_eq!(impact.snapshot, larger.id()?);
+    assert_eq!(impact.unscanned.unwrap().next, next);
+    // The final record also occurs as an explicit dependency of a scanned record.
+    assert_eq!(impact.frontier, [next].into());
+    assert!(impact.outside_scope.is_empty());
+    assert!(impact.correction_authority.is_none());
 
     let page =
         archive.argument_graph_page(&larger, query.target, "read", query.budget, 48, None)?;
@@ -615,18 +625,14 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     assert!(expected.by_kind["occurrence"].contains(&read));
     for budget in [0, 1, 16, 1000] {
         assert_eq!(
-            offline.impact_head(s.id()?, notice, budget, None, true)?,
-            offline.impact_compact(&s, notice, budget, None)?
-        );
-        assert_eq!(
-            offline.impact_head(s.id()?, notice, budget, None, false)?,
-            serde_json::to_value(offline.impact(&s, notice, budget)?)?
+            offline.impact_head(s.id()?, notice, budget, None)?,
+            offline.impact(&s, notice, budget)?
         );
     }
-    let routed = a.impact_head(s.id()?, notice, 16, None, false)?;
-    assert_eq!(routed, serde_json::to_value(&expected)?);
-    assert_eq!(routed, serde_json::to_value(a.impact(&s, notice, 16)?)?);
-    assert!(!offline.impact(&s, notice, 16)?.frontier.is_empty());
+    let routed = a.impact_head(s.id()?, notice, 16, None)?;
+    assert_eq!(routed, expected);
+    assert_eq!(routed, a.impact(&s, notice, 16)?);
+    assert!(offline.impact(&s, notice, 16)?.unscanned.is_some());
     Ok(())
 }
 
@@ -743,7 +749,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
                 &contradiction,
                 notice,
                 forged_notice_class,
-                &[key.clone()].into()
+                &[key.parse()?].into()
             )
             .is_err()
     );
@@ -767,7 +773,12 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     };
     let receiver = receive(&[omitted])?;
     let pinned = receiver.head(revised.id()?)?;
-    receiver.verify_notice_search_exclusion(&pinned, omitted, coverage_signature, &[key].into())?;
+    receiver.verify_notice_search_exclusion(
+        &pinned,
+        omitted,
+        coverage_signature,
+        &[key.parse()?].into(),
+    )?;
 
     let mut affected = affected_query;
     affected.arguments.extend(replacement.arguments);

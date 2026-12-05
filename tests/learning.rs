@@ -4,7 +4,7 @@ use anyhow::Result;
 use naome_protocol::{
     evaluation::{self, Query, Standing},
     fixture::{self, put},
-    learning::{Example, TrainingRequest},
+    learning::{Example, RejectionCode, TrainingRequest},
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
     wire::{Id, Record},
@@ -46,12 +46,15 @@ fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
         binary: true,
     };
     let m = a.training_manifest(&req)?;
-    assert!(m.included.is_empty());
-    assert_eq!(m.withheld.len(), 3);
-    for label in &i.labels[..2] {
+    assert!(m.included().next().is_none());
+    assert_eq!(
+        m.rows.iter().filter(|row| row.rejection.is_some()).count(),
+        3
+    );
+    for row in &m.rows[..2] {
         assert_eq!(
-            m.withheld[label],
-            "shared ancestor crosses declared partitions"
+            row.rejection.as_ref().map(|r| r.code),
+            Some(RejectionCode::PartitionConflict)
         );
     }
     let mut d = a.read(&s, i.labels[0], "read")?;
@@ -76,7 +79,7 @@ fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
         ],
         ..req
     };
-    assert!(a.training_manifest(&req)?.included.is_empty());
+    assert!(a.training_manifest(&req)?.included().next().is_none());
     assert!(a.export(&a.head(head)?, "train")?.omitted.contains(&sealed));
     Ok(())
 }
@@ -129,16 +132,16 @@ fn cross_partition_exclusions_are_symmetric_and_ignore_ineligible_rows() -> Resu
                 binary: true,
             };
             let split = db.training_manifest(&request)?;
-            assert_eq!(split.included, [case.labels[2]]);
+            assert_eq!(split.included().collect::<Vec<_>>(), [case.labels[2]]);
             assert_eq!(split.rows.len(), order.len());
             for (row, index) in split.rows.iter().zip(order) {
                 assert_eq!(row.label, candidates[index].label);
                 assert_eq!(
-                    row.rejection.as_deref(),
+                    row.rejection.as_ref().map(|r| r.code),
                     match index {
-                        0 | 1 => Some("shared ancestor crosses declared partitions"),
+                        0 | 1 => Some(RejectionCode::PartitionConflict),
                         2 => None,
-                        _ => Some("expected label"),
+                        _ => Some(RejectionCode::InvalidExample),
                     }
                 );
             }
@@ -413,15 +416,21 @@ fn training_reuses_inventories_without_widening_query_budgets() -> Result<()> {
         binary: true,
     };
     let current = archive.training_manifest(&request)?;
-    assert_eq!(current.included, labels[..1]);
-    for label in &labels[1..] {
+    assert_eq!(current.included().collect::<Vec<_>>(), labels[..1]);
+    for row in &current.rows[1..] {
         assert_eq!(
-            current.withheld[label],
-            "label requires reassessment at the requested notice horizon"
+            row.rejection.as_ref().map(|r| r.code),
+            Some(RejectionCode::ReassessmentRequired)
         );
     }
     request.standing = naome_protocol::learning::LabelStanding::Historical;
-    assert_eq!(archive.training_manifest(&request)?.included, labels);
+    assert_eq!(
+        archive
+            .training_manifest(&request)?
+            .included()
+            .collect::<Vec<_>>(),
+        labels
+    );
     Ok(())
 }
 
@@ -449,7 +458,7 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
     )?;
     let candidate = put(
         Kind::Model,
-        json!({"controller":"candidate owner"}),
+        json!({"controller":hex::encode_upper(fixture::fixture_key(22).verifying_key().to_bytes())}),
         vec![link("parent", parent), link("training", training)],
     )?;
     let plan = put(
@@ -493,11 +502,29 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
             observation,
             signature: sig,
         };
+        let candidate_key = fixture::fixture_key(22);
+        let same_controller =
+            fixture::sign(&a, observation, "held-out trial", "trial-controller", 22)?;
+        let same_controller_head = a.snapshot("same controller", [head.id()?].into())?;
+        let same_controller_request = Adoption {
+            signature: same_controller,
+            ..request
+        };
+        assert_eq!(
+            a.adoption(
+                &same_controller_head,
+                &same_controller_request,
+                &[candidate_key.verifying_key().into()].into()
+            )
+            .unwrap_err()
+            .to_string(),
+            "independent trial control not established"
+        );
         let result = a.adoption(
             &head,
             &request,
-            &[hex::encode(
-                fixture::fixture_key(21).verifying_key().to_bytes(),
+            &[naome_protocol::profile::PublicKey::from(
+                fixture::fixture_key(21).verifying_key(),
             )]
             .into(),
         );
@@ -515,8 +542,8 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
             let published = a.snapshot("trial decisions", [issued.id()?].into())?;
             let mut receiver = Archive::memory()?;
             receiver.import_trusted_bundle(&a.export(&published, "read")?)?;
-            let admitted = [hex::encode(
-                fixture::fixture_key(21).verifying_key().to_bytes(),
+            let admitted = [naome_protocol::profile::PublicKey::from(
+                fixture::fixture_key(21).verifying_key(),
             )]
             .into();
             for peer in [&a, &receiver] {
@@ -580,14 +607,17 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         binary: true,
     };
     let split = a.training_manifest(&req)?;
-    assert!(split.included.is_empty());
-    assert!(split.withheld[&i.labels[2]].contains("crosses declared partitions"));
+    assert!(split.included().next().is_none());
+    assert_eq!(
+        split.rows[0].rejection.as_ref().map(|r| r.code),
+        Some(RejectionCode::PartitionConflict)
+    );
     req.examples[1].partition = "train".into();
     let repeated = a.training_manifest(&req)?;
-    assert_eq!(repeated.included, [i.labels[2]]);
+    assert_eq!(repeated.included().collect::<Vec<_>>(), [i.labels[2]]);
     assert_eq!(
-        repeated.rows[1].rejection.as_deref(),
-        Some("duplicate training example")
+        repeated.rows[1].rejection.as_ref().map(|r| r.code),
+        Some(RejectionCode::DuplicateExample)
     );
 
     req.examples.push(Example {
@@ -601,8 +631,8 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
     let rows = &audit.fields["rows"];
     assert_eq!(*rows, serde_json::to_value(&review.extraction.rows)?);
     assert_eq!(rows[0], json!({"label":i.labels[2]}));
-    assert_eq!(rows[1]["rejection"], "duplicate training example");
-    assert_eq!(rows[2]["rejection"], "empty features or partition");
+    assert_eq!(rows[1]["rejection"]["code"], "duplicate_example");
+    assert_eq!(rows[2]["rejection"]["code"], "invalid_example");
     let rejected: Vec<_> = audit
         .inputs
         .iter()
@@ -620,15 +650,30 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         label: incorrect_id,
         partition: "train".into(),
     }];
-    assert!(a.training_manifest(&req)?.withheld[&incorrect_id].contains("declared origin"));
+    assert_eq!(
+        a.training_manifest(&req)?.rows[0]
+            .rejection
+            .as_ref()
+            .map(|r| r.code),
+        Some(RejectionCode::OriginUnverified)
+    );
 
     let notice = fixture::notice(&a, i.calibration, 80, 1)?;
     let corrected = a.snapshot("corrected", [i.published].into())?;
     req.label_head = corrected.id()?;
     req.examples[0].label = i.labels[2];
-    assert!(a.training_manifest(&req)?.withheld[&i.labels[2]].contains("reassessment"));
+    assert_eq!(
+        a.training_manifest(&req)?.rows[0]
+            .rejection
+            .as_ref()
+            .map(|r| r.code),
+        Some(RejectionCode::ReassessmentRequired)
+    );
     req.standing = LabelStanding::Historical;
-    assert_eq!(a.training_manifest(&req)?.included, vec![i.labels[2]]);
+    assert_eq!(
+        a.training_manifest(&req)?.included().collect::<Vec<_>>(),
+        vec![i.labels[2]]
+    );
     let rec = evaluation::assess(&a, &corrected, &i.queries[2])?;
     assert!(rec.applicable_notices.contains(&notice));
     assert_eq!(rec.result, Some(Standing::Refuted));
@@ -640,7 +685,10 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
         .id()?;
     req.standing = LabelStanding::Current;
     req.examples[0].label = label;
-    assert_eq!(a.training_manifest(&req)?.included, vec![label]);
+    assert_eq!(
+        a.training_manifest(&req)?.included().collect::<Vec<_>>(),
+        vec![label]
+    );
     Ok(())
 }
 
@@ -788,17 +836,17 @@ fn check_outcome_cutoff(
         }],
     })?;
     if early || use_outcome_feature {
-        assert!(result.included.is_empty());
+        assert!(result.included().next().is_none());
         assert_eq!(
-            result.withheld[&label],
+            result.rows[0].rejection.as_ref().unwrap().code,
             if early {
-                "outcome evidence visible at the feature cutoff"
+                RejectionCode::OutcomeExposed
             } else {
-                "unavailable, late, or prohibited training input"
+                RejectionCode::InputUnavailable
             }
         );
     } else {
-        assert_eq!(result.included, [label]);
+        assert_eq!(result.included().collect::<Vec<_>>(), [label]);
     }
     Ok(())
 }
@@ -888,13 +936,13 @@ fn prospective_training_requires_an_admitted_witness_and_concealed_outcomes() ->
             }],
         };
         let result = a.training_manifest(&req)?;
-        assert!(result.included.is_empty());
+        assert!(result.included().next().is_none());
         assert_eq!(
-            result.withheld[&label],
+            result.rows[0].rejection.as_ref().unwrap().code,
             if signed {
-                "outcome evidence visible at the feature cutoff"
+                RejectionCode::OutcomeExposed
             } else {
-                "no admitted release signature at the receipt horizon"
+                RejectionCode::ReleaseUnverified
             }
         );
         let manifest = a.read(
@@ -1183,7 +1231,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         }
         let query = q.clone();
         let receipt = evaluation::assess(&b, &imported, &query)?;
-        assert_eq!(receipt.branches[0]["training_target"], expected);
+        assert_eq!(json!(receipt.branches[0])["training_target"], expected);
         assert_eq!(receipt.result, Some(Standing::Supported));
         let id = evaluation::deposit_receipt(&b, &imported, &query, &receipt)?;
         let head = b.snapshot("typed receipts", [source.id()?].into())?;
@@ -1219,15 +1267,15 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         independent_roles: BTreeSet::new(),
         binary: false,
     };
-    assert_eq!(b.training_manifest(&req)?.included.len(), 4);
+    assert_eq!(b.training_manifest(&req)?.included().count(), 4);
     req.binary = true;
-    assert!(b.training_manifest(&req)?.included.is_empty());
+    assert!(b.training_manifest(&req)?.included().next().is_none());
     req.binary = false;
     req.project = Some("different-study".into());
-    assert!(b.training_manifest(&req)?.included.is_empty());
+    assert!(b.training_manifest(&req)?.included().next().is_none());
     req.project = Some("methods-study".into());
     req.examples[0].features = vec![expired];
-    assert_eq!(b.training_manifest(&req)?.included.len(), 3);
+    assert_eq!(b.training_manifest(&req)?.included().count(), 3);
     assert!(b.export(&head, "train")?.omitted.contains(&restricted));
     let query = &queries[1];
     let original_argument = a.read(&source, query.arguments[0], "read")?;
@@ -1440,7 +1488,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
         let (_, receipt) = db.assess_and_deposit(head, &q)?;
         assert_eq!(receipt.result, Some(Standing::Contested));
         assert_eq!(
-            receipt.branches[0]["training_target"],
+            json!(receipt.branches[0])["training_target"],
             bound(target(995, 3))
         );
 
@@ -1450,7 +1498,7 @@ fn typed_labels_compare_exact_values_across_representations() -> Result<()> {
             json!({"target":claim,"policy":policy,"arguments":[first],"budget":1000}),
         )?;
         let mut changed = evaluation::assess(&db, &head, &q)?;
-        changed.branches[0]["training_target"] = target(993, 3);
+        changed.branches[0] = serde_json::from_value(json!({"training_target":target(993, 3)}))?;
         assert!(evaluation::deposit_receipt(&db, &head, &q, &changed).is_err());
         // A received assessment may still contain a value issued by an older writer.
         let (valid_id, _) = db.assess_and_deposit(head.id()?, &q)?;
@@ -1604,8 +1652,8 @@ fn adoption_checks_each_protected_tasks_declared_roles_at_precommitment() -> Res
     let missing_ancestor = model(vec![link("training", empty), link("parent", undocumented)])?;
     let clean_ancestor = model(vec![link("training", empty), link("parent", parent)])?;
     let protected = put(Kind::Manifest, json!({}), vec![link("task", task)])?;
-    let keys = [hex::encode(
-        fixture::fixture_key(21).verifying_key().to_bytes(),
+    let keys = [naome_protocol::profile::PublicKey::from(
+        fixture::fixture_key(21).verifying_key(),
     )]
     .into();
     let ancestral_training = put(Kind::Manifest, json!({}), vec![link("example", observed)])?;

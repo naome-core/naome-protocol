@@ -1,6 +1,8 @@
 use crate::{
-    evaluation::{MeasurementCoordinates, Query, default_byte_limit},
-    profile::{Document, Kind, PROFILE, PUBLIC, READ_ONLY, RESEARCH_POLICY, attest, link},
+    evaluation::{Query, default_byte_limit},
+    profile::{
+        Document, Kind, PROFILE, PUBLIC, PublicKey, READ_ONLY, RESEARCH_POLICY, attest, link,
+    },
     store::{Archive, Bundle, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -48,10 +50,15 @@ impl Archive {
             &mut replay.bytes_left,
         )?;
         let original: Query = r.field("original_query")?;
-        let branch = &verified.branches[0];
-        let MeasurementCoordinates { mode, event } =
-            MeasurementCoordinates::parse(branch.get("mode"), branch.get("event"))?;
-        let hull: [i64; 2] = serde_json::from_value(branch["hull"].clone())?;
+        let (mode, event, hull) = match &verified.branches[0] {
+            crate::evaluation::ReceiptBranch::Measurement {
+                mode, event, hull, ..
+            }
+            | crate::evaluation::ReceiptBranch::CertifiedHull {
+                mode, event, hull, ..
+            } => (mode, event, hull),
+            _ => anyhow::bail!("projection requires a measurement hull"),
+        };
         let c = self.read(&horizon, original.target, "read")?;
         let threshold: i64 = c.field("threshold")?;
         let band: [i64; 2] = c.field("band")?;
@@ -81,7 +88,7 @@ impl Archive {
             &attest(projection, &c.scope, "projection", RESEARCH_POLICY, key)?,
             disclosure_access,
         )?;
-        let signer = hex::encode(key.verifying_key().to_bytes());
+        let signer = PublicKey::from(key.verifying_key()).to_string();
         let policy = archive.document(
             &Document::new(
                 Kind::Policy,

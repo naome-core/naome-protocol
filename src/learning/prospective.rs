@@ -1,4 +1,4 @@
-use super::TrainingReview;
+use super::{RejectionCode, TrainingRejection, TrainingReview};
 use crate::{
     profile::{Document, Kind, TrainingAccess},
     store::{Archive, Snapshot},
@@ -77,10 +77,16 @@ impl CutoffPayloads {
                 })
             });
             if verified.is_ok() {
-                anyhow::bail!("outcome evidence visible at the feature cutoff");
+                anyhow::bail!(TrainingRejection::new(
+                    RejectionCode::OutcomeExposed,
+                    "outcome evidence visible at the feature cutoff"
+                ));
             }
         }
-        anyhow::bail!("equivalent outcome payload unavailable at the feature cutoff")
+        anyhow::bail!(TrainingRejection::new(
+            RejectionCode::InputUnavailable,
+            "equivalent outcome payload unavailable at the feature cutoff"
+        ))
     }
 
     /// Compact JSON already has its blob ID in the inventory. Only padded
@@ -131,7 +137,10 @@ impl CutoffPayloads {
         });
         ensure!(
             !values.contains(&value),
-            "outcome evidence visible at the feature cutoff"
+            TrainingRejection::new(
+                RejectionCode::OutcomeExposed,
+                "outcome evidence visible at the feature cutoff"
+            )
         );
         Ok(())
     }
@@ -152,7 +161,10 @@ impl CutoffPayloads {
             descriptor.materialize(length, &mut bytes, resolve)?;
             ensure!(
                 !before.objects.contains(&Id::blob(&bytes)),
-                "outcome evidence visible at the feature cutoff"
+                TrainingRejection::new(
+                    RejectionCode::OutcomeExposed,
+                    "outcome evidence visible at the feature cutoff"
+                )
             );
             if descriptor.subject == "application/json"
                 && let Some(inner) = json_value_id(&bytes)
@@ -162,7 +174,10 @@ impl CutoffPayloads {
                         && !self
                             .padded_json_blobs(store, before, access)
                             .contains(&inner),
-                    "outcome evidence visible at the feature cutoff"
+                    TrainingRejection::new(
+                        RejectionCode::OutcomeExposed,
+                        "outcome evidence visible at the feature cutoff"
+                    )
                 );
                 self.check_json_descriptors(store, before, access, inner)?;
             }
@@ -203,7 +218,10 @@ pub(super) fn witnesses(
         store
             .read_for_training(before, plan, access)
             .is_ok_and(|d| d.kind == Kind::Plan),
-        "registered forecast plan unavailable at feature cutoff"
+        TrainingRejection::new(
+            RejectionCode::InputUnavailable,
+            "registered forecast plan unavailable at feature cutoff"
+        )
     );
     let mut checked_outcomes = BTreeSet::new();
     for &id in arguments {
@@ -218,13 +236,21 @@ pub(super) fn witnesses(
                 && witness.one("feature-cutoff")? == request.feature_cutoff
                 && witness.field::<bool>("concealed")?
                 && witness.field::<u64>("sealed")? < witness.field::<u64>("released")?,
-            "missing controlled pre-outcome cutoff"
+            TrainingRejection::new(
+                RejectionCode::ReleaseUnverified,
+                "missing controlled pre-outcome cutoff"
+            )
         );
         let signature = trust
             .signatures(witness_id, &witness.scope, "release")
             .into_iter()
             .find(|id| store.resolve_for_training(historical, *id, access).is_ok())
-            .context("no admitted release signature at the receipt horizon")?;
+            .ok_or_else(|| {
+                TrainingRejection::new(
+                    RejectionCode::ReleaseUnverified,
+                    "no admitted release signature at the receipt horizon",
+                )
+            })?;
         let mut outcomes: Vec<_> = argument.outcome_inputs().collect();
         ensure!(
             !outcomes.is_empty(),
@@ -236,11 +262,17 @@ pub(super) fn witnesses(
             }
             ensure!(
                 !before.objects.contains(&outcome),
-                "outcome evidence visible at the feature cutoff"
+                TrainingRejection::new(
+                    RejectionCode::OutcomeExposed,
+                    "outcome evidence visible at the feature cutoff"
+                )
             );
             ensure!(
                 historical.objects.contains(&outcome),
-                "declared outcome evidence unavailable at the receipt horizon"
+                TrainingRejection::new(
+                    RejectionCode::InputUnavailable,
+                    "declared outcome evidence unavailable at the receipt horizon"
+                )
             );
             if outcome.is_record() {
                 let evidence = store.read_for_training(historical, outcome, access)?;

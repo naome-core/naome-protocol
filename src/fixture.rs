@@ -257,13 +257,13 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         binary: true,
     })?;
     ensure!(
-        extraction.included.len() == 4,
+        extraction.included().count() == 4,
         "fixture training labels withheld: {:?}",
-        extraction.withheld
+        extraction.rows
     );
     let training = extraction.manifest;
     let mut positives = 0;
-    for &id in &extraction.included {
+    for id in extraction.included() {
         let label = store.read(&labeled, id, "train")?;
         if matches!(
             label.field::<String>("value")?.as_str(),
@@ -273,7 +273,7 @@ pub fn seed(store: &Archive) -> Result<Investigation> {
         }
     }
     let weights = store.blob(
-        &serde_json::to_vec(&[positives + 1, extraction.included.len() + 2])?,
+        &serde_json::to_vec(&[positives + 1, extraction.included().count() + 2])?,
         Id::blob(PUBLIC),
     )?;
     let model = bar(
@@ -329,15 +329,18 @@ fn check_measurement(
         (index < 2 && receipt.result.is_none()) || (index >= 2 && receipt.result == Some(expected)),
         "unexpected assessment: {receipt:?}"
     );
-    let mut branches: Vec<_> = receipt
+    let mut branches = receipt
         .branches
         .iter()
-        .map(|row| (row["hull"].to_string(), row["score"].to_string()))
-        .collect();
-    let mut expected: Vec<_> = expected_branches
-        .iter()
-        .map(|(hull, score)| (json!(hull).to_string(), json!(score).to_string()))
-        .collect();
+        .map(|branch| match branch {
+            crate::evaluation::ReceiptBranch::Measurement { hull, score, .. }
+            | crate::evaluation::ReceiptBranch::CertifiedHull { hull, score, .. } => {
+                Ok((*hull, score.as_str()))
+            }
+            _ => anyhow::bail!("unexpected non-measurement branch"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut expected = expected_branches.to_vec();
     branches.sort();
     expected.sort();
     ensure!(branches == expected, "branch disagreement");
@@ -421,7 +424,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
 
             archive.label(&head, receipt, "synthetic", None, None)?;
             for branch in &r.branches {
-                let condition: Id = serde_json::from_value(branch["notice"].clone())?;
+                let condition: Id = branch.condition().context("missing calibration notice")?;
                 archive.label(&head, receipt, "synthetic", None, Some(condition))?;
             }
         }
