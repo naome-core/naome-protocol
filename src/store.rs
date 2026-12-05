@@ -117,6 +117,7 @@ pub struct Page {
 pub enum ArchiveError {
     UnsupportedArchiveSchema,
     UnknownSnapshot,
+    InvalidSnapshotParent,
     NoFullTip,
     AmbiguousTip,
     InvalidRecordCursor,
@@ -131,6 +132,7 @@ impl std::fmt::Display for ArchiveError {
             Self::NoFullTip => "no full local tip to continue",
             Self::AmbiguousTip => "multiple local tips compete for continuation; select a source or an explicit parent",
             Self::UnknownSnapshot => "unknown snapshot",
+            Self::InvalidSnapshotParent => "snapshot parents must be manifest blob identifiers",
             Self::StagingLimitExceeded => "archive staging limit exceeded",
         })
     }

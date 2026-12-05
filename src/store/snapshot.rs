@@ -722,6 +722,7 @@ impl Archive {
         drop(rows);
         let (parent, water, epoch, source) = full.ok_or(ArchiveError::NoFullTip)?;
         ensure!(!competing_append, ArchiveError::AmbiguousTip);
+        self.snapshot_header(parent)?;
         let head = if (water, epoch) == self.archive_revision()? {
             parent
         } else {
@@ -1085,6 +1086,31 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuing_a_cached_full_seal_checks_its_logical_parents() -> Result<()> {
+        let archive = Archive::memory()?;
+        let mut manifest = archive.snapshot("valid", BTreeSet::new())?.manifest;
+        manifest.source = "cached".into();
+        manifest.parents = [Id::record(b"question")].into();
+        let id = manifest.id()?.to_string();
+        archive.register_snapshot(&manifest, false)?;
+        archive
+            .db
+            .execute("INSERT INTO custody_tips VALUES('cached',?)", [&id])?;
+        let (water, epoch) = archive.archive_revision()?;
+        archive.db.execute(
+            "INSERT INTO archive_seals(id,source,parents,high_water,epoch,withdrawal_serial)
+             VALUES(?,'cached',?,?,?,0)",
+            params![id, serde_json::to_string(&manifest.parents)?, water, epoch],
+        )?;
+        let error = archive.continue_snapshot("cached").unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&ArchiveError::InvalidSnapshotParent)
+        );
+        Ok(())
+    }
 
     #[test]
     fn an_earlier_cut_inherits_withheld_evidence_from_the_review_view() -> Result<()> {

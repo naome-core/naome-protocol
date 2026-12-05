@@ -14,7 +14,7 @@ pub(super) fn validate_parents(parents: &BTreeSet<Id>) -> Result<()> {
     );
     ensure!(
         parents.iter().all(|id| id.blob_digest().is_some()),
-        "snapshot parents must be manifest blob identifiers"
+        super::ArchiveError::InvalidSnapshotParent
     );
     Ok(())
 }
