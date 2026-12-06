@@ -438,6 +438,43 @@ fn qualification_sample() -> Result<()> {
 }
 
 #[test]
+fn federation_charges_withdrawals_and_traversal_to_the_same_review() -> Result<()> {
+    let a = store()?;
+    let b = store()?;
+    let target = Item::blob(b"retained observation".to_vec(), public());
+    let id = target.member.id;
+    let first = a.custody_append("first", None, &[target])?.head;
+    let second = b
+        .custody_append("second", None, &[specimen(2, Kind::Claim, None)])?
+        .head;
+    for archive in [&a, &b] {
+        let unrelated = archive.blob(b"retired observation", public())?.id;
+        archive.withdraw(unrelated)?;
+    }
+    let federation = view(&[first, second]);
+    let stores = [(&a, first), (&b, second)];
+    // Two withdrawal checks, two target probes and one traversal step per head.
+    // A correction search also follows the access edge and visits the grant in both heads.
+    for (corrections, required) in [(false, 6), (true, 9)] {
+        let run = |budget| {
+            if corrections {
+                federation.corrections(&stores, id, budget)
+            } else {
+                federation.review(&stores, id, budget)
+            }
+        };
+        assert_eq!(
+            run(required - 1)?.outcome,
+            ReviewOutcome::Open {
+                reason: ReviewOpenReason::BudgetExhausted
+            }
+        );
+        assert_eq!(run(required)?.outcome, ReviewOutcome::Outside);
+    }
+    Ok(())
+}
+
+#[test]
 fn federation_closes_a_remote_premise_only_when_its_source_is_present() -> Result<()> {
     let a = store()?;
     let b = store()?;

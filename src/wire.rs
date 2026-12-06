@@ -97,20 +97,16 @@ impl fmt::Display for Id {
 impl FromStr for Id {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
+        let mut digest = [0; 32];
+        ensure!(s.len() == 4 + 2 * digest.len(), "invalid identifier length");
         let mut parts = s.split(':');
         let suite_text = parts.next().context("missing suite")?;
         let suite = suite_text.parse()?;
         let class_text = parts.next().context("missing class")?;
         let class = class_text.parse()?;
         let encoded = parts.next().context("missing digest")?;
-        let mut digest = [0; 32];
-        let id = if encoded.len() == 2 * digest.len() {
-            hex::decode_to_slice(encoded, &mut digest)?;
-            Self::checked_reference(suite, class, &digest)?
-        } else {
-            // Preserve the hex and reference diagnostics for malformed lengths.
-            Self::checked_reference(suite, class, &hex::decode(encoded)?)?
-        };
+        hex::decode_to_slice(encoded, &mut digest)?;
+        let id = Self::checked_reference(suite, class, &digest)?;
         ensure!(
             suite_text.len() == 1
                 && class_text.len() == 1

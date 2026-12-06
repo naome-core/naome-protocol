@@ -1661,6 +1661,21 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
             );
         }
     }
+    query.required_notices.push(prior);
+    std::fs::write(
+        dir.path().join("cases.json"),
+        serde_json::to_vec(&json!({
+            "sample": {"family":"metrology", "packet":"packet.json", "query":query}
+        }))?,
+    )?;
+    for (limit, admitted) in [(steps, false), (steps + 1, true)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nao"))
+            .arg("suite")
+            .arg(dir.path())
+            .args(["--max-total-steps", &limit.to_string()])
+            .output()?;
+        assert_eq!(output.status.success(), admitted);
+    }
     Ok(())
 }
 
@@ -1678,6 +1693,49 @@ fn library_grades_current_receipts_with_the_adjudicated_key() -> Result<()> {
     let mut reports = run(&suite, &cases)?;
     let good = grade(&cases, &key, &reports)?;
     assert_eq!((good.total, good.correct), (1, 1));
+    let original = reports[case].query.clone();
+    for field in [
+        "budget",
+        "byte_limit",
+        "previous_receipts",
+        "required_notices",
+        "current_at",
+    ] {
+        let query = &mut reports.get_mut(case).unwrap().query;
+        match field {
+            "budget" => query.budget += 1,
+            "byte_limit" => query.byte_limit -= 1,
+            "previous_receipts" => query.previous_receipts.push(Id::blob(b"previous")),
+            "required_notices" => query.required_notices.push(Id::blob(b"notice")),
+            _ => query.current_at = Some(42),
+        }
+        let mismatched = grade(&cases, &key, &reports)?;
+        assert_eq!(mismatched.correct, 0, "{field}");
+        assert!(
+            mismatched.evidence_failures[case].contains("query"),
+            "{field}"
+        );
+        reports.get_mut(case).unwrap().query = original.clone();
+    }
+    let mut stale = serde_json::to_value(&reports)?;
+    stale[case].as_object_mut().unwrap().remove("query");
+    stale[case]["target"] = json!(original.target);
+    stale[case]["policy"] = json!(original.policy);
+    assert!(serde_json::from_value::<naome_protocol::conformance::Submissions>(stale).is_err());
+    let saved_range = reports[case].receipt.argument_evidence[0].checks.clone();
+    let end = reports[case].receipt.checks.len();
+    reports.get_mut(case).unwrap().receipt.argument_evidence[0].checks = end..end + 1;
+    assert!(grade(&cases, &key, &reports)?.evidence_failures[case].contains("check ranges"));
+    reports.get_mut(case).unwrap().receipt.argument_evidence[0].checks = saved_range;
+    for (complete, unresolved) in [(false, BTreeSet::new()), (true, [original.target].into())] {
+        reports.get_mut(case).unwrap().receipt.notice_search = Some(evaluation::NoticeSearch {
+            complete,
+            unresolved_records: unresolved,
+            classified_records: None,
+        });
+        assert_eq!(grade(&cases, &key, &reports)?.correct, 0);
+    }
+    reports.get_mut(case).unwrap().receipt.notice_search = None;
     reports.get_mut(case).unwrap().head = Id::blob(b"another snapshot");
     let bad = grade(&cases, &key, &reports)?;
     assert_eq!(bad.correct, 0);
@@ -1706,12 +1764,15 @@ fn suite_library_exposes_the_receipt_and_its_query_context() -> Result<()> {
         },
     )]
     .into();
+    let mut excessive = query.clone();
+    excessive.budget = 100_001;
+    assert!(evaluation::assess(&archive, &head, &excessive).is_err());
+    excessive = query.clone();
+    excessive.byte_limit = evaluation::default_byte_limit() + 1;
+    assert!(evaluation::assess(&archive, &head, &excessive).is_err());
     let results = run(dir.path(), &cases)?;
     let sample = &results["sample"];
-    assert_eq!(
-        (sample.head, sample.target, sample.policy),
-        (seed.s0, query.target, query.policy)
-    );
+    assert_eq!((sample.head, &sample.query), (seed.s0, query));
     assert_eq!(sample.receipt.result, Some(Standing::Supported));
     assert_eq!(
         sample.receipt.argument_evidence[0].argument,
@@ -1738,6 +1799,33 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         .output()?;
     assert!(grade.status.success());
     let score: Value = serde_json::from_slice(&grade.stdout)?;
+    for path in [
+        cases.join("cases.json"),
+        cases.join("evidence.json"),
+        submission.clone(),
+    ] {
+        let bytes = std::fs::read(&path)?;
+        let entries: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;
+        let (name, value) = entries.iter().next().unwrap();
+        let duplicate = format!(
+            "{{{}:{},{}",
+            serde_json::to_string(name)?,
+            value,
+            std::str::from_utf8(&bytes)?
+                .trim_start()
+                .strip_prefix('{')
+                .unwrap()
+        );
+        std::fs::write(&path, duplicate)?;
+        let result = Command::new(nao)
+            .arg("grade")
+            .arg(&cases)
+            .arg(&submission)
+            .output()?;
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate key"));
+        std::fs::write(path, bytes)?;
+    }
     let suite_id = score["suite_id"].as_str().unwrap();
     let pinned_grade = || {
         Command::new(nao)
@@ -2071,8 +2159,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
         name.into(),
         CaseReceipt {
             head: head.id()?,
-            target: claim,
-            policy,
+            query: cases[name].query.clone(),
             receipt,
         },
     )]

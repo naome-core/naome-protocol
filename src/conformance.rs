@@ -212,22 +212,34 @@ impl ExpectedEvidence {
             "case {id} lacks adjudicated argument contributions"
         );
         let examined = receipt.argument_evidence.iter().map(|arg| &arg.argument);
+        let mut previous_end = 0;
+        let valid_check_ranges = receipt.argument_evidence.iter().all(|arg| {
+            let range = &arg.checks;
+            let valid = previous_end <= range.start && receipt.checks.get(range.clone()).is_some();
+            previous_end = range.end;
+            valid
+        });
         Ok(
             if !receipt.horizon_complete
                 || !receipt.frontier.is_empty()
                 || receipt.unscanned_records_from.is_some()
+                || receipt
+                    .notice_search
+                    .as_ref()
+                    .is_some_and(|search| !search.complete || !search.unresolved_records.is_empty())
             {
                 Some("incomplete evidence horizon".into())
+            } else if !examined.eq(case.query.arguments.iter()) {
+                Some("examined arguments differ from the query".into())
             } else if entry.head != self.head
-                || entry.target != case.query.target
-                || entry.policy != case.query.policy
+                || entry.query != case.query
                 || ![case.query.target, case.query.policy]
                     .iter()
                     .all(|id| receipt.dependencies.contains(id))
             {
-                Some("wrong snapshot, target or policy".into())
-            } else if !examined.eq(case.query.arguments.iter()) {
-                Some("examined arguments differ from the query".into())
+                Some("wrong snapshot or assessment query".into())
+            } else if !valid_check_ranges {
+                Some("invalid argument check ranges".into())
             } else {
                 self.checks
                     .iter()
@@ -345,10 +357,10 @@ impl ExpectedEvidence {
 pub type SuiteKey = BTreeMap<String, ExpectedEvidence>;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaseReceipt {
     pub head: Id,
-    pub target: Id,
-    pub policy: Id,
+    pub query: Query,
     pub receipt: Receipt,
 }
 pub type Submissions = BTreeMap<String, CaseReceipt>;
@@ -356,7 +368,7 @@ pub type Submissions = BTreeMap<String, CaseReceipt>;
 /// Receiver-owned ceilings on the sum of the work requested by all suite cases.
 #[derive(clap::Args)]
 pub struct SuiteWork {
-    /// Maximum evaluation steps for scans and arguments, plus one per previous receipt reference.
+    /// Maximum evaluation steps for scans and arguments, plus one per previous receipt or required notice.
     #[arg(long, default_value_t = Self::default().max_total_steps)]
     max_total_steps: u64,
     /// Maximum sum of declared evaluation byte budgets for all cases.
@@ -383,6 +395,7 @@ impl SuiteWork {
             let charge = (1 + q.arguments.len() as u64)
                 .checked_mul(q.budget.max(1) as u64)
                 .and_then(|steps| steps.checked_add(q.previous_receipts.len() as u64))
+                .and_then(|steps| steps.checked_add(q.required_notices.len() as u64))
                 .context("suite step charge overflow")?;
             steps = steps
                 .checked_sub(charge)
@@ -565,8 +578,7 @@ fn visit_cases(
                 key,
                 CaseReceipt {
                     head,
-                    target: query.target,
-                    policy: query.policy,
+                    query: query.clone(),
                     receipt,
                 },
             )?;

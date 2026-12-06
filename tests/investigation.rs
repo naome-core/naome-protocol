@@ -25,6 +25,35 @@ fn cli(path: &Path, args: &[&str]) -> Result<Output> {
 }
 
 #[test]
+fn resource_maps_require_one_amount_per_named_unit() -> Result<()> {
+    use naome_protocol::investigation::Selection;
+    let id = Id::blob(b"input");
+    let request = json!({"attempt":"one","actor":"lab","subject":"sample","operation":"observe",
+        "decision":id,"authority":id,"signature":id,"costs":{"samples":1}});
+    let selection = json!({"question":id,"proposals":[],"ceilings":{"samples":1},
+        "objective":"observation","loss_unit":"points"});
+    for (value, reserve) in [(request, true), (selection, false)] {
+        let bytes = serde_json::to_string(&value)?;
+        let parse = |raw: &str| {
+            if reserve {
+                serde_json::from_str::<Request>(raw).map(drop)
+            } else {
+                serde_json::from_str::<Selection>(raw).map(drop)
+            }
+        };
+        parse(&bytes)?;
+        let ambiguous = bytes.replace(r#""samples":1"#, r#""samples":2,"samples":1"#);
+        assert!(
+            parse(&ambiguous)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate key")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn ambiguous_execution_survives_restart_and_shared_reservations() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("state");
@@ -496,23 +525,22 @@ fn payload_length_is_checked_before_the_next_extent_is_read() -> Result<()> {
             .unwrap_err();
         assert_eq!(error.downcast_ref(), Some(&expected), "{error:#}");
         assert_eq!(output, first);
+        let destination = dir.path().join("recovered");
+        let result = cli(
+            &path,
+            &[
+                "recover",
+                &head.id()?.to_string(),
+                &descriptor.to_string(),
+                destination.to_str().unwrap(),
+                "--bytes",
+                &budget.to_string(),
+            ],
+        )?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(&expected.to_string()));
+        assert!(!destination.exists());
     }
-
-    let destination = dir.path().join("recovered");
-    let result = cli(
-        &path,
-        &[
-            "recover",
-            &head.id()?.to_string(),
-            &shorter.to_string(),
-            destination.to_str().unwrap(),
-            "--bytes",
-            &budget.to_string(),
-        ],
-    )?;
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("digest or length disagrees"));
-    assert!(!destination.exists());
     Ok(())
 }
 

@@ -623,6 +623,7 @@ impl<'db> EvaluationContext<'_, 'db> {
     }
 }
 pub fn assess(store: &Archive, s: &Snapshot, q: &Query) -> Result<Receipt> {
+    check_receipt_budget(q)?;
     store.with_read_view(|| {
         s.ensure_hydrated()?;
         Ok(assess_with_inventory(store, s, q, &mut ReadInventory::default())?.receipt)

@@ -71,7 +71,7 @@ impl Archive {
         h: &Head,
         tree: &mut Tree<'_>,
         budget: usize,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         // Custody is live: a pinned inventory alone does not prove continued availability.
         let sql = "SELECT object FROM custody_withdrawal_log WHERE serial>coalesce((SELECT serial FROM custody_grant_checks WHERE head=?1),0) ORDER BY serial LIMIT ?2";
         let mut statement = self.db.prepare_cached(sql)?;
@@ -89,7 +89,7 @@ impl Archive {
                 ReviewOpenReason::WithdrawnMember
             );
         }
-        Ok(())
+        Ok(budget - checked)
     }
 }
 impl Federation {
@@ -137,6 +137,7 @@ impl Federation {
                 ReviewOpenReason::MissingPinnedSource
             );
 
+            let mut remaining = budget;
             let mut present = false;
             let mut unresolved = BTreeSet::new();
             for &(store, id) in stores {
@@ -150,13 +151,15 @@ impl Federation {
                     ReviewOpenReason::IncompleteCoverage
                 );
                 unresolved.extend(h.unresolved.iter().copied());
-                store.check_withdrawals(h, tree, budget)?;
+                remaining = store.check_withdrawals(h, tree, remaining)?;
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or(ReviewOpenReason::BudgetExhausted)?;
                 present |= tree.get(h.tree, &object(target))?.is_some();
             }
             ensure!(present, ReviewOpenReason::TargetOutsideView);
             let mut pending = VecDeque::from([target]);
             let mut visited = BTreeSet::from([target]);
-            let mut remaining = budget;
             for id in unresolved {
                 let mut found = false;
                 for (h, tree) in &mut inventories {

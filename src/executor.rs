@@ -18,6 +18,7 @@ pub struct Request {
     pub decision: Id,
     pub authority: Id,
     pub signature: Id,
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub costs: BTreeMap<String, u64>,
 }
 #[derive(Debug, Serialize, PartialEq, Eq)]

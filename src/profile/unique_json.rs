@@ -1,18 +1,35 @@
 //! Read research fields before a map can discard an earlier value of the same key.
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
 pub(super) fn fields<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<BTreeMap<String, Value>, D::Error> {
-    input.deserialize_map(Fields)
+    input.deserialize_map(UniqueNames(JsonValue))
 }
 
-struct Fields;
+/// Decode named resources and case IDs before a map can overwrite an earlier entry.
+pub(crate) fn named<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, V>, D::Error> {
+    input.deserialize_map(UniqueNames(PhantomData::<V>))
+}
 
-impl<'de> Visitor<'de> for Fields {
-    type Value = BTreeMap<String, Value>;
+#[cfg(feature = "cli")]
+pub(crate) fn named_from_slice<V: de::DeserializeOwned>(
+    bytes: &[u8],
+) -> serde_json::Result<BTreeMap<String, V>> {
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let entries = named(&mut decoder)?;
+    decoder.end()?;
+    Ok(entries)
+}
+
+struct UniqueNames<S>(S);
+
+impl<'de, S: Copy + DeserializeSeed<'de>> Visitor<'de> for UniqueNames<S> {
+    type Value = BTreeMap<String, S::Value>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an object with unique keys")
@@ -23,7 +40,7 @@ impl<'de> Visitor<'de> for Fields {
         while let Some(key) = map.next_key::<String>()? {
             match fields.entry(key) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(map.next_value_seed(JsonValue)?);
+                    entry.insert(map.next_value_seed(self.0)?);
                 }
                 std::collections::btree_map::Entry::Occupied(entry) => {
                     return Err(de::Error::custom(format!(
@@ -37,6 +54,7 @@ impl<'de> Visitor<'de> for Fields {
     }
 }
 
+#[derive(Clone, Copy)]
 struct JsonValue;
 
 pub(crate) fn value<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Error> {
@@ -59,7 +77,9 @@ impl<'de> Visitor<'de> for JsonValue {
     }
 
     fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Value, M::Error> {
-        Ok(Value::Object(Fields.visit_map(map)?.into_iter().collect()))
+        Ok(Value::Object(
+            UniqueNames(JsonValue).visit_map(map)?.into_iter().collect(),
+        ))
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {

@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{Receiver, sync_channel},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
     thread,
     time::{Duration, Instant},
 };
@@ -23,7 +23,7 @@ const MEDIA_TIMEOUT: Duration = Duration::from_secs(600);
 /// It keeps the encoders warm for the lifetime of this handle.
 pub struct EmbeddingGemma {
     child: Child,
-    input: Option<BufWriter<ChildStdin>>,
+    input: Option<SyncSender<Value>>,
     responses: Receiver<Result<Value>>,
     model: Id,
 }
@@ -37,7 +37,7 @@ impl EmbeddingGemma {
             directory.is_dir(),
             "expected a local EmbeddingGemma 2 model directory"
         );
-        let mut child = Command::new(python)
+        let child = Command::new(python)
             .args([
                 "-I",
                 "-X",
@@ -55,21 +55,35 @@ impl EmbeddingGemma {
             .stderr(Stdio::inherit())
             .spawn()
             .context("start the local EmbeddingGemma 2 Python worker")?;
-        let input = BufWriter::new(child.stdin.take().context("worker stdin unavailable")?);
+        Self::connect(child)
+    }
+
+    fn connect(mut child: Child) -> Result<Self> {
+        let mut input = BufWriter::new(child.stdin.take().context("worker stdin unavailable")?);
         let mut output = BufReader::new(child.stdout.take().context("worker stdout unavailable")?);
+        let (requests, incoming) = sync_channel(1);
         let (send, responses) = sync_channel(1);
         thread::spawn(move || {
-            loop {
-                let response = read_response(&mut output);
-                let finished = response.is_err();
-                if send.send(response).is_err() || finished {
+            // Read the greeting first. Each subsequent request has one write and one response.
+            if send.send(read_response(&mut output)).is_err() {
+                return;
+            }
+            for request in incoming {
+                let result = (|| {
+                    serde_json::to_writer(&mut input, &request)?;
+                    input.write_all(b"\n")?;
+                    input.flush()?;
+                    read_response(&mut output)
+                })();
+                let finished = result.is_err();
+                if send.send(result).is_err() || finished {
                     break;
                 }
             }
         });
         let mut worker = Self {
             child,
-            input: Some(input),
+            input: Some(requests),
             responses,
             model: Id::blob(&[]),
         };
@@ -125,17 +139,11 @@ impl EmbeddingGemma {
         }
     }
 
-    fn request<T: DeserializeOwned>(&mut self, request: &Value, timeout: Duration) -> Result<T> {
-        let write = (|| -> Result<()> {
-            let input = self.input.as_mut().context("worker input closed")?;
-            serde_json::to_writer(&mut *input, request)?;
-            input.write_all(b"\n")?;
-            input.flush()?;
-            Ok(())
-        })();
-        if let Err(error) = write {
+    fn request<T: DeserializeOwned>(&mut self, request: Value, timeout: Duration) -> Result<T> {
+        let input = self.input.as_ref().context("worker input closed")?;
+        if input.try_send(request).is_err() {
             self.invalidate();
-            return Err(error);
+            bail!("worker input unavailable");
         }
         self.response(timeout)
     }
@@ -188,7 +196,7 @@ impl Embedder for EmbeddingGemma {
             EmbeddingInput::Passage => "Document",
         };
         self.request(
-            &json!({"kind": "text", "prompt": prompt, "text": text}),
+            json!({"kind": "text", "prompt": prompt, "text": text}),
             WORKER_TIMEOUT,
         )
     }
@@ -199,12 +207,47 @@ impl Embedder for EmbeddingGemma {
         input: MediaInput<'_>,
     ) -> Result<EmbeddedMedia> {
         self.request(
-            &json!({
+            json!({
                 "kind": "media",
                 "media_type": media_type(input.media_type),
                 "data": STANDARD.encode(input.bytes),
             }),
             MEDIA_TIMEOUT,
         )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_deadline_includes_delivery_to_a_busy_worker() -> Result<()> {
+        // A request-level error leaves the session usable. The worker then stays busy.
+        let script = r#"
+            printf '{"dimensions":768,"fingerprint":"%064d"}\n' 0
+            IFS= read -r request && printf '{"error":"unsupported input"}\n'
+            IFS= read -r request && printf '%s\n' "$request"
+            exec sleep 10
+        "#;
+        let child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut worker = EmbeddingGemma::connect(child)?;
+        let error = worker
+            .request::<Value>(json!("first"), WORKER_TIMEOUT)
+            .unwrap_err();
+        assert!(error.to_string().contains("unsupported input"), "{error:#}");
+        let echoed: String = worker.request(json!("second"), WORKER_TIMEOUT)?;
+        assert_eq!(echoed, "second");
+
+        let error = worker
+            .request::<Value>(json!("x".repeat(2 << 20)), Duration::from_millis(100))
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(worker.input.is_none());
+        Ok(())
     }
 }

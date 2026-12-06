@@ -64,6 +64,13 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
             "unknown kit notation or rules"
         );
     }
+    let supplied: BTreeSet<_> = res.values().map(|bytes| Id::blob(bytes)).collect();
+    ensure!(
+        [crate::profile::PROFILE, crate::profile::PUBLIC]
+            .iter()
+            .all(|bytes| supplied.contains(&Id::blob(bytes))),
+        "missing bootstrap profile or public access descriptor"
+    );
     let coverage: BTreeSet<_> = k.5.iter().map(|c| (c[1].as_str(), c[4].as_str())).collect();
     ensure!(
         [
@@ -101,7 +108,10 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
                 "interpretation" => {
                     let r = Record::decode(b)?;
                     ensure!(ctx == b"[]", "unsupported interpretation context");
-                    if r.profile == Id::blob(crate::profile::PROFILE) && r.critical.is_empty() {
+                    if supplied.contains(&r.profile)
+                        && crate::profile::supported_profile(r.profile).is_some()
+                        && r.critical.is_empty()
+                    {
                         ("pass", b"known-profile".to_vec())
                     } else {
                         ("unknown", b"missing-profile".to_vec())

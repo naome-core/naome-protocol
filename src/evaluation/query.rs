@@ -68,7 +68,7 @@ impl SelectedArguments {
 pub type Query = AssessmentQuery<SelectedArguments>;
 pub(crate) type QueryInput = AssessmentQuery<Vec<Id>>;
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AssessmentQuery<A> {
     pub target: Id,

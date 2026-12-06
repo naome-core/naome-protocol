@@ -115,6 +115,7 @@ pub enum Command {
         #[arg(long)]
         receipt: bool,
         target: Id,
+        /// Total withdrawal checks, membership probes, graph steps and index matches across the federation.
         #[arg(long, default_value_t = 1000)]
         budget: usize,
     },

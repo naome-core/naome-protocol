@@ -342,6 +342,7 @@ impl Archive {
 pub struct Selection {
     pub question: Id,
     pub proposals: BTreeSet<Id>,
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub ceilings: std::collections::BTreeMap<String, u64>,
     pub objective: String,
     pub loss_unit: String,
