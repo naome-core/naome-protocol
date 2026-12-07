@@ -4,8 +4,12 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from archive import build, verify
+from archive import Archive, build, verify
+from diagnostics import diagnose
+from read_paper import bind, excerpts
+from readings import exchange_readings
 from qualify import PUBLIC_PIN, REFERENCE
 from reference import Reference, digest, encoded, grade, outcome, paper_evidence, write
 from sources import measurements
@@ -75,6 +79,60 @@ class ScientificControls(unittest.TestCase):
                                     ({q['work']: (set(), set())}, 'unrecoverable_evidence'),
                                     ({q['work']: (set(a['evidence']), set())}, 'correct')]:
             self.assertEqual(grade(full, submission, available)['by_question'][q['id']], expected)
+
+    def test_reader_binds_only_selected_evidence(self):
+        sections = [('A', 'An orchard on a steep slope.'), ('B', 'Four nesting sites along the river.')]
+        selected, complete = excerpts(sections, 'How many nesting sites?')
+        self.assertTrue(complete)
+        result = bind(dict(status='answered', value='four', evidence=[2]), selected, complete)
+        self.assertEqual(result['evidence'], ['B'])
+        with self.assertRaisesRegex(ValueError, 'unavailable excerpt'):
+            bind(dict(status='answered', value='four', evidence=[3]), selected, complete)
+        abstention = dict(status='unanswerable', value=None, evidence=[])
+        self.assertEqual(bind(abstention, selected, False)['status'], 'unmapped')
+        self.assertEqual(bind(abstention, selected, True)['status'], 'unanswerable')
+
+    def test_reading_handoff_preserves_unsupported_citations_and_work_binding(self):
+        binary = os.environ.get('NAO_BINARY')
+        if not binary:
+            self.skipTest('set NAO_BINARY to the candidate executable')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            source = encoded(dict(title='Test', abstract='Four nesting sites.', full_text=[], figures_and_tables=[]))
+            sha = digest(source)
+            (path / sha).write_bytes(source)
+            work = dict(id='w', sha256=sha, bytes=len(source), media='application/json', split='development')
+            q = dict(id='q', work='w', kind='paper-question', question='How many sites?')
+            ref = SimpleNamespace(works={'w': work}, questions={'q': q}, pin=digest(b'trial'), split='all')
+            original = path / 'source-archive'
+            info = build(binary, ref, path, original)
+            answer = dict(id='q', status='answered', value='four', evidence=['unavailable'], source_sha256=sha)
+            submission = dict(reference_pin=ref.pin, answers=[answer])
+            method = dict(reader='test observer')
+            report = exchange_readings(binary, ref, original, submission, method, path / 'recipient', info['head'])
+            self.assertEqual(report['unresolved_citations'], {'q': ['unavailable']})
+            reader = Archive(binary, path / 'recipient' / 'readings.sqlite')
+            record = reader.run('show', report['head'], report['records']['q'])
+            self.assertEqual(record['kind'], 'derivation')
+            self.assertEqual(record['fields'], answer)
+            answer['source_sha256'] = 'another work'
+            with self.assertRaisesRegex(ValueError, 'different source'):
+                exchange_readings(binary, ref, original, submission, method, path / 'invalid', info['head'])
+            self.assertFalse((path / 'invalid').exists())
+
+    def test_diagnostics_preserve_alternative_evidence_and_reader_failures(self):
+        questions = {k: {'kind': 'paper-question', 'work': 'paper'} for k in ('a', 'b', 'c')}
+        key = {qid: {'alternatives': [{'value': 'yes', 'evidence': ['figure']}]} for qid in questions}
+        key['b']['alternatives'].append({'value': None, 'evidence': []})
+        key['c']['alternatives'].append({'value': 'no', 'evidence': ['passage']})
+        ref = SimpleNamespace(questions=questions, read_key=lambda: key)
+        submission = {'answers': [{'id': q, 'reader': 'no-scientific-reader-supplied'} for q in questions]}
+        outcome = {q: 'unmapped' for q in questions}
+        data = diagnose(ref, submission, outcome, {'paper': ({'passage'}, {'figure'})})
+        self.assertEqual(data['paper_reference_blockers'], {'a': [['figure_or_table_bytes_absent']]})
+        self.assertEqual(data['by_reader']['no-scientific-reader-supplied']['unmapped'], 3)
+        self.assertEqual(data['paper_reference_recoverability']['at_least_one_recoverable_accepted_alternative'],
+                         {'unmapped': 2})
 
     def test_published_decimal_precision(self):
         data = b'Certified value: 100.21\r\nData: Y\r\n---\r\n  0.010\r\n -1.02\r\n'

@@ -180,6 +180,38 @@ fn document(root: &Path, archive: &Path, value: Value) -> Result<Value> {
 }
 
 #[test]
+fn question_view_exposes_the_recorded_question_when_no_title_is_present() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let db = root.join("research.sqlite");
+    let archive = Archive::open(&db)?;
+    let mut cases = Vec::new();
+    for (fields, expected) in [
+        (
+            json!({"question":"Which material was used?"}),
+            json!("Which material was used?"),
+        ),
+        (
+            json!({"title":"Material study","question":"Which material was used?"}),
+            json!("Material study"),
+        ),
+    ] {
+        let doc = Document::new(Kind::Question, "materials", "study", fields, vec![])?;
+        cases.push((archive.document(&doc, Id::blob(PUBLIC))?, expected));
+    }
+    let head = archive
+        .snapshot_id("recorded questions", Default::default())?
+        .to_string();
+    drop(archive);
+    for (id, expected) in cases {
+        let result = run(&db, root, &["question", &id.to_string(), "--head", &head])?;
+        assert_eq!(result["records"][0]["id"], json!(id));
+        assert_eq!(result["records"][0]["text"], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();

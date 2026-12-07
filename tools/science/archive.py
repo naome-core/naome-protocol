@@ -172,21 +172,18 @@ def paper_passages(path):
     return passages, figures
 
 
-def verify(binary, reference, archive_folder, scratch, expected_head, reader=None):
-    start = time.monotonic()
+def frozen_sender(binary, reference, archive_folder, expected_head):
     folder = Path(archive_folder)
     info = load_json((folder / 'receipt.json').read_bytes())
     if info.get('split', 'all') != reference.split or info['head'] != expected_head:
         raise ValueError('archive split or head differs from the requested custody boundary')
     if info['reference_pin'] != reference.pin:
         raise ValueError('archive and externally pinned reference differ')
-    sender = Archive(binary, (folder / 'science.sqlite').resolve(strict=True))
-    total_bytes = sum(work['bytes'] for work in reference.works.values())
-    receiver = Archive(binary, scratch / 'recipient.sqlite')
-    pages = transfer(sender, receiver, info['head'], scratch, total_bytes)
-    transferred = time.monotonic()
-    head = info['head']
-    root = receiver.run('show', head, info['root'])
+    return Archive(binary, (folder / 'science.sqlite').resolve(strict=True)), info['root']
+
+
+def inventory(receiver, reference, head, root_id):
+    root = receiver.run('show', head, root_id)
     if root['kind'] != 'manifest' or root['fields'] != {'reference_pin': reference.pin}:
         raise ValueError('wrong scientific manifest at received head')
     works = {}
@@ -201,19 +198,32 @@ def verify(binary, reference, archive_folder, scratch, expected_head, reader=Non
         works[wid] = (rid, descriptor)
     if works.keys() != reference.works.keys():
         raise ValueError('incomplete received work inventory')
-    questions = defaultdict(list)
-    seen = set()
+    questions = {}
     for rid in targets(root, 'question'):
         doc = receiver.run('show', head, rid)
         qid = doc['subject']
         q = reference.questions.get(qid)
-        if (not q or qid in seen or doc['kind'] != 'question' or doc['fields'] != q
+        if (not q or qid in questions or doc['kind'] != 'question' or doc['fields'] != q
                 or targets(doc, 'work') != [works[q['work']][0]]):
             raise ValueError('received question differs from the frozen source or work binding')
-        seen.add(qid)
-        questions[q['work']].append(doc['fields'])
-    if seen != reference.questions.keys():
+        questions[qid] = (rid, doc['fields'])
+    if questions.keys() != reference.questions.keys():
         raise ValueError('incomplete received question inventory')
+    return works, questions
+
+
+def verify(binary, reference, archive_folder, scratch, expected_head, reader=None):
+    start = time.monotonic()
+    sender, root_id = frozen_sender(binary, reference, archive_folder, expected_head)
+    head = expected_head
+    total_bytes = sum(work['bytes'] for work in reference.works.values())
+    receiver = Archive(binary, scratch / 'recipient.sqlite')
+    pages = transfer(sender, receiver, head, scratch, total_bytes)
+    transferred = time.monotonic()
+    works, question_records = inventory(receiver, reference, head, root_id)
+    questions = defaultdict(list)
+    for _, question in question_records.values():
+        questions[question['work']].append(question)
     recovered = scratch / 'recovered'
     answers = []
     available = {}
@@ -239,7 +249,7 @@ def verify(binary, reference, archive_folder, scratch, expected_head, reader=Non
     end = time.monotonic()
     return {'reference_pin': reference.pin, 'split': reference.split, 'answers': answers}, dict(
         verified_works=len(works), source_families=len({w['family'] for w in reference.works.values()}),
-        verified_source_bytes=total_bytes, verified_questions=len(seen), exchange_pages=pages,
+        verified_source_bytes=total_bytes, verified_questions=len(question_records), exchange_pages=pages,
         head=head, exchange_seconds=round(transferred-start, 3),
         recovery_and_inspection_seconds=round(end-transferred-decision_seconds, 3),
         reader_seconds=round(decision_seconds, 3), offline_seconds=round(end-start, 3)), available

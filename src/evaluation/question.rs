@@ -530,6 +530,7 @@ fn question_record(
                 .find_map(|key| document.field(key).ok())
         })
         .or_else(|| match document.kind {
+            Kind::Question => document.field("question").ok(),
             Kind::Occurrence => document.field("detail").ok(),
             Kind::Closure => document.field("result").ok(),
             _ => None,

@@ -12,8 +12,10 @@ from pathlib import Path
 
 from archive import build, paper_passages, verify
 from audit import audit_published
+from diagnostics import diagnose
 from reference import Reference, digest, grade, load_json, paper_evidence, write
 from sources import hydrate
+from readings import exchange_readings
 
 
 REFERENCE = Path(__file__).resolve().parents[2] / 'tests/fixtures/science'
@@ -29,6 +31,10 @@ def main():
   python3 tools/science/qualify.py build NAO SOURCES ARCHIVE
   python3 tools/science/qualify.py verify NAO ARCHIVE OUTPUT --expected-head HEAD
   python3 tools/science/qualify.py grade OUTPUT/submission.json ANOTHER_REPORT.json
+  python3 tools/science/qualify.py handoff-readings NAO ARCHIVE OUTPUT/submission.json METHOD.json READINGS --expected-head HEAD
+For a local text reader, see tools/science/read_paper.py --help and pass it to verify --reader.
+The handoff records supplied answers as derivations. Recoverability of a citation and the
+scientific assessment of its content are separate checks.
 Use the head returned by build. Use --split before each subcommand for separate development
 and public-qualification archives. The same reference lock is used for both. Supply a
 separate frozen reference and --pin for a private examination. Exit 0 means the command
@@ -57,6 +63,13 @@ reference disagreement, missing passages, source coverage and timings.""")
                        'Reads a JSON object with question, work and source_path on stdin. Emits one JSON '
                        'answer with status, value and evidence. Use answered or unanswerable with page '
                        'selectors (pdf-page:N, one-based) or SHA-256 of exact QASPER evidence paragraphs.')
+    handoff = commands.add_parser('handoff-readings', help='Transfer reported text answers and cited sources to a fresh archive (PDFs require pypdfium2)')
+    handoff.add_argument('binary', type=Path)
+    handoff.add_argument('archive', type=Path)
+    handoff.add_argument('submission', type=Path)
+    handoff.add_argument('method', type=Path, help='JSON object describing the reported reading method')
+    handoff.add_argument('output', type=Path, help='New directory for readings.sqlite and the custody receipt')
+    handoff.add_argument('--expected-head', required=True)
     score = commands.add_parser('grade', help='Grade source-bound answers from an independent scientific reader')
     score.add_argument('submission', type=Path)
     score.add_argument('report', type=Path)
@@ -76,6 +89,11 @@ reference disagreement, missing passages, source coverage and timings.""")
     if args.command == 'build':
         print(json.dumps(build(args.binary, reference, args.sources, args.archive)))
         return 0
+    if args.command == 'handoff-readings':
+        receipt = exchange_readings(args.binary, reference, args.archive, load_json(args.submission.read_bytes()),
+                                    load_json(args.method.read_bytes()), args.output, args.expected_head)
+        print(json.dumps({k: v for k, v in receipt.items() if k != 'records'}))
+        return 2 if receipt['unresolved_citations'] else 0
     if args.command == 'grade':
         if args.report.exists():
             parser.error('report path already exists')
@@ -90,6 +108,7 @@ reference disagreement, missing passages, source coverage and timings.""")
                         raise ValueError(f'paper bytes differ from the frozen source: {work["id"]}')
                     available[work['id']] = paper_passages(path)
         result = grade(reference, submission, available)
+        result['diagnostics'] = diagnose(reference, submission, result['by_question'], available)
         write(args.report, result)
     else:
         args.output.mkdir(parents=True, exist_ok=False)
@@ -99,6 +118,7 @@ reference disagreement, missing passages, source coverage and timings.""")
                                                        args.expected_head, reader)
         write(args.output / 'submission.json', submission)
         result = grade(reference, submission, available)
+        result['diagnostics'] = diagnose(reference, submission, result['by_question'], available)
         result['handoff'] = transport
         result['paper_evidence'] = paper_evidence(reference, available)
         result['runtime'] = dict(binary_sha256=digest(args.binary.read_bytes()), system=platform.platform(),
@@ -107,7 +127,7 @@ reference disagreement, missing passages, source coverage and timings.""")
             result['runtime']['reader_sha256'] = digest(reader.read_bytes())
         result['verification_seconds'] = round(time.monotonic()-started, 3)
         write(args.output / 'report.json', result)
-    print(json.dumps({k:v for k,v in result.items() if k not in ('by_question', 'by_group', 'holdings', 'paper_evidence', 'paper_evidence_problems', 'reference_disagreements')}))
+    print(json.dumps({k:v for k,v in result.items() if k not in ('by_question', 'by_group', 'holdings', 'diagnostics', 'paper_evidence', 'paper_evidence_problems', 'reference_disagreements')}))
     return 0 if result['all_questions_passed'] else 2
 
 
