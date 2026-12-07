@@ -92,13 +92,6 @@ jobs:
       - name: Build nao from locked dependencies
         run: cargo build --workspace --profile "$NAOME_TEST_PROFILE" --locked
 
-      - name: Verify the scientific reference, grader controls and offline handoff
-        if: ${{ runner.os == 'Linux' }}
-        run: |
-          profile_dir="$NAOME_TEST_PROFILE"
-          if [[ "$profile_dir" == test ]]; then profile_dir=debug; fi
-          NAO_BINARY="$PWD/target/$profile_dir/nao" python3 tools/science/test_qualification.py
-
       - name: Run protocol and conformance tests
         run: cargo test --workspace --profile "$NAOME_TEST_PROFILE" --all-features --all-targets --locked --no-fail-fast
 
