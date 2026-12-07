@@ -1152,7 +1152,7 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
 }
 
 #[test]
-fn question_finds_source_corrections_for_blob_and_descriptor_inputs() -> Result<()> {
+fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Result<()> {
     for captured in [false, true] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -1234,6 +1234,23 @@ fn question_finds_source_corrections_for_blob_and_descriptor_inputs() -> Result<
                 .unwrap()
                 .contains(&json!(expected_limit))
         );
+
+        // The CSV is either the cited blob or the descriptor's only chunk.
+        let payload = Id::blob(csv);
+        archive.withdraw(payload)?;
+        let withdrawn = archive.snapshot_id("measurements", [corrected].into())?;
+        let report = inspect(withdrawn, "100")?;
+        assert_eq!(report["limited_coverage"], true);
+        assert_eq!(report["unavailable_inputs"], json!([payload]));
+        assert!(
+            report["coverage_reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("unavailable_input"))
+        );
+        let records = report["records"].as_array().unwrap();
+        assert!(records.iter().any(|r| r["id"] == json!(observation)));
+        assert!(records.iter().any(|r| r["id"] == json!(notice)));
     }
     Ok(())
 }

@@ -375,14 +375,13 @@ impl QuestionWalk<'_> {
                     break;
                 }
                 if !target.is_record() {
-                    match self.blob_dependency(target) {
-                        ReadStatus::Readable if blob_sources.insert(target) => {
-                            evidence.push_back((target, true));
-                        }
-                        ReadStatus::Unavailable => {
-                            unavailable_inputs.insert(target);
-                        }
-                        _ => {}
+                    let status = self.blob_dependency(target);
+                    if status == ReadStatus::Unavailable {
+                        unavailable_inputs.insert(target);
+                    }
+                    // A readable record still identifies the source after its bytes are withdrawn.
+                    if status != ReadStatus::Unexamined && blob_sources.insert(target) {
+                        evidence.push_back((target, true));
                     }
                     continue;
                 }
