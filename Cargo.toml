@@ -39,7 +39,7 @@ hex = "0.4"
 miniz_oxide = "0.8.9"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sha2 = "0.10"
 sqlite3-parser = "0.17"
 tempfile = { version = "3", optional = true }
