@@ -561,29 +561,59 @@ fn external_payload_readback_binds_the_authorized_scope_and_outcome() -> Result<
         Dispatch::Reserved
     );
 
-    for (scope, passed, outcome, error) in [
-        ("other session", Some(true), None, Some("wrong readback")),
+    for (scope, execution, passed, outcome, error) in [
+        (
+            "other session",
+            "observed",
+            Some(true),
+            None,
+            Some("wrong readback"),
+        ),
         (
             "session",
+            "not-executed",
+            Some(true),
+            Some("verified"),
+            Some("non-execution"),
+        ),
+        (
+            "session",
+            "not-executed",
+            Some(true),
+            None,
+            Some("non-execution"),
+        ),
+        (
+            "session",
+            "not-executed",
+            None,
+            Some("budget-exhausted"),
+            Some("non-execution"),
+        ),
+        (
+            "session",
+            "observed",
             None,
             None,
             Some("requires a boolean passed result"),
         ),
         (
             "session",
+            "observed",
             Some(true),
             Some("budget-exhausted"),
             Some("payload outcome disagrees"),
         ),
         (
             "session",
+            "observed",
             Some(false),
             Some("unknown-code"),
             Some("invalid payload_outcome"),
         ),
-        ("session", Some(false), None, None),
+        ("session", "observed", Some(false), None, None),
     ] {
-        let mut fields = json!({"attempt":req.attempt,"execution":"observed"});
+        let mut fields = json!({"attempt":req.attempt,"execution":execution});
         if let Some(passed) = passed {
             fields["passed"] = json!(passed);
         }
@@ -735,7 +765,15 @@ fn execute_revalidates_stored_observations_before_returning_a_closure() -> Resul
         json!({"attempt":req.attempt,"execution":"observed","passed":true}),
         vec![link("decision", req.decision), link("descriptor", another)],
     )?;
-    for witness in [incomplete, contradictory] {
+    let incompatible_state = put(
+        &archive,
+        Kind::Occurrence,
+        &req.subject,
+        "session",
+        json!({"attempt":req.attempt,"execution":"not-executed","passed":true,"payload_outcome":"verified"}),
+        vec![link("decision", req.decision)],
+    )?;
+    for witness in [incomplete, contradictory, incompatible_state] {
         fixture::sign(&archive, witness, "session", "readback", 8)?;
     }
     let cached = put(
@@ -753,10 +791,12 @@ fn execute_revalidates_stored_observations_before_returning_a_closure() -> Resul
     std::fs::write(&inputs, serde_json::to_vec(&req)?)?;
     std::fs::write(&seed, key.to_bytes())?;
     let db = rusqlite::Connection::open(&path)?;
-    for (witness, closure, error) in [
-        (incomplete, None, "passed"),
-        (contradictory, None, "descriptor differs"),
+    for (state, witness, closure, error) in [
+        ("not-executed", incompatible_state, None, "non-execution"),
+        ("observed", incomplete, None, "passed"),
+        ("observed", contradictory, None, "descriptor differs"),
         (
+            "observed",
             contradictory,
             Some(cached.to_string()),
             "descriptor differs",
@@ -764,8 +804,8 @@ fn execute_revalidates_stored_observations_before_returning_a_closure() -> Resul
     ] {
         // Model the previously persisted attempt, including an already cached closure.
         db.execute(
-            "UPDATE attempts SET state='observed', witness=?, closure=? WHERE id=?",
-            rusqlite::params![witness.to_string(), closure, req.attempt],
+            "UPDATE attempts SET state=?, witness=?, closure=? WHERE id=?",
+            rusqlite::params![state, witness.to_string(), closure, req.attempt],
         )?;
         let output = cli(
             &path,

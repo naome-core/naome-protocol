@@ -74,12 +74,9 @@ impl ConformanceLimits {
         &self,
         directory: &crate::conformance::SuiteDirectory,
         name: &str,
-    ) -> Result<(std::collections::BTreeMap<String, T>, Id)> {
+    ) -> Result<(T, Id)> {
         let bytes = self.suite_file(directory, name)?;
-        Ok((
-            profile::unique_json::named_from_slice(&bytes)?,
-            Id::blob(&bytes),
-        ))
+        Ok((serde_json::from_slice(&bytes)?, Id::blob(&bytes)))
     }
 }
 
@@ -560,9 +557,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             work,
         } => {
             let directory = crate::conformance::SuiteDirectory::open(&directory)?;
-            let cases = profile::unique_json::named_from_slice(
-                &limits.suite_file(&directory, "cases.json")?,
-            )?;
+            let cases = serde_json::from_slice(&limits.suite_file(&directory, "cases.json")?)?;
             let report = crate::conformance::report(
                 &directory,
                 &cases,
@@ -593,7 +588,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 expected_suite.is_none_or(|id| id == suite_id),
                 "conformance suite ID differs from --expected-suite"
             );
-            let receipts = profile::unique_json::named_from_slice(&limits.file(&submission)?)?;
+            let receipts = serde_json::from_slice(&limits.file(&submission)?)?;
             let grade = crate::conformance::grade(&cases, &expected, &receipts)?;
             let mut report = serde_json::to_value(&grade)?;
             report["suite_id"] = json!(suite_id);

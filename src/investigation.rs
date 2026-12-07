@@ -294,7 +294,9 @@ impl Archive {
         let check_readback = |readback: Document| -> Result<bool> {
             ensure!(readback.scope == decision.scope, "wrong readback scope");
             readback.check_reported_action(&r.operation, || Ok(descriptor))?;
-            readback.payload_check_passed()
+            readback
+                .payload_check_result(&readback.field::<String>("execution")?)?
+                .context("closure requires an observed payload check")
         };
         if let Some(closure) = saved {
             // Revalidate the recorded witness without sealing a new head on a retry.
@@ -440,7 +442,14 @@ impl Archive {
             .is_autocommit()
             .then(|| Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate))
             .transpose()?;
-        let question = inventory.read(request.question)?;
+        let question = self.read_with(request.question, |id| {
+            inventory
+                .resolve(id)
+                .map(|(bytes, _)| bytes)
+                .with_context(|| SelectionInputsUnavailable {
+                    inputs: [id].into(),
+                })
+        })?;
         ensure!(
             question.kind == Kind::Question && !request.proposals.is_empty(),
             "need a question and proposed plans"

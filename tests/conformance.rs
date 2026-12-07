@@ -1763,7 +1763,7 @@ fn suite_library_exposes_the_receipt_and_its_query_context() -> Result<()> {
             query: query.clone(),
         },
     )]
-    .into();
+    .try_into()?;
     let mut excessive = query.clone();
     excessive.budget = 100_001;
     assert!(evaluation::assess(&archive, &head, &excessive).is_err());
@@ -1799,12 +1799,17 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         .output()?;
     assert!(grade.status.success());
     let score: Value = serde_json::from_slice(&grade.stdout)?;
-    for path in [
-        cases.join("cases.json"),
-        cases.join("evidence.json"),
-        submission.clone(),
+    use naome_protocol::conformance::{Cases, Submissions, SuiteKey};
+    fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<()> {
+        serde_json::from_slice::<T>(bytes).map(drop)
+    }
+    for (path, decode) in [
+        (cases.join("cases.json"), decode::<Cases> as fn(&[u8]) -> _),
+        (cases.join("evidence.json"), decode::<SuiteKey>),
+        (submission.clone(), decode::<Submissions>),
     ] {
         let bytes = std::fs::read(&path)?;
+        decode(&bytes)?;
         let entries: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;
         let (name, value) = entries.iter().next().unwrap();
         let duplicate = format!(
@@ -1815,6 +1820,12 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
                 .trim_start()
                 .strip_prefix('{')
                 .unwrap()
+        );
+        assert!(
+            decode(duplicate.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate key")
         );
         std::fs::write(&path, duplicate)?;
         let result = Command::new(nao)
@@ -2139,7 +2150,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
             query,
         },
     )]
-    .into();
+    .try_into()?;
     let key: SuiteKey = serde_json::from_value(json!({
         (name): {
             "verdict":"unresolved","head":head.id()?,
@@ -2163,7 +2174,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
             receipt,
         },
     )]
-    .into();
+    .try_into()?;
     let correct = grade(&cases, &key, &submissions)?;
     assert_eq!(
         (correct.total, correct.correct),
@@ -2923,6 +2934,41 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
     assert_eq!(
         evaluation::assess(&a, &current, &query)?.result,
         Some(Standing::Supported)
+    );
+    Ok(())
+}
+
+#[test]
+fn coverage_attestations_bind_the_canonical_public_key_spelling() -> Result<()> {
+    use ed25519_dalek::Signer;
+    let signer = fixture::fixture_key(24);
+    let key = hex::encode(signer.verifying_key().to_bytes());
+    let uppercase = key.to_uppercase();
+    assert_ne!(key, uppercase);
+    let trusted = [uppercase.parse()?].into();
+    let target = Id::record(b"mathematical proof");
+    let scope = "notice-coverage";
+    let role = "notice-search-exclusion";
+    let context = "research-policy";
+    let mut statement = profile::attest(target, scope, role, context, &signer)?;
+    profile::verify_attestation(&statement, target, scope, role, context, &trusted)?;
+    statement.subject = uppercase;
+    let message = serde_json::to_vec(&json!([
+        "REP-attestation",
+        target,
+        statement.subject,
+        scope,
+        role,
+        "Ed25519",
+        context
+    ]))?;
+    let signature = signer.sign(&message);
+    signer.verifying_key().verify_strict(&message, &signature)?;
+    statement
+        .fields
+        .insert("signature".into(), json!(hex::encode(signature.to_bytes())));
+    assert!(
+        profile::verify_attestation(&statement, target, scope, role, context, &trusted).is_err()
     );
     Ok(())
 }

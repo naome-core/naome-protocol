@@ -149,6 +149,22 @@ impl Archive {
                 old == bytes,
                 "attempt identifier reused for a different request"
             );
+            if r.operation == "verify-payload" && state == "not-executed" {
+                let id = witness
+                    .as_deref()
+                    .context("missing non-execution witness")?
+                    .parse()?;
+                // A retry can use the original dispatch horizon, which predates its witness.
+                let report = if s.objects.contains(&id) {
+                    self.read(s, id, "read")?
+                } else {
+                    self.read_with(id, |key| self.resolve_local(key))?
+                };
+                ensure!(
+                    self.readback_state(r, &report)? == state,
+                    "stored readback state differs from witness"
+                );
+            }
             return Ok(Dispatch::AlreadyRecorded { state, witness });
         }
         let a = self.read_public(s, r.authority)?;
@@ -234,6 +250,32 @@ impl Archive {
         )?;
         Ok(())
     }
+    /// Check a witness against the decision already authenticated by this ledger.
+    fn readback_state(&self, req: &Request, d: &Document) -> Result<String> {
+        let decision = self.read_with(req.decision, |id| self.resolve_local(id))?;
+        ensure!(
+            d.kind == Kind::Occurrence
+                && d.subject == req.subject
+                && d.scope == decision.scope
+                && d.field::<String>("attempt")? == req.attempt
+                && d.one("decision")? == req.decision,
+            "wrong readback"
+        );
+        let state: String = d.field("execution")?;
+        d.check_reported_action(&req.operation, || {
+            self.read_with(decision.one("plan")?, |id| self.resolve_local(id))?
+                .one("descriptor")
+        })?;
+        ensure!(
+            ["observed", "not-executed"].contains(&state.as_str()),
+            "invalid readback"
+        );
+        if req.operation == "verify-payload" {
+            d.payload_check_result(&state)?;
+        }
+        Ok(state)
+    }
+
     pub fn reconcile_attempt(
         &self,
         s: &Snapshot,
@@ -248,37 +290,15 @@ impl Archive {
                     r.get(0)
                 })?;
         let req: Request = serde_json::from_slice(&input)?;
-        // The reservation already authenticated this exact decision. A readback-only
-        // disclosure needs to carry the witness and signature, not a second copy of it.
-        let decision = self.read_with(req.decision, |id| self.resolve_local(id))?;
         let d = self.read(s, occurrence, "read")?;
-        ensure!(
-            d.kind == Kind::Occurrence
-                && d.subject == req.subject
-                && d.scope == decision.scope
-                && d.field::<String>("attempt")? == attempt
-                && d.one("decision")? == req.decision,
-            "wrong readback"
-        );
+        let state = self.readback_state(&req, &d)?;
         let attestation = ReadbackAttestation::verify(
             signature,
             &self.read(s, signature, "read")?,
             occurrence,
-            &decision.scope,
+            &d.scope,
             Some(keys),
         )?;
-        let state: String = d.field("execution")?;
-        d.check_reported_action(&req.operation, || {
-            self.read_with(decision.one("plan")?, |id| self.resolve_local(id))?
-                .one("descriptor")
-        })?;
-        ensure!(
-            ["observed", "not-executed"].contains(&state.as_str()),
-            "invalid readback"
-        );
-        if req.operation == "verify-payload" && state == "observed" {
-            d.payload_check_passed()?;
-        }
         let updated = self.db.execute(
             "UPDATE attempts SET state=?,witness=? WHERE id=? AND (witness IS NULL OR witness=?)",
             params![

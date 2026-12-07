@@ -22,7 +22,56 @@ pub struct Case {
     pub packet: String,
     pub query: Query,
 }
-pub type Cases = BTreeMap<String, Case>;
+/// A conformance document keyed by case name. Duplicate names make an input ambiguous.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+pub struct CaseMap<T>(
+    #[serde(deserialize_with = "crate::profile::unique_json::named")] BTreeMap<String, T>,
+);
+
+impl<T> Default for CaseMap<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<T> CaseMap<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl<T, const N: usize> TryFrom<[(String, T); N]> for CaseMap<T> {
+    type Error = anyhow::Error;
+    fn try_from(entries: [(String, T); N]) -> Result<Self> {
+        let mut map = Self::new();
+        for (name, value) in entries {
+            ensure!(map.insert(name, value).is_none(), "duplicate case name");
+        }
+        Ok(map)
+    }
+}
+
+impl<T> std::ops::Deref for CaseMap<T> {
+    type Target = BTreeMap<String, T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for CaseMap<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> From<BTreeMap<String, T>> for CaseMap<T> {
+    fn from(entries: BTreeMap<String, T>) -> Self {
+        Self(entries)
+    }
+}
+
+pub type Cases = CaseMap<Case>;
 pub fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     let file = File::create_new(path)?;
     let mut writer = BufWriter::new(file);
@@ -212,21 +261,10 @@ impl ExpectedEvidence {
             "case {id} lacks adjudicated argument contributions"
         );
         let examined = receipt.argument_evidence.iter().map(|arg| &arg.argument);
-        let mut previous_end = 0;
-        let valid_check_ranges = receipt.argument_evidence.iter().all(|arg| {
-            let range = &arg.checks;
-            let valid = previous_end <= range.start && receipt.checks.get(range.clone()).is_some();
-            previous_end = range.end;
-            valid
-        });
         Ok(
             if !receipt.horizon_complete
                 || !receipt.frontier.is_empty()
-                || receipt.unscanned_records_from.is_some()
-                || receipt
-                    .notice_search
-                    .as_ref()
-                    .is_some_and(|search| !search.complete || !search.unresolved_records.is_empty())
+                || !receipt.notice_scan_complete()
             {
                 Some("incomplete evidence horizon".into())
             } else if !examined.eq(case.query.arguments.iter()) {
@@ -238,8 +276,8 @@ impl ExpectedEvidence {
                     .all(|id| receipt.dependencies.contains(id))
             {
                 Some("wrong snapshot or assessment query".into())
-            } else if !valid_check_ranges {
-                Some("invalid argument check ranges".into())
+            } else if let Err(error) = receipt.validate_argument_ranges() {
+                Some(error.to_string())
             } else {
                 self.checks
                     .iter()
@@ -323,23 +361,16 @@ impl ExpectedEvidence {
         if expected.values().map(Vec::len).sum::<usize>() != receipt.branches.len() {
             return Some("wrong number of scientific branches".into());
         }
-        let mut claimed = vec![false; receipt.branches.len()];
         for entry in &receipt.argument_evidence {
             let mut remaining = expected.remove(&entry.argument).unwrap_or_default();
-            let range = entry.branches.clone();
-            let Some(branches) = receipt.branches.get(range.clone()) else {
-                return Some("invalid argument branch range".into());
-            };
+            let branches = &receipt.branches[entry.branches.clone()];
             if remaining.len() != branches.len() {
                 return Some(format!(
                     "wrong branch count for argument {}",
                     entry.argument
                 ));
             }
-            for (index, branch) in range.zip(branches) {
-                if std::mem::replace(&mut claimed[index], true) {
-                    return Some("overlapping argument branch ranges".into());
-                }
+            for branch in branches {
                 let encoded = serde_json::json!(branch);
                 let Some(matched) = remaining.iter().position(|&wanted| wanted == &encoded) else {
                     return Some(format!(
@@ -354,7 +385,7 @@ impl ExpectedEvidence {
     }
 }
 /// Per-case expectations deserialized from the suite's adjudicated evidence key.
-pub type SuiteKey = BTreeMap<String, ExpectedEvidence>;
+pub type SuiteKey = CaseMap<ExpectedEvidence>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -363,7 +394,7 @@ pub struct CaseReceipt {
     pub query: Query,
     pub receipt: Receipt,
 }
-pub type Submissions = BTreeMap<String, CaseReceipt>;
+pub type Submissions = CaseMap<CaseReceipt>;
 
 /// Receiver-owned ceilings on the sum of the work requested by all suite cases.
 #[derive(clap::Args)]
@@ -494,7 +525,7 @@ pub(crate) fn suite_id(
 }
 
 pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
-    let mut results = BTreeMap::new();
+    let mut results = Submissions::default();
     visit_cases(
         &SuiteDirectory::open(dir)?,
         cases,
@@ -558,7 +589,7 @@ fn visit_cases(
 ) -> Result<()> {
     work.admit(cases)?;
     let mut packets: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    for (key, case) in cases {
+    for (key, case) in cases.iter() {
         packets
             .entry(&case.packet)
             .or_default()
@@ -647,7 +678,7 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
         "unresolved",
         "unknown",
     ];
-    for (id, case) in cases {
+    for (id, case) in cases.iter() {
         ensure!(!case.family.trim().is_empty(), "empty case family");
         let expected = &evidence[id];
         let entry = &submitted[id];

@@ -359,6 +359,30 @@ impl ClaimWarrants {
 }
 
 impl Receipt {
+    /// Checks can also belong to the whole receipt. Each scientific branch belongs to one argument.
+    pub(crate) fn validate_argument_ranges(&self) -> Result<()> {
+        let mut previous_check_end = 0;
+        let mut claimed = vec![false; self.branches.len()];
+        for argument in &self.argument_evidence {
+            let checks = &argument.checks;
+            ensure!(
+                previous_check_end <= checks.start && self.checks.get(checks.clone()).is_some(),
+                "invalid argument check ranges"
+            );
+            previous_check_end = checks.end;
+            let branches = claimed
+                .get_mut(argument.branches.clone())
+                .context("invalid argument branch range")?;
+            ensure!(
+                !branches.contains(&true),
+                "overlapping argument branch ranges"
+            );
+            branches.fill(true);
+        }
+        ensure!(!claimed.contains(&false), "unattributed scientific branch");
+        Ok(())
+    }
+
     fn warrants(&self) -> ClaimWarrants {
         let mut all = ClaimWarrants::default();
         for arg in &self.argument_evidence {

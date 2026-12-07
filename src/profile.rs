@@ -511,6 +511,10 @@ pub fn verify_attestation(
     );
     let key = public_key::verifying_key(&d.subject)?;
     ensure!(
+        !d.subject.bytes().any(|byte| byte.is_ascii_uppercase()),
+        "noncanonical attestation public key"
+    );
+    ensure!(
         d.field::<String>("scheme")? == "Ed25519"
             && d.field::<String>("role")? == role
             && d.field::<String>("context")? == context

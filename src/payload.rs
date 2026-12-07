@@ -233,7 +233,20 @@ impl Archive {
 }
 
 impl Document {
-    pub(crate) fn payload_check_passed(&self) -> Result<bool> {
+    /// A reported observation has a result. Confirmed non-execution has none.
+    pub(crate) fn payload_check_result(&self, execution: &str) -> Result<Option<bool>> {
+        if execution == "not-executed" {
+            ensure!(
+                !self.fields.contains_key("payload_outcome")
+                    && self
+                        .fields
+                        .get("passed")
+                        .is_none_or(|value| value.as_bool() == Some(false)),
+                "non-execution cannot report a payload outcome or a successful check"
+            );
+            return Ok(None);
+        }
+        ensure!(execution == "observed", "invalid payload execution state");
         let passed = self
             .field::<bool>("passed")
             .context("observed payload check requires a boolean passed result")?;
@@ -244,7 +257,7 @@ impl Document {
                 "payload outcome disagrees with passed"
             );
         }
-        Ok(passed)
+        Ok(Some(passed))
     }
 
     pub(crate) fn is_chunk_descriptor(&self) -> bool {

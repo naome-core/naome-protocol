@@ -16,16 +16,6 @@ pub(crate) fn named<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
     input.deserialize_map(UniqueNames(PhantomData::<V>))
 }
 
-#[cfg(feature = "cli")]
-pub(crate) fn named_from_slice<V: de::DeserializeOwned>(
-    bytes: &[u8],
-) -> serde_json::Result<BTreeMap<String, V>> {
-    let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let entries = named(&mut decoder)?;
-    decoder.end()?;
-    Ok(entries)
-}
-
 struct UniqueNames<S>(S);
 
 impl<'de, S: Copy + DeserializeSeed<'de>> Visitor<'de> for UniqueNames<S> {

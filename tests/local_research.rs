@@ -1213,6 +1213,7 @@ fn select_reports_unavailable_inputs_and_retries_at_a_complete_snapshot() -> Res
     let path = root.join("archive.sqlite");
     let archive = Archive::open(&path)?;
     let put = |kind, fields, links| fixture::put(&archive, kind, "series", "lab", fields, links);
+    let before_question = archive.snapshot_id("empty", Default::default())?;
     let question = put(
         Kind::Question,
         json!({"objective":"loss","loss_unit":"points","losses":[[0,10],[10,0]],"prior_masses":[1,1]}),
@@ -1233,7 +1234,11 @@ fn select_reports_unavailable_inputs_and_retries_at_a_complete_snapshot() -> Res
     let request = json!({"question":question,"proposals":[first,second],"ceilings":{},
         "objective":"loss","loss_unit":"points"});
     fs::write(root.join("request.json"), serde_json::to_vec(&request)?)?;
-    for (head, missing) in [(original, second), (incomplete, source)] {
+    for (head, missing) in [
+        (before_question, question),
+        (original, second),
+        (incomplete, source),
+    ] {
         let before = run(&path, root, &["status"])?;
         let failed = invoke(&path, root, &["select", &head.to_string(), "request.json"])?;
         assert!(!failed.status.success());
@@ -1244,6 +1249,19 @@ fn select_reports_unavailable_inputs_and_retries_at_a_complete_snapshot() -> Res
     }
     archive.blob(b"calibration", Id::blob(PUBLIC))?;
     let complete = archive.snapshot_id("plans", [incomplete].into())?;
+    let mut invalid = request.clone();
+    invalid["question"] = json!(first);
+    let rejected = invoke_stdin(
+        &path,
+        root,
+        &["select", &complete.to_string(), "-"],
+        &serde_json::to_vec(&invalid)?,
+    )?;
+    assert!(!rejected.status.success());
+    assert_ne!(
+        serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
+        "selection_inputs_unavailable"
+    );
     for field in ["loss_unit", "objective"] {
         let mut wrong = request.clone();
         wrong[field] = json!("unregistered");
@@ -1365,21 +1383,53 @@ fn question_distinguishes_external_and_malformed_assessments_from_native_reports
     )?;
     let claim = put(
         Kind::Claim,
-        json!({"predicate":"observed"}),
+        json!({"predicate":"raw-change-above","threshold":10,"unit":"um"}),
         vec![link("question", question)],
+    )?;
+    let reading = put(
+        Kind::Occurrence,
+        json!({"positions":[0,20],"unit":"um"}),
+        vec![],
+    )?;
+    let argument = put(
+        Kind::Argument,
+        json!({"method":"recorded-difference"}),
+        vec![link("claim", claim), link("reading", reading)],
     )?;
     let original = archive.snapshot_id("original", Default::default())?;
     let q = serde_json::from_value(
-        json!({"target":claim,"arguments":[],"policy":policy,"budget":100}),
+        json!({"target":claim,"arguments":[argument],"policy":policy,"budget":100}),
     )?;
     let (native, _) = archive.assess_and_deposit(original, &q)?;
     let head = archive.snapshot("receipt", [original].into())?;
-    let mut malformed = archive.read(&head, native, "read")?;
-    let entries = malformed.fields.get_mut("original_transcript").unwrap()["open_tasks"]
-        .as_array_mut()
-        .unwrap();
-    entries.push(entries[0].clone());
-    let invalid = archive.document(&malformed, Id::blob(PUBLIC))?;
+    let valid = archive.read(&head, native, "read")?;
+    let mut reports = vec![(native, "native")];
+    let task = json!({"key":{"code":"review"},"message":"Review the evidence"});
+    for (path, value) in [
+        ("/open_tasks", json!([task, task])),
+        ("/argument_evidence/0/checks/end", json!(99)),
+        ("/argument_evidence/0/branches/end", json!(99)),
+        ("/argument_evidence/0/branches/end", json!(0)),
+    ] {
+        let mut malformed = valid.clone();
+        *malformed
+            .fields
+            .get_mut("original_transcript")
+            .unwrap()
+            .pointer_mut(path)
+            .unwrap() = value;
+        reports.push((
+            archive.document(&malformed, Id::blob(PUBLIC))?,
+            "invalid_native",
+        ));
+    }
+    let mut incomplete = valid.clone();
+    incomplete.fields.get_mut("original_transcript").unwrap()["unscanned_records_from"] =
+        json!(argument);
+    reports.push((
+        archive.document(&incomplete, Id::blob(PUBLIC))?,
+        "invalid_native",
+    ));
     let external = put(
         Kind::Assessment,
         json!({"predicate":"observed","result":"unresolved"}),
@@ -1398,11 +1448,8 @@ fn question_distinguishes_external_and_malformed_assessments_from_native_reports
     )?;
     assert_eq!(view["coverage_reasons"], json!([]));
     assert_eq!(view["limited_coverage"], false);
-    for (id, status) in [
-        (external, "external"),
-        (native, "native"),
-        (invalid, "invalid_native"),
-    ] {
+    reports.push((external, "external"));
+    for (id, status) in reports {
         let record = view["records"]
             .as_array()
             .unwrap()
@@ -1412,7 +1459,7 @@ fn question_distinguishes_external_and_malformed_assessments_from_native_reports
         assert_eq!(record["assessment_status"], status);
         assert_eq!(
             record["reported_standing"].as_str(),
-            (id == native).then_some("unresolved")
+            (id == native).then_some("supported")
         );
     }
     Ok(())

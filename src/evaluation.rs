@@ -146,6 +146,14 @@ pub struct NoticeSearch {
     pub unresolved_records: BTreeSet<Id>,
 }
 impl Receipt {
+    pub(crate) fn notice_scan_complete(&self) -> bool {
+        self.unscanned_records_from.is_none()
+            && self
+                .notice_search
+                .as_ref()
+                .is_none_or(|search| search.complete && search.unresolved_records.is_empty())
+    }
+
     pub(crate) fn check(&mut self, name: &str, status: Status, basis: &str, ids: &[Id]) {
         self.dependencies.extend(ids);
         self.checks.push(Check {

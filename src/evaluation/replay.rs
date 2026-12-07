@@ -224,6 +224,11 @@ fn native_transcript(document: &Document) -> Result<Option<(Query, Receipt)>> {
         "native receipt query differs from its envelope; reassess"
     );
     let transcript: Receipt = document.field("original_transcript")?;
+    transcript.validate_argument_ranges()?;
+    ensure!(
+        !transcript.horizon_complete || transcript.notice_scan_complete(),
+        "complete native horizon reports an incomplete notice scan"
+    );
     let selected = transcript
         .argument_evidence
         .iter()
