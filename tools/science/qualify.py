@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from archive import build, verify
+from archive import build, paper_passages, verify
 from audit import audit_published
 from reference import Reference, digest, grade, load_json, paper_evidence, write
 from sources import hydrate
@@ -60,6 +60,8 @@ reference disagreement, missing passages, source coverage and timings.""")
     score = commands.add_parser('grade', help='Grade source-bound answers from an independent scientific reader')
     score.add_argument('submission', type=Path)
     score.add_argument('report', type=Path)
+    score.add_argument('--sources', type=Path, help='Local verified source bytes for checking submitted paper evidence. '
+                       'Cited paper answers require recoverable passages to earn credit.')
     args = parser.parse_args()
     started = time.monotonic()
     reference = Reference(args.reference, args.pin, args.split)
@@ -77,7 +79,17 @@ reference disagreement, missing passages, source coverage and timings.""")
     if args.command == 'grade':
         if args.report.exists():
             parser.error('report path already exists')
-        result = grade(reference, load_json(args.submission.read_bytes()))
+        submission = load_json(args.submission.read_bytes())
+        available = None
+        if args.sources:
+            available = {}
+            for work in reference.works.values():
+                if work['form'] == 'structured-paper-text':
+                    path = args.sources / work['sha256']
+                    if path.stat().st_size != work['bytes'] or digest(path.read_bytes()) != work['sha256']:
+                        raise ValueError(f'paper bytes differ from the frozen source: {work["id"]}')
+                    available[work['id']] = paper_passages(path)
+        result = grade(reference, submission, available)
         write(args.report, result)
     else:
         args.output.mkdir(parents=True, exist_ok=False)
@@ -86,7 +98,7 @@ reference disagreement, missing passages, source coverage and timings.""")
             submission, transport, available = verify(args.binary, reference, args.archive, Path(work),
                                                        args.expected_head, reader)
         write(args.output / 'submission.json', submission)
-        result = grade(reference, submission)
+        result = grade(reference, submission, available)
         result['handoff'] = transport
         result['paper_evidence'] = paper_evidence(reference, available)
         result['runtime'] = dict(binary_sha256=digest(args.binary.read_bytes()), system=platform.platform(),
@@ -95,7 +107,7 @@ reference disagreement, missing passages, source coverage and timings.""")
             result['runtime']['reader_sha256'] = digest(reader.read_bytes())
         result['verification_seconds'] = round(time.monotonic()-started, 3)
         write(args.output / 'report.json', result)
-    print(json.dumps({k:v for k,v in result.items() if k not in ('by_question', 'by_group', 'holdings', 'paper_evidence', 'reference_disagreements')}))
+    print(json.dumps({k:v for k,v in result.items() if k not in ('by_question', 'by_group', 'holdings', 'paper_evidence', 'paper_evidence_problems', 'reference_disagreements')}))
     return 0 if result['all_questions_passed'] else 2
 
 

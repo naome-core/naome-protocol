@@ -55,6 +55,27 @@ class ScientificControls(unittest.TestCase):
         key['alternatives'] = [{'value': 'yes', 'evidence': []}]
         self.assertEqual(outcome(dict(answer, evidence=[]), work, question, key), 'reference_without_support')
 
+    def test_unlisted_readings_and_missing_paper_evidence(self):
+        full = Reference(REFERENCE, PUBLIC_PIN)
+        key = full.read_key()
+        question = next(q for q in full.questions.values() if q['kind'] == 'source-reading'
+                        and key[q['id']]['alternatives'][0]['value'] == 'yes')
+        work = full.works[question['work']]
+        entry = key[question['id']]
+        row = dict(status='answered', value='sim', source_sha256=work['sha256'],
+                   evidence=entry['alternatives'][0]['evidence'])
+        self.assertEqual(outcome(row, work, question, entry), 'needs_adjudication')
+        q = next(q for q in full.questions.values() if q['kind'] == 'paper-question'
+                 and any(a['value'] and a['evidence'] for a in key[q['id']]['alternatives']))
+        a = next(a for a in key[q['id']]['alternatives'] if a['value'] and a['evidence'])
+        row = dict(id=q['id'], status='answered', value=a['value'], evidence=list(set(a['evidence'])),
+                   source_sha256=full.works[q['work']]['sha256'])
+        submission = dict(reference_pin=full.pin, answers=[row])
+        for available, expected in [(None, 'source_evidence_unverified'),
+                                    ({q['work']: (set(), set())}, 'unrecoverable_evidence'),
+                                    ({q['work']: (set(a['evidence']), set())}, 'correct')]:
+            self.assertEqual(grade(full, submission, available)['by_question'][q['id']], expected)
+
     def test_published_decimal_precision(self):
         data = b'Certified value: 100.21\r\nData: Y\r\n---\r\n  0.010\r\n -1.02\r\n'
         self.assertEqual(measurements(data), b'y\n0.010\n-1.02\n')

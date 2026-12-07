@@ -229,9 +229,6 @@ def verify(binary, reference, archive_folder, scratch, expected_head, reader=Non
         for question in questions[wid]:
             try:
                 result = answer(binary, question, work, recovered, scratch, reader)
-                if (question['kind'] == 'paper-question' and result.get('status') in ('answered', 'unanswerable')
-                        and any(e not in available[wid][0] for e in result.get('evidence', []))):
-                    result['status'] = 'unrecoverable_evidence'
             except (subprocess.SubprocessError, KeyError, TypeError, ValueError, OSError) as exc:
                 result = dict(id=question['id'], source_sha256=work['sha256'],
                               status='timeout' if isinstance(exc, subprocess.TimeoutExpired) else 'execution_error',

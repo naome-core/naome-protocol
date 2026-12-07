@@ -181,10 +181,10 @@ def outcome(answer, work, question, key):
             and any(a['value'] in ('yes', 'no') for a in alternatives)):
         return 'incorrect_acceptance' if normalized(value) == 'yes' else 'incorrect_rejection'
     # A different free-text paraphrase needs adjudication; do not score it as false.
-    return 'needs_adjudication' if question['kind'] == 'paper-question' else 'wrong_answer'
+    return 'needs_adjudication' if question['kind'] in ('paper-question', 'source-reading') else 'wrong_answer'
 
 
-def grade(reference, submission):
+def grade(reference, submission, available=None):
     if submission.get('reference_pin') != reference.pin or submission.get('split', 'all') != reference.split:
         raise ValueError('submission belongs to a different reference corpus')
     key = reference.read_key()
@@ -193,10 +193,21 @@ def grade(reference, submission):
         raise ValueError('submission contains an unknown question')
     groups = defaultdict(lambda: defaultdict(Counter))
     details = {}
+    evidence_problems = {}
     totals = Counter()
     for qid, question in reference.questions.items():
         work = reference.works[question['work']]
-        result = outcome(answers.get(qid), work, question, key[qid])
+        answer = answers.get(qid)
+        result = outcome(answer, work, question, key[qid])
+        if (question['kind'] == 'paper-question' and answer is not None
+                and answer.get('status') in ('answered', 'unanswerable')
+                and answer.get('evidence') and result not in ('wrong_source', 'invalid_submission')):
+            if available is None or work['id'] not in available:
+                evidence_problems[qid] = 'source_evidence_unverified'
+            elif set(answer['evidence']) - available[work['id']][0]:
+                evidence_problems[qid] = 'unrecoverable_evidence'
+            if qid in evidence_problems and result in ('correct', 'justified_abstention'):
+                result = evidence_problems[qid]
         totals[result] += 1
         details[qid] = result
         for dimension, label in reference.dimensions(work):
@@ -222,7 +233,7 @@ def grade(reference, submission):
             holdings[dimension][label]['works_with_questions'] += int(work['id'] in queried)
     return dict(reference_pin=reference.pin, split=reference.split, study_sha256=reference.study_digest,
                 works=len(reference.works), works_with_questions=len(queried), holdings=holdings,
-                reference_disagreements=disagreement, total=len(details), correct=correct,
+                reference_disagreements=disagreement, paper_evidence_problems=evidence_problems, total=len(details), correct=correct,
                 all_questions_passed=correct == len(details), outcomes=totals,
                 by_group=groups, by_question=details)
 
