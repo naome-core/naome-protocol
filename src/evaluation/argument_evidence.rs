@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    rc::Rc,
 };
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -286,7 +287,7 @@ impl ArgumentEvidence {
 }
 
 /// A selected case can still depend on another argument's unresolved alternatives.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct CaseWarrant {
     pub(super) result: Standing,
     pub(super) conditional_result: Option<Standing>,
@@ -653,7 +654,7 @@ impl EvaluationContext<'_, '_> {
             return Ok(Some(CheckedWarrant {
                 standing: warrant.result,
                 conditional: warrant.conditional_result,
-                measurement_branches: Some(out.branches),
+                branches: CheckedBranches::Measurement(out.branches),
             }));
         }
         let read = |input| {
@@ -672,7 +673,7 @@ impl EvaluationContext<'_, '_> {
             Some(CheckedWarrant {
                 standing,
                 conditional: None,
-                measurement_branches: None,
+                branches: CheckedBranches::Aggregate,
             })
         })
         .context("reassess the recorded scientific warrant")
@@ -716,19 +717,21 @@ impl EvaluationContext<'_, '_> {
                                 }
                                 std::collections::btree_map::Entry::Vacant(entry) => {
                                     let transcript = super::replay::delegated_transcript(nested)?;
-                                    let outcomes = Receipt::delegated_standings(
-                                        nested.field("result")?,
-                                        transcript.as_ref(),
-                                    );
+                                    let standing = nested.field("result")?;
+                                    let outcomes =
+                                        Receipt::delegated_standings(standing, transcript.as_ref());
+                                    let warrant = CaseWarrant::from_alternatives(&outcomes);
+                                    let cases =
+                                        DelegatedCases::project(standing, transcript.as_ref())?;
                                     pending.extend(transcript);
-                                    entry.insert(CaseWarrant::from_alternatives(&outcomes))
+                                    entry.insert(Rc::new(CheckedWarrant {
+                                        standing: warrant.result,
+                                        conditional: warrant.conditional_result,
+                                        branches: CheckedBranches::Delegated(cases),
+                                    }))
                                 }
                             };
-                            Some(CheckedWarrant {
-                                standing: warrant.result,
-                                conditional: warrant.conditional_result,
-                                measurement_branches: None,
-                            })
+                            Some(Rc::clone(warrant))
                         } else {
                             let finite_set = self.check_claim_bindings(&method, claim, arg)?;
                             self.verify_computed_rule(
@@ -739,6 +742,7 @@ impl EvaluationContext<'_, '_> {
                                 evidence.argument,
                                 &mut remaining,
                             )?
+                            .map(Rc::new)
                         };
                         entry.insert(verdict)
                     }
@@ -749,11 +753,19 @@ impl EvaluationContext<'_, '_> {
                             && evidence.conditional_result == computation.conditional,
                         "recorded warrant differs from the checked evidence; reassess"
                     );
-                    if let Some(branches) = &computation.measurement_branches {
-                        ensure!(
-                            transcript.branches.get(evidence.branches.clone()) == Some(branches),
+                    let branches = transcript
+                        .branches
+                        .get(evidence.branches.clone())
+                        .context("invalid argument branch range")?;
+                    match &computation.branches {
+                        CheckedBranches::Aggregate => {}
+                        CheckedBranches::Measurement(expected) => ensure!(
+                            branches == expected,
                             "recorded calibration branches differ under the recipient policy; reassess"
-                        );
+                        ),
+                        CheckedBranches::Delegated(expected) => {
+                            expected.check(evidence, branches)?
+                        }
                     }
                 }
             }
@@ -866,5 +878,63 @@ impl EvaluationContext<'_, '_> {
 struct CheckedWarrant {
     standing: Standing,
     conditional: Option<Standing>,
-    measurement_branches: Option<Vec<super::ReceiptBranch>>,
+    branches: CheckedBranches,
+}
+
+enum CheckedBranches {
+    Aggregate,
+    Measurement(Vec<super::ReceiptBranch>),
+    Delegated(DelegatedCases),
+}
+
+/// The named alternatives a delegation can carry from its source assessment.
+pub(super) struct DelegatedCases {
+    pub(super) cases: Option<BTreeMap<Id, CaseWarrant>>,
+    pub(super) unconditional_conflict: bool,
+}
+
+impl DelegatedCases {
+    pub(super) fn project(standing: Standing, transcript: Option<&Receipt>) -> Result<Self> {
+        let cases = match transcript {
+            Some(receipt) if receipt.horizon_complete => receipt.case_warrants()?,
+            None if standing == Standing::Contested => None,
+            _ => Some(BTreeMap::new()),
+        };
+        let unconditional_conflict = standing == Standing::Contested
+            && cases.as_ref().is_some_and(BTreeMap::is_empty)
+            && transcript.is_some_and(|receipt| {
+                receipt.horizon_complete && !receipt.argument_evidence.is_empty()
+            });
+        Ok(Self {
+            cases,
+            unconditional_conflict,
+        })
+    }
+
+    fn check(&self, evidence: &ArgumentEvidence, branches: &[super::ReceiptBranch]) -> Result<()> {
+        let mut recorded = BTreeMap::new();
+        for branch in branches {
+            match branch {
+                super::ReceiptBranch::Target { .. } => continue,
+                super::ReceiptBranch::Delegated { condition, .. } => {
+                    let warrant = evidence.branch_warrant(branch)?;
+                    ensure!(
+                        recorded.insert(*condition, warrant).is_none(),
+                        "duplicate delegated condition"
+                    );
+                }
+                _ => anyhow::bail!("unexpected branch in a delegated warrant; reassess"),
+            }
+        }
+        ensure!(
+            evidence.case_attribution_missing == self.cases.is_none()
+                && evidence.unconditional_delegated_conflict == self.unconditional_conflict
+                && self
+                    .cases
+                    .as_ref()
+                    .map_or(recorded.is_empty(), |cases| cases == &recorded),
+            "recorded delegated cases differ from the linked assessment; reassess"
+        );
+        Ok(())
+    }
 }

@@ -275,7 +275,10 @@ impl EvaluationContext<'_, '_> {
         proof: &mut ArgumentEvidence,
         out: &mut Receipt,
     ) -> Result<()> {
-        let cases = transcript.case_warrants()?;
+        let cases = super::argument_evidence::DelegatedCases::project(
+            transcript.result.context("missing delegated standing")?,
+            Some(transcript),
+        )?;
         let mut targets = TargetProjection::default();
         if typed {
             targets = transcript.target_projection(None)?;
@@ -312,13 +315,11 @@ impl EvaluationContext<'_, '_> {
                 );
             }
         }
-        let Some(cases) = cases else {
+        proof.unconditional_delegated_conflict = cases.unconditional_conflict;
+        let Some(cases) = cases.cases else {
             proof.case_attribution_missing = true;
             return Ok(());
         };
-        proof.unconditional_delegated_conflict = transcript.result == Some(Standing::Contested)
-            && cases.is_empty()
-            && !transcript.argument_evidence.is_empty();
         proof.target_cases_checked = typed && !cases.is_empty();
         for (condition, case) in cases {
             out.branches.push(ReceiptBranch::Delegated {

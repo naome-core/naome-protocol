@@ -487,6 +487,68 @@ fn payload_checks_distinguish_budget_descriptor_and_integrity_failures() -> Resu
 }
 
 #[test]
+fn payload_readers_report_hash_mismatches_for_inline_and_block_storage() -> Result<()> {
+    use naome_protocol::payload::PayloadCheckOutcome;
+    use naome_protocol::store::custody::BLOCK;
+
+    let dir = tempdir()?;
+    let path = dir.path().join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let storage = rusqlite::Connection::open(&path)?;
+    for size in [4, BLOCK + 1] {
+        let bytes = vec![1u8; size];
+        let descriptor = archive.capture(
+            &bytes[..],
+            "application/octet-stream",
+            size,
+            Id::blob(PUBLIC),
+        )?;
+        let head = archive.snapshot("input", Default::default())?;
+        // Simulate storage damage after capture, preserving the indexed length.
+        let chunk = Id::blob(&bytes).to_string();
+        let changed = if size <= BLOCK {
+            storage.execute(
+                "UPDATE objects SET data=zeroblob(length(data)) WHERE id=?",
+                [&chunk],
+            )?
+        } else {
+            storage.execute("UPDATE archive_extent_blocks SET data=zeroblob(length(data)) WHERE id=? AND ordinal=0", [&chunk])?
+        };
+        assert_eq!(changed, 1);
+        let mut output = Vec::new();
+        let error = archive
+            .materialize(&head, descriptor, "read", size as u64, &mut output)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&PayloadCheckOutcome::IntegrityMismatch),
+            "{error:#}"
+        );
+        assert!(output.is_empty());
+        let destination = dir.path().join("recovered");
+        let result = cli(
+            &path,
+            &[
+                "recover",
+                &head.id()?.to_string(),
+                &descriptor.to_string(),
+                destination.to_str().unwrap(),
+                "--bytes",
+                &size.to_string(),
+            ],
+        )?;
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains(&PayloadCheckOutcome::IntegrityMismatch.to_string())
+        );
+        assert!(!destination.exists());
+        archive.withdraw(Id::blob(&bytes))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn payload_length_is_checked_before_the_next_extent_is_read() -> Result<()> {
     use naome_protocol::payload::PayloadCheckOutcome;
 

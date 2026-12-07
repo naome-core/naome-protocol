@@ -9,6 +9,76 @@ use anyhow::Result;
 use serde_json::json;
 
 #[test]
+fn nested_delegation_checks_each_calibration_condition_against_its_source() -> Result<()> {
+    use super::{EvaluationContext, ReadInventory, ReceiptBranch};
+    use crate::store::InventoryReader;
+
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = &case.queries[2];
+    let pro = fixture::notice(&archive, case.calibration, 10, 1)?;
+    let con = fixture::notice(&archive, case.calibration, 80, 2)?;
+    let measured = archive.snapshot("competing calibrations", [case.published].into())?;
+    let (source, _) = archive.assess_and_deposit(measured.id()?, query)?;
+    let delegate = |source| -> Result<super::Query> {
+        fixture::sign(&archive, source, "transition-1", "assessor", 4)?;
+        let relay = fixture::put(
+            &archive,
+            Kind::Argument,
+            "bar-7",
+            "transition-1",
+            json!({"method":"delegated"}),
+            vec![link("claim", query.target), link("receipt", source)],
+        )?;
+        Ok(super::Query {
+            arguments: relay.into(),
+            ..query.clone()
+        })
+    };
+    let first = delegate(source)?;
+    let issued = archive.snapshot("signed measurement", [measured.id()?].into())?;
+    let (intermediate, mut report) = archive.assess_and_deposit(issued.id()?, &first)?;
+    let second = delegate(intermediate)?;
+    let latest = archive.snapshot("signed delegation", [issued.id()?].into())?;
+    let (id, forwarded) = archive.assess_and_deposit(latest.id()?, &second)?;
+    assert!(archive.replay_local_assessment(id)?.matches);
+    assert_eq!(forwarded.result, Some(Standing::Contested));
+    assert_eq!(forwarded.claim_standing(Some(pro))?, Standing::Supported);
+    assert_eq!(forwarded.claim_standing(Some(con))?, Standing::Refuted);
+
+    let inventory = ReadInventory::load(&archive, &issued, true)?;
+    let context = EvaluationContext {
+        store: &archive,
+        horizon: &InventoryReader::materialized(&archive, &issued),
+        inventory: &inventory,
+        policy: archive.read(&issued, query.policy, "read")?,
+        policy_id: query.policy,
+        calibration_identities: Default::default(),
+        input_corrections: vec![],
+        argument_budget: query.budget,
+    };
+    let claim = archive.read(&issued, query.target, "read")?;
+    context.check_forwarded_bindings(query.target, &claim, &report)?;
+    // Transposing the two case labels preserves the aggregate judgement.
+    for branch in &mut report.branches {
+        if let ReceiptBranch::Delegated { condition, .. } = branch {
+            *condition = if *condition == pro { con } else { pro };
+        }
+    }
+    assert_eq!(report.claim_standing(None)?, Standing::Contested);
+    let error = context
+        .check_forwarded_bindings(query.target, &claim, &report)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("recorded delegated cases differ"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
 fn freshness_requires_canonical_manifest_bytes() -> Result<()> {
     for canonical in [false, true] {
         let archive = Archive::memory()?;

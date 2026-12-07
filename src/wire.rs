@@ -15,6 +15,17 @@ pub struct Id {
     digest: [u8; 32],
 }
 
+#[derive(Debug)]
+pub(crate) struct IdentityMismatch(Id);
+
+impl fmt::Display for IdentityMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "identity mismatch for {}", self.0)
+    }
+}
+
+impl std::error::Error for IdentityMismatch {}
+
 impl Id {
     fn new(suite: u8, class: u8, tag: &[u8], bytes: &[u8]) -> Self {
         let mut hash = Sha256::new();
@@ -58,7 +69,7 @@ impl Id {
         } else {
             Self::blob(bytes)
         };
-        ensure!(actual == self, "identity mismatch for {self}");
+        ensure!(actual == self, IdentityMismatch(self));
         Ok(())
     }
     fn term(self) -> Term {

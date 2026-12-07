@@ -10,7 +10,8 @@ The protocol is designed exclusively for AI agents and other software systems. D
 - Put command options and defaults in CLI help. Put the canonical record encoding, exchange rules and evidence semantics in the existing specification.
 - Keep the whitepaper a standalone research paper about the protocol. Include the problem, model, assumptions, analytical properties, worked examples, related work, limitations and proposed independent evaluation where relevant. Keep benchmark tables, machine-specific measurements, local experiment reports, CI results, release history and troubleshooting out of the paper. Present worked examples and proposed studies as such.
 - Regenerate the checked-in PDF with `python3 tools/ci/whitepaper.py --write` when the TeX changes.
-- Do not add standalone Markdown documentation, implementation notes, handoffs, test reports, benchmark results, logs, sample databases or other run artifacts to the repository or release packages. Put run results in chat, CI logs or an explicitly requested external research record.
+- Keep `MISSION.md` at the repository root as the concise statement of whom the protocol serves and what it should enable. Use it when evaluating findings against the project mission. Keep repository working instructions in `AGENTS.md`. Both files belong in the repository.
+- Do not add other standalone Markdown documentation, implementation notes, handoffs, test reports, benchmark results, logs, sample databases or other run artifacts to the repository or release packages. Put run results in chat, CI logs or an explicitly requested external research record.
 - Keep test fixtures to the minimum bytes that an automated test actually needs. Generate disposable inputs during the test. Check in fixed inputs or expected bytes only when a test needs an exact reference vector or must reject a specific obsolete encoding. Keep test-only fixtures out of release downloads.
 
 ## Implementation and verification
