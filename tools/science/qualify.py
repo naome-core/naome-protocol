@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from archive import build, verify
+from audit import audit_published
 from reference import Reference, digest, grade, load_json, paper_evidence, write
 from sources import hydrate
 
@@ -23,6 +24,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Run from the checkout with Python 3.9+ and curl. Keep source bytes and archives local.
+  python3 tools/science/qualify.py audit-published
   python3 tools/science/qualify.py hydrate SOURCES
   python3 tools/science/qualify.py build NAO SOURCES ARCHIVE
   python3 tools/science/qualify.py verify NAO ARCHIVE OUTPUT --expected-head HEAD
@@ -38,6 +40,7 @@ reference disagreement, missing passages, source coverage and timings.""")
     parser.add_argument('--split', choices=['all', 'development', 'public-qualification'], default='all',
                         help='Limit the archive, questions and grading denominator to this source-family split')
     commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('audit-published', help='Check source questions, alternatives, evidence and certified values against the original publishers')
     sources = commands.add_parser('hydrate', help='Recover and verify pinned source files into a local cache (requires curl)')
     sources.add_argument('sources', type=Path)
     build_cmd = commands.add_parser('build', help='Create one new archive from a verified SHA-256 source directory')
@@ -60,6 +63,10 @@ reference disagreement, missing passages, source coverage and timings.""")
     args = parser.parse_args()
     started = time.monotonic()
     reference = Reference(args.reference, args.pin, args.split)
+    if args.command == 'audit-published':
+        result = audit_published(reference)
+        print(json.dumps(result))
+        return 1 if result['mismatches'] else 0
     if args.command == 'hydrate':
         acquisition = hydrate(reference, args.sources)
         print(json.dumps(acquisition))

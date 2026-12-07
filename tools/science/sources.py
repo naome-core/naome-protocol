@@ -55,14 +55,18 @@ def measurements(data):
     return b'y\n' + b'\n'.join(observations) + b'\n'
 
 
-def paper_texts(temp):
+def qasper_papers(temp):
     path = temp / 'qasper.tgz'
     data = fetch(QASPER, path, 8 << 20)
     if digest(data) != QASPER_DIGEST:
         raise ValueError('QASPER upstream archive differs from the frozen release')
     path.write_bytes(data)
     with tarfile.open(path, 'r:gz') as archive:
-        papers = json.load(archive.extractfile('qasper-test-v0.3.json'))
+        return json.load(archive.extractfile('qasper-test-v0.3.json'))
+
+
+def paper_texts(temp):
+    papers = qasper_papers(temp)
     fields = ('title', 'abstract', 'full_text', 'figures_and_tables')
     return {'https://arxiv.org/abs/' + pid: encoded({k: paper[k] for k in fields})
             for pid, paper in papers.items()}

@@ -106,9 +106,13 @@ class Reference:
                 raise ValueError('requested split has no works or questions')
 
     def dimensions(self, work):
-        dimensions = {d: work[d] for d in ('split', 'field', 'language', 'form', 'topic')}
-        dimensions['method'] = self.methods.get(work['id'], {}).get('method', 'uncoded')
-        return dimensions
+        for name in ('split', 'field', 'language', 'form', 'topic'):
+            yield name, work[name]
+        yield 'method', self.methods.get(work['id'], {}).get('method', 'uncoded')
+        # A work can count for more than one country. Affiliations describe
+        # author institutions and do not identify the study population.
+        for country in sorted(set(work.get('countries') or ['unknown'])):
+            yield 'country_of_affiliation', country
 
     def read_key(self):
         # Only the grader opens this file. Building and reading the archive work
@@ -195,10 +199,10 @@ def grade(reference, submission):
         result = outcome(answers.get(qid), work, question, key[qid])
         totals[result] += 1
         details[qid] = result
-        dimensions = reference.dimensions(work)
-        dimensions.update(task=question['kind'], reference_basis=key[qid]['basis'])
-        for dimension, label in dimensions.items():
+        for dimension, label in reference.dimensions(work):
             groups[dimension][label][result] += 1
+        groups['task'][question['kind']][result] += 1
+        groups['reference_basis'][key[qid]['basis']][result] += 1
     correct = totals['correct'] + totals['justified_abstention']
     disagreement = {}
     for qid, entry in key.items():
@@ -213,7 +217,7 @@ def grade(reference, submission):
     holdings = defaultdict(lambda: defaultdict(Counter))
     queried = {q['work'] for q in reference.questions.values()}
     for work in reference.works.values():
-        for dimension, label in reference.dimensions(work).items():
+        for dimension, label in reference.dimensions(work):
             holdings[dimension][label]['works'] += 1
             holdings[dimension][label]['works_with_questions'] += int(work['id'] in queried)
     return dict(reference_pin=reference.pin, split=reference.split, study_sha256=reference.study_digest,

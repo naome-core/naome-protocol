@@ -67,6 +67,7 @@ def build(binary, reference, sources, destination):
 
 def transfer(sender, receiver, head, directory, total_bytes):
     cursor = None
+    seen = set()
     pages = 0
     page = directory / 'page.json'
     # The staging allowance includes packets, Merkle pages and membership indexes.
@@ -85,8 +86,9 @@ def transfer(sender, receiver, head, directory, total_bytes):
         if received['complete']:
             return pages
         new = received['continuation']
-        if not new or new == cursor:
-            raise ValueError('exchange did not advance')
+        if not new or new in seen:
+            raise ValueError('exchange cursor is empty or cyclic')
+        seen.add(new)
         cursor = new
 
 
