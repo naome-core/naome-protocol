@@ -97,13 +97,8 @@ pub(crate) enum WithdrawalApplicability {
 pub(crate) struct Notice<'a>(pub(crate) &'a Document);
 
 impl<'a> Notice<'a> {
-    pub(crate) fn is_target_withdrawal(self) -> bool {
-        self.0
-            .fields
-            .get("action")
-            .and_then(serde_json::Value::as_str)
-            == Some("withdraw")
-            && self.0.roles("calibration").next().is_none()
+    pub(crate) fn action(self) -> Option<&'a str> {
+        self.0.fields.get("action")?.as_str()
     }
 
     pub(crate) fn in_scope(self, scope: &str) -> bool {

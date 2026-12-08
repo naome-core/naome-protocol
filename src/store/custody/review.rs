@@ -220,12 +220,6 @@ impl Federation {
                     if !visited.contains(&corrected) {
                         continue;
                     }
-                } else if Notice(&notice).is_target_withdrawal() {
-                    let targets = Notice(&notice).target_endpoints();
-                    ensure!(!targets.is_empty(), ReviewOpenReason::IncompleteCoverage);
-                    if targets.is_disjoint(&visited) {
-                        continue;
-                    }
                 } else if notice.roles("calibration").next().is_some() {
                     let calibration = notice
                         .one("calibration")
@@ -234,6 +228,17 @@ impl Federation {
                     if !visited.contains(&calibration)
                         && Notice(&notice).matching_targets(&visited).next().is_none()
                     {
+                        continue;
+                    }
+                } else if matches!(
+                    Notice(&notice).action(),
+                    Some("withdraw" | "challenge" | "replace")
+                ) {
+                    ensure!(
+                        notice.roles("target").next().is_some(),
+                        ReviewOpenReason::IncompleteCoverage
+                    );
+                    if Notice(&notice).matching_targets(&visited).next().is_none() {
                         continue;
                     }
                 }
