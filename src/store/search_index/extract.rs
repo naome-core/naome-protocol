@@ -47,6 +47,7 @@ fn field_text(value: &Value) -> Option<String> {
     }
 }
 
+/// Return false on the first node omitted for lack of budget.
 fn collect_fields(
     value: &Value,
     pointer: &str,
@@ -54,10 +55,13 @@ fn collect_fields(
     limited: &mut bool,
     semantic: bool,
     passages: &mut Vec<Passage>,
-) {
-    if *remaining == 0 || pointer.len() > 512 {
+) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    if pointer.len() > 512 {
         *limited = true;
-        return;
+        return true;
     }
     *remaining -= 1;
     if let Some(text) = field_text(value) {
@@ -77,41 +81,31 @@ fn collect_fields(
                 semantic && value.is_string(),
             );
         }
-        return;
+        return true;
     }
     match value {
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                let key = key.replace('~', "~0").replace('/', "~1");
-                collect_fields(
-                    value,
-                    &format!("{pointer}/{key}"),
-                    remaining,
-                    limited,
-                    semantic,
-                    passages,
-                );
-                if *remaining == 0 {
-                    break;
-                }
-            }
-        }
-        Value::Array(values) => {
-            for (i, value) in values.iter().enumerate() {
-                collect_fields(
-                    value,
-                    &format!("{pointer}/{i}"),
-                    remaining,
-                    limited,
-                    semantic,
-                    passages,
-                );
-                if *remaining == 0 {
-                    break;
-                }
-            }
-        }
-        _ => {}
+        Value::Object(fields) => fields.iter().all(|(key, value)| {
+            let key = key.replace('~', "~0").replace('/', "~1");
+            collect_fields(
+                value,
+                &format!("{pointer}/{key}"),
+                remaining,
+                limited,
+                semantic,
+                passages,
+            )
+        }),
+        Value::Array(values) => values.iter().enumerate().all(|(i, value)| {
+            collect_fields(
+                value,
+                &format!("{pointer}/{i}"),
+                remaining,
+                limited,
+                semantic,
+                passages,
+            )
+        }),
+        _ => true,
     }
 }
 
@@ -148,15 +142,14 @@ impl Archive {
                 continue;
             }
             let key = key.replace('~', "~0").replace('/', "~1");
-            collect_fields(
+            if !collect_fields(
                 value,
                 &format!("/fields/{key}"),
                 &mut remaining,
                 &mut limited,
                 !descriptor,
                 &mut passages,
-            );
-            if remaining == 0 {
+            ) {
                 limited = true;
                 break;
             }

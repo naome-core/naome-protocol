@@ -12,15 +12,42 @@ use std::collections::BTreeSet;
 
 const BATCH: usize = 16;
 const TEXT_BATCH: usize = 4;
+// A positive boolean only attested that an extraction bound was reached. Cache
+// a distinct value when an omission was observed. Zero still means complete.
+const CONFIRMED_GAP: i64 = 2;
+
+// Finishing the record scan and confirming its coverage are distinct. Queue
+// uncertain per-record verdicts once, then use the normal bounded refresh.
+pub(super) const COVERAGE_CHECKED: i64 = 2;
+
+fn queue_uncertain_gaps(db: &Connection, head: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO rep_search_waiting(source,head,object,ready)
+         SELECT g.object,g.head,g.object,1 FROM rep_search_gaps g
+         JOIN rep_search_entries e ON e.object=g.object AND e.section=0
+         WHERE g.head=?1 AND e.coverage NOT IN (0,?2)
+           AND EXISTS(SELECT 1 FROM rep_search_visible v WHERE v.head=g.head AND v.entry=e.id)
+         ON CONFLICT(source,head,object) DO UPDATE SET ready=1",
+        params![head, CONFIRMED_GAP],
+    )?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct State {
     cursor: Option<Id>,
-    finished: bool,
+    finished: i64,
 }
 
 enum Record {
-    Cached { entries: Vec<i64>, limited: bool },
-    Extracted(IndexedRecord),
+    Cached {
+        entries: Vec<i64>,
+        limited: bool,
+    },
+    Extracted {
+        record: IndexedRecord,
+        discard_cached: bool,
+    },
 }
 
 impl Archive {
@@ -50,10 +77,14 @@ impl Archive {
             let ready = ready_objects(&self.db, head, count)?;
             let advancing = ready.is_empty();
             let records = if advancing {
-                if state.finished {
+                if state.finished == COVERAGE_CHECKED {
                     break;
                 }
-                inventory.records_after(state.cursor, count + 1)?
+                if state.finished == 0 {
+                    inventory.records_after(state.cursor, count + 1)?
+                } else {
+                    Vec::new()
+                }
             } else {
                 ready
             };
@@ -61,11 +92,7 @@ impl Archive {
             let indexed: Vec<_> = records
                 .into_iter()
                 .take(count)
-                .map(|id| {
-                    let record = cached_record(&self.db, inventory, id)?
-                        .unwrap_or_else(|| Record::Extracted(self.search_sections(inventory, id)));
-                    Ok((id, record))
-                })
+                .map(|id| Ok((id, index_record(self, inventory, id)?)))
                 .collect::<Result<_>>()?;
             let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
             if self::revision(&tx)? != revision || self::state(&tx, head)? != Some(state) {
@@ -76,7 +103,12 @@ impl Archive {
             }
             if advancing {
                 state.cursor = indexed.last().map(|(id, _)| *id).or(state.cursor);
-                state.finished = finished;
+                state.finished = if finished {
+                    queue_uncertain_gaps(&tx, head)?;
+                    COVERAGE_CHECKED
+                } else {
+                    0
+                };
                 tx.execute(
                     "UPDATE rep_search_heads SET cursor=?,finished=? WHERE head=?",
                     params![state.cursor.map(|id| id.to_string()), state.finished, head],
@@ -145,9 +177,9 @@ impl Archive {
                 write_passages(&tx, entry, &passages)?;
                 if limited {
                     tx.execute(
-                        "UPDATE rep_search_entries SET coverage=1
-                         WHERE object=? AND section=0 AND coverage IS NOT NULL",
-                        [&object],
+                        "UPDATE rep_search_entries SET coverage=?2
+                         WHERE object=?1 AND section=0 AND coverage IS NOT NULL",
+                        params![object, CONFIRMED_GAP],
                     )?;
                     tx.execute(
                         "INSERT OR IGNORE INTO rep_search_gaps(head,object)
@@ -188,12 +220,14 @@ fn state(db: &Connection, head: &str) -> Result<Option<State>> {
 
 pub(super) fn coverage(db: &Connection, head: &str) -> Result<(bool, bool)> {
     Ok(db.query_row(
-        "SELECT coalesce((SELECT finished FROM rep_search_heads WHERE head=?1), 0)
+        "SELECT coalesce((SELECT finished=?2 OR (finished AND NOT EXISTS(
+                    SELECT 1 FROM rep_search_gaps WHERE head=?1))
+                 FROM rep_search_heads WHERE head=?1), 0)
                 AND NOT EXISTS(SELECT 1 FROM rep_search_waiting WHERE head=?1 AND ready)
                 AND NOT EXISTS(SELECT 1 FROM rep_search_text t
                     JOIN rep_search_visible v ON v.entry=t.entry WHERE v.head=?1 AND t.cursor<t.length),
                 EXISTS(SELECT 1 FROM rep_search_gaps WHERE head=?1)",
-        [head],
+        params![head, COVERAGE_CHECKED],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?)
 }
@@ -208,18 +242,21 @@ fn ready_objects(db: &Connection, head: &str, limit: usize) -> Result<Vec<Id>> {
     .collect()
 }
 
-fn cached_record(
-    db: &Connection,
-    inventory: &mut InventoryReader<'_>,
-    id: Id,
-) -> Result<Option<Record>> {
+fn index_record(archive: &Archive, inventory: &mut InventoryReader<'_>, id: Id) -> Result<Record> {
+    let db = &archive.db;
+    let extract = |view: &mut InventoryReader<'_>, discard_cached| Record::Extracted {
+        record: archive.search_sections(view, id),
+        discard_cached,
+    };
     let key = id.to_string();
-    let limited: Option<bool> = db.query_row(
+    let coverage: Option<i64> = db.query_row(
         "SELECT coverage FROM rep_search_entries WHERE object=? AND section=0 AND coverage IS NOT NULL",
         [&key], |row| row.get(0),
     ).optional()?;
-    let Some(limited) = limited else {
-        return Ok(None);
+    let limited = match coverage {
+        Some(0) => false,
+        Some(CONFIRMED_GAP) => true,
+        _ => return Ok(extract(inventory, coverage.is_some())),
     };
     let mut statement = db.prepare_cached(
         "SELECT e.id,s.source FROM rep_search_entries e JOIN rep_search_sources s ON s.entry=e.id
@@ -231,14 +268,14 @@ fn cached_record(
     while let Some(row) = rows.next()? {
         let id = row.get::<_, String>(1)?.parse()?;
         if checked.insert(id) && inventory.readable(id).is_err() {
-            return Ok(None);
+            return Ok(extract(inventory, false));
         }
         let entry: i64 = row.get(0)?;
         if entries.last() != Some(&entry) {
             entries.push(entry);
         }
     }
-    Ok(Some(Record::Cached { entries, limited }))
+    Ok(Record::Cached { entries, limited })
 }
 
 pub(super) struct EntryAccess<'a> {
@@ -300,6 +337,23 @@ fn entry_readable(
 
 fn publish(db: &Connection, head: &str, id: Id, record: &Record) -> Result<()> {
     let key = id.to_string();
+    if matches!(
+        record,
+        Record::Extracted {
+            discard_cached: true,
+            ..
+        }
+    ) {
+        // Other snapshots must recheck this object's permissions in their own view.
+        db.execute(
+            "INSERT INTO rep_search_waiting(source,head,object,ready)
+             SELECT ?1,v.head,?1,1 FROM rep_search_visible v WHERE v.object=?1 AND v.section=0
+             ON CONFLICT(source,head,object) DO UPDATE SET ready=1",
+            [&key],
+        )?;
+        db.execute("DELETE FROM rep_search_entries WHERE object=?", [&key])?;
+        db.execute("UPDATE rep_search_revision SET value=value+1", [])?;
+    }
     db.execute(
         "INSERT OR IGNORE INTO rep_search_sets(writer) VALUES(?)",
         [head],
@@ -316,7 +370,9 @@ fn publish(db: &Connection, head: &str, id: Id, record: &Record) -> Result<()> {
     )?;
     let (entries, limited) = match record {
         Record::Cached { entries, limited } => (entries.clone(), *limited),
-        Record::Extracted(extracted) => {
+        Record::Extracted {
+            record: extracted, ..
+        } => {
             let entries = if let Some(document) = &extracted.document {
                 write_sections(db, &key, document, extracted)?
             } else {
@@ -405,7 +461,7 @@ fn write_sections(
     if record.cacheable {
         db.execute(
             "UPDATE rep_search_entries SET coverage=? WHERE object=? AND section=0",
-            params![record.limited, id],
+            params![if record.limited { CONFIRMED_GAP } else { 0 }, id],
         )?;
     }
     Ok(entries)

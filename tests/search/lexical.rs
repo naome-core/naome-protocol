@@ -205,3 +205,39 @@ fn text_queries_and_large_captures_use_later_passages() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn field_coverage_tracks_omitted_nodes_at_each_nesting_level() -> Result<()> {
+    for (nested, count) in [
+        (false, 63),
+        (false, 64),
+        (false, 65),
+        (true, 62),
+        (true, 63),
+    ] {
+        let archive = Archive::memory()?;
+        let words = (0..count)
+            .map(|i| format!("reading{i:02}"))
+            .collect::<Vec<_>>();
+        let fields = if nested {
+            json!({"table": {"row": words}})
+        } else {
+            serde_json::Value::Object(
+                words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, word)| (format!("f{i:02}"), json!(word)))
+                    .collect(),
+            )
+        };
+        let doc = Document::new(Kind::Occurrence, "readings", "study", fields, vec![])?;
+        archive.document(&doc, Id::blob(PUBLIC))?;
+        let head = archive.snapshot("measurements", Default::default())?;
+        let report = archive.find(&head, &words[count - 1], SearchOptions::default(), None)?;
+        let omitted = count + if nested { 2 } else { 0 } > 64;
+        assert!(report.ranking().unwrap().index_complete);
+        assert_eq!(report.ranking().unwrap().limited_coverage, omitted);
+        assert_eq!(report.hits.is_empty(), omitted);
+    }
+    Ok(())
+}

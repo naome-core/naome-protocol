@@ -391,3 +391,57 @@ fn withdrawals_between_embedding_batches_exclude_later_passages() -> Result<()> 
     assert_eq!(state.semantic_index_complete, Some(true));
     Ok(())
 }
+
+#[test]
+fn prepared_heads_recheck_an_unconfirmed_field_gap_within_the_index_budget() -> Result<()> {
+    use naome_protocol::search::SearchInput;
+    use rusqlite::{Connection, params};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let fields = serde_json::Value::Object(
+        (0..64)
+            .map(|i| (format!("f{i:02}"), json!(format!("reading{i:02}"))))
+            .collect(),
+    );
+    let doc = Document::new(Kind::Occurrence, "readings", "study", fields, vec![])?;
+    let id = archive.document(&doc, Id::blob(PUBLIC))?;
+    let first = archive.snapshot("first", Default::default())?;
+    let second = archive.snapshot("second", [first.id()?].into())?;
+    for view in [&first, &second] {
+        assert!(!archive.prepare_search(view, 8, None)?.limited_coverage);
+    }
+    drop(archive);
+    // Persist the ambiguous result produced when the field budget was exactly consumed.
+    let db = Connection::open(&path)?;
+    db.execute(
+        "UPDATE rep_search_entries SET coverage=1 WHERE object=? AND section=0",
+        [id.to_string()],
+    )?;
+    for head in [first.id()?, second.id()?] {
+        db.execute(
+            "UPDATE rep_search_heads SET finished=1 WHERE head=?",
+            [head.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO rep_search_gaps VALUES(?,?)",
+            params![head.to_string(), id.to_string()],
+        )?;
+    }
+    drop(db);
+    let archive = Archive::open(&path)?;
+    let query = SearchInput::Text("reading63");
+    let unchecked = archive.search_prepared(&first, query, SearchOptions::default(), None)?;
+    assert!(!unchecked.ranking().unwrap().index_complete);
+    for view in [&first, &second] {
+        let state = archive.prepare_search(view, 1, None)?;
+        assert!(state.index_complete && !state.limited_coverage);
+        let result = archive.search_prepared(view, query, SearchOptions::default(), None)?;
+        assert_eq!(result.hits[0].id, id);
+        assert!(
+            result.ranking().unwrap().index_complete && !result.ranking().unwrap().limited_coverage
+        );
+    }
+    Ok(())
+}
