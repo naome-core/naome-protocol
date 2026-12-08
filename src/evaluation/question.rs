@@ -119,6 +119,9 @@ fn anchors(document: &Document, role: &str) -> bool {
 }
 
 fn is_support(document: &Document, link: &Link) -> bool {
+    if link.role == "chunk" {
+        return document.is_chunk_descriptor() && !link.target.is_record();
+    }
     matches!(
         document.dependency_role(link),
         DependencyRole::Evidence | DependencyRole::Outcome
@@ -130,7 +133,6 @@ fn is_support(document: &Document, link: &Link) -> bool {
             | "policy"
             | "snapshot"
             | "profile"
-            | "chunk"
             | "access"
             | "authority"
     )

@@ -6,7 +6,7 @@ use naome_protocol::{
     evaluation::{QuestionCoverageReason, ReadStatus, assess, default_byte_limit, deposit_receipt},
     fixture,
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
-    store::Archive,
+    store::{Archive, ArchiveError},
     wire::Id,
 };
 use serde_json::{Value, json};
@@ -1180,11 +1180,16 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         let evidence = archive
             .blob(b"row 1 was transcribed twice", Id::blob(PUBLIC))?
             .id;
-        let notice = put(
-            Kind::Notice,
-            json!({"action":"correct-input","reason":"transcription error","coverage":rows}),
-            vec![link("source-version", data), link("evidence", evidence)],
-        )?;
+        let correct = |target| {
+            put(
+                Kind::Notice,
+                json!({"action":"correct-input","reason":"transcription error","coverage":rows}),
+                vec![link("source-version", target), link("evidence", evidence)],
+            )
+        };
+        let notice = correct(data)?;
+        let payload = Id::blob(csv);
+        let payload_notice = correct(payload)?;
         let signature = fixture::sign(&archive, notice, "lab", "input-correction", 1)?;
         let key = hex::encode(fixture::fixture_key(1).verifying_key().to_bytes());
         let policy = fixture::put(
@@ -1219,6 +1224,10 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
             let records = report["records"].as_array().unwrap();
             assert!(records.iter().any(|r| r["id"] == json!(observation)));
             assert_eq!(records.iter().any(|r| r["id"] == json!(notice)), expected);
+            assert_eq!(
+                records.iter().any(|r| r["id"] == json!(payload_notice)),
+                expected
+            );
         }
         let limited = inspect(corrected, "1")?;
         assert_eq!(limited["limited_coverage"], true);
@@ -1235,8 +1244,6 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
                 .contains(&json!(expected_limit))
         );
 
-        // The CSV is either the cited blob or the descriptor's only chunk.
-        let payload = Id::blob(csv);
         archive.withdraw(payload)?;
         let withdrawn = archive.snapshot_id("measurements", [corrected].into())?;
         let report = inspect(withdrawn, "100")?;
@@ -1251,6 +1258,7 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         let records = report["records"].as_array().unwrap();
         assert!(records.iter().any(|r| r["id"] == json!(observation)));
         assert!(records.iter().any(|r| r["id"] == json!(notice)));
+        assert!(records.iter().any(|r| r["id"] == json!(payload_notice)));
     }
     Ok(())
 }
@@ -1511,6 +1519,42 @@ fn question_distinguishes_external_and_malformed_assessments_from_native_reports
             (id == native).then_some("supported")
         );
     }
+    Ok(())
+}
+
+#[test]
+fn withdrawn_manifest_prevents_receipt_deposit_on_both_inventory_paths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive)?;
+    let snapshot = archive.head(case.s0)?;
+    let mut query = case.queries[2].clone();
+    let (original, _) = archive.assess_and_deposit(case.s0, &query)?;
+    assert!(archive.replay_local_assessment(original)?.matches);
+    query.budget += 1;
+    let receipt = assess(&archive, &snapshot, &query)?;
+    archive.withdraw(case.s0)?;
+    let before = fs::read(&path)?;
+    let rejected = invoke_stdin(
+        &path,
+        root,
+        &["assess", &case.s0.to_string(), "-"],
+        &serde_json::to_vec(&query)?,
+    )?;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
+        "snapshot_manifest_withdrawn"
+    );
+    let error = deposit_receipt(&archive, &snapshot, &query, &receipt).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ArchiveError>(),
+        Some(&ArchiveError::SnapshotManifestWithdrawn)
+    );
+    assert_eq!(fs::read(&path)?, before);
     Ok(())
 }
 

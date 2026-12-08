@@ -1,5 +1,5 @@
 //! Snapshot identity, local catalog storage, and scoped manifest reads.
-use super::{Archive, ArchiveError};
+use super::{Archive, ArchiveError, ObjectAvailability};
 use crate::{
     profile::PUBLIC,
     wire::{Id, Record},
@@ -255,12 +255,11 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn deposit_manifest(&self) -> Result<Id> {
-        match &self.view {
-            InventoryView::Materialized(snapshot) => self.archive.deposit_manifest(snapshot),
-            InventoryView::Paged(manifest) => {
-                Ok(self.archive.blob(&manifest.bytes()?, Id::blob(PUBLIC))?.id)
-            }
-        }
+        let manifest = match &self.view {
+            InventoryView::Materialized(snapshot) => snapshot.manifest(),
+            InventoryView::Paged(manifest) => manifest,
+        };
+        self.archive.deposit_manifest_blob(manifest)
     }
 
     pub(crate) fn may_be_notice(&self, id: Id) -> bool {
@@ -605,8 +604,19 @@ impl Archive {
         Ok(s)
     }
 
+    /// Store the manifest for later replay. A prior withdrawal returns
+    /// `ArchiveError::SnapshotManifestWithdrawn` and keeps the bytes unavailable.
     pub fn deposit_manifest(&self, snapshot: &Snapshot) -> Result<Id> {
-        Ok(self.blob(&snapshot.manifest.bytes()?, Id::blob(PUBLIC))?.id)
+        self.deposit_manifest_blob(snapshot.manifest())
+    }
+
+    fn deposit_manifest_blob(&self, manifest: &Manifest) -> Result<Id> {
+        let deposit = self.blob(&manifest.bytes()?, Id::blob(PUBLIC))?;
+        ensure!(
+            deposit.availability == ObjectAvailability::Available,
+            ArchiveError::SnapshotManifestWithdrawn
+        );
+        Ok(deposit.id)
     }
 
     pub fn snapshot(&self, source: &str, parents: BTreeSet<Id>) -> Result<Snapshot> {
