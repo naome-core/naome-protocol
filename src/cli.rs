@@ -462,6 +462,11 @@ fn unix_time() -> Result<u64> {
 
 /// The same failure envelope is used on CLI stderr and in a search-session response.
 pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
+    if let Some(rejection) = error.downcast_ref::<crate::executor::ReservationRejection>() {
+        let mut report = json!(rejection);
+        report["error"] = json!(format!("{error:#}"));
+        return report;
+    }
     if let Some(condition) =
         error.downcast_ref::<crate::investigation::SelectionInputsUnavailable>()
     {
@@ -986,14 +991,20 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             output: path,
             access,
         } => {
-            let db = open()?;
-            let disclosure = db.project_hull_with_access(
+            let db = Archive::open_existing(&db_path)?;
+            // Acquire the commit lock before publishing a packet outside SQLite.
+            let transaction = rusqlite::Transaction::new_unchecked(
+                &db.db,
+                rusqlite::TransactionBehavior::Exclusive,
+            )?;
+            let disclosure = db.prepare_hull_projection(
                 &db.head(head)?,
                 receipt,
                 &signing_key(&key)?,
                 access.unwrap_or_else(|| Id::blob(profile::READ_ONLY)),
             )?;
             output_json(&path, &disclosure.packet)?;
+            transaction.commit()?;
             print(
                 json!({"head":disclosure.packet.head,"queries":disclosure.queries,"private_mapping":disclosure.private_mapping}),
             )

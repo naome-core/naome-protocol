@@ -34,6 +34,7 @@ clap = { version = "4", features = ["derive"], optional = true }
 # Keep library consumers on the patched curve backend even with an existing lockfile.
 curve25519-dalek = { version = "5.1.0", default-features = false }
 ed25519-dalek = "3.0.0"
+ethnum = "1.5.3"
 getrandom = { version = "0.3", optional = true }
 hex = "0.4"
 miniz_oxide = "0.8.9"

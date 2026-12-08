@@ -32,6 +32,17 @@ impl<'a> MeasurementCoordinates<'a> {
                 .context("missing or invalid measurement event")?,
         })
     }
+
+    pub(super) fn agrees_with(self, document: &Document) -> bool {
+        document
+            .fields
+            .get("mode")
+            .is_none_or(|v| v.as_str() == Some(self.mode))
+            && document
+                .fields
+                .get("event")
+                .is_none_or(|v| v.as_i64() == Some(self.event))
+    }
 }
 
 #[derive(Default)]

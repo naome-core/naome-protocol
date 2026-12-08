@@ -205,6 +205,40 @@ fn payload_check_request(archive: &Archive, descriptor: Id, attempt: &str) -> Re
 }
 
 #[test]
+fn reservation_rejections_identify_the_decision_and_resource() -> Result<()> {
+    let mut archive = Archive::memory()?;
+    let payload = archive.capture(&b"data"[..], "text/plain", 4, Id::blob(PUBLIC))?;
+    let mut request = payload_check_request(&archive, payload, "first")?;
+    let next = payload_check_request(&archive, payload, "second")?;
+    let snapshot = archive.snapshot("authorized", BTreeSet::new())?;
+    let keys = [fixture::fixture_key(8).verifying_key().into()].into();
+    archive.resource("bytes", 8)?;
+    let rejected = |archive: &mut Archive, request: &Request| {
+        let err = archive.reserve(&snapshot, request, &keys, 12).unwrap_err();
+        naome_protocol::cli::error_report(&err)
+    };
+    request.costs.insert("bytes".into(), 17);
+    let quota = rejected(&mut archive, &request);
+    assert_eq!(quota["code"], "authority_quota_exceeded");
+    assert_eq!(quota["resource"], "bytes");
+    request.costs.insert("bytes".into(), 8);
+    assert_eq!(
+        archive.reserve(&snapshot, &request, &keys, 12)?,
+        Dispatch::Reserved
+    );
+    let exhausted = rejected(&mut archive, &next);
+    assert_eq!(exhausted["code"], "shared_resource_unavailable");
+    assert_eq!(exhausted["resource"], "bytes");
+    archive.revoke(request.authority)?;
+    assert_eq!(rejected(&mut archive, &next)["code"], "authority_revoked");
+    assert!(matches!(
+        archive.reserve(&snapshot, &request, &keys, 12)?,
+        Dispatch::AlreadyRecorded { .. }
+    ));
+    Ok(())
+}
+
+#[test]
 fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
     let dir = tempdir()?;
     let db = dir.path().join("archive.sqlite");
@@ -1032,6 +1066,26 @@ fn observation_value_reduces_equivalent_masses_when_raw_losses_overflow() -> Res
     let expected = model(1).evaluate()?;
     assert_eq!((expected.net_gain_numerator, expected.denominator), (4, 2));
     assert_eq!(model(u64::MAX).evaluate()?, expected);
+    Ok(())
+}
+
+#[test]
+fn observation_value_is_invariant_to_outcome_order_and_dominated_decisions() -> Result<()> {
+    use naome_protocol::investigation::ObservationModel;
+    let w = u64::MAX;
+    let loss = i64::MAX;
+    let mut model = ObservationModel {
+        losses: vec![vec![loss, -loss, loss], vec![loss - 1, -loss + 3, loss - 1]],
+        joint_masses: vec![vec![w, 0, 0], vec![0, w - 2, 0], vec![0, 0, w - 1]],
+        loss_unit: "points".into(),
+        acquisition_cost: 0,
+    };
+    let expected = model.evaluate()?;
+    assert_eq!(expected.net_gain_numerator, 2 * i128::from(w) - 1);
+    model.joint_masses.swap(1, 2);
+    assert_eq!(model.evaluate()?, expected);
+    model.losses.push(vec![loss; 3]);
+    assert_eq!(model.evaluate()?, expected);
     Ok(())
 }
 

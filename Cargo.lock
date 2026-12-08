@@ -342,6 +342,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethnum"
+version = "1.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40404c3f5f511ec4da6fe866ddf6a717c309fdbb69fbbad7b0f3edab8f2e835f"
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -591,6 +597,7 @@ dependencies = [
  "clap",
  "curve25519-dalek",
  "ed25519-dalek",
+ "ethnum",
  "getrandom 0.3.4",
  "hex",
  "miniz_oxide",

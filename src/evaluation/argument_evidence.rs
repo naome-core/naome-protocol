@@ -583,20 +583,22 @@ impl EvaluationContext<'_, '_> {
             }
             "simultaneous-bounds" => {
                 let cal = self.doc(argument.one("calibration")?, Kind::Calibration)?;
+                let coordinates = MeasurementCoordinates::parse(
+                    cal.fields.get("mode"),
+                    argument.fields.get("event"),
+                )?;
+                let plan = self.doc(argument.one("plan")?, Kind::Plan)?;
+                ensure!(
+                    coordinates.agrees_with(plan) && coordinates.agrees_with(argument),
+                    "measurement event or mode differs from the plan or argument"
+                );
                 let stability = self.doc(argument.one("stability")?, Kind::Occurrence)?;
                 ensure!(
-                    stability
-                        .fields
-                        .get("event")
-                        .is_none_or(|event| event.as_i64().is_some()
-                            && Some(event) == argument.fields.get("event"))
-                        && stability.fields.get("mode").is_none_or(
-                            |mode| mode.is_string() && Some(mode) == cal.fields.get("mode")
-                        ),
+                    coordinates.agrees_with(stability),
                     "stability evidence outside the measured event or mode"
                 );
                 ensure!(
-                    agrees("event", argument) && agrees("mode", cal),
+                    coordinates.agrees_with(claim),
                     "measurement event or mode differs from the claim"
                 );
             }

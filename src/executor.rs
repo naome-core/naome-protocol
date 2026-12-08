@@ -29,6 +29,28 @@ pub enum Dispatch {
         witness: Option<String>,
     },
 }
+
+/// Resource and revocation decisions made by the reservation ledger.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ReservationRejection {
+    AuthorityRevoked,
+    AuthorityQuotaExceeded { resource: String },
+    SharedResourceUnavailable { resource: String },
+}
+
+impl std::fmt::Display for ReservationRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::AuthorityRevoked => "authority revoked",
+            Self::AuthorityQuotaExceeded { .. } => "authority quota exceeded",
+            Self::SharedResourceUnavailable { .. } => "shared resource unavailable",
+        })
+    }
+}
+
+impl std::error::Error for ReservationRejection {}
+
 #[derive(Serialize)]
 pub struct ReadbackAttestation {
     pub id: Id,
@@ -208,7 +230,7 @@ impl Archive {
             [r.authority.to_string()],
             |row| row.get(0),
         )?;
-        ensure!(!revoked, "authority revoked");
+        ensure!(!revoked, ReservationRejection::AuthorityRevoked);
         let mut spent = tx.prepare_cached(
             "SELECT spent FROM rep_attempt_spend WHERE authority=? AND resource=?",
         )?;
@@ -218,20 +240,23 @@ impl Archive {
                 .query_row(params![authority, unit], |row| row.get(0))
                 .optional()?
                 .unwrap_or(0);
-            let total = u64::try_from(prior)?
-                .checked_add(cost)
-                .context("quota overflow")?;
+            let total = u128::from(u64::try_from(prior)?) + u128::from(cost);
             ensure!(
-                cost > 0 && max.get(unit).is_some_and(|cap| total <= *cap),
-                "authority quota exceeded"
+                cost > 0 && max.get(unit).is_some_and(|&cap| total <= u128::from(cap)),
+                ReservationRejection::AuthorityQuotaExceeded {
+                    resource: unit.clone()
+                }
             );
-            let cost = i64::try_from(cost)?;
+            let unavailable = || ReservationRejection::SharedResourceUnavailable {
+                resource: unit.clone(),
+            };
+            let cost = i64::try_from(cost).map_err(|_| unavailable())?;
             ensure!(
                 tx.execute(
                     "UPDATE limits SET capacity=capacity-? WHERE resource=? AND capacity>=?",
                     params![cost, unit, cost]
                 )? == 1,
-                "shared resource unavailable"
+                unavailable()
             );
         }
         drop(spent);

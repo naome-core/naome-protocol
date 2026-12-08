@@ -139,6 +139,49 @@ fn capabilities_identify_the_writer_used_for_each_correction_policy() -> Result<
 }
 
 #[test]
+fn projection_output_conflicts_leave_the_archive_and_destination_intact() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("archive");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive)?;
+    drop(archive);
+    let before = std::fs::read(&path)?;
+    let key = dir.path().join("seed");
+    std::fs::write(&key, fixture::fixture_key(3).to_bytes())?;
+    let target = dir.path().join("packet");
+    let project = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
+            .arg("--db")
+            .arg(&path)
+            .arg("project")
+            .arg(case.published.to_string())
+            .arg(case.receipts[0].to_string())
+            .arg(&key)
+            .arg(&target)
+            .output()
+    };
+    std::fs::write(&target, b"existing output")?;
+    assert!(!project()?.status.success());
+    assert_eq!(std::fs::read(&target)?, b"existing output");
+    assert!(std::fs::read(&path)? == before);
+    std::fs::remove_file(&target)?;
+    let output = project()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let packet = serde_json::from_slice(&std::fs::read(target)?)?;
+    let mut recipient = Archive::memory()?;
+    assert_eq!(
+        json!(recipient.import_trusted_bundle(&packet)?),
+        report["head"]
+    );
+    Ok(())
+}
+
+#[test]
 fn projection_uses_only_the_selected_receipt_horizon() -> Result<()> {
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;
@@ -271,6 +314,58 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
                 index == other
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn simultaneous_bounds_respect_declared_plan_and_argument_coordinates() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let original = archive.head(case.s0)?;
+    let query = &case.queries[2];
+    let argument = archive.read(&original, query.arguments[0], "read")?;
+    let plan = archive.read(&original, argument.one("plan")?, "read")?;
+    let release = archive.read(&original, argument.one("release")?, "read")?;
+    let public = Id::blob(PUBLIC);
+    for (mode, event, argument_mode, expected) in [
+        ("axial", 1, "axial", Standing::Supported),
+        ("radial", 1, "axial", Standing::Unresolved),
+        ("axial", 2, "axial", Standing::Unresolved),
+        ("axial", 1, "radial", Standing::Unresolved),
+    ] {
+        let mut plan = plan.clone();
+        plan.fields.insert("mode".into(), json!(mode));
+        plan.fields.insert("event".into(), json!(event));
+        let plan_id = archive.document(&plan, public)?;
+        let mut release = release.clone();
+        release
+            .inputs
+            .iter_mut()
+            .find(|l| l.role == "plan")
+            .unwrap()
+            .target = plan_id;
+        let release_id = archive.document(&release, public)?;
+        let mut measured = argument.clone();
+        measured.fields.insert("mode".into(), json!(argument_mode));
+        for link in &mut measured.inputs {
+            match link.role.as_str() {
+                "plan" => link.target = plan_id,
+                "release" => link.target = release_id,
+                _ => {}
+            }
+        }
+        let query = Query {
+            arguments: archive.document(&measured, public)?.into(),
+            ..query.clone()
+        };
+        let snapshot = archive.snapshot("registered context", [case.s0].into())?;
+        let receipt = evaluation::assess(&archive, &snapshot, &query)?;
+        assert_eq!(receipt.result, Some(expected));
+        assert_eq!(
+            receipt.branches.is_empty(),
+            expected == Standing::Unresolved
+        );
     }
     Ok(())
 }

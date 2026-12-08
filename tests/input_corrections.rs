@@ -78,6 +78,32 @@ impl Study<'_> {
 }
 
 #[test]
+fn custody_routes_an_input_correction_only_to_uses_of_its_source() -> Result<()> {
+    use naome_protocol::store::custody::{Federation, ReviewOutcome};
+    let archive = Archive::memory()?;
+    let study = Study { archive: &archive };
+    let source = archive.blob(b"original table", Id::blob(PUBLIC))?.id;
+    let evidence = archive.blob(b"comparison table", Id::blob(PUBLIC))?.id;
+    let scope = json!({"profile":"table-rows","selector":{"ranges":[[0,1]]}});
+    let reading = |id| {
+        study.record(
+            Kind::Occurrence,
+            json!({}),
+            vec![study.use_source(id, &scope)],
+        )
+    };
+    let affected = reading(source)?;
+    let control = reading(evidence)?;
+    let (notice, _) = study.notice(source, &scope, evidence, ISSUER)?;
+    let head = archive.snapshot_id("corrected table", Default::default())?;
+    let federation = Federation::new([head].into())?;
+    let review = |id| federation.corrections(&[(&archive, head)], id, 1000);
+    assert_eq!(review(affected)?.notices, [notice].into());
+    assert_eq!(review(control)?.outcome, ReviewOutcome::Outside);
+    Ok(())
+}
+
+#[test]
 fn input_corrections_always_use_source_version_authority() -> Result<()> {
     let archive = Archive::memory()?;
     let study = Study { archive: &archive };

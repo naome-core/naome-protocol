@@ -1,5 +1,6 @@
 //! Root-scoped dependency routing. Scientific adjudication requires its own profile and evidence.
 use super::*;
+use crate::evaluation::dependency_correction::DependencyCorrection;
 use std::collections::VecDeque;
 
 #[derive(Serialize, Deserialize)]
@@ -144,8 +145,8 @@ impl Federation {
                 let h = store
                     .custody_head_if_present(id)?
                     .ok_or(ReviewOpenReason::MissingPinnedSource)?;
-                inventories.push((h, Tree::new(&store.db)));
-                let (h, tree) = inventories.last_mut().unwrap();
+                inventories.push((store, h, Tree::new(&store.db)));
+                let (_, h, tree) = inventories.last_mut().unwrap();
                 ensure!(
                     !h.restricted && h.opaque == 0 && h.missing == h.unresolved.len() as u64,
                     ReviewOpenReason::IncompleteCoverage
@@ -160,9 +161,10 @@ impl Federation {
             ensure!(present, ReviewOpenReason::TargetOutsideView);
             let mut pending = VecDeque::from([target]);
             let mut visited = BTreeSet::from([target]);
+            let mut candidates = BTreeMap::new();
             for id in unresolved {
                 let mut found = false;
-                for (h, tree) in &mut inventories {
+                for (_, h, tree) in &mut inventories {
                     ensure!(remaining > 0, ReviewOpenReason::BudgetExhausted);
                     remaining -= 1;
                     if tree.get(h.tree, &object(id))?.is_some() {
@@ -173,7 +175,7 @@ impl Federation {
                 ensure!(found, ReviewOpenReason::UnresolvedDependency);
             }
             while let Some(parent) = pending.pop_front() {
-                for (h, tree) in &mut inventories {
+                for (source, (_, h, tree)) in inventories.iter_mut().enumerate() {
                     ensure!(remaining > 0, ReviewOpenReason::BudgetExhausted);
                     remaining -= 1;
                     let mut ids = Vec::new();
@@ -181,7 +183,9 @@ impl Federation {
                         tree.prefix(h.tree, &format!("c/{parent}/"), remaining + 1, &mut ids)?;
                         ensure!(ids.len() <= remaining, ReviewOpenReason::BudgetExhausted);
                         remaining -= ids.len();
-                        notices.extend(ids.drain(..));
+                        for id in ids.drain(..) {
+                            candidates.entry(id).or_insert(source);
+                        }
                     }
                     let direction = if corrections { "f" } else { "r" };
                     tree.prefix(
@@ -203,10 +207,26 @@ impl Federation {
                 }
             }
 
+            // The committed index includes every notice edge, including evidence.
+            // Check each candidate once against the complete set of reached premises.
+            for (id, source) in candidates {
+                let (store, h, tree) = &mut inventories[source];
+                let (bytes, _) = store.read_member(tree, h, id, "read")?;
+                let notice = Document::decode(&crate::wire::Record::decode(&bytes)?)?;
+                if DependencyCorrection::is_correction(&notice) {
+                    let corrected = notice
+                        .one("source-version")
+                        .map_err(|_| ReviewOpenReason::IncompleteCoverage)?;
+                    if !visited.contains(&corrected) {
+                        continue;
+                    }
+                }
+                notices.insert(id);
+            }
             Ok(())
         })();
         let mut io = PageIo::default();
-        for (_, tree) in inventories {
+        for (_, _, tree) in inventories {
             io += tree.io;
         }
         let outcome = match result {

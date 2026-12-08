@@ -6,6 +6,7 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
+use ethnum::I256;
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -62,7 +63,7 @@ impl ObservationModel {
             return raw;
         }
         // Preserve the original integer scores when they fit. Equivalent weights
-        // may have a common factor large enough to overflow an intermediate loss.
+        // may have a common factor when an output exceeds the public score range.
         let mut divisor = 0;
         for &weight in self.joint_masses.iter().flatten() {
             divisor = gcd(divisor, weight);
@@ -82,21 +83,22 @@ impl ObservationModel {
         divisor: u64,
     ) -> Result<(ValueOfInformation, Vec<i128>)> {
         let mut prior = vec![0i128; worlds];
-        let min_loss = |mass: &[i128]| -> Result<i128> {
+        // A signed 64-bit loss weighted by at most i128::MAX total mass fits in
+        // 256 bits, including partial sums before opposite-signed terms cancel.
+        let min_loss = |mass: &[i128]| -> Result<I256> {
             self.losses
                 .iter()
-                .map(|d| {
-                    d.iter().zip(mass).try_fold(0i128, |sum, (v, w)| {
-                        sum.checked_add(i128::from(*v).checked_mul(*w)?)
-                    })
+                .map(|decision| {
+                    decision
+                        .iter()
+                        .zip(mass)
+                        .map(|(&loss, &weight)| I256::from(loss) * I256::from(weight))
+                        .sum()
                 })
-                .collect::<Option<Vec<_>>>()
-                .context("loss arithmetic overflow")?
-                .into_iter()
                 .min()
                 .context("no feasible decision")
         };
-        let mut posterior = 0i128;
+        let mut posterior = I256::ZERO;
         for row in &self.joint_masses {
             let mass: Vec<_> = row
                 .iter()
@@ -105,9 +107,7 @@ impl ObservationModel {
             for (p, w) in prior.iter_mut().zip(&mass) {
                 *p = p.checked_add(*w).context("mass overflow")?;
             }
-            posterior = posterior
-                .checked_add(min_loss(&mass)?)
-                .context("expected loss overflow")?;
+            posterior += min_loss(&mass)?;
         }
         let total = prior
             .iter()
@@ -115,14 +115,11 @@ impl ObservationModel {
             .context("mass overflow")?;
         ensure!(total > 0, "zero probability mass");
         let before = min_loss(&prior)?;
-        let net = before
-            .checked_sub(posterior)
-            .and_then(|v| v.checked_sub(total.checked_mul(i128::from(self.acquisition_cost))?))
-            .context("net benefit overflow")?;
+        let net = before - posterior - I256::from(total) * I256::from(self.acquisition_cost);
         let value = ValueOfInformation {
-            prior_loss_numerator: before,
-            posterior_loss_numerator: posterior,
-            net_gain_numerator: net,
+            prior_loss_numerator: before.try_into().context("prior loss overflow")?,
+            posterior_loss_numerator: posterior.try_into().context("posterior loss overflow")?,
+            net_gain_numerator: net.try_into().context("net benefit overflow")?,
             denominator: total,
         };
         Ok((value, prior))

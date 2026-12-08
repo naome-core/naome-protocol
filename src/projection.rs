@@ -38,6 +38,20 @@ impl Archive {
         access: Id,
     ) -> Result<Projection> {
         let transaction = self.db.unchecked_transaction()?;
+        let disclosure = self.prepare_hull_projection(s, receipt, key, access)?;
+        transaction.commit()?;
+        Ok(disclosure)
+    }
+
+    /// Deposit the private mapping in the caller's transaction.
+    pub(crate) fn prepare_hull_projection(
+        &self,
+        s: &Snapshot,
+        receipt: Id,
+        key: &ed25519_dalek::SigningKey,
+        access: Id,
+    ) -> Result<Projection> {
+        debug_assert!(!self.db.is_autocommit());
         let (r, horizon, mut replay) = self.verified_receipt(s, receipt)?;
         let verified = replay.receipt;
         ensure!(
@@ -153,7 +167,6 @@ impl Archive {
             private,
         )?;
         let packet = archive.export(&projected, "read")?;
-        transaction.commit()?;
         Ok(Projection {
             packet,
             queries,
