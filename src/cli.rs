@@ -1,4 +1,5 @@
 mod custody;
+mod projection;
 mod research;
 mod search;
 #[cfg(windows)]
@@ -327,6 +328,8 @@ pub enum ArchiveCommand {
     /// Cancel an unfinished paged import and reclaim its unshared staging data.
     ImportCancel { head: Id },
     /// Sign a minimal scoring-hull disclosure and write its packet to a new file.
+    /// Retry the same request and path after interruption. Writers coordinate through
+    /// the empty .nao-project.lock file in the output directory.
     Project {
         head: Id,
         receipt: Id,
@@ -483,6 +486,8 @@ pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
         return json!({"code": "duplicate_argument", "argument": duplicate.0, "error": format!("{error:#}")});
     }
     let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
+        json!(condition)
+    } else if let Some(condition) = error.downcast_ref::<projection::ProjectionError>() {
         json!(condition)
     } else if error.is::<learning::InvalidLabelSelector>() {
         json!(learning::RejectionCode::InvalidLabelSelector)
@@ -992,19 +997,14 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             access,
         } => {
             let db = Archive::open_existing(&db_path)?;
-            // Acquire the commit lock before publishing a packet outside SQLite.
-            let transaction = rusqlite::Transaction::new_unchecked(
-                &db.db,
-                rusqlite::TransactionBehavior::Exclusive,
-            )?;
-            let disclosure = db.prepare_hull_projection(
-                &db.head(head)?,
+            let disclosure = projection::project(
+                &db,
+                head,
                 receipt,
                 &signing_key(&key)?,
+                &path,
                 access.unwrap_or_else(|| Id::blob(profile::READ_ONLY)),
             )?;
-            output_json(&path, &disclosure.packet)?;
-            transaction.commit()?;
             print(
                 json!({"head":disclosure.packet.head,"queries":disclosure.queries,"private_mapping":disclosure.private_mapping}),
             )
