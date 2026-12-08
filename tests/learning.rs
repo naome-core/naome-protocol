@@ -1960,3 +1960,84 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn current_training_rechecks_time_bound_notices_at_extraction() -> Result<()> {
+    use naome_protocol::learning::LabelStanding;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let mut query = case.queries[2].clone();
+    query.current_at = Some(100);
+    let attest_inventory = |time| -> Result<()> {
+        let west = archive.snapshot("West", Default::default())?;
+        let witness = put(
+            &archive,
+            Kind::Occurrence,
+            "West",
+            "notice-horizon",
+            json!({"time":time}),
+            vec![link("inventory", archive.deposit_manifest(&west)?)],
+        )?;
+        fixture::sign(&archive, witness, "notice-horizon", "horizon", 5)?;
+        Ok(())
+    };
+    attest_inventory(99)?;
+    let head = archive.snapshot_id("historical", Default::default())?;
+    let (receipt, result) = archive.assess_and_deposit(head, &query)?;
+    assert!(result.horizon_complete);
+    let issued = archive.snapshot("issued", [head].into())?;
+    let label = archive.label(&issued, receipt, "synthetic", LabelSelector::Claim)?;
+    let labeled = archive.snapshot_id("labels", [issued.id()?].into())?;
+    let mut request = TrainingRequest {
+        feature_cutoff: case.feature_cutoff,
+        label_head: labeled,
+        policy: case.policy,
+        forecast_plan: None,
+        project: None,
+        independent_roles: BTreeSet::new(),
+        binary: true,
+        standing: LabelStanding::Current,
+        examples: vec![Example {
+            features: vec![
+                archive
+                    .read(&issued, query.arguments[0], "read")?
+                    .one("plan")?,
+            ],
+            label,
+            partition: "train".into(),
+        }],
+    };
+    let stale = archive.training_manifest(&request)?;
+    assert_eq!(
+        stale.rows[0].rejection.as_ref().unwrap().code,
+        RejectionCode::ReassessmentRequired
+    );
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let manifest = archive.snapshot("extraction", [labeled].into())?;
+    let checked = archive
+        .read(&manifest, stale.manifest, "read")?
+        .field::<u64>("freshness_checked_at")?;
+    assert!(checked > 100 && checked <= now);
+    request.standing = LabelStanding::Historical;
+    assert_eq!(
+        archive
+            .training_manifest(&request)?
+            .included()
+            .collect::<Vec<_>>(),
+        [label]
+    );
+    attest_inventory(now)?;
+    request.label_head = archive.snapshot_id("fresh notices", [labeled].into())?;
+    request.standing = LabelStanding::Current;
+    assert_eq!(
+        archive
+            .training_manifest(&request)?
+            .included()
+            .collect::<Vec<_>>(),
+        [label]
+    );
+    assert!(archive.replay_local_assessment(receipt)?.matches);
+    Ok(())
+}

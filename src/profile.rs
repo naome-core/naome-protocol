@@ -412,7 +412,7 @@ fn decode_training_grant<'de, D: serde::Deserializer<'de>>(
 
 pub(crate) struct TrainingAccess<'a> {
     project: Option<&'a str>,
-    now: Option<u64>,
+    pub(crate) checked_at: u64,
 }
 
 impl<'a> TrainingAccess<'a> {
@@ -421,20 +421,20 @@ impl<'a> TrainingAccess<'a> {
             project.is_none_or(|name| !name.trim().is_empty()),
             "empty training project"
         );
-        let now = project
-            .map(|_| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|t| t.as_secs())
-            })
-            .transpose()?;
-        Ok(Self { project, now })
-    }
-    pub(crate) fn checked_at(&self) -> Option<u64> {
-        self.now
+        let checked_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        Ok(Self {
+            project,
+            checked_at,
+        })
     }
     pub(crate) fn allows(&self, bytes: &[u8]) -> bool {
-        permits_purpose(bytes, "train", self.project.zip(self.now))
+        permits_purpose(
+            bytes,
+            "train",
+            self.project.map(|project| (project, self.checked_at)),
+        )
     }
 }
 

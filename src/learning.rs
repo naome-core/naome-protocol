@@ -327,6 +327,7 @@ struct TrainingReview<'a> {
     historical: Option<(Id, Snapshot, ReadInventory)>,
     previous_horizons: replay_cache::Cache,
     access: &'a crate::profile::TrainingAccess<'a>,
+    freshness_checked_at: Option<u64>,
     cutoff_payloads: prospective::CutoffPayloads,
 }
 
@@ -396,7 +397,7 @@ impl TrainingReview<'_> {
                 && selector.predicate(&predicate) == l.field::<String>("predicate")?,
             "label target or horizon differs from its receipt"
         );
-        let original = crate::evaluation::native_assessment_query(&receipt)?;
+        let mut original = crate::evaluation::native_assessment_query(&receipt)?;
         ensure!(
             original.policy == request.policy,
             TrainingRejection::new(
@@ -521,6 +522,10 @@ impl TrainingReview<'_> {
                     "requested notice horizon has unreadable notices or records of unknown kind"
                 )
             );
+            if original.current_at.is_some() {
+                original.current_at = Some(access.checked_at);
+                self.freshness_checked_at = original.current_at;
+            }
             let Assessment {
                 receipt: current,
                 withdrawals,
@@ -693,6 +698,7 @@ impl Archive {
             historical: None,
             previous_horizons: Default::default(),
             access: &access,
+            freshness_checked_at: None,
             cutoff_payloads: if request.forecast_plan.is_some() && !request.examples.is_empty() {
                 prospective::CutoffPayloads::load(self, &before, &access)
             } else {
@@ -778,24 +784,28 @@ impl Archive {
                 .into_iter()
                 .map(|id| link("release-attestation", id)),
         );
+        let mut fields = json!({
+            "rule": "as-of-feature-and-label",
+            "label_standing": request.standing,
+            "project": request.project,
+            "permission_checked_at": request.project.as_ref().map(|_| access.checked_at),
+            "split_identity": "claim and declared dependency roles",
+            "exposure": if included_count == 0 { "no eligible examples" }
+                else if request.forecast_plan.is_some() { "controlled release" }
+                else { "retrospective or unknown" },
+            "binary": request.binary,
+            "independent_roles": request.independent_roles,
+            "withheld_count": request.examples.len()-included_count,
+            "requested": request.examples.len(),
+        });
+        if let Some(time) = review.freshness_checked_at {
+            fields["freshness_checked_at"] = json!(time);
+        }
         let d = Document::new(
             Kind::Manifest,
             "training extraction",
             "research-training",
-            json!({
-                "rule": "as-of-feature-and-label",
-                "label_standing": request.standing,
-                "project": request.project,
-                "permission_checked_at": access.checked_at(),
-                "split_identity": "claim and declared dependency roles",
-                "exposure": if included_count == 0 { "no eligible examples" }
-                    else if request.forecast_plan.is_some() { "controlled release" }
-                    else { "retrospective or unknown" },
-                "binary": request.binary,
-                "independent_roles": request.independent_roles,
-                "withheld_count": request.examples.len()-included_count,
-                "requested": request.examples.len(),
-            }),
+            fields,
             links,
         )?;
         let manifest = self.document(&d, Id::blob(PUBLIC))?;
