@@ -292,16 +292,27 @@ impl Archive {
                 committed_access(&descriptor, member, |id| tree.read(id))? == access
                     && committed_access(&descriptor, access, |id| tree.read(id))?
                         == Id::blob(PUBLIC),
-                "local ACL differs from authenticated native custody"
+                crate::store::NotVisible("local ACL differs from authenticated native custody")
             );
         }
         if let Some(descriptor) = self.imported_exchange_descriptor(head)? {
             let mut tree = Tree::new(&self.db);
             let proof = verify_access(&descriptor, member, access, |id| tree.read(id));
-            if proof.is_err() && point_read && self.point_access(head, member)? == Some(access) {
-                return Ok(());
+            // Imported pages may legitimately omit the access path for this object.
+            if let Err(error) = proof {
+                if error.is::<crate::store::custody::tree::MissingPage>()
+                    || error.is::<crate::store::NotVisible>()
+                {
+                    if point_read && self.point_access(head, member)? == Some(access) {
+                        return Ok(());
+                    }
+                    // Keep the missing page identity for search-index retries.
+                    return Err(error.context(crate::store::NotVisible(
+                        "unavailable authenticated exchange access",
+                    )));
+                }
+                return Err(error.context("unavailable authenticated exchange access"));
             }
-            proof.context("unavailable authenticated exchange access")?;
         }
         Ok(())
     }
@@ -556,7 +567,7 @@ pub(super) fn verify_access(
         [public, Id::blob(READ_ONLY)].contains(&access)
             && committed_access(descriptor, id, &mut load)? == access
             && committed_access(descriptor, access, load)? == public,
-        "packet access differs from custody commitment"
+        crate::store::NotVisible("packet access differs from custody commitment")
     );
     Ok(())
 }

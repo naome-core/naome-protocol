@@ -124,7 +124,7 @@ impl Archive {
         )?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
         let archive = Self { db };
-        archive.with_read_view(|| super::schema::check(&archive.db))?;
+        archive.with_read_view(|| archive.check_schema())?;
         Ok(archive)
     }
 

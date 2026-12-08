@@ -1,6 +1,8 @@
 //! Serialize the short publication step for one output directory. SQLite is the
 //! durable source for a retry, including when a process dies before reporting success.
 use super::*;
+#[cfg(windows)]
+mod windows;
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::{Dir, OpenOptions};
 use std::io::ErrorKind;
@@ -105,19 +107,60 @@ impl Destination {
         bytes: &[u8],
         commit: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let mut committed = false;
-        // publish creates the temporary file first and installs the final name without replacement.
-        let result = publish(output, |file| {
-            commit()?;
-            committed = true;
-            Ok(file.write_all(bytes)?)
+        let name = output.file_name().context("missing projection filename")?;
+        let mut random = [0; 16];
+        getrandom::fill(&mut random)
+            .map_err(|e| anyhow::anyhow!("creating projection staging name: {e}"))?;
+        let staged = format!(".nao-project-{}.tmp", hex::encode(random));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        #[cfg(windows)]
+        cap_std::fs::OpenOptionsExt::access_mode(
+            &mut options,
+            windows_sys::Win32::Foundation::GENERIC_WRITE
+                | windows_sys::Win32::Storage::FileSystem::DELETE,
+        );
+        let mut file = self.directory.open_with(&staged, &options)?;
+        let result = commit().and_then(|()| {
+            (|| -> Result<()> {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                #[cfg(windows)]
+                windows::install(&self.directory, &file, name)?;
+                #[cfg(not(windows))]
+                install(&self.directory, &staged, name)?;
+                Ok(())
+            })()
+            .context(ProjectionError::PublicationPending)
         });
-        if committed {
-            result.context(ProjectionError::PublicationPending)
-        } else {
-            result
+        if result.is_err() {
+            #[cfg(windows)]
+            windows::discard(&file);
+            #[cfg(not(windows))]
+            let _ = self.directory.remove_file(&staged);
+        }
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn install(dir: &Dir, staged: &str, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with};
+        match renameat_with(dir, staged, dir, name, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::NOTSUP,
+            ) => {}
+            Err(error) => return Err(error.into()),
         }
     }
+    dir.hard_link(staged, dir, name)?;
+    let _ = dir.remove_file(staged);
+    Ok(())
 }
 
 pub(super) fn project(
@@ -151,6 +194,23 @@ pub(super) fn project(
 mod tests {
     use super::*;
     use std::{env, fs, process::Command};
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_stays_with_the_opened_directory_after_a_move() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("original");
+        let moved = root.path().join("moved");
+        fs::create_dir(&original)?;
+        let output = original.join("packet");
+        let destination = Destination::lock(&output)?;
+        fs::rename(&original, &moved)?;
+        fs::create_dir(&original)?;
+        destination.publish(&output, b"packet", || Ok(()))?;
+        assert_eq!(fs::read(moved.join("packet"))?, b"packet");
+        assert_eq!(fs::read_dir(original)?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn publication_reports_contention_and_preserves_a_competing_file() -> Result<()> {

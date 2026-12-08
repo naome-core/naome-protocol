@@ -46,8 +46,8 @@ pub struct FindArguments {
     /// Exact ID lookups report mode exact_id and omit ranking metrics.
     #[arg(long, value_enum)]
     mode: Option<SearchMode>,
-    #[arg(long)]
-    kind: Option<String>,
+    #[arg(long, value_enum)]
+    kind: Option<crate::profile::Kind>,
     #[arg(long)]
     subject: Option<String>,
     #[arg(long)]
@@ -120,24 +120,103 @@ struct LoadedModel {
     worker: crate::search::EmbeddingGemma,
 }
 
+// A persistent Windows SQLite handle prevents replacing the archive between lines.
+#[derive(Default)]
+struct SessionReader {
+    #[cfg(unix)]
+    cached: std::cell::RefCell<Option<CachedReader>>,
+}
+
+#[cfg(unix)]
+struct CachedReader {
+    archive: Archive,
+    identity: (u64, u64, i64, i64),
+    version: Option<i64>,
+}
+
+impl SessionReader {
+    #[cfg(unix)]
+    fn read<T>(&self, path: &Path, run: impl FnOnce(&Archive) -> Result<T>) -> Result<T> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = || -> Result<_> {
+            let metadata = std::fs::metadata(path)?;
+            Ok((
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ))
+        };
+        let current = identity()?;
+        let mut slot = self.cached.borrow_mut();
+        if slot
+            .as_ref()
+            .is_none_or(|reader| reader.identity != current)
+        {
+            *slot = None;
+            let archive = Archive::open_for_read(path)?;
+            if current != identity()? {
+                return run(&archive);
+            }
+            *slot = Some(CachedReader {
+                archive,
+                identity: current,
+                version: None,
+            });
+        }
+        let reader = slot.as_mut().expect("opened session reader");
+        let mut reusable = true;
+        let result = reader.archive.with_read_view(|| {
+            // Validate changes and perform the request in the same SQLite snapshot, including in WAL mode.
+            let version = reader
+                .archive
+                .db
+                .pragma_query_value(None, "data_version", |row| row.get(0))?;
+            if reader.version != Some(version) {
+                reader.archive.check_schema()?;
+                reader.version = Some(version);
+                // Closing the last WAL reader can checkpoint and release the sidecar files.
+                // Keep that lifecycle between requests when the archive uses WAL.
+                reusable = reader
+                    .archive
+                    .db
+                    .pragma_query_value(None, "journal_mode", |row| {
+                        Ok(row.get_ref(0)?.as_str()? != "wal")
+                    })?;
+            }
+            run(&reader.archive)
+        });
+        if !reusable || result.is_err() {
+            *slot = None;
+        }
+        result
+    }
+
+    #[cfg(not(unix))]
+    fn read<T>(&self, path: &Path, run: impl FnOnce(&Archive) -> Result<T>) -> Result<T> {
+        run(&Archive::open_for_read(path)?)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SearchArchive<'a> {
     Connected(&'a Archive),
-    Path(&'a Path),
+    Path(&'a Path, Option<&'a SessionReader>),
 }
 
 impl SearchArchive<'_> {
     fn read<T>(self, run: impl FnOnce(&Archive) -> Result<T>) -> Result<T> {
         match self {
             Self::Connected(archive) => run(archive),
-            Self::Path(path) => run(&Archive::open_for_read(path)?),
+            Self::Path(path, Some(reader)) => reader.read(path, run),
+            Self::Path(path, None) => run(&Archive::open_for_read(path)?),
         }
     }
 
     fn write<T>(self, run: impl FnOnce(&Archive) -> Result<T>) -> Result<T> {
         match self {
             Self::Connected(archive) => run(archive),
-            Self::Path(path) => run(&Archive::open_existing(path)?),
+            Self::Path(path, _) => run(&Archive::open_existing(path)?),
         }
     }
 
@@ -149,18 +228,25 @@ impl SearchArchive<'_> {
         model: Option<&mut dyn Embedder>,
         preparation: IndexPreparation,
     ) -> Result<SearchReport> {
-        if let Self::Path(path) = self
-            && matches!(preparation, IndexPreparation::Lexical)
-            && let archive = Archive::open_for_read(path)?
-            && let Some(head) = archive.prepared_search_head(head)?
-        {
-            return archive.find_selected(
-                Some(head),
-                input,
-                options,
-                model,
-                IndexPreparation::Existing,
-            );
+        let mut model = model;
+        if matches!(self, Self::Path(..)) && matches!(preparation, IndexPreparation::Lexical) {
+            let prepared = self.read(|archive| {
+                archive
+                    .prepared_search_head(head)?
+                    .map(|head| {
+                        archive.find_selected(
+                            Some(head),
+                            input,
+                            options,
+                            model.take(),
+                            IndexPreparation::Existing,
+                        )
+                    })
+                    .transpose()
+            })?;
+            if let Some(report) = prepared {
+                return Ok(report);
+            }
         }
         let run =
             |archive: &Archive| archive.find_selected(head, input, options, model, preparation);
@@ -242,7 +328,7 @@ impl LocalSearch {
     }
 
     pub(super) fn find_path(&mut self, path: &Path, args: FindArguments) -> Result<SearchReport> {
-        self.find_using(SearchArchive::Path(path), args)
+        self.find_using(SearchArchive::Path(path, None), args)
     }
 
     fn find_using(
@@ -291,10 +377,7 @@ impl LocalSearch {
         });
         let options = SearchOptions {
             mode,
-            kind: args
-                .kind
-                .map(|kind| serde_json::from_value(kind.into()))
-                .transpose()?,
+            kind: args.kind,
             subject: args.subject.as_deref(),
             scope: args.scope.as_deref(),
             limit: args.limit,
@@ -341,7 +424,11 @@ impl LocalSearch {
         input: impl BufRead,
         output: impl Write,
     ) -> Result<()> {
-        self.serve_using(SearchArchive::Path(path), input, output)
+        self.serve_using(
+            SearchArchive::Path(path, Some(&SessionReader::default())),
+            input,
+            output,
+        )
     }
 
     fn serve_using(

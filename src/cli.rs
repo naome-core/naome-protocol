@@ -216,8 +216,8 @@ pub enum ArchiveCommand {
     /// Scan a page of record identifiers. Examined counts include filtered and unreadable records. Resume at after until it is null.
     Discover {
         head: Id,
-        #[arg(long)]
-        kind: Option<String>,
+        #[arg(long, value_enum)]
+        kind: Option<Kind>,
         #[arg(long)]
         subject: Option<String>,
         #[arg(long)]
@@ -233,7 +233,7 @@ pub enum ArchiveCommand {
     /// Show or pin the active search snapshot.
     SearchHead {
         head: Option<Id>,
-        /// Follow the newest full local snapshot when one exists.
+        /// Follow the default snapshot. Returns null when no snapshot exists.
         #[arg(long, conflicts_with = "head")]
         clear: bool,
     },
@@ -698,13 +698,13 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         }
         ArchiveCommand::Heads => print(reader()?.releases()?),
         ArchiveCommand::Blob { file, access } => {
-            print(open()?.blob(&load(&file, MAX_BYTES)?, access.unwrap_or(public))?)
+            let bytes = load(&file, MAX_BYTES)?;
+            print(open()?.blob(&bytes, access.unwrap_or(public))?)
         }
         ArchiveCommand::Wire { file } => {
-            let db = open()?;
             let bytes = load(&file, MAX_BYTES)?;
             let r = Record::decode(&bytes)?;
-            print(db.record(&r)?)
+            print(open()?.record(&r)?)
         }
         ArchiveCommand::Put {
             file,
@@ -776,9 +776,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             budget,
         } => {
             let db = reader()?;
-            let kind = kind
-                .map(|s| serde_json::from_value::<Kind>(s.into()))
-                .transpose()?;
             print(db.discover_head(
                 head,
                 kind,
@@ -793,15 +790,23 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             print(LocalSearch::default().find_path(&db_path, arguments)?)
         }
         ArchiveCommand::SearchHead { head, clear } => {
-            let db = if head.is_some() || clear {
-                open()?
-            } else {
-                reader()?
-            };
-            if head.is_some() || clear {
-                db.set_search_head(head)?;
+            if clear {
+                if !db_path.try_exists()? {
+                    return print(None::<Id>);
+                }
+                let db = Archive::open_existing(&db_path)?;
+                db.set_search_head(None)?;
+                return print(
+                    db.default_search_id()?
+                        .map(|id| db.active_manifest_id(id))
+                        .transpose()?,
+                );
             }
-            print(db.search_head_id(None)?)
+            if let Some(head) = head {
+                Archive::open_existing(&db_path)?.set_search_head(Some(head))?;
+                return print(head);
+            }
+            print(reader()?.search_head_id(None)?)
         }
         ArchiveCommand::PrepareSearch(DeferredArgs(arguments)) => {
             print(LocalSearch::default().prepare(&Archive::open_existing(&db_path)?, arguments)?)

@@ -100,12 +100,12 @@ impl Archive {
 
     pub(super) fn require_point_scope(&self, id: Id, access: Id, head: Option<Id>) -> Result<()> {
         if self.point_only(id)? {
-            let head = head.ok_or_else(|| {
-                anyhow::anyhow!("point disclosure requires independent admission for this use")
-            })?;
+            let head = head.ok_or(super::NotVisible(
+                "point disclosure requires independent admission for this use",
+            ))?;
             ensure!(
                 self.point_access(head, id)? == Some(access),
-                "point disclosure is outside this head"
+                super::NotVisible("point disclosure is outside this head")
             );
         }
         Ok(())

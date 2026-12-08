@@ -2584,3 +2584,171 @@ fn search_and_preparation_require_an_existing_archive() -> Result<()> {
     assert_eq!(fs::metadata(&path)?.len(), 0);
     Ok(())
 }
+
+#[test]
+fn failed_inputs_and_clearing_an_unset_pin_leave_the_archive_absent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let db = root.join("destination");
+    let head = Id::blob(b"head").to_string();
+    for args in [
+        vec!["blob", "missing-input"],
+        vec!["wire", "missing-input"],
+        vec!["custody", "pull", "missing-origin", &head],
+        vec!["search-head", &head],
+        vec!["discover", &head, "--kind", "typo"],
+        vec!["find", "term", "--kind", "typo"],
+    ] {
+        let output = invoke(&db, root, &args)?;
+        assert!(!output.status.success(), "{args:?}");
+        if args.contains(&"--kind") {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stderr)?["code"],
+                "invalid_arguments"
+            );
+        }
+        assert!(!db.exists(), "{args:?}");
+    }
+    assert!(run(&db, root, &["search-head", "--clear"])?.is_null());
+    assert!(!db.exists());
+    run(&db, root, &["init"])?;
+    assert!(run(&db, root, &["search-head", "--clear"])?.is_null());
+    Ok(())
+}
+
+#[test]
+fn federation_identifies_each_source_open_failure_even_with_a_saved_receipt() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let unsupported = root.join("incompatible");
+    fs::write(&unsupported, [])?;
+    let missing = root.join("missing");
+    let first = Id::blob(b"first").to_string();
+    let second = Id::blob(b"second").to_string();
+    let federation = json!([{"head":first, "db":unsupported}, {"head":second,"db":missing}]);
+    let response = invoke_stdin(
+        &root.join("review"),
+        root,
+        &["custody", "review", "-", &first, "--receipt"],
+        &serde_json::to_vec(&federation)?,
+    )?;
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let value: Value = serde_json::from_slice(&response.stdout)?;
+    assert!(value["receipt"].is_string());
+    let report = &value["report"];
+    assert_eq!(report["standing"], "open");
+    assert_eq!(
+        report["source_errors"][&first],
+        "unsupported_archive_schema"
+    );
+    assert_eq!(report["source_errors"][&second], "archive_not_found");
+    assert!(!missing.exists());
+    assert!(fs::read(unsupported)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn exact_search_distinguishes_unreadable_content_from_an_absent_or_withheld_member() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("archive");
+    let db = Archive::open(&path)?;
+    let public = Id::blob(PUBLIC);
+    let withheld = db.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
+    let private = db.blob(b"private", withheld)?.id;
+    let visible = db.blob(b"visible", public)?.id;
+    let head = db
+        .snapshot_id("data quality", Default::default())?
+        .to_string();
+    drop(db);
+    let lookup = |id: Id| invoke(&path, root, &["find", &id.to_string(), "--head", &head]);
+    let intact = lookup(visible)?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&intact.stdout)?["hits"][0]["id"],
+        json!(visible)
+    );
+    // Simulate content that no longer matches the stored checksum in this disposable archive.
+    let conn = rusqlite::Connection::open(&path)?;
+    for id in [visible, private] {
+        assert_eq!(
+            conn.execute("UPDATE objects SET data=x'00' WHERE id=?", [id.to_string()])?,
+            1
+        );
+    }
+    drop(conn);
+    let damaged = lookup(visible)?;
+    assert!(!damaged.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&damaged.stderr)?["code"],
+        "archive_read_failed"
+    );
+    let absent = lookup(Id::blob(b"absent"))?;
+    let hidden = lookup(private)?;
+    assert!(absent.status.success() && hidden.status.success());
+    assert_eq!(absent.stdout, hidden.stdout);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&hidden.stdout)?["hits"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn search_session_refreshes_withdrawals_schema_and_replaced_archives_between_lines() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+    for journal in ["delete", "wal"] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let path = root.join("archive");
+        let public = Id::blob(PUBLIC);
+        let db = Archive::open(&path)?;
+        let conn = rusqlite::Connection::open(&path)?;
+        let selected: String =
+            conn.pragma_update_and_check(None, "journal_mode", journal, |row| row.get(0))?;
+        assert_eq!(selected, journal);
+        let id = db.blob(b"reading", public)?.id;
+        let head = db.snapshot_id("first", Default::default())?;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nao"))
+            .args(["--db"])
+            .arg(&path)
+            .arg("search-session")
+            .env_remove("NAOME_SEARCH_MODEL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut request = |id: Id| -> Result<Value> {
+            writeln!(input, "{}", json!({"op":"find","query":id}))?;
+            let mut line = String::new();
+            output.read_line(&mut line)?;
+            Ok(serde_json::from_str(&line)?)
+        };
+        assert_eq!(request(id)?["ok"]["head"], json!(head));
+        db.withdraw(id)?;
+        assert_eq!(request(id)?["ok"]["hits"], json!([]));
+        drop(db);
+        conn.execute_batch("CREATE TABLE unrelated (id INTEGER)")?;
+        assert_eq!(request(id)?["code"], "unsupported_archive_schema");
+        conn.execute_batch("DROP TABLE unrelated")?;
+        assert_eq!(request(id)?["ok"]["head"], json!(head));
+        drop(conn);
+        fs::rename(&path, root.join("previous"))?;
+        let replacement = Archive::open(&path)?;
+        let next = replacement.blob(b"new reading", public)?.id;
+        let new_head = replacement.snapshot_id("second", Default::default())?;
+        let result = request(next)?;
+        assert_eq!(result["ok"]["head"], json!(new_head));
+        assert_eq!(result["ok"]["hits"][0]["id"], json!(next));
+        drop(input);
+        assert!(child.wait()?.success());
+    }
+    Ok(())
+}

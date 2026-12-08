@@ -116,6 +116,7 @@ pub struct Page {
 #[non_exhaustive]
 pub enum ArchiveError {
     UnsupportedArchiveSchema,
+    ArchiveReadFailed,
     UnknownSnapshot,
     SnapshotManifestWithdrawn,
     ProjectionMappingAccessWithdrawn,
@@ -129,6 +130,7 @@ pub enum ArchiveError {
 impl std::fmt::Display for ArchiveError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::ArchiveReadFailed => "archive data could not be read or verified",
             Self::UnsupportedArchiveSchema => "unsupported archive schema",
             Self::InvalidRecordCursor => "scan cursor is outside the snapshot record inventory",
             Self::NoFullTip => "no full local tip to continue",
@@ -142,6 +144,17 @@ impl std::fmt::Display for ArchiveError {
     }
 }
 impl std::error::Error for ArchiveError {}
+
+/// Expected visibility failures are indistinguishable from absence in search.
+#[derive(Debug)]
+struct NotVisible(&'static str);
+
+impl std::fmt::Display for NotVisible {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.0)
+    }
+}
+impl std::error::Error for NotVisible {}
 
 pub struct Archive {
     pub(crate) db: Connection,
@@ -225,6 +238,10 @@ impl Archive {
         tx.commit()?;
         Ok(archive)
     }
+    pub(crate) fn check_schema(&self) -> Result<()> {
+        schema::check(&self.db)
+    }
+
     /// All reads observe one custody state, including when called inside an existing transaction.
     pub(crate) fn with_read_view<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
         if !self.db.is_autocommit() {
@@ -385,21 +402,25 @@ impl Archive {
         mut contains: impl FnMut(Id) -> Result<bool>,
         require_access: impl FnOnce(Id) -> Result<()>,
     ) -> Result<Id> {
-        ensure!(contains(id)?, "outside snapshot");
+        ensure!(contains(id)?, NotVisible("outside snapshot"));
         let acl: String = self
             .db
             .prepare_cached("SELECT access FROM objects WHERE id=? AND data IS NOT NULL")?
-            .query_row([id.to_string()], |row| row.get(0))?;
+            .query_row([id.to_string()], |row| row.get(0))
+            .optional()?
+            .context(NotVisible("unavailable"))?;
         let acl = acl.parse()?;
-        ensure!(contains(acl)?, "missing access descriptor");
+        ensure!(contains(acl)?, NotVisible("missing access descriptor"));
         require_access(acl)?;
         Ok(acl)
     }
     pub(crate) fn check_access(&self, acl: Id, allows: impl FnOnce(&[u8]) -> bool) -> Result<()> {
-        let (policy, parent) = self.raw(acl)?.context("unavailable access policy")?;
+        let (policy, parent) = self
+            .raw(acl)?
+            .context(NotVisible("unavailable access policy"))?;
         ensure!(
             !acl.is_record() && parent == Id::blob(PUBLIC) && allows(&policy),
-            "use withheld"
+            NotVisible("use withheld")
         );
         Ok(())
     }

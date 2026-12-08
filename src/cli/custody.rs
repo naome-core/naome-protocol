@@ -3,7 +3,7 @@ use super::*;
 use crate::store::custody::{BATCH_BYTES, BLOCK, Federation, Item, MEMBERS, Member, Position};
 use anyhow::Context;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Build this command group after the top-level builder returns, including in debug builds
 // on hosts with a 1 MiB main-thread stack.
@@ -104,7 +104,7 @@ pub enum Command {
         output: PathBuf,
     },
     /// Trace declared dependents within a pinned federation specified as [{head,db}].
-    /// An open result gives a reason code, such as budget_exhausted or target_outside_view.
+    /// An open result gives a reason code. source_errors identifies heads whose archive could not be opened.
     Review {
         /// JSON federation file, or - for standard input.
         sources: PathBuf,
@@ -134,6 +134,14 @@ struct Input {
 struct Locator {
     head: Id,
     db: PathBuf,
+}
+
+#[derive(Serialize)]
+struct ReviewResponse<'a> {
+    #[serde(flatten)]
+    report: &'a crate::store::custody::Review,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    source_errors: BTreeMap<Id, serde_json::Value>,
 }
 
 fn capture(
@@ -221,9 +229,22 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
         ensure!(heads.len() == locators.len(), "duplicate federation head");
         let federation = Federation::new(heads)?;
         let mut stores = Vec::new();
+        let mut source_errors = BTreeMap::new();
         for loc in locators {
-            if let Ok(db) = Archive::custody_reader(loc.db) {
-                stores.push((db, loc.head));
+            match Archive::custody_reader(&loc.db) {
+                Ok(db) => stores.push((db, loc.head)),
+                Err(error) => {
+                    let code = if let Some(condition) =
+                        error.downcast_ref::<crate::store::ArchiveError>()
+                    {
+                        json!(condition)
+                    } else if matches!(loc.db.try_exists(), Ok(false)) {
+                        json!("archive_not_found")
+                    } else {
+                        json!("archive_open_failed")
+                    };
+                    source_errors.insert(loc.head, code);
+                }
             }
         }
         let pins: Vec<_> = stores.iter().map(|(a, id)| (a, *id)).collect();
@@ -232,12 +253,32 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
         } else {
             federation.review(&pins, target, budget)?
         };
+        let response = ReviewResponse {
+            report: &report,
+            source_errors,
+        };
         if receipt {
             let db = Archive::open(db_path)?;
             let receipt = db.custody_save_receipt(&report)?;
-            return print(json!({"receipt":receipt,"report":report}));
+            return print(json!({"receipt":receipt,"report":response}));
         }
-        return print(report);
+        return print(response);
+    }
+    if let Command::Pull {
+        origin,
+        head,
+        batches,
+        until_complete,
+    } = command
+    {
+        ensure!(origin.is_file(), "missing origin archive");
+        let origin = Archive::custody_reader(origin)?;
+        let db = Archive::open(db_path)?;
+        return print(if until_complete {
+            db.custody_pull_until_complete(&origin, head)?
+        } else {
+            db.custody_pull(&origin, head, batches)?
+        });
     }
     let db = match &command {
         Command::Head { .. }
@@ -338,20 +379,7 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
         Command::Head { head } => print(db.custody_head(head)?),
         Command::Share { head } => db.custody_share(head, true),
         Command::Retract { head } => db.custody_share(head, false),
-        Command::Pull {
-            origin,
-            head,
-            batches,
-            until_complete,
-        } => {
-            ensure!(origin.is_file(), "missing origin archive");
-            let origin = Archive::custody_reader(origin)?;
-            print(if until_complete {
-                db.custody_pull_until_complete(&origin, head)?
-            } else {
-                db.custody_pull(&origin, head, batches)?
-            })
-        }
+        Command::Pull { .. } => unreachable!(),
         Command::Range {
             head,
             stream,

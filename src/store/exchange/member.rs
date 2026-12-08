@@ -55,10 +55,10 @@ pub(super) fn path(
             "invalid path interval"
         );
         let n = rows.partition_point(|(k, _)| k.as_str() <= key);
-        ensure!(n > 0, "key outside proven path");
+        ensure!(n > 0, crate::store::NotVisible("key outside proven path"));
         let (first, value) = &rows[n - 1];
         if leaf {
-            ensure!(first == key, "missing proven key");
+            ensure!(first == key, crate::store::NotVisible("missing proven key"));
             return Ok(*value);
         }
         low = Some(first.clone());

@@ -36,6 +36,7 @@ pub(crate) const CALIBRATION_EVENT_IDENTITY: &str = "calibration-event-identity"
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[repr(u64)]
 pub enum Kind {
     Profile = 1,

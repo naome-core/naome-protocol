@@ -9,7 +9,7 @@ mod visibility;
 
 use self::rank::{SemanticQuery, VectorWork, rank};
 use super::schema::search_installed;
-use super::{Archive, InventoryReader, Snapshot};
+use super::{Archive, ArchiveError, InventoryReader, NotVisible, Snapshot};
 use crate::{
     profile::Document,
     search::{
@@ -81,10 +81,14 @@ impl Archive {
         if let Some(head) = head {
             return Ok(head);
         }
+        self.default_search_id()?
+            .context("no archive snapshot; create one with snapshot or specify --head")
+    }
+
+    pub(crate) fn default_search_id(&self) -> Result<Option<Id>> {
         let pin = self.search_pin()?;
         let full = self.latest_full_seal()?.map(|seal| seal.0);
-        self.default_search_head(pin, full)?
-            .context("no archive snapshot; create one with snapshot or specify --head")
+        self.default_search_head(pin, full)
     }
 
     pub(super) fn search_pin(&self) -> Result<Option<Id>> {
@@ -136,9 +140,7 @@ impl Archive {
         self.with_read_view(|| {
             let inventory = self.inventory_reader(self.selected_search_id(head)?)?;
             validate_search_options(options)?;
-            Self::exact_report(inventory.id()?, id, options, |key| {
-                Ok(inventory.resolve(key)?.0)
-            })
+            self.exact_report(&inventory, id, options)
         })
     }
 
@@ -369,9 +371,7 @@ impl Archive {
         validate_search_options(options)?;
         let head_id = inventory.id()?;
         if let Some(id) = input.exact_id() {
-            return self.with_read_view(|| {
-                Self::exact_report(head_id, id, options, |key| Ok(inventory.resolve(key)?.0))
-            });
+            return self.with_read_view(|| self.exact_report(&inventory, id, options));
         }
 
         let mode = options.mode;
@@ -525,13 +525,13 @@ impl Archive {
                 Some(snippet)
             };
             let mut hit = Self::search_hit(
-                |key| inventory.resolve(key).is_ok(),
+                |key| Ok(inventory.resolve(key).is_ok()),
                 candidate.id,
                 Some(&document),
                 location,
                 snippet,
                 false,
-            );
+            )?;
             hit.lexical_rank = candidate.lexical.map(|item| item.rank);
             hit.semantic_rank = candidate.semantic.map(|item| item.rank);
             hit.semantic_similarity = candidate.semantic.and_then(|item| item.similarity);
@@ -542,17 +542,41 @@ impl Archive {
     }
 
     fn exact_report(
-        head: Id,
+        &self,
+        inventory: &InventoryReader<'_>,
         id: Id,
         options: SearchOptions,
-        mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<SearchReport> {
+        // Check the grant before fetching the content, including for profile and link lookups.
+        let resolve = |key| -> Result<Vec<u8>> {
+            inventory.readable(key).map_err(|error| {
+                if error.is::<NotVisible>() {
+                    error
+                } else {
+                    ArchiveError::ArchiveReadFailed.into()
+                }
+            })?;
+            self.raw_catalog_bytes(key)
+                .map_err(|_| ArchiveError::ArchiveReadFailed)?
+                .map(|(bytes, _)| bytes)
+                .context(ArchiveError::ArchiveReadFailed)
+        };
         let mut hits = Vec::new();
-        if let Ok(bytes) = resolve(id) {
-            let document = id
-                .is_record()
-                .then(|| Self::decode_document(&bytes, &mut resolve).ok())
-                .flatten();
+        let visible = |key| match resolve(key) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.is::<NotVisible>() => Ok(None),
+            Err(e) => Err(e),
+        };
+        if let Some(bytes) = visible(id)? {
+            let document = if id.is_record() {
+                match Self::decode_document(&bytes, resolve) {
+                    Ok(doc) => Some(doc),
+                    Err(error) if error.is::<ArchiveError>() => return Err(error),
+                    Err(_) => None, // Opaque or unsupported research record.
+                }
+            } else {
+                None
+            };
             if options
                 .kind
                 .is_none_or(|kind| document.as_ref().is_some_and(|d| d.kind == kind))
@@ -564,31 +588,42 @@ impl Archive {
                     .is_none_or(|scope| document.as_ref().is_some_and(|d| d.scope == scope))
             {
                 hits.push(Self::search_hit(
-                    |key| resolve(key).is_ok(),
+                    |key| Ok(visible(key)?.is_some()),
                     id,
                     document.as_ref(),
                     SearchLocation::Object,
                     None,
                     true,
-                ));
+                )?);
             }
         }
         Ok(SearchReport {
-            head,
+            head: inventory.id()?,
             hits,
             execution: SearchExecution::ExactId,
         })
     }
 
     fn search_hit(
-        mut readable: impl FnMut(Id) -> bool,
+        mut readable: impl FnMut(Id) -> Result<bool>,
         id: Id,
         document: Option<&Document>,
         location: SearchLocation,
         snippet: Option<String>,
         exact_id: bool,
-    ) -> SearchHit {
-        SearchHit {
+    ) -> Result<SearchHit> {
+        let mut links = Vec::new();
+        for link in document
+            .into_iter()
+            .flat_map(|d| &d.inputs)
+            .filter(|link| link.role != "chunk")
+            .take(8)
+        {
+            if readable(link.target)? {
+                links.push(link.clone());
+            }
+        }
+        Ok(SearchHit {
             id,
             kind: document.map(|d| d.kind),
             subject: document.map(|d| d.subject.clone()),
@@ -602,15 +637,8 @@ impl Archive {
             lexical_rank: None,
             semantic_rank: None,
             semantic_similarity: None,
-            links: document
-                .into_iter()
-                .flat_map(|d| &d.inputs)
-                .filter(|link| link.role != "chunk")
-                .take(8)
-                .filter(|link| readable(link.target))
-                .cloned()
-                .collect(),
-        }
+            links,
+        })
     }
 }
 
