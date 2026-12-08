@@ -49,13 +49,15 @@ impl Destination {
         let directory = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
         let mut options = OpenOptions::new();
         options.read(true).nonblock(true).follow(FollowSymlinks::No);
-        // The lock contains no data. Writers sharing a directory can reuse it read-only.
-        let lock = match directory.open_with(LOCK, &options) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                directory.open_with(LOCK, options.write(true).create(true))
+        // Create the lock atomically. Writers sharing a directory can reuse it read-only.
+        let mut create = options.clone();
+        let lock = match directory.open_with(LOCK, create.write(true).create_new(true)) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                directory.open_with(LOCK, &options)
             }
             other => other,
-        }?
+        }
+        .context("opening projection directory lock")?
         .into_std();
         let metadata = lock.metadata()?;
         ensure!(
