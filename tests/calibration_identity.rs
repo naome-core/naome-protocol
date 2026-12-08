@@ -501,6 +501,52 @@ fn cli_assesses_and_traces_after_import_into_fresh_archive() -> Result<()> {
 }
 
 #[test]
+fn an_attestation_withdrawal_crosses_calibrations_only_for_an_admitted_signer() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    trial.identity(
+        trial.local_calibration,
+        trial.local_original,
+        "execution",
+        "complete",
+        Status::Pass,
+        8,
+    )?;
+    for (signer, affected) in [(2, false), (1, true)] {
+        let signature = fixture::sign(a, trial.correction, FOREIGN, "calibration", signer)?;
+        let withdrawal = put(
+            a,
+            Kind::Notice,
+            "North attestation withdrawal",
+            FOREIGN,
+            json!({"action":"withdraw","reason":"this attestation was withdrawn"}),
+            vec![link("target", signature)],
+        )?;
+        fixture::sign(a, withdrawal, FOREIGN, "notice", 9)?;
+        let head = trial.head()?;
+        let impact = a.impact_with_policy(&head, withdrawal, 1000, Some(trial.measured.policy))?;
+        assert!(impact.unscanned.is_none() && impact.frontier.is_empty());
+        assert_eq!(
+            impact
+                .by_kind
+                .get("argument")
+                .is_some_and(|ids| ids.contains(&trial.measured.arguments[0])),
+            affected
+        );
+        let receipt = assess(a, &head, &trial.measured)?;
+        assert_eq!(
+            receipt.result,
+            Some(if affected {
+                Standing::Unresolved
+            } else {
+                Standing::Refuted
+            })
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<()> {
     let trial = Scenario::new()?;
     let a = &trial.archive;

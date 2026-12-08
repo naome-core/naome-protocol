@@ -272,20 +272,23 @@ impl<'a> Notice<'a> {
 }
 
 /// A genuine attestation is a candidate dependency even before a recipient chooses its trusted keys.
-pub(crate) fn attests_calibration(signature: &Document, correction: Id, scope: &str) -> bool {
+pub(crate) fn calibration_signer(
+    signature: &Document,
+    correction: Id,
+    scope: &str,
+) -> Option<crate::profile::PublicKey> {
     use crate::profile::{RESEARCH_POLICY, verify_attestation};
-    signature.kind == Kind::Attestation
-        && signature.subject.parse().is_ok_and(|key| {
-            verify_attestation(
-                signature,
-                correction,
-                scope,
-                "calibration",
-                RESEARCH_POLICY,
-                &[key].into(),
-            )
-            .is_ok()
-        })
+    let key = signature.subject.parse().ok()?;
+    verify_attestation(
+        signature,
+        correction,
+        scope,
+        "calibration",
+        RESEARCH_POLICY,
+        &[key].into(),
+    )
+    .ok()?;
+    Some(key)
 }
 
 /// A source notice whose target may be carried over a physical identity link.

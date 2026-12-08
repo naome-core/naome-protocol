@@ -126,9 +126,11 @@ fn correction_warrants_follow_the_surviving_attestation_and_route_each_withdrawa
     assert!(!receipt.dependencies.contains(&signatures[0]));
     let second = withdraw(&archive, signatures[1])?;
     let after_both = archive.snapshot("both attestations withdrawn", [after_one.id()?].into())?;
+    let unsupported = assess(&archive, &after_both, &query)?;
+    assert_eq!(unsupported.result, Some(Standing::Unresolved));
     assert_eq!(
-        assess(&archive, &after_both, &query)?.result,
-        Some(Standing::Unresolved)
+        unsupported.applicable_notices,
+        [correction, first, second].into()
     );
     let correction_withdrawal = withdraw(&archive, correction)?;
     let head = archive.snapshot_id(

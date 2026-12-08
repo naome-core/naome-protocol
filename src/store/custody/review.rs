@@ -126,7 +126,8 @@ impl Archive {
         for candidate in candidates.into_iter().filter(|id| id.is_record()) {
             let (bytes, _) = self.read_member(tree, h, candidate, "read")?;
             let doc = Document::decode(&crate::wire::Record::decode(&bytes)?)?;
-            if crate::evaluation::correction::attests_calibration(&doc, correction, scope) {
+            if crate::evaluation::correction::calibration_signer(&doc, correction, scope).is_some()
+            {
                 signatures.push(candidate);
             }
         }

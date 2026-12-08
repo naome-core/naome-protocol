@@ -54,15 +54,19 @@ impl<'a> CalibrationWarrants<'a> {
                 .get(&id)?
                 .iter()
                 .find(|(notice, _)| *notice == id)?;
-            crate::evaluation::correction::attests_calibration(signature, id, &correction.scope)
-                .then_some((id, correction))
+            let signer = crate::evaluation::correction::calibration_signer(
+                signature,
+                id,
+                &correction.scope,
+            )?;
+            Some((id, correction, Some(signer)))
         });
-        for (id, correction) in self
+        for (id, correction, signer) in self
             .corrections
             .get(&premise)
             .into_iter()
             .flatten()
-            .copied()
+            .map(|&(id, doc)| (id, doc, None))
             .chain(signed_correction)
         {
             let (Ok(cal), Ok(limits), Ok(_)) = (
@@ -88,6 +92,13 @@ impl<'a> CalibrationWarrants<'a> {
                 }
             }
             // Only a policy-admitted identity and correction may reach a different calibration.
+            if let Some(key) = signer
+                && !identities
+                    .correction_keys(&correction.scope)
+                    .is_some_and(|trusted| trusted.contains(&key))
+            {
+                continue;
+            }
             let candidates = identities
                 .recipients_for(cal)
                 .flat_map(|(recipient, _)| {

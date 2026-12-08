@@ -280,43 +280,45 @@ impl EvaluationContext<'_, '_> {
         Ok(!report_blocked && !report_challenged)
     }
 
-    fn calibration_signature(
+    fn calibration_witnesses(
         &self,
         id: Id,
         notice: &Document,
         keys: &BTreeSet<PublicKey>,
         measurement: MeasurementUse<'_>,
-    ) -> Option<Id> {
+    ) -> Option<(Id, Vec<Id>)> {
         let evidence = self.evidence_view();
         let mut signatures = evidence.signatures(id, &notice.scope, "calibration", keys);
         let first = signatures.next()?;
-        let Some(next) = signatures.next() else {
-            return Some(first);
-        };
+        let mut alternatives = signatures.peekable();
+        if alternatives.peek().is_none() {
+            return Some((first, Vec::new()));
+        }
         let Ok(report) = notice.one("evidence") else {
-            return Some(first);
+            return Some((first, Vec::new()));
         };
-        // One intact witness suffices. Only the chosen path contributes checks and
-        // open tasks to the receipt. If all fail, retain the first diagnostic path.
-        Some(
-            [first, next]
-                .into_iter()
-                .chain(signatures)
-                .find(|&signature| {
-                    matches!(
-                        self.correction_warrant_intact(
-                            id,
-                            signature,
-                            report,
-                            measurement,
-                            &mut Receipt::default(),
-                            &mut WithdrawalChecks::default()
-                        ),
-                        Ok(true)
-                    )
-                })
-                .unwrap_or(first),
-        )
+        // One intact witness suffices. If every path fails, the receipt needs
+        // the reasons for rejecting all the attestations that could support it.
+        let mut rejected = Vec::new();
+        for signature in std::iter::once(first).chain(alternatives) {
+            if matches!(
+                self.correction_warrant_intact(
+                    id,
+                    signature,
+                    report,
+                    measurement,
+                    &mut Receipt::default(),
+                    &mut WithdrawalChecks::default()
+                ),
+                Ok(true)
+            ) {
+                return Some((signature, Vec::new()));
+            }
+            if signature != first {
+                rejected.push(signature);
+            }
+        }
+        Some((first, rejected))
     }
 
     fn applicable(
@@ -338,7 +340,7 @@ impl EvaluationContext<'_, '_> {
                 continue;
             }
             let direct = n.roles("calibration").any(|candidate| target == candidate);
-            let (sig, source_calibration) = if direct {
+            let ((signature, alternatives), source_calibration) = if direct {
                 let notice = Notice(n);
                 let signature = self
                     .policy
@@ -347,7 +349,7 @@ impl EvaluationContext<'_, '_> {
                         let keys = keys
                             .get("calibration")
                             .context("no admitted authority for role")?;
-                        self.calibration_signature(id, n, keys, measurement)
+                        self.calibration_witnesses(id, n, keys, measurement)
                             .context("no admissible calibration signature")
                     });
                 if let Err(error) = &signature
@@ -391,17 +393,14 @@ impl EvaluationContext<'_, '_> {
                     .correction_keys(&n.scope)
                     .and_then(|keys| {
                         if linked_notice.withdrawal {
-                            self.evidence_view().signature(
-                                id,
-                                &n.scope,
-                                linked_notice.signature_role(),
-                                keys,
-                            )
+                            self.evidence_view()
+                                .signature(id, &n.scope, linked_notice.signature_role(), keys)
+                                .map(|id| (id, Vec::new()))
                         } else {
-                            self.calibration_signature(id, n, keys, measurement)
+                            self.calibration_witnesses(id, n, keys, measurement)
                         }
                     });
-                let Some(sig) = signature else {
+                let Some((sig, alternatives)) = signature else {
                     out.check(
                         "notice authority",
                         Status::Fail,
@@ -445,24 +444,26 @@ impl EvaluationContext<'_, '_> {
                     }
                     WithdrawalApplicability::Applies => {}
                 }
-                (sig, linked_notice.source)
+                ((sig, alternatives), linked_notice.source)
             };
             let report = Notice(n)
                 .calibration_evidence([(source_calibration, measurement)], |id| {
                     self.doc(id, Kind::Occurrence)
                 })?;
             out.applicable_notices.insert(id);
-            out.check(
-                "notice authority",
-                Status::Pass,
-                "verified Ed25519 signature and matching laboratory evidence",
-                &[id, sig, report],
-            );
             correction_applies = true;
-            if !self.correction_warrant_intact(id, sig, report, measurement, out, withdrawals)? {
-                continue;
+            for sig in std::iter::once(signature).chain(alternatives) {
+                out.check(
+                    "notice authority",
+                    Status::Pass,
+                    "verified Ed25519 signature and matching laboratory evidence",
+                    &[id, sig, report],
+                );
+                if self.correction_warrant_intact(id, sig, report, measurement, out, withdrawals)? {
+                    branches.insert(id, n.field("bias")?);
+                    break;
+                }
             }
-            branches.insert(id, n.field("bias")?);
         }
         ensure!(
             !correction_applies || !branches.is_empty(),
