@@ -25,7 +25,7 @@ CREATE TABLE rep_search_entries(
     kind INTEGER NOT NULL,
     subject TEXT NOT NULL,
     scope TEXT NOT NULL,
-    coverage INTEGER,
+    has_omissions INTEGER,
     UNIQUE(object,section)
 );
 CREATE TABLE rep_search_text(

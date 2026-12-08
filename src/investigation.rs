@@ -58,30 +58,6 @@ impl ObservationModel {
                 && self.joint_masses.iter().all(|r| r.len() == worlds),
             "unaligned worlds"
         );
-        let raw = self.evaluate_masses(worlds, 1);
-        if raw.is_ok() {
-            return raw;
-        }
-        // Preserve the original integer scores when they fit. Equivalent weights
-        // may have a common factor when an output exceeds the public score range.
-        let mut divisor = 0;
-        for &weight in self.joint_masses.iter().flatten() {
-            divisor = gcd(divisor, weight);
-            if divisor == 1 {
-                return raw;
-            }
-        }
-        if divisor == 0 {
-            return raw;
-        }
-        self.evaluate_masses(worlds, divisor)
-    }
-
-    fn evaluate_masses(
-        &self,
-        worlds: usize,
-        divisor: u64,
-    ) -> Result<(ValueOfInformation, Vec<i128>)> {
         let mut prior = vec![0i128; worlds];
         // A signed 64-bit loss weighted by at most i128::MAX total mass fits in
         // 256 bits, including partial sums before opposite-signed terms cancel.
@@ -100,10 +76,7 @@ impl ObservationModel {
         };
         let mut posterior = I256::ZERO;
         for row in &self.joint_masses {
-            let mass: Vec<_> = row
-                .iter()
-                .map(|&weight| i128::from(weight / divisor))
-                .collect();
+            let mass: Vec<_> = row.iter().copied().map(i128::from).collect();
             for (p, w) in prior.iter_mut().zip(&mass) {
                 *p = p.checked_add(*w).context("mass overflow")?;
             }
@@ -116,17 +89,45 @@ impl ObservationModel {
         ensure!(total > 0, "zero probability mass");
         let before = min_loss(&prior)?;
         let net = before - posterior - I256::from(total) * I256::from(self.acquisition_cost);
-        let value = ValueOfInformation {
-            prior_loss_numerator: before.try_into().context("prior loss overflow")?,
-            posterior_loss_numerator: posterior.try_into().context("posterior loss overflow")?,
-            net_gain_numerator: net.try_into().context("net benefit overflow")?,
-            denominator: total,
+        let score = |factor: i128| -> Result<ValueOfInformation> {
+            let divisor = I256::from(factor);
+            Ok(ValueOfInformation {
+                prior_loss_numerator: (before / divisor)
+                    .try_into()
+                    .context("prior loss overflow")?,
+                posterior_loss_numerator: (posterior / divisor)
+                    .try_into()
+                    .context("posterior loss overflow")?,
+                net_gain_numerator: (net / divisor).try_into().context("net benefit overflow")?,
+                denominator: total / factor,
+            })
         };
+        let value = score(1).or_else(|_| {
+            // Keep the existing score representation when scaling the input weights suffices.
+            let weights = self
+                .joint_masses
+                .iter()
+                .flatten()
+                .copied()
+                .map(i128::from)
+                .fold(0, gcd);
+            if weights > 1
+                && let Ok(value) = score(weights)
+            {
+                return Ok(value);
+            }
+            // Splitting an outcome can leave coprime weights even when the expected
+            // losses share a denominator. An integer acquisition cost also preserves this factor.
+            let factor = [before, posterior].into_iter().fold(total, |factor, loss| {
+                gcd(factor, (loss % I256::from(factor)).as_i128().abs())
+            });
+            score(factor)
+        })?;
         Ok((value, prior))
     }
 }
 
-fn gcd(mut a: u64, mut b: u64) -> u64 {
+fn gcd(mut a: i128, mut b: i128) -> i128 {
     while b != 0 {
         (a, b) = (b, a % b);
     }
@@ -508,10 +509,11 @@ impl Archive {
                 let (value, marginal) = model
                     .evaluate_with_marginal()
                     .map_err(|_| InvalidObservationModel)?;
+                let marginal_total = marginal.iter().sum();
                 if marginal.len() != prior.len()
                     || !marginal.iter().zip(&prior).all(|(&actual, &registered)| {
                         compare_ratios(
-                            (actual, value.denominator),
+                            (actual, marginal_total),
                             (i128::from(registered), prior_total),
                         ) == Ordering::Equal
                     })

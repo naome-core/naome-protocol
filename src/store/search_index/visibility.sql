@@ -25,7 +25,7 @@ BEGIN
         SELECT v.head,e.object FROM rep_search_entries e
         JOIN rep_search_visible v ON v.entry=e.id
         JOIN rep_search_sources s ON s.entry=e.id WHERE s.source=NEW.id;
-    UPDATE rep_search_entries SET coverage=NULL WHERE section=0 AND object IN (
+    UPDATE rep_search_entries SET has_omissions=NULL WHERE section=0 AND object IN (
         SELECT e.object FROM rep_search_entries e JOIN rep_search_sources s ON s.entry=e.id
         WHERE s.source=NEW.id
     );

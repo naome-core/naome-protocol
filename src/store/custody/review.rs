@@ -226,6 +226,16 @@ impl Federation {
                     if targets.is_disjoint(&visited) {
                         continue;
                     }
+                } else if notice.roles("calibration").next().is_some() {
+                    let calibration = notice
+                        .one("calibration")
+                        .map_err(|_| ReviewOpenReason::IncompleteCoverage)?;
+                    // A calibration notice can also explicitly challenge another target.
+                    if !visited.contains(&calibration)
+                        && Notice(&notice).matching_targets(&visited).next().is_none()
+                    {
+                        continue;
+                    }
                 }
                 notices.insert(id);
             }

@@ -1,9 +1,6 @@
 //! A fully prepared append parent can share its visible entries with a child.
 //! Each sealed set is immutable except for global source withdrawals.
-use super::{
-    Archive,
-    cache::{COVERAGE_CHECKED, coverage},
-};
+use super::{Archive, cache::coverage};
 use crate::wire::Id;
 use anyhow::Result;
 use rusqlite::{TransactionBehavior, params};
@@ -51,8 +48,8 @@ impl Archive {
                     }
                 }
                 tx.execute(
-                    "UPDATE rep_search_heads SET finished=?2 WHERE head=?1",
-                    params![head, COVERAGE_CHECKED],
+                    "UPDATE rep_search_heads SET finished=1 WHERE head=?",
+                    [head],
                 )?;
             }
         }

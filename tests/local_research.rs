@@ -2433,6 +2433,7 @@ fn archive_open_checks_object_definitions_with_and_without_a_search_index() -> R
         "DROP TRIGGER archive_catalog_append",
         "DROP TABLE reservation_ledger",
         "DROP VIEW available_releases; CREATE VIEW available_releases AS SELECT head FROM releases",
+        "ALTER TABLE rep_search_entries RENAME COLUMN has_omissions TO coverage",
         "DROP INDEX rep_search_sources_entry",
         "DROP INDEX custody_restricted_heads;
          CREATE INDEX custody_restricted_heads ON custody_heads(id)

@@ -109,6 +109,59 @@ fn custody_routes_corrections_and_withdrawals_only_to_uses_of_their_targets() ->
 }
 
 #[test]
+fn custody_routes_calibration_notices_by_declared_endpoints() -> Result<()> {
+    use naome_protocol::store::custody::{Federation, ReviewOpenReason, ReviewOutcome};
+    let archive = Archive::memory()?;
+    let study = Study { archive: &archive };
+    let cal = study.record(Kind::Calibration, json!({"mode":"axial"}), vec![])?;
+    let report = study.record(Kind::Occurrence, json!({"bias":80}), vec![])?;
+    let target = study.record(Kind::Claim, json!({}), vec![])?;
+    let citation = study.record(Kind::Claim, json!({}), vec![link("evidence", report)])?;
+    let notice = study.record(
+        Kind::Notice,
+        json!({"bias":80}),
+        vec![
+            link("calibration", cal),
+            link("evidence", report),
+            link("target", target),
+        ],
+    )?;
+    let head = archive.snapshot_id("calibration report", Default::default())?;
+    let view = Federation::new([head].into())?;
+    for id in [cal, target] {
+        assert_eq!(
+            view.corrections(&[(&archive, head)], id, 1000)?.notices,
+            [notice].into()
+        );
+    }
+    for id in [report, citation] {
+        assert_eq!(
+            view.corrections(&[(&archive, head)], id, 1000)?.outcome,
+            ReviewOutcome::Outside
+        );
+    }
+    let other = study.record(Kind::Calibration, json!({"mode":"radial"}), vec![])?;
+    study.record(
+        Kind::Notice,
+        json!({"bias":80}),
+        vec![
+            link("calibration", cal),
+            link("calibration", other),
+            link("evidence", report),
+        ],
+    )?;
+    let next = archive.snapshot_id("ambiguous calibration", [head].into())?;
+    let view = Federation::new([next].into())?;
+    assert_eq!(
+        view.corrections(&[(&archive, next)], report, 1000)?.outcome,
+        ReviewOutcome::Open {
+            reason: ReviewOpenReason::IncompleteCoverage
+        }
+    );
+    Ok(())
+}
+
+#[test]
 fn input_corrections_always_use_source_version_authority() -> Result<()> {
     let archive = Archive::memory()?;
     let study = Study { archive: &archive };

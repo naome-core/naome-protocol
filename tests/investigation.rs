@@ -1066,6 +1066,19 @@ fn observation_value_reduces_equivalent_masses_when_raw_losses_overflow() -> Res
     let expected = model(1).evaluate()?;
     assert_eq!((expected.net_gain_numerator, expected.denominator), (4, 2));
     assert_eq!(model(u64::MAX).evaluate()?, expected);
+    let mut split = model(u64::MAX);
+    split.joint_masses[1][1] -= 1;
+    split.joint_masses.push(vec![0, 1]);
+    let value = split.evaluate()?;
+    assert_eq!(
+        value.prior_loss_numerator,
+        (i128::from(base) + 3) * value.denominator
+    );
+    assert_eq!(
+        value.posterior_loss_numerator,
+        i128::from(base) * value.denominator
+    );
+    assert_eq!(value.net_gain_numerator, 2 * value.denominator);
     Ok(())
 }
 
