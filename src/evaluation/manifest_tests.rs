@@ -205,43 +205,54 @@ fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
         put(
             Kind::Profile,
             "audit",
-            json!({"unit": unit, "functional": functional, "max_um": 1000, "step_um": 1, "reference_frame": "bench axis"}),
+            json!({"unit": unit, "functional": functional, "max_um": u64::MAX, "step_um": 1, "reference_frame": "bench axis"}),
             vec![],
         )
     };
     let source = profile("um", "peak-to-peak")?;
     let target = profile("mm", "endpoint-change")?;
-    let trace = put(
-        Kind::Occurrence,
-        "audit",
-        json!({"positions_um": [125, 0]}),
-        vec![],
-    )?;
-    let argument = put(
-        Kind::Argument,
-        "audit",
-        json!({"method": "unit-grid-map"}),
-        vec![
-            link("claim", claim),
-            link("source-profile", source),
-            link("target-profile", target),
-            link("trace", trace),
-        ],
-    )?;
-    let head = archive.snapshot("grid", Default::default())?;
-    let query = serde_json::from_value(json!({
-        "arguments": [argument], "target": claim, "policy": policy, "budget": 1000
-    }))?;
-    let expected_mm = "-0.125";
-    let transcript = assess(&archive, &head, &query)?;
-    assert_eq!(transcript.result, Some(Standing::Refuted));
-    assert_eq!(
-        json!(transcript.branches[0])["reference_cases"][0]["target_mm"],
-        expected_mm
-    );
-    assert_eq!(json!(transcript.branches[1])["witness"]["target_um"], -125);
-    let id = super::deposit_receipt(&archive, &head, &query, &transcript)?;
-    assert!(archive.replay_local_assessment(id)?.matches);
+    for (positions, expected_mm, expected_um) in [
+        ([125, 0], "-0.125", json!(-125)),
+        (
+            [i64::MAX, i64::MIN],
+            "-18446744073709551.615",
+            json!("-18446744073709551615"),
+        ),
+    ] {
+        let trace = put(
+            Kind::Occurrence,
+            "audit",
+            json!({"positions_um": positions}),
+            vec![],
+        )?;
+        let argument = put(
+            Kind::Argument,
+            "audit",
+            json!({"method": "unit-grid-map"}),
+            vec![
+                link("claim", claim),
+                link("source-profile", source),
+                link("target-profile", target),
+                link("trace", trace),
+            ],
+        )?;
+        let head = archive.snapshot("grid", Default::default())?;
+        let query = serde_json::from_value(json!({
+            "arguments": [argument], "target": claim, "policy": policy, "budget": 1000
+        }))?;
+        let transcript = assess(&archive, &head, &query)?;
+        assert_eq!(transcript.result, Some(Standing::Refuted));
+        assert_eq!(
+            json!(transcript.branches[0])["reference_cases"][0]["target_mm"],
+            expected_mm
+        );
+        assert_eq!(
+            json!(transcript.branches[1])["witness"]["target_um"],
+            expected_um
+        );
+        let id = super::deposit_receipt(&archive, &head, &query, &transcript)?;
+        assert!(archive.replay_local_assessment(id)?.matches);
+    }
     Ok(())
 }
 

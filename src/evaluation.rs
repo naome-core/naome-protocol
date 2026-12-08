@@ -441,8 +441,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                     p.scope == c.scope
                         && p.subject == c.subject
                         && p.field::<String>("unit")? == "um"
-                        && p.fields.get("threshold") == c.fields.get("threshold")
-                        && p.fields.get("band") == c.fields.get("band"),
+                        && measurement::matches_registered_rules(c, p),
                     "projection scope or scoring rule mismatch"
                 );
                 let hull = p.field::<[i64; 2]>("hull")?;

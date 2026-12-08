@@ -83,7 +83,7 @@ impl RawChange {
     }
 }
 
-fn format_micrometres(value: i64) -> String {
+fn format_micrometres(value: i128) -> String {
     let magnitude = value.unsigned_abs();
     let sign = if value < 0 { "-" } else { "" };
     format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
@@ -111,7 +111,14 @@ fn source_independence<'a>(
             "wrong transcription scope"
         );
         let mut child = witness;
-        let mut parent = doc.one("manuscript")?;
+        let mut parent = match doc.one("manuscript") {
+            Ok(parent) => parent,
+            Err(reason) => {
+                // Another witness can still trace its descent to this one.
+                out.unknown("manuscript descent", &reason.to_string(), &[witness]);
+                continue;
+            }
+        };
         loop {
             let exemplar = source(child, parent)?;
             if !matches!(exemplar.kind, Kind::Occurrence | Kind::Derivation) {
@@ -280,14 +287,18 @@ pub(super) fn evaluate<'a>(
                     "unidentified_responses":unidentified.len()}),
                 ));
             }
-            if pred == "sample-reports" && !unidentified.is_empty() {
-                Standing::Unresolved
-            } else if pred == "sample-reports" {
-                ensure!(
-                    c.field::<usize>("count")? == units.len(),
-                    "claimed sample count disagrees"
-                );
-                Standing::Supported
+            if pred == "sample-reports" {
+                let count = c.field::<u64>("count")?;
+                let known = units.len() as u64;
+                let possible = known..=known + unidentified.len() as u64;
+                if unidentified.is_empty() && count == known {
+                    Standing::Supported
+                } else if !possible.contains(&count) && c.roles("response").next().is_some() {
+                    // Claim bindings establish that these forms are the entire sample in question.
+                    Standing::Refuted
+                } else {
+                    Standing::Unresolved
+                }
             } else {
                 if rider_only {
                     out.open_named("non-rider-coverage", &[], "missing non-rider coverage");
@@ -340,32 +351,38 @@ pub(super) fn evaluate<'a>(
                     "trace scope mismatch"
                 );
                 let trace: Vec<i64> = d.field("positions_um")?;
-                let eval = |f: &str| -> Result<i64> {
-                    match f {
+                let eval = |f: &str| -> Result<i128> {
+                    let (end, start) = match f {
                         "endpoint-change" => trace
                             .last()
                             .zip(trace.first())
-                            .and_then(|(l, h)| l.checked_sub(*h))
-                            .context("invalid endpoint change"),
+                            .context("invalid endpoint change")?,
                         "peak-to-peak" => trace
                             .iter()
                             .max()
                             .zip(trace.iter().min())
-                            .and_then(|(h, l)| h.checked_sub(*l))
-                            .context("invalid excursion"),
+                            .context("invalid excursion")?,
                         _ => bail!("unrecognised quantity definition"),
-                    }
+                    };
+                    Ok(i128::from(*end) - i128::from(*start))
                 };
-                let x = eval(&uf)?;
+                let x = u64::try_from(eval(&uf)?).context("trace outside source domain")?;
                 let y = eval(&mf)?;
-                ensure!(x >= 0 && x as u64 <= ud, "trace outside source domain");
+                ensure!(x <= ud, "trace outside source domain");
+                let within_target_grid = (0..=i128::from(md)).contains(&y);
                 cases.push(json!({
                     "source_um": x,
                     "target_mm": format_micrometres(y),
-                    "within_target_grid": y >= 0 && y as u64 <= md,
+                    "within_target_grid": within_target_grid,
                 }));
-                if x != y || (uf != mf && (y < 0 || y as u64 > md)) {
-                    counter = Some(json!({"trace":trace,"source_um":x,"target_um":y}));
+                if i128::from(x) != y || (uf != mf && !within_target_grid) {
+                    // Below i64::MIN the research profile needs a decimal string for an exact integer.
+                    let target = if y < i128::from(i64::MIN) {
+                        json!(y.to_string())
+                    } else {
+                        json!(y)
+                    };
+                    counter = Some(json!({"trace":trace,"source_um":x,"target_um":target}));
                 }
             }
             out.branches.push(super::ReceiptBranch::Diagnostic(
@@ -426,7 +443,7 @@ mod tests {
             (1000, "1.000"),
             (i64::MAX, "9223372036854775.807"),
         ] {
-            assert_eq!(format_micrometres(value), expected);
+            assert_eq!(format_micrometres(i128::from(value)), expected);
         }
     }
 }

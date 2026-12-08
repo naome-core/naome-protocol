@@ -513,8 +513,7 @@ impl EvaluationContext<'_, '_> {
         let pred: String = c.field("predicate")?;
         let spec = Predicate::from_claim(c)?;
         ensure!(
-            plan.fields.get("threshold") == c.fields.get("threshold")
-                && plan.fields.get("band") == c.fields.get("band"),
+            matches_registered_rules(c, plan),
             "claim and registered rule differ"
         );
         let cal_id = a.one("calibration")?;
@@ -634,6 +633,16 @@ impl EvaluationContext<'_, '_> {
         }
         Ok(results)
     }
+}
+
+/// A claim can omit unused scores. Every rule it names can be disclosed by project_hull.
+pub(super) fn matches_registered_rules(claim: &Document, source: &Document) -> bool {
+    ["threshold", "band"].iter().all(|field| {
+        claim
+            .fields
+            .get(*field)
+            .is_none_or(|value| source.fields.get(*field) == Some(value))
+    })
 }
 
 pub(super) enum Predicate {

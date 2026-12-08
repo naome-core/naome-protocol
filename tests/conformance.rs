@@ -371,6 +371,39 @@ fn simultaneous_bounds_respect_declared_plan_and_argument_coordinates() -> Resul
 }
 
 #[test]
+fn measurement_claims_bind_only_the_rules_they_name() -> Result<()> {
+    let db = Archive::memory()?;
+    let study = fixture::seed(&db)?;
+    let source = db.head(study.s0)?;
+    for (index, unused) in [(2, "band"), (3, "threshold")] {
+        let query = &study.queries[index];
+        let mut claim = db.read(&source, query.target, "read")?;
+        claim.fields.remove(unused);
+        let target = db.document(&claim, Id::blob(PUBLIC))?;
+        let mut argument = db.read(&source, query.arguments[0], "read")?;
+        argument
+            .inputs
+            .iter_mut()
+            .find(|edge| edge.role == "claim")
+            .unwrap()
+            .target = target;
+        let arg = db.document(&argument, Id::blob(PUBLIC))?;
+        let head = db.snapshot("single rule", [study.s0].into())?;
+        let assessment = evaluation::assess(
+            &db,
+            &head,
+            &Query {
+                target,
+                arguments: arg.into(),
+                ..query.clone()
+            },
+        )?;
+        assert_eq!(assessment.result, Some(Standing::Supported));
+    }
+    Ok(())
+}
+
+#[test]
 fn stability_and_error_guarantees_match_the_measured_event_and_mode() -> Result<()> {
     let db = Archive::memory()?;
     let case = fixture::seed(&db)?;
@@ -1329,6 +1362,58 @@ fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Res
 }
 
 #[test]
+fn a_bound_survey_count_depends_on_the_possible_identities() -> Result<()> {
+    let db = Archive::memory()?;
+    let policy = fixture::policy(&db)?;
+    let mut forms = Vec::new();
+    for (sheet, respondent) in ["A", "A", "B", ""].into_iter().enumerate() {
+        forms.push(link(
+            "response",
+            put(
+                &db,
+                Kind::Occurrence,
+                "roster",
+                "ballot",
+                json!({"population":"roster","respondent":respondent,"sheet":sheet}),
+                vec![],
+            )?,
+        ));
+    }
+    for (n, count, expected) in [
+        (3, 2, Standing::Supported),
+        (3, 1, Standing::Refuted),
+        (4, 3, Standing::Unresolved),
+        (4, 1, Standing::Refuted),
+        (4, 4, Standing::Refuted),
+    ] {
+        let mut inputs = forms[..n].to_vec();
+        let target = put(
+            &db,
+            Kind::Claim,
+            "roster",
+            "ballot",
+            json!({"predicate":"sample-reports","count":count}),
+            inputs.clone(),
+        )?;
+        inputs.push(link("claim", target));
+        let arg = put(
+            &db,
+            Kind::Argument,
+            "roster",
+            "ballot",
+            json!({"method":"sample-description"}),
+            inputs,
+        )?;
+        let head = db.snapshot("forms", Default::default())?;
+        let q = serde_json::from_value(
+            json!({"target":target,"arguments":[arg],"policy":policy,"budget":1000}),
+        )?;
+        assert_eq!(evaluation::assess(&db, &head, &q)?.result, Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
 fn anonymous_forms_remain_observations_without_an_exact_unit_count() -> Result<()> {
     for (identities, known, missing) in [
         ([json!(""), json!("")], 0, 2),
@@ -1454,6 +1539,8 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         vec![link("manuscript", p14), link("manuscript", p7)],
     )?;
     let uncertain = copy("copy with an ambiguous earlier exemplar", ambiguous)?;
+    let missing = record(Kind::Derivation, "no earlier exemplar recorded", vec![])?;
+    let from_missing = copy("identified copy of that manuscript", missing)?;
     // Bibliographic citations do not establish textual descent.
     let cites = record(
         Kind::Derivation,
@@ -1467,6 +1554,9 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         (p14, p6, Standing::Refuted),
         (p3, cousin, Standing::Refuted),
         (p3, uncertain, Standing::Unresolved),
+        (ambiguous, uncertain, Standing::Refuted),
+        (missing, from_missing, Standing::Refuted),
+        (missing, p14, Standing::Unresolved),
         (p3, p14, Standing::Unresolved),
         (open_a, open_b, Standing::Unresolved),
         (derived_a, derived_b, Standing::Unresolved),
