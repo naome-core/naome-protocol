@@ -15,9 +15,9 @@
 \tagpdfsetup{activate,newattribute={columnhead}{/O /Table /Scope /Column}}
 \definecolor{ink}{HTML}{172D37}
 \definecolor{accent}{HTML}{00665C}
-\newcommand{\edition}{1.13}
-\newcommand{\editiondate}{5 December 2026}
-\newcommand{\naorelease}{v0.1.13}
+\newcommand{\edition}{1.14}
+\newcommand{\editiondate}{8 December 2026}
+\newcommand{\naorelease}{v0.1.14}
 \hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,linktoc=page,
   pdftitle={NAOME Research Evidence Protocol},pdfauthor={NAOME},
   pdfsubject={Conditional validity of scientific claims. White paper edition \edition, \editiondate.},
@@ -606,7 +606,7 @@ The same archive can carry a clinical table, instrument trace or critical editio
 Prospective release & Each argument binds the plan, feature inventory and timing through a release signed by an admitted authority at the receipt horizon. Exclude declared outcomes and verified whole-payload equivalents across storage layouts. Shared framing bytes can occur in different outcomes. Declare revealing components individually. Test late inventories and unsigned releases. \\
 Origin & Every argument declares observed, simulated, synthetic or inferred origin. An admitted data-origin authority attests to the argument and its references. Follow the argument links of each delegated assessment to their origins. The label cites an admitted attestation for every distinct argument on these paths. A conflicting origin or missing attestation precludes admission. \\
 Partition membership & Group by claim identity and every requested dependency role. A shared source identifier belongs to the same group after exchange. Each group belongs to a single partition under the declared rule. Withhold every otherwise eligible example whose group spans partitions, regardless of input order. Within a partition, admit repeated copies of the same example once. A passing result covers these declared dependencies. Unknown links between patients, sites or editions can still hide overlap. \\
-Corrections & Current extraction rechecks the result and applicable notices. An incomplete notice view or a changed result or notice set requires reassessment. A conditional label uses the selected review alternative and its common premises. Features retain their own correction checks. Historical extraction reproduces the original receipt and marks that mode in the manifest. Both modes check present use permissions. \\
+Corrections & Current extraction rechecks the result and applicable notices at the label horizon. If the original query required fresh notices, test their age at extraction and record that time in \texttt{freshness\_checked\_at}. An incomplete notice view or a changed result or notice set requires reassessment. A conditional label uses the selected review alternative and its common premises. Features retain their own correction checks. Historical extraction reproduces the original receipt and marks that mode in the manifest. Both modes check present use permissions. \\
 Use permissions & Before issuing a label, replay its receipt at the recorded horizon and verify its identity. Receipts and labels inherit the intersection of their sources' permitted uses. Project grants must agree and their validity intervals must overlap for training. The recipient checks source permissions when reusing earlier receipts or labels and records the project and time of extraction. \\
 \bottomrule
 \end{papertable}
@@ -639,7 +639,7 @@ The target and attestation must belong to the inventory and the policy must admi
 
 Receipts record notice coverage, authority, applicability and open obligations. A question view distinguishes external assessments, readable native reports and malformed native reports. Historical replay establishes whether a readable report reproduces.
 
-A signed numerical projection binds its permissions through its access reference. The reference writer grants read access by default. A training grant can narrow source permissions by project and validity interval. The claim, attestation and disclosed range carry the same grant. A certified hull and each claim evaluated against it name the same instrument mode and integer event. Subsequent disclosures preserve both coordinates.
+A signed numerical projection binds its permissions through its access reference. The reference writer grants read access by default. A training grant can narrow source permissions by project and validity interval. The claim, attestation and disclosed range carry the same grant. A certified hull and each claim evaluated against it name the same instrument mode and integer event. Subsequent disclosures preserve both coordinates and the scoring rules present in the source claim. A threshold alone permits the threshold score, and a band alone permits the containment score.
 
 \topic{Replaying a historical judgement}
 The native receipt contains the evaluator name \texttt{rep-rust-rules} without a source revision. Replay evaluates the stored query at the saved horizon and within any enclosing snapshot's access limits. It compares the reconstructed receipt's identifier with the recorded identifier.
