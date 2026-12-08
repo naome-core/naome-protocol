@@ -3313,6 +3313,28 @@ fn single_rule_hulls_preserve_only_the_registered_score_at_the_recipient() -> Re
         let mapping = archive.resolve(&custody, disclosure.private_mapping, "custody")?;
         let mapping = Document::decode(&naome_protocol::wire::Record::decode(&mapping)?)?;
         assert_eq!(mapping.fields["preserves"], json!([score]));
+        assert_eq!(
+            archive.read(&custody, disclosure.private_mapping, "custody")?,
+            mapping
+        );
+        assert_eq!(
+            archive.read_head(custody.id()?, disclosure.private_mapping, "custody")?,
+            mapping
+        );
+        assert!(
+            archive
+                .read(&custody, disclosure.private_mapping, "read")
+                .is_err()
+        );
+        archive.withdraw(Id::blob(br#"{"purposes":["custody"],"version":1}"#))?;
+        let denied = archive
+            .project_hull(&issued, receipt, &fixture::fixture_key(3))
+            .err()
+            .expect("withdrawn mapping access must reject a projection");
+        assert_eq!(
+            denied.downcast_ref(),
+            Some(&naome_protocol::store::ArchiveError::ProjectionMappingAccessWithdrawn)
+        );
         let mut recipient = Archive::memory()?;
         let received = recipient.import_trusted_bundle(&disclosure.packet)?;
         let view = recipient.head(received)?;

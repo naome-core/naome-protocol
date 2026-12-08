@@ -3,7 +3,7 @@ use crate::{
     profile::{
         Document, Kind, PROFILE, PUBLIC, PublicKey, READ_ONLY, RESEARCH_POLICY, attest, link,
     },
-    store::{Archive, Bundle, InventoryReader, Snapshot},
+    store::{Archive, ArchiveError, Bundle, InventoryReader, ObjectAvailability, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -143,9 +143,11 @@ impl Archive {
         let projected = archive.snapshot("certified hull", BTreeSet::new())?;
         let source_head = self.deposit_manifest(s)?;
         let target_head = self.deposit_manifest(&projected)?;
-        let private = self
-            .blob(br#"{"purposes":["custody"],"version":1}"#, public)?
-            .id;
+        let private = self.blob(br#"{"purposes":["custody"],"version":1}"#, public)?;
+        ensure!(
+            private.availability == ObjectAvailability::Available,
+            ArchiveError::ProjectionMappingAccessWithdrawn
+        );
         let mapping = self.document(
             &Document::new(
                 Kind::Mapping,
@@ -164,7 +166,7 @@ impl Archive {
                     link("target", projection),
                 ],
             )?,
-            private,
+            private.id,
         )?;
         let packet = archive.export(&projected, "read")?;
         Ok(Projection {

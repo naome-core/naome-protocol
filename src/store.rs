@@ -118,6 +118,7 @@ pub enum ArchiveError {
     UnsupportedArchiveSchema,
     UnknownSnapshot,
     SnapshotManifestWithdrawn,
+    ProjectionMappingAccessWithdrawn,
     InvalidSnapshotParent,
     NoFullTip,
     AmbiguousTip,
@@ -134,6 +135,7 @@ impl std::fmt::Display for ArchiveError {
             Self::AmbiguousTip => "multiple local tips compete for continuation; select a source or an explicit parent",
             Self::UnknownSnapshot => "unknown snapshot",
             Self::SnapshotManifestWithdrawn => "snapshot manifest was withdrawn",
+            Self::ProjectionMappingAccessWithdrawn => "the private projection mapping access descriptor was withdrawn",
             Self::InvalidSnapshotParent => "snapshot parents must be manifest blob identifiers",
             Self::StagingLimitExceeded => "archive staging limit exceeded",
         })
@@ -402,7 +404,27 @@ impl Archive {
         Ok(())
     }
     pub fn read(&self, s: &Snapshot, id: Id, purpose: &str) -> Result<Document> {
-        self.read_with(id, |id| self.resolve(s, id, purpose))
+        self.with_read_view(|| InventoryReader::materialized(self, s).read_for(id, purpose))
+    }
+
+    fn read_document_for(
+        &self,
+        id: Id,
+        purpose: &str,
+        mut resolve: impl FnMut(Id, &str) -> Result<(Vec<u8>, Id)>,
+    ) -> Result<Document> {
+        self.read_with(id, |input| {
+            // decode_document only requests a supported profile after resolving the record.
+            // Public syntax is readable when interpreting a record for a custom purpose.
+            if input != id
+                && !matches!(purpose, "read" | "train")
+                && let Ok((bytes, grant)) = resolve(input, "read")
+                && grant == Id::blob(PUBLIC)
+            {
+                return Ok(bytes);
+            }
+            Ok(resolve(input, purpose)?.0)
+        })
     }
     /// An executor authority, decision and attestation must carry the public descriptor.
     pub(crate) fn read_public(&self, s: &Snapshot, id: Id) -> Result<Document> {

@@ -271,7 +271,12 @@ impl Archive {
         Ok(requested.to_vec())
     }
 
-    pub(in crate::store) fn point_bytes(&self, head: Id, id: Id, purpose: &str) -> Result<Vec<u8>> {
+    pub(in crate::store) fn point_member(
+        &self,
+        head: Id,
+        id: Id,
+        purpose: &str,
+    ) -> Result<(Vec<u8>, Id)> {
         if let Some(proved) = self.point_access(head, id)?
             && !self
                 .db
@@ -287,10 +292,8 @@ impl Archive {
                 .context("unavailable point member")?;
             ensure!(access == proved, "point access changed");
             self.check_access(access, |p| allows(p, purpose))?;
-            return Ok(bytes);
+            return Ok((bytes, access));
         }
-        Ok(self
-            .resolve_member(&self.active_manifest(head)?, id, purpose, purpose == "read")?
-            .0)
+        self.resolve_member(&self.active_manifest(head)?, id, purpose, purpose == "read")
     }
 }

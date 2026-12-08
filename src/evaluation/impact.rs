@@ -145,8 +145,7 @@ impl Archive {
             ensure!(!targets.is_empty(), "missing notice target");
             (targets, None)
         };
-        let withdrawal =
-            !calibration && n.fields.get("action").and_then(Value::as_str) == Some("withdraw");
+        let withdrawal = correction_notice.is_target_withdrawal();
         let (inventory, mut frontier, unscanned) = ReadInventory::bounded(horizon, budget)?;
         let docs = &inventory.documents;
         let mut foreign_uses = BTreeSet::new();

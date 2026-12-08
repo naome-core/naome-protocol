@@ -446,7 +446,7 @@ impl<'a> InventoryReader<'a> {
 
     pub(crate) fn read_for(&self, id: Id, purpose: &str) -> Result<Document> {
         self.archive
-            .read_with(id, |key| Ok(self.resolve_for(key, purpose)?.0))
+            .read_document_for(id, purpose, |key, usage| self.resolve_for(key, usage))
     }
 
     pub(crate) fn read_bounded(
@@ -1054,11 +1054,15 @@ impl Archive {
 
     /// Resolve and decode both the record and its profile against the same inventory and custody cut.
     pub fn read_head(&self, head: Id, id: Id, purpose: &str) -> Result<crate::profile::Document> {
-        self.with_read_view(|| self.read_with(id, |input| self.point_bytes(head, input, purpose)))
+        self.with_read_view(|| {
+            self.read_document_for(id, purpose, |input, usage| {
+                self.point_member(head, input, usage)
+            })
+        })
     }
 
     pub fn resolve_head(&self, head: Id, id: Id, purpose: &str) -> Result<Vec<u8>> {
-        self.with_read_view(|| self.point_bytes(head, id, purpose))
+        self.with_read_view(|| Ok(self.point_member(head, id, purpose)?.0))
     }
     pub fn head(&self, id: Id) -> Result<Snapshot> {
         let mut snapshot = self.snapshot_header(id)?;

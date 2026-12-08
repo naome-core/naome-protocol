@@ -78,7 +78,7 @@ impl Study<'_> {
 }
 
 #[test]
-fn custody_routes_an_input_correction_only_to_uses_of_its_source() -> Result<()> {
+fn custody_routes_corrections_and_withdrawals_only_to_uses_of_their_targets() -> Result<()> {
     use naome_protocol::store::custody::{Federation, ReviewOutcome};
     let archive = Archive::memory()?;
     let study = Study { archive: &archive };
@@ -95,10 +95,15 @@ fn custody_routes_an_input_correction_only_to_uses_of_its_source() -> Result<()>
     let affected = reading(source)?;
     let control = reading(evidence)?;
     let (notice, _) = study.notice(source, &scope, evidence, ISSUER)?;
+    let withdrawal = study.record(
+        Kind::Notice,
+        json!({"action":"withdraw","reason":"source retracted"}),
+        vec![link("target", source), link("evidence", evidence)],
+    )?;
     let head = archive.snapshot_id("corrected table", Default::default())?;
     let federation = Federation::new([head].into())?;
     let review = |id| federation.corrections(&[(&archive, head)], id, 1000);
-    assert_eq!(review(affected)?.notices, [notice].into());
+    assert_eq!(review(affected)?.notices, [notice, withdrawal].into());
     assert_eq!(review(control)?.outcome, ReviewOutcome::Outside);
     Ok(())
 }

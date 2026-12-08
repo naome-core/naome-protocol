@@ -1,6 +1,6 @@
 //! Root-scoped dependency routing. Scientific adjudication requires its own profile and evidence.
 use super::*;
-use crate::evaluation::dependency_correction::DependencyCorrection;
+use crate::evaluation::{correction::Notice, dependency_correction::DependencyCorrection};
 use std::collections::VecDeque;
 
 #[derive(Serialize, Deserialize)]
@@ -218,6 +218,12 @@ impl Federation {
                         .one("source-version")
                         .map_err(|_| ReviewOpenReason::IncompleteCoverage)?;
                     if !visited.contains(&corrected) {
+                        continue;
+                    }
+                } else if Notice(&notice).is_target_withdrawal() {
+                    let targets = Notice(&notice).target_endpoints();
+                    ensure!(!targets.is_empty(), ReviewOpenReason::IncompleteCoverage);
+                    if targets.is_disjoint(&visited) {
                         continue;
                     }
                 }
