@@ -122,7 +122,7 @@ struct LoadedModel {
 
 // A persistent Windows SQLite handle prevents replacing the archive between lines.
 #[derive(Default)]
-struct SessionReader {
+struct ExactSessionReader {
     #[cfg(unix)]
     cached: std::cell::RefCell<Option<CachedReader>>,
 }
@@ -134,7 +134,7 @@ struct CachedReader {
     version: Option<i64>,
 }
 
-impl SessionReader {
+impl ExactSessionReader {
     #[cfg(unix)]
     fn read<T>(&self, path: &Path, run: impl FnOnce(&Archive) -> Result<T>) -> Result<T> {
         use std::os::unix::fs::MetadataExt;
@@ -201,16 +201,23 @@ impl SessionReader {
 #[derive(Clone, Copy)]
 enum SearchArchive<'a> {
     Connected(&'a Archive),
-    Path(&'a Path, Option<&'a SessionReader>),
+    Path(&'a Path, Option<&'a ExactSessionReader>),
 }
 
 impl SearchArchive<'_> {
     fn read<T>(self, run: impl FnOnce(&Archive) -> Result<T>) -> Result<T> {
         match self {
             Self::Connected(archive) => run(archive),
-            Self::Path(path, Some(reader)) => reader.read(path, run),
-            Self::Path(path, None) => run(&Archive::open_for_read(path)?),
+            Self::Path(path, _) => run(&Archive::open_for_read(path)?),
         }
+    }
+
+    fn find_id(self, head: Option<Id>, id: Id, options: SearchOptions<'_>) -> Result<SearchReport> {
+        let find = |archive: &Archive| archive.find_id(head, id, options);
+        if let Self::Path(path, Some(reader)) = self {
+            return reader.read(path, find);
+        }
+        self.read(find)
     }
 
     fn write<T>(self, run: impl FnOnce(&Archive) -> Result<T>) -> Result<T> {
@@ -228,25 +235,18 @@ impl SearchArchive<'_> {
         model: Option<&mut dyn Embedder>,
         preparation: IndexPreparation,
     ) -> Result<SearchReport> {
-        let mut model = model;
-        if matches!(self, Self::Path(..)) && matches!(preparation, IndexPreparation::Lexical) {
-            let prepared = self.read(|archive| {
-                archive
-                    .prepared_search_head(head)?
-                    .map(|head| {
-                        archive.find_selected(
-                            Some(head),
-                            input,
-                            options,
-                            model.take(),
-                            IndexPreparation::Existing,
-                        )
-                    })
-                    .transpose()
-            })?;
-            if let Some(report) = prepared {
-                return Ok(report);
-            }
+        if let Self::Path(path, _) = self
+            && matches!(preparation, IndexPreparation::Lexical)
+            && let archive = Archive::open_for_read(path)?
+            && let Some(head) = archive.prepared_search_head(head)?
+        {
+            return archive.find_selected(
+                Some(head),
+                input,
+                options,
+                model,
+                IndexPreparation::Existing,
+            );
         }
         let run =
             |archive: &Archive| archive.find_selected(head, input, options, model, preparation);
@@ -389,7 +389,7 @@ impl LocalSearch {
                 !args.prepare,
                 "exact ID lookups cannot prepare the index; use prepare-search"
             );
-            return archive.read(|db| db.find_id(args.head, id, options));
+            return archive.find_id(args.head, id, options);
         }
         let model = if mode == SearchMode::Lexical {
             None
@@ -425,7 +425,7 @@ impl LocalSearch {
         output: impl Write,
     ) -> Result<()> {
         self.serve_using(
-            SearchArchive::Path(path, Some(&SessionReader::default())),
+            SearchArchive::Path(path, Some(&ExactSessionReader::default())),
             input,
             output,
         )
