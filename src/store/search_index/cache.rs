@@ -347,7 +347,8 @@ fn publish(db: &Connection, head: &str, id: Id, record: &Record) -> Result<()> {
         // Other snapshots must recheck this object's permissions in their own view.
         db.execute(
             "INSERT INTO rep_search_waiting(source,head,object,ready)
-             SELECT ?1,v.head,?1,1 FROM rep_search_visible v WHERE v.object=?1 AND v.section=0
+             SELECT ?1,v.head,?1,1 FROM rep_search_visible v
+             WHERE v.entry=(SELECT id FROM rep_search_entries WHERE object=?1 AND section=0)
              ON CONFLICT(source,head,object) DO UPDATE SET ready=1",
             [&key],
         )?;
