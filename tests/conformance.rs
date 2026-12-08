@@ -3175,3 +3175,71 @@ fn raw_comparisons_respect_claim_operands_and_instrument_identity() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn single_rule_hulls_preserve_only_the_registered_score_at_the_recipient() -> Result<()> {
+    for (field, rule, value) in [
+        ("threshold", "above", json!(2)),
+        ("band", "within", json!([3, 4])),
+    ] {
+        let archive = Archive::memory()?;
+        let policy = fixture::policy(&archive)?;
+        let score = format!("score-{rule}");
+        let mut context = json!({"unit":"um","mode":"radial","event":7,field:value});
+        context["hull"] = json!([3, 4]);
+        let hull = put(
+            &archive,
+            Kind::Projection,
+            "instrument",
+            "run",
+            context.clone(),
+            vec![],
+        )?;
+        fixture::sign(&archive, hull, "run", "projection", 3)?;
+        context.as_object_mut().unwrap().remove("hull");
+        context["predicate"] = json!(score);
+        let claim = put(&archive, Kind::Claim, "instrument", "run", context, vec![])?;
+        let arg = put(
+            &archive,
+            Kind::Argument,
+            "instrument",
+            "run",
+            json!({"method":"certified-hull"}),
+            vec![link("claim", claim), link("projection", hull)],
+        )?;
+        let head = archive.snapshot_id("source", Default::default())?;
+        let query = serde_json::from_value(
+            json!({"target":claim,"arguments":[arg],"policy":policy,"budget":1000}),
+        )?;
+        let (receipt, _) = archive.assess_and_deposit(head, &query)?;
+        let issued = archive.snapshot("assessed", [head].into())?;
+        let disclosure = archive.project_hull(&issued, receipt, &fixture::fixture_key(3))?;
+        let custody = archive.snapshot("mapped", [issued.id()?].into())?;
+        let mapping = archive.resolve(&custody, disclosure.private_mapping, "custody")?;
+        let mapping = Document::decode(&naome_protocol::wire::Record::decode(&mapping)?)?;
+        assert_eq!(mapping.fields["preserves"], json!([score]));
+        let mut recipient = Archive::memory()?;
+        let received = recipient.import_trusted_bundle(&disclosure.packet)?;
+        let view = recipient.head(received)?;
+        let [scoring, physical] = disclosure.queries.as_slice() else {
+            panic!("expected two queries")
+        };
+        for (q, predicate) in [(scoring, score.as_str()), (physical, rule)] {
+            let claim = recipient.read(&view, q.target, "read")?;
+            assert_eq!(
+                claim.fields,
+                serde_json::from_value(json!({
+                    "predicate":predicate,"unit":"um","event":7,"mode":"radial",field:value
+                }))?
+            );
+            let (id, result) = recipient.assess_and_deposit(received, q)?;
+            assert!(result.horizon_complete && recipient.replay_local_assessment(id)?.matches);
+            assert_eq!(json!(result.branches[0])["score"], "pass");
+            assert_eq!(
+                result.result,
+                (predicate == rule).then_some(Standing::Unresolved)
+            );
+        }
+    }
+    Ok(())
+}

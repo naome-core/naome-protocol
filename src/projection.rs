@@ -60,8 +60,19 @@ impl Archive {
             _ => anyhow::bail!("projection requires a measurement hull"),
         };
         let c = self.read(&horizon, original.target, "read")?;
-        let threshold: i64 = c.field("threshold")?;
-        let band: [i64; 2] = c.field("band")?;
+        let mut context = json!({"unit": "um", "mode": mode, "event": event});
+        let mut rules = Vec::new();
+        if c.fields.contains_key("threshold") {
+            context["threshold"] = json!(c.field::<i64>("threshold")?);
+            rules.push("above");
+        }
+        if c.fields.contains_key("band") {
+            let band: [i64; 2] = c.field("band")?;
+            ensure!(band[0] <= band[1], "reversed forecast band");
+            context["band"] = json!(band);
+            rules.push("within");
+        }
+        let scores: Vec<_> = rules.iter().map(|rule| format!("score-{rule}")).collect();
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
         let disclosure_access = archive.blob(&grant, public)?.id;
@@ -71,19 +82,11 @@ impl Archive {
                 disclosure_access,
             )
         };
-        let projection = doc(
-            Kind::Projection,
-            json!({
-                "hull": hull,
-                "unit": "um",
-                "threshold": threshold,
-                "band": band,
-                "mode": mode,
-                "event": event,
-                "omissions": ["readings", "guarantees", "calibration", "physical verdicts"],
-            }),
-            vec![],
-        )?;
+        let mut disclosure = context.clone();
+        disclosure["hull"] = json!(hull);
+        disclosure["omissions"] =
+            json!(["readings", "guarantees", "calibration", "physical verdicts"]);
+        let projection = doc(Kind::Projection, disclosure, vec![])?;
         archive.document(
             &attest(projection, &c.scope, "projection", RESEARCH_POLICY, key)?,
             disclosure_access,
@@ -103,19 +106,10 @@ impl Archive {
             disclosure_access,
         )?;
         let mut queries = vec![];
-        for predicate in ["score-above", "score-within", "above", "within"] {
-            let target = doc(
-                Kind::Claim,
-                json!({
-                    "predicate": predicate,
-                    "unit": "um",
-                    "threshold": threshold,
-                    "band": band,
-                    "mode": mode,
-                    "event": event,
-                }),
-                vec![],
-            )?;
+        for predicate in scores.iter().map(String::as_str).chain(rules) {
+            let mut fields = context.clone();
+            fields["predicate"] = json!(predicate);
+            let target = doc(Kind::Claim, fields, vec![])?;
             let arg = doc(
                 Kind::Argument,
                 json!({"method":"certified-hull"}),
@@ -145,7 +139,7 @@ impl Archive {
                 &c.scope,
                 json!({
                     "method": "certified-hull",
-                    "preserves": ["score-above","score-within"],
+                    "preserves": scores,
                     "omits": ["joint bounds","physical standing"],
                     "profile": Id::blob(PROFILE).to_string(),
                 }),
