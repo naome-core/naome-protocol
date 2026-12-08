@@ -67,23 +67,23 @@ pub struct Review {
 }
 
 // The index includes evidence edges for candidate lookup. Only declared endpoints
-// route a known correction; a calibrated use also relies on the correction's report.
+// route a known correction; a calibrated use also relies on the correction and its signing evidence.
 struct NoticeRoute {
     endpoints: Option<BTreeSet<Id>>,
-    calibration_report: Option<(Id, Id)>,
+    calibration: Option<(Id, String)>,
 }
 
 impl NoticeRoute {
     fn from_document(doc: &Document) -> Result<Self> {
         let notice = Notice(doc);
-        let mut calibration_report = None;
+        let mut calibration = None;
         let endpoints = if DependencyCorrection::is_correction(doc) {
             Some([doc.one("source-version")?].into())
         } else if doc.roles("calibration").next().is_some() {
-            let calibration = doc.one("calibration")?;
-            calibration_report = doc.one("evidence").ok().map(|report| (calibration, report));
+            let source = doc.one("calibration")?;
+            calibration = Some((source, doc.scope.clone()));
             let mut endpoints = notice.target_endpoints();
-            endpoints.insert(calibration);
+            endpoints.insert(source);
             Some(endpoints)
         } else if matches!(notice.action(), Some("withdraw" | "replace" | "challenge")) {
             let endpoints = notice.target_endpoints();
@@ -94,12 +94,45 @@ impl NoticeRoute {
         };
         Ok(Self {
             endpoints,
-            calibration_report,
+            calibration,
         })
     }
 }
 
 impl Archive {
+    fn calibration_attestations(
+        &self,
+        h: &Head,
+        tree: &mut Tree<'_>,
+        correction: Id,
+        scope: &str,
+        remaining: &mut usize,
+    ) -> Result<Vec<Id>> {
+        ensure!(*remaining > 0, ReviewOpenReason::BudgetExhausted);
+        *remaining -= 1;
+        let mut candidates = Vec::new();
+        tree.prefix(
+            h.tree,
+            &format!("r/{correction}/"),
+            *remaining + 1,
+            &mut candidates,
+        )?;
+        ensure!(
+            candidates.len() <= *remaining,
+            ReviewOpenReason::BudgetExhausted
+        );
+        *remaining -= candidates.len();
+        let mut signatures = Vec::new();
+        for candidate in candidates.into_iter().filter(|id| id.is_record()) {
+            let (bytes, _) = self.read_member(tree, h, candidate, "read")?;
+            let doc = Document::decode(&crate::wire::Record::decode(&bytes)?)?;
+            if crate::evaluation::correction::attests_calibration(&doc, correction, scope) {
+                signatures.push(candidate);
+            }
+        }
+        Ok(signatures)
+    }
+
     pub(super) fn check_withdrawals(
         &self,
         h: &Head,
@@ -195,6 +228,7 @@ impl Federation {
             let mut pending = VecDeque::from([target]);
             let mut visited = BTreeSet::from([target]);
             let mut routes = BTreeMap::new();
+            let mut checked_signers = BTreeSet::new();
             for id in unresolved {
                 let mut found = false;
                 for (_, h, tree) in &mut inventories {
@@ -208,6 +242,7 @@ impl Federation {
                 ensure!(found, ReviewOpenReason::UnresolvedDependency);
             }
             while let Some(parent) = pending.pop_front() {
+                let mut corrections_to_check = Vec::new();
                 for (store, h, tree) in &mut inventories {
                     ensure!(remaining > 0, ReviewOpenReason::BudgetExhausted);
                     remaining -= 1;
@@ -236,11 +271,14 @@ impl Federation {
                             {
                                 notices.insert(id);
                             }
-                            if let Some((calibration, report)) = route.calibration_report
-                                && parent == calibration
-                                && visited.insert(report)
+                            if let Some((source, scope)) = &route.calibration
+                                && parent == *source
+                                && checked_signers.insert(id)
                             {
-                                pending.push_back(report);
+                                if visited.insert(id) {
+                                    pending.push_back(id);
+                                }
+                                corrections_to_check.push((id, scope.clone()));
                             }
                         }
                     }
@@ -259,6 +297,17 @@ impl Federation {
                                 dependents.insert(id);
                             }
                             pending.push_back(id);
+                        }
+                    }
+                }
+                for (id, scope) in corrections_to_check {
+                    for (store, h, tree) in &mut inventories {
+                        for signature in
+                            store.calibration_attestations(h, tree, id, &scope, &mut remaining)?
+                        {
+                            if visited.insert(signature) {
+                                pending.push_back(signature);
+                            }
                         }
                     }
                 }

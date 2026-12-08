@@ -106,6 +106,50 @@ fn withdrawing_the_only_correction_report_leaves_the_claim_unresolved() -> Resul
 }
 
 #[test]
+fn correction_warrants_follow_the_surviving_attestation_and_route_each_withdrawal() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = threshold_query(&archive, &case)?;
+    let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
+    let mut signatures = [
+        fixture::sign(&archive, correction, SCOPE, "calibration", 1)?,
+        fixture::sign(&archive, correction, SCOPE, "calibration", 2)?,
+    ];
+    signatures.sort();
+    let corrected = archive.snapshot("two attested signatures", [case.s0].into())?;
+    let first = withdraw(&archive, signatures[0])?;
+    let after_one = archive.snapshot("one attestation withdrawn", [corrected.id()?].into())?;
+    let receipt = assess(&archive, &after_one, &query)?;
+    assert_eq!(receipt.result, Some(Standing::Refuted));
+    assert!(receipt.horizon_complete && receipt.obligations().is_empty());
+    assert!(receipt.dependencies.contains(&signatures[1]));
+    assert!(!receipt.dependencies.contains(&signatures[0]));
+    let second = withdraw(&archive, signatures[1])?;
+    let after_both = archive.snapshot("both attestations withdrawn", [after_one.id()?].into())?;
+    assert_eq!(
+        assess(&archive, &after_both, &query)?.result,
+        Some(Standing::Unresolved)
+    );
+    let correction_withdrawal = withdraw(&archive, correction)?;
+    let head = archive.snapshot_id(
+        "correction and attestations withdrawn",
+        [after_both.id()?].into(),
+    )?;
+    let federation = naome_protocol::store::custody::Federation::new([head].into())?;
+    let review = federation.corrections(&[(&archive, head)], query.arguments[0], 1000)?;
+    assert_eq!(
+        review.notices,
+        [correction, first, second, correction_withdrawal].into()
+    );
+    for withdrawal in [first, second, correction_withdrawal] {
+        let impact = archive.impact_head(head, withdrawal, 1000, Some(query.policy))?;
+        assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+        assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
+    }
+    Ok(())
+}
+
+#[test]
 fn a_rival_correction_survives_withdrawal_of_the_other_labs_report() -> Result<()> {
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;

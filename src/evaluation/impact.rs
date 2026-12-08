@@ -1,4 +1,4 @@
-mod calibration_reports;
+mod calibration_warrants;
 
 use super::{
     EvidenceView, ReadInventory,
@@ -213,7 +213,7 @@ impl Archive {
             }
         }
         if !targets.is_empty() {
-            let reports = calibration_reports::CalibrationReports::new(docs, correction_notice);
+            let warrants = calibration_warrants::CalibrationWarrants::new(docs, correction_notice);
             let linked_targets = if has_calibration {
                 BTreeSet::new()
             } else {
@@ -226,7 +226,7 @@ impl Archive {
                 None,
                 linked_targets,
                 |id| {
-                    reports.users(
+                    warrants.users(
                         id,
                         correction_notice,
                         &evidence,
@@ -256,7 +256,7 @@ fn trace_notice_impact(
     initial: &BTreeSet<Id>,
     calibration: Option<&CalibrationLimits<'_>>,
     linked_uses: BTreeSet<Id>,
-    mut report_users: impl FnMut(Id) -> Result<BTreeSet<Id>>,
+    mut warrant_users: impl FnMut(Id) -> Result<BTreeSet<Id>>,
 ) -> Result<BTreeSet<Id>> {
     let withdrawal = calibration.is_none() && notice.action() == Some("withdraw");
     let argument_excluded = |id: Id, argument: &Document| {
@@ -349,7 +349,7 @@ fn trace_notice_impact(
     while let Some(id) = pending.pop() {
         let propagates = affected.contains(&id);
         if propagates {
-            for argument in report_users(id)? {
+            for argument in warrant_users(id)? {
                 if affected.insert(argument) {
                     pending.push(argument);
                 }

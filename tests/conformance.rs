@@ -371,37 +371,57 @@ fn simultaneous_bounds_respect_declared_plan_and_argument_coordinates() -> Resul
 }
 
 #[test]
-fn stability_evidence_matches_the_measured_event_and_mode() -> Result<()> {
+fn stability_and_error_guarantees_match_the_measured_event_and_mode() -> Result<()> {
     let db = Archive::memory()?;
     let case = fixture::seed(&db)?;
     let source = db.head(case.s0)?;
     let query = &case.queries[2];
     let argument = db.read(&source, query.arguments[0], "read")?;
-    let original = db.read(&source, argument.one("stability")?, "read")?;
-    for (fields, warranted) in [
-        (json!({"stable":true}), true),
-        (json!({"stable":true,"event":1,"mode":"axial"}), true),
-        (json!({"stable":true,"event":1,"mode":"radial"}), false),
-        (json!({"stable":true,"event":2,"mode":"axial"}), false),
-        (json!({"stable":true,"event":"1"}), false),
-        (json!({"stable":true,"mode":null}), false),
-        (json!({"stable":false,"event":1,"mode":"axial"}), false),
+    for (role, fields, warranted) in [
+        ("stability", json!({"stable":true}), true),
+        (
+            "stability",
+            json!({"stable":true,"event":1,"mode":"axial"}),
+            true,
+        ),
+        (
+            "stability",
+            json!({"stable":true,"event":1,"mode":"radial"}),
+            false,
+        ),
+        (
+            "stability",
+            json!({"stable":true,"event":2,"mode":"axial"}),
+            false,
+        ),
+        ("stability", json!({"stable":true,"event":"1"}), false),
+        ("stability", json!({"stable":true,"mode":null}), false),
+        (
+            "stability",
+            json!({"stable":false,"event":1,"mode":"axial"}),
+            false,
+        ),
+        ("guarantee", json!({"event":1,"mode":"axial"}), true),
+        ("guarantee", json!({"event":7}), false),
+        ("guarantee", json!({"mode":"radial"}), false),
     ] {
-        let mut stability = original.clone();
-        stability.fields = serde_json::from_value(fields.clone())?;
-        let record = db.document(&stability, Id::blob(PUBLIC))?;
+        let mut premise = db.read(&source, argument.one(role)?, "read")?;
+        premise.fields.extend(serde_json::from_value::<
+            std::collections::BTreeMap<String, serde_json::Value>,
+        >(fields.clone())?);
+        let record = db.document(&premise, Id::blob(PUBLIC))?;
         let mut measured = argument.clone();
         measured
             .inputs
             .iter_mut()
-            .find(|edge| edge.role == "stability")
+            .find(|edge| edge.role == role)
             .unwrap()
             .target = record;
         let q = Query {
             arguments: db.document(&measured, Id::blob(PUBLIC))?.into(),
             ..query.clone()
         };
-        let head = db.snapshot("stability observation", [case.s0].into())?;
+        let head = db.snapshot("scoped measurement premise", [case.s0].into())?;
         let (id, r) = db.assess_and_deposit(head.id()?, &q)?;
         let issued = db.snapshot("assessed observation", [head.id()?].into())?;
         let mut peer = Archive::memory()?;

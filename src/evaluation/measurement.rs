@@ -236,6 +236,89 @@ impl EvaluationContext<'_, '_> {
         Ok(uses)
     }
 
+    fn correction_warrant_intact(
+        &self,
+        id: Id,
+        signature: Id,
+        report: Id,
+        measurement: MeasurementUse<'_>,
+        out: &mut Receipt,
+        withdrawals: &mut WithdrawalChecks,
+    ) -> Result<bool> {
+        // A correction is discovered at the notice horizon, outside the original argument.
+        // Its warrant includes the laboratory evidence and the attestation actually used.
+        let premises =
+            self.horizon
+                .explain(&[id, signature], "read", self.horizon.member_count(), 48);
+        out.frontier.extend(premises.frontier.keys());
+        if !premises.frontier.is_empty() {
+            out.unknown(
+                "calibration correction",
+                "correction has missing or restricted inputs",
+                &[id, report],
+            );
+            return Ok(false);
+        }
+        let evidence_view = self.evidence_view();
+        let mut report_blocked = false;
+        for entry in &self.input_corrections {
+            let impact = entry
+                .correction
+                .exposure(&evidence_view, &[report], &premises)?;
+            if entry.blocks_use(impact, report, &premises, out) {
+                withdrawals.record_calibration_report_correction(entry.id);
+                report_blocked = true;
+            }
+        }
+        let report_challenged = self.challenged(
+            &self.inventory.documents[&id].scope,
+            &premises.visited,
+            measurement,
+            out,
+            withdrawals,
+        )?;
+        Ok(!report_blocked && !report_challenged)
+    }
+
+    fn calibration_signature(
+        &self,
+        id: Id,
+        notice: &Document,
+        keys: &BTreeSet<PublicKey>,
+        measurement: MeasurementUse<'_>,
+    ) -> Option<Id> {
+        let evidence = self.evidence_view();
+        let mut signatures = evidence.signatures(id, &notice.scope, "calibration", keys);
+        let first = signatures.next()?;
+        let Some(next) = signatures.next() else {
+            return Some(first);
+        };
+        let Ok(report) = notice.one("evidence") else {
+            return Some(first);
+        };
+        // One intact witness suffices. Only the chosen path contributes checks and
+        // open tasks to the receipt. If all fail, retain the first diagnostic path.
+        Some(
+            [first, next]
+                .into_iter()
+                .chain(signatures)
+                .find(|&signature| {
+                    matches!(
+                        self.correction_warrant_intact(
+                            id,
+                            signature,
+                            report,
+                            measurement,
+                            &mut Receipt::default(),
+                            &mut WithdrawalChecks::default()
+                        ),
+                        Ok(true)
+                    )
+                })
+                .unwrap_or(first),
+        )
+    }
+
     fn applicable(
         &self,
         target: Id,
@@ -247,7 +330,6 @@ impl EvaluationContext<'_, '_> {
     ) -> Result<Vec<(Id, i64)>> {
         let measurement = MeasurementUse::measured(mode, event);
         let mut branches = BTreeMap::new();
-        let mut seen = BTreeSet::new();
         let mut correction_applies = false;
         for &id in &self.inventory.notices {
             let n = &self.inventory.documents[&id];
@@ -256,10 +338,18 @@ impl EvaluationContext<'_, '_> {
                 continue;
             }
             let direct = n.roles("calibration").any(|candidate| target == candidate);
-            let mut scope = scope;
             let (sig, source_calibration) = if direct {
                 let notice = Notice(n);
-                let signature = self.signed(id, &n.scope, "calibration");
+                let signature = self
+                    .policy
+                    .field::<BTreeMap<String, BTreeSet<PublicKey>>>("keys")
+                    .and_then(|keys| {
+                        let keys = keys
+                            .get("calibration")
+                            .context("no admitted authority for role")?;
+                        self.calibration_signature(id, n, keys, measurement)
+                            .context("no admissible calibration signature")
+                    });
                 if let Err(error) = &signature
                     && notice.in_scope(scope)
                 {
@@ -296,12 +386,22 @@ impl EvaluationContext<'_, '_> {
                 else {
                     continue;
                 };
-                let Some(sig) = self.calibration_identities.correction_signature(
-                    &self.evidence_view(),
-                    id,
-                    &n.scope,
-                    linked_notice.signature_role(),
-                ) else {
+                let signature = self
+                    .calibration_identities
+                    .correction_keys(&n.scope)
+                    .and_then(|keys| {
+                        if linked_notice.withdrawal {
+                            self.evidence_view().signature(
+                                id,
+                                &n.scope,
+                                linked_notice.signature_role(),
+                                keys,
+                            )
+                        } else {
+                            self.calibration_signature(id, n, keys, measurement)
+                        }
+                    });
+                let Some(sig) = signature else {
                     out.check(
                         "notice authority",
                         Status::Fail,
@@ -318,7 +418,6 @@ impl EvaluationContext<'_, '_> {
                     "admitted direct identity evidence under the recipient policy",
                     &inputs,
                 );
-                scope = &n.scope;
                 let applicability = linked_notice.applicability(measurement);
                 withdrawals.record(id, &[target], &applicability);
                 match applicability {
@@ -360,39 +459,10 @@ impl EvaluationContext<'_, '_> {
                 &[id, sig, report],
             );
             correction_applies = true;
-            // A correction is discovered at the notice horizon, outside the original argument.
-            // Its warrant includes the laboratory evidence and the attestation actually used.
-            let premises =
-                self.horizon
-                    .explain(&[id, sig], "read", self.horizon.member_count(), 48);
-            out.frontier.extend(premises.frontier.keys());
-            if !premises.frontier.is_empty() {
-                out.unknown(
-                    "calibration correction",
-                    "correction has missing or restricted inputs",
-                    &[id, report],
-                );
+            if !self.correction_warrant_intact(id, sig, report, measurement, out, withdrawals)? {
                 continue;
             }
-            let evidence_view = self.evidence_view();
-            let mut report_blocked = false;
-            for entry in &self.input_corrections {
-                let impact = entry
-                    .correction
-                    .exposure(&evidence_view, &[report], &premises)?;
-                if entry.blocks_use(impact, report, &premises, out) {
-                    withdrawals.record_calibration_report_correction(entry.id);
-                    report_blocked = true;
-                }
-            }
-            let report_challenged =
-                self.challenged(scope, &premises.visited, measurement, out, withdrawals)?;
-            if report_blocked || report_challenged {
-                continue;
-            }
-            if seen.insert(id) {
-                branches.insert(id, n.field("bias")?);
-            }
+            branches.insert(id, n.field("bias")?);
         }
         ensure!(
             !correction_applies || !branches.is_empty(),
@@ -449,8 +519,9 @@ impl EvaluationContext<'_, '_> {
         let cal_id = a.one("calibration")?;
         let cal = self.doc(cal_id, Kind::Calibration)?;
         require_micrometres(cal)?;
-        let MeasurementCoordinates { mode, event } =
+        let coordinates =
             MeasurementCoordinates::parse(cal.fields.get("mode"), a.fields.get("event"))?;
+        let MeasurementCoordinates { mode, event } = coordinates;
         let [from, to]: [i64; 2] = cal.field("interval")?;
         ensure!(
             cal.scope == c.scope && from <= event && event <= to,
@@ -463,6 +534,10 @@ impl EvaluationContext<'_, '_> {
                 && g.field::<String>("type")? == "simultaneous-absolute"
                 && g.one("calibration")? == cal_id,
             "missing joint-bound warrant"
+        );
+        ensure!(
+            coordinates.agrees_with(g),
+            "error guarantee outside the measured event or mode"
         );
         let radius: i64 = g.field("radius")?;
         ensure!(radius >= 0, "negative error bound");

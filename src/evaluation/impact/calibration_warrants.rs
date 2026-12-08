@@ -6,12 +6,12 @@ use super::{
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) struct CalibrationReports<'a> {
+pub(super) struct CalibrationWarrants<'a> {
     corrections: BTreeMap<Id, Vec<(Id, &'a Document)>>,
     arguments: BTreeMap<Id, Vec<Id>>,
 }
 
-impl<'a> CalibrationReports<'a> {
+impl<'a> CalibrationWarrants<'a> {
     pub(super) fn new(docs: &'a BTreeMap<Id, Document>, notice: Notice<'_>) -> Self {
         let mut corrections = BTreeMap::<_, Vec<_>>::new();
         let mut arguments = BTreeMap::<_, Vec<_>>::new();
@@ -21,8 +21,8 @@ impl<'a> CalibrationReports<'a> {
                 && !DependencyCorrection::is_correction(doc)
                 && doc.roles("calibration").next().is_some()
             {
-                for report in doc.roles("evidence") {
-                    corrections.entry(report).or_default().push((id, doc));
+                for premise in std::iter::once(id).chain(doc.roles("evidence")) {
+                    corrections.entry(premise).or_default().push((id, doc));
                 }
             } else if doc.kind == Kind::Argument
                 && let Ok(source) = doc.one("calibration")
@@ -38,7 +38,7 @@ impl<'a> CalibrationReports<'a> {
 
     pub(super) fn users(
         &self,
-        report: Id,
+        premise: Id,
         challenge: Notice<'_>,
         evidence: &EvidenceView<'_, '_>,
         identities: &CalibrationIdentities,
@@ -47,7 +47,24 @@ impl<'a> CalibrationReports<'a> {
     ) -> Result<BTreeSet<Id>> {
         let mut users = BTreeSet::new();
         let docs = &evidence.inventory.documents;
-        for &(id, correction) in self.corrections.get(&report).into_iter().flatten() {
+        let signed_correction = docs.get(&premise).and_then(|signature| {
+            let id = signature.one("signed-original").ok()?;
+            let &(_, correction) = self
+                .corrections
+                .get(&id)?
+                .iter()
+                .find(|(notice, _)| *notice == id)?;
+            crate::evaluation::correction::attests_calibration(signature, id, &correction.scope)
+                .then_some((id, correction))
+        });
+        for (id, correction) in self
+            .corrections
+            .get(&premise)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(signed_correction)
+        {
             let (Ok(cal), Ok(limits), Ok(_)) = (
                 correction.one("calibration"),
                 Notice(correction).calibration_limits(),

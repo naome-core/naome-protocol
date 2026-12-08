@@ -249,6 +249,10 @@ impl CalibrationIdentities {
         Ok(foreign_uses)
     }
 
+    pub(super) fn correction_keys(&self, scope: &str) -> Option<&BTreeSet<PublicKey>> {
+        self.foreign_keys.get(scope)
+    }
+
     pub(crate) fn correction_signature(
         &self,
         evidence: &EvidenceView<'_, '_>,
@@ -256,7 +260,7 @@ impl CalibrationIdentities {
         scope: &str,
         role: &str,
     ) -> Option<Id> {
-        let keys = self.foreign_keys.get(scope)?;
+        let keys = self.correction_keys(scope)?;
         evidence.signature(notice, scope, role, keys)
     }
 }
