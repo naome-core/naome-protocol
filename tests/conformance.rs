@@ -539,7 +539,7 @@ fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Resul
 }
 
 #[test]
-fn certified_hulls_require_both_coordinates_on_the_projection_and_claim() -> Result<()> {
+fn certified_hulls_require_matching_coordinates_and_disclosed_rules() -> Result<()> {
     let archive = Archive::memory()?;
     let make = |kind, fields, edges| put(&archive, kind, "gauge", "run", fields, edges);
     let policy = fixture::policy(&archive)?;
@@ -574,6 +574,11 @@ fn certified_hulls_require_both_coordinates_on_the_projection_and_claim() -> Res
             coordinates.clone(),
             json!({"event":1,"mode":1}),
             "measurement mode",
+        ),
+        (
+            coordinates.clone(),
+            json!({"event":1,"mode":"axial","band":[0,1]}),
+            "scoring rule mismatch",
         ),
     ] {
         let hull = make(

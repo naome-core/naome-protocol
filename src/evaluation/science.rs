@@ -291,11 +291,12 @@ pub(super) fn evaluate<'a>(
                 let count = c.field::<u64>("count")?;
                 let known = units.len() as u64;
                 let possible = known..=known + unidentified.len() as u64;
-                if unidentified.is_empty() && count == known {
-                    Standing::Supported
-                } else if !possible.contains(&count) && c.roles("response").next().is_some() {
+                if !possible.contains(&count) && c.roles("response").next().is_some() {
                     // Claim bindings establish that these forms are the entire sample in question.
                     Standing::Refuted
+                } else if unidentified.is_empty() {
+                    ensure!(count == known, "claimed sample count disagrees");
+                    Standing::Supported
                 } else {
                     Standing::Unresolved
                 }
