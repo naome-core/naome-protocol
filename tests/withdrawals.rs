@@ -89,6 +89,13 @@ fn withdrawing_the_only_correction_report_leaves_the_claim_unresolved() -> Resul
     assert_eq!(receipt.result, Some(Standing::Unresolved));
     assert!(receipt.horizon_complete && receipt.frontier.is_empty());
     assert_eq!(receipt.applicable_notices, [correction, withdrawal].into());
+    let impact = archive.impact_head(current.id()?, withdrawal, 1000, Some(query.policy))?;
+    assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+    assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
+    let head = current.id()?;
+    let federation = naome_protocol::store::custody::Federation::new([head].into())?;
+    let review = federation.corrections(&[(&archive, head)], query.arguments[0], 1000)?;
+    assert_eq!(review.notices, receipt.applicable_notices);
     assert!(receipt.branches.is_empty());
     assert!(!receipt.obligations().is_empty());
     assert_eq!(
@@ -227,6 +234,91 @@ fn malformed_calibration_notices_require_matching_scope_and_admitted_authority()
             expected == Standing::Unresolved
         );
     }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_calibration_cannot_decide_a_measurement() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = &case.queries[2];
+    let other = put(
+        &archive,
+        Kind::Calibration,
+        "another certificate",
+        SCOPE,
+        json!({}),
+        vec![],
+    )?;
+    let report = put(
+        &archive,
+        Kind::Occurrence,
+        SUBJECT,
+        SCOPE,
+        json!({"unit":"um","bias":80}),
+        vec![],
+    )?;
+    let notice = put(
+        &archive,
+        Kind::Notice,
+        SUBJECT,
+        SCOPE,
+        json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1]}),
+        vec![
+            link("calibration", case.calibration),
+            link("calibration", other),
+            link("evidence", report),
+        ],
+    )?;
+    let unsigned = archive.snapshot("unsigned notice", [case.s0].into())?;
+    assert_eq!(
+        assess(&archive, &unsigned, query)?.result,
+        Some(Standing::Supported)
+    );
+    fixture::sign(&archive, notice, SCOPE, "calibration", 1)?;
+    let head = archive.snapshot("ambiguous notice", [unsigned.id()?].into())?;
+    let assessment = assess(&archive, &head, query)?;
+    assert_eq!(assessment.result, Some(Standing::Unresolved));
+    assert!(!assessment.applicable_notices.contains(&notice));
+    let impact = archive.impact(&head, notice, 1000)?;
+    assert_eq!(impact.frontier, [notice].into());
+    assert!(impact.by_kind.is_empty());
+    Ok(())
+}
+
+#[test]
+fn shared_guarantees_do_not_extend_a_calibration_correction_to_a_later_event() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let source = archive.head(case.s0)?;
+    let first = &case.queries[2];
+    let mut later = first.clone();
+    let mut argument = archive.read(&source, first.arguments[0], "read")?;
+    argument.fields.insert("event".into(), json!(7));
+    for edge in argument.inputs.iter_mut().filter(|e| e.role == "reading") {
+        let mut reading = archive.read(&source, edge.target, "read")?;
+        reading.fields.insert("event".into(), json!(7));
+        edge.target = archive.document(&reading, Id::blob(PUBLIC))?;
+    }
+    later.arguments = archive.document(&argument, Id::blob(PUBLIC))?.into();
+    let before = archive.snapshot("later measurement", [case.s0].into())?;
+    let receipt = assess(&archive, &before, &later)?;
+    let receipt_id = deposit_receipt(&archive, &before, &later, &receipt)?;
+    let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
+    let head = archive.snapshot("corrected first event", [before.id()?].into())?;
+    assert_eq!(
+        assess(&archive, &head, first)?.result,
+        Some(Standing::Refuted)
+    );
+    assert_eq!(
+        assess(&archive, &head, &later)?.result,
+        Some(Standing::Supported)
+    );
+    let impact = archive.impact_head(head.id()?, correction, 1000, Some(first.policy))?;
+    assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+    assert!(impact.by_kind["argument"].contains(&first.arguments[0]));
+    assert!(!impact.by_kind["argument"].contains(&later.arguments[0]));
+    assert!(!impact.by_kind["assessment"].contains(&receipt_id));
     Ok(())
 }
 
@@ -592,6 +684,15 @@ fn correction_evidence_withdrawals_use_the_measurement_context() -> Result<()> {
     assert_eq!(retained.result, Some(Standing::Refuted));
     assert_eq!(retained.applicable_notices, [correction].into());
     assert!(retained.visible_notices.contains(&outside));
+
+    let impact = archive.impact(&radial, outside, 1000)?;
+    assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+    assert!(
+        !impact
+            .by_kind
+            .values()
+            .any(|ids| ids.contains(&query.arguments[0]))
+    );
 
     let inside = withdraw_report(json!({"interval":[1,1]}))?;
     let final_head = archive.snapshot("one event withdrawn", [radial.id()?].into())?;

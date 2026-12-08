@@ -33,6 +33,24 @@ impl<'a> MeasurementUse<'a> {
         }
     }
 
+    pub(crate) fn calibration_use(
+        document: &'a Document,
+        calibration: Option<&'a Document>,
+    ) -> Self {
+        let mut coordinates = Self::from_reading(document);
+        // The simultaneous-bounds warrant takes its mode from the certificate.
+        if document.kind == Kind::Argument
+            && document
+                .fields
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                == Some("simultaneous-bounds")
+        {
+            coordinates.mode = calibration.and_then(|doc| doc.fields.get("mode")?.as_str());
+        }
+        coordinates
+    }
+
     pub(crate) fn for_argument(
         argument: &Document,
         lookup: impl FnOnce(Id) -> Option<&'a Document>,
@@ -184,13 +202,11 @@ impl<'a> Notice<'a> {
         if !self.in_scope(scope) {
             return Ok(false);
         }
-        let interval = self.0.field::<[i64; 2]>("interval")?;
-        let mode = self.0.field::<String>("mode")?;
-        ensure!(
-            !mode.is_empty() && interval[0] <= interval[1],
-            "invalid calibration correction scope"
-        );
-        Ok(!measurement.outside_mode(&mode) && !measurement.outside_interval(interval))
+        let applies = !self.calibration_limits()?.excludes_measurement(measurement);
+        if applies {
+            self.0.one("calibration")?;
+        }
+        Ok(applies)
     }
 
     pub(crate) fn calibration_evidence<'b, 'm>(
@@ -241,10 +257,16 @@ impl<'a> Notice<'a> {
     }
 
     pub(crate) fn calibration_limits(self) -> Result<CalibrationLimits<'a>> {
+        let interval: [i64; 2] = self.0.field("interval")?;
+        let mode: String = self.0.field("mode")?;
+        ensure!(
+            !mode.is_empty() && interval[0] <= interval[1],
+            "invalid calibration correction scope"
+        );
         Ok(CalibrationLimits {
             notice: self,
-            mode: self.0.field("mode")?,
-            interval: self.0.field("interval")?,
+            mode,
+            interval,
         })
     }
 }
@@ -296,15 +318,7 @@ impl<'a> LinkedCalibrationNotice<'a> {
             self.notice.withdrawal(scope, measurement)
         } else {
             match self.notice.calibration_limits() {
-                Ok(limits) if limits.mode.is_empty() || limits.interval[0] > limits.interval[1] => {
-                    Unknown(anyhow!("invalid linked calibration correction scope"))
-                }
-                Ok(limits)
-                    if measurement.outside_mode(&limits.mode)
-                        || measurement.outside_interval(limits.interval) =>
-                {
-                    Excluded
-                }
+                Ok(limits) if limits.excludes_measurement(measurement) => Excluded,
                 Ok(_) => Applies,
                 Err(error) => Unknown(error),
             }
@@ -345,15 +359,17 @@ pub(crate) struct CalibrationLimits<'a> {
 }
 
 impl CalibrationLimits<'_> {
-    pub(crate) fn excludes(&self, document: &Document) -> bool {
-        let measurement = MeasurementUse::from_reading(document);
+    pub(crate) fn excludes_measurement(&self, measurement: MeasurementUse<'_>) -> bool {
+        measurement.outside_mode(&self.mode) || measurement.outside_interval(self.interval)
+    }
+
+    pub(crate) fn excludes(&self, document: &Document, calibration: Option<&Document>) -> bool {
         !self.notice.in_scope(&document.scope)
-            || measurement.outside_mode(&self.mode)
+            || self.excludes_measurement(MeasurementUse::calibration_use(document, calibration))
             || document
                 .fields
                 .get("mode")
                 .is_some_and(|value| !value.is_string())
-            || measurement.outside_interval(self.interval)
     }
 }
 

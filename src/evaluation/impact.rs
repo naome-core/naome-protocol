@@ -1,3 +1,5 @@
+mod calibration_reports;
+
 use super::{
     EvidenceView, ReadInventory,
     calibration_identity::CalibrationIdentities,
@@ -132,22 +134,20 @@ impl Archive {
         let input_correction = DependencyCorrection::is_correction(&n)
             .then(|| DependencyCorrection::parse(&n, horizon))
             .transpose()?;
-        let calibration = if input_correction.is_none() && n.roles("calibration").next().is_some() {
-            Some((
-                n.one("calibration")?,
-                correction_notice.calibration_limits()?,
-            ))
-        } else {
-            None
-        };
+        let has_calibration = input_correction.is_none() && n.roles("calibration").next().is_some();
         let targets = correction_notice.target_endpoints();
         ensure!(
-            input_correction.is_some() || calibration.is_some() || !targets.is_empty(),
+            input_correction.is_some() || has_calibration || !targets.is_empty(),
             "missing notice target"
         );
         let (inventory, mut frontier, unscanned) = ReadInventory::bounded(horizon, budget)?;
         let docs = &inventory.documents;
-        let mut foreign_uses = BTreeSet::new();
+        let evidence = EvidenceView {
+            store: self,
+            horizon,
+            inventory: &inventory,
+        };
+        let mut identities = CalibrationIdentities::default();
         let mut correction_authority = None;
         if let Some(policy_id) = policy
             && unscanned.is_none()
@@ -167,20 +167,7 @@ impl Archive {
                     inventory.attestations(notice),
                 );
             } else {
-                let evidence = EvidenceView {
-                    store: self,
-                    horizon,
-                    inventory: &inventory,
-                };
-                let identities = CalibrationIdentities::admit(&evidence, &policy, budget)?;
-                foreign_uses = identities.affected_uses(
-                    &evidence,
-                    notice,
-                    &n,
-                    docs.keys().copied(),
-                    budget,
-                    &mut frontier,
-                )?;
+                identities = CalibrationIdentities::admit(&evidence, &policy, budget)?;
             }
         }
         if let Some(correction) = input_correction {
@@ -197,25 +184,58 @@ impl Archive {
         }
         // A mixed notice has two independent routes. Limits on a calibration use
         // do not narrow an explicit challenge, and a target cannot widen the calibration.
-        let mut affected = if let Some((source, limits)) = calibration {
-            trace_notice_impact(
-                docs,
-                correction_notice,
-                &[source].into(),
-                Some(&limits),
-                std::mem::take(&mut foreign_uses),
+        let mut affected = BTreeSet::new();
+        let linked_uses = |frontier: &mut BTreeSet<Id>| {
+            identities.affected_uses(
+                &evidence,
+                notice,
+                &n,
+                docs.keys().copied(),
+                budget,
+                frontier,
             )
-        } else {
-            BTreeSet::new()
         };
+        if has_calibration {
+            match (n.one("calibration"), correction_notice.calibration_limits()) {
+                (Ok(source), Ok(limits)) => {
+                    affected = trace_notice_impact(
+                        docs,
+                        correction_notice,
+                        &[source].into(),
+                        Some(&limits),
+                        linked_uses(&mut frontier)?,
+                        |_| Ok(BTreeSet::new()),
+                    )?;
+                }
+                _ => {
+                    frontier.insert(notice);
+                }
+            }
+        }
         if !targets.is_empty() {
+            let reports = calibration_reports::CalibrationReports::new(docs, correction_notice);
+            let linked_targets = if has_calibration {
+                BTreeSet::new()
+            } else {
+                linked_uses(&mut frontier)?
+            };
             affected.extend(trace_notice_impact(
                 docs,
                 correction_notice,
                 &targets,
                 None,
-                foreign_uses,
-            ));
+                linked_targets,
+                |id| {
+                    reports.users(
+                        id,
+                        correction_notice,
+                        &evidence,
+                        &identities,
+                        budget,
+                        &mut frontier,
+                    )
+                },
+            )?);
         }
         Ok(Impact {
             snapshot: horizon.id()?,
@@ -236,11 +256,19 @@ fn trace_notice_impact(
     initial: &BTreeSet<Id>,
     calibration: Option<&CalibrationLimits<'_>>,
     linked_uses: BTreeSet<Id>,
-) -> BTreeSet<Id> {
+    mut report_users: impl FnMut(Id) -> Result<BTreeSet<Id>>,
+) -> Result<BTreeSet<Id>> {
     let withdrawal = calibration.is_none() && notice.action() == Some("withdraw");
     let argument_excluded = |id: Id, argument: &Document| {
-        !linked_uses.contains(&id)
-            && argument.kind == Kind::Argument
+        if linked_uses.contains(&id) || argument.kind != Kind::Argument {
+            return false;
+        }
+        if let Some(limits) = calibration {
+            return argument
+                .roles("calibration")
+                .any(|cal| initial.contains(&cal) && limits.excludes(argument, docs.get(&cal)));
+        }
+        withdrawal
             && MeasurementUse::for_argument(argument, |id| docs.get(&id)).is_some_and(
                 |measurement| notice.excludes_current_withdrawal(&argument.scope, measurement),
             )
@@ -260,9 +288,13 @@ fn trace_notice_impact(
         {
             continue;
         }
-        if withdrawal {
+        if withdrawal || calibration.is_some() {
             let excluded = match d.kind {
                 Kind::Argument => argument_excluded(id, d),
+                Kind::Occurrence if calibration.is_some() => {
+                    d.roles("calibration").any(|id| initial.contains(&id))
+                        && calibration.is_some_and(|limits| limits.excludes(d, None))
+                }
                 Kind::Occurrence if d.fields.contains_key("gauge") => {
                     notice.excludes_current_withdrawal(&d.scope, MeasurementUse::from_reading(d))
                 }
@@ -303,7 +335,7 @@ fn trace_notice_impact(
                 continue;
             }
             if initial.contains(&edge.target)
-                && calibration.is_some_and(|limits| limits.excludes(d))
+                && calibration.is_some_and(|limits| limits.excludes(d, docs.get(&edge.target)))
             {
                 continue;
             }
@@ -316,6 +348,13 @@ fn trace_notice_impact(
     let mut pending: Vec<_> = affected.iter().copied().collect();
     while let Some(id) = pending.pop() {
         let propagates = affected.contains(&id);
+        if propagates {
+            for argument in report_users(id)? {
+                if affected.insert(argument) {
+                    pending.push(argument);
+                }
+            }
+        }
         if let Some(children) = dependents.get(&id) {
             for &child in children {
                 // An unaffected use can still carry premises into another
@@ -325,7 +364,7 @@ fn trace_notice_impact(
                 {
                     affected.insert(child)
                 } else {
-                    !affected.contains(&child) && reached_without_impact.insert(child)
+                    withdrawal && !affected.contains(&child) && reached_without_impact.insert(child)
                 };
                 if newly_reached {
                     pending.push(child);
@@ -335,7 +374,7 @@ fn trace_notice_impact(
     }
     affected.retain(|id| !initial.contains(id));
     affected.extend(direct);
-    affected
+    Ok(affected)
 }
 
 fn input_report(

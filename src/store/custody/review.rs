@@ -66,6 +66,39 @@ pub struct Review {
     pub io: PageIo,
 }
 
+// The index includes evidence edges for candidate lookup. Only declared endpoints
+// route a known correction; a calibrated use also relies on the correction's report.
+struct NoticeRoute {
+    endpoints: Option<BTreeSet<Id>>,
+    calibration_report: Option<(Id, Id)>,
+}
+
+impl NoticeRoute {
+    fn from_document(doc: &Document) -> Result<Self> {
+        let notice = Notice(doc);
+        let mut calibration_report = None;
+        let endpoints = if DependencyCorrection::is_correction(doc) {
+            Some([doc.one("source-version")?].into())
+        } else if doc.roles("calibration").next().is_some() {
+            let calibration = doc.one("calibration")?;
+            calibration_report = doc.one("evidence").ok().map(|report| (calibration, report));
+            let mut endpoints = notice.target_endpoints();
+            endpoints.insert(calibration);
+            Some(endpoints)
+        } else if matches!(notice.action(), Some("withdraw" | "replace" | "challenge")) {
+            let endpoints = notice.target_endpoints();
+            ensure!(!endpoints.is_empty(), "missing notice target");
+            Some(endpoints)
+        } else {
+            None
+        };
+        Ok(Self {
+            endpoints,
+            calibration_report,
+        })
+    }
+}
+
 impl Archive {
     pub(super) fn check_withdrawals(
         &self,
@@ -161,7 +194,7 @@ impl Federation {
             ensure!(present, ReviewOpenReason::TargetOutsideView);
             let mut pending = VecDeque::from([target]);
             let mut visited = BTreeSet::from([target]);
-            let mut candidates = BTreeMap::new();
+            let mut routes = BTreeMap::new();
             for id in unresolved {
                 let mut found = false;
                 for (_, h, tree) in &mut inventories {
@@ -175,7 +208,7 @@ impl Federation {
                 ensure!(found, ReviewOpenReason::UnresolvedDependency);
             }
             while let Some(parent) = pending.pop_front() {
-                for (source, (_, h, tree)) in inventories.iter_mut().enumerate() {
+                for (store, h, tree) in &mut inventories {
                     ensure!(remaining > 0, ReviewOpenReason::BudgetExhausted);
                     remaining -= 1;
                     let mut ids = Vec::new();
@@ -184,7 +217,31 @@ impl Federation {
                         ensure!(ids.len() <= remaining, ReviewOpenReason::BudgetExhausted);
                         remaining -= ids.len();
                         for id in ids.drain(..) {
-                            candidates.entry(id).or_insert(source);
+                            let route = match routes.entry(id) {
+                                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::btree_map::Entry::Vacant(e) => {
+                                    let (bytes, _) = store.read_member(tree, h, id, "read")?;
+                                    let doc =
+                                        Document::decode(&crate::wire::Record::decode(&bytes)?)?;
+                                    e.insert(
+                                        NoticeRoute::from_document(&doc)
+                                            .map_err(|_| ReviewOpenReason::IncompleteCoverage)?,
+                                    )
+                                }
+                            };
+                            if route
+                                .endpoints
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(&parent))
+                            {
+                                notices.insert(id);
+                            }
+                            if let Some((calibration, report)) = route.calibration_report
+                                && parent == calibration
+                                && visited.insert(report)
+                            {
+                                pending.push_back(report);
+                            }
                         }
                     }
                     let direction = if corrections { "f" } else { "r" };
@@ -207,43 +264,6 @@ impl Federation {
                 }
             }
 
-            // The committed index includes every notice edge, including evidence.
-            // Check each candidate once against the complete set of reached premises.
-            for (id, source) in candidates {
-                let (store, h, tree) = &mut inventories[source];
-                let (bytes, _) = store.read_member(tree, h, id, "read")?;
-                let notice = Document::decode(&crate::wire::Record::decode(&bytes)?)?;
-                if DependencyCorrection::is_correction(&notice) {
-                    let corrected = notice
-                        .one("source-version")
-                        .map_err(|_| ReviewOpenReason::IncompleteCoverage)?;
-                    if !visited.contains(&corrected) {
-                        continue;
-                    }
-                } else if notice.roles("calibration").next().is_some() {
-                    let calibration = notice
-                        .one("calibration")
-                        .map_err(|_| ReviewOpenReason::IncompleteCoverage)?;
-                    // A calibration notice can also explicitly challenge another target.
-                    if !visited.contains(&calibration)
-                        && Notice(&notice).matching_targets(&visited).next().is_none()
-                    {
-                        continue;
-                    }
-                } else if matches!(
-                    Notice(&notice).action(),
-                    Some("withdraw" | "challenge" | "replace")
-                ) {
-                    ensure!(
-                        notice.roles("target").next().is_some(),
-                        ReviewOpenReason::IncompleteCoverage
-                    );
-                    if Notice(&notice).matching_targets(&visited).next().is_none() {
-                        continue;
-                    }
-                }
-                notices.insert(id);
-            }
             Ok(())
         })();
         let mut io = PageIo::default();
