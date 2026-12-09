@@ -284,18 +284,16 @@ impl EvaluationContext<'_, '_> {
         &self,
         id: Id,
         notice: &Document,
-        keys: &BTreeSet<PublicKey>,
+        first: Id,
+        alternatives: impl Iterator<Item = Id>,
         measurement: MeasurementUse<'_>,
-    ) -> Option<(Id, Vec<Id>)> {
-        let evidence = self.evidence_view();
-        let mut signatures = evidence.signatures(id, &notice.scope, "calibration", keys);
-        let first = signatures.next()?;
-        let mut alternatives = signatures.peekable();
+    ) -> (Id, Vec<Id>) {
+        let mut alternatives = alternatives.peekable();
         if alternatives.peek().is_none() {
-            return Some((first, Vec::new()));
+            return (first, Vec::new());
         }
         let Ok(report) = notice.one("evidence") else {
-            return Some((first, Vec::new()));
+            return (first, Vec::new());
         };
         // One intact witness suffices. If every path fails, the receipt needs
         // the reasons for rejecting all the attestations that could support it.
@@ -312,13 +310,13 @@ impl EvaluationContext<'_, '_> {
                 ),
                 Ok(true)
             ) {
-                return Some((signature, Vec::new()));
+                return (signature, Vec::new());
             }
             if signature != first {
                 rejected.push(signature);
             }
         }
-        Some((first, rejected))
+        (first, rejected)
     }
 
     fn applicable(
@@ -331,6 +329,10 @@ impl EvaluationContext<'_, '_> {
         withdrawals: &mut WithdrawalChecks,
     ) -> Result<Vec<(Id, i64)>> {
         let measurement = MeasurementUse::measured(mode, event);
+        let evidence = self.evidence_view();
+        let keys = self
+            .policy
+            .field::<BTreeMap<String, BTreeSet<PublicKey>>>("keys");
         let mut branches = BTreeMap::new();
         let mut correction_applies = false;
         for &id in &self.inventory.notices {
@@ -342,24 +344,22 @@ impl EvaluationContext<'_, '_> {
             let direct = n.roles("calibration").any(|candidate| target == candidate);
             let ((signature, alternatives), source_calibration) = if direct {
                 let notice = Notice(n);
-                let signature = self
-                    .policy
-                    .field::<BTreeMap<String, BTreeSet<PublicKey>>>("keys")
-                    .and_then(|keys| {
-                        let keys = keys
-                            .get("calibration")
-                            .context("no admitted authority for role")?;
-                        self.calibration_witnesses(id, n, keys, measurement)
-                            .context("no admissible calibration signature")
-                    });
-                if let Err(error) = &signature
-                    && notice.in_scope(scope)
-                {
-                    out.check("notice authority", Status::Fail, &error.to_string(), &[id]);
+                let trusted = keys.as_ref().ok().and_then(|keys| keys.get("calibration"));
+                let mut signatures = trusted
+                    .into_iter()
+                    .flat_map(|keys| evidence.signatures(id, &n.scope, "calibration", keys));
+                let first = signatures.next();
+                if first.is_none() && notice.in_scope(scope) {
+                    let reason = match &keys {
+                        Err(error) => error.to_string(),
+                        Ok(_) if trusted.is_none() => "no admitted authority for role".into(),
+                        Ok(_) => "no admissible calibration signature".into(),
+                    };
+                    out.check("notice authority", Status::Fail, &reason, &[id]);
                     continue;
                 }
                 let applies = notice.calibration_applies(scope, measurement)?;
-                if signature.is_ok() {
+                if first.is_some() {
                     withdrawals.record_calibration(id, target, applies);
                 }
                 if !applies {
@@ -371,7 +371,11 @@ impl EvaluationContext<'_, '_> {
                     );
                     continue;
                 }
-                (signature?, target)
+                let first = first.context("no admissible calibration signature")?;
+                (
+                    self.calibration_witnesses(id, n, first, signatures, measurement),
+                    target,
+                )
             } else {
                 let Some(linked_notice) = LinkedCalibrationNotice::parse(n) else {
                     continue;
@@ -388,19 +392,14 @@ impl EvaluationContext<'_, '_> {
                 else {
                     continue;
                 };
-                let signature = self
+                let mut signatures = self
                     .calibration_identities
                     .correction_keys(&n.scope)
-                    .and_then(|keys| {
-                        if linked_notice.withdrawal {
-                            self.evidence_view()
-                                .signature(id, &n.scope, linked_notice.signature_role(), keys)
-                                .map(|id| (id, Vec::new()))
-                        } else {
-                            self.calibration_witnesses(id, n, keys, measurement)
-                        }
+                    .into_iter()
+                    .flat_map(|keys| {
+                        evidence.signatures(id, &n.scope, linked_notice.signature_role(), keys)
                     });
-                let Some((sig, alternatives)) = signature else {
+                let Some(first) = signatures.next() else {
                     out.check(
                         "notice authority",
                         Status::Fail,
@@ -409,6 +408,15 @@ impl EvaluationContext<'_, '_> {
                     );
                     continue;
                 };
+                let applicability = linked_notice.applicability(measurement);
+                let (sig, alternatives) =
+                    if matches!(applicability, WithdrawalApplicability::Applies)
+                        && !linked_notice.withdrawal
+                    {
+                        self.calibration_witnesses(id, n, first, signatures, measurement)
+                    } else {
+                        (first, Vec::new())
+                    };
                 let mut inputs = vec![id, sig];
                 inputs.extend(&identity.inputs);
                 out.check(
@@ -417,7 +425,6 @@ impl EvaluationContext<'_, '_> {
                     "admitted direct identity evidence under the recipient policy",
                     &inputs,
                 );
-                let applicability = linked_notice.applicability(measurement);
                 withdrawals.record(id, &[target], &applicability);
                 match applicability {
                     WithdrawalApplicability::Excluded => {

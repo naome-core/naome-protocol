@@ -5,9 +5,9 @@ use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, deposit_receipt},
     fixture::{self, Investigation, put},
-    learning::{Example, RejectionCode, TrainingRequest},
+    learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, PUBLIC, link},
-    store::Archive,
+    store::{Archive, Snapshot},
     wire::Id,
 };
 use serde_json::json;
@@ -980,6 +980,278 @@ fn scoped_withdrawal_rechecks_label_and_feature_uses_independently() -> Result<(
             .map(|r| r.code),
         Some(RejectionCode::ReassessmentRequired)
     );
+    Ok(())
+}
+
+#[test]
+fn training_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = threshold_query(&archive, &case)?;
+    let raw = raw_claim(&archive)?;
+    let profile = put(
+        &archive,
+        Kind::Profile,
+        SUBJECT,
+        "training-target",
+        json!({"target_type":"quantity","unit":"K"}),
+        vec![],
+    )?;
+    let value = json!({"kind":"quantity","ticks":296,"scale":0,"unit":"K"});
+    let typed = put(
+        &archive,
+        Kind::Claim,
+        SUBJECT,
+        SCOPE,
+        json!({"predicate":"training-target","target":value}),
+        vec![link("target-profile", profile)],
+    )?;
+    let mut features = Vec::new();
+    let mut withdrawals = Vec::new();
+    let mut expected = Vec::new();
+    for (method, role, claim, mode) in [
+        ("recorded-difference", "reading", raw, "axial"),
+        ("typed-outcome", "outcome", typed, "thermal"),
+    ] {
+        for (input_mode, input_event, declared_event, affected) in [
+            (mode, Some(1), Some(2), true),
+            (mode, Some(2), Some(1), false),
+            ("control", Some(1), None, false),
+            (mode, None, Some(2), true),
+            (mode, Some(1), None, true),
+        ] {
+            let (mut fields, links) = if claim == raw {
+                (
+                    json!({"gauge":"feature","positions":[0,250],"unit":"um"}),
+                    vec![],
+                )
+            } else {
+                (
+                    json!({"target":value}),
+                    vec![link("target-profile", profile)],
+                )
+            };
+            fields["mode"] = json!(input_mode);
+            if let Some(event) = input_event {
+                fields["event"] = json!(event);
+            }
+            let input = put(&archive, Kind::Occurrence, SUBJECT, SCOPE, fields, links)?;
+            let mut fields = json!({"method":method});
+            if let Some(event) = declared_event {
+                fields["event"] = json!(event);
+            }
+            features.push(put(
+                &archive,
+                Kind::Argument,
+                SUBJECT,
+                SCOPE,
+                fields,
+                vec![link("claim", claim), link(role, input)],
+            )?);
+            withdrawals.push((input, mode));
+            expected.push(affected.then_some(RejectionCode::ReassessmentRequired));
+        }
+    }
+    let before = archive.snapshot("argument feature cutoff", Default::default())?;
+    let result = assess(&archive, &before, &query)?;
+    assert_eq!(result.result, Some(Standing::Supported));
+    let receipt = deposit_receipt(&archive, &before, &query, &result)?;
+    let assessed = archive.snapshot("independent label receipt", [before.id()?].into())?;
+    let label = archive.label(&assessed, receipt, "synthetic", LabelSelector::Claim)?;
+    for (input, mode) in withdrawals {
+        signed_withdrawal(&archive, input, json!({"mode":mode,"interval":[1,1]}))?;
+    }
+    let after = archive.snapshot("scoped feature withdrawals", [assessed.id()?].into())?;
+    let mut request = TrainingRequest {
+        feature_cutoff: before.id()?,
+        label_head: after.id()?,
+        policy: query.policy,
+        standing: LabelStanding::Historical,
+        forecast_plan: None,
+        project: None,
+        examples: features
+            .into_iter()
+            .map(|feature| Example {
+                features: vec![feature],
+                label,
+                partition: "train".into(),
+            })
+            .collect(),
+        independent_roles: Default::default(),
+        binary: true,
+    };
+    let historical = archive.training_manifest(&request)?;
+    assert_eq!(historical.included().count(), expected.len());
+
+    request.standing = LabelStanding::Current;
+    let current = archive.training_manifest(&request)?;
+    let decisions: Vec<_> = current
+        .rows
+        .iter()
+        .map(|row| row.rejection.as_ref().map(|rejection| rejection.code))
+        .collect();
+    assert_eq!(
+        decisions, expected,
+        "cutoff {}, label head {}, policy {}",
+        request.feature_cutoff, request.label_head, request.policy
+    );
+    Ok(())
+}
+
+#[test]
+fn feature_groups_keep_their_own_withdrawal_scope() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = threshold_query(&archive, &case)?;
+    let group = |scope, inputs: &[Id]| {
+        put(
+            &archive,
+            Kind::Manifest,
+            "feature collection",
+            scope,
+            json!({}),
+            inputs.iter().map(|&id| link("member", id)).collect(),
+        )
+    };
+    let mut features = Vec::new();
+    let mut controls = Vec::new();
+    let mut notices = Vec::new();
+    for (name, scope, mode, event, affected) in [
+        ("withdrawn reading", SCOPE, "axial", Some(1), true),
+        ("other event", SCOPE, "axial", Some(2), false),
+        ("other mode", SCOPE, "radial", Some(1), false),
+        ("missing event", SCOPE, "axial", None, true),
+        ("other study", "independent-study", "axial", Some(1), false),
+    ] {
+        let mut fields = json!({"gauge":"feature","mode":mode,"positions":[0,250],"unit":"um"});
+        if let Some(event) = event {
+            fields["event"] = json!(event);
+        }
+        let reading = put(&archive, Kind::Occurrence, name, scope, fields, vec![])?;
+        let grouped = group("training-catalog", &[reading])?;
+        features.push((name, grouped, affected));
+        notices.push(reading);
+        if name == "withdrawn reading" {
+            controls.extend([
+                ("direct reading", reading, true),
+                ("same study group", group(scope, &[reading])?, true),
+                ("nested group", group("outer-catalog", &[grouped])?, true),
+            ]);
+        }
+    }
+    features.extend(controls);
+    let before = archive.snapshot("grouped feature cutoff", Default::default())?;
+    let label = independent_feature_label(&archive, &before, &query)?;
+    for target in notices {
+        signed_withdrawal(&archive, target, json!({"mode":"axial","interval":[1,1]}))?;
+    }
+    let after = archive.snapshot("grouped feature withdrawals", [before.id()?].into())?;
+    check_feature_withdrawal_rows(&archive, &before, &after, query.policy, label, &features)
+}
+
+#[test]
+fn imported_feature_groups_check_each_use_of_a_shared_calibration() -> Result<()> {
+    let sender = Archive::memory()?;
+    let case = fixture::seed(&sender)?;
+    let query = threshold_query(&sender, &case)?;
+    let earlier = measurement_at(&sender, &case, &query, "axial", 1)?.arguments[0];
+    let later = measurement_at(&sender, &case, &query, "axial", 2)?.arguments[0];
+    let group = |features: &[Id]| {
+        put(
+            &sender,
+            Kind::Manifest,
+            "shared calibration trial",
+            "trial-collection",
+            json!({}),
+            features.iter().map(|&id| link("member", id)).collect(),
+        )
+    };
+    let features = [
+        ("event 1 group", group(&[earlier])?, true),
+        ("event 2 group", group(&[later])?, false),
+        ("event 2 then 1", group(&[later, earlier])?, true),
+        ("direct event 2", later, false),
+    ];
+    let before = sender.snapshot("calibration feature cutoff", Default::default())?;
+    let calibration = sender.read(&before, earlier, "read")?.one("calibration")?;
+    assert_eq!(
+        calibration,
+        sender.read(&before, later, "read")?.one("calibration")?
+    );
+    let label = independent_feature_label(&sender, &before, &query)?;
+    signed_withdrawal(
+        &sender,
+        calibration,
+        json!({"mode":"axial","interval":[1,1]}),
+    )?;
+    let after = sender.snapshot("shared calibration withdrawal", [before.id()?].into())?;
+
+    let mut recipient = Archive::memory()?;
+    for snapshot in [&before, &after] {
+        let packet = sender.export(snapshot, "read")?;
+        assert_eq!(recipient.import_trusted_bundle(&packet)?, snapshot.id()?);
+    }
+    check_feature_withdrawal_rows(&recipient, &before, &after, query.policy, label, &features)
+}
+
+fn independent_feature_label(archive: &Archive, before: &Snapshot, query: &Query) -> Result<Id> {
+    let result = assess(archive, before, query)?;
+    assert_eq!(result.result, Some(Standing::Supported));
+    let receipt = deposit_receipt(archive, before, query, &result)?;
+    let labeled = archive.snapshot("independent label receipt", [before.id()?].into())?;
+    archive.label(&labeled, receipt, "synthetic", LabelSelector::Claim)
+}
+
+fn check_feature_withdrawal_rows(
+    archive: &Archive,
+    before: &Snapshot,
+    after: &Snapshot,
+    policy: Id,
+    label: Id,
+    features: &[(&str, Id, bool)],
+) -> Result<()> {
+    let mut request = TrainingRequest {
+        feature_cutoff: before.id()?,
+        label_head: after.id()?,
+        policy,
+        standing: LabelStanding::Historical,
+        forecast_plan: None,
+        project: None,
+        examples: features
+            .iter()
+            .map(|&(_, feature, _)| Example {
+                features: vec![feature],
+                label,
+                partition: "train".into(),
+            })
+            .collect(),
+        independent_roles: Default::default(),
+        binary: true,
+    };
+    let historical = archive.training_manifest(&request)?.included().count();
+    assert_eq!(historical, features.len());
+
+    request.standing = LabelStanding::Current;
+    let current = archive.training_manifest(&request)?;
+    let decisions: Vec<_> = features
+        .iter()
+        .zip(&current.rows)
+        .map(|(&(name, _, _), row)| (name, row.rejection.as_ref().map(|r| r.code)))
+        .collect();
+    let expected: Vec<_> = features
+        .iter()
+        .map(|&(name, _, affected)| {
+            (
+                name,
+                affected.then_some(RejectionCode::ReassessmentRequired),
+            )
+        })
+        .collect();
+    eprintln!(
+        "cutoff {}, label head {}, policy {}, historical {historical}, current {decisions:?}",
+        request.feature_cutoff, request.label_head, request.policy
+    );
+    assert_eq!(decisions, expected);
     Ok(())
 }
 

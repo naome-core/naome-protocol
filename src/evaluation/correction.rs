@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MeasurementUse<'a> {
     mode: Option<&'a str>,
     event: Option<i64>,
@@ -54,8 +54,9 @@ impl<'a> MeasurementUse<'a> {
 
     pub(crate) fn coordinate_input(argument: &Document) -> Option<Id> {
         match argument.fields.get("method")?.as_str()? {
-            "recorded-difference" | "simultaneous-bounds" => argument.roles("reading").next(),
-            "certified-hull" => argument.roles("projection").next(),
+            "recorded-difference" => argument.one("reading").ok(),
+            "simultaneous-bounds" => argument.roles("reading").next(),
+            "certified-hull" => argument.one("projection").ok(),
             "typed-outcome" => argument.one("outcome").ok(),
             "delegated" => argument.one("claim").ok(),
             _ => None,
@@ -69,11 +70,14 @@ impl<'a> MeasurementUse<'a> {
         let input = Self::coordinate_input(argument).and_then(lookup)?;
         // Forwarding binds the same claim. A restriction on the original
         // reading alone does not establish the scope of a new use.
-        Some(if argument.fields.get("method")?.as_str()? == "delegated" {
-            Self::from_claim(input)
-        } else {
-            Self::from_reading(input)
-        })
+        match (argument.fields.get("method")?.as_str()?, input.kind) {
+            ("delegated", Kind::Claim) => Some(Self::from_claim(input)),
+            ("certified-hull", Kind::Projection)
+            | ("recorded-difference" | "simultaneous-bounds" | "typed-outcome", Kind::Occurrence) => {
+                Some(Self::from_reading(input))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn measured(mode: &'a str, event: i64) -> Self {

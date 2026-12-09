@@ -221,7 +221,7 @@ fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<(
     let first = witness(98)?;
     let sig = fixture::sign(&archive, first, scope, "horizon", 5)?;
     let alternative = fixture::sign(&archive, first, scope, "horizon", 6)?;
-    retire(sig)?;
+    let (signature_withdrawal, _) = retire(sig)?;
     let head = archive.snapshot_id("surviving attestation", Default::default())?;
     let (historical, receipt) = archive.assess_and_deposit(head, &query)?;
     assert!(receipt.horizon_complete);
@@ -257,6 +257,26 @@ fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<(
     let head = archive.snapshot_id("inventory reissued", [head].into())?;
     assert!(archive.assess_and_deposit(head, &query)?.1.horizon_complete);
     assert!(archive.replay_local_assessment(historical)?.matches);
+    let manifest = archive.read_head(head, first, "read")?.one("inventory")?;
+    let (manifest_withdrawal, _) = retire(manifest)?;
+    required.required_notices = vec![withdrawal, signature_withdrawal, manifest_withdrawal];
+    let enclosed = archive.snapshot("reissued with required notices", [head].into())?;
+    let mut peer = Archive::memory()?;
+    peer.import_trusted_bundle(&archive.export(&enclosed, "read")?)?;
+    let (id, receipt) = peer.assess_and_deposit(enclosed.id()?, &required)?;
+    assert!(receipt.horizon_complete);
+    assert_eq!(receipt.result, Some(Standing::Supported));
+    assert_eq!(
+        receipt.applicable_notices,
+        required.required_notices.iter().copied().collect()
+    );
+    assert!(
+        [first, sig, manifest, notice_signature]
+            .into_iter()
+            .all(|id| receipt.dependencies.contains(&id))
+    );
+    assert!(receipt.open_tasks.is_empty());
+    assert!(peer.replay_local_assessment(id)?.matches);
     Ok(())
 }
 

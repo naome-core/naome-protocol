@@ -354,6 +354,103 @@ fn training_inputs(
     Ok(inputs)
 }
 
+fn feature_coordinate_input<'a>(
+    argument: &Document,
+    lookup: impl Fn(Id) -> Option<&'a Document>,
+) -> Option<&'a Document> {
+    let read = |id| {
+        lookup(id)
+            .filter(|input| input.scope == argument.scope && input.subject == argument.subject)
+    };
+    let id = MeasurementUse::coordinate_input(argument)?;
+    let input = read(id)?;
+    if argument.fields.get("method").and_then(Value::as_str) == Some("simultaneous-bounds") {
+        // Simultaneous readings must describe the same use. A disagreement
+        // cannot establish that the feature is outside the withdrawal.
+        let measurement = MeasurementUse::from_reading(input);
+        if !argument
+            .roles("reading")
+            .filter(|other| *other != id)
+            .all(|other| {
+                read(other).is_some_and(|doc| {
+                    doc.kind == Kind::Occurrence && MeasurementUse::from_reading(doc) == measurement
+                })
+            })
+        {
+            return None;
+        }
+    }
+    Some(input)
+}
+
+fn feature_notice_blocks(
+    store: &Archive,
+    cutoff: &Snapshot,
+    access: &crate::profile::TrainingAccess<'_>,
+    roots: &[Id],
+    members: &BTreeSet<Id>,
+    notices: &BTreeMap<Id, Vec<Notice<'_>>>,
+) -> Result<bool> {
+    let records = members
+        .iter()
+        .copied()
+        .filter(|id| id.is_record())
+        .map(|id| {
+            let bytes = store.resolve_for_training(cutoff, id, access)?;
+            let record = crate::wire::Record::decode(&bytes)?;
+            let inputs = record.inputs().collect::<Vec<_>>();
+            Ok((id, (Document::decode(&record).ok(), inputs)))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let document = |id| records.get(&id).and_then(|(doc, _)| doc.as_ref());
+    let mut pending: Vec<_> = roots.iter().map(|&id| (id, None)).collect();
+    let mut visited = BTreeSet::new();
+    while let Some((id, enclosing)) = pending.pop() {
+        // A collection cannot impose its own scope or measurement on a member.
+        // A scientific use can supply coordinates for its same-scope premises.
+        let context = match document(id) {
+            Some(doc)
+                if doc.kind != Kind::Argument
+                    && enclosing.and_then(document).is_some_and(|parent| {
+                        parent.scope == doc.scope
+                            && (parent.kind == Kind::Argument
+                                || (matches!(parent.kind, Kind::Occurrence | Kind::Projection)
+                                    && !matches!(doc.kind, Kind::Occurrence | Kind::Projection)))
+                    }) =>
+            {
+                enclosing
+            }
+            Some(_) => Some(id),
+            None if id.is_record() => None,
+            None => enclosing,
+        };
+        if !visited.insert((id, context)) {
+            continue;
+        }
+        if let Some(notices) = notices.get(&id) {
+            let owner = context.and_then(document);
+            let measurement = owner.map_or_else(MeasurementUse::default, |doc| {
+                if doc.kind == Kind::Argument {
+                    MeasurementUse::for_argument(doc, |_| feature_coordinate_input(doc, document))
+                        .unwrap_or_default()
+                } else {
+                    MeasurementUse::from_reading(doc)
+                }
+            });
+            if notices.iter().any(|notice| {
+                let scope = owner.map_or(notice.0.scope.as_str(), |doc| doc.scope.as_str());
+                notice.blocks_use(scope, measurement)
+            }) {
+                return Ok(true);
+            }
+        }
+        if let Some((_, inputs)) = records.get(&id) {
+            pending.extend(inputs.iter().map(|&input| (input, context)));
+        }
+    }
+    Ok(false)
+}
+
 fn optional_link(doc: &Document, role: &str) -> Result<Option<Id>> {
     let mut inputs = doc.roles(role);
     let value = inputs.next();
@@ -610,7 +707,7 @@ impl TrainingReview<'_> {
                     )
                 );
             }
-            let mut scoped_features = BTreeMap::new();
+            let mut feature_notices = BTreeMap::<Id, Vec<Notice<'_>>>::new();
             for &id in &trust.inventory.notices {
                 let notice = &trust.inventory.documents[&id];
                 if DependencyCorrection::is_correction(notice) {
@@ -620,26 +717,8 @@ impl TrainingReview<'_> {
                 // independent feature cannot reuse that exclusion.
                 let correction = Notice(notice);
                 let scoped = !correction.in_scope(&receipt.scope);
-                let affects_features = correction
-                    .matching_targets(&features.visited)
-                    .next()
-                    .is_some()
-                    && ex.features.iter().any(|&root| {
-                        let (document, visited) =
-                            scoped_features.entry(root).or_insert_with(|| {
-                                (
-                                    store.read_for_training(before, root, access).ok(),
-                                    store.explain_for_training(before, &[root], access).visited,
-                                )
-                            });
-                        let (scope, measurement) = document
-                            .as_ref()
-                            .map_or((receipt.scope.as_str(), MeasurementUse::default()), |doc| {
-                                (doc.scope.as_str(), MeasurementUse::from_reading(doc))
-                            });
-                        correction.blocks_use(scope, measurement)
-                            && correction.matching_targets(visited).next().is_some()
-                    });
+                let feature_targets: Vec<_> =
+                    correction.matching_targets(&features.visited).collect();
                 // A provenance signature vouches for the origin of its own argument.
                 let origin_excluded = |target: Id| {
                     if correction.action() != Some("withdraw") || !origins.contains(&target) {
@@ -655,19 +734,42 @@ impl TrainingReview<'_> {
                         .unwrap_or_default();
                     correction.excludes_current_withdrawal(&receipt.scope, measurement)
                 };
-                let affects_training = affects_features
-                    || (!scoped
-                        && !current.applicable_notices.contains(&id)
-                        && correction.matching_targets(&label_inputs).any(|target| {
-                            !withdrawals.excludes_target(id, target) && !origin_excluded(target)
-                        }));
-                if affects_training && !trust.signatures(id, &notice.scope, "notice").is_empty() {
-                    anyhow::bail!(TrainingRejection::new(
+                let affects_label = !scoped
+                    && !current.applicable_notices.contains(&id)
+                    && correction.matching_targets(&label_inputs).any(|target| {
+                        !withdrawals.excludes_target(id, target) && !origin_excluded(target)
+                    });
+                if (feature_targets.is_empty() && !affects_label)
+                    || trust.signatures(id, &notice.scope, "notice").is_empty()
+                {
+                    continue;
+                }
+                ensure!(
+                    !affects_label,
+                    TrainingRejection::new(
                         RejectionCode::ReassessmentRequired,
                         "an admitted notice affects a training dependency"
-                    ));
+                    )
+                );
+                for target in feature_targets {
+                    feature_notices.entry(target).or_default().push(correction);
                 }
             }
+            ensure!(
+                feature_notices.is_empty()
+                    || !feature_notice_blocks(
+                        store,
+                        before,
+                        access,
+                        &ex.features,
+                        &features.visited,
+                        &feature_notices
+                    )?,
+                TrainingRejection::new(
+                    RejectionCode::ReassessmentRequired,
+                    "an admitted notice affects a training dependency"
+                )
+            );
         }
         for axis in &request.independent_roles {
             ensure!(
