@@ -257,6 +257,8 @@ impl EvaluationContext<'_, '_> {
             if outcome.kind == Kind::Occurrence
                 && outcome.subject == claim.subject
                 && outcome.scope == claim.scope
+                && super::correction::MeasurementUse::from_reading(outcome)
+                    .matches_declared_coordinates(claim)
                 && outcome.one("target-profile").ok() == Some(profile_id)
                 && let Ok(target) = AttestedTarget::from_occurrence(profile, outcome)
             {
@@ -284,6 +286,23 @@ impl EvaluationContext<'_, '_> {
             targets = transcript.target_projection(None)?;
             let witnessed = self.witnessed_targets(claim, proof)?;
             let proposition = OutcomeClaim::checked(claim)?;
+            if claim.fields.contains_key("mode") || claim.fields.contains_key("event") {
+                let has_value = |values: &Contribution| {
+                    values.as_ref().is_some_and(|values| !values.is_empty())
+                };
+                ensure!(
+                    (!admits_target(transcript.result) || has_value(&targets.aggregate))
+                        && cases.cases.as_ref().is_none_or(|cases| {
+                            cases.iter().all(|(id, case)| {
+                                !admits_target(Some(case.result))
+                                    || has_value(
+                                        targets.cases.get(id).unwrap_or(&targets.aggregate),
+                                    )
+                            })
+                        }),
+                    "reassess the typed outcome with an attested event or mode"
+                );
+            }
             if proposition.binds_target() && admits_target(transcript.result) {
                 ensure!(
                     targets.aggregate.is_some(),

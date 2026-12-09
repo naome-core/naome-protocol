@@ -27,6 +27,17 @@ pub(crate) fn is_trial_result(decision: &Document) -> Result<bool> {
     Ok(true)
 }
 
+#[derive(Debug)]
+pub struct EmptyAdoptionField(pub &'static str);
+
+impl std::fmt::Display for EmptyAdoptionField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "empty adoption {}", self.0)
+    }
+}
+
+impl std::error::Error for EmptyAdoptionField {}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Adoption {
@@ -91,7 +102,6 @@ impl Archive {
                 && baseline.field::<String>("controller")?.parse().ok() != Some(trial_signer),
             "independent trial control not established"
         );
-        let training = model.one("training")?;
         let protected = plan.one("protected")?;
         ensure!(
             o.one("candidate")? == candidate
@@ -109,11 +119,7 @@ impl Archive {
             "resource mismatch"
         );
         let tasks = self.read(s, protected, "read")?;
-        let t = self.read(s, training, "read")?;
-        ensure!(
-            tasks.kind == Kind::Manifest && t.kind == Kind::Manifest,
-            "expected trial manifests"
-        );
+        ensure!(tasks.kind == Kind::Manifest, "expected trial manifests");
         let held: BTreeSet<_> = tasks.roles("task").collect();
         ensure!(
             !held.is_empty() && held.len() == tasks.roles("task").count(),
@@ -130,6 +136,16 @@ impl Archive {
                 && o.field::<u64>("completed_per_arm")? == held.len() as u64,
             "incomplete paired results"
         );
+        let use_range: String = plan.field("use_range")?;
+        let reassess_when: String = plan.field("reassess_when")?;
+        ensure!(
+            !use_range.trim().is_empty(),
+            EmptyAdoptionField("use_range")
+        );
+        ensure!(
+            !reassess_when.trim().is_empty(),
+            EmptyAdoptionField("reassess_when")
+        );
         let required = plan.field::<usize>("minimum_gain")?;
         let accepted = candidate_wins.len() > parent_wins.len()
             && candidate_wins.len() - parent_wins.len() >= required;
@@ -139,8 +155,8 @@ impl Archive {
             &plan.scope,
             json!({
                 "adopted": accepted,
-                "use_range": plan.field::<String>("use_range")?,
-                "reassess_when": plan.field::<String>("reassess_when")?,
+                "use_range": use_range,
+                "reassess_when": reassess_when,
                 "tested": held.len(),
                 "independent_roles": roles,
                 "rule": rule,
@@ -149,15 +165,23 @@ impl Archive {
                 "regressions": parent_wins.difference(&candidate_wins).count(),
                 "basis": "signed paired counts on the named finite collection",
             }),
-            vec![
+            [
                 link("plan", request.plan),
                 link("assessment-evidence", request.observation),
                 link("signature", request.signature),
                 link("candidate", candidate),
                 link("rollback", parent),
-                link("training", training),
-                link("protected", protected),
-            ],
+            ]
+            .into_iter()
+            .chain(
+                model
+                    .roles("training")
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|id| link("training", id)),
+            )
+            .chain([link("protected", protected)])
+            .collect(),
         )?;
         let id = InventoryReader::materialized(self, s).deposit_derived(
             &decision,

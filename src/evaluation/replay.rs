@@ -1,6 +1,6 @@
 use super::{
     Assessment, OpenTaskKey, OpenTasks, Query, ReadInventory, Receipt, Standing,
-    assess_with_inventory, check_receipt_budget, receipt_document,
+    assess_with_inventory, receipt_document, validate_query,
 };
 use crate::{
     profile::{Document, Kind},
@@ -198,7 +198,7 @@ pub(crate) fn native_assessment_query(document: &Document) -> Result<Query> {
         "unsupported receipt evaluator"
     );
     let query = Query::try_from(document.field::<super::QueryInput>("original_query")?)?;
-    check_receipt_budget(&query)?;
+    validate_query(&query)?;
     Ok(query)
 }
 

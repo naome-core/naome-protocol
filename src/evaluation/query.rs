@@ -65,6 +65,20 @@ impl SelectedArguments {
     }
 }
 
+#[derive(Debug)]
+pub struct DuplicateQueryReference {
+    pub field: &'static str,
+    pub id: Id,
+}
+
+impl std::fmt::Display for DuplicateQueryReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} occurs more than once in {}", self.id, self.field)
+    }
+}
+
+impl std::error::Error for DuplicateQueryReference {}
+
 pub type Query = AssessmentQuery<SelectedArguments>;
 pub(crate) type QueryInput = AssessmentQuery<Vec<Id>>;
 

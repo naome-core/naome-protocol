@@ -184,6 +184,67 @@ fn reassessment_distinguishes_missing_freshness_by_authority() -> Result<()> {
 }
 
 #[test]
+fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<()> {
+    let archive = Archive::memory()?;
+    let seed = fixture::seed(&archive)?;
+    let mut query = seed.queries[2].clone();
+    let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
+    let mut policy = archive.read(&archive.head(seed.s0)?, query.policy, "read")?;
+    policy.fields.get_mut("keys").unwrap()["notice"] = json!([key(9)]);
+    policy.fields.get_mut("keys").unwrap()["horizon"] = json!([key(5), key(6)]);
+    query.policy = archive.document(&policy, Id::blob(PUBLIC))?;
+    query.current_at = Some(100);
+    let scope = "notice-horizon";
+    let witness = |time| -> Result<Id> {
+        let west = archive.snapshot("West", Default::default())?;
+        fixture::put(
+            &archive,
+            Kind::Occurrence,
+            "West",
+            scope,
+            json!({"time":time}),
+            vec![link("inventory", archive.deposit_manifest(&west)?)],
+        )
+    };
+    let retire = |id| -> Result<()> {
+        let notice = fixture::put(
+            &archive,
+            Kind::Notice,
+            "West",
+            scope,
+            json!({"action":"withdraw","reason":"Authority corrected its inventory"}),
+            vec![link("target", id)],
+        )?;
+        fixture::sign(&archive, notice, scope, "notice", 9)?;
+        Ok(())
+    };
+    let first = witness(98)?;
+    let sig = fixture::sign(&archive, first, scope, "horizon", 5)?;
+    let alternative = fixture::sign(&archive, first, scope, "horizon", 6)?;
+    retire(sig)?;
+    let head = archive.snapshot_id("surviving attestation", Default::default())?;
+    let (historical, receipt) = archive.assess_and_deposit(head, &query)?;
+    assert!(receipt.horizon_complete);
+    assert!(
+        receipt.checks.iter().any(|check| {
+            check.test == "notice freshness" && check.inputs.contains(&alternative)
+        })
+    );
+    retire(first)?;
+    let head = archive.snapshot_id("inventory withdrawn", [head].into())?;
+    let (_, receipt) = archive.assess_and_deposit(head, &query)?;
+    assert!(!receipt.horizon_complete);
+    assert!(receipt.open_tasks.keys().any(|task| {
+        task.code == "notice-freshness" && task.authority.as_deref() == Some("West")
+    }));
+    fixture::sign(&archive, witness(99)?, scope, "horizon", 5)?;
+    let head = archive.snapshot_id("inventory reissued", [head].into())?;
+    assert!(archive.assess_and_deposit(head, &query)?.1.horizon_complete);
+    assert!(archive.replay_local_assessment(historical)?.matches);
+    Ok(())
+}
+
+#[test]
 fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
     let archive = Archive::memory()?;
     let put = |kind, scope: &str, fields, links| {

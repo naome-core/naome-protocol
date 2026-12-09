@@ -1,7 +1,7 @@
 use crate::{
     evaluation::{
         OpenTaskKey, Query, ReadInventory, Receipt, SourceUse, Standing, Status, WarrantBasis,
-        assess_with_inventory, check_receipt_budget,
+        assess_with_inventory, validate_query,
     },
     store::{Archive, Bundle, Snapshot},
     wire::Id,
@@ -422,7 +422,7 @@ impl SuiteWork {
         let mut bytes = self.max_evaluation_bytes;
         for case in cases.values() {
             let q = &case.query;
-            check_receipt_budget(q)?;
+            validate_query(q)?;
             let charge = (1 + q.arguments.len() as u64)
                 .checked_mul(q.budget.max(1) as u64)
                 .and_then(|steps| steps.checked_add(q.previous_receipts.len() as u64))

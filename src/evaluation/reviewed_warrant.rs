@@ -1,5 +1,8 @@
 //! A policy admits a profile by content ID. Each signed review explains one criterion.
-use super::{ArgumentEvidence, EvaluationContext, Receipt, Standing, Status};
+use super::{
+    ArgumentEvidence, EvaluationContext, Receipt, Standing, Status,
+    correction::{MeasurementUse, WithdrawalChecks},
+};
 use crate::{
     profile::{Document, Kind, Link},
     wire::Id,
@@ -236,6 +239,7 @@ impl ReviewCriteria {
         view: &EvaluationContext<'_, '_>,
         proof: &mut ArgumentEvidence,
         out: &mut Receipt,
+        withdrawals: &mut WithdrawalChecks,
     ) -> Standing {
         let profile_id = self.profile;
         let argument_id = proof.argument;
@@ -259,7 +263,13 @@ impl ReviewCriteria {
                 accepted = false;
                 continue;
             };
-            let verified = view.verify_criterion_review(review_id, review, &self.reviewer_role);
+            let verified = view.verify_criterion_review(
+                review_id,
+                review,
+                &self.reviewer_role,
+                out,
+                withdrawals,
+            );
             let (status, signature) = match verified {
                 Ok(judgement) => judgement,
                 Err(error) => {
@@ -335,6 +345,7 @@ impl EvaluationContext<'_, '_> {
         proof: &mut ArgumentEvidence,
         out: &mut Receipt,
         pending_cases: &BTreeSet<Id>,
+        withdrawals: &mut WithdrawalChecks,
     ) -> Result<Vec<Standing>> {
         let argument_id = proof.argument;
         let profile_id = argument.one("warrant-profile")?;
@@ -394,7 +405,7 @@ impl EvaluationContext<'_, '_> {
             let result = if condition.is_some_and(|id| pending_cases.contains(&id)) {
                 Standing::Unresolved
             } else {
-                criteria.evaluate_case(condition, &case, self, proof, out)
+                criteria.evaluate_case(condition, &case, self, proof, out, withdrawals)
             };
             if let Some(id) = condition {
                 out.branches.push(super::ReceiptBranch::Review {
@@ -412,6 +423,8 @@ impl EvaluationContext<'_, '_> {
         id: Id,
         review: &Document,
         reviewer_role: &str,
+        out: &mut Receipt,
+        withdrawals: &mut WithdrawalChecks,
     ) -> Result<(Status, Id)> {
         let status = review.field::<Status>("status")?;
         ensure!(
@@ -434,6 +447,16 @@ impl EvaluationContext<'_, '_> {
             review.roles("source-input").next().is_some(),
             "review requires a cited source version"
         );
-        Ok((status, self.signed(id, &review.scope, reviewer_role)?))
+        Ok((
+            status,
+            self.warrant_signature(
+                id,
+                &review.scope,
+                reviewer_role,
+                MeasurementUse::default(),
+                out,
+                withdrawals,
+            )?,
+        ))
     }
 }

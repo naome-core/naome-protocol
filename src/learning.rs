@@ -5,7 +5,7 @@ pub use crate::evaluation::Impact;
 use crate::{
     evaluation::{
         Assessment, EvidenceView, ReadInventory, assess_with_inventory,
-        correction::Notice,
+        correction::{MeasurementUse, Notice},
         dependency_correction::{
             CorrectionImpact, CorrectionKeys, DependencyCorrection, admitted_corrections,
             correction_keys,
@@ -158,7 +158,7 @@ pub struct InvalidLabelSelector;
 
 impl std::fmt::Display for InvalidLabelSelector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a label can select either a check or a condition")
+        f.write_str("a label can select one nonblank check name or one condition")
     }
 }
 
@@ -171,9 +171,9 @@ impl<'a> LabelSelector<'a> {
     ) -> Result<Self, InvalidLabelSelector> {
         match (check, condition) {
             (None, None) => Ok(Self::Claim),
-            (Some(name), None) => Ok(Self::Check(name)),
+            (Some(name), None) if !name.trim().is_empty() => Ok(Self::Check(name)),
             (None, Some(id)) => Ok(Self::Condition(id)),
-            (Some(_), Some(_)) => Err(InvalidLabelSelector),
+            (Some(_), _) => Err(InvalidLabelSelector),
         }
     }
 
@@ -294,10 +294,20 @@ impl TrainingTrust {
     }
 
     fn signatures(&self, target: Id, scope: &str, role: &str) -> BTreeSet<Id> {
+        self.signatures_in(&self.inventory, target, scope, role)
+    }
+
+    fn signatures_in(
+        &self,
+        inventory: &ReadInventory,
+        target: Id,
+        scope: &str,
+        role: &str,
+    ) -> BTreeSet<Id> {
         let Some(keys) = self.keys.get(role) else {
             return BTreeSet::new();
         };
-        self.inventory
+        inventory
             .attestations(target)
             .filter_map(|(sig, doc)| {
                 verify_attestation(doc, target, scope, role, RESEARCH_POLICY, keys)
@@ -306,6 +316,42 @@ impl TrainingTrust {
             })
             .collect()
     }
+}
+
+/// Follow dependencies used by the example. The full archival closure is
+/// checked separately for availability and permissions.
+fn training_inputs(
+    store: &Archive,
+    head: &Snapshot,
+    roots: &[Id],
+    access: &crate::profile::TrainingAccess<'_>,
+    independent_roles: &BTreeSet<String>,
+    axes: &mut BTreeSet<(String, Id)>,
+) -> Result<BTreeSet<Id>> {
+    let mut inputs = BTreeSet::new();
+    let mut pending = roots.to_vec();
+    while let Some(id) = pending.pop() {
+        if inputs.insert(id) && id.is_record() {
+            let bytes = store.resolve_for_training(head, id, access)?;
+            let record = crate::wire::Record::decode(&bytes)?;
+            let doc = Document::decode(&record)?;
+            pending.extend([record.profile, record.access]);
+            for edge in &doc.inputs {
+                if matches!(
+                    edge.role.as_str(),
+                    "visible-notice" | "previous-receipt" | "reassessed-from"
+                ) && doc.dependency_role(edge) == crate::profile::DependencyRole::ReceiptContext
+                {
+                    continue;
+                }
+                if independent_roles.contains(&edge.role) {
+                    axes.insert((edge.role.clone(), edge.target));
+                }
+                pending.push(edge.target);
+            }
+        }
+    }
+    Ok(inputs)
 }
 
 fn optional_link(doc: &Document, role: &str) -> Result<Option<Id>> {
@@ -493,26 +539,17 @@ impl TrainingReview<'_> {
                 "unavailable, late, or prohibited training input"
             )
         );
-        for id in features
-            .visited
-            .union(&label.visited)
-            .copied()
-            .filter(|id| id.is_record())
-        {
-            let horizon = if features.visited.contains(&id) {
-                before
-            } else {
-                after
-            };
-            let doc = store
-                .read_for_training(horizon, id, access)
-                .map_err(|e| TrainingRejection::new(RejectionCode::InputUnavailable, e))?;
-            for edge in doc.inputs {
-                if request.independent_roles.contains(&edge.role) {
-                    axes.insert((edge.role, edge.target));
-                }
-            }
+        let roles = &request.independent_roles;
+        if !roles.is_empty() {
+            training_inputs(store, before, &ex.features, access, roles, &mut axes)?;
         }
+        let check_notices =
+            request.standing == LabelStanding::Current && !self.trust.inventory.notices.is_empty();
+        let label_inputs = if check_notices || !roles.is_empty() {
+            training_inputs(store, after, &[ex.label], access, roles, &mut axes)?
+        } else {
+            BTreeSet::new()
+        };
         if request.standing == LabelStanding::Current {
             let trust = &mut self.trust;
             ensure!(
@@ -573,23 +610,57 @@ impl TrainingReview<'_> {
                     )
                 );
             }
+            let mut scoped_features = BTreeMap::new();
             for &id in &trust.inventory.notices {
                 let notice = &trust.inventory.documents[&id];
-                if current.applicable_notices.contains(&id)
-                    || DependencyCorrection::is_correction(notice)
-                {
+                if DependencyCorrection::is_correction(notice) {
                     continue;
                 }
                 // A warrant's exclusion applies to the label's use. An
                 // independent feature cannot reuse that exclusion.
                 let correction = Notice(notice);
-                let affects_training = correction
+                let scoped = !correction.in_scope(&receipt.scope);
+                let affects_features = correction
                     .matching_targets(&features.visited)
                     .next()
                     .is_some()
-                    || correction
-                        .matching_targets(&label.visited)
-                        .any(|target| !withdrawals.excludes_target(id, target));
+                    && ex.features.iter().any(|&root| {
+                        let (document, visited) =
+                            scoped_features.entry(root).or_insert_with(|| {
+                                (
+                                    store.read_for_training(before, root, access).ok(),
+                                    store.explain_for_training(before, &[root], access).visited,
+                                )
+                            });
+                        let (scope, measurement) = document
+                            .as_ref()
+                            .map_or((receipt.scope.as_str(), MeasurementUse::default()), |doc| {
+                                (doc.scope.as_str(), MeasurementUse::from_reading(doc))
+                            });
+                        correction.blocks_use(scope, measurement)
+                            && correction.matching_targets(visited).next().is_some()
+                    });
+                // A provenance signature vouches for the origin of its own argument.
+                let origin_excluded = |target: Id| {
+                    if correction.action() != Some("withdraw") || !origins.contains(&target) {
+                        return false;
+                    }
+                    let docs = &trust.inventory.documents;
+                    let measurement = docs
+                        .get(&target)
+                        .and_then(|signature| docs.get(&signature.one("signed-original").ok()?))
+                        .and_then(|argument| {
+                            MeasurementUse::for_argument(argument, |id| docs.get(&id))
+                        })
+                        .unwrap_or_default();
+                    correction.excludes_current_withdrawal(&receipt.scope, measurement)
+                };
+                let affects_training = affects_features
+                    || (!scoped
+                        && !current.applicable_notices.contains(&id)
+                        && correction.matching_targets(&label_inputs).any(|target| {
+                            !withdrawals.excludes_target(id, target) && !origin_excluded(target)
+                        }));
                 if affects_training && !trust.signatures(id, &notice.scope, "notice").is_empty() {
                     anyhow::bail!(TrainingRejection::new(
                         RejectionCode::ReassessmentRequired,
@@ -627,6 +698,9 @@ impl Archive {
             .is_autocommit()
             .then(|| self.db.unchecked_transaction())
             .transpose()?;
+        if matches!(selector, LabelSelector::Check(name) if name.trim().is_empty()) {
+            return Err(InvalidLabelSelector.into());
+        }
         let (d, _, verified) = self.verified_receipt(s, receipt)?;
         let query: crate::evaluation::Query = d.field("original_query")?;
         let mut budget = crate::store::InventoryReadBudget::with_bytes(verified.bytes_left);

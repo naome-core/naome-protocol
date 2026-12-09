@@ -152,6 +152,43 @@ fn correction_warrants_follow_the_surviving_attestation_and_route_each_withdrawa
 }
 
 #[test]
+fn question_follows_only_scoped_calibration_signatures_of_correction_notices() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let base = archive.head(case.s0)?;
+    let argument = archive.read(&base, case.queries[2].arguments[0], "read")?;
+    let plan = archive.read(&base, argument.one("plan")?, "read")?;
+    let question = plan.one("question")?;
+    let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
+    let valid = fixture::sign(&archive, correction, SCOPE, "calibration", 1)?;
+    let wrong_scope = fixture::sign(&archive, correction, "other transition", "calibration", 1)?;
+    let wrong_role = fixture::sign(&archive, correction, SCOPE, "notice", 1)?;
+    let before = archive.snapshot("signed correction", [case.s0].into())?;
+    let report = archive.read(&before, correction, "read")?.one("evidence")?;
+    let wrong_target = fixture::sign(&archive, report, SCOPE, "calibration", 1)?;
+    let mut invalid = archive.read(&before, valid, "read")?;
+    invalid
+        .fields
+        .insert("signature".into(), json!("00".repeat(64)));
+    let forged = archive.document(&invalid, Id::blob(PUBLIC))?;
+    let withdrawal = withdraw(&archive, valid)?;
+    let unrelated = withdraw(&archive, wrong_scope)?;
+    let after = archive.snapshot("withdrawn signature", [before.id()?].into())?;
+
+    for (head, withdrawn) in [(&before, false), (&after, true)] {
+        let view = archive.question_at(Some(head.id()?), question, 1000)?;
+        assert!(!view.limited_coverage);
+        let contains = |id| view.records.iter().any(|row| row.id == id);
+        assert!(contains(correction) && contains(valid));
+        assert_eq!(contains(withdrawal), withdrawn);
+        for excluded in [wrong_scope, wrong_role, wrong_target, forged, unrelated] {
+            assert!(!contains(excluded));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_rival_correction_survives_withdrawal_of_the_other_labs_report() -> Result<()> {
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;
@@ -1383,5 +1420,128 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
             Some(Standing::Unresolved)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
+    let archive = Archive::memory()?;
+    let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
+    let policy = put(
+        &archive,
+        Kind::Policy,
+        SUBJECT,
+        "research-policy",
+        json!({"keys":{"outcome":[key(1),key(2)],"notice":[key(9)]}}),
+        vec![],
+    )?;
+    let profile = put(
+        &archive,
+        Kind::Profile,
+        SUBJECT,
+        "training-target",
+        json!({"target_type":"quantity","unit":"K"}),
+        vec![],
+    )?;
+    let value = json!({"kind":"quantity","ticks":296,"scale":0,"unit":"K"});
+    let question = put(
+        &archive,
+        Kind::Question,
+        SUBJECT,
+        SCOPE,
+        json!({"title":"What was the measured temperature?"}),
+        vec![],
+    )?;
+    let claim = put(
+        &archive,
+        Kind::Claim,
+        SUBJECT,
+        SCOPE,
+        json!({"predicate":"training-target","target":value}),
+        vec![link("target-profile", profile), link("question", question)],
+    )?;
+    let reading = put(
+        &archive,
+        Kind::Occurrence,
+        SUBJECT,
+        SCOPE,
+        json!({"target":value,"mode":"thermal","event":4}),
+        vec![link("target-profile", profile)],
+    )?;
+    let arg = put(
+        &archive,
+        Kind::Argument,
+        SUBJECT,
+        SCOPE,
+        json!({"method":"typed-outcome"}),
+        vec![link("claim", claim), link("outcome", reading)],
+    )?;
+    let mut witnesses = [
+        fixture::sign(&archive, reading, SCOPE, "outcome", 1)?,
+        fixture::sign(&archive, reading, SCOPE, "outcome", 2)?,
+    ];
+    witnesses.sort();
+    let other_event = put(
+        &archive,
+        Kind::Notice,
+        SUBJECT,
+        SCOPE,
+        json!({"action":"withdraw","interval":[5,8],"reason":"Later events only"}),
+        vec![link("target", witnesses[0])],
+    )?;
+    fixture::sign(&archive, other_event, SCOPE, "notice", 9)?;
+    let query: Query = serde_json::from_value(
+        json!({"target":claim,"arguments":[arg],"policy":policy,"budget":1000}),
+    )?;
+    for (i, witness) in witnesses.iter().enumerate() {
+        let head = archive.snapshot("with valid witness", Default::default())?;
+        let receipt = assess(&archive, &head, &query)?;
+        assert_eq!(receipt.result, Some(Standing::Supported));
+        let check = receipt
+            .checks
+            .iter()
+            .find(|c| c.test == "typed outcome")
+            .unwrap();
+        assert_eq!(check.inputs.last(), Some(witness));
+        assert_eq!(receipt.applicable_notices.len(), 0, "surviving witness {i}");
+        let notice = withdraw(&archive, *witness)?;
+        let changed = archive.snapshot("published withdrawal", Default::default())?;
+        let impact = archive.impact_with_policy(&changed, notice, 1000, Some(policy))?;
+        assert!(impact.frontier.is_empty() && impact.by_kind["argument"].contains(&arg));
+        let view = archive.question_view(&changed, question, 1000)?;
+        assert!(!view.limited_coverage);
+        assert!(view.records.iter().any(|row| row.id == *witness));
+        assert!(view.records.iter().any(|row| row.id == notice));
+    }
+    let head = archive.snapshot("both witnesses withdrawn", Default::default())?;
+    let receipt = assess(&archive, &head, &query)?;
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert_eq!(receipt.applicable_notices.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn the_two_gauge_warrant_needs_two_named_instruments() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let mut query = threshold_query(&archive, &case)?;
+    let base = archive.head(case.s0)?;
+    let mut argument = archive.read(&base, query.arguments[0], "read")?;
+    for (edge, name) in argument
+        .inputs
+        .iter_mut()
+        .filter(|e| e.role == "reading")
+        .zip(["", "  "])
+    {
+        let mut reading = archive.read(&base, edge.target, "read")?;
+        reading.fields.insert("gauge".into(), json!(name));
+        edge.target = archive.document(&reading, Id::blob(PUBLIC))?;
+    }
+    query.arguments = archive.document(&argument, Id::blob(PUBLIC))?.into();
+    let head = archive.snapshot("unnamed instruments", Default::default())?;
+    assert_eq!(
+        assess(&archive, &head, &query)?.result,
+        Some(Standing::Unresolved)
+    );
     Ok(())
 }

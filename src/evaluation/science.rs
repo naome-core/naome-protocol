@@ -111,15 +111,25 @@ fn source_independence<'a>(
             "wrong transcription scope"
         );
         let mut child = witness;
-        let mut parent = match doc.one("manuscript") {
-            Ok(parent) => parent,
-            Err(reason) => {
-                // Another witness can still trace its descent to this one.
-                out.unknown("manuscript descent", &reason.to_string(), &[witness]);
-                continue;
-            }
-        };
+        let mut manuscript = doc;
         loop {
+            let mut parents = manuscript.roles("manuscript");
+            let Some(parent) = parents.next() else {
+                if child == witness {
+                    out.unknown("manuscript descent", "missing manuscript", &[child]);
+                }
+                break;
+            };
+            // Locators on one exemplar identify passages within the same source.
+            if parents.any(|id| id != parent) {
+                let reason = if child == witness {
+                    "ambiguous manuscript"
+                } else {
+                    "earlier exemplar is ambiguous"
+                };
+                out.unknown("manuscript descent", reason, &[child]);
+                break;
+            }
             let exemplar = source(child, parent)?;
             if !matches!(exemplar.kind, Kind::Occurrence | Kind::Derivation) {
                 out.unknown(
@@ -139,21 +149,8 @@ fn source_independence<'a>(
                 break;
             }
             owners.insert(parent, witness);
-            if exemplar.kind != Kind::Derivation {
-                break;
-            }
-            let mut parents = exemplar.roles("manuscript");
-            let Some(next) = parents.next() else { break };
-            if parents.next().is_some() {
-                out.unknown(
-                    "manuscript descent",
-                    "earlier exemplar is ambiguous",
-                    &[parent],
-                );
-                break;
-            }
             child = parent;
-            parent = next;
+            manuscript = exemplar;
         }
     }
     ensure!(witnesses.len() >= 2, "need more witnesses");
@@ -176,6 +173,16 @@ fn source_independence<'a>(
         );
         Ok(Standing::Unresolved)
     }
+}
+
+pub(super) fn display_sample_count(claim: &Document) -> Option<String> {
+    if claim.kind != Kind::Claim || claim.fields.get("predicate")?.as_str()? != "sample-reports" {
+        return None;
+    }
+    Some(claim.field::<u64>("count").map_or_else(
+        |_| "Unrecognized respondent count proposition".into(),
+        |count| format!("The sample reports {count} distinct respondents."),
+    ))
 }
 
 pub(super) fn evaluate<'a>(
@@ -291,8 +298,10 @@ pub(super) fn evaluate<'a>(
                 let count = c.field::<u64>("count")?;
                 let known = units.len() as u64;
                 let possible = known..=known + unidentified.len() as u64;
-                if !possible.contains(&count) && c.roles("response").next().is_some() {
-                    // Claim bindings establish that these forms are the entire sample in question.
+                if count < known
+                    || (!possible.contains(&count) && c.roles("response").next().is_some())
+                {
+                    // Identified respondents establish a lower bound. Only a bound sample establishes an upper bound.
                     Standing::Refuted
                 } else if unidentified.is_empty() {
                     ensure!(count == known, "claimed sample count disagrees");
@@ -389,6 +398,22 @@ pub(super) fn evaluate<'a>(
             out.branches.push(super::ReceiptBranch::Diagnostic(
                 json!({"reference_cases":cases}),
             ));
+            if counter.is_none()
+                && md < ud
+                && matches!(
+                    (uf.as_str(), mf.as_str()),
+                    ("endpoint-change", "peak-to-peak") | ("peak-to-peak", "endpoint-change")
+                )
+            {
+                // Both definitions return the rise on an increasing two-position trace.
+                // Shift its origin when the rise is larger than a signed position can hold.
+                let rise = md + 1;
+                let end = i128::from(rise).min(i128::from(i64::MAX));
+                counter = Some(json!({
+                    "basis": "declared-domain", "trace": [end - i128::from(rise), end],
+                    "source_um": rise, "target_um": rise
+                }));
+            }
             if let Some(w) = counter {
                 out.branches.push(super::ReceiptBranch::Diagnostic(
                     json!({"mapping":"counterexample","witness":w}),

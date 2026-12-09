@@ -197,7 +197,9 @@ pub enum ArchiveCommand {
     /// Inspect a question and its linked plans, selections, evidence, execution and closure records, claims and assessments.
     ///
     /// Readback attestations identify signatures valid under the named key. The recipient decides
-    /// which signers to trust. Chunk availability reports read access at this snapshot within the
+    /// which signers to trust. The view follows verified signatures on typed outcomes and calibration corrections
+    /// and notices targeting those signatures. Use assess to check their effect under a policy.
+    /// Chunk availability reports read access at this snapshot within the
     /// scan budget. Materialize the file to verify its complete contents.
     /// assessment_status distinguishes external, native and invalid_native assessment reports.
     /// Native status describes a readable report. Use replay to verify it.
@@ -358,7 +360,7 @@ pub enum ArchiveCommand {
         controller_key: PublicKey,
     },
     /// Derive a claim, check or conditional label from an immutable receipt.
-    /// Supplying both --check and --condition returns invalid_label_selector.
+    /// A blank check name or a check combined with --condition returns invalid_label_selector.
     Label {
         head: Id,
         receipt: Id,
@@ -481,6 +483,12 @@ pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
     }
     if let Some(field) = error.downcast_ref::<crate::investigation::SelectionRequestMismatch>() {
         return json!({"code": "selection_request_mismatch", "field": field, "error": format!("{error:#}")});
+    }
+    if let Some(field) = error.downcast_ref::<crate::adoption::EmptyAdoptionField>() {
+        return json!({"code": "invalid_adoption_plan", "field": field.0, "error": format!("{error:#}")});
+    }
+    if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateQueryReference>() {
+        return json!({"code": "duplicate_query_reference", "field": duplicate.field, "id": duplicate.id, "error": format!("{error:#}")});
     }
     if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateArgument>() {
         return json!({"code": "duplicate_argument", "argument": duplicate.0, "error": format!("{error:#}")});
@@ -830,7 +838,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             explain_warrants,
         } => {
             let q = evaluation::Query::try_from(input::<evaluation::QueryInput>(&query)?)?;
-            evaluation::check_receipt_budget(&q)?;
+            evaluation::validate_query(&q)?;
             let db = open()?;
             let (id, r) = db.assess_and_deposit(head, &q)?;
             let mut output = json!({"id":id,"receipt":r,"assessment_scope":evaluation::AssessmentScope::new(head, &q, None)});

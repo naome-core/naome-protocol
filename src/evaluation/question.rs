@@ -71,6 +71,9 @@ pub struct QuestionRecord {
     pub subject: String,
     pub scope: String,
     pub text: Option<String>,
+    /// The author's wording when the native sample count is rendered from its operands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authored_text: Option<String>,
     pub links: Vec<Link>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_status: Option<String>,
@@ -113,7 +116,13 @@ fn anchors(document: &Document, role: &str) -> bool {
         Kind::Notice => matches!(role, "target" | "calibration" | "source-version"),
         Kind::Decision => matches!(role, "question" | "plan" | "claim" | "assessment"),
         Kind::Closure => matches!(role, "plan" | "decision" | "occurrence"),
-        Kind::Attestation => role == "signed-original" && is_readback(document),
+        Kind::Attestation => {
+            role == "signed-original"
+                && matches!(
+                    attestation_role(document),
+                    Some("readback" | "calibration" | "outcome")
+                )
+        }
         _ => false,
     }
 }
@@ -155,9 +164,29 @@ pub enum ReadStatus {
     Unavailable,
 }
 
-fn is_readback(document: &Document) -> bool {
-    document.kind == Kind::Attestation
-        && document.fields.get("role").and_then(|role| role.as_str()) == Some("readback")
+fn attestation_role(document: &Document) -> Option<&str> {
+    if document.kind != Kind::Attestation {
+        return None;
+    }
+    document.fields.get("role")?.as_str()
+}
+
+fn follows_signed_original(signature: &Document, target: Id, original: &Document) -> bool {
+    match original.kind {
+        Kind::Occurrence if attestation_role(signature) == Some("outcome") => {
+            original.one("target-profile").is_ok()
+                && super::correction::signer_for_role(signature, target, &original.scope, "outcome")
+                    .is_some()
+        }
+        Kind::Occurrence => attestation_role(signature) == Some("readback"),
+        Kind::Notice
+            if !super::DependencyCorrection::is_correction(original)
+                && original.one("calibration").is_ok() =>
+        {
+            super::correction::calibration_signer(signature, target, &original.scope).is_some()
+        }
+        _ => false,
+    }
 }
 
 struct QuestionWalk<'a> {
@@ -286,7 +315,7 @@ impl QuestionWalk<'_> {
                         || self
                             .documents
                             .get(&target)
-                            .is_some_and(|doc| doc.kind == Kind::Occurrence))
+                            .is_some_and(|doc| follows_signed_original(document, target, doc)))
                 {
                     related.push(id);
                 }
@@ -444,7 +473,7 @@ impl QuestionWalk<'_> {
             {
                 successors.entry(previous).or_default().push(id);
             }
-            if is_readback(document)
+            if attestation_role(document) == Some("readback")
                 && let Ok(target) = document.one("signed-original")
                 && related.contains(&target)
                 && let Some(occurrence) = self.documents.get(&target)
@@ -496,8 +525,7 @@ impl QuestionWalk<'_> {
 }
 
 fn is_evidence_followup(document: &Document) -> bool {
-    document.kind == Kind::Notice
-        || is_readback(document)
+    matches!(document.kind, Kind::Notice | Kind::Attestation)
         || (document.kind == Kind::Occurrence && document.scope == CAPTURED_EVIDENCE_SCOPE)
 }
 
@@ -522,9 +550,22 @@ fn question_record(
         Some(report) => (Some(report.receipt), Some(report.scope), report.carried),
         None => (None, None, None),
     };
-    let text = super::finite_sets::display_claim(&document)
+    let sample_count = super::science::display_sample_count(&document);
+    let authored_text = sample_count.as_ref().and_then(|_| {
+        ["proposition", "statement", "title"]
+            .into_iter()
+            .find_map(|key| document.field(key).ok())
+    });
+    let text = sample_count
+        .or_else(|| super::finite_sets::display_claim(&document))
+        .or_else(|| super::measurement::Predicate::display_claim(&document))
         .or_else(|| super::science::RawChange::display_claim(&document))
         .or_else(|| super::typed_outcome::display(&document))
+        .or_else(|| {
+            (document.kind == Kind::Claim)
+                .then(|| document.field("proposition").ok())
+                .flatten()
+        })
         .or_else(|| {
             ["title", "statement", "note", "predicate", "reason"]
                 .into_iter()
@@ -550,6 +591,7 @@ fn question_record(
         readback_attestations,
         chunk_availability,
         id,
+        authored_text,
         kind: document.kind,
         subject: document.subject,
         scope: document.scope,

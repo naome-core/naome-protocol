@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
     let arguments: BTreeSet<_> = receipt.roles("argument").collect();
@@ -93,9 +93,116 @@ pub(super) fn declared_arguments(
     Ok(visited)
 }
 
-/// Find the first admitted attestation in record-ID order for each declared origin.
-/// A complete reverse index narrows the candidates. Other inventories share the same
-/// bounded reader and stop as soon as every required signature has been found.
+/// A complete index supplies candidates lazily. Without one, collect attestations
+/// and notices in one bounded scan so a later withdrawal cannot be missed.
+struct OriginLookup<'a, 'db> {
+    view: &'a InventoryReader<'db>,
+    index: Option<crate::store::BacklinkIndex>,
+    scanned: BTreeMap<Id, Document>,
+    backlinks: BTreeMap<Id, BTreeSet<Id>>,
+}
+
+impl OriginLookup<'_, '_> {
+    fn candidates(&self, targets: &BTreeSet<Id>) -> Box<dyn Iterator<Item = Result<Id>> + '_> {
+        match &self.index {
+            Some(index) => Box::new(index.ordered_candidates(self.view, targets)),
+            None => {
+                let candidates = targets
+                    .iter()
+                    .filter_map(|target| self.backlinks.get(target))
+                    .flatten()
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                Box::new(candidates.into_iter().map(Ok))
+            }
+        }
+    }
+
+    fn read_candidate(
+        &self,
+        id: Id,
+        steps: &mut usize,
+        budget: &mut InventoryReadBudget,
+    ) -> Result<Option<Document>> {
+        if self.index.is_none() {
+            return Ok(self.scanned.get(&id).cloned());
+        }
+        read_candidate(self.view, id, steps, budget)
+    }
+
+    fn challenged(
+        &self,
+        witness: Id,
+        argument: Id,
+        scope: &str,
+        keys: &BTreeSet<crate::profile::PublicKey>,
+        steps: &mut usize,
+        budget: &mut InventoryReadBudget,
+    ) -> Result<bool> {
+        use crate::evaluation::correction::Notice;
+        for id in self.candidates(&[witness].into()) {
+            let id = id?;
+            let Some(doc) = self.read_candidate(id, steps, budget)? else {
+                continue;
+            };
+            if doc.kind != Kind::Notice
+                || !Notice(&doc).in_scope(scope)
+                || !matches!(
+                    Notice(&doc).action(),
+                    Some("withdraw" | "replace" | "challenge")
+                )
+                || !doc.roles("target").any(|target| target == witness)
+            {
+                continue;
+            }
+            if Notice(&doc).action() == Some("withdraw")
+                && (doc.fields.contains_key("mode") || doc.fields.contains_key("interval"))
+            {
+                use crate::evaluation::correction::MeasurementUse;
+                let argument = read_candidate(self.view, argument, steps, budget)?
+                    .context("missing origin argument")?;
+                let input = MeasurementUse::coordinate_input(&argument)
+                    .map(|id| read_candidate(self.view, id, steps, budget))
+                    .transpose()?
+                    .flatten();
+                let measurement =
+                    MeasurementUse::for_argument(&argument, |_| input.as_ref()).unwrap_or_default();
+                if Notice(&doc).excludes_current_withdrawal(scope, measurement) {
+                    continue;
+                }
+            }
+            for signer in self.candidates(&[id].into()) {
+                if self
+                    .read_candidate(signer?, steps, budget)?
+                    .is_some_and(|sig| {
+                        verify_attestation(&sig, id, scope, "notice", RESEARCH_POLICY, keys).is_ok()
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn read_candidate(
+    view: &InventoryReader<'_>,
+    id: Id,
+    steps: &mut usize,
+    budget: &mut InventoryReadBudget,
+) -> Result<Option<Document>> {
+    *steps = steps
+        .checked_sub(1)
+        .context("origin candidate budget exhausted")?;
+    match view.read_bounded(id, budget) {
+        Ok(doc) => Ok(Some(doc)),
+        Err(error) if error.is::<InventoryBudgetExceeded>() => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Find the first surviving admitted witness in record ID order for each origin.
 pub(super) fn attestations(
     store: &Archive,
     head: &Snapshot,
@@ -121,18 +228,31 @@ pub(super) fn attestations(
     let index = store
         .backlink_index(head.id()?)?
         .filter(|index| index.complete);
-    let candidates: Box<dyn Iterator<Item = Result<Id>>> = match &index {
-        Some(index) => Box::new(index.ordered_candidates(&view, &remaining)),
-        None => Box::new(head.records().map(Ok)),
+    let mut lookup = OriginLookup {
+        view: &view,
+        index,
+        scanned: Default::default(),
+        backlinks: Default::default(),
     };
+    if lookup.index.is_none() {
+        for id in head.records() {
+            if let Some(doc) = read_candidate(&view, id, &mut steps, budget)?
+                && matches!(doc.kind, Kind::Attestation | Kind::Notice)
+            {
+                for edge in &doc.inputs {
+                    if matches!(edge.role.as_str(), "target" | "signed-original") {
+                        lookup.backlinks.entry(edge.target).or_default().insert(id);
+                    }
+                }
+                lookup.scanned.insert(id, doc);
+            }
+        }
+    }
     let mut witnesses = BTreeSet::new();
-    for (position, id) in candidates.enumerate() {
-        ensure!(position < steps, "origin candidate budget exhausted");
+    for id in lookup.candidates(&remaining) {
         let id = id?;
-        let document = match view.read_bounded(id, budget) {
-            Ok(doc) => doc,
-            Err(error) if error.is::<InventoryBudgetExceeded>() => return Err(error),
-            Err(_) => continue,
+        let Some(document) = lookup.read_candidate(id, &mut steps, budget)? else {
+            continue;
         };
         if document.kind != Kind::Attestation {
             continue;
@@ -151,6 +271,12 @@ pub(super) fn attestations(
             )
             .is_ok()
         {
+            if let Some(notice_keys) = keys.get("notice")
+                && !notice_keys.is_empty()
+                && lookup.challenged(id, target, &receipt.scope, notice_keys, &mut steps, budget)?
+            {
+                continue;
+            }
             witnesses.insert(id);
             remaining.remove(&target);
             if remaining.is_empty() {

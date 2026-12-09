@@ -149,6 +149,7 @@ impl Archive {
         };
         let mut identities = CalibrationIdentities::default();
         let mut correction_authority = None;
+        let mut selected_policy = None;
         if let Some(policy_id) = policy
             && unscanned.is_none()
             && (frontier.is_empty() || input_correction.is_some())
@@ -168,6 +169,7 @@ impl Archive {
                 );
             } else {
                 identities = CalibrationIdentities::admit(&evidence, &policy, budget)?;
+                selected_policy = Some(policy);
             }
         }
         if let Some(correction) = input_correction {
@@ -214,11 +216,17 @@ impl Archive {
         }
         if !targets.is_empty() {
             let warrants = calibration_warrants::CalibrationWarrants::new(docs, correction_notice);
-            let linked_targets = if has_calibration {
+            let mut linked_targets = if has_calibration {
                 BTreeSet::new()
             } else {
                 linked_uses(&mut frontier)?
             };
+            linked_targets.extend(attestation_uses(
+                docs,
+                correction_notice,
+                &targets,
+                selected_policy.as_ref(),
+            )?);
             affected.extend(trace_notice_impact(
                 docs,
                 correction_notice,
@@ -248,6 +256,109 @@ impl Archive {
             frontier,
         })
     }
+}
+
+/// Warrant signatures are selected by a reverse lookup at assessment time.
+fn attestation_uses(
+    docs: &BTreeMap<Id, Document>,
+    notice: Notice<'_>,
+    targets: &BTreeSet<Id>,
+    policy: Option<&Document>,
+) -> Result<BTreeSet<Id>> {
+    let mut witnesses = BTreeMap::<Id, BTreeSet<&str>>::new();
+    for signature in targets.iter().filter_map(|id| docs.get(id)) {
+        if signature.kind != Kind::Attestation || !notice.in_scope(&signature.scope) {
+            continue;
+        }
+        let Ok(original) = signature.one("signed-original") else {
+            continue;
+        };
+        let Some(role) = signature.fields.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(source) = docs.get(&original) else {
+            continue;
+        };
+        if !matches!(
+            source.kind,
+            Kind::Assessment | Kind::Occurrence | Kind::Projection
+        ) {
+            continue;
+        }
+        let Some(key) =
+            super::correction::signer_for_role(signature, original, &source.scope, role)
+        else {
+            continue;
+        };
+        if let Some(policy) = policy {
+            let keys: BTreeMap<String, BTreeSet<crate::profile::PublicKey>> =
+                policy.field("keys")?;
+            if !keys.get(role).is_some_and(|trusted| trusted.contains(&key)) {
+                continue;
+            }
+        }
+        witnesses.entry(original).or_default().insert(role);
+    }
+    let mut uses = BTreeSet::new();
+    if witnesses.is_empty() {
+        return Ok(uses);
+    }
+    for (&id, argument) in docs {
+        if argument.kind != Kind::Argument || !notice.in_scope(&argument.scope) {
+            continue;
+        }
+        let (operand, role) = match argument.fields.get("method").and_then(Value::as_str) {
+            Some("typed-outcome") => ("outcome", Some("outcome")),
+            Some("delegated") => ("receipt", Some("assessor")),
+            Some("certified-hull") => ("projection", Some("projection")),
+            Some("reviewed-warrant") => {
+                let profile = argument.one("warrant-profile").ok();
+                if policy.is_some_and(|p| !p.roles("warrant-profile").any(|id| Some(id) == profile))
+                {
+                    continue;
+                }
+                let role = profile
+                    .and_then(|id| docs.get(&id))
+                    .and_then(|d| d.fields.get("reviewer_role")?.as_str());
+                ("review", role)
+            }
+            Some("signed-tests") => {
+                let role = match policy {
+                    Some(p) => {
+                        let Some(name) = argument.fields.get("rule").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let Some(role) = p
+                            .fields
+                            .get("rules")
+                            .and_then(|r| r.get(name)?.get("role")?.as_str())
+                        else {
+                            continue;
+                        };
+                        Some(role)
+                    }
+                    None => None,
+                };
+                ("test", role)
+            }
+            _ => continue,
+        };
+        if !argument.roles(operand).any(|original| {
+            witnesses
+                .get(&original)
+                .is_some_and(|roles| role.is_none_or(|r| roles.contains(r)))
+        }) {
+            continue;
+        }
+        let measurement =
+            MeasurementUse::for_argument(argument, |id| docs.get(&id)).unwrap_or_default();
+        if notice.action() != Some("withdraw")
+            || !notice.excludes_current_withdrawal(&argument.scope, measurement)
+        {
+            uses.insert(id);
+        }
+    }
+    Ok(uses)
 }
 
 fn trace_notice_impact(

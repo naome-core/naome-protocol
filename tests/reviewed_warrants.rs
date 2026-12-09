@@ -156,12 +156,18 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
         json!({"dating":"Does the cited entry document the event in the claim on the stated date?"}),
     )?;
     let policy = policy(&db, &[warrant], register)?;
+    let question = record(
+        &db,
+        Kind::Question,
+        json!({"title":"What does the register establish?"}),
+        vec![],
+    )?;
     let claim = |text| {
         record(
             &db,
             Kind::Claim,
             json!({"predicate":"historical-attribution","proposition":text}),
-            vec![],
+            vec![link("question", question)],
         )
     };
     let order = claim("The council ordered the bridge opened on 1 June.")?;
@@ -217,6 +223,19 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     )?;
     let mixed_query = query(opening, policy, &[watch_arg, uncited])?;
     let initial = db.snapshot_id("sources", Default::default())?;
+    let view = db.question_view(&db.head(initial)?, question, 1000)?;
+    for (id, proposition) in [
+        (order, "The council ordered the bridge opened on 1 June."),
+        (opening, "The bridge opened on 1 June."),
+    ] {
+        assert_eq!(
+            view.records
+                .iter()
+                .find(|row| row.id == id)
+                .and_then(|row| row.text.as_deref()),
+            Some(proposition)
+        );
+    }
     let open = assess_cli(
         root,
         initial,

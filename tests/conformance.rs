@@ -328,17 +328,41 @@ fn simultaneous_bounds_respect_declared_plan_and_argument_coordinates() -> Resul
     let plan = archive.read(&original, argument.one("plan")?, "read")?;
     let release = archive.read(&original, argument.one("release")?, "read")?;
     let public = Id::blob(PUBLIC);
-    for (mode, event, argument_mode, expected) in [
-        ("axial", 1, "axial", Standing::Supported),
-        ("radial", 1, "axial", Standing::Unresolved),
-        ("axial", 2, "axial", Standing::Unresolved),
-        ("axial", 1, "radial", Standing::Unresolved),
+    for (mode, event, argument_mode, release_limits, expected) in [
+        ("axial", 1, "axial", json!({}), Standing::Supported),
+        ("radial", 1, "axial", json!({}), Standing::Unresolved),
+        ("axial", 2, "axial", json!({}), Standing::Unresolved),
+        ("axial", 1, "radial", json!({}), Standing::Unresolved),
+        (
+            "axial",
+            1,
+            "axial",
+            json!({"mode":"axial","event":1}),
+            Standing::Supported,
+        ),
+        (
+            "axial",
+            1,
+            "axial",
+            json!({"mode":"radial"}),
+            Standing::Unresolved,
+        ),
+        (
+            "axial",
+            1,
+            "axial",
+            json!({"event":2}),
+            Standing::Unresolved,
+        ),
     ] {
         let mut plan = plan.clone();
         plan.fields.insert("mode".into(), json!(mode));
         plan.fields.insert("event".into(), json!(event));
         let plan_id = archive.document(&plan, public)?;
         let mut release = release.clone();
+        release
+            .fields
+            .extend(release_limits.as_object().unwrap().clone());
         release
             .inputs
             .iter_mut()
@@ -366,6 +390,96 @@ fn simultaneous_bounds_respect_declared_plan_and_argument_coordinates() -> Resul
             receipt.branches.is_empty(),
             expected == Standing::Unresolved
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_measurement_intervals_round_trip_through_exchange_and_replay() -> Result<()> {
+    let db = Archive::memory()?;
+    let case = fixture::seed(&db)?;
+    let original = db.head(case.s0)?;
+    let query = &case.queries[2];
+    let mut argument = db.read(&original, query.arguments[0], "read")?;
+    let mut guarantee = db.read(&original, argument.one("guarantee")?, "read")?;
+    let radius_mm = 1_i64 << 62;
+    guarantee.fields.insert("radius".into(), json!(radius_mm));
+    guarantee.fields.insert("unit".into(), json!("mm"));
+    let guarantee = db.document(&guarantee, Id::blob(PUBLIC))?;
+    argument
+        .inputs
+        .iter_mut()
+        .find(|edge| edge.role == "guarantee")
+        .unwrap()
+        .target = guarantee;
+    let query = Query {
+        arguments: db.document(&argument, Id::blob(PUBLIC))?.into(),
+        ..query.clone()
+    };
+    let evidence = db.snapshot_id("large error guarantee", [case.s0].into())?;
+    let (id, receipt) = db.assess_and_deposit(evidence, &query)?;
+    let radius = i128::from(radius_mm) * 1000;
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert_eq!(
+        json!(receipt.branches[0])["joint"],
+        json!([(260 - radius).to_string(), (250 + radius).to_string()])
+    );
+    let issued = db.snapshot("wide interval receipt", [evidence].into())?;
+    let mut receiver = Archive::memory()?;
+    let head = receiver.import_trusted_bundle(&db.export(&issued, "read")?)?;
+    assert!(
+        receiver
+            .replay_assessment(&receiver.head(head)?, id)?
+            .matches
+    );
+    Ok(())
+}
+
+#[test]
+fn measurement_question_renders_the_evaluated_predicate() -> Result<()> {
+    let db = Archive::memory()?;
+    let question = put(
+        &db,
+        Kind::Question,
+        "displacement",
+        "study",
+        json!({}),
+        vec![],
+    )?;
+    let cases = [
+        ("above", "The displacement exceeds 200 µm"),
+        (
+            "within",
+            "The displacement lies within [210, 300] µm, inclusive",
+        ),
+        ("score-above", "The scoring hull lies entirely above 200 µm"),
+        (
+            "score-within",
+            "The scoring hull lies within [210, 300] µm, inclusive",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (predicate, wording) in cases {
+        let fields = json!({"unit":"um","predicate":predicate,"threshold":200,"band":[210,300],
+                            "mode":"axial","event":7,"statement":"The displacement is zero."});
+        let id = put(
+            &db,
+            Kind::Claim,
+            "displacement",
+            "study",
+            fields,
+            vec![link("question", question)],
+        )?;
+        expected.push((id, format!("{wording} in axial mode at event 7.")));
+    }
+    let view = db.question_view(
+        &db.snapshot("measurement claims", Default::default())?,
+        question,
+        1000,
+    )?;
+    for (id, wording) in expected {
+        let record = view.records.iter().find(|record| record.id == id).unwrap();
+        assert_eq!(record.text.as_deref(), Some(wording.as_str()));
     }
     Ok(())
 }
@@ -1136,6 +1250,7 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
         ("endpoint-change", 200, None, true, Standing::Refuted),
         ("peak-to-peak", 1000, None, true, Standing::Refuted),
         ("peak-to-peak", 200, None, false, Standing::Refuted),
+        ("peak-to-peak", 300, None, false, Standing::Refuted),
         ("peak-to-peak", 1000, None, false, Standing::Unresolved),
         (
             "endpoint-change",
@@ -1192,11 +1307,46 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
             json!({}),
         )?;
         assert_eq!(r.result, Some(expected));
+        if domain == 300 {
+            assert_eq!(
+                json!(r.branches[1])["witness"],
+                json!({"basis":"declared-domain","trace":[0,301],"source_um":301,"target_um":301})
+            );
+        }
         if turning && functional == "peak-to-peak" {
             assert_eq!(json!(r.branches[1])["witness"]["target_um"], 260);
             assert_eq!(json!(r.branches[1])["witness"]["source_um"], 180);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_domain_counterexample_fits_signed_positions_even_at_the_full_grid_span() -> Result<()> {
+    let receipt = argument_case(
+        "unit-grid-map",
+        json!({"predicate":"exact-translation"}),
+        |archive| {
+            let mut profiles = Vec::new();
+            for (role, unit, function, max) in [
+                ("source-profile", "um", "peak-to-peak", u64::MAX),
+                ("target-profile", "mm", "endpoint-change", u64::MAX - 1),
+            ] {
+                let fields = json!({"unit":unit,"functional":function,"max_um":max,
+                    "step_um":1,"reference_frame":"bench axis"});
+                let id = put(archive, Kind::Profile, "subject", "scope", fields, vec![])?;
+                profiles.push(link(role, id));
+            }
+            Ok(profiles)
+        },
+        json!({}),
+    )?;
+    assert_eq!(receipt.result, Some(Standing::Refuted));
+    assert_eq!(
+        json!(receipt.branches[1])["witness"],
+        json!({"basis":"declared-domain","trace":[i64::MIN,i64::MAX],
+            "source_um":u64::MAX,"target_um":u64::MAX})
+    );
     Ok(())
 }
 
@@ -1367,9 +1517,17 @@ fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Res
 }
 
 #[test]
-fn a_bound_survey_count_depends_on_the_possible_identities() -> Result<()> {
+fn a_survey_count_depends_on_the_possible_identities() -> Result<()> {
     let db = Archive::memory()?;
     let policy = fixture::policy(&db)?;
+    let question = put(
+        &db,
+        Kind::Question,
+        "roster",
+        "ballot",
+        json!({"title":"How many respondents are identified?"}),
+        vec![],
+    )?;
     let mut forms = Vec::new();
     for (sheet, respondent) in ["A", "A", "B", ""].into_iter().enumerate() {
         forms.push(link(
@@ -1384,12 +1542,14 @@ fn a_bound_survey_count_depends_on_the_possible_identities() -> Result<()> {
             )?,
         ));
     }
-    for (n, count, expected) in [
-        (3, 2, Standing::Supported),
-        (3, 1, Standing::Refuted),
-        (4, 3, Standing::Unresolved),
-        (4, 1, Standing::Refuted),
-        (4, 4, Standing::Refuted),
+    for (n, count, bound, expected) in [
+        (3, 2, true, Standing::Supported),
+        (3, 1, true, Standing::Refuted),
+        (4, 3, true, Standing::Unresolved),
+        (4, 1, true, Standing::Refuted),
+        (4, 4, true, Standing::Refuted),
+        (4, 1, false, Standing::Refuted),
+        (4, 4, false, Standing::Unresolved),
     ] {
         let mut inputs = forms[..n].to_vec();
         let target = put(
@@ -1397,8 +1557,11 @@ fn a_bound_survey_count_depends_on_the_possible_identities() -> Result<()> {
             Kind::Claim,
             "roster",
             "ballot",
-            json!({"predicate":"sample-reports","count":count}),
-            inputs.clone(),
+            json!({"predicate":"sample-reports","count":count,"proposition":"Forty people responded."}),
+            [link("question", question)]
+                .into_iter()
+                .chain(bound.then_some(inputs.clone()).into_iter().flatten())
+                .collect(),
         )?;
         inputs.push(link("claim", target));
         let arg = put(
@@ -1414,6 +1577,16 @@ fn a_bound_survey_count_depends_on_the_possible_identities() -> Result<()> {
             json!({"target":target,"arguments":[arg],"policy":policy,"budget":1000}),
         )?;
         assert_eq!(evaluation::assess(&db, &head, &q)?.result, Some(expected));
+        let view = db.question_view(&head, question, 1000)?;
+        let reviewed = view.records.iter().find(|r| r.id == target).unwrap();
+        assert_eq!(
+            reviewed.text.as_deref(),
+            Some(format!("The sample reports {count} distinct respondents.").as_str())
+        );
+        assert_eq!(
+            reviewed.authored_text.as_deref(),
+            Some("Forty people responded.")
+        );
     }
     Ok(())
 }
@@ -1538,6 +1711,23 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
     let derived_b = copy("later edition B", open_b)?;
     let cousin_parent = copy("another copy of p9", original)?;
     let cousin = copy("a later copy", cousin_parent)?;
+    let occurrence = record(
+        Kind::Occurrence,
+        "a catalogued physical manuscript",
+        vec![link("manuscript", original)],
+    )?;
+    let through_occurrence = copy("transcription of the physical manuscript", occurrence)?;
+    let annotated = record(
+        Kind::Derivation,
+        "annotated copy of p9",
+        ["folio 4", "folio 7"]
+            .map(|folio| profile::Link {
+                qualifier: folio.into(),
+                ..link("manuscript", original)
+            })
+            .into(),
+    )?;
+    let annotated_copy = copy("edition of the annotated copy", annotated)?;
     let ambiguous = record(
         Kind::Derivation,
         "mixed copy",
@@ -1558,6 +1748,10 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         (p3, p7, Standing::Refuted),
         (p14, p6, Standing::Refuted),
         (p3, cousin, Standing::Refuted),
+        (p3, through_occurrence, Standing::Refuted),
+        (p14, through_occurrence, Standing::Unresolved),
+        (p7, annotated, Standing::Refuted),
+        (p7, annotated_copy, Standing::Refuted),
         (p3, uncertain, Standing::Unresolved),
         (ambiguous, uncertain, Standing::Refuted),
         (missing, from_missing, Standing::Refuted),
@@ -1813,10 +2007,21 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
     let dir = tempdir()?;
     let archive = Archive::memory()?;
     let seed = fixture::seed(&archive)?;
-    let head = archive.head(seed.published)?;
+    let original = archive.head(seed.published)?;
+    let alternate = Query {
+        budget: seed.queries[2].budget + 1,
+        ..seed.queries[2].clone()
+    };
+    let other = evaluation::deposit_receipt(
+        &archive,
+        &original,
+        &alternate,
+        &evaluation::assess(&archive, &original, &alternate)?,
+    )?;
+    let head = archive.snapshot("two comparison receipts", [seed.published].into())?;
     let prior = seed.receipts[2];
     let mut query = seed.queries[2].clone();
-    query.previous_receipts = vec![prior, prior];
+    query.previous_receipts = vec![prior, other];
     let scan_bytes = head
         .objects
         .iter()
@@ -1825,7 +2030,11 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
             Ok(sum + archive.resolve(&head, id, "read")?.len())
         })?;
     let prior_bytes = archive.resolve(&head, prior, "read")?.len();
-    let full_bytes = scan_bytes + PUBLIC.len() + profile::PROFILE.len() + 2 * prior_bytes;
+    let full_bytes = scan_bytes
+        + PUBLIC.len()
+        + profile::PROFILE.len()
+        + prior_bytes
+        + archive.resolve(&head, other, "read")?.len();
     let steps = query.budget * (1 + query.arguments.len()) + query.previous_receipts.len();
     naome_protocol::conformance::save_json(
         &dir.path().join("packet.json"),

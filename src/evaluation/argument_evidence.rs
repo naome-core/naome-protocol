@@ -557,12 +557,19 @@ impl EvaluationContext<'_, '_> {
             .transpose()?;
         if predicate == Some("training-target") {
             let proposition = super::typed_outcome::OutcomeClaim::checked(claim)?;
-            if method == "typed-outcome" && proposition.binds_target() {
+            if method == "typed-outcome" {
                 let outcome = self.doc(argument.one("outcome")?, Kind::Occurrence)?;
-                let profile = self.doc(claim.one("target-profile")?, Kind::Profile)?;
-                proposition.check_value(
-                    &crate::training_target::AttestedTarget::from_occurrence(profile, outcome)?,
-                )?;
+                ensure!(
+                    super::correction::MeasurementUse::from_reading(outcome)
+                        .matches_declared_coordinates(claim),
+                    "typed outcome differs in event or mode"
+                );
+                if proposition.binds_target() {
+                    let profile = self.doc(claim.one("target-profile")?, Kind::Profile)?;
+                    proposition.check_value(
+                        &crate::training_target::AttestedTarget::from_occurrence(profile, outcome)?,
+                    )?;
+                }
             }
         }
         let agrees = |field: &str, source: &Document| {

@@ -944,6 +944,22 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
         assert_eq!(error["argument"], json!(argument));
     }
     assert_eq!(fs::read(&path)?, before_rejection);
+    for field in ["previous_receipts", "required_notices"] {
+        let mut query = original["fields"]["original_query"].clone();
+        query[field] = json!([argument, argument]);
+        let rejected = invoke_stdin(
+            &path,
+            root,
+            &["assess", identifier(&head), "-"],
+            &serde_json::to_vec(&query)?,
+        )?;
+        assert!(!rejected.status.success());
+        let error: Value = serde_json::from_slice(&rejected.stderr)?;
+        assert_eq!(error["code"], "duplicate_query_reference");
+        assert_eq!(error["field"], field);
+        assert_eq!(error["id"], json!(argument));
+    }
+    assert_eq!(fs::read(&path)?, before_rejection);
     let mut obsolete = original.clone();
     obsolete["fields"]["original_transcript"]["obligations"] = json!([]);
     let obsolete = document(root, &path, obsolete)?;
@@ -1363,6 +1379,25 @@ fn label_selectors_are_exclusive_at_every_horizon_and_on_training_readback() -> 
     assert!(!receipt.horizon_complete);
     let view = archive.snapshot("receipts", [case.published].into())?;
     for id in [partial, case.receipts[2]] {
+        for name in ["", "  "] {
+            let failed = invoke(
+                &path,
+                root,
+                &[
+                    "label",
+                    &view.id()?.to_string(),
+                    &id.to_string(),
+                    "synthetic",
+                    "--check",
+                    name,
+                ],
+            )?;
+            assert!(!failed.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&failed.stderr)?["code"],
+                "invalid_label_selector"
+            );
+        }
         let before = fs::read(&path)?;
         let failed = invoke(
             &path,
@@ -1559,6 +1594,35 @@ fn withdrawn_manifest_prevents_receipt_deposit_on_both_inventory_paths() -> Resu
 }
 
 #[test]
+fn repeated_query_references_fail_at_every_public_assessment_entry_point() -> Result<()> {
+    use naome_protocol::evaluation::DuplicateQueryReference;
+    let db = Archive::memory()?;
+    let case = fixture::seed(&db)?;
+    let head = db.head(case.s0)?;
+    let receipt = assess(&db, &head, &case.queries[2])?;
+    for (field, id) in [
+        ("previous_receipts", case.receipts[2]),
+        ("required_notices", case.calibration),
+    ] {
+        let mut query = case.queries[2].clone();
+        if field == "previous_receipts" {
+            query.previous_receipts = vec![id, id];
+        } else {
+            query.required_notices = vec![id, id];
+        }
+        for error in [
+            assess(&db, &head, &query).unwrap_err(),
+            deposit_receipt(&db, &head, &query, &receipt).unwrap_err(),
+            db.assess_and_deposit(case.s0, &query).unwrap_err(),
+        ] {
+            let duplicate = error.downcast_ref::<DuplicateQueryReference>().unwrap();
+            assert_eq!((duplicate.field, duplicate.id), (field, id));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
@@ -1579,7 +1643,10 @@ fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     for _ in 0..2 {
         let failed = invoke(&path, root, &["assess", &head, "query.json"])?;
         assert!(!failed.status.success());
-        assert!(String::from_utf8_lossy(&failed.stderr).contains("duplicate or empty role"));
+        let error: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(error["code"], "duplicate_query_reference");
+        assert_eq!(error["field"], "required_notices");
+        assert_eq!(error["id"], json!(notice));
         assert_eq!(run(&path, root, &["status"])?, status);
         assert_eq!(run(&path, root, &["snapshot", "atomic receipt"])?, head);
     }

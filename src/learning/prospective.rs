@@ -1,10 +1,12 @@
-use super::{RejectionCode, TrainingRejection, TrainingReview};
+use super::{LabelStanding, RejectionCode, TrainingRejection, TrainingReview};
+use crate::evaluation::correction::{MeasurementUse, Notice};
 use crate::{
     profile::{Document, Kind, TrainingAccess},
     store::{AccessUse, Archive, InventoryReader, Snapshot},
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cell::OnceCell,
@@ -213,6 +215,26 @@ impl CutoffPayloads {
     }
 }
 
+fn release_warrant_blocked(
+    trust: &super::TrainingTrust,
+    inventory: &crate::evaluation::ReadInventory,
+    endpoints: &[Id; 2],
+    scope: &str,
+    measurement: MeasurementUse<'_>,
+) -> bool {
+    inventory.notices.iter().any(|&id| {
+        let notice = Notice(&inventory.documents[&id]);
+        notice.blocks_use(scope, measurement)
+            && notice
+                .0
+                .roles("target")
+                .any(|target| endpoints.contains(&target))
+            && !trust
+                .signatures_in(inventory, id, scope, "notice")
+                .is_empty()
+    })
+}
+
 pub(super) fn witnesses(
     review: &TrainingReview<'_>,
     receipt: &Document,
@@ -231,7 +253,8 @@ pub(super) fn witnesses(
     let Some(plan) = request.forecast_plan else {
         return Ok(BTreeSet::new());
     };
-    let (_, historical, _) = historical.as_ref().context("missing receipt inventory")?;
+    let (_, historical, historical_inventory) =
+        historical.as_ref().context("missing receipt inventory")?;
     let mut witnesses = BTreeSet::new();
 
     ensure!(
@@ -248,10 +271,31 @@ pub(super) fn witnesses(
         let argument = store.read_for_training(historical, id, access)?;
         let witness_id = argument.one("release")?;
         let witness = store.read_for_training(historical, witness_id, access)?;
+        let inputs = &historical_inventory.documents;
+        let measurements: Vec<_> = if argument.fields.get("method").and_then(Value::as_str)
+            == Some("simultaneous-bounds")
+        {
+            argument
+                .roles("reading")
+                .map(|id| {
+                    inputs
+                        .get(&id)
+                        .map(MeasurementUse::from_reading)
+                        .unwrap_or_default()
+                })
+                .collect()
+        } else {
+            vec![MeasurementUse::for_argument(&argument, |id| inputs.get(&id)).unwrap_or_default()]
+        };
         ensure!(
             witness.kind == Kind::Occurrence
+                && !measurements.is_empty()
+                && measurements
+                    .iter()
+                    .all(|m| m.matches_declared_coordinates(&witness))
                 && witness.subject == receipt.subject
                 && witness.scope == receipt.scope
+                && argument.roles("plan").all(|declared| declared == plan)
                 && witness.one("plan")? == plan
                 && witness.one("feature-cutoff")? == request.feature_cutoff
                 && witness.field::<bool>("concealed")?
@@ -261,15 +305,44 @@ pub(super) fn witnesses(
                 "missing controlled pre-outcome cutoff"
             )
         );
+        let mut blocked = false;
         let signature = trust
             .signatures(witness_id, &witness.scope, "release")
             .into_iter()
-            .find(|id| store.resolve_for_training(historical, *id, access).is_ok())
+            .filter(|id| store.resolve_for_training(historical, *id, access).is_ok())
+            .find(|&signature| {
+                let inactive = |inventory| {
+                    measurements.iter().any(|&measurement| {
+                        release_warrant_blocked(
+                            trust,
+                            inventory,
+                            &[witness_id, signature],
+                            &witness.scope,
+                            measurement,
+                        )
+                    })
+                };
+                if inactive(historical_inventory) {
+                    return false;
+                }
+                if request.standing == LabelStanding::Current && inactive(&trust.inventory) {
+                    blocked = true;
+                    return false;
+                }
+                true
+            })
             .ok_or_else(|| {
-                TrainingRejection::new(
-                    RejectionCode::ReleaseUnverified,
-                    "no admitted release signature at the receipt horizon",
-                )
+                if blocked {
+                    TrainingRejection::new(
+                        RejectionCode::ReassessmentRequired,
+                        "controlled release warrant no longer applies at the label horizon",
+                    )
+                } else {
+                    TrainingRejection::new(
+                        RejectionCode::ReleaseUnverified,
+                        "no admitted release signature at the receipt horizon",
+                    )
+                }
             })?;
         let mut outcomes: Vec<_> = argument.outcome_inputs().collect();
         ensure!(

@@ -26,9 +26,10 @@ impl<'a> MeasurementUse<'a> {
             .get("predicate")
             .and_then(serde_json::Value::as_str)
         {
-            Some("above" | "within" | "score-above" | "score-within" | "raw-change-above") => {
-                Self::from_reading(claim)
-            }
+            Some(
+                "above" | "within" | "score-above" | "score-within" | "raw-change-above"
+                | "training-target",
+            ) => Self::from_reading(claim),
             _ => Self::default(),
         }
     }
@@ -51,32 +52,28 @@ impl<'a> MeasurementUse<'a> {
         coordinates
     }
 
+    pub(crate) fn coordinate_input(argument: &Document) -> Option<Id> {
+        match argument.fields.get("method")?.as_str()? {
+            "recorded-difference" | "simultaneous-bounds" => argument.roles("reading").next(),
+            "certified-hull" => argument.roles("projection").next(),
+            "typed-outcome" => argument.one("outcome").ok(),
+            "delegated" => argument.one("claim").ok(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn for_argument(
         argument: &Document,
         lookup: impl FnOnce(Id) -> Option<&'a Document>,
     ) -> Option<Self> {
-        let role = match argument.fields.get("method")?.as_str()? {
-            "recorded-difference" | "simultaneous-bounds" => "reading",
-            "certified-hull" => "projection",
-            // Forwarding binds the same claim. A restriction on the original
-            // reading alone does not establish the scope of a new use.
-            "delegated" => {
-                return argument
-                    .one("claim")
-                    .ok()
-                    .and_then(lookup)
-                    .map(Self::from_claim);
-            }
-            _ => return None,
-        };
-        Some(
-            argument
-                .roles(role)
-                .next()
-                .and_then(lookup)
-                .map(Self::from_reading)
-                .unwrap_or_default(),
-        )
+        let input = Self::coordinate_input(argument).and_then(lookup)?;
+        // Forwarding binds the same claim. A restriction on the original
+        // reading alone does not establish the scope of a new use.
+        Some(if argument.fields.get("method")?.as_str()? == "delegated" {
+            Self::from_claim(input)
+        } else {
+            Self::from_reading(input)
+        })
     }
 
     pub(super) fn measured(mode: &'a str, event: i64) -> Self {
@@ -84,6 +81,18 @@ impl<'a> MeasurementUse<'a> {
             mode: Some(mode),
             event: Some(event),
         }
+    }
+
+    pub(crate) fn matches_declared_coordinates(self, record: &Document) -> bool {
+        record.fields.get("mode").is_none_or(|value| {
+            value
+                .as_str()
+                .is_some_and(|mode| !mode.trim().is_empty() && self.mode == Some(mode))
+        }) && record.fields.get("event").is_none_or(|value| {
+            value
+                .as_i64()
+                .is_some_and(|event| self.event == Some(event))
+        })
     }
 
     pub(crate) fn complete(self) -> bool {
@@ -194,6 +203,15 @@ impl<'a> Notice<'a> {
         )
     }
 
+    pub(crate) fn blocks_use(self, scope: &str, measurement: MeasurementUse<'_>) -> bool {
+        self.in_scope(scope)
+            && match self.action() {
+                Some("withdraw") => !self.excludes_current_withdrawal(scope, measurement),
+                Some("challenge" | "replace") => true,
+                _ => false,
+            }
+    }
+
     pub(crate) fn calibration_applies(
         self,
         scope: &str,
@@ -277,13 +295,22 @@ pub(crate) fn calibration_signer(
     correction: Id,
     scope: &str,
 ) -> Option<crate::profile::PublicKey> {
+    signer_for_role(signature, correction, scope, "calibration")
+}
+
+pub(crate) fn signer_for_role(
+    signature: &Document,
+    original: Id,
+    scope: &str,
+    role: &str,
+) -> Option<crate::profile::PublicKey> {
     use crate::profile::{RESEARCH_POLICY, verify_attestation};
     let key = signature.subject.parse().ok()?;
     verify_attestation(
         signature,
-        correction,
+        original,
         scope,
-        "calibration",
+        role,
         RESEARCH_POLICY,
         &[key].into(),
     )

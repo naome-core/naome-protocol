@@ -324,7 +324,7 @@ fn check_measurement(
     index: usize,
     receipt: &Receipt,
     expected: Standing,
-    expected_branches: &[([i64; 2], &str)],
+    expected_branches: &[([i128; 2], &str)],
 ) -> Result<()> {
     ensure!(
         (index < 2 && receipt.result.is_none()) || (index >= 2 && receipt.result == Some(expected)),
@@ -336,7 +336,7 @@ fn check_measurement(
         .map(|branch| match branch {
             crate::evaluation::ReceiptBranch::Measurement { hull, score, .. }
             | crate::evaluation::ReceiptBranch::CertifiedHull { hull, score, .. } => {
-                Ok((*hull, score.as_str()))
+                Ok((hull.0, score.as_str()))
             }
             _ => anyhow::bail!("unexpected non-measurement branch"),
         })
@@ -379,7 +379,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
                view: &Snapshot,
                queries: &[Query],
                expected,
-               branches: &[([i64; 2], &str)]|
+               branches: &[([i128; 2], &str)]|
      -> Result<()> {
         for (index, query) in queries.iter().enumerate() {
             check_measurement(index, &assess(store, view, query)?, expected, branches)?;

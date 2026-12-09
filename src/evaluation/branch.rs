@@ -4,6 +4,52 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+/// Exact integer micrometres. Values outside the research profile's exact JSON
+/// integer range are encoded as canonical decimal strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "[Value; 2]", into = "[Value; 2]")]
+pub struct MeasurementInterval(pub [i128; 2]);
+
+impl From<MeasurementInterval> for [Value; 2] {
+    fn from(interval: MeasurementInterval) -> Self {
+        interval.0.map(|x| {
+            if let Ok(n) = i64::try_from(x) {
+                n.into()
+            } else if let Ok(n) = u64::try_from(x) {
+                n.into()
+            } else {
+                Value::String(x.to_string())
+            }
+        })
+    }
+}
+
+impl TryFrom<[Value; 2]> for MeasurementInterval {
+    type Error = anyhow::Error;
+
+    fn try_from([low, high]: [Value; 2]) -> Result<Self, Self::Error> {
+        fn endpoint(value: Value) -> anyhow::Result<i128> {
+            if let Some(n) = value.as_i64() {
+                return Ok(n.into());
+            }
+            if let Some(n) = value.as_u64() {
+                return Ok(n.into());
+            }
+            let text = value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("expected an exact interval endpoint"))?;
+            let n: i128 = text.parse()?;
+            anyhow::ensure!(
+                !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&n)
+                    && n.to_string() == text,
+                "noncanonical interval endpoint"
+            );
+            Ok(n)
+        }
+        Ok(Self([endpoint(low)?, endpoint(high)?]))
+    }
+}
+
 /// Scientific branches retain the field names committed in historical receipts.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -11,9 +57,9 @@ pub enum ReceiptBranch {
     Measurement {
         bias: i64,
         event: i64,
-        hull: [i64; 2],
-        intervals: Vec<[i64; 2]>,
-        joint: [i64; 2],
+        hull: MeasurementInterval,
+        intervals: Vec<MeasurementInterval>,
+        joint: MeasurementInterval,
         mode: String,
         #[serde(deserialize_with = "Option::deserialize")]
         notice: Option<Id>,
@@ -22,7 +68,7 @@ pub enum ReceiptBranch {
     },
     CertifiedHull {
         event: i64,
-        hull: [i64; 2],
+        hull: MeasurementInterval,
         mode: String,
         score: Status,
     },

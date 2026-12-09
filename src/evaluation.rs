@@ -1,6 +1,6 @@
 mod argument_evidence;
 mod branch;
-pub use branch::ReceiptBranch;
+pub use branch::{MeasurementInterval, ReceiptBranch};
 pub(crate) mod calibration_identity;
 pub(crate) mod correction;
 pub(crate) mod dependency_correction;
@@ -13,7 +13,7 @@ pub(crate) mod notice_coverage;
 mod open_tasks;
 mod query;
 pub(crate) use query::QueryInput;
-pub use query::{DuplicateArgument, Query, SelectedArguments};
+pub use query::{DuplicateArgument, DuplicateQueryReference, Query, SelectedArguments};
 mod question;
 mod replay;
 mod reviewed_warrant;
@@ -104,11 +104,20 @@ impl Standing {
 pub fn default_byte_limit() -> usize {
     64 * 1024 * 1024
 }
-pub(crate) fn check_receipt_budget(query: &Query) -> Result<()> {
+pub(crate) fn validate_query(query: &Query) -> Result<()> {
     ensure!(
         query.budget <= 100_000 && query.byte_limit <= default_byte_limit(),
         "receipt evaluation budget exceeds 100000 steps or 64 MiB"
     );
+    for (field, ids) in [
+        ("previous_receipts", &query.previous_receipts),
+        ("required_notices", &query.required_notices),
+    ] {
+        let mut seen = BTreeSet::new();
+        if let Some(&id) = ids.iter().find(|&&id| !seen.insert(id)) {
+            return Err(DuplicateQueryReference { field, id }.into());
+        }
+    }
     Ok(())
 }
 #[derive(PartialEq, Debug, Serialize, Deserialize)]
@@ -207,6 +216,51 @@ impl<'db> EvaluationContext<'_, 'db> {
             .signature(id, scope, role, trusted)
             .with_context(|| format!("no admissible {role} signature"))
     }
+    fn warrant_signature(
+        &self,
+        original: Id,
+        scope: &str,
+        role: &str,
+        measurement: MeasurementUse<'_>,
+        out: &mut Receipt,
+        withdrawals: &mut WithdrawalChecks,
+    ) -> Result<Id> {
+        let keys: BTreeMap<String, BTreeSet<PublicKey>> = self.policy.field("keys")?;
+        let trusted = keys.get(role).context("no admitted authority for role")?;
+        let evidence = self.evidence_view();
+        let mut candidates = evidence
+            .signatures(original, scope, role, trusted)
+            .peekable();
+        let mut blocked = BTreeSet::new();
+        while let Some(signature) = candidates.next() {
+            let targets = BTreeSet::from([signature]);
+            // Try alternatives without assigning a discarded witness's open tasks to
+            // an intact warrant. In the common single-witness case only check it once.
+            if candidates.peek().is_some()
+                && !matches!(
+                    self.challenged(
+                        scope,
+                        &targets,
+                        measurement,
+                        &mut Receipt::default(),
+                        &mut WithdrawalChecks::default()
+                    ),
+                    Ok(false)
+                )
+            {
+                blocked.insert(signature);
+                continue;
+            }
+            if !self.challenged(scope, &targets, measurement, out, withdrawals)? {
+                return Ok(signature);
+            }
+        }
+        if !blocked.is_empty() {
+            self.challenged(scope, &blocked, measurement, out, withdrawals)?;
+        }
+        anyhow::bail!("no admissible {role} signature")
+    }
+
     fn challenged(
         &self,
         scope: &str,
@@ -285,6 +339,7 @@ impl<'db> EvaluationContext<'_, 'db> {
         a: &Document,
         out: &mut Receipt,
         proof: &mut ArgumentEvidence,
+        withdrawals: &mut WithdrawalChecks,
     ) -> Result<Vec<Standing>> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -315,7 +370,14 @@ impl<'db> EvaluationContext<'_, 'db> {
                     && d.field::<String>("rule")? == name,
                 "delegated test scope mismatch"
             );
-            let sig = self.signed(id, &d.scope, &rule.role)?;
+            let sig = self.warrant_signature(
+                id,
+                &d.scope,
+                &rule.role,
+                MeasurementUse::default(),
+                out,
+                withdrawals,
+            )?;
             let test: String = d.field("test")?;
             let status: Status = d.field("status")?;
             ensure!(
@@ -398,8 +460,10 @@ impl<'db> EvaluationContext<'_, 'db> {
                 }
                 Ok(result)
             }
-            "signed-tests" => self.signed_tests(c, a, out, proof),
-            reviewed_warrant::METHOD => self.reviewed_warrant(c, a, proof, out, pending_cases),
+            "signed-tests" => self.signed_tests(c, a, out, proof, withdrawals),
+            reviewed_warrant::METHOD => {
+                self.reviewed_warrant(c, a, proof, out, pending_cases, withdrawals)
+            }
             "typed-outcome" => {
                 ensure!(
                     c.field::<String>("predicate")? == "training-target",
@@ -417,7 +481,14 @@ impl<'db> EvaluationContext<'_, 'db> {
                 );
                 let target =
                     crate::training_target::AttestedTarget::from_occurrence(profile, outcome)?;
-                let signature = self.signed(outcome_id, &c.scope, "outcome")?;
+                let signature = self.warrant_signature(
+                    outcome_id,
+                    &c.scope,
+                    "outcome",
+                    MeasurementUse::from_reading(outcome),
+                    out,
+                    withdrawals,
+                )?;
                 out.check(
                     "typed outcome",
                     Status::Pass,
@@ -436,7 +507,14 @@ impl<'db> EvaluationContext<'_, 'db> {
             "certified-hull" => {
                 let p_id = a.one("projection")?;
                 let p = self.doc(p_id, Kind::Projection)?;
-                let sig = self.signed(p_id, &p.scope, "projection")?;
+                let sig = self.warrant_signature(
+                    p_id,
+                    &p.scope,
+                    "projection",
+                    MeasurementUse::from_reading(p),
+                    out,
+                    withdrawals,
+                )?;
                 ensure!(
                     p.scope == c.scope
                         && p.subject == c.subject
@@ -444,9 +522,9 @@ impl<'db> EvaluationContext<'_, 'db> {
                         && measurement::matches_registered_rules(c, p),
                     "projection scope or scoring rule mismatch"
                 );
-                let hull = p.field::<[i64; 2]>("hull")?;
-                ensure!(hull[0] <= hull[1], "empty certified hull");
-                let score = Predicate::from_claim(c)?.score(hull);
+                let hull: MeasurementInterval = p.field("hull")?;
+                ensure!(hull.0[0] <= hull.0[1], "empty certified hull");
+                let score = Predicate::from_claim(c)?.score(hull.0);
                 proof.cite(id, p_id);
                 out.branches.push(ReceiptBranch::CertifiedHull {
                     hull,
@@ -478,7 +556,14 @@ impl<'db> EvaluationContext<'_, 'db> {
             }
             "delegated" => {
                 let (original, r) = self.delegated_assessment(c, a)?;
-                let sig = self.signed(original, &c.scope, "assessor")?;
+                let sig = self.warrant_signature(
+                    original,
+                    &c.scope,
+                    "assessor",
+                    MeasurementUse::from_claim(c),
+                    out,
+                    withdrawals,
+                )?;
                 let transcript = replay::delegated_transcript(r)?;
                 out.check(
                     "delegated result",
@@ -630,7 +715,7 @@ impl<'db> EvaluationContext<'_, 'db> {
     }
 }
 pub fn assess(store: &Archive, s: &Snapshot, q: &Query) -> Result<Receipt> {
-    check_receipt_budget(q)?;
+    validate_query(q)?;
     store.with_read_view(|| {
         s.ensure_hydrated()?;
         Ok(assess_with_inventory(store, s, q, &mut ReadInventory::default())?.receipt)
@@ -908,9 +993,33 @@ fn assess_in(
                         && let Ok(inventory) = store.linked_snapshot_in(horizon, h)
                         && inventory.source == source
                         && horizon.covers(&inventory)?
-                        && let Ok(sig) =
-                            view.signed(id, notice_coverage::FRESHNESS_SCOPE, "horizon")
                     {
+                        let scope = notice_coverage::FRESHNESS_SCOPE;
+                        let mut witness = Receipt::default();
+                        let mut witness_withdrawals = WithdrawalChecks::default();
+                        let measurement = MeasurementUse::default();
+                        if !matches!(
+                            view.challenged(
+                                scope,
+                                &BTreeSet::from([id, h]),
+                                measurement,
+                                &mut witness,
+                                &mut witness_withdrawals,
+                            ),
+                            Ok(false)
+                        ) {
+                            continue;
+                        }
+                        let Ok(sig) = view.warrant_signature(
+                            id,
+                            scope,
+                            "horizon",
+                            measurement,
+                            &mut witness,
+                            &mut witness_withdrawals,
+                        ) else {
+                            continue;
+                        };
                         out.check(
                             "notice freshness",
                             Status::Pass,
@@ -967,7 +1076,7 @@ fn assess_in(
 impl Archive {
     /// Assess the selected head using bounded inventory pages and store its receipt atomically.
     pub fn assess_and_deposit(&self, head: Id, query: &Query) -> Result<(Id, Receipt)> {
-        check_receipt_budget(query)?;
+        validate_query(query)?;
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
@@ -981,7 +1090,7 @@ impl Archive {
 }
 
 pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) -> Result<Id> {
-    check_receipt_budget(q)?;
+    validate_query(q)?;
     let transaction = store
         .db
         .is_autocommit()

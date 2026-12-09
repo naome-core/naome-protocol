@@ -1,5 +1,5 @@
 use super::{
-    CALIBRATION_IDENTITY_CHECK, EvaluationContext, Receipt, Standing, Status,
+    CALIBRATION_IDENTITY_CHECK, EvaluationContext, MeasurementInterval, Receipt, Standing, Status,
     correction::{
         LinkedCalibrationNotice, MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks,
         require_micrometres,
@@ -521,6 +521,10 @@ impl EvaluationContext<'_, '_> {
         require_micrometres(cal)?;
         let coordinates =
             MeasurementCoordinates::parse(cal.fields.get("mode"), a.fields.get("event"))?;
+        ensure!(
+            coordinates.agrees_with(witness),
+            "controlled release outside the measured event or mode"
+        );
         let MeasurementCoordinates { mode, event } = coordinates;
         let [from, to]: [i64; 2] = cal.field("interval")?;
         ensure!(
@@ -550,6 +554,7 @@ impl EvaluationContext<'_, '_> {
         let mut gauges = BTreeSet::new();
         for id in a.roles("reading") {
             let r = self.doc(id, Kind::Occurrence)?;
+            let gauge: String = r.field("gauge")?;
             ensure!(
                 r.subject == c.subject
                     && r.scope == c.scope
@@ -557,7 +562,8 @@ impl EvaluationContext<'_, '_> {
                     && r.field::<String>("mode")? == mode
                     && r.field::<i64>("event")? == event
                     && r.field::<String>("unit")? == "um"
-                    && gauges.insert(r.field::<String>("gauge")?),
+                    && !gauge.trim().is_empty()
+                    && gauges.insert(gauge),
                 "incompatible or duplicated gauge"
             );
             let [before, after]: [i64; 2] = r.field("positions")?;
@@ -588,10 +594,7 @@ impl EvaluationContext<'_, '_> {
             let mut intervals = vec![];
             for &d in &changes {
                 let corrected = d - i128::from(bias);
-                intervals.push([
-                    i64::try_from(corrected - radius_um)?,
-                    i64::try_from(corrected + radius_um)?,
-                ]);
+                intervals.push([corrected - radius_um, corrected + radius_um]);
             }
             let mut hull = intervals[0];
             let mut joint = hull;
@@ -606,9 +609,9 @@ impl EvaluationContext<'_, '_> {
                 bias,
                 mode: mode.to_owned(),
                 event,
-                intervals,
-                hull,
-                joint,
+                intervals: intervals.into_iter().map(MeasurementInterval).collect(),
+                hull: MeasurementInterval(hull),
+                joint: MeasurementInterval(joint),
                 score,
                 physical: standing,
             });
@@ -650,6 +653,40 @@ pub(super) enum Predicate {
     Within([i64; 2]),
 }
 impl Predicate {
+    pub(super) fn display_claim(claim: &Document) -> Option<String> {
+        let predicate = claim.fields.get("predicate")?.as_str()?;
+        if claim.kind != Kind::Claim
+            || !matches!(
+                predicate,
+                "above" | "within" | "score-above" | "score-within"
+            )
+        {
+            return None;
+        }
+        let Ok(rule) = Self::from_claim(claim) else {
+            return Some("Unrecognized measurement proposition".into());
+        };
+        let quantity = if super::check_only(predicate) {
+            "The scoring hull"
+        } else {
+            "The displacement"
+        };
+        let relation = match (super::check_only(predicate), rule) {
+            (true, Self::Above(t)) => format!("lies entirely above {t} µm"),
+            (false, Self::Above(t)) => format!("exceeds {t} µm"),
+            (_, Self::Within([a, b])) => format!("lies within [{a}, {b}] µm, inclusive"),
+        };
+        let mut text = format!("{quantity} {relation}");
+        if let Some(mode) = claim.fields.get("mode").and_then(Value::as_str) {
+            text.push_str(&format!(" in {mode} mode"));
+        }
+        if let Some(event) = claim.fields.get("event").and_then(Value::as_i64) {
+            text.push_str(&format!(" at event {event}"));
+        }
+        text.push('.');
+        Some(text)
+    }
+
     pub(super) fn from_claim(c: &Document) -> Result<Self> {
         require_micrometres(c)?;
         Ok(match c.field::<String>("predicate")?.as_str() {
@@ -662,14 +699,14 @@ impl Predicate {
             _ => bail!("unknown measurement predicate"),
         })
     }
-    pub(super) fn score(&self, [l, h]: [i64; 2]) -> Status {
+    pub(super) fn score(&self, [l, h]: [i128; 2]) -> Status {
         let pass = match self {
-            Self::Above(t) => l > *t,
-            Self::Within([a, b]) => l >= *a && h <= *b,
+            Self::Above(t) => l > i128::from(*t),
+            Self::Within([a, b]) => l >= i128::from(*a) && h <= i128::from(*b),
         };
         if pass { Status::Pass } else { Status::Fail }
     }
-    fn claim(&self, interval: [i64; 2]) -> Standing {
+    fn claim(&self, interval: [i128; 2]) -> Standing {
         let [l, h] = interval;
         if l > h {
             return Standing::Unresolved;
@@ -678,8 +715,8 @@ impl Predicate {
             return Standing::Supported;
         }
         match self {
-            Self::Above(t) if h <= *t => Standing::Refuted,
-            Self::Within([a, b]) if h < *a || l > *b => Standing::Refuted,
+            Self::Above(t) if h <= i128::from(*t) => Standing::Refuted,
+            Self::Within([a, b]) if h < i128::from(*a) || l > i128::from(*b) => Standing::Refuted,
             _ => Standing::Unresolved,
         }
     }
