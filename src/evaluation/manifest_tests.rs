@@ -206,7 +206,7 @@ fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<(
             vec![link("inventory", archive.deposit_manifest(&west)?)],
         )
     };
-    let retire = |id| -> Result<()> {
+    let retire = |id| -> Result<(Id, Id)> {
         let notice = fixture::put(
             &archive,
             Kind::Notice,
@@ -215,8 +215,8 @@ fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<(
             json!({"action":"withdraw","reason":"Authority corrected its inventory"}),
             vec![link("target", id)],
         )?;
-        fixture::sign(&archive, notice, scope, "notice", 9)?;
-        Ok(())
+        let signature = fixture::sign(&archive, notice, scope, "notice", 9)?;
+        Ok((notice, signature))
     };
     let first = witness(98)?;
     let sig = fixture::sign(&archive, first, scope, "horizon", 5)?;
@@ -230,17 +230,83 @@ fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<(
             check.test == "notice freshness" && check.inputs.contains(&alternative)
         })
     );
-    retire(first)?;
+    let (withdrawal, notice_signature) = retire(first)?;
     let head = archive.snapshot_id("inventory withdrawn", [head].into())?;
-    let (_, receipt) = archive.assess_and_deposit(head, &query)?;
-    assert!(!receipt.horizon_complete);
-    assert!(receipt.open_tasks.keys().any(|task| {
-        task.code == "notice-freshness" && task.authority.as_deref() == Some("West")
-    }));
+    let mut required = query.clone();
+    required.required_notices = vec![withdrawal];
+    for query in [&query, &required] {
+        let (id, receipt) = archive.assess_and_deposit(head, query)?;
+        assert!(!receipt.horizon_complete);
+        assert!(receipt.applicable_notices.contains(&withdrawal));
+        assert!(
+            [first, withdrawal, notice_signature]
+                .into_iter()
+                .all(|id| receipt.dependencies.contains(&id))
+        );
+        assert!(receipt.open_tasks.keys().any(|task| {
+            task.code == "notice-freshness" && task.authority.as_deref() == Some("West")
+        }));
+        assert!(
+            !receipt
+                .obligations()
+                .contains("required notice applicability unknown")
+        );
+        assert!(archive.replay_local_assessment(id)?.matches);
+    }
     fixture::sign(&archive, witness(99)?, scope, "horizon", 5)?;
     let head = archive.snapshot_id("inventory reissued", [head].into())?;
     assert!(archive.assess_and_deposit(head, &query)?.1.horizon_complete);
     assert!(archive.replay_local_assessment(historical)?.matches);
+    Ok(())
+}
+
+#[test]
+fn targeted_notice_lookup_keeps_declared_edge_order() -> Result<()> {
+    let archive = Archive::memory()?;
+    let put_notice = |reason, inputs| {
+        fixture::put(
+            &archive,
+            Kind::Notice,
+            "Field study",
+            "Survey register",
+            json!({"action":"withdraw","reason":reason}),
+            inputs,
+        )
+    };
+    let relevant = [
+        Id::blob(b"first observation"),
+        Id::blob(b"second observation"),
+    ];
+    for sequence in 0_u64..32 {
+        put_notice(
+            "Unrelated reading",
+            vec![link("target", Id::blob(&sequence.to_le_bytes()))],
+        )?;
+    }
+    let notice = put_notice(
+        "Two readings on different sheets",
+        vec![
+            link("target", relevant[1]),
+            link("target", relevant[0]),
+            crate::profile::Link {
+                qualifier: "another sheet".into(),
+                ..link("target", relevant[1])
+            },
+        ],
+    )?;
+    let head = archive.snapshot("notice index", Default::default())?;
+    let index = super::ReadInventory::load(&archive, &head, false)?;
+    assert_eq!(
+        index.matching_notices(&relevant.into()).collect::<Vec<_>>(),
+        [(notice, vec![relevant[1], relevant[0], relevant[1]])]
+    );
+    assert_eq!(
+        index
+            .matching_notices(&[relevant[1]].into())
+            .collect::<Vec<_>>(),
+        [(notice, vec![relevant[1], relevant[1]])]
+    );
+    assert_eq!(index.notices.len(), 33);
     Ok(())
 }
 

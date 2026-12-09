@@ -20,6 +20,8 @@ pub(crate) struct ReadInventory {
     inspected: BTreeMap<Id, bool>,
     remaining_cache_bytes: Option<usize>,
     attestations: BTreeMap<Id, BTreeSet<Id>>,
+    // Keep edge positions so checks preserve the notice's declared target order.
+    notice_targets: BTreeMap<Id, Vec<(Id, usize)>>,
     pub(super) review_alternatives: BTreeMap<Id, BTreeSet<Id>>,
     identity_checks: BTreeSet<Id>,
     skipped_identity_checks: bool,
@@ -130,6 +132,24 @@ impl ReadInventory {
             .map(|&id| (id, &self.documents[&id]))
     }
 
+    pub(super) fn matching_notices(
+        &self,
+        premises: &BTreeSet<Id>,
+    ) -> impl Iterator<Item = (Id, Vec<Id>)> {
+        let mut matches = BTreeMap::<Id, Vec<(usize, Id)>>::new();
+        for &target in premises {
+            if let Some(postings) = self.notice_targets.get(&target) {
+                for &(notice, position) in postings {
+                    matches.entry(notice).or_default().push((position, target));
+                }
+            }
+        }
+        matches.into_iter().map(|(notice, mut targets)| {
+            targets.sort_unstable();
+            (notice, targets.into_iter().map(|(_, id)| id).collect())
+        })
+    }
+
     pub(crate) fn identity_checks(&self) -> Result<&BTreeSet<Id>> {
         ensure!(
             !self.skipped_identity_checks,
@@ -143,7 +163,14 @@ impl ReadInventory {
             Ok(document) => {
                 match search_role(&document) {
                     SearchRole::Notice => {
-                        self.notices.insert(id);
+                        if self.notices.insert(id) {
+                            for (position, target) in document.roles("target").enumerate() {
+                                self.notice_targets
+                                    .entry(target)
+                                    .or_default()
+                                    .push((id, position));
+                            }
+                        }
                     }
                     SearchRole::Attestation => {
                         if let Ok(target) = document.one("signed-original") {

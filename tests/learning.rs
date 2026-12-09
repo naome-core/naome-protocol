@@ -200,9 +200,15 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     let source = Archive::memory()?;
     let trial = fixture::seed(&source)?;
     let mut query = trial.queries[2].clone();
+    let mut policy = source.read(&source.head(trial.s0)?, query.policy, "read")?;
+    policy.fields.get_mut("keys").unwrap()["notice"] = json!([hex::encode(
+        fixture::fixture_key(9).verifying_key().to_bytes()
+    )]);
+    query.policy = source.document(&policy, Id::blob(PUBLIC))?;
+    let old = source.snapshot_id("bounded policy", [trial.s0].into())?;
     // Include replay, origin lookup and the label's own grant check in the small archive.
     query.byte_limit = 128 * 1024;
-    let (receipt, _) = source.assess_and_deposit(trial.s0, &query)?;
+    let (receipt, _) = source.assess_and_deposit(old, &query)?;
     let small = source.snapshot("assessed", [trial.published].into())?;
     let mut unindexed = Archive::memory()?;
     unindexed.import_trusted_bundle(&source.export(&small, "read")?)?;
@@ -249,6 +255,49 @@ fn issuing_a_label_bounds_origin_discovery_on_local_and_imported_heads() -> Resu
     assert_eq!(
         receiver.label(&received, receipt, "synthetic", LabelSelector::Claim)?,
         expected
+    );
+    Ok(())
+}
+
+#[test]
+fn origin_discovery_stops_within_budget_in_an_unindexed_bundle_without_notice_keys() -> Result<()> {
+    let source = Archive::memory()?;
+    let trial = fixture::seed(&source)?;
+    let original = source.head(trial.s0)?;
+    let mut query = trial.queries[2].clone();
+    query.budget = original.objects.len() + 16;
+    let argument = query.arguments[0];
+    let scope = source.read(&original, argument, "read")?.scope;
+    let witness = fixture::sign(&source, argument, &scope, "data-origin", 7)?;
+    let (receipt, _) = source.assess_and_deposit(trial.s0, &query)?;
+    let small = source.snapshot("issued receipt", [trial.s0].into())?;
+    let mut observations = 0;
+    for sequence in 0..1024 {
+        let record = Document::new(
+            Kind::Occurrence,
+            "Later observations",
+            "field survey",
+            json!({"sequence":sequence}),
+            vec![],
+        )?
+        .encode(Id::blob(PUBLIC))?;
+        if Id::record(&record.encode()) > witness {
+            source.record(&record)?;
+            observations += 1;
+            if observations > query.budget {
+                break;
+            }
+        }
+    }
+    assert!(observations > query.budget);
+    let mut peer = Archive::memory()?;
+    let large = source.snapshot("expanded archive", [small.id()?].into())?;
+    let head = peer.import_trusted_bundle(&source.export(&large, "read")?)?;
+    let label = source.label(&small, receipt, "synthetic", LabelSelector::Claim)?;
+    let view = peer.head(head)?;
+    assert_eq!(
+        peer.label(&view, receipt, "synthetic", LabelSelector::Claim)?,
+        label
     );
     Ok(())
 }

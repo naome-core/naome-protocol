@@ -223,6 +223,7 @@ pub(super) fn attestations(
     let admitted = keys
         .get("data-origin")
         .context("no admitted data-origin keys")?;
+    let notice_keys = keys.get("notice").filter(|keys| !keys.is_empty());
     let mut remaining = declared_arguments(read, receipt, origin)?;
 
     let index = store
@@ -234,7 +235,8 @@ pub(super) fn attestations(
         scanned: Default::default(),
         backlinks: Default::default(),
     };
-    if lookup.index.is_none() {
+    let scan_until_witnesses = lookup.index.is_none() && notice_keys.is_none();
+    if lookup.index.is_none() && !scan_until_witnesses {
         for id in head.records() {
             if let Some(doc) = read_candidate(&view, id, &mut steps, budget)?
                 && matches!(doc.kind, Kind::Attestation | Kind::Notice)
@@ -248,10 +250,20 @@ pub(super) fn attestations(
             }
         }
     }
+    let candidates: Box<dyn Iterator<Item = Result<Id>>> = if scan_until_witnesses {
+        Box::new(head.records().map(Ok))
+    } else {
+        lookup.candidates(&remaining)
+    };
     let mut witnesses = BTreeSet::new();
-    for id in lookup.candidates(&remaining) {
+    for id in candidates {
         let id = id?;
-        let Some(document) = lookup.read_candidate(id, &mut steps, budget)? else {
+        let document = if scan_until_witnesses {
+            read_candidate(&view, id, &mut steps, budget)?
+        } else {
+            lookup.read_candidate(id, &mut steps, budget)?
+        };
+        let Some(document) = document else {
             continue;
         };
         if document.kind != Kind::Attestation {
@@ -271,8 +283,7 @@ pub(super) fn attestations(
             )
             .is_ok()
         {
-            if let Some(notice_keys) = keys.get("notice")
-                && !notice_keys.is_empty()
+            if let Some(notice_keys) = notice_keys
                 && lookup.challenged(id, target, &receipt.scope, notice_keys, &mut steps, budget)?
             {
                 continue;

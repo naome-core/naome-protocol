@@ -270,17 +270,13 @@ impl<'db> EvaluationContext<'_, 'db> {
         withdrawals: &mut WithdrawalChecks,
     ) -> Result<bool> {
         let mut open = false;
-        for &id in &self.inventory.notices {
+        for (id, targets) in self.inventory.matching_notices(premises) {
             let n = &self.inventory.documents[&id];
             if DependencyCorrection::is_correction(n) {
                 continue;
             }
             let notice = Notice(n);
             if !notice.in_scope(scope) {
-                continue;
-            }
-            let targets: Vec<_> = notice.matching_targets(premises).collect();
-            if targets.is_empty() {
                 continue;
             }
             let Ok(signature) = self.signed(id, &n.scope, "notice") else {
@@ -958,28 +954,15 @@ fn assess_in(
                 }
             }
         }
-        for &notice in &q.required_notices {
-            let endpoints = BTreeSet::from([notice]);
-            let applies = !endpoints.is_disjoint(&out.applicable_notices);
-            let excluded = out.frontier.is_empty() && withdrawals.excludes_notice(&endpoints);
-            let input_excluded = out.frontier.is_empty()
-                && !q.arguments.is_empty()
-                && endpoints.iter().any(|id| {
-                    correction_exclusions.get(id) == Some(&q.arguments.len())
-                        && !withdrawals.reaches_calibration_report(*id)
-                });
-            ensure!(
-                applies || excluded || input_excluded,
-                "required notice applicability unknown"
-            );
-        }
-        if let Some(now) = q.current_at {
+        let freshness_complete = if let Some(now) = q.current_at {
             let max_age: u64 = view.policy.field("max_age")?;
             let sources: Vec<String> = view.policy.field("required_sources")?;
             ensure!(!sources.is_empty(), "no current authority named");
             let mut all_fresh = true;
             for source in sources {
                 let mut fresh = false;
+                let mut rejected = Receipt::default();
+                let mut freshness_withdrawals = WithdrawalChecks::default();
                 for (&id, d) in &view.inventory.documents {
                     if d.subject == source
                         && matches!(
@@ -993,47 +976,53 @@ fn assess_in(
                         && let Ok(inventory) = store.linked_snapshot_in(horizon, h)
                         && inventory.source == source
                         && horizon.covers(&inventory)?
+                        && let Ok(admitted) =
+                            view.signed(id, notice_coverage::FRESHNESS_SCOPE, "horizon")
                     {
                         let scope = notice_coverage::FRESHNESS_SCOPE;
-                        let mut witness = Receipt::default();
-                        let mut witness_withdrawals = WithdrawalChecks::default();
                         let measurement = MeasurementUse::default();
-                        if !matches!(
+                        if matches!(
                             view.challenged(
                                 scope,
                                 &BTreeSet::from([id, h]),
                                 measurement,
-                                &mut witness,
-                                &mut witness_withdrawals,
+                                &mut rejected,
+                                &mut freshness_withdrawals,
                             ),
                             Ok(false)
-                        ) {
-                            continue;
-                        }
-                        let Ok(sig) = view.warrant_signature(
+                        ) && let Ok(sig) = view.warrant_signature(
                             id,
                             scope,
                             "horizon",
                             measurement,
-                            &mut witness,
-                            &mut witness_withdrawals,
-                        ) else {
-                            continue;
-                        };
-                        out.check(
-                            "notice freshness",
-                            Status::Pass,
-                            "signed, available authority inventory within permitted age",
-                            &[id, h, sig],
+                            &mut rejected,
+                            &mut freshness_withdrawals,
+                        ) {
+                            out.check(
+                                "notice freshness",
+                                Status::Pass,
+                                "signed, available authority inventory within permitted age",
+                                &[id, h, sig],
+                            );
+                            fresh = true;
+                            break;
+                        }
+                        rejected.check(
+                            "notice freshness witness",
+                            Status::Fail,
+                            "an admitted notice leaves this authority inventory without a fresh warrant",
+                            &[id, h, admitted],
                         );
-                        fresh = true;
-                        break;
                     }
                 }
                 if fresh {
                     assessment.fresh_authorities.insert(source);
                 } else {
                     all_fresh = false;
+                    out.checks.extend(rejected.checks);
+                    out.dependencies.extend(rejected.dependencies);
+                    out.applicable_notices.extend(rejected.applicable_notices);
+                    withdrawals.merge(freshness_withdrawals);
                     let reason =
                         format!("required notice authority unavailable or stale: {source}");
                     let inputs = [q.target, q.policy];
@@ -1047,9 +1036,25 @@ fn assess_in(
                     );
                 }
             }
-            if !all_fresh {
-                return Ok(());
-            }
+            all_fresh
+        } else {
+            true
+        };
+        for &notice in &q.required_notices {
+            let endpoints = BTreeSet::from([notice]);
+            let applies = out.applicable_notices.contains(&notice);
+            let excluded = out.frontier.is_empty() && withdrawals.excludes_notice(&endpoints);
+            let input_excluded = out.frontier.is_empty()
+                && !q.arguments.is_empty()
+                && correction_exclusions.get(&notice) == Some(&q.arguments.len())
+                && !withdrawals.reaches_calibration_report(notice);
+            ensure!(
+                applies || excluded || input_excluded,
+                "required notice applicability unknown"
+            );
+        }
+        if !freshness_complete {
+            return Ok(());
         }
         out.horizon_complete = true;
         if !score {

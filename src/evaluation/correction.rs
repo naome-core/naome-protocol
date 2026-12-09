@@ -429,6 +429,20 @@ pub(crate) struct WithdrawalChecks {
 }
 
 impl WithdrawalChecks {
+    pub(super) fn merge(&mut self, other: Self) {
+        for (notice, premises) in other.withdrawals {
+            let checked = self.withdrawals.entry(notice).or_default();
+            for (target, excluded) in premises {
+                checked
+                    .entry(target)
+                    .and_modify(|previous| *previous &= excluded)
+                    .or_insert(excluded);
+            }
+        }
+        self.calibration_report_corrections
+            .extend(other.calibration_report_corrections);
+    }
+
     pub(super) fn record_calibration(&mut self, notice: Id, calibration: Id, applies: bool) {
         let applicability = if applies {
             WithdrawalApplicability::Applies
