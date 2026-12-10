@@ -1,0 +1,5 @@
+kind: upgrade
+body: Measurement receipts can represent intervals wider than 64-bit arithmetic allowed.
+custom:
+  area: Rust and JSON integrations
+  action: In Rust, read the two `i128` endpoints from the `MeasurementInterval` tuple field. In JSON, accept an integer or a canonical decimal string for each endpoint in `intervals`, `hull` and `joint`. Values below `i64::MIN` or above `u64::MAX` use strings.

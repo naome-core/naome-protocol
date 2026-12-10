@@ -13,6 +13,7 @@ The protocol is designed exclusively for AI agents and other software systems. D
 - Keep `MISSION.md` at the repository root as the concise statement of whom the protocol serves and what it should enable. Use it when evaluating findings against the project mission. Keep repository working instructions in `AGENTS.md`. Both files belong in the repository.
 - Do not add other standalone Markdown documentation, implementation notes, handoffs, test reports, benchmark results, logs, sample databases or other run artifacts to the repository or release packages. Put run results in chat, CI logs or an explicitly requested external research record.
 - Keep test fixtures to the minimum bytes that an automated test actually needs. Generate disposable inputs during the test. Check in fixed inputs or expected bytes only when a test needs an exact reference vector or must reject a specific obsolete encoding. Keep test-only fixtures out of release downloads.
+- For a release, keep one English YAML entry per user-visible change in `.changes/v<Cargo version>/`. Use `kind: change` or `kind: upgrade`, a `body` describing the observed behavior, and `custom.area` naming the affected interface. An upgrade entry also needs `custom.action` with the caller's next step. Put the short opening in `summary.txt`. Run `python3 tools/ci/release_notes.py` for the same read-only preview shown in release PR CI.
 
 ## Implementation and verification
 

@@ -1,0 +1,4 @@
+kind: change
+body: A measurement projection discloses only the scoring rules registered for the claim. If `nao project` reports `projection_publication_pending`, retry the same request at the same path to finish writing the packet.
+custom:
+  area: Signed projections

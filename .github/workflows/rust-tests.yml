@@ -69,6 +69,27 @@ jobs:
           rustc --version --verbose
           cargo --version --verbose
 
+      - name: Preview release notes from the checked-out source
+        id: notes
+        if: ${{ inputs.package_target == 'x86_64-unknown-linux-gnu' && (github.event_name == 'pull_request' || inputs.source_commit != '') }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 tools/ci/release_notes.py > "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
+            printf '\n[Review the changes](%s/%s/compare/%s...%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save release notes separately from distributable packages
+        if: ${{ steps.notes.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes-preview
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+
       - name: Select the native MSVC target explicitly
         if: ${{ runner.os == 'Windows' }}
         run: echo 'CARGO_BUILD_TARGET=x86_64-pc-windows-msvc' >> "$GITHUB_ENV"

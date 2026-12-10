@@ -1,0 +1,4 @@
+kind: change
+body: Reordering possible outcomes or adding an option that can never improve the decision no longer causes an otherwise valid observation plan to fail scoring when the weights are large.
+custom:
+  area: Plan selection

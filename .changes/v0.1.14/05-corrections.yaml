@@ -1,0 +1,4 @@
+kind: change
+body: A calibration correction applies to the event and mode it covers. Withdrawing one attestation leaves another admitted attestation usable. The question view shows the signatures behind a correction.
+custom:
+  area: Corrections

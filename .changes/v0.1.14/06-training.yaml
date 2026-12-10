@@ -1,0 +1,4 @@
+kind: change
+body: Current training extraction rechecks time-limited notices when it runs and records `freshness_checked_at` when freshness was required. A prospective release restricted to an event or mode must cover every reading used by the example.
+custom:
+  area: Training

@@ -1,0 +1,5 @@
+kind: upgrade
+body: An adoption plan with a blank `use_range` or `reassess_when` is rejected with `invalid_adoption_plan`.
+custom:
+  area: Model adoption
+  action: Specify where the model may be used and when its adoption should be reassessed.

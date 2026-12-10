@@ -1,0 +1,4 @@
+kind: change
+body: An exact-ID lookup reports `archive_read_failed` when stored content cannot be read or verified. Search sessions observe withdrawals between requests, and text coverage reflects fields actually omitted from the index.
+custom:
+  area: Search

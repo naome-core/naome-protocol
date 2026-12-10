@@ -1,0 +1,20 @@
+# Render from the selected version directory. Other releases are never included.
+changesDir: .
+unreleasedDir: .
+versionFormat: '## nao {{.Version}}'
+versionHeaderPath: summary.txt
+kindFormat: '### {{.Kind}}'
+kinds:
+  - key: upgrade
+    label: Upgrade notes
+  - key: change
+    label: What changed
+changeFormat: >-
+  {{- if not (and (trim .Body) (trim (default "" .Custom.area))) }}{{ fail (printf "%s needs a body and area" .Filename) }}{{ end -}}
+  {{- if and (eq .Kind "upgrade") (not (trim (default "" .Custom.action))) }}{{ fail (printf "%s needs an upgrade action" .Filename) }}{{ end -}}
+  - **{{ .Custom.area }}.** {{ trim .Body }}{{ with .Custom.action }} {{ trim . }}{{ end }}
+newlines:
+  beforeHeaderFile: 1
+  beforeKind: 1
+  afterKind: 1
+  endOfVersion: 1

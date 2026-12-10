@@ -1,0 +1,1 @@
+Withdrawing one signature no longer invalidates a calibration supported by another admitted signer. Training checks whether the evidence for each example still holds when the example is extracted.

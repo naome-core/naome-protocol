@@ -1,0 +1,5 @@
+kind: upgrade
+body: An assessment query rejects a repeated ID within `previous_receipts` or `required_notices` with `duplicate_query_reference`. The response names the field and the ID.
+custom:
+  area: Assessment queries
+  action: Supply each ID once per list. Keep the producing CLI for exact replay of older receipts.

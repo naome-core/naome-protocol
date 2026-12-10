@@ -1,0 +1,4 @@
+kind: change
+body: A survey can refute a claimed respondent count outside the range its responses allow, even when some forms lack identifiers. The question view preserves the author's wording in `authored_text` alongside the evaluated count when available.
+custom:
+  area: Survey evidence

@@ -1,0 +1,5 @@
+kind: upgrade
+body: A v0.1.13 archive without a search index opens directly. An archive with the v0.1.13 search index returns `unsupported_archive_schema`.
+custom:
+  area: Existing archives
+  action: Keep the original database and v0.1.13 CLI. For each snapshot you need, export its pages with v0.1.13 and import them into a new v0.1.14 archive with `--expected-head`. Rebuild the text index there with `prepare-search --head HEAD --lexical`. This transfers the snapshot's accessible evidence. Local-only state stays in the original database.
