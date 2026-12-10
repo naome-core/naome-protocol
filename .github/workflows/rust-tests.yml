@@ -89,6 +89,12 @@ jobs:
       - name: Test the independent protocol library
         run: cargo test -p naome-protocol --no-default-features --profile "$NAOME_TEST_PROFILE" --locked
 
+      - name: Test the independent CLI and semantic search features
+        if: ${{ inputs.profile == 'test' && inputs.runner == 'ubuntu-24.04' }}
+        run: |
+          cargo test --workspace --no-default-features --features cli --test conformance --locked
+          cargo test --workspace --no-default-features --features semantic-search --lib --test search_media --test search_multilingual --locked
+
       - name: Build nao from locked dependencies
         run: cargo build --workspace --profile "$NAOME_TEST_PROFILE" --locked
 

@@ -13,8 +13,27 @@ The protocol is designed exclusively for AI agents and other software systems. D
 - Keep `MISSION.md` at the repository root as the concise statement of whom the protocol serves and what it should enable. Use it when evaluating findings against the project mission. Keep repository working instructions in `AGENTS.md`. Both files belong in the repository.
 - Do not add other standalone Markdown documentation, implementation notes, handoffs, test reports, benchmark results, logs, sample databases or other run artifacts to the repository or release packages. Put run results in chat, CI logs or an explicitly requested external research record.
 - Keep test fixtures to the minimum bytes that an automated test actually needs. Generate disposable inputs during the test. Check in fixed inputs or expected bytes only when a test needs an exact reference vector or must reject a specific obsolete encoding. Keep test-only fixtures out of release downloads.
-- For a release, keep one English YAML entry per user-visible change in `.changes/v<Cargo version>/`. Use `kind: change` or `kind: upgrade`, a `body` describing the observed behavior, and `custom.area` naming the affected interface. An upgrade entry also needs `custom.action` with the caller's next step. Put the short opening in `summary.txt`. Run `python3 tools/ci/release_notes.py` for the editorial text. Release PR CI adds download links and SHA-256 values after all packages pass. Review the complete `release-notes.md` and eight files in its `release-candidate` artifact.
-- To publish after merge, run **Full Cargo CI** on `main`, keep model qualification enabled and select **Request approval to publish**. Review that run's candidate, then approve its `protocol-release` deployment. Publication uses the artifact from that run and verifies the public tag, notes and asset digests before starting Homebrew sync. Leave publication unchecked for a dry run and supply the full release commit on main, or use the release PR preview. Never approve a deployment on the user's behalf.
+
+## Agent workflow
+
+Use Git, GitHub CLI and Python 3.11 or later. These inspection commands run from the repository root, return JSON and make no changes. The plan describes committed trees. Refresh the base ref before using it for a merge decision.
+
+| Stage | Command | Decision |
+| --- | --- | --- |
+| Plan a change | `python3 tools/ci/workflow.py plan --base origin/main --head HEAD` | Read `qualify_packages`, `qualify_model`, `prepare_candidate` and the paths in `reasons`. Use the public API or CLI for focused local tests. |
+| Inspect a PR | `python3 tools/ci/workflow.py pr <number>` | Read `status` and `next_action`. A successful command can report pending or blocked. Missing or stale evidence cannot produce `eligible`. |
+| Review release files | `python3 tools/ci/release_candidate.py inspect <candidate-dir> --commit <tested-sha> --run <run-id>` | Download the run's `release-candidate` with `gh run download <run-id> -n release-candidate -D <candidate-dir>`. Supply the independently identified CI commit and run. Inspect the release notes after the eight files and notes match their digests. |
+
+**Pull requests and merges.** Open a draft PR. Every PR and merge group runs Rust quality and platform tests on Linux x86-64, macOS ARM64 and Windows x86-64. Linux also exercises each optional Cargo feature independently. CI compares the actual integration tree with its base. Changes to package inputs, model integration, CI or unclassified paths also qualify the native packages, crate and paper. Changes limited to packaged documentation and specifications skip the model installation. Version or release-note changes produce a review candidate with model inference on all three platforms. The same planner drives hosted CI. A main push records the quality and platform results for the actual merged SHA.
+
+Resolve discussions and bring the branch up to date if main advances. For an authorized merge, require `eligible`, use the reported `head_commit` with `gh pr merge <number> --squash --match-head-commit <head_commit>`, and respect GitHub's live rules. The PR head, CI test merge and final main commit can have different SHAs. A successful PR run does not qualify a main SHA for publication.
+
+**Releases.** Keep one English YAML entry per user-visible change in `.changes/v<Cargo version>/`. Use `kind: change` or `kind: upgrade`, a `body` describing observed behavior and `custom.area` naming the interface. An upgrade entry also needs the caller's next step in `custom.action`. Put the opening in `summary.txt`. Run `python3 tools/ci/release_notes.py` for the editorial text.
+
+1. For a dry run, use the release PR preview or dispatch **Full Cargo CI** on current main with model qualification enabled and publication unchecked. A dispatch for an older main commit tests and packages that source without preparing a publication candidate.
+2. With publication authorized, dispatch **Full Cargo CI** on main with model qualification and **Request approval to publish** enabled. Verify successful main push CI for the dispatched SHA and inspect the new candidate from this run. For a PR preview, use the test merge SHA in `ci-plan`. For publication, use the dispatch SHA.
+3. Only the authorized release operator can create the protected version tag. The qualification summary gives the exact command. If the tag exists, verify that it resolves to the candidate commit. Stop on a mismatch. Never move or delete the tag to retry.
+4. Ask the human reviewer to approve the `protocol-release` deployment in that run. Never approve on the user's behalf. The publisher requires the existing matching tag and the approved candidate. Verify the resulting immutable release and follow the downstream Homebrew sync when distribution verification is requested. A tap dispatch alone does not establish that the formula passed its installation tests.
 
 ## Implementation and verification
 

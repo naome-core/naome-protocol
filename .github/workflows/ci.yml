@@ -29,11 +29,39 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
+    outputs:
+      qualify_packages: ${{ steps.plan.outputs.qualify_packages }}
+      qualify_model: ${{ steps.plan.outputs.qualify_model }}
+      prepare_candidate: ${{ steps.plan.outputs.prepare_candidate }}
     steps:
-      - name: Check out repository
+      - name: Check out the tested commit and its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Plan checks for the tested commit
+        id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args+=(--pr-number "$PR_NUMBER" --pr-head "$PR_HEAD")
+          fi
+          python3 tools/ci/workflow.py plan --event "$GITHUB_EVENT_NAME" --base "$BASE" --head "$GITHUB_SHA" "${args[@]}" > "$RUNNER_TEMP/ci-plan.json"
+          cat "$RUNNER_TEMP/ci-plan.json"
+          jq -r '"qualify_packages=\(.qualify_packages)","qualify_model=\(.qualify_model)","prepare_candidate=\(.prepare_candidate)"' "$RUNNER_TEMP/ci-plan.json" >> "$GITHUB_OUTPUT"
+
+      - name: Retain the tested commit and selected checks
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-plan
+          path: ${{ runner.temp }}/ci-plan.json
+          if-no-files-found: error
+          overwrite: true
 
       - name: Verify pinned Rust toolchain
         run: |
@@ -45,8 +73,8 @@ jobs:
       - name: Validate workflow syntax and expressions
         run: python3 tools/ci/check_workflows.py
 
-      - name: Test release preparation and publication checks
-        run: python3 -m unittest discover -s tools/ci -p 'test_release_candidate.py'
+      - name: Test CI routing, merge decisions and publication checks
+        run: python3 -m unittest discover -s tools/ci -p 'test_*.py'
 
       - name: Audit locked dependencies
         run: python3 tools/ci/audit_dependencies.py
@@ -82,10 +110,12 @@ jobs:
 
   release:
     name: Release qualification
-    if: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'task/release-') }}
+    needs: quality
+    if: ${{ needs.quality.outputs.qualify_packages == 'true' }}
     uses: ./.github/workflows/qualify.yml
     with:
-      model_search: true
+      prepare_candidate: ${{ needs.quality.outputs.prepare_candidate == 'true' }}
+      model_search: ${{ needs.quality.outputs.qualify_model == 'true' }}
       reuse_platform_debug: true
 
   linux:
@@ -134,12 +164,14 @@ jobs:
       - name: Verify required jobs
         env:
           NEEDS: ${{ toJSON(needs) }}
-          RELEASE_REQUIRED: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'task/release-') }}
+          RELEASE_REQUIRED: ${{ needs.quality.outputs.qualify_packages }}
         run: |
           if [ "$RELEASE_REQUIRED" = true ]; then
             python3 tools/ci/check_results.py quality linux macos windows_tests release
-          else
+          elif [ "$RELEASE_REQUIRED" = false ]; then
             python3 tools/ci/check_results.py quality linux macos windows_tests release=skipped
+          else
+            exit 1
           fi
       - name: Reject workflow cancellation
         if: ${{ always() && cancelled() }}

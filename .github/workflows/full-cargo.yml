@@ -46,7 +46,8 @@ jobs:
     needs: request
     uses: ./.github/workflows/qualify.yml
     with:
-      release_commit: ${{ inputs.release_commit || (inputs.publish && github.sha) || '' }}
+      release_commit: ${{ inputs.release_commit || (github.ref == 'refs/heads/main' && github.sha) || '' }}
+      prepare_candidate: ${{ github.ref == 'refs/heads/main' && (inputs.release_commit == '' || inputs.release_commit == github.sha) && inputs.model_search }}
       model_search: ${{ inputs.model_search }}
 
   publish:

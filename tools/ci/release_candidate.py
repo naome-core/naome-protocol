@@ -100,6 +100,26 @@ def prepare(packages, output, tag, previous, commit, run_id, editorial):
         shutil.copyfile(packages / rel, output / "assets" / Path(rel).name)
     (output / "release-notes.md").write_bytes((editorial.rstrip() + "\n\n" + footer + "\n").encode())
 
+    manifest = candidate_manifest(output, tag, previous, commit, run_id)
+    (output / "candidate.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
+def candidate_manifest(candidate, tag, previous, commit, run_id):
+    return dict(repository=REPO, tag=tag, previous_tag=previous, commit=commit, workflow_run_id=run_id,
+                notes_sha256=sha256(candidate / "release-notes.md"),
+                assets={name: sha256(candidate / "assets" / name) for name in sorted(names(tag))})
+
+
+def inspect_candidate(candidate, tag, previous, commit, run_id):
+    require(version(tag) > version(previous), "Invalid version order")
+    require(re.fullmatch(r"[a-f0-9]{40}", commit) and re.fullmatch(r"[1-9][0-9]*", run_id), "Invalid commit or run ID")
+    assets = sorted((candidate / "assets").iterdir())
+    require({p.name for p in assets} == names(tag) and all(p.is_file() for p in assets), "Wrong release files")
+    manifest = json.loads((candidate / "candidate.json").read_text())
+    require(manifest == candidate_manifest(candidate, tag, previous, commit, run_id),
+            "Candidate manifest does not match the approved run, commit, notes and assets")
+    return manifest
+
 
 def check_approval(env, commit, reviews, runs):
     require(env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
@@ -122,19 +142,21 @@ def verify_published(release, tag, notes, digests, tagged_commit, commit):
 def publish(candidate, tag, previous, commit, run_id):
     check_approval(os.environ, commit, api(f"actions/runs/{run_id}/approvals"),
                    api(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={commit}&per_page=1")["workflow_runs"])
-    assets = sorted((candidate / "assets").iterdir())
-    require({p.name for p in assets} == names(tag) and all(p.is_file() for p in assets), "Wrong release files")
+    manifest = inspect_candidate(candidate, tag, previous, commit, run_id)
+    assets = [candidate / "assets" / name for name in sorted(manifest["assets"])]
     notes = candidate / "release-notes.md"
     body = notes.read_bytes()
-    digests = {p.name: "sha256:" + sha256(p) for p in assets}
+    digests = {name: "sha256:" + digest for name, digest in manifest["assets"].items()}
     latest = api("releases/latest")
     if latest["tag_name"] != tag:
         require(latest["tag_name"] == previous and version(tag) > version(previous), "Previous stable release changed")
-        require(not any(r["ref"] == f"refs/tags/{tag}" for r in api(f"git/matching-refs/tags/{tag}")), "Tag already exists")
-        subprocess.run(["gh", "release", "create", tag, *assets, "--repo", REPO, "--target", commit,
+        require(any(r["ref"] == f"refs/tags/{tag}" for r in api(f"git/matching-refs/tags/{tag}")),
+                "A release operator must create the protected tag at the qualified commit before approval")
+        require(api(f"commits/refs/tags/{tag}")["sha"] == commit, "Protected tag points to another commit")
+        subprocess.run(["gh", "release", "create", tag, *assets, "--repo", REPO, "--verify-tag",
                         "--title", f"nao {tag}", "--notes-file", notes, "--latest"], check=True)
         latest = api("releases/latest")
-    verify_published(latest, tag, body, digests, api(f"commits/{tag}")["sha"], commit)
+    verify_published(latest, tag, body, digests, api(f"commits/refs/tags/{tag}")["sha"], commit)
 
 
 def main():
@@ -146,7 +168,20 @@ def main():
     for sub in (build, commands.add_parser("publish")):
         sub.add_argument("candidate", type=Path)
         sub.add_argument("previous")
+    review = commands.add_parser("inspect", help="Verify downloaded candidate bytes against the expected CI run and commit")
+    review.add_argument("candidate", type=Path)
+    review.add_argument("--commit", required=True)
+    review.add_argument("--run", required=True)
     args = parser.parse_args()
+    if args.command == "inspect":
+        try:
+            manifest = json.loads((args.candidate / "candidate.json").read_text())
+            result = inspect_candidate(args.candidate, manifest["tag"], manifest["previous_tag"], args.commit, args.run)
+            print(json.dumps(dict(status="verified", next_action="review_release_notes", candidate=result), indent=2))
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            print(json.dumps(dict(status="invalid_candidate", next_action="inspect_qualification", error=str(error))))
+            sys.exit(1)
+        return
     tag = "v" + tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
     if args.command == "previous":
         released = subprocess.check_output(["gh", "api", "--paginate", f"repos/{REPO}/releases?per_page=100",

@@ -9,6 +9,9 @@ on:
       model_search:
         type: boolean
         default: false
+      prepare_candidate:
+        type: boolean
+        default: false
       reuse_platform_debug:
         type: boolean
         default: false
@@ -74,7 +77,7 @@ jobs:
 
       - name: Identify the previous stable release
         id: baseline
-        if: ${{ github.event_name == 'pull_request' || inputs.release_commit == github.sha }}
+        if: ${{ inputs.prepare_candidate }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -92,10 +95,21 @@ jobs:
         if: ${{ steps.baseline.outcome == 'success' }}
         env:
           PREVIOUS: ${{ steps.baseline.outputs.tag }}
+          REQUESTED: ${{ github.event.inputs.publish }}
         run: |
           python3 tools/ci/release_candidate.py prepare "$RUNNER_TEMP/packages" "$RUNNER_TEMP/candidate" "$PREVIOUS"
           echo 'Preview: versioned download links become available after publication.' >> "$GITHUB_STEP_SUMMARY"
           cat "$RUNNER_TEMP/candidate/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUESTED" == true ]]; then
+            tag=$(jq -er .tag "$RUNNER_TEMP/candidate/candidate.json")
+            {
+              echo
+              echo '### Release operator'
+              echo 'Review the candidate and successful main push CI. With release authorization, create the protected tag if absent. Stop if an existing tag resolves to another commit.'
+              printf '\n`gh api --method POST repos/%s/git/refs -f ref=refs/tags/%s -f sha=%s`\n\n' "$GITHUB_REPOSITORY" "$tag" "$GITHUB_SHA"
+              echo 'Then request the human review of this run in the protocol-release environment.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Save the exact files for review and publication
         id: upload

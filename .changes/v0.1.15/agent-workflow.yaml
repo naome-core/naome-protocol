@@ -1,0 +1,4 @@
+kind: change
+body: Repository agents can request a JSON check plan for committed changes, inspect a pull request against its tested merge commit, and verify downloaded release candidates against the expected commit and CI run. The agent instructions include the commands and the release approval steps.
+custom:
+  area: Repository workflows

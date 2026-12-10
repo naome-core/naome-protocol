@@ -117,6 +117,8 @@ class CandidateTest(unittest.TestCase):
         published = dict(tag_name=self.tag, immutable=True, draft=False, prerelease=False, body=notes.read_text(),
                          assets=[dict(name=p.name, state="uploaded", digest="sha256:" + release.sha256(p)) for p in assets])
         latest = [{"tag_name": self.previous}]
+        refs = [{"ref": "refs/tags/" + self.tag}]
+        tagged = {"sha": self.commit}
         def api(path):
             if path == "releases/latest":
                 return latest[0]
@@ -125,17 +127,33 @@ class CandidateTest(unittest.TestCase):
             if path.startswith("actions/workflows/"):
                 return {"workflow_runs": self.runs}
             if path.startswith("git/matching-refs/"):
-                return []
-            if path == "commits/" + self.tag:
-                return {"sha": self.commit}
+                return refs
+            if path == "commits/refs/tags/" + self.tag:
+                return tagged
             self.fail(path)
         def create(argv, check):
             self.assertTrue(check)
             self.assertEqual(argv, ["gh", "release", "create", self.tag, *assets, "--repo", release.REPO,
-                                    "--target", self.commit, "--title", "nao " + self.tag, "--notes-file", notes, "--latest"])
+                                    "--verify-tag", "--title", "nao " + self.tag, "--notes-file", notes, "--latest"])
             latest[0] = published
         with patch.dict("os.environ", self.env), patch.object(release, "api", side_effect=api), \
                 patch.object(release.subprocess, "run", side_effect=create) as mutation:
+            refs[0]["ref"] += "-rc"
+            with self.assertRaisesRegex(ValueError, "must create"):
+                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+            refs[0]["ref"] = "refs/tags/" + self.tag
+            tagged["sha"] = "a" * 40
+            with self.assertRaisesRegex(ValueError, "another commit"):
+                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+            tagged["sha"] = self.commit
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                release.publish(self.output, self.tag, self.previous, self.commit, "1000")
+            original = notes.read_bytes()
+            notes.write_bytes(original + b"changed")
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+            notes.write_bytes(original)
+            self.assertEqual(mutation.call_count, 0)
             for _ in range(2):
                 release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
             self.assertEqual(mutation.call_count, 1)
