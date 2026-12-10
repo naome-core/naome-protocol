@@ -85,7 +85,7 @@ def personal_pr(pr):
 
 
 def approved_head(reviews, head):
-    decisions = [r for r in reviews if r["user"]["id"] == MAINTAINER_ID and
+    decisions = [r for r in reviews if (r.get("user") or {}).get("id") == MAINTAINER_ID and
                  r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")]
     return bool(decisions and decisions[-1]["state"] == "APPROVED" and decisions[-1]["commit_id"] == head)
 

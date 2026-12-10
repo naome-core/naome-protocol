@@ -18,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[2]
 REPO = "naome-core/naome-protocol"
 WEB = f"https://github.com/{REPO}"
 PAPER = "research-evidence-protocol.pdf"
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_NOTES_BYTES = 256 * 1024
+MAX_CANDIDATE_BYTES = 64 * 1024 * 1024
+# Allow room for ZIP headers and compression overhead around a full-size candidate.
+MAX_ZIP_BYTES = MAX_CANDIDATE_BYTES + 1024 * 1024
 TARGETS = {
     "aarch64-apple-darwin": ("macOS ARM64", ".tar.gz"),
     "x86_64-unknown-linux-gnu": ("Linux x86-64", ".tar.gz"),
@@ -73,6 +78,12 @@ def names(tag):
     return {f for _, _, name, sidecar in downloads(tag) for f in (name, sidecar) if f}
 
 
+def check_candidate_sizes(sizes):
+    require(sizes["candidate.json"] <= MAX_MANIFEST_BYTES, f"Manifest exceeds {MAX_MANIFEST_BYTES} bytes")
+    require(sizes["release-notes.md"] <= MAX_NOTES_BYTES, f"Release notes exceed {MAX_NOTES_BYTES} bytes")
+    require(sum(sizes.values()) <= MAX_CANDIDATE_BYTES, f"Unpacked candidate exceeds {MAX_CANDIDATE_BYTES} bytes")
+
+
 def prepare(packages, output, tag, previous, commit, run_id, editorial):
     require(version(tag) > version(previous), f"{tag} must follow {previous}")
     require(run_id.isascii() and run_id.isdecimal() and int(run_id) > 0, "Invalid qualification run ID")
@@ -100,19 +111,22 @@ def prepare(packages, output, tag, previous, commit, run_id, editorial):
                         f"[Getting started]({WEB}/blob/{tag}/README.md) · "
                         f"[Changes since {previous}]({WEB}/compare/{previous}...{tag}) · "
                         f"[Release qualification]({WEB}/actions/runs/{run_id})"])
+    notes = (editorial.rstrip() + "\n\n" + footer + "\n").encode()
+    assets = sorted((packages / rel for rel in expected), key=lambda p: p.name)
+    manifest = candidate_manifest(assets, notes, tag, previous, commit, run_id)
+    encoded = (json.dumps(manifest, indent=2) + "\n").encode()
+    check_candidate_sizes({p.name: p.stat().st_size for p in assets} |
+                          {"candidate.json": len(encoded), "release-notes.md": len(notes)})
     (output / "assets").mkdir(parents=True, exist_ok=False)
-    for rel in sorted(expected):
-        shutil.copyfile(packages / rel, output / "assets" / Path(rel).name)
-    (output / "release-notes.md").write_bytes((editorial.rstrip() + "\n\n" + footer + "\n").encode())
-
-    manifest = candidate_manifest(output, tag, previous, commit, run_id)
-    (output / "candidate.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    for path in assets:
+        shutil.copyfile(path, output / "assets" / path.name)
+    (output / "release-notes.md").write_bytes(notes)
+    (output / "candidate.json").write_bytes(encoded)
 
 
-def candidate_manifest(candidate, tag, previous, commit, run_id):
+def candidate_manifest(assets, notes, tag, previous, commit, run_id):
     return dict(repository=REPO, tag=tag, previous_tag=previous, commit=commit, workflow_run_id=run_id,
-                notes_sha256=sha256(candidate / "release-notes.md"),
-                assets={name: sha256(candidate / "assets" / name) for name in sorted(names(tag))})
+                notes_sha256=hashlib.sha256(notes).hexdigest(), assets={p.name: sha256(p) for p in assets})
 
 
 def inspect_candidate(candidate, tag, previous, commit, run_id):
@@ -121,7 +135,7 @@ def inspect_candidate(candidate, tag, previous, commit, run_id):
     assets = sorted((candidate / "assets").iterdir())
     require({p.name for p in assets} == names(tag) and all(p.is_file() for p in assets), "Wrong release files")
     manifest = json.loads((candidate / "candidate.json").read_text())
-    require(manifest == candidate_manifest(candidate, tag, previous, commit, run_id),
+    require(manifest == candidate_manifest(assets, (candidate / "release-notes.md").read_bytes(), tag, previous, commit, run_id),
             "Candidate manifest does not match the approved run, commit, notes and assets")
     return manifest
 
@@ -135,21 +149,28 @@ def unpack_artifact(directory, artifact_id, digest, run_id, archive=None):
     require(str(metadata["id"]) == artifact_id and metadata["name"] == "release-candidate"
             and str(metadata["workflow_run"]["id"]) == run_id and metadata["digest"] == "sha256:" + digest,
             "Artifact does not match the qualification run, ID and SHA-256")
+    require(metadata["size_in_bytes"] <= MAX_ZIP_BYTES, f"Candidate ZIP exceeds {MAX_ZIP_BYTES} bytes")
     if archive is None:
         archive = directory / "candidate.zip"
         with archive.open("xb") as file:
             subprocess.run(["gh", "api", f"repos/{REPO}/{endpoint}/zip"], stdout=file, check=True)
     candidate = directory / "candidate"
     with archive.open("rb") as file:
+        require(os.fstat(file.fileno()).st_size <= MAX_ZIP_BYTES, f"Candidate ZIP exceeds {MAX_ZIP_BYTES} bytes")
         require(hashlib.file_digest(file, "sha256").hexdigest() == digest, "Downloaded artifact SHA-256 differs")
         file.seek(0)
         with zipfile.ZipFile(file) as zipped:
-            tag = json.loads(zipped.read("candidate.json"))["tag"]
+            entries = zipped.infolist()
+            sizes = {entry.filename: entry.file_size for entry in entries}
+            require(len(entries) == len(sizes), "Duplicate candidate ZIP members")
+            check_candidate_sizes(sizes)
+            require(all(entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for entry in entries),
+                    "Candidate ZIP members must be stored or deflated")
+            with zipped.open("candidate.json") as source:
+                tag = json.loads(source.read(MAX_MANIFEST_BYTES))["tag"]
             version(tag)
             expected = {"candidate.json", "release-notes.md"} | {"assets/" + name for name in names(tag)}
-            entries = zipped.namelist()
-            require(len(entries) == len(set(entries)) and set(entries) - {"assets/"} == expected,
-                    "Wrong candidate ZIP members")
+            require(set(sizes) - {"assets/"} == expected, "Wrong candidate ZIP members")
             (candidate / "assets").mkdir(parents=True)
             for name in sorted(expected):
                 with zipped.open(name) as source, (candidate / name).open("xb") as dest:
@@ -251,7 +272,10 @@ def main():
     build.add_argument("previous")
     publication = commands.add_parser("publish")
     publication.add_argument("previous")
-    review = commands.add_parser("inspect", help="Verify the exact candidate ZIP identified by qualification")
+    review = commands.add_parser("inspect", help="Verify the exact candidate ZIP identified by qualification",
+        description=(f"Verify a stored or deflated candidate ZIP of at most {MAX_ZIP_BYTES} bytes "
+                     f"({MAX_CANDIDATE_BYTES} bytes unpacked). The manifest is limited to {MAX_MANIFEST_BYTES} bytes "
+                     f"and the release notes to {MAX_NOTES_BYTES} bytes."))
     for sub in (publication, review):
         sub.add_argument("--artifact-id", required=True)
         sub.add_argument("--sha256", required=True, help="Artifact ZIP digest from the qualification summary")

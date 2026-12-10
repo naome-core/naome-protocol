@@ -271,6 +271,12 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(allowlist(dict(github_owned_allowed=True, verified_allowed=False,
                                         patterns_allowed=["actions/cache@*"]), {"checkout": {ref}})[0])
 
+    def test_job_identifiers_that_look_like_yaml_booleans_remain_distinct(self):
+        path = ".github/workflows/test.yml"
+        refs = {job: f"example/{job}@{'a' * 40}" for job in ("on", "yes", "off", "no", "true", "false")}
+        content = "jobs:\n" + "".join(f"  {job}: {{steps: [{{uses: {ref}}}]}}\n" for job, ref in refs.items())
+        self.assertEqual(action_references([path], {path: content}.get), set(refs.values()))
+
     def test_local_reusable_workflow_must_exist_in_the_callers_tree(self):
         caller, target = ".github/workflows/ci.yml", ".github/workflows/build.yaml"
         files = {caller: f"jobs: {{build: {{uses: ./{target}}}}}", target: "jobs: {test: {steps: [{run: test}]}}"}
@@ -436,6 +442,16 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(self.decide(reviews=reviews), "maintainer_review_required")
         self.assertEqual(self.decide(reviews=[approval, approval | {"state": "COMMENTED"}]), "eligible")
         self.assertEqual(self.decide(pr=self.pr | {"reviewDecision": "REVIEW_REQUIRED"}), "maintainer_review_required")
+
+    def test_unattributed_reviews_do_not_grant_or_cancel_maintainer_approval(self):
+        approval = dict(user={"id": workflow.MAINTAINER_ID}, state="APPROVED", commit_id="head")
+        for author in (None, {}):
+            with self.subTest(author=author):
+                unknown = approval | {"user": author}
+                self.assertEqual(self.decide(reviews=[unknown]), "maintainer_review_required")
+                self.assertEqual(self.decide(reviews=[unknown, approval]), "eligible")
+                self.assertEqual(self.decide(reviews=[approval, unknown | {"state": "CHANGES_REQUESTED"}]), "eligible")
+                self.assertEqual(self.decide(reviews=[unknown, approval | {"commit_id": "old"}]), "maintainer_review_required")
 
     def test_personal_merge_never_authorizes_an_agent_or_a_foreign_branch(self):
         own = self.pr | dict(author={"id": workflow.MAINTAINER_NODE}, isCrossRepository=False, reviewDecision="REVIEW_REQUIRED")

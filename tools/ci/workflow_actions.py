@@ -11,6 +11,13 @@ def action_references(paths, read, *, source="checkout"):
     except ImportError as error:
         raise ValueError("Install tools/ci/requirements-policy.txt in the policy audit's Python environment") from error
 
+    class WorkflowLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            # Job identifiers are strings even when YAML 1.1 would interpret them as booleans.
+            # Keep SafeLoader's type checks for values, including uses and steps.
+            self.flatten_mapping(node)
+            return {self.construct_scalar(key): self.construct_object(value, deep=deep) for key, value in node.value}
+
     actions, visited = set(), set()
 
     def require(value, kind, location):
@@ -22,7 +29,7 @@ def action_references(paths, read, *, source="checkout"):
         if content is None:
             raise ValueError(f"Cannot read {path}")
         try:
-            return require(yaml.safe_load(content), dict, path)
+            return require(yaml.load(content, Loader=WorkflowLoader), dict, path)
         except yaml.YAMLError as error:
             raise ValueError(f"Invalid YAML in {path}: {error}") from error
 

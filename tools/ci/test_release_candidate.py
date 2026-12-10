@@ -54,6 +54,14 @@ class CandidateTest(unittest.TestCase):
     def prepare(self):
         release.prepare(self.packages, self.output, self.tag, self.previous, self.commit, self.run_id, "Editorial text\n")
 
+    def zip_candidate(self, name, compression=zipfile.ZIP_STORED):
+        path = self.output.parent / name
+        with zipfile.ZipFile(path, "w", compression=compression) as archive:
+            for file in sorted(self.output.rglob("*")):
+                if file.is_file():
+                    archive.write(file, file.relative_to(self.output))
+        return path
+
     def test_previous_release_is_published_stable_reachable_and_older(self):
         published = ["v0.1.9", "v0.1.11", "v0.1.12-rc.1", "v0.1.14", "v0.1.15", "v0.1.16"]
         reachable = ["v0.1.9", "v0.1.11", "v0.1.12-rc.1", "v0.1.13", "v0.1.15", "v0.1.16"]
@@ -74,14 +82,7 @@ class CandidateTest(unittest.TestCase):
 
     def test_inspect_pins_one_artifact_across_two_builds_of_the_same_run(self):
         self.prepare()
-        def zip_candidate(name):
-            path = self.output.parent / name
-            with zipfile.ZipFile(path, "w") as archive:
-                for file in sorted(self.output.rglob("*")):
-                    if file.is_file():
-                        archive.write(file, file.relative_to(self.output))
-            return path
-        first = zip_candidate("first.zip")
+        first = self.zip_candidate("first.zip")
         # A rebuilt native package and its new manifest are internally consistent.
         _, owner, name, sidecar = release.downloads(self.tag)[0]
         binary = self.packages / owner / name
@@ -89,12 +90,12 @@ class CandidateTest(unittest.TestCase):
         (binary.parent / sidecar).write_text(f"{release.sha256(binary)}  {name}\n")
         self.output = self.output.parent / "rebuilt"
         self.prepare()
-        second = zip_candidate("second.zip")
+        second = self.zip_candidate("second.zip")
         artifacts = {41: first, 42: second}
         def api(endpoint):
             artifact_id = int(endpoint.removeprefix("actions/artifacts/"))
             return dict(id=artifact_id, name="release-candidate", workflow_run={"id": int(self.run_id)},
-                        digest="sha256:" + release.sha256(artifacts[artifact_id]))
+                        digest="sha256:" + release.sha256(artifacts[artifact_id]), size_in_bytes=artifacts[artifact_id].stat().st_size)
         for zip_path, artifact_id, digest_from, run, commit, valid in (
             (first, 41, first, self.run_id, self.commit, True),
             (second, 42, second, self.run_id, self.commit, True),
@@ -131,6 +132,47 @@ class CandidateTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
                 release.main()
             publish.assert_not_called()
+
+    def test_inspect_enforces_size_limits_before_opening_any_zip_member(self):
+        self.prepare()
+        archive = self.zip_candidate("preview.zip", zipfile.ZIP_DEFLATED)
+        digest = release.sha256(archive)
+        metadata = dict(id=41, name="release-candidate", workflow_run={"id": int(self.run_id)},
+                        digest="sha256:" + digest, size_in_bytes=archive.stat().st_size)
+        argv = ["release_candidate.py", "inspect", "--archive", str(archive), "--artifact-id", "41", "--sha256", digest,
+                "--commit", self.commit, "--run", self.run_id]
+        with zipfile.ZipFile(archive) as zipped:
+            limits = dict(MAX_MANIFEST_BYTES=zipped.getinfo("candidate.json").file_size,
+                          MAX_NOTES_BYTES=zipped.getinfo("release-notes.md").file_size,
+                          MAX_CANDIDATE_BYTES=sum(i.file_size for i in zipped.infolist()), MAX_ZIP_BYTES=archive.stat().st_size)
+        with patch("sys.argv", argv), patch.object(release, "api", return_value=metadata), patch.multiple(release, **limits):
+            with redirect_stdout(io.StringIO()) as stdout:
+                release.main()
+            self.assertEqual(json.loads(stdout.getvalue())["status"], "verified")
+            for key, reason in (("MAX_MANIFEST_BYTES", "Manifest"), ("MAX_NOTES_BYTES", "Release notes"),
+                                ("MAX_CANDIDATE_BYTES", "Unpacked candidate"), ("MAX_ZIP_BYTES", "Candidate ZIP")):
+                with (self.subTest(limit=key), patch.object(release, key, limits[key] - 1),
+                      patch.object(zipfile.ZipFile, "open", side_effect=AssertionError("Member opened before size checks")),
+                      redirect_stdout(io.StringIO()) as stdout):
+                    with self.assertRaises(SystemExit) as stopped:
+                        release.main()
+                    self.assertEqual(stopped.exception.code, 1)
+                    result = json.loads(stdout.getvalue())
+                    self.assertEqual(result["status"], "invalid_candidate")
+                    self.assertIn(reason, result["error"])
+
+    def test_prepare_does_not_emit_a_candidate_too_large_to_inspect(self):
+        with patch.object(release, "MAX_NOTES_BYTES", 100), self.assertRaisesRegex(ValueError, "Release notes exceed"):
+            self.prepare()
+        self.assertFalse(self.output.exists())
+
+    def test_oversize_remote_zip_is_rejected_before_download(self):
+        metadata = dict(id=41, name="release-candidate", workflow_run={"id": int(self.run_id)},
+                        digest="sha256:" + "a" * 64, size_in_bytes=release.MAX_ZIP_BYTES + 1)
+        with patch.object(release, "api", return_value=metadata), patch.object(release.subprocess, "run") as download:
+            with self.assertRaisesRegex(ValueError, "Candidate ZIP exceeds"):
+                release.unpack_artifact(self.output.parent, "41", "a" * 64, self.run_id)
+            download.assert_not_called()
 
     def test_missing_extra_or_corrupt_file_never_produces_a_candidate(self):
         sidecar = next(self.packages.rglob("*.sha256"))
