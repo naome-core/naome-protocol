@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
+import zlib
 
 import release_candidate as release
 
@@ -165,6 +166,30 @@ class CandidateTest(unittest.TestCase):
         with patch.object(release, "MAX_NOTES_BYTES", 100), self.assertRaisesRegex(ValueError, "Release notes exceed"):
             self.prepare()
         self.assertFalse(self.output.exists())
+
+    def test_inspect_returns_invalid_candidate_for_unreadable_zip_members(self):
+        self.prepare()
+        archive = self.zip_candidate("preview.zip", zipfile.ZIP_DEFLATED)
+        digest = release.sha256(archive)
+        metadata = dict(id=41, name="release-candidate", workflow_run={"id": int(self.run_id)},
+                        digest="sha256:" + digest, size_in_bytes=archive.stat().st_size)
+        argv = ["release_candidate.py", "inspect", "--archive", str(archive), "--artifact-id", "41", "--sha256", digest,
+                "--commit", self.commit, "--run", self.run_id]
+        with zipfile.ZipFile(archive) as zipped:
+            members = zipped.infolist()
+        members[-1].flag_bits |= 1
+        for error, simulate in (
+            ("Encrypted", patch.object(zipfile.ZipFile, "infolist", return_value=members)),
+            ("invalid deflate", patch.object(zipfile.ZipExtFile, "read", side_effect=zlib.error("invalid deflate"))),
+        ):
+            with (self.subTest(error=error), simulate, patch("sys.argv", argv), patch.object(release, "api", return_value=metadata),
+                  redirect_stdout(io.StringIO()) as stdout):
+                with self.assertRaises(SystemExit) as stopped:
+                    release.main()
+                self.assertEqual(stopped.exception.code, 1)
+                result = json.loads(stdout.getvalue())
+                self.assertEqual((result["status"], result["next_action"]), ("invalid_candidate", "inspect_qualification"))
+                self.assertIn(error, result["error"])
 
     def test_oversize_remote_zip_is_rejected_before_download(self):
         metadata = dict(id=41, name="release-candidate", workflow_run={"id": int(self.run_id)},

@@ -58,8 +58,9 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             args+=(--pr-number "$PR_NUMBER" --pr-head "$PR_HEAD")
           fi
-          python3 tools/ci/workflow.py plan --event "$GITHUB_EVENT_NAME" --base "$BASE" --head "$GITHUB_SHA" "${args[@]}" > "$RUNNER_TEMP/ci-plan.json"
-          cat "$RUNNER_TEMP/ci-plan.json"
+          python3 tools/ci/workflow.py plan --event "$GITHUB_EVENT_NAME" --base "$BASE" --head "$GITHUB_SHA" "${args[@]}" > "$RUNNER_TEMP/full-plan.json"
+          cat "$RUNNER_TEMP/full-plan.json"
+          jq -c 'del(.reasons)' "$RUNNER_TEMP/full-plan.json" > "$RUNNER_TEMP/ci-plan.json"
           jq -r '"qualify_packages=\(.qualify_packages)","qualify_model=\(.qualify_model)","prepare_candidate=\(.prepare_candidate)"' "$RUNNER_TEMP/ci-plan.json" >> "$GITHUB_OUTPUT"
 
       - name: Retain the tested commit and selected checks

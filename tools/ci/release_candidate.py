@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "naome-core/naome-protocol"
@@ -164,6 +165,7 @@ def unpack_artifact(directory, artifact_id, digest, run_id, archive=None):
             sizes = {entry.filename: entry.file_size for entry in entries}
             require(len(entries) == len(sizes), "Duplicate candidate ZIP members")
             check_candidate_sizes(sizes)
+            require(not any(entry.flag_bits & 1 for entry in entries), "Encrypted candidate ZIP members are not supported")
             require(all(entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for entry in entries),
                     "Candidate ZIP members must be stored or deflated")
             with zipped.open("candidate.json") as source:
@@ -294,7 +296,7 @@ def main():
                 print(json.dumps(dict(status="verified", next_action="review_release_notes", artifact_id=args.artifact_id,
                                       artifact_sha256=args.sha256, candidate=result,
                                       release_notes=(candidate / "release-notes.md").read_text(encoding="utf-8")), indent=2))
-        except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+        except (OSError, EOFError, KeyError, TypeError, ValueError, zipfile.BadZipFile, zlib.error, subprocess.CalledProcessError) as error:
             print(json.dumps(dict(status="invalid_candidate", next_action="inspect_qualification", error=str(error))))
             sys.exit(1)
         return
