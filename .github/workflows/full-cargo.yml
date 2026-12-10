@@ -56,7 +56,10 @@ jobs:
   publish:
     needs: qualify
     if: ${{ inputs.publish }}
-    environment: protocol-release
+    name: Publish artifact ${{ needs.qualify.outputs.artifact_id }} (SHA-256 ${{ needs.qualify.outputs.artifact_digest }})
+    environment:
+      name: protocol-release
+      url: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts/${{ needs.qualify.outputs.artifact_id }}
     concurrency: protocol-publication
     permissions:
       actions: read
@@ -67,18 +70,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Download the reviewed candidate by immutable artifact ID
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.qualify.outputs.artifact_id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/candidate
       - name: Publish and verify the approved files
         env:
           GH_TOKEN: ${{ github.token }}
           PROTOCOL_RELEASE_POLICY_TOKEN: ${{ secrets.PROTOCOL_RELEASE_POLICY_TOKEN }}
+          ARTIFACT_ID: ${{ needs.qualify.outputs.artifact_id }}
+          ARTIFACT_SHA256: ${{ needs.qualify.outputs.artifact_digest }}
           PREVIOUS: ${{ needs.qualify.outputs.previous }}
-        run: python3 tools/ci/release_candidate.py publish "$RUNNER_TEMP/candidate" "$PREVIOUS"
+        run: python3 tools/ci/release_candidate.py publish "$PREVIOUS" --artifact-id "$ARTIFACT_ID" --sha256 "$ARTIFACT_SHA256"
 
   notify_homebrew:
     needs: publish

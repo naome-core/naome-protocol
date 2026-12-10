@@ -10,7 +10,9 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "naome-core/naome-protocol"
@@ -122,6 +124,37 @@ def inspect_candidate(candidate, tag, previous, commit, run_id):
     return manifest
 
 
+def unpack_artifact(directory, artifact_id, digest, run_id, archive=None):
+    """Verify the exact GitHub ZIP before reading or extracting any candidate files."""
+    require(re.fullmatch(r"[1-9][0-9]*", artifact_id) and re.fullmatch(r"[a-f0-9]{64}", digest),
+            "Invalid artifact ID or SHA-256")
+    endpoint = f"actions/artifacts/{artifact_id}"
+    metadata = api(endpoint)
+    require(str(metadata["id"]) == artifact_id and metadata["name"] == "release-candidate"
+            and str(metadata["workflow_run"]["id"]) == run_id and metadata["digest"] == "sha256:" + digest,
+            "Artifact does not match the qualification run, ID and SHA-256")
+    if archive is None:
+        archive = directory / "candidate.zip"
+        with archive.open("xb") as file:
+            subprocess.run(["gh", "api", f"repos/{REPO}/{endpoint}/zip"], stdout=file, check=True)
+    candidate = directory / "candidate"
+    with archive.open("rb") as file:
+        require(hashlib.file_digest(file, "sha256").hexdigest() == digest, "Downloaded artifact SHA-256 differs")
+        file.seek(0)
+        with zipfile.ZipFile(file) as zipped:
+            tag = json.loads(zipped.read("candidate.json"))["tag"]
+            version(tag)
+            expected = {"candidate.json", "release-notes.md"} | {"assets/" + name for name in names(tag)}
+            entries = zipped.namelist()
+            require(len(entries) == len(set(entries)) and set(entries) - {"assets/"} == expected,
+                    "Wrong candidate ZIP members")
+            (candidate / "assets").mkdir(parents=True)
+            for name in sorted(expected):
+                with zipped.open(name) as source, (candidate / name).open("xb") as dest:
+                    shutil.copyfileobj(source, dest)
+    return candidate
+
+
 def check_approval(env, commit, reviews, runs):
     require(env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and env.get("GITHUB_REF") == "refs/heads/main" and env.get("GITHUB_SHA") == commit,
@@ -169,11 +202,15 @@ def main():
     commands.add_parser("previous")
     build = commands.add_parser("prepare")
     build.add_argument("packages", type=Path)
-    for sub in (build, commands.add_parser("publish")):
-        sub.add_argument("candidate", type=Path)
-        sub.add_argument("previous")
-    review = commands.add_parser("inspect", help="Verify downloaded candidate bytes against the expected CI run and commit")
-    review.add_argument("candidate", type=Path)
+    build.add_argument("candidate", type=Path)
+    build.add_argument("previous")
+    publication = commands.add_parser("publish")
+    publication.add_argument("previous")
+    review = commands.add_parser("inspect", help="Verify the exact candidate ZIP identified by qualification")
+    for sub in (publication, review):
+        sub.add_argument("--artifact-id", required=True)
+        sub.add_argument("--sha256", required=True, help="Artifact ZIP digest from the qualification summary")
+    review.add_argument("--archive", type=Path, help="Verify an existing ZIP instead of downloading by artifact ID")
     review.add_argument("--commit", required=True)
     review.add_argument("--run", required=True)
     args = parser.parse_args()
@@ -181,10 +218,14 @@ def main():
     policy_token = os.environ.pop("PROTOCOL_RELEASE_POLICY_TOKEN", None)
     if args.command == "inspect":
         try:
-            manifest = json.loads((args.candidate / "candidate.json").read_text())
-            result = inspect_candidate(args.candidate, manifest["tag"], manifest["previous_tag"], args.commit, args.run)
-            print(json.dumps(dict(status="verified", next_action="review_release_notes", candidate=result), indent=2))
-        except (OSError, KeyError, TypeError, ValueError) as error:
+            with tempfile.TemporaryDirectory() as tmp:
+                candidate = unpack_artifact(Path(tmp), args.artifact_id, args.sha256, args.run, args.archive)
+                manifest = json.loads((candidate / "candidate.json").read_text())
+                result = inspect_candidate(candidate, manifest["tag"], manifest["previous_tag"], args.commit, args.run)
+                print(json.dumps(dict(status="verified", next_action="review_release_notes", artifact_id=args.artifact_id,
+                                      artifact_sha256=args.sha256, candidate=result,
+                                      release_notes=(candidate / "release-notes.md").read_text(encoding="utf-8")), indent=2))
+        except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
             print(json.dumps(dict(status="invalid_candidate", next_action="inspect_qualification", error=str(error))))
             sys.exit(1)
         return
@@ -202,7 +243,9 @@ def main():
         editorial = subprocess.check_output([sys.executable, ROOT / "tools/ci/release_notes.py"], text=True)
         prepare(args.packages, args.candidate, tag, args.previous, commit, run_id, editorial)
     else:
-        publish(args.candidate, tag, args.previous, commit, run_id, policy_token=policy_token)
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = unpack_artifact(Path(tmp), args.artifact_id, args.sha256, run_id)
+            publish(candidate, tag, args.previous, commit, run_id, policy_token=policy_token)
 
 
 if __name__ == "__main__":

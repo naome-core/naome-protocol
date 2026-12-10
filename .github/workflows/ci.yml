@@ -17,7 +17,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'push' && github.run_id || '' }}
+  # A text edit must never replace a pending run or cancel one already in progress.
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name == 'push' || (github.event.action == 'edited' && !github.event.changes.base)) && github.run_id || '' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -26,7 +27,9 @@ env:
 
 jobs:
   quality:
-    name: Rust quality
+    # Skipped jobs must not report any of the four protected check names.
+    if: &test_source ${{ github.event.action != 'edited' || github.event.changes.base != null }}
+    name: Rust quality${{ github.event.action == 'edited' && !github.event.changes.base && ' (PR text edit)' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -92,6 +95,7 @@ jobs:
         run: cargo doc --workspace --no-deps --all-features --locked
 
   linux_tests:
+    if: *test_source
     name: Cargo (Linux x86_64)
     uses: ./.github/workflows/rust-tests.yml
     with:
@@ -99,6 +103,7 @@ jobs:
       profile: test
 
   macos_tests:
+    if: *test_source
     name: Cargo (macOS ARM64)
     uses: ./.github/workflows/rust-tests.yml
     with:
@@ -106,6 +111,7 @@ jobs:
       profile: test
 
   windows_tests:
+    if: *test_source
     name: Cargo (Windows x86_64)
     uses: ./.github/workflows/rust-tests.yml
     with:
@@ -123,8 +129,8 @@ jobs:
       reuse_platform_debug: true
 
   linux:
-    name: Rust platform (Linux x86_64)
-    if: ${{ always() }}
+    name: Rust platform (Linux x86_64)${{ github.event.action == 'edited' && !github.event.changes.base && ' (PR text edit)' || '' }}
+    if: &finish_source ${{ always() && (github.event.action != 'edited' || github.event.changes.base != null) }}
     needs: linux_tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -139,8 +145,8 @@ jobs:
         run: exit 1
 
   macos:
-    name: Rust platform (macOS ARM64)
-    if: ${{ always() }}
+    name: Rust platform (macOS ARM64)${{ github.event.action == 'edited' && !github.event.changes.base && ' (PR text edit)' || '' }}
+    if: *finish_source
     needs: macos_tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -155,8 +161,8 @@ jobs:
         run: exit 1
 
   required:
-    name: Rust CI
-    if: ${{ always() }}
+    name: Rust CI${{ github.event.action == 'edited' && !github.event.changes.base && ' (PR text edit)' || '' }}
+    if: *finish_source
     needs: [quality, linux, macos, windows_tests, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

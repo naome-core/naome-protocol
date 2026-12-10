@@ -18,6 +18,8 @@ on:
     outputs:
       artifact_id:
         value: ${{ jobs.result.outputs.artifact_id }}
+      artifact_digest:
+        value: ${{ jobs.result.outputs.artifact_digest }}
       previous:
         value: ${{ jobs.result.outputs.previous }}
 
@@ -57,6 +59,7 @@ jobs:
     needs: platform
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
       previous: ${{ steps.baseline.outputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -91,13 +94,37 @@ jobs:
           pattern: nao-*
           path: ${{ runner.temp }}/packages
 
-      - name: Prepare the release and show its complete notes
+      - name: Prepare the release candidate
         if: ${{ steps.baseline.outcome == 'success' }}
         env:
           PREVIOUS: ${{ steps.baseline.outputs.tag }}
-          REQUESTED: ${{ github.event.inputs.publish }}
         run: |
           python3 tools/ci/release_candidate.py prepare "$RUNNER_TEMP/packages" "$RUNNER_TEMP/candidate" "$PREVIOUS"
+
+      - name: Save the exact files for review and publication
+        id: upload
+        if: ${{ steps.baseline.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Identify the uploaded candidate for review
+        if: ${{ steps.upload.outcome == 'success' }}
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_SHA256: ${{ steps.upload.outputs.artifact-digest }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          REQUESTED: ${{ github.event.inputs.publish }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          {
+            printf '### Release candidate for run %s, attempt %s\n\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'Artifact [%s](%s), ZIP SHA-256 `%s`.\n\n' "$ARTIFACT_ID" "$ARTIFACT_URL" "$ARTIFACT_SHA256"
+            printf '`python3 tools/ci/release_candidate.py inspect --commit %s --run %s --artifact-id %s --sha256 %s`\n\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_SHA256"
+          } >> "$GITHUB_STEP_SUMMARY"
           echo 'Preview: versioned download links become available after publication.' >> "$GITHUB_STEP_SUMMARY"
           cat "$RUNNER_TEMP/candidate/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUESTED" == true ]]; then
@@ -110,13 +137,3 @@ jobs:
               echo 'Then request the human review of this run in the protocol-release environment.'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: Save the exact files for review and publication
-        id: upload
-        if: ${{ steps.baseline.outcome == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-candidate
-          path: ${{ runner.temp }}/candidate/
-          if-no-files-found: error
-          compression-level: 0

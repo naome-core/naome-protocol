@@ -132,6 +132,22 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(trigger["branches"], ["main"])
         self.assertLessEqual({"opened", "synchronize", "reopened", "edited"}, set(trigger.get("types", [])))
 
+    def test_text_edits_cannot_cancel_source_jobs_or_report_a_required_check(self):
+        ci = yaml.load((workflow.ROOT / ".github/workflows/ci.yml").read_bytes(), Loader=yaml.BaseLoader)
+        jobs = ci["jobs"]
+        source = "github.event.action != 'edited' || github.event.changes.base != null"
+        text_only = "github.event.action == 'edited' && !github.event.changes.base"
+        self.assertIn(f"({text_only})) && github.run_id", ci["concurrency"]["group"])
+        for job in ("quality", "linux_tests", "macos_tests", "windows_tests"):
+            self.assertEqual(jobs[job]["if"], "${{ " + source + " }}")
+        for job in ("linux", "macos", "required"):
+            self.assertEqual(jobs[job]["if"], "${{ always() && (" + source + ") }}")
+        self.assertEqual(jobs["release"]["needs"], "quality")
+        self.assertEqual(jobs["release"]["if"], "${{ needs.quality.outputs.qualify_packages == 'true' }}")
+        for job, protected in (("quality", "Rust quality"), ("required", "Rust CI"),
+                               ("linux", "Rust platform (Linux x86_64)"), ("macos", "Rust platform (macOS ARM64)")):
+            self.assertEqual(jobs[job]["name"], protected + "${{ " + text_only + " && ' (PR text edit)' || '' }}")
+
     def test_squash_merge_must_be_available_for_external_prs(self):
         def rule(*methods):
             return {"type": "pull_request", "parameters": {"allowed_merge_methods": list(methods)}}

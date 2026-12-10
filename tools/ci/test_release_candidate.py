@@ -1,6 +1,7 @@
 """Public release behavior, with isolated packages and a simulated GitHub publisher."""
 
 import hashlib
+from contextlib import redirect_stdout
 import io
 import json
 import subprocess
@@ -9,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import release_candidate as release
 
@@ -69,6 +71,66 @@ class CandidateTest(unittest.TestCase):
                 self.assertIn(release.sha256(asset), notes)
         for link in ("compare/v0.1.14...v0.1.15", "blob/v0.1.15/README.md", "actions/runs/1234"):
             self.assertIn(link, notes)
+
+    def test_inspect_pins_one_artifact_across_two_builds_of_the_same_run(self):
+        self.prepare()
+        def zip_candidate(name):
+            path = self.output.parent / name
+            with zipfile.ZipFile(path, "w") as archive:
+                for file in sorted(self.output.rglob("*")):
+                    if file.is_file():
+                        archive.write(file, file.relative_to(self.output))
+            return path
+        first = zip_candidate("first.zip")
+        # A rebuilt native package and its new manifest are internally consistent.
+        _, owner, name, sidecar = release.downloads(self.tag)[0]
+        binary = self.packages / owner / name
+        binary.write_bytes(b"second build")
+        (binary.parent / sidecar).write_text(f"{release.sha256(binary)}  {name}\n")
+        self.output = self.output.parent / "rebuilt"
+        self.prepare()
+        second = zip_candidate("second.zip")
+        artifacts = {41: first, 42: second}
+        def api(endpoint):
+            artifact_id = int(endpoint.removeprefix("actions/artifacts/"))
+            return dict(id=artifact_id, name="release-candidate", workflow_run={"id": int(self.run_id)},
+                        digest="sha256:" + release.sha256(artifacts[artifact_id]))
+        for zip_path, artifact_id, digest_from, run, commit, valid in (
+            (first, 41, first, self.run_id, self.commit, True),
+            (second, 42, second, self.run_id, self.commit, True),
+            (first, 42, second, self.run_id, self.commit, False),
+            (first, 42, first, self.run_id, self.commit, False),
+            (second, 42, second, "1000", self.commit, False),
+            (second, 42, second, self.run_id, "a" * 40, False),
+        ):
+            argv = ["release_candidate.py", "inspect", "--archive", str(zip_path), "--artifact-id", str(artifact_id),
+                    "--sha256", release.sha256(digest_from), "--commit", commit, "--run", run]
+            with (self.subTest(args=argv), patch("sys.argv", argv), patch.object(release, "api", side_effect=api),
+                  redirect_stdout(io.StringIO()) as stdout):
+                if valid:
+                    release.main()
+                else:
+                    with self.assertRaises(SystemExit) as stopped:
+                        release.main()
+                    self.assertEqual(stopped.exception.code, 1)
+                result = json.loads(stdout.getvalue())
+                self.assertEqual(result["status"], "verified" if valid else "invalid_candidate")
+                if valid:
+                    self.assertEqual(result["artifact_id"], str(artifact_id))
+                    self.assertEqual(result["artifact_sha256"], release.sha256(zip_path))
+                    self.assertIn(result["candidate"]["assets"][name], result["release_notes"])
+
+        # The protected publisher must not reach release creation with stale ZIP bytes.
+        argv = ["release_candidate.py", "publish", self.previous, "--artifact-id", "42", "--sha256", release.sha256(second)]
+        def stale_download(command, stdout, check):
+            self.assertEqual(command[-1], f"repos/{release.REPO}/actions/artifacts/42/zip")
+            stdout.write(first.read_bytes())
+        with (patch("sys.argv", argv), patch.dict("os.environ", GITHUB_RUN_ID=self.run_id),
+              patch.object(release, "api", side_effect=api), patch.object(release, "git", return_value=self.commit),
+              patch.object(release.subprocess, "run", side_effect=stale_download), patch.object(release, "publish") as publish):
+            with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+                release.main()
+            publish.assert_not_called()
 
     def test_missing_extra_or_corrupt_file_never_produces_a_candidate(self):
         sidecar = next(self.packages.rglob("*.sha256"))
