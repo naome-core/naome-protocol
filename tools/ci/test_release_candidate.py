@@ -180,6 +180,7 @@ class CandidateTest(unittest.TestCase):
         published = dict(tag_name=self.tag, immutable=True, draft=False, prerelease=False, body=notes.read_text(),
                          assets=[dict(name=p.name, state="uploaded", digest="sha256:" + release.sha256(p)) for p in assets])
         latest = [{"tag_name": self.previous}]
+        releases = []
         refs = [{"ref": "refs/tags/" + self.tag}]
         tagged = {"sha": self.commit}
         setting = {"enabled": True}
@@ -196,7 +197,9 @@ class CandidateTest(unittest.TestCase):
                 return latest[0]
             if path == "releases?per_page=100":
                 self.assertTrue(paginate)
-                return [latest[0]]
+                return releases
+            if path == f"releases/tags/{self.tag}":
+                return next(r for r in releases if r["tag_name"] == self.tag and not r["draft"])
             if path.endswith("/approvals"):
                 return self.reviews
             if path.startswith("actions/workflows/"):
@@ -211,6 +214,7 @@ class CandidateTest(unittest.TestCase):
             self.assertEqual(argv, ["gh", "release", "create", self.tag, *assets, "--repo", release.REPO,
                                     "--verify-tag", "--title", "nao " + self.tag, "--notes-file", notes, "--latest"])
             latest[0] = published
+            releases.append(published)
         with patch.dict("os.environ", self.env), patch.object(release, "api", side_effect=api), \
                 patch.object(release.subprocess, "run", side_effect=create) as mutation:
             refs[0]["ref"] += "-rc"
@@ -242,9 +246,27 @@ class CandidateTest(unittest.TestCase):
                 publish()
             self.assertEqual(mutation.call_count, 0)
             setting = {"enabled": True}
+            latest[0] = {"tag_name": "v0.1.16"}
+            with self.assertRaisesRegex(ValueError, "Previous stable release changed"):
+                publish()
+            mutation.assert_not_called()
+            latest[0] = {"tag_name": self.previous}
             for _ in range(2):
                 publish()
             self.assertEqual(mutation.call_count, 1)
+            # A newer latest release changes no bytes of the version we approved.
+            latest[0] = {"tag_name": "v0.1.16"}
+            releases.append(latest[0])
+            publish(token=None)
+            self.assertEqual(latest[0]["tag_name"], "v0.1.16")
+            tagged["sha"] = "a" * 40
+            with self.assertRaisesRegex(ValueError, "Published release or tag"):
+                publish()
+            tagged["sha"] = self.commit
+            published["body"] += "changed"
+            with self.assertRaisesRegex(ValueError, "Published notes"):
+                publish()
+            published["body"] = notes.read_text()
             published["immutable"] = False
             with self.assertRaisesRegex(ValueError, "Published release"):
                 publish()
@@ -271,8 +293,9 @@ class CandidateTest(unittest.TestCase):
             self.assertIsNone(token)
             if path == "releases?per_page=100":
                 self.assertTrue(paginate)
-                return [latest, draft]
-            return {"releases/latest": latest, endpoint: draft, f"actions/runs/{self.run_id}/approvals": self.reviews,
+                return [draft]
+            return {"releases/latest": latest, endpoint: draft, f"releases/tags/{self.tag}": draft,
+                    f"actions/runs/{self.run_id}/approvals": self.reviews,
                     f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={self.commit}&per_page=1": {"workflow_runs": self.runs},
                     f"git/matching-refs/tags/{self.tag}": [{"ref": f"refs/tags/{self.tag}"}],
                     f"commits/refs/tags/{self.tag}": {"sha": self.commit}}[path]
@@ -292,7 +315,8 @@ class CandidateTest(unittest.TestCase):
                 self.assertEqual(command, ["gh", "api", "--method", "PATCH", f"repos/{release.REPO}/{endpoint}",
                                            "-F", "draft=false", "-f", "make_latest=true", "--silent"])
                 self.assertCountEqual(draft["assets"], remote_assets.values())
-                latest.update(draft, draft=False, immutable=True)
+                draft.update(draft=False, immutable=True)
+                latest.update(draft)
                 publications.append(draft["id"])
         def retry():
             release.publish(self.output, self.tag, self.previous, self.commit, self.run_id, policy_token="read-only")
@@ -313,6 +337,11 @@ class CandidateTest(unittest.TestCase):
                 retry()
             mutations.assert_not_called()
             draft["body"] = original
+            latest["tag_name"] = "v0.1.16"
+            with self.assertRaisesRegex(ValueError, "Previous stable release changed"):
+                retry()
+            mutations.assert_not_called()
+            latest["tag_name"] = self.previous
             with self.assertRaises(subprocess.CalledProcessError):
                 retry()
             self.assertFalse(publications)

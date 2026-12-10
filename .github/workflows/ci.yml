@@ -1,4 +1,7 @@
 name: CI
+run-name: >-
+  ${{ github.event.action == 'edited' && !github.event.changes.base && format('PR text edit (run {0})', github.run_id)
+  || format('Source checks for {0}', github.ref_name) }}
 
 on:
   merge_group:

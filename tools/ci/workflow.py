@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REPO = "naome-core/naome-protocol"
 MAINTAINER_ID = 58641694
 MAINTAINER_NODE = "MDQ6VXNlcjU4NjQxNjk0"
+REQUIRED_CHECKS = {"Rust CI", "Rust quality", "Rust platform (Linux x86_64)", "Rust platform (macOS ARM64)"}
 PLATFORMS = ["linux-x86_64", "macos-arm64", "windows-x86_64"]
 REGULAR_DOCS = {"AGENTS.md", "MISSION.md", ".gitignore", ".github/CODEOWNERS",
                 ".github/CONTRIBUTING.md", ".github/pull_request_template.md"}
@@ -80,7 +81,7 @@ def plan(base, head, event, pr_number=None, pr_head=None):
 
 
 def personal_pr(pr):
-    return pr["author"]["id"] == MAINTAINER_NODE and not pr["isCrossRepository"]
+    return (pr.get("author") or {}).get("id") == MAINTAINER_NODE and not pr["isCrossRepository"]
 
 
 def approved_head(reviews, head):
@@ -146,6 +147,9 @@ def decide(pr, check, run, evidence, number, reviews=()):
 
 
 def merge_rules(rules):
+    status_rules = [r["parameters"] for r in rules if r["type"] == "required_status_checks"]
+    actions_checks = {c["context"] for rule in status_rules for c in rule["required_status_checks"]
+                      if c.get("integration_id") == 15368}
     return dict(
         fresh_code_owner_review=any(r["type"] == "pull_request" and
                                     r["parameters"].get("required_approving_review_count", 0) >= 1 and
@@ -153,10 +157,8 @@ def merge_rules(rules):
                                     r["parameters"].get("dismiss_stale_reviews_on_push") for r in rules),
         reviewed_threads=any(r["type"] == "pull_request" and
                              r["parameters"].get("required_review_thread_resolution") for r in rules),
-        current_base_and_actions_gate=any(
-            r["type"] == "required_status_checks" and r["parameters"].get("strict_required_status_checks_policy")
-            and any(c["context"] == "Rust CI" and c.get("integration_id") == 15368
-                    for c in r["parameters"]["required_status_checks"]) for r in rules),
+        current_base_and_actions_gate=REQUIRED_CHECKS <= actions_checks and any(
+            rule["required_status_checks"] and rule.get("strict_required_status_checks_policy") for rule in status_rules),
     )
 
 
@@ -251,7 +253,7 @@ def pr_status(number):
     if initial["status"] == "missing_ci":
         # The aggregate job can be absent while its dependencies are still queued.
         url = f"repos/{REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={pr['headRefOid']}&per_page=100"
-        runs = json.loads(output("gh", "api", url))["workflow_runs"]
+        pages = json.loads(output("gh", "api", "--paginate", "--slurp", url))
         def matches_pr(run):
             if run["pull_requests"]:
                 return any(p["number"] == number for p in run["pull_requests"])
@@ -259,7 +261,16 @@ def pr_status(number):
             head_repo = (pr.get("headRepository") or {}).get("nameWithOwner")
             return (head_repo and run["head_branch"] == pr["headRefName"]
                     and (run.get("head_repository") or {}).get("full_name") == head_repo)
-        current = next((r for r in runs if matches_pr(r)), None)
+        def text_edit(run):
+            # The workflow supplies these titles before any jobs are available.
+            if run["display_title"] == f"PR text edit (run {run['id']})":
+                return True
+            if run["display_title"] == f"Source checks for {number}/merge":
+                return False
+            # A run without an explicit title may still have the skipped text-edit jobs.
+            jobs = json.loads(output("gh", "api", f"repos/{REPO}/actions/runs/{run['id']}/jobs?per_page=100"))
+            return any(job["name"] == "Rust quality (PR text edit)" for job in jobs["jobs"])
+        current = next((r for page in pages for r in page["workflow_runs"] if matches_pr(r) and not text_edit(r)), None)
         if current and current["conclusion"] == "action_required":
             return dict(initial, status="action_required", next_action="inspect_fork_before_authorizing_ci",
                         run_url=current["html_url"])

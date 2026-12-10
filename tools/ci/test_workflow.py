@@ -137,6 +137,8 @@ class PolicyTests(unittest.TestCase):
         jobs = ci["jobs"]
         source = "github.event.action != 'edited' || github.event.changes.base != null"
         text_only = "github.event.action == 'edited' && !github.event.changes.base"
+        self.assertEqual(ci["run-name"], "${{ " + text_only + " && format('PR text edit (run {0})', github.run_id) "
+                         "|| format('Source checks for {0}', github.ref_name) }}")
         self.assertIn(f"({text_only})) && github.run_id", ci["concurrency"]["group"])
         for job in ("quality", "linux_tests", "macos_tests", "windows_tests"):
             self.assertEqual(jobs[job]["if"], "${{ " + source + " }}")
@@ -322,7 +324,8 @@ class StatusTests(unittest.TestCase):
 
     def test_run_without_aggregate_reports_its_outcome_for_the_matching_pr(self):
         pr = self.pr | dict(headRefName="feature", headRepository={"nameWithOwner": "fork/project"}, statusCheckRollup=[])
-        run = self.ci_run | dict(head_branch="feature", head_repository={"full_name": "fork/project"},
+        run = self.ci_run | dict(id=41, display_title="Source checks for 31/merge",
+                                 head_branch="feature", head_repository={"full_name": "fork/project"},
                                  pull_requests=[{"number": 31}])
         for runs, status, action in (
             ([], "missing_ci", "check_workflow_trigger"),
@@ -333,11 +336,42 @@ class StatusTests(unittest.TestCase):
             ([run | {"conclusion": "cancelled", "pull_requests": []}], "ci_unsuccessful", "inspect_ci_jobs"),
             ([run | {"conclusion": "failure", "pull_requests": [{"number": 32}]}], "missing_ci", "check_workflow_trigger"),
         ):
-            with self.subTest(runs=runs), patch.object(workflow, "output", side_effect=[json.dumps(pr), json.dumps({"workflow_runs": runs})]):
+            with self.subTest(runs=runs), patch.object(workflow, "output", side_effect=[json.dumps(pr), json.dumps([{"workflow_runs": runs}])]):
                 result = workflow.pr_status(31)
                 self.assertEqual((result["status"], result["next_action"]), (status, action))
                 if status != "missing_ci":
                     self.assertEqual(result["run_url"], run["html_url"])
+
+    def test_text_edits_do_not_hide_the_source_run_or_stand_in_for_it(self):
+        pr = self.pr | {"statusCheckRollup": []}
+        source = self.ci_run | dict(id=40, display_title="Source checks for 31/merge", pull_requests=[{"number": 31}])
+        edit = source | dict(id=42, html_url="text", display_title="PR text edit (run 42)", status="queued", conclusion=None)
+        finished_edit = edit | dict(id=41, display_title="An edited PR title", status="completed", conclusion="success")
+        for state, conclusion, expected in (("in_progress", None, "pending"), ("completed", "failure", "ci_unsuccessful"),
+                                            ("completed", "action_required", "action_required"), ("completed", "success", "missing_ci")):
+            pages = [{"workflow_runs": [edit, finished_edit]}, {"workflow_runs": [source | dict(status=state, conclusion=conclusion)]}]
+            def output(*args):
+                if args[:2] == ("gh", "pr"):
+                    return json.dumps(pr)
+                if "/workflows/ci.yml/runs?" in args[-1]:
+                    return json.dumps(pages if "--paginate" in args else pages[0])
+                self.assertEqual(args[-1], f"repos/{workflow.REPO}/actions/runs/41/jobs?per_page=100")
+                return json.dumps({"jobs": [{"name": "Rust quality (PR text edit)", "conclusion": "skipped"}]})
+            with self.subTest(state=state, conclusion=conclusion), patch.object(workflow, "output", output):
+                result = workflow.pr_status(31)
+                self.assertEqual(result["status"], expected)
+                if expected != "missing_ci":
+                    self.assertEqual(result["run_url"], source["html_url"])
+                pages.pop()
+                self.assertEqual(workflow.pr_status(31)["status"], "missing_ci")
+
+    def test_source_run_that_failed_before_jobs_existed_is_still_reported(self):
+        run = self.ci_run | dict(id=45, display_title="Fix PR text edit handling", pull_requests=[{"number": 31}],
+                                 conclusion="failure")
+        responses = [self.pr | {"statusCheckRollup": []}, [{"workflow_runs": [run]}], {"jobs": []}]
+        with patch.object(workflow, "output", side_effect=[json.dumps(r) for r in responses]):
+            result = workflow.pr_status(31)
+            self.assertEqual((result["status"], result["run_url"]), ("ci_unsuccessful", run["html_url"]))
 
     def test_external_pr_eligibility_requires_effective_squash_merge(self):
         repo = "repos/" + workflow.REPO
@@ -346,7 +380,7 @@ class StatusTests(unittest.TestCase):
         rules = [dict(type="pull_request", parameters=dict(required_review_thread_resolution=True,
                       required_approving_review_count=1, require_code_owner_review=True, dismiss_stale_reviews_on_push=True)),
                  dict(type="required_status_checks", parameters=dict(strict_required_status_checks_policy=True,
-                      required_status_checks=[dict(context="Rust CI", integration_id=15368)]))]
+                      required_status_checks=[dict(context=c, integration_id=15368) for c in workflow.REQUIRED_CHECKS]))]
         for enabled, methods, expected in ((True, ["squash", "rebase"], "eligible"),
                                            (True, ["rebase"], "policy_mismatch"), (False, ["squash"], "policy_mismatch")):
             rules[0]["parameters"]["allowed_merge_methods"] = methods
@@ -371,15 +405,23 @@ class StatusTests(unittest.TestCase):
                     self.assertEqual(result["next_action"], "inspect_repository_merge_settings_and_main_rules")
 
     def test_effective_rules_require_current_base_and_github_actions_as_source(self):
-        params = dict(strict_required_status_checks_policy=True,
-                      required_status_checks=[dict(context="Rust CI", integration_id=15368)])
+        names = ["Rust CI", "Rust quality", "Rust platform (Linux x86_64)", "Rust platform (macOS ARM64)"]
+        checks = [dict(context=name, integration_id=15368) for name in names]
+        params = dict(strict_required_status_checks_policy=True, required_status_checks=checks)
         review = dict(type="pull_request", parameters=dict(required_review_thread_resolution=True,
                       required_approving_review_count=1, require_code_owner_review=True, dismiss_stale_reviews_on_push=True))
         def rules(parameters):
             return workflow.merge_rules([review, dict(type="required_status_checks", parameters=parameters)])
         self.assertTrue(all(rules(params).values()))
         self.assertFalse(all(rules(params | {"strict_required_status_checks_policy": False}).values()))
-        self.assertFalse(all(rules(params | {"required_status_checks": [dict(context="Rust CI")]}).values()))
+        for check in checks:
+            others = [c for c in checks if c != check]
+            for replacement in ([], [dict(context=check["context"])], [check | {"integration_id": 42}]):
+                with self.subTest(name=check["context"], replacement=replacement):
+                    self.assertFalse(rules(params | {"required_status_checks": others + replacement})["current_base_and_actions_gate"])
+        split = [dict(type="required_status_checks", parameters=dict(strict_required_status_checks_policy=i == 0,
+                      required_status_checks=[c])) for i, c in enumerate(checks)]
+        self.assertTrue(workflow.merge_rules(split)["current_base_and_actions_gate"])
         self.assertFalse(all(workflow.merge_rules([]).values()))
 
     def test_ownership_includes_the_rules_themselves(self):
@@ -401,6 +443,11 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(self.decide(pr=own | {"isCrossRepository": True}, reviews=[]), "maintainer_review_required")
         self.assertEqual(self.decide(pr=own, check=self.check | {"conclusion": "FAILURE"}), "ci_unsuccessful")
         self.assertEqual(self.decide(pr=own | {"mergeStateStatus": "BEHIND"}), "behind")
+
+    def test_bot_pr_without_author_id_requires_current_maintainer_review(self):
+        bot = self.pr | dict(author={"is_bot": True, "login": "app/dependabot"}, isCrossRepository=False)
+        self.assertEqual(self.decide(pr=bot, reviews=[]), "maintainer_review_required")
+        self.assertEqual(self.decide(pr=bot), "eligible")
 
     def test_green_ci_does_not_override_github_merge_state(self):
         for data, expected in [({"isDraft": True}, "draft_ci_passed"), ({"mergeStateStatus": "BEHIND"}, "behind"),

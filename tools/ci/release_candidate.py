@@ -213,11 +213,10 @@ def publish(candidate, tag, previous, commit, run_id, *, policy_token):
     notes = candidate / "release-notes.md"
     body = notes.read_bytes()
     digests = {name: "sha256:" + digest for name, digest in manifest["assets"].items()}
-    latest = api("releases/latest")
-    if latest["tag_name"] != tag:
-        # The publisher's contents-write token can list drafts as well as published releases.
-        matches = [r for r in api("releases?per_page=100", paginate=True) if r["tag_name"] == tag]
-        require(len(matches) <= 1, f"Resolve ambiguous release records for {tag} without changing the tag")
+    # The publisher's contents-write token can list drafts as well as published releases.
+    matches = [r for r in api("releases?per_page=100", paginate=True) if r["tag_name"] == tag]
+    require(len(matches) <= 1, f"Resolve ambiguous release records for {tag} without changing the tag")
+    if not matches or matches[0]["draft"]:
         check_publish_target(tag, previous, commit, policy_token)
         if not matches:
             subprocess.run(["gh", "release", "create", tag, *assets, "--repo", REPO, "--verify-tag",
@@ -239,8 +238,7 @@ def publish(candidate, tag, previous, commit, run_id, *, policy_token):
                 raise DraftConflict(release_id, tag, f"Missing assets after upload: {', '.join(remaining)}")
             subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{REPO}/{endpoint}",
                             "-F", "draft=false", "-f", "make_latest=true", "--silent"], check=True)
-        latest = api("releases/latest")
-    verify_published(latest, tag, body, digests, api(f"commits/refs/tags/{tag}")["sha"], commit)
+    verify_published(api(f"releases/tags/{tag}"), tag, body, digests, api(f"commits/refs/tags/{tag}")["sha"], commit)
 
 
 def main():
