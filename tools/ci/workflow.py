@@ -1,6 +1,7 @@
 """Read-only CI planning and pull request status for NAOME Protocol agents."""
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -12,9 +13,12 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "naome-core/naome-protocol"
+MAINTAINER_ID = 58641694
+MAINTAINER_NODE = "MDQ6VXNlcjU4NjQxNjk0"
 PLATFORMS = ["linux-x86_64", "macos-arm64", "windows-x86_64"]
-REGULAR_DOCS = {"AGENTS.md", "MISSION.md", ".gitignore"}
-EVENTS = ("local", "pull_request", "merge_group", "push", "workflow_dispatch")
+REGULAR_DOCS = {"AGENTS.md", "MISSION.md", ".gitignore", ".github/CODEOWNERS",
+                ".github/CONTRIBUTING.md", ".github/pull_request_template.md"}
+EVENTS = ("local", "pull_request", "merge_group", "push")
 
 
 def output(*args):
@@ -32,7 +36,7 @@ def package_input(path):
         "src/search.rs", "src/store/search_index.rs", "src/cli/search.rs",
     } or path.startswith("tests/search_"):
         return True
-    return not (path in REGULAR_DOCS or path.startswith("tests/") or
+    return not (path in REGULAR_DOCS or path.startswith(("tests/", ".github/ISSUE_TEMPLATE/")) or
                 (path.startswith("src/") and path.endswith(".rs")))
 
 
@@ -40,7 +44,7 @@ def plan(base, head, event, pr_number=None, pr_head=None):
     tested = commit(head)
     result = dict(event=event, tested_commit=tested, platforms=PLATFORMS,
                   qualify_packages=False, qualify_model=False, prepare_candidate=False, reasons=[])
-    if event in ("push", "workflow_dispatch"):
+    if event == "push":
         # Main push CI records platform results. Full Cargo CI owns distribution on main.
         return result
     if not base:
@@ -72,7 +76,17 @@ def plan(base, head, event, pr_number=None, pr_head=None):
     return result
 
 
-def decide(pr, check, run, evidence, number):
+def personal_pr(pr):
+    return pr["author"]["id"] == MAINTAINER_NODE and not pr["isCrossRepository"]
+
+
+def approved_head(reviews, head):
+    decisions = [r for r in reviews if r["user"]["id"] == MAINTAINER_ID and
+                 r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")]
+    return bool(decisions and decisions[-1]["state"] == "APPROVED" and decisions[-1]["commit_id"] == head)
+
+
+def decide(pr, check, run, evidence, number, reviews=()):
     head, base = pr["headRefOid"], pr["baseRefOid"]
     summary = dict(pr_number=number, head_commit=head, base_commit=base,
                    draft=pr["isDraft"], merge_state=pr["mergeStateStatus"],
@@ -92,6 +106,8 @@ def decide(pr, check, run, evidence, number):
     summary["check_url"] = check["detailsUrl"]
     if check["status"] != "COMPLETED":
         return state("pending", "wait_for_ci")
+    if check["conclusion"] == "ACTION_REQUIRED":
+        return state("action_required", "inspect_fork_before_authorizing_ci")
     if check["conclusion"] != "SUCCESS":
         return state("ci_unsuccessful", "inspect_ci_jobs")
     if not run or not evidence:
@@ -113,15 +129,25 @@ def decide(pr, check, run, evidence, number):
     summary["prepare_candidate"] = evidence["prepare_candidate"]
     if pr["isDraft"]:
         return state("draft_ci_passed", "review_changes")
-    if pr["mergeStateStatus"] != "CLEAN" or pr["mergeable"] != "MERGEABLE" or pr["reviewDecision"] in {
-        "REVIEW_REQUIRED", "CHANGES_REQUESTED",
-    }:
+    if pr["reviewDecision"] == "CHANGES_REQUESTED":
+        return state("changes_requested", "address_review")
+    if personal_pr(pr):
+        # The owner cannot approve their own PR. The GitHub UI enforces all other
+        # rules separately. Neither this status nor a green check authorizes a bypass.
+        return state("personal_merge_required", "maintainer_checks_remaining_rules_and_merges")
+    if pr["reviewDecision"] != "APPROVED" or not approved_head(reviews, head):
+        return state("maintainer_review_required", "request_maintainer_review")
+    if pr["mergeStateStatus"] != "CLEAN" or pr["mergeable"] != "MERGEABLE":
         return state("merge_blocked", "inspect_merge_requirements")
     return state("eligible", "merge_only_if_authorized")
 
 
 def merge_rules(rules):
     return dict(
+        fresh_code_owner_review=any(r["type"] == "pull_request" and
+                                    r["parameters"].get("required_approving_review_count", 0) >= 1 and
+                                    r["parameters"].get("require_code_owner_review") and
+                                    r["parameters"].get("dismiss_stale_reviews_on_push") for r in rules),
         reviewed_threads=any(r["type"] == "pull_request" and
                              r["parameters"].get("required_review_thread_resolution") for r in rules),
         current_base_and_actions_gate=any(
@@ -131,8 +157,72 @@ def merge_rules(rules):
     )
 
 
+def sole_code_owner(contents):
+    entries = [line.split() for line in contents.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    return entries == [["*", "@EliasPapavlassopoulos"]]
+
+
+def repository_policy():
+    """Inspect settings with a maintainer's read access. Never repair settings implicitly."""
+    def api(path=""):
+        return json.loads(output("gh", "api", f"repos/{REPO}" + path))
+    rules = api("/rules/branches/main")
+    sources = {i: api(f"/rulesets/{i}") for i in {r["ruleset_id"] for r in rules}}
+    # Only count guarantees from the layer that actually enforces them.
+    baseline = [r for r in rules if sources[r["ruleset_id"]].get("bypass_actors") == []]
+    actor = dict(actor_id=MAINTAINER_ID, actor_type="User", bypass_mode="pull_request")
+    review = [r for r in rules if sources[r["ruleset_id"]].get("bypass_actors") == [actor]]
+    general, personal = merge_rules(baseline), merge_rules(review)
+    owner_dismissal = dict(enabled=True, allowed_actors=[dict(type="User", id=MAINTAINER_ID)])
+    repo = api()
+    actions = api("/actions/permissions")
+    selection = api("/actions/permissions/selected-actions") if actions["allowed_actions"] == "selected" else {}
+    token = api("/actions/permissions/workflow")
+    release = api("/environments/protocol-release")
+    branches = api("/environments/protocol-release/deployment-branch-policies")["branch_policies"]
+    owns_all = False
+    if any(entry["name"] == "CODEOWNERS" for entry in api("/contents/.github?ref=main")):
+        file = api("/contents/.github/CODEOWNERS?ref=main")
+        owns_all = sole_code_owner(base64.b64decode(file["content"]).decode()) and not api("/codeowners/errors?ref=main")["errors"]
+    tag_rules = [api(f"/rulesets/{entry['id']}") for entry in api("/rulesets?targets=tag") if entry["enforcement"] == "active"]
+    checks = dict(
+        main_code_owner=owns_all,
+        release_tag_protection=any(r["conditions"]["ref_name"] == dict(include=["refs/tags/v*"], exclude=[]) and
+                                   {"creation", "update", "deletion"} <= {x["type"] for x in r["rules"]} for r in tag_rules),
+        public_main=not repo["private"] and repo["default_branch"] == "main",
+        current_base_and_actions_gate=general["current_base_and_actions_gate"],
+        resolved_threads_without_bypass=general["reviewed_threads"],
+        fresh_code_owner_review=personal["fresh_code_owner_review"],
+        personal_review_exception=bool(review) and all(
+            {r["type"] for r in sources[s["ruleset_id"]]["rules"]} == {"pull_request"} for s in review),
+        restricted_review_dismissal=any(r["type"] == "pull_request" and
+            r["parameters"].get("dismissal_restriction") == owner_dismissal for r in review),
+        manual_linear_merge=not repo["allow_auto_merge"] and not repo["allow_merge_commit"] and
+            any(r["type"] == "required_linear_history" for r in baseline),
+        external_ci_approval=api("/actions/permissions/fork-pr-contributor-approval")["approval_policy"] == "all_external_contributors",
+        pinned_actions=actions["enabled"] and actions["sha_pinning_required"],
+        explicit_external_actions=selection.get("github_owned_allowed") is False and
+            selection.get("verified_allowed") is False and bool(selection.get("patterns_allowed")) and
+            all(re.fullmatch(r"actions/[a-z0-9-]+@\*", p) for p in selection["patterns_allowed"]),
+        restricted_token=token["default_workflow_permissions"] == "read" and not token["can_approve_pull_request_reviews"],
+        private_security_reports=api("/private-vulnerability-reporting")["enabled"],
+        secret_push_protection=repo["security_and_analysis"]["secret_scanning_push_protection"]["status"] == "enabled",
+        immutable_releases=api("/immutable-releases")["enabled"],
+        main_only_release=release["deployment_branch_policy"] == dict(protected_branches=False, custom_branch_policies=True)
+            and [(b["type"], b["name"]) for b in branches] == [("branch", "main")],
+        personal_publication_approval=not release["can_admins_bypass"] and any(
+            r["type"] == "required_reviewers" and
+            [(v["type"], v["reviewer"]["id"]) for v in r["reviewers"]] == [("User", MAINTAINER_ID)]
+            for r in release["protection_rules"]),
+    )
+    missing = {name for name, value in checks.items() if not value}
+    return dict(status="policy_mismatch" if missing else "verified",
+                next_action=("inspect_main_codeowners" if missing == {"main_code_owner"} else
+                             "inspect_repository_settings" if missing else "none"), checks=checks)
+
+
 def pr_status(number):
-    fields = ("state,url,isDraft,baseRefName,headRefOid,baseRefOid,mergeable,mergeStateStatus,"
+    fields = ("author,isCrossRepository,headRefName,headRepository,state,url,isDraft,baseRefName,headRefOid,baseRefOid,mergeable,mergeStateStatus,"
               "reviewDecision,potentialMergeCommit,statusCheckRollup")
     pr = json.loads(output("gh", "pr", "view", str(number), "--repo", REPO, "--json", fields))
     gates = [c for c in pr["statusCheckRollup"] if c.get("name") == "Rust CI" and c.get("workflowName") == "CI"]
@@ -144,7 +234,12 @@ def pr_status(number):
         # The aggregate job can be absent while its dependencies are still queued.
         url = f"repos/{REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={pr['headRefOid']}&per_page=100"
         runs = json.loads(output("gh", "api", url))["workflow_runs"]
-        current = next((r for r in runs if any(p["number"] == number for p in r["pull_requests"])), None)
+        current = next((r for r in runs if any(p["number"] == number for p in r["pull_requests"]) or
+                        (r["head_branch"] == pr["headRefName"] and (r.get("head_repository") or {}).get("full_name") ==
+                         (pr.get("headRepository") or {}).get("nameWithOwner") and pr.get("headRepository"))), None)
+        if current and current["conclusion"] == "action_required":
+            return dict(initial, status="action_required", next_action="inspect_fork_before_authorizing_ci",
+                        run_url=current["html_url"])
         if current and current["status"] != "completed":
             return dict(initial, status="pending", next_action="wait_for_ci", run_url=current["html_url"])
     if initial["status"] != "missing_evidence":
@@ -161,8 +256,12 @@ def pr_status(number):
             return decide(pr, gate, run, None, number)
         output("gh", "run", "download", run_id, "--repo", REPO, "--name", "ci-plan", "--dir", directory)
         evidence = json.loads((Path(directory) / "ci-plan.json").read_text())
-    result = decide(pr, gate, run, evidence, number)
-    if result["status"] in ("eligible", "draft_ci_passed"):
+    reviews = []
+    if not pr["isDraft"] and not personal_pr(pr) and pr["reviewDecision"] == "APPROVED":
+        pages = json.loads(output("gh", "api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{number}/reviews?per_page=100"))
+        reviews = [r for page in pages for r in page]
+    result = decide(pr, gate, run, evidence, number, reviews)
+    if result["status"] in ("eligible", "draft_ci_passed", "personal_merge_required"):
         rules = merge_rules(json.loads(output("gh", "api", f"repos/{REPO}/rules/branches/main")))
         result["merge_rules"] = rules
         if not all(rules.values()):
@@ -180,9 +279,12 @@ def main():
     planner.add_argument("--pr-number", type=int)
     planner.add_argument("--pr-head")
     sub.add_parser("pr", help="Inspect GitHub merge state and exact CI evidence").add_argument("number", type=int)
+    sub.add_parser("policy", help="Audit upstream GitHub settings with maintainer read access")
     args = parser.parse_args()
     try:
-        if args.command == "pr":
+        if args.command == "policy":
+            result = repository_policy()
+        elif args.command == "pr":
             result = pr_status(args.number)
         else:
             result = plan(args.base, args.head, args.event, args.pr_number, args.pr_head)

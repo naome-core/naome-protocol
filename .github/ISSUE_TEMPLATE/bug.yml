@@ -1,0 +1,28 @@
+name: Bug report
+description: Report unexpected behavior in the library, CLI, specification or downloads.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic data. Keep credentials, personal information and private archives out of the report. Use private vulnerability reporting for security concerns.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Include the operating system and architecture if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Minimal example
+      description: Which public command, API call or specification example demonstrates the behavior?
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and observed results
+      description: Include the structured error or result fields when available.
+    validations:
+      required: true

@@ -60,8 +60,7 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(workflow.plan(note, bumped, "local")["prepare_candidate"])
         dependency = self.change("Cargo.toml", '[package]\nversion = "0.1.16"\n[dependencies]\n')
         self.assertFalse(workflow.plan(bumped, dependency, "local")["prepare_candidate"])
-        for event in ("push", "workflow_dispatch"):
-            self.assertFalse(workflow.plan(None, bumped, event)["qualify_packages"])
+        self.assertFalse(workflow.plan(None, bumped, "push")["qualify_packages"])
 
     def test_merge_group_rejects_unrelated_range(self):
         self.git("switch", "-qc", "topic")
@@ -100,7 +99,7 @@ class RoutingTests(unittest.TestCase):
 
 class StatusTests(unittest.TestCase):
     pr = dict(headRefOid="head", baseRefOid="base", state="OPEN", isDraft=False, baseRefName="main",
-              mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="", url="pr",
+              mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="APPROVED", url="pr", author={"id": "contributor"}, isCrossRepository=True,
               potentialMergeCommit={"oid": "tested"})
     check = dict(status="COMPLETED", conclusion="SUCCESS", detailsUrl="check")
     ci_run = dict(repository={"full_name": workflow.REPO}, head_sha="head", event="pull_request",
@@ -109,7 +108,8 @@ class StatusTests(unittest.TestCase):
                     pr_number=31, qualify_packages=True, qualify_model=True, prepare_candidate=True)
 
     def decide(self, **changes):
-        args = dict(pr=self.pr, check=self.check, run=self.ci_run, evidence=self.evidence, number=31)
+        args = dict(pr=self.pr, check=self.check, run=self.ci_run, evidence=self.evidence, number=31,
+                    reviews=[dict(user={"id": workflow.MAINTAINER_ID}, state="APPROVED", commit_id="head")])
         return workflow.decide(**(args | changes))["status"]
 
     def test_only_exact_current_pr_may_be_eligible(self):
@@ -126,7 +126,8 @@ class StatusTests(unittest.TestCase):
     def test_effective_rules_require_current_base_and_github_actions_as_source(self):
         params = dict(strict_required_status_checks_policy=True,
                       required_status_checks=[dict(context="Rust CI", integration_id=15368)])
-        review = dict(type="pull_request", parameters={"required_review_thread_resolution": True})
+        review = dict(type="pull_request", parameters=dict(required_review_thread_resolution=True,
+                      required_approving_review_count=1, require_code_owner_review=True, dismiss_stale_reviews_on_push=True))
         def rules(parameters):
             return workflow.merge_rules([review, dict(type="required_status_checks", parameters=parameters)])
         self.assertTrue(all(rules(params).values()))
@@ -134,10 +135,30 @@ class StatusTests(unittest.TestCase):
         self.assertFalse(all(rules(params | {"required_status_checks": [dict(context="Rust CI")]}).values()))
         self.assertFalse(all(workflow.merge_rules([]).values()))
 
+    def test_ownership_includes_the_rules_themselves(self):
+        self.assertTrue(workflow.sole_code_owner((workflow.ROOT / ".github/CODEOWNERS").read_text()))
+        self.assertFalse(workflow.sole_code_owner("src/** @EliasPapavlassopoulos"))
+        self.assertFalse(workflow.sole_code_owner("* @EliasPapavlassopoulos\n.github/ @someone"))
+
+    def test_external_pr_requires_current_personal_github_review(self):
+        approval = dict(user={"id": workflow.MAINTAINER_ID}, state="APPROVED", commit_id="head")
+        for reviews in ([], [approval | {"commit_id": "old"}], [approval | {"user": {"id": 42}}],
+                        [approval, approval | {"state": "DISMISSED"}], [approval, approval | {"state": "CHANGES_REQUESTED"}]):
+            self.assertEqual(self.decide(reviews=reviews), "maintainer_review_required")
+        self.assertEqual(self.decide(reviews=[approval, approval | {"state": "COMMENTED"}]), "eligible")
+        self.assertEqual(self.decide(pr=self.pr | {"reviewDecision": "REVIEW_REQUIRED"}), "maintainer_review_required")
+
+    def test_personal_merge_never_authorizes_an_agent_or_a_foreign_branch(self):
+        own = self.pr | dict(author={"id": workflow.MAINTAINER_NODE}, isCrossRepository=False, reviewDecision="REVIEW_REQUIRED")
+        self.assertEqual(self.decide(pr=own, reviews=[]), "personal_merge_required")
+        self.assertEqual(self.decide(pr=own | {"isCrossRepository": True}, reviews=[]), "maintainer_review_required")
+        self.assertEqual(self.decide(pr=own, check=self.check | {"conclusion": "FAILURE"}), "ci_unsuccessful")
+        self.assertEqual(self.decide(pr=own | {"mergeStateStatus": "BEHIND"}), "behind")
+
     def test_green_ci_does_not_override_github_merge_state(self):
         for data, expected in [({"isDraft": True}, "draft_ci_passed"), ({"mergeStateStatus": "BEHIND"}, "behind"),
                                ({"mergeable": "CONFLICTING"}, "conflict"), ({"mergeStateStatus": "BLOCKED"}, "merge_blocked"),
-                               ({"reviewDecision": "CHANGES_REQUESTED"}, "merge_blocked"), ({"state": "MERGED"}, "merged")]:
+                               ({"reviewDecision": "CHANGES_REQUESTED"}, "changes_requested"), ({"state": "MERGED"}, "merged")]:
             self.assertEqual(self.decide(pr=self.pr | data), expected)
 
 

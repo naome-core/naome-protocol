@@ -1,0 +1,16 @@
+name: Change proposal
+description: Propose a protocol, tooling or documentation improvement.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: Problem and intended outcome
+      description: Who encounters this problem and what should they be able to do?
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example and compatibility impact
+      description: A small example helps. Mention affected callers, existing records or exchange formats when relevant.

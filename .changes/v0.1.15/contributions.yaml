@@ -1,0 +1,4 @@
+kind: change
+body: Contributors can open a bug report or proposal, send sensitive reports privately, and submit a pull request to main. External changes require a current maintainer review. Fork CI approval and code approval are separate decisions.
+custom:
+  area: Open source contributions

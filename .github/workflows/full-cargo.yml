@@ -28,15 +28,18 @@ jobs:
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
-      - name: Validate publication request
+      - name: Validate main qualification request
         env:
           REQUESTED: ${{ inputs.publish }}
           MODEL_SEARCH: ${{ inputs.model_search }}
           SOURCE: ${{ inputs.release_commit || github.sha }}
         run: |
+          [[ "$GITHUB_REPOSITORY" == naome-core/naome-protocol && "$GITHUB_REF" == refs/heads/main ]] || {
+            echo 'Dispatch Full Cargo CI on the upstream main branch. Pull requests qualify their own integration commit.' >&2
+            exit 1
+          }
           if [[ "$REQUESTED" == true ]]; then
-            [[ "$GITHUB_REPOSITORY" == naome-core/naome-protocol && "$GITHUB_REF" == refs/heads/main &&
-               "$SOURCE" == "$GITHUB_SHA" && "$MODEL_SEARCH" == true ]] || {
+            [[ "$SOURCE" == "$GITHUB_SHA" && "$MODEL_SEARCH" == true ]] || {
               echo 'Publication requires the dispatched main commit and full model qualification.' >&2
               exit 1
             }
@@ -46,8 +49,8 @@ jobs:
     needs: request
     uses: ./.github/workflows/qualify.yml
     with:
-      release_commit: ${{ inputs.release_commit || (github.ref == 'refs/heads/main' && github.sha) || '' }}
-      prepare_candidate: ${{ github.ref == 'refs/heads/main' && (inputs.release_commit == '' || inputs.release_commit == github.sha) && inputs.model_search }}
+      release_commit: ${{ inputs.release_commit || github.sha }}
+      prepare_candidate: ${{ (inputs.release_commit == '' || inputs.release_commit == github.sha) && inputs.model_search }}
       model_search: ${{ inputs.model_search }}
 
   publish:
