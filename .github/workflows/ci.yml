@@ -74,7 +74,10 @@ jobs:
         run: python3 tools/ci/check_workflows.py
 
       - name: Test CI routing, merge decisions and publication checks
-        run: python3 -m unittest discover -s tools/ci -p 'test_*.py'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ci-policy"
+          "$RUNNER_TEMP/ci-policy/bin/python" -m pip install --only-binary=:all: --no-deps -r tools/ci/requirements-policy.txt
+          "$RUNNER_TEMP/ci-policy/bin/python" -m unittest discover -s tools/ci -p 'test_*.py'
 
       - name: Audit locked dependencies
         run: python3 tools/ci/audit_dependencies.py

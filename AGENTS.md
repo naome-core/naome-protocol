@@ -16,11 +16,11 @@ The protocol is designed exclusively for AI agents and other software systems. D
 
 ## Agent workflow
 
-Use Git, GitHub CLI and Python 3.11 or later. These inspection commands run from the repository root, return JSON and make no changes. The plan describes committed trees. Refresh the base ref before using it for a merge decision.
+Use Git, GitHub CLI and Python 3.11 or later. These inspection commands run from the repository root, return JSON and make no changes. For the policy audit, install its YAML parser in your Python environment with `python3 -m pip install -r tools/ci/requirements-policy.txt`. The plan describes committed trees. Refresh the base ref before using it for a merge decision.
 
 | Stage | Command | Decision |
 | --- | --- | --- |
-| Audit GitHub settings | `python3 tools/ci/workflow.py policy` | With maintainer read access, inspect each `checks` value. Investigate `policy_mismatch` before relying on the affected protection. |
+| Audit GitHub settings | `python3 tools/ci/workflow.py policy` | With maintainer read access, inspect each `checks` value and the `missing_workflow_actions` lists for upstream main and the checkout. Investigate `policy_mismatch` before relying on the affected protection. |
 | Plan a change | `python3 tools/ci/workflow.py plan --base origin/main --head HEAD` | Read `qualify_packages`, `qualify_model`, `prepare_candidate` and the paths in `reasons`. Use the public API or CLI for focused local tests. |
 | Inspect a PR | `python3 tools/ci/workflow.py pr <number>` | Read `status` and `next_action`. A successful command can report pending or blocked. Missing or stale evidence cannot produce `eligible`. |
 | Review release files | `python3 tools/ci/release_candidate.py inspect <candidate-dir> --commit <tested-sha> --run <run-id>` | Download the run's `release-candidate` with `gh run download <run-id> -n release-candidate -D <candidate-dir>`. Supply the independently identified CI commit and run. Inspect the release notes after the eight files and notes match their digests. |
@@ -34,8 +34,8 @@ Resolve discussions and bring the branch up to date if main advances. For extern
 **Releases.** Keep one English YAML entry per user-visible change in `.changes/v<Cargo version>/`. Use `kind: change` or `kind: upgrade`, a `body` describing observed behavior and `custom.area` naming the interface. An upgrade entry also needs the caller's next step in `custom.action`. Put the opening in `summary.txt`. Run `python3 tools/ci/release_notes.py` for the editorial text.
 
 1. For a dry run, use the release PR preview or dispatch **Full Cargo CI** on current main with model qualification enabled and publication unchecked. A dispatch for an older main commit tests and packages that source without preparing a publication candidate.
-2. With publication authorized, dispatch **Full Cargo CI** on main with model qualification and **Request approval to publish** enabled. Verify successful main push CI for the dispatched SHA and inspect the new candidate from this run. For a PR preview, use the test merge SHA in `ci-plan`. For publication, use the dispatch SHA.
-3. Only the authorized release operator can create the protected version tag. The qualification summary gives the exact command. If the tag exists, verify that it resolves to the candidate commit. Stop on a mismatch. Never move or delete the tag to retry.
+2. Before the first publication, configure the `PROTOCOL_RELEASE_POLICY_TOKEN` secret in the protected `protocol-release` environment. Use a fine-grained token scoped to this repository with only `Administration: read` and GitHub’s implicit metadata access. The publisher uses it solely to read the current immutable-release setting before creating a release. Ordinary CI and dry runs need no secret. With publication authorized, dispatch **Full Cargo CI** on main with model qualification and **Request approval to publish** enabled. Verify successful main push CI for the dispatched SHA and inspect the new candidate from this run. For a PR preview, use the test merge SHA in `ci-plan`. For publication, use the dispatch SHA.
+3. With release authorization, an upstream organization owner creates the protected version tag. The tag ruleset reserves its bypass for the `OrganizationAdmin` role in `always` mode. The qualification summary gives the exact command. If the tag exists, verify that it resolves to the candidate commit. Stop on a mismatch. Never move or delete the tag to retry.
 4. Ask the human reviewer to approve the `protocol-release` deployment in that run. Never approve on the user's behalf. The publisher requires the existing matching tag and the approved candidate. Verify the resulting immutable release and follow the downstream Homebrew sync when distribution verification is requested. A tap dispatch alone does not establish that the formula passed its installation tests.
 
 ## Implementation and verification

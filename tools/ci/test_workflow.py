@@ -1,5 +1,6 @@
 """Exercise decisions with real Git trees and snapshots of GitHub state."""
 
+import base64
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 from check_results import require_success
 import workflow
+from workflow_actions import action_references, allowlist, audit_actions
 
 
 class RoutingTests(unittest.TestCase):
@@ -77,6 +79,14 @@ class RoutingTests(unittest.TestCase):
                      "tools/ci/package_release.py", "build.rs", "Cargo.lock", "rust-toolchain.toml"]:
             self.assertTrue(workflow.package_input(path), path)
 
+    def test_cli_dispatch_change_alone_selects_packages_and_real_model(self):
+        head = self.change("src/cli.rs", "// CLI search dispatch changed")
+        plan = workflow.plan(self.base, head, "local")
+        self.assertEqual(plan["reasons"], ["src/cli.rs"])
+        self.assertTrue(plan["qualify_packages"])
+        self.assertTrue(plan["qualify_model"])
+        self.assertFalse(plan["prepare_candidate"])
+
     def test_packaged_docs_do_not_install_model_but_release_candidate_always_does(self):
         docs = self.change("README.md", "Getting started")
         plan = workflow.plan(self.base, docs, "local")
@@ -95,6 +105,79 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_success({k:v for k,v in needs.items() if k != "release"}, expected)
         require_success(needs | {"release": {"result": "skipped"}}, expected | {"release": "skipped"})
+
+
+class PolicyTests(unittest.TestCase):
+    def test_tag_bypass_is_limited_to_the_release_operator_role(self):
+        operator = dict(actor_type="OrganizationAdmin", actor_id=None, bypass_mode="always")
+        rule = dict(target="tag", enforcement="active", conditions={"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+                    rules=[dict(type=t) for t in ("creation", "update", "deletion")], bypass_actors=[operator])
+        self.assertTrue(workflow.release_tags_protected([rule]))
+        writer = dict(actor_type="RepositoryRole", actor_id=4, bypass_mode="always")
+        for actors in ([writer], [operator, writer], [operator | {"bypass_mode": "exempt"}], [], None):
+            self.assertFalse(workflow.release_tags_protected([rule | {"bypass_actors": actors}]), actors)
+        for override in ({"enforcement": "disabled"}, {"rules": [{"type": "creation"}]},
+                         {"conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": ["refs/tags/v1*"]}}}):
+            self.assertFalse(workflow.release_tags_protected([rule | override]))
+
+    def test_policy_compares_upstream_and_checkout_workflows_with_the_live_selection(self):
+        sha = "a" * 40
+        checkout, upload = "actions/checkout@" + sha, "actions/upload-artifact@" + sha
+        selection = dict(github_owned_allowed=False, verified_allowed=False, patterns_allowed=["actions/checkout@*"])
+        workflow_path = ".github/workflows/test.yaml"
+        upstream = f"jobs: {{test: {{steps: [{{uses: {checkout}}}, {{uses: {upload}}}]}}}}"
+        responses = {
+            "/git/trees/main?recursive=1": dict(truncated=False, tree=[dict(path=workflow_path, type="blob", sha="blob")]),
+            "/git/blobs/blob": {"content": base64.b64encode(upstream.encode()).decode()},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            path = root / workflow_path
+            path.parent.mkdir(parents=True)
+            path.write_text(f"jobs: {{test: {{steps: [{{uses: {checkout}}}]}}}}")
+            ok, missing, unpinned = audit_actions(responses.__getitem__, root, selection)
+            self.assertFalse(ok)
+            self.assertEqual(missing, {"main": [upload], "checkout": []})
+            path.write_text(upstream)
+            ok, missing, unpinned = audit_actions(responses.__getitem__, root, selection)
+            self.assertFalse(ok)
+            self.assertEqual(missing, {"main": [upload], "checkout": [upload]})
+            ok, missing, unpinned = audit_actions(responses.__getitem__, root, selection | {"patterns_allowed": ["actions/checkout@*", upload]})
+            self.assertTrue(ok)
+            self.assertFalse(any(missing.values()))
+            self.assertFalse(any(unpinned.values()))
+
+    def test_allowlisted_but_unpinned_reference_is_reported_separately(self):
+        ref = "actions/checkout@v7"
+        selection = dict(github_owned_allowed=False, verified_allowed=False, patterns_allowed=["actions/checkout@*"])
+        ok, missing, unpinned = allowlist(selection, {"checkout": {ref}})
+        self.assertTrue(ok)
+        self.assertEqual(missing["checkout"], [])
+        self.assertEqual(unpinned["checkout"], [ref])
+
+    def test_action_inventory_follows_composites_and_ignores_shell_text(self):
+        ref = "actions/cache@" + "b" * 40
+        reuse = "another/project/.github/workflows/test.yml@" + "a" * 40
+        files = {
+            ".github/workflows/test.yml": f"""jobs:
+  local: {{uses: ./.github/workflows/build.yml}}
+  external: {{uses: {reuse}}}
+""",
+            ".github/workflows/build.yml": """jobs:
+  build:
+    steps:
+      - run: |
+          echo 'uses: actions/unused@version'
+      - uses: ./.github/actions/build
+""",
+            ".github/actions/build/action.yaml": f"runs: {{using: composite, steps: [{{'uses': '{ref}'}}]}}",
+        }
+        self.assertEqual(action_references(files, files.get), {ref, reuse})
+        files.pop(".github/actions/build/action.yaml")
+        with self.assertRaisesRegex(ValueError, "local action"):
+            action_references(files, files.get)
+        self.assertFalse(allowlist(dict(github_owned_allowed=True, verified_allowed=False,
+                                        patterns_allowed=["actions/cache@*"]), {"checkout": {ref}})[0])
 
 
 class StatusTests(unittest.TestCase):

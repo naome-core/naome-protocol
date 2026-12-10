@@ -1,0 +1,5 @@
+kind: upgrade
+body: Before creating a release, the publisher checks that GitHub has immutable releases enabled. A missing credential or an unreadable or disabled setting stops publication.
+custom:
+  area: Release publication
+  action: Configure the protocol-release environment secret PROTOCOL_RELEASE_POLICY_TOKEN with Administration read access to this repository before requesting publication.

@@ -32,8 +32,9 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
-def api(path):
-    return json.loads(subprocess.check_output(["gh", "api", f"repos/{REPO}/{path}"]))
+def api(path, *, token=None):
+    env = None if token is None else {**os.environ, "GH_TOKEN": token}
+    return json.loads(subprocess.check_output(["gh", "api", f"repos/{REPO}/{path}"], env=env))
 
 
 def version(tag):
@@ -139,7 +140,7 @@ def verify_published(release, tag, notes, digests, tagged_commit, commit):
     require(actual == digests and len(release["assets"]) == len(digests), "Published asset digests differ")
 
 
-def publish(candidate, tag, previous, commit, run_id):
+def publish(candidate, tag, previous, commit, run_id, *, policy_token):
     check_approval(os.environ, commit, api(f"actions/runs/{run_id}/approvals"),
                    api(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={commit}&per_page=1")["workflow_runs"])
     manifest = inspect_candidate(candidate, tag, previous, commit, run_id)
@@ -153,6 +154,9 @@ def publish(candidate, tag, previous, commit, run_id):
         require(any(r["ref"] == f"refs/tags/{tag}" for r in api(f"git/matching-refs/tags/{tag}")),
                 "A release operator must create the protected tag at the qualified commit before approval")
         require(api(f"commits/refs/tags/{tag}")["sha"] == commit, "Protected tag points to another commit")
+        require(policy_token, "Set PROTOCOL_RELEASE_POLICY_TOKEN in the protocol-release environment to read the immutable release setting")
+        require(api("immutable-releases", token=policy_token).get("enabled") is True,
+                "Repository release immutability must be enabled before publishing")
         subprocess.run(["gh", "release", "create", tag, *assets, "--repo", REPO, "--verify-tag",
                         "--title", f"nao {tag}", "--notes-file", notes, "--latest"], check=True)
         latest = api("releases/latest")
@@ -173,6 +177,8 @@ def main():
     review.add_argument("--commit", required=True)
     review.add_argument("--run", required=True)
     args = parser.parse_args()
+    # Pass the administration-read credential only to the settings request.
+    policy_token = os.environ.pop("PROTOCOL_RELEASE_POLICY_TOKEN", None)
     if args.command == "inspect":
         try:
             manifest = json.loads((args.candidate / "candidate.json").read_text())
@@ -196,7 +202,7 @@ def main():
         editorial = subprocess.check_output([sys.executable, ROOT / "tools/ci/release_notes.py"], text=True)
         prepare(args.packages, args.candidate, tag, args.previous, commit, run_id, editorial)
     else:
-        publish(args.candidate, tag, args.previous, commit, run_id)
+        publish(args.candidate, tag, args.previous, commit, run_id, policy_token=policy_token)
 
 
 if __name__ == "__main__":

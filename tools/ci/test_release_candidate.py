@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import subprocess
 from pathlib import Path
 import tarfile
 import tempfile
@@ -119,7 +120,16 @@ class CandidateTest(unittest.TestCase):
         latest = [{"tag_name": self.previous}]
         refs = [{"ref": "refs/tags/" + self.tag}]
         tagged = {"sha": self.commit}
-        def api(path):
+        setting = {"enabled": True}
+        def publish(run_id=self.run_id, token="read-settings"):
+            release.publish(self.output, self.tag, self.previous, self.commit, run_id, policy_token=token)
+        def api(path, *, token=None):
+            if path == "immutable-releases":
+                self.assertEqual(token, "read-settings")
+                if isinstance(setting, Exception):
+                    raise setting
+                return setting
+            self.assertIsNone(token)
             if path == "releases/latest":
                 return latest[0]
             if path.endswith("/approvals"):
@@ -140,26 +150,43 @@ class CandidateTest(unittest.TestCase):
                 patch.object(release.subprocess, "run", side_effect=create) as mutation:
             refs[0]["ref"] += "-rc"
             with self.assertRaisesRegex(ValueError, "must create"):
-                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+                publish()
             refs[0]["ref"] = "refs/tags/" + self.tag
             tagged["sha"] = "a" * 40
             with self.assertRaisesRegex(ValueError, "another commit"):
-                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+                publish()
             tagged["sha"] = self.commit
             with self.assertRaisesRegex(ValueError, "manifest"):
-                release.publish(self.output, self.tag, self.previous, self.commit, "1000")
+                publish("1000")
             original = notes.read_bytes()
             notes.write_bytes(original + b"changed")
             with self.assertRaisesRegex(ValueError, "manifest"):
-                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+                publish()
             notes.write_bytes(original)
+            with self.assertRaisesRegex(ValueError, "PROTOCOL_RELEASE_POLICY_TOKEN"):
+                publish(token=None)
+            for value in (False, None, "true", 1):
+                setting["enabled"] = value
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "immutability"):
+                    publish()
+            setting.clear()
+            with self.assertRaisesRegex(ValueError, "immutability"):
+                publish()
+            setting = subprocess.CalledProcessError(1, ["gh", "api"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                publish()
             self.assertEqual(mutation.call_count, 0)
+            setting = {"enabled": True}
             for _ in range(2):
-                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+                publish()
             self.assertEqual(mutation.call_count, 1)
+            published["immutable"] = False
+            with self.assertRaisesRegex(ValueError, "Published release"):
+                publish()
+            published["immutable"] = True
             published["assets"][0]["digest"] = "sha256:" + "0"*64
             with self.assertRaisesRegex(ValueError, "digests"):
-                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+                publish()
             self.assertEqual(mutation.call_count, 1)
 
 

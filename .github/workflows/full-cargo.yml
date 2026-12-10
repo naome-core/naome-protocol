@@ -76,6 +76,7 @@ jobs:
       - name: Publish and verify the approved files
         env:
           GH_TOKEN: ${{ github.token }}
+          PROTOCOL_RELEASE_POLICY_TOKEN: ${{ secrets.PROTOCOL_RELEASE_POLICY_TOKEN }}
           PREVIOUS: ${{ needs.qualify.outputs.previous }}
         run: python3 tools/ci/release_candidate.py publish "$RUNNER_TEMP/candidate" "$PREVIOUS"
 

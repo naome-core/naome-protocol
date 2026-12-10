@@ -11,6 +11,8 @@ import sys
 import tempfile
 import tomllib
 
+from workflow_actions import audit_actions
+
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "naome-core/naome-protocol"
 MAINTAINER_ID = 58641694
@@ -33,7 +35,7 @@ def package_input(path):
     # Rust changes still get Clippy and tests on every platform. Changes to
     # native distribution, model integration, or unclassified paths also run packaging.
     if path.startswith(("src/search/", "src/store/search_index/", "tests/search/")) or path in {
-        "src/search.rs", "src/store/search_index.rs", "src/cli/search.rs",
+        "src/search.rs", "src/store/search_index.rs", "src/cli.rs", "src/cli/search.rs",
     } or path.startswith("tests/search_"):
         return True
     return not (path in REGULAR_DOCS or path.startswith(("tests/", ".github/ISSUE_TEMPLATE/")) or
@@ -162,6 +164,15 @@ def sole_code_owner(contents):
     return entries == [["*", "@EliasPapavlassopoulos"]]
 
 
+def release_tags_protected(rules):
+    # The existing release operators are the upstream organization owners.
+    operator = dict(actor_type="OrganizationAdmin", actor_id=None, bypass_mode="always")
+    return any(r.get("target") == "tag" and r.get("enforcement") == "active" and
+               r["conditions"]["ref_name"] == dict(include=["refs/tags/v*"], exclude=[]) and
+               {"creation", "update", "deletion"} <= {x["type"] for x in r["rules"]} and
+               r.get("bypass_actors") == [operator] for r in rules)
+
+
 def repository_policy():
     """Inspect settings with a maintainer's read access. Never repair settings implicitly."""
     def api(path=""):
@@ -177,6 +188,7 @@ def repository_policy():
     repo = api()
     actions = api("/actions/permissions")
     selection = api("/actions/permissions/selected-actions") if actions["allowed_actions"] == "selected" else {}
+    actions_allowed, missing_actions, unpinned_actions = audit_actions(api, ROOT, selection)
     token = api("/actions/permissions/workflow")
     release = api("/environments/protocol-release")
     branches = api("/environments/protocol-release/deployment-branch-policies")["branch_policies"]
@@ -187,8 +199,7 @@ def repository_policy():
     tag_rules = [api(f"/rulesets/{entry['id']}") for entry in api("/rulesets?targets=tag") if entry["enforcement"] == "active"]
     checks = dict(
         main_code_owner=owns_all,
-        release_tag_protection=any(r["conditions"]["ref_name"] == dict(include=["refs/tags/v*"], exclude=[]) and
-                                   {"creation", "update", "deletion"} <= {x["type"] for x in r["rules"]} for r in tag_rules),
+        release_tag_protection=release_tags_protected(tag_rules),
         public_main=not repo["private"] and repo["default_branch"] == "main",
         current_base_and_actions_gate=general["current_base_and_actions_gate"],
         resolved_threads_without_bypass=general["reviewed_threads"],
@@ -200,10 +211,8 @@ def repository_policy():
         manual_linear_merge=not repo["allow_auto_merge"] and not repo["allow_merge_commit"] and
             any(r["type"] == "required_linear_history" for r in baseline),
         external_ci_approval=api("/actions/permissions/fork-pr-contributor-approval")["approval_policy"] == "all_external_contributors",
-        pinned_actions=actions["enabled"] and actions["sha_pinning_required"],
-        explicit_external_actions=selection.get("github_owned_allowed") is False and
-            selection.get("verified_allowed") is False and bool(selection.get("patterns_allowed")) and
-            all(re.fullmatch(r"actions/[a-z0-9-]+@\*", p) for p in selection["patterns_allowed"]),
+        pinned_actions=actions["enabled"] and actions["sha_pinning_required"] and not any(unpinned_actions.values()),
+        explicit_external_actions=actions_allowed,
         restricted_token=token["default_workflow_permissions"] == "read" and not token["can_approve_pull_request_reviews"],
         private_security_reports=api("/private-vulnerability-reporting")["enabled"],
         secret_push_protection=repo["security_and_analysis"]["secret_scanning_push_protection"]["status"] == "enabled",
@@ -218,7 +227,8 @@ def repository_policy():
     missing = {name for name, value in checks.items() if not value}
     return dict(status="policy_mismatch" if missing else "verified",
                 next_action=("inspect_main_codeowners" if missing == {"main_code_owner"} else
-                             "inspect_repository_settings" if missing else "none"), checks=checks)
+                             "inspect_repository_settings" if missing else "none"), checks=checks,
+                missing_workflow_actions=missing_actions, unpinned_workflow_actions=unpinned_actions)
 
 
 def pr_status(number):
