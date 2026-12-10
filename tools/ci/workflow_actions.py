@@ -13,17 +13,25 @@ def action_references(paths, read):
 
     actions, visited = set(), set()
 
+    def require(value, kind, location):
+        if not isinstance(value, kind) or not value:
+            raise ValueError(f"{location}: expected a nonempty {kind.__name__}")
+        return value
+
     def parse(path, content):
+        if content is None:
+            raise ValueError(f"Cannot read {path}")
         try:
-            return yaml.safe_load(content)
+            return require(yaml.safe_load(content), dict, path)
         except yaml.YAMLError as error:
             raise ValueError(f"Invalid YAML in {path}: {error}") from error
 
-    def steps(items):
-        for step in items:
-            ref = step.get("uses")
-            if ref is None:
+    def steps(items, location):
+        for index, step in enumerate(require(items, list, location)):
+            where = f"{location}[{index}]"
+            if "uses" not in require(step, dict, where):
                 continue
+            ref = require(step["uses"], str, f"{where}.uses")
             if not ref.startswith("./"):
                 actions.add(ref)
                 continue
@@ -37,9 +45,9 @@ def action_references(paths, read):
                 path = (folder / name).as_posix()
                 content = read(path)
                 if content is not None:
-                    runs = parse(path, content)["runs"]
-                    if runs["using"] == "composite":
-                        steps(runs["steps"])
+                    runs = require(parse(path, content).get("runs"), dict, f"{path}: runs")
+                    if require(runs.get("using"), str, f"{path}: runs.using") == "composite":
+                        steps(runs.get("steps"), f"{path}: runs.steps")
                     break
             else:
                 raise ValueError(f"Cannot inspect local action: {ref}")
@@ -49,18 +57,27 @@ def action_references(paths, read):
     if not workflows:
         raise ValueError("No workflow files to audit")
     for path in workflows:
-        for job in parse(path, read(path))["jobs"].values():
-            # Local reusable workflows are themselves included in the directory scan.
-            if "uses" in job and not job["uses"].startswith("./"):
-                actions.add(job["uses"])
-            steps(job.get("steps", []))
+        jobs = require(parse(path, read(path)).get("jobs"), dict, f"{path}: jobs")
+        for name, job in jobs.items():
+            where = f"{path}: jobs.{name}"
+            if "uses" in require(job, dict, where):
+                if "steps" in job:
+                    raise ValueError(f"{where}: a reusable workflow job cannot define steps")
+                # Local reusable workflows are themselves included in the directory scan.
+                ref = require(job["uses"], str, f"{where}.uses")
+                if not ref.startswith("./"):
+                    actions.add(ref)
+            else:
+                steps(job.get("steps"), f"{where}.steps")
     return actions
 
 
 def allowlist(selection, references):
     patterns = set(selection.get("patterns_allowed") or [])
+    # Name a single action or reusable workflow. Only the revision may be wildcarded.
+    named_action = r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@(?:\*|[0-9a-f]{40})"
     explicit = (selection.get("github_owned_allowed") is False and selection.get("verified_allowed") is False
-                and bool(patterns) and all(re.fullmatch(r"actions/[a-z0-9-]+@(?:\*|[0-9a-f]{40})", p) for p in patterns))
+                and bool(patterns) and all(re.fullmatch(named_action, p) for p in patterns))
     def allowed(ref):
         return ref in patterns or f"{ref.rpartition('@')[0]}@*" in patterns
 

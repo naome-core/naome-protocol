@@ -1,4 +1,4 @@
 kind: change
-body: Repository agents can request a JSON check plan for committed changes, inspect a pull request against its tested merge commit, and verify downloaded release candidates against the expected commit and CI run. The policy audit checks the release-tag operator role and identifies external actions missing from the allowlist. Changes to CLI search dispatch also run package and model qualification.
+body: Repository agents can plan checks for committed changes, inspect a pull request against its tested merge commit, and verify a release candidate against its commit and CI run. CI also runs when a pull request targets main after an edit. Changes to CLI search dispatch or the multilingual and audio test fixtures trigger package and model qualification. The JSON policy audit checks release-tag operators, squash merge availability and individually allowed external actions. It identifies malformed workflow inputs by file.
 custom:
   area: Repository workflows

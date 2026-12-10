@@ -36,6 +36,7 @@ def package_input(path):
     # native distribution, model integration, or unclassified paths also run packaging.
     if path.startswith(("src/search/", "src/store/search_index/", "tests/search/")) or path in {
         "src/search.rs", "src/store/search_index.rs", "src/cli.rs", "src/cli/search.rs",
+        "tests/fixtures/search-multilingual.jsonl", "tests/fixtures/search_audio_timeline.py",
     } or path.startswith("tests/search_"):
         return True
     return not (path in REGULAR_DOCS or path.startswith(("tests/", ".github/ISSUE_TEMPLATE/")) or
@@ -164,6 +165,12 @@ def sole_code_owner(contents):
     return entries == [["*", "@EliasPapavlassopoulos"]]
 
 
+def squash_merge_available(repo, rules):
+    return repo["allow_squash_merge"] and all(
+        "squash" in rule["parameters"]["allowed_merge_methods"] for rule in rules
+        if rule["type"] == "pull_request" and "allowed_merge_methods" in rule["parameters"])
+
+
 def release_tags_protected(rules):
     # The existing release operators are the upstream organization owners.
     operator = dict(actor_type="OrganizationAdmin", actor_id=None, bypass_mode="always")
@@ -209,6 +216,7 @@ def repository_policy():
         restricted_review_dismissal=any(r["type"] == "pull_request" and
             r["parameters"].get("dismissal_restriction") == owner_dismissal for r in review),
         manual_linear_merge=not repo["allow_auto_merge"] and not repo["allow_merge_commit"] and
+            squash_merge_available(repo, rules) and
             any(r["type"] == "required_linear_history" for r in baseline),
         external_ci_approval=api("/actions/permissions/fork-pr-contributor-approval")["approval_policy"] == "all_external_contributors",
         pinned_actions=actions["enabled"] and actions["sha_pinning_required"] and not any(unpinned_actions.values()),

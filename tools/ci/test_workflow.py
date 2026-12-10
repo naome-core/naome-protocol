@@ -1,11 +1,16 @@
 """Exercise decisions with real Git trees and snapshots of GitHub state."""
 
 import base64
+from contextlib import redirect_stdout
+import io
+import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+
+import yaml
 
 from check_results import require_success
 import workflow
@@ -87,6 +92,19 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(plan["qualify_model"])
         self.assertFalse(plan["prepare_candidate"])
 
+    def test_model_fixtures_each_select_model_and_packages(self):
+        for path, model_input in (("tests/fixtures/search-multilingual.jsonl", True),
+                                  ("tests/fixtures/search_audio_timeline.py", True),
+                                  ("tests/fixtures/ordinary.txt", False)):
+            with self.subTest(path=path):
+                base = self.git("rev-parse", "HEAD")
+                head = self.change(path, "updated fixture")
+                plan = workflow.plan(base, head, "local")
+                self.assertEqual(plan["reasons"], [path] if model_input else [])
+                self.assertEqual(plan["qualify_model"], model_input)
+                self.assertEqual(plan["qualify_packages"], model_input)
+                self.assertFalse(plan["prepare_candidate"])
+
     def test_packaged_docs_do_not_install_model_but_release_candidate_always_does(self):
         docs = self.change("README.md", "Getting started")
         plan = workflow.plan(self.base, docs, "local")
@@ -108,6 +126,20 @@ class RoutingTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_ci_handles_retargeting_and_regular_pr_updates_on_main(self):
+        ci = workflow.ROOT / ".github/workflows/ci.yml"
+        trigger = yaml.load(ci.read_bytes(), Loader=yaml.BaseLoader)["on"]["pull_request"]
+        self.assertEqual(trigger["branches"], ["main"])
+        self.assertLessEqual({"opened", "synchronize", "reopened", "edited"}, set(trigger.get("types", [])))
+
+    def test_squash_merge_must_be_available_for_external_prs(self):
+        def rule(*methods):
+            return {"type": "pull_request", "parameters": {"allowed_merge_methods": list(methods)}}
+        rules = [rule("rebase", "squash"), rule("squash")]
+        self.assertTrue(workflow.squash_merge_available({"allow_squash_merge": True}, rules))
+        self.assertFalse(workflow.squash_merge_available({"allow_squash_merge": False}, rules))
+        self.assertFalse(workflow.squash_merge_available({"allow_squash_merge": True}, [*rules, rule("rebase")]))
+
     def test_tag_bypass_is_limited_to_the_release_operator_role(self):
         operator = dict(actor_type="OrganizationAdmin", actor_id=None, bypass_mode="always")
         rule = dict(target="tag", enforcement="active", conditions={"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
@@ -154,6 +186,48 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(missing["checkout"], [])
         self.assertEqual(unpinned["checkout"], [ref])
+
+    def test_allowlist_accepts_named_third_party_actions_and_workflows(self):
+        sha = "a" * 40
+        refs = {f"Example-org/Build_Tools.v2@{sha}", f"partner/tools/.github/workflows/check.yml@{sha}"}
+        selection = dict(github_owned_allowed=False, verified_allowed=False, patterns_allowed=sorted(refs))
+        sources = {"checkout": refs}
+        self.assertEqual(allowlist(selection, sources), (True, {"checkout": []}, {"checkout": []}))
+        for pattern in ("*/Build_Tools.v2@*", "Example-org/*@*", "Example-org/Build_Tools.v2@v1"):
+            with self.subTest(pattern=pattern):
+                self.assertFalse(allowlist(selection | {"patterns_allowed": [*refs, pattern]}, sources)[0])
+
+    def test_invalid_workflow_structure_returns_cli_json_with_path(self):
+        path = ".github/workflows/test.yml"
+        local = ".github/actions/test/action.yml"
+        repo = "repos/" + workflow.REPO
+        responses = {repo + "/rules/branches/main": [], repo: {},
+                     repo + "/actions/permissions": {"allowed_actions": "selected"},
+                     repo + "/actions/permissions/selected-actions": {}}
+        def gh_output(command, subcommand, endpoint):
+            self.assertEqual((command, subcommand), ("gh", "api"))
+            return json.dumps(responses[endpoint])
+
+        for invalid_path, contents in ((path, "jobs:"), (path, "jobs: {}"), (path, "[]"), (path, "jobs: {build: null}"),
+                                       (path, "jobs: {build: {steps: [null]}}"),
+                                       (path, "jobs: {build: {uses: 123}}"),
+                                       (path, "jobs: {build: {uses: ./.github/workflows/test.yml, steps: []}}"),
+                                       (local, "runs: {using: composite, steps: null}")):
+            with self.subTest(path=invalid_path, contents=contents), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                files = {path: "jobs: {build: {steps: [{uses: ./.github/actions/test}]}}", invalid_path: contents}
+                for name, body in files.items():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text(body)
+                with (patch.object(workflow, "ROOT", root), patch.object(workflow, "output", gh_output),
+                      patch("sys.argv", ["workflow.py", "policy"]), redirect_stdout(io.StringIO()) as stdout):
+                    with self.assertRaises(SystemExit) as stopped:
+                        workflow.main()
+                self.assertEqual(stopped.exception.code, 1)
+                result = json.loads(stdout.getvalue())
+                self.assertEqual(result["status"], "unavailable")
+                self.assertEqual(result["next_action"], "inspect_input_or_service")
+                self.assertIn(invalid_path, result["error"])
 
     def test_action_inventory_follows_composites_and_ignores_shell_text(self):
         ref = "actions/cache@" + "b" * 40
