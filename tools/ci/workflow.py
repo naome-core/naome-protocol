@@ -2,14 +2,17 @@
 
 import argparse
 import base64
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import tomllib
+import zipfile
+import zlib
 
 from workflow_actions import audit_actions
 
@@ -22,6 +25,9 @@ PLATFORMS = ["linux-x86_64", "macos-arm64", "windows-x86_64"]
 REGULAR_DOCS = {"AGENTS.md", "MISSION.md", ".gitignore", ".github/CODEOWNERS",
                 ".github/CONTRIBUTING.md", ".github/pull_request_template.md"}
 EVENTS = ("local", "pull_request", "merge_group", "push")
+CUSTODY_TEST = "src/store/custody/tests.rs"
+MAX_PLAN_BYTES = 256 * 1024
+MAX_PLAN_ZIP_BYTES = MAX_PLAN_BYTES + 16 * 1024
 
 
 def output(*args):
@@ -37,7 +43,7 @@ def package_input(path):
     # native distribution, model integration, or unclassified paths also run packaging.
     if path.startswith(("src/search/", "src/store/search_index/", "tests/search/")) or path in {
         "src/search.rs", "src/store/search_index.rs", "src/cli.rs", "src/cli/search.rs",
-        "tests/fixtures/search-multilingual.jsonl", "tests/fixtures/search_audio_timeline.py",
+        "tests/fixtures/search-multilingual.jsonl", "tests/fixtures/search_audio_timeline.py", CUSTODY_TEST,
     } or path.startswith("tests/search_"):
         return True
     return not (path in REGULAR_DOCS or path.startswith(("tests/", ".github/ISSUE_TEMPLATE/")) or
@@ -72,9 +78,8 @@ def plan(base, head, event, pr_number=None, pr_head=None):
         return tomllib.loads(output("git", "show", sha + ":Cargo.toml"))["package"]["version"]
     notes = any(p.startswith(".changes/") for p in paths)
     bumped = "Cargo.toml" in paths and package_version(base) != package_version(tested)
-    # Pure packaged documentation and specification changes still rebuild and smoke-test
-    # every download. A release candidate always exercises model inference on every target.
-    model = notes or bumped or any(p not in {"README.md", "LICENSE"} and not p.startswith("spec/") for p in reasons)
+    # Packaged docs and the custody history test need the package jobs without model inference.
+    model = notes or bumped or any(p not in {"README.md", "LICENSE", CUSTODY_TEST} and not p.startswith("spec/") for p in reasons)
     result.update(base_commit=base, reasons=reasons, qualify_packages=bool(reasons), qualify_model=model,
                   prepare_candidate=notes or bumped)
     return result
@@ -241,6 +246,50 @@ def repository_policy():
                 missing_workflow_actions=missing_actions, unpinned_workflow_actions=unpinned_actions)
 
 
+def read_ci_plan(run_id):
+    # A rerun may reuse a successful quality job from an earlier attempt of this run.
+    pages = json.loads(output("gh", "api", "--paginate", "--slurp", f"repos/{REPO}/actions/runs/{run_id}/artifacts?name=ci-plan"))
+    plans = [a for page in pages for a in page["artifacts"] if a["name"] == "ci-plan" and not a["expired"]]
+    if not plans:
+        return None
+    if len(plans) != 1:
+        raise ValueError("Multiple live ci-plan artifacts in this run")
+    artifact = plans[0]
+    artifact_id, size = artifact["id"], artifact["size_in_bytes"]
+    if (type(artifact_id) is not int or artifact_id <= 0 or str(artifact["workflow_run"]["id"]) != run_id
+            or type(size) is not int or not 0 < size <= MAX_PLAN_ZIP_BYTES
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", artifact["digest"])):
+        raise ValueError("Invalid ci-plan artifact metadata or ZIP size")
+
+    command = ["gh", "api", f"repos/{REPO}/actions/artifacts/{artifact_id}/zip"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, cwd=ROOT) as download:
+        data = download.stdout.read(size + 1)
+        if len(data) > size:
+            download.kill()
+            raise ValueError("ci-plan download exceeds its declared size")
+        if status := download.wait():
+            raise subprocess.CalledProcessError(status, command)
+    if len(data) != size or "sha256:" + hashlib.sha256(data).hexdigest() != artifact["digest"]:
+        raise ValueError("ci-plan ZIP does not match the listed size and SHA-256")
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            members = archive.infolist()
+            if len(members) != 1 or members[0].orig_filename != "ci-plan.json":
+                raise ValueError("ci-plan ZIP must contain only ci-plan.json")
+            member = members[0]
+            if (not 0 < member.file_size <= MAX_PLAN_BYTES or member.flag_bits & 1
+                    or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+                raise ValueError("Invalid ci-plan.json size or encoding")
+            with archive.open(member) as source:
+                plan = json.loads(source.read(member.file_size + 1))
+    except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error) as error:
+        raise ValueError(f"Invalid ci-plan artifact: {error}") from error
+    if not isinstance(plan, dict):
+        raise ValueError("ci-plan.json must contain an object")
+    return plan
+
+
 def pr_status(number):
     fields = ("author,isCrossRepository,headRefName,headRepository,state,url,isDraft,baseRefName,headRefOid,baseRefOid,mergeable,mergeStateStatus,"
               "reviewDecision,potentialMergeCommit,statusCheckRollup")
@@ -285,13 +334,9 @@ def pr_status(number):
         raise ValueError("Unexpected Rust CI check URL")
     run_id = match[1]
     run = json.loads(output("gh", "api", f"repos/{REPO}/actions/runs/{run_id}"))
-    with tempfile.TemporaryDirectory() as directory:
-        # A rerun may reuse a successful quality job from an earlier attempt of this run.
-        listing = json.loads(output("gh", "api", f"repos/{REPO}/actions/runs/{run_id}/artifacts?name=ci-plan"))
-        if not any(a["name"] == "ci-plan" and not a["expired"] for a in listing["artifacts"]):
-            return decide(pr, gate, run, None, number)
-        output("gh", "run", "download", run_id, "--repo", REPO, "--name", "ci-plan", "--dir", directory)
-        evidence = json.loads((Path(directory) / "ci-plan.json").read_text())
+    evidence = read_ci_plan(run_id)
+    if evidence is None:
+        return decide(pr, gate, run, None, number)
     reviews = []
     if not pr["isDraft"] and not personal_pr(pr) and pr["reviewDecision"] == "APPROVED":
         pages = json.loads(output("gh", "api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{number}/reviews?per_page=100"))
@@ -320,7 +365,10 @@ def main():
     planner.add_argument("--event", choices=EVENTS, default="local")
     planner.add_argument("--pr-number", type=int)
     planner.add_argument("--pr-head")
-    sub.add_parser("pr", help="Inspect GitHub merge state and exact CI evidence").add_argument("number", type=int)
+    review = sub.add_parser("pr", help="Inspect GitHub merge state and exact CI evidence",
+                            description=(f"Inspect PR merge state. Read only ci-plan.json (up to {MAX_PLAN_BYTES} bytes) "
+                                         f"from the run's verified ZIP (up to {MAX_PLAN_ZIP_BYTES} bytes)."))
+    review.add_argument("number", type=int)
     sub.add_parser("policy", help="Audit upstream GitHub settings with maintainer read access")
     args = parser.parse_args()
     try:

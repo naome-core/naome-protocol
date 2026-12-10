@@ -2,13 +2,15 @@
 
 import base64
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+import zipfile
 
 import yaml
 
@@ -104,6 +106,17 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(plan["qualify_model"], model_input)
                 self.assertEqual(plan["qualify_packages"], model_input)
                 self.assertFalse(plan["prepare_candidate"])
+
+    def test_custody_qualification_test_change_selects_package_jobs(self):
+        path = "src/store/custody/tests.rs"
+        head = self.change(path, "// custody history test\n")
+        plan = workflow.plan(self.base, head, "local")
+        self.assertEqual(plan["reasons"], [path])
+        self.assertTrue(plan["qualify_packages"])
+        self.assertFalse(plan["qualify_model"])
+        self.assertFalse(plan["prepare_candidate"])
+        source = self.change("src/search.rs", "// model integration\n")
+        self.assertTrue(workflow.plan(self.base, source, "local")["qualify_model"])
 
     def test_packaged_docs_do_not_install_model_but_release_candidate_always_does(self):
         docs = self.change("README.md", "Getting started")
@@ -312,6 +325,23 @@ class StatusTests(unittest.TestCase):
     evidence = dict(pr_head="head", base_commit="base", event="pull_request", tested_commit="tested",
                     pr_number=31, qualify_packages=True, qualify_model=True, prepare_candidate=True)
 
+    def plan_zip(self, entries):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, content in entries:
+                archive.writestr(name, content)
+        data = buffer.getvalue()
+        artifact = dict(name="ci-plan", expired=False, id=81, workflow_run={"id": 123}, size_in_bytes=len(data),
+                        digest="sha256:" + hashlib.sha256(data).hexdigest())
+        return data, artifact
+
+    def mock_download(self, data):
+        download = MagicMock()
+        process = download.return_value.__enter__.return_value
+        process.stdout = io.BytesIO(data)
+        process.wait.return_value = 0
+        return download
+
     def decide(self, **changes):
         args = dict(pr=self.pr, check=self.check, run=self.ci_run, evidence=self.evidence, number=31,
                     reviews=[dict(user={"id": workflow.MAINTAINER_ID}, state="APPROVED", commit_id="head")])
@@ -383,6 +413,7 @@ class StatusTests(unittest.TestCase):
         repo = "repos/" + workflow.REPO
         url = f"https://github.com/{workflow.REPO}/actions/runs/123/job/456"
         pr = self.pr | {"statusCheckRollup": [self.check | dict(name="Rust CI", workflowName="CI", detailsUrl=url)]}
+        data, artifact = self.plan_zip([("ci-plan.json", json.dumps(self.evidence))])
         rules = [dict(type="pull_request", parameters=dict(required_review_thread_resolution=True,
                       required_approving_review_count=1, require_code_owner_review=True, dismiss_stale_reviews_on_push=True)),
                  dict(type="required_status_checks", parameters=dict(strict_required_status_checks_policy=True,
@@ -392,23 +423,73 @@ class StatusTests(unittest.TestCase):
             rules[0]["parameters"]["allowed_merge_methods"] = methods
             responses = {repo: {"allow_squash_merge": enabled}, repo + "/rules/branches/main": rules,
                          repo + "/actions/runs/123": self.ci_run,
-                         repo + "/actions/runs/123/artifacts?name=ci-plan": {"artifacts": [dict(name="ci-plan", expired=False)]},
+                         repo + "/actions/runs/123/artifacts?name=ci-plan": [{"artifacts": [artifact | {"expired": True, "id": 80}]}, {"artifacts": [artifact]}],
                          repo + "/pulls/31/reviews?per_page=100": [[dict(user={"id": workflow.MAINTAINER_ID},
                              state="APPROVED", commit_id="head")]]}
             def output(*args):
                 if args[:3] == ("gh", "pr", "view"):
                     return json.dumps(pr)
-                if args[:3] == ("gh", "run", "download"):
-                    (Path(args[-1]) / "ci-plan.json").write_text(json.dumps(self.evidence))
-                    return ""
                 self.assertEqual(args[:2], ("gh", "api"))
                 return json.dumps(responses[args[-1]])
-            with self.subTest(enabled=enabled, methods=methods), patch.object(workflow, "output", output):
+            with (self.subTest(enabled=enabled, methods=methods), patch.object(workflow, "output", output),
+                  patch.object(subprocess, "Popen", self.mock_download(data)) as download):
                 result = workflow.pr_status(31)
+                download.assert_called_once_with(["gh", "api", repo + "/actions/artifacts/81/zip"], stdout=subprocess.PIPE, cwd=workflow.ROOT)
                 self.assertEqual(result["status"], expected)
                 self.assertIs(result["merge_rules"]["squash_merge_available"], expected == "eligible")
                 if expected == "policy_mismatch":
                     self.assertEqual(result["next_action"], "inspect_repository_merge_settings_and_main_rules")
+
+    def test_ci_plan_limits_are_enforced_before_download_and_before_opening_a_member(self):
+        data, artifact = self.plan_zip([("ci-plan.json", "{}")])
+        for plans, problem in (([artifact | {"size_in_bytes": workflow.MAX_PLAN_ZIP_BYTES + 1}], "metadata"),
+                               ([artifact | {"workflow_run": {"id": 124}}], "metadata"),
+                               ([artifact, artifact | {"id": 82}], "Multiple"), ([], None), ([artifact | {"expired": True}], None)):
+            with (self.subTest(plans=plans), patch.object(workflow, "output", return_value=json.dumps([{"artifacts": plans}])),
+                  patch.object(subprocess, "Popen") as download):
+                if problem:
+                    with self.assertRaisesRegex(ValueError, problem):
+                        workflow.read_ci_plan("123")
+                else:
+                    self.assertIsNone(workflow.read_ci_plan("123"))
+                download.assert_not_called()
+        for entries, limit, problem in (([("ci-plan.json", "{}"), ("other.txt", "extra")], 2, "only ci-plan.json"),
+                                        ([("plan.json", "{}")], 2, "only ci-plan.json"),
+                                        ([("ci-plan.json", "{}")], 1, "size or encoding")):
+            data, artifact = self.plan_zip(entries)
+            with (self.subTest(entries=entries, limit=limit), patch.object(workflow, "MAX_PLAN_BYTES", limit),
+                  patch.object(workflow, "output", return_value=json.dumps([{"artifacts": [artifact]}])),
+                  patch.object(subprocess, "Popen", self.mock_download(data)),
+                  patch.object(zipfile.ZipFile, "open", side_effect=AssertionError("Unexpected member read")),
+                  self.assertRaisesRegex(ValueError, problem)):
+                workflow.read_ci_plan("123")
+
+    def test_ci_plan_rejects_truncated_replaced_and_oversized_downloads(self):
+        data, artifact = self.plan_zip([("ci-plan.json", "{}")])
+        for received, problem in ((data[:-1], "SHA-256"), (b"x" * len(data), "SHA-256"), (data + b"extra", "declared size")):
+            with (self.subTest(problem=problem), patch.object(workflow, "output", return_value=json.dumps([{"artifacts": [artifact]}])),
+                  patch.object(subprocess, "Popen", self.mock_download(received)) as download):
+                with self.assertRaisesRegex(ValueError, problem):
+                    workflow.read_ci_plan("123")
+                if len(received) > len(data):
+                    process = download.return_value.__enter__.return_value
+                    self.assertEqual(process.stdout.tell(), len(data) + 1)
+                    process.kill.assert_called_once()
+
+    def test_pr_cli_rejects_extra_ci_plan_member_even_with_green_gate(self):
+        url = f"https://github.com/{workflow.REPO}/actions/runs/123/job/456"
+        pr = self.pr | {"statusCheckRollup": [self.check | dict(name="Rust CI", workflowName="CI", detailsUrl=url)]}
+        data, artifact = self.plan_zip([("ci-plan.json", json.dumps(self.evidence)), ("extra.txt", "unused")])
+        responses = [pr, self.ci_run, [{"artifacts": [artifact]}]]
+        with (patch("sys.argv", ["workflow.py", "pr", "31"]),
+              patch.object(workflow, "output", side_effect=[json.dumps(r) for r in responses]),
+              patch.object(subprocess, "Popen", self.mock_download(data)), redirect_stdout(io.StringIO()) as stdout,
+              self.assertRaises(SystemExit) as stopped):
+            workflow.main()
+        self.assertEqual(stopped.exception.code, 1)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("only ci-plan.json", result["error"])
 
     def test_effective_rules_require_current_base_and_github_actions_as_source(self):
         names = ["Rust CI", "Rust quality", "Rust platform (Linux x86_64)", "Rust platform (macOS ARM64)"]
