@@ -252,14 +252,21 @@ def pr_status(number):
         # The aggregate job can be absent while its dependencies are still queued.
         url = f"repos/{REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={pr['headRefOid']}&per_page=100"
         runs = json.loads(output("gh", "api", url))["workflow_runs"]
-        current = next((r for r in runs if any(p["number"] == number for p in r["pull_requests"]) or
-                        (r["head_branch"] == pr["headRefName"] and (r.get("head_repository") or {}).get("full_name") ==
-                         (pr.get("headRepository") or {}).get("nameWithOwner") and pr.get("headRepository"))), None)
+        def matches_pr(run):
+            if run["pull_requests"]:
+                return any(p["number"] == number for p in run["pull_requests"])
+            # Fork runs can omit the PR association. Require the exact head repository and branch.
+            head_repo = (pr.get("headRepository") or {}).get("nameWithOwner")
+            return (head_repo and run["head_branch"] == pr["headRefName"]
+                    and (run.get("head_repository") or {}).get("full_name") == head_repo)
+        current = next((r for r in runs if matches_pr(r)), None)
         if current and current["conclusion"] == "action_required":
             return dict(initial, status="action_required", next_action="inspect_fork_before_authorizing_ci",
                         run_url=current["html_url"])
         if current and current["status"] != "completed":
             return dict(initial, status="pending", next_action="wait_for_ci", run_url=current["html_url"])
+        if current and current["conclusion"] not in (None, "success"):
+            return dict(initial, status="ci_unsuccessful", next_action="inspect_ci_jobs", run_url=current["html_url"])
     if initial["status"] != "missing_evidence":
         return initial
     match = re.fullmatch(r"https://github\.com/" + re.escape(REPO) + r"/actions/runs/([0-9]+)/job/[0-9]+", gate["detailsUrl"])
@@ -280,10 +287,16 @@ def pr_status(number):
         reviews = [r for page in pages for r in page]
     result = decide(pr, gate, run, evidence, number, reviews)
     if result["status"] in ("eligible", "draft_ci_passed", "personal_merge_required"):
-        rules = merge_rules(json.loads(output("gh", "api", f"repos/{REPO}/rules/branches/main")))
+        effective = json.loads(output("gh", "api", f"repos/{REPO}/rules/branches/main"))
+        rules = merge_rules(effective)
+        if result["status"] == "eligible":
+            repo = json.loads(output("gh", "api", f"repos/{REPO}"))
+            rules["squash_merge_available"] = squash_merge_available(repo, effective)
         result["merge_rules"] = rules
         if not all(rules.values()):
-            result.update(status="policy_mismatch", next_action="inspect_main_rules")
+            action = ("inspect_repository_merge_settings_and_main_rules" if rules.get("squash_merge_available") is False
+                      else "inspect_main_rules")
+            result.update(status="policy_mismatch", next_action=action)
     return result
 
 

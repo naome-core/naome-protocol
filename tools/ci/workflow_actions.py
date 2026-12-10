@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 import re
 
 
-def action_references(paths, read):
+def action_references(paths, read, *, source="checkout"):
     try:
         import yaml
     except ImportError as error:
@@ -52,20 +52,22 @@ def action_references(paths, read):
             else:
                 raise ValueError(f"Cannot inspect local action: {ref}")
 
-    workflows = sorted(p for p in paths if PurePosixPath(p).parent == PurePosixPath(".github/workflows")
-                       and PurePosixPath(p).suffix in (".yml", ".yaml"))
+    workflows = {p for p in paths if PurePosixPath(p).parent == PurePosixPath(".github/workflows")
+                 and PurePosixPath(p).suffix in (".yml", ".yaml")}
     if not workflows:
         raise ValueError("No workflow files to audit")
-    for path in workflows:
+    for path in sorted(workflows):
         jobs = require(parse(path, read(path)).get("jobs"), dict, f"{path}: jobs")
         for name, job in jobs.items():
             where = f"{path}: jobs.{name}"
             if "uses" in require(job, dict, where):
                 if "steps" in job:
                     raise ValueError(f"{where}: a reusable workflow job cannot define steps")
-                # Local reusable workflows are themselves included in the directory scan.
                 ref = require(job["uses"], str, f"{where}.uses")
-                if not ref.startswith("./"):
+                if ref.startswith("./"):
+                    if ref[2:] not in workflows:
+                        raise ValueError(f"{source}: {where}.uses: local workflow not found: {ref}")
+                else:
                     actions.add(ref)
             else:
                 steps(job.get("steps"), f"{where}.steps")
@@ -105,5 +107,5 @@ def audit_actions(api, root, selection):
         if name in blobs:
             return base64.b64decode(api("/git/blobs/" + blobs[name])["content"])
         return None
-    main = action_references(blobs, upstream_read)
+    main = action_references(blobs, upstream_read, source="main")
     return allowlist(selection, {"main": main, "checkout": checkout})

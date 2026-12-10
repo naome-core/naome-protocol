@@ -269,6 +269,30 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(allowlist(dict(github_owned_allowed=True, verified_allowed=False,
                                         patterns_allowed=["actions/cache@*"]), {"checkout": {ref}})[0])
 
+    def test_local_reusable_workflow_must_exist_in_the_callers_tree(self):
+        caller, target = ".github/workflows/ci.yml", ".github/workflows/build.yaml"
+        files = {caller: f"jobs: {{build: {{uses: ./{target}}}}}", target: "jobs: {test: {steps: [{run: test}]}}"}
+        selection = dict(github_owned_allowed=False, verified_allowed=False, patterns_allowed=["actions/checkout@*"])
+        for missing_from in (None, "main", "checkout"):
+            with self.subTest(missing_from=missing_from), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / caller).parent.mkdir(parents=True)
+                tree = []
+                responses = {"/git/trees/main?recursive=1": dict(truncated=False, tree=tree)}
+                for i, (path, body) in enumerate(files.items()):
+                    if path != target or missing_from != "checkout":
+                        (root / path).write_text(body)
+                    if path != target or missing_from != "main":
+                        tree.append(dict(path=path, sha=str(i), type="blob"))
+                        responses[f"/git/blobs/{i}"] = {"content": base64.b64encode(body.encode()).decode()}
+                if missing_from:
+                    with self.assertRaises(ValueError) as error:
+                        audit_actions(responses.__getitem__, root, selection)
+                    for part in (missing_from, caller, "jobs.build", target):
+                        self.assertIn(part, str(error.exception))
+                else:
+                    self.assertTrue(audit_actions(responses.__getitem__, root, selection)[0])
+
 
 class StatusTests(unittest.TestCase):
     pr = dict(headRefOid="head", baseRefOid="base", state="OPEN", isDraft=False, baseRefName="main",
@@ -295,6 +319,56 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(self.decide(evidence=None), "missing_evidence")
         self.assertEqual(self.decide(check=self.check | {"conclusion": "SKIPPED"}), "ci_unsuccessful")
         self.assertEqual(self.decide(run=self.ci_run | {"conclusion": "cancelled"}), "ci_unsuccessful")
+
+    def test_run_without_aggregate_reports_its_outcome_for_the_matching_pr(self):
+        pr = self.pr | dict(headRefName="feature", headRepository={"nameWithOwner": "fork/project"}, statusCheckRollup=[])
+        run = self.ci_run | dict(head_branch="feature", head_repository={"full_name": "fork/project"},
+                                 pull_requests=[{"number": 31}])
+        for runs, status, action in (
+            ([], "missing_ci", "check_workflow_trigger"),
+            ([run], "missing_ci", "check_workflow_trigger"),
+            ([run | {"status": "in_progress", "conclusion": None}], "pending", "wait_for_ci"),
+            ([run | {"conclusion": "action_required"}], "action_required", "inspect_fork_before_authorizing_ci"),
+            ([run | {"conclusion": "failure"}], "ci_unsuccessful", "inspect_ci_jobs"),
+            ([run | {"conclusion": "cancelled", "pull_requests": []}], "ci_unsuccessful", "inspect_ci_jobs"),
+            ([run | {"conclusion": "failure", "pull_requests": [{"number": 32}]}], "missing_ci", "check_workflow_trigger"),
+        ):
+            with self.subTest(runs=runs), patch.object(workflow, "output", side_effect=[json.dumps(pr), json.dumps({"workflow_runs": runs})]):
+                result = workflow.pr_status(31)
+                self.assertEqual((result["status"], result["next_action"]), (status, action))
+                if status != "missing_ci":
+                    self.assertEqual(result["run_url"], run["html_url"])
+
+    def test_external_pr_eligibility_requires_effective_squash_merge(self):
+        repo = "repos/" + workflow.REPO
+        url = f"https://github.com/{workflow.REPO}/actions/runs/123/job/456"
+        pr = self.pr | {"statusCheckRollup": [self.check | dict(name="Rust CI", workflowName="CI", detailsUrl=url)]}
+        rules = [dict(type="pull_request", parameters=dict(required_review_thread_resolution=True,
+                      required_approving_review_count=1, require_code_owner_review=True, dismiss_stale_reviews_on_push=True)),
+                 dict(type="required_status_checks", parameters=dict(strict_required_status_checks_policy=True,
+                      required_status_checks=[dict(context="Rust CI", integration_id=15368)]))]
+        for enabled, methods, expected in ((True, ["squash", "rebase"], "eligible"),
+                                           (True, ["rebase"], "policy_mismatch"), (False, ["squash"], "policy_mismatch")):
+            rules[0]["parameters"]["allowed_merge_methods"] = methods
+            responses = {repo: {"allow_squash_merge": enabled}, repo + "/rules/branches/main": rules,
+                         repo + "/actions/runs/123": self.ci_run,
+                         repo + "/actions/runs/123/artifacts?name=ci-plan": {"artifacts": [dict(name="ci-plan", expired=False)]},
+                         repo + "/pulls/31/reviews?per_page=100": [[dict(user={"id": workflow.MAINTAINER_ID},
+                             state="APPROVED", commit_id="head")]]}
+            def output(*args):
+                if args[:3] == ("gh", "pr", "view"):
+                    return json.dumps(pr)
+                if args[:3] == ("gh", "run", "download"):
+                    (Path(args[-1]) / "ci-plan.json").write_text(json.dumps(self.evidence))
+                    return ""
+                self.assertEqual(args[:2], ("gh", "api"))
+                return json.dumps(responses[args[-1]])
+            with self.subTest(enabled=enabled, methods=methods), patch.object(workflow, "output", output):
+                result = workflow.pr_status(31)
+                self.assertEqual(result["status"], expected)
+                self.assertIs(result["merge_rules"]["squash_merge_available"], expected == "eligible")
+                if expected == "policy_mismatch":
+                    self.assertEqual(result["next_action"], "inspect_repository_merge_settings_and_main_rules")
 
     def test_effective_rules_require_current_base_and_github_actions_as_source(self):
         params = dict(strict_required_status_checks_policy=True,

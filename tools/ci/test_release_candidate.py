@@ -185,7 +185,7 @@ class CandidateTest(unittest.TestCase):
         setting = {"enabled": True}
         def publish(run_id=self.run_id, token="read-settings"):
             release.publish(self.output, self.tag, self.previous, self.commit, run_id, policy_token=token)
-        def api(path, *, token=None):
+        def api(path, *, token=None, paginate=False):
             if path == "immutable-releases":
                 self.assertEqual(token, "read-settings")
                 if isinstance(setting, Exception):
@@ -194,6 +194,9 @@ class CandidateTest(unittest.TestCase):
             self.assertIsNone(token)
             if path == "releases/latest":
                 return latest[0]
+            if path == "releases?per_page=100":
+                self.assertTrue(paginate)
+                return [latest[0]]
             if path.endswith("/approvals"):
                 return self.reviews
             if path.startswith("actions/workflows/"):
@@ -250,6 +253,73 @@ class CandidateTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digests"):
                 publish()
             self.assertEqual(mutation.call_count, 1)
+
+
+    def test_interrupted_draft_resumes_by_id_and_only_uploads_missing_assets(self):
+        self.prepare()
+        files = {p.name: p for p in (self.output / "assets").iterdir()}
+        remote_assets = {n: dict(name=n, digest="sha256:" + release.sha256(p), state="uploaded")
+                         for n, p in files.items()}
+        draft = dict(id=42, tag_name=self.tag, name=f"nao {self.tag}", draft=True, prerelease=False,
+                     body=(self.output / "release-notes.md").read_text(), assets=[])
+        latest = dict(tag_name=self.previous)
+        endpoint = "releases/42"
+        def api(path, *, token=None, paginate=False):
+            if path == "immutable-releases":
+                self.assertEqual(token, "read-only")
+                return {"enabled": True}
+            self.assertIsNone(token)
+            if path == "releases?per_page=100":
+                self.assertTrue(paginate)
+                return [latest, draft]
+            return {"releases/latest": latest, endpoint: draft, f"actions/runs/{self.run_id}/approvals": self.reviews,
+                    f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={self.commit}&per_page=1": {"workflow_runs": self.runs},
+                    f"git/matching-refs/tags/{self.tag}": [{"ref": f"refs/tags/{self.tag}"}],
+                    f"commits/refs/tags/{self.tag}": {"sha": self.commit}}[path]
+        uploads, publications = [], []
+        def mutate(command, *, check):
+            self.assertTrue(check)
+            if command[:4] == ["gh", "api", "--method", "POST"]:
+                asset = command[command.index("--input") + 1]
+                self.assertEqual(command[4], f"https://uploads.github.com/repos/{release.REPO}/{endpoint}/assets?name={asset.name}")
+                self.assertEqual(files[asset.name], asset)
+                self.assertNotIn(asset.name, [a["name"] for a in draft["assets"]])
+                draft["assets"].append(remote_assets[asset.name])
+                uploads.append(asset.name)
+                if len(uploads) == 1:
+                    raise subprocess.CalledProcessError(1, command)  # Upload persisted before interruption.
+            else:
+                self.assertEqual(command, ["gh", "api", "--method", "PATCH", f"repos/{release.REPO}/{endpoint}",
+                                           "-F", "draft=false", "-f", "make_latest=true", "--silent"])
+                self.assertCountEqual(draft["assets"], remote_assets.values())
+                latest.update(draft, draft=False, immutable=True)
+                publications.append(draft["id"])
+        def retry():
+            release.publish(self.output, self.tag, self.previous, self.commit, self.run_id, policy_token="read-only")
+        with (patch.dict("os.environ", self.env), patch.object(release, "api", api),
+              patch.object(release.subprocess, "run", side_effect=mutate) as mutations):
+            correct = next(iter(remote_assets.values()))
+            for conflicting in ([correct | {"state": "starter"}], [correct | {"digest": "wrong"}],
+                                [correct | {"name": "unapproved"}], [correct, correct]):
+                draft["assets"] = conflicting
+                with self.assertRaises(release.DraftConflict) as error:
+                    retry()
+                self.assertEqual(error.exception.details["release_id"], 42)
+                self.assertEqual(error.exception.details["keep_tag"], self.tag)
+            draft["assets"] = []
+            original = draft["body"]
+            draft["body"] = "unapproved notes"
+            with self.assertRaises(release.DraftConflict):
+                retry()
+            mutations.assert_not_called()
+            draft["body"] = original
+            with self.assertRaises(subprocess.CalledProcessError):
+                retry()
+            self.assertFalse(publications)
+            retry()
+            retry()  # A retry after publication only verifies the immutable release.
+            self.assertCountEqual(uploads, remote_assets.keys())
+            self.assertEqual(publications, [42])
 
 
 if __name__ == "__main__":

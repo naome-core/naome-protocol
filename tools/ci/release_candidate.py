@@ -34,9 +34,11 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
-def api(path, *, token=None):
+def api(path, *, token=None, paginate=False):
     env = None if token is None else {**os.environ, "GH_TOKEN": token}
-    return json.loads(subprocess.check_output(["gh", "api", f"repos/{REPO}/{path}"], env=env))
+    flags = ["--paginate", "--slurp"] if paginate else []
+    data = json.loads(subprocess.check_output(["gh", "api", *flags, f"repos/{REPO}/{path}"], env=env))
+    return [item for page in data for item in page] if paginate else data
 
 
 def version(tag):
@@ -173,6 +175,36 @@ def verify_published(release, tag, notes, digests, tagged_commit, commit):
     require(actual == digests and len(release["assets"]) == len(digests), "Published asset digests differ")
 
 
+class DraftConflict(ValueError):
+    def __init__(self, release_id, tag, problem):
+        super().__init__(problem)
+        self.details = dict(status="draft_conflict", next_action="reconcile_draft_with_approved_candidate_and_retry",
+                            release_id=release_id, keep_tag=tag, problem=problem)
+
+
+def missing_draft_assets(draft, tag, body, digests):
+    if (draft["draft"] is not True or draft["tag_name"] != tag or draft["prerelease"] is not False
+            or draft["name"] != f"nao {tag}" or draft["body"] != body.decode("utf-8")):
+        raise DraftConflict(draft["id"], tag, "Release metadata differs from the approved draft")
+    missing = set(digests)
+    for asset in draft["assets"]:
+        name = asset["name"]
+        if name not in missing or asset["state"] != "uploaded" or asset.get("digest") != digests[name]:
+            raise DraftConflict(draft["id"], tag, f"Unexpected, incomplete or mismatched asset: {name}")
+        missing.remove(name)
+    return sorted(missing)
+
+
+def check_publish_target(tag, previous, commit, policy_token):
+    require(api("releases/latest")["tag_name"] == previous, "Previous stable release changed")
+    require(any(r["ref"] == f"refs/tags/{tag}" for r in api(f"git/matching-refs/tags/{tag}")),
+            "A release operator must create the protected tag at the qualified commit before approval")
+    require(api(f"commits/refs/tags/{tag}")["sha"] == commit, "Protected tag points to another commit")
+    require(policy_token, "Set PROTOCOL_RELEASE_POLICY_TOKEN in the protocol-release environment to read the immutable release setting")
+    require(api("immutable-releases", token=policy_token).get("enabled") is True,
+            "Repository release immutability must be enabled before publishing")
+
+
 def publish(candidate, tag, previous, commit, run_id, *, policy_token):
     check_approval(os.environ, commit, api(f"actions/runs/{run_id}/approvals"),
                    api(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={commit}&per_page=1")["workflow_runs"])
@@ -183,15 +215,30 @@ def publish(candidate, tag, previous, commit, run_id, *, policy_token):
     digests = {name: "sha256:" + digest for name, digest in manifest["assets"].items()}
     latest = api("releases/latest")
     if latest["tag_name"] != tag:
-        require(latest["tag_name"] == previous and version(tag) > version(previous), "Previous stable release changed")
-        require(any(r["ref"] == f"refs/tags/{tag}" for r in api(f"git/matching-refs/tags/{tag}")),
-                "A release operator must create the protected tag at the qualified commit before approval")
-        require(api(f"commits/refs/tags/{tag}")["sha"] == commit, "Protected tag points to another commit")
-        require(policy_token, "Set PROTOCOL_RELEASE_POLICY_TOKEN in the protocol-release environment to read the immutable release setting")
-        require(api("immutable-releases", token=policy_token).get("enabled") is True,
-                "Repository release immutability must be enabled before publishing")
-        subprocess.run(["gh", "release", "create", tag, *assets, "--repo", REPO, "--verify-tag",
-                        "--title", f"nao {tag}", "--notes-file", notes, "--latest"], check=True)
+        # The publisher's contents-write token can list drafts as well as published releases.
+        matches = [r for r in api("releases?per_page=100", paginate=True) if r["tag_name"] == tag]
+        require(len(matches) <= 1, f"Resolve ambiguous release records for {tag} without changing the tag")
+        check_publish_target(tag, previous, commit, policy_token)
+        if not matches:
+            subprocess.run(["gh", "release", "create", tag, *assets, "--repo", REPO, "--verify-tag",
+                            "--title", f"nao {tag}", "--notes-file", notes, "--latest"], check=True)
+        else:
+            release_id = matches[0]["id"]
+            endpoint = f"releases/{release_id}"
+            missing = missing_draft_assets(api(endpoint), tag, body, digests)
+            for name in missing:
+                # All names come from the approved, fixed release inventory.
+                asset = candidate / "assets" / name
+                url = f"https://uploads.github.com/repos/{REPO}/{endpoint}/assets?name={name}"
+                subprocess.run(["gh", "api", "--method", "POST", url, "--input", asset,
+                                "-H", "Content-Type: application/octet-stream", "-H", f"Content-Length: {asset.stat().st_size}",
+                                "--silent"], check=True)
+            check_publish_target(tag, previous, commit, policy_token)
+            remaining = missing_draft_assets(api(endpoint), tag, body, digests)
+            if remaining:
+                raise DraftConflict(release_id, tag, f"Missing assets after upload: {', '.join(remaining)}")
+            subprocess.run(["gh", "api", "--method", "PATCH", f"repos/{REPO}/{endpoint}",
+                            "-F", "draft=false", "-f", "make_latest=true", "--silent"], check=True)
         latest = api("releases/latest")
     verify_published(latest, tag, body, digests, api(f"commits/refs/tags/{tag}")["sha"], commit)
 
@@ -245,7 +292,11 @@ def main():
     else:
         with tempfile.TemporaryDirectory() as tmp:
             candidate = unpack_artifact(Path(tmp), args.artifact_id, args.sha256, run_id)
-            publish(candidate, tag, args.previous, commit, run_id, policy_token=policy_token)
+            try:
+                publish(candidate, tag, args.previous, commit, run_id, policy_token=policy_token)
+            except DraftConflict as error:
+                print(json.dumps(error.details))
+                sys.exit(1)
 
 
 if __name__ == "__main__":
