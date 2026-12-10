@@ -1,0 +1,1 @@
+Each release now lists the downloads tested by CI and their SHA-256 checksums. The release page links to the build that produced them.

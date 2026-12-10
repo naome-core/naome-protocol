@@ -1,0 +1,4 @@
+kind: change
+body: Choose a native CLI for your platform, the Rust source package or the whitepaper from the download table. Compare the SHA-256 of your download with the value in its row.
+custom:
+  area: Release downloads

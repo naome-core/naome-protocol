@@ -45,6 +45,9 @@ jobs:
       - name: Validate workflow syntax and expressions
         run: python3 tools/ci/check_workflows.py
 
+      - name: Test release preparation and publication checks
+        run: python3 -m unittest discover -s tools/ci -p 'test_release_candidate.py'
+
       - name: Audit locked dependencies
         run: python3 tools/ci/audit_dependencies.py
 
@@ -80,7 +83,7 @@ jobs:
   release:
     name: Release qualification
     if: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'task/release-') }}
-    uses: ./.github/workflows/full-cargo.yml
+    uses: ./.github/workflows/qualify.yml
     with:
       model_search: true
       reuse_platform_debug: true

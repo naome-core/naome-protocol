@@ -4,20 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       release_commit:
-        description: Full commit SHA on main to build and qualify for distribution
+        description: Optional full main commit SHA to qualify for distribution
         type: string
         required: false
       model_search:
         description: Run offline search qualification with EmbeddingGemma 2
         type: boolean
         default: true
-  workflow_call:
-    inputs:
-      model_search:
-        type: boolean
-        default: false
-      reuse_platform_debug:
-        description: The caller separately requires the macOS and Windows debug jobs.
+      publish:
+        description: Request approval to publish these packages after qualification (main only)
         type: boolean
         default: false
 
@@ -29,47 +24,57 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  platform:
-    name: Cargo (${{ matrix.name }}, ${{ matrix.profile }})
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [test, release]
-        runner: [ubuntu-22.04, macos-15, windows-2025]
-        exclude: ${{ fromJSON(inputs.reuse_platform_debug && '[{"runner":"macos-15","profile":"test"},{"runner":"windows-2025","profile":"test"}]' || '[]') }}
-        include:
-          - runner: ubuntu-22.04
-            name: Linux x86_64
-            target: x86_64-unknown-linux-gnu
-          - runner: macos-15
-            name: macOS ARM64
-            target: aarch64-apple-darwin
-          - runner: windows-2025
-            name: Windows x86_64
-            target: x86_64-pc-windows-msvc
-    uses: ./.github/workflows/rust-tests.yml
-    with:
-      runner: ${{ matrix.runner }}
-      profile: ${{ matrix.profile }}
-      package_target: ${{ matrix.profile == 'release' && matrix.target || '' }}
-      model_search: ${{ matrix.profile == 'release' && inputs.model_search }}
-      source_commit: ${{ inputs.release_commit || '' }}
-
-  result:
-    name: Full Cargo results
-    if: ${{ always() }}
-    needs: platform
+  request:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    permissions: {}
     steps:
-      - name: Check out gate implementation
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate publication request
+        env:
+          REQUESTED: ${{ inputs.publish }}
+          MODEL_SEARCH: ${{ inputs.model_search }}
+          SOURCE: ${{ inputs.release_commit || github.sha }}
+        run: |
+          if [[ "$REQUESTED" == true ]]; then
+            [[ "$GITHUB_REPOSITORY" == naome-core/naome-protocol && "$GITHUB_REF" == refs/heads/main &&
+               "$SOURCE" == "$GITHUB_SHA" && "$MODEL_SEARCH" == true ]] || {
+              echo 'Publication requires the dispatched main commit and full model qualification.' >&2
+              exit 1
+            }
+          fi
+
+  qualify:
+    needs: request
+    uses: ./.github/workflows/qualify.yml
+    with:
+      release_commit: ${{ inputs.release_commit || (inputs.publish && github.sha) || '' }}
+      model_search: ${{ inputs.model_search }}
+
+  publish:
+    needs: qualify
+    if: ${{ inputs.publish }}
+    environment: protocol-release
+    concurrency: protocol-publication
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Require all platform runs
+      - name: Download the reviewed candidate by immutable artifact ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.qualify.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/candidate
+      - name: Publish and verify the approved files
         env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: python3 tools/ci/check_results.py platform
-      - name: Reject workflow cancellation
-        if: ${{ always() && cancelled() }}
-        run: exit 1
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ needs.qualify.outputs.previous }}
+        run: python3 tools/ci/release_candidate.py publish "$RUNNER_TEMP/candidate" "$PREVIOUS"
+
+  notify_homebrew:
+    needs: publish
+    uses: ./.github/workflows/notify-homebrew.yml

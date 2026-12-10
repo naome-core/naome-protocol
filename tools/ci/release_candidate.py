@@ -1,0 +1,168 @@
+"""Prepare a release from qualified files. Only the approved main job may publish it."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+REPO = "naome-core/naome-protocol"
+WEB = f"https://github.com/{REPO}"
+PAPER = "research-evidence-protocol.pdf"
+TARGETS = {
+    "aarch64-apple-darwin": ("macOS ARM64", ".tar.gz"),
+    "x86_64-unknown-linux-gnu": ("Linux x86-64", ".tar.gz"),
+    "x86_64-pc-windows-msvc": ("Windows x86-64", ".zip"),
+}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def api(path):
+    return json.loads(subprocess.check_output(["gh", "api", f"repos/{REPO}/{path}"]))
+
+
+def version(tag):
+    require(re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag), f"Invalid stable tag: {tag}")
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def sha256(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def previous_release(tag, published, reachable):
+    candidates = [t for t in set(published) & set(reachable)
+                  if re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", t) and version(t) < version(tag)]
+    require(candidates, "No earlier stable release in this commit's history")
+    return max(candidates, key=version)
+
+
+def downloads(tag):
+    """The public files and the CI artifact that owns each one."""
+    files = []
+    for target, (label, ext) in TARGETS.items():
+        name = f"nao-{tag}-{target}{ext}"
+        files.append((label, "nao-" + target, name, name + ".sha256"))
+    files.extend([("Rust source package", "nao-source", f"naome-protocol-{tag[1:]}.crate", None),
+                  ("Protocol whitepaper", "nao-source", PAPER, None)])
+    return files
+
+
+def names(tag):
+    return {f for _, _, name, sidecar in downloads(tag) for f in (name, sidecar) if f}
+
+
+def prepare(packages, output, tag, previous, commit, run_id, editorial):
+    require(version(tag) > version(previous), f"{tag} must follow {previous}")
+    require(run_id.isascii() and run_id.isdecimal() and int(run_id) > 0, "Invalid qualification run ID")
+    files = downloads(tag)
+    expected = {f"{owner}/{f}" for _, owner, name, sidecar in files for f in (name, sidecar) if f}
+    actual = {p.relative_to(packages).as_posix() for p in packages.rglob("*") if not p.is_dir()}
+    require(actual == expected, f"Unexpected qualified files: {sorted(actual ^ expected)}")
+    base = f"{WEB}/releases/download/{tag}"
+    rows = []
+    for label, owner, name, sidecar in files:
+        path = packages / owner / name
+        digest = sha256(path)
+        if sidecar:
+            require((path.parent / sidecar).read_text().split() == [digest, name], f"Invalid checksum for {name}")
+        elif name.endswith(".crate"):
+            prefix = name.removesuffix(".crate")
+            with tarfile.open(path, "r:gz") as archive:
+                info = json.load(archive.extractfile(f"{prefix}/.cargo_vcs_info.json"))["git"]
+                require(info.get("sha1") == commit and not info.get("dirty"), "Crate does not identify the qualified commit")
+                pdf = archive.extractfile(f"{prefix}/spec/{PAPER}").read()
+                require(pdf == (path.parent / PAPER).read_bytes(), "Crate and standalone whitepapers differ")
+        checksum_link = f" · [checksum file]({base}/{sidecar})" if sidecar else ""
+        rows.append(f"| [{label}]({base}/{name}) | `{digest}`{checksum_link} |")
+    footer = "\n".join(["### Downloads and SHA-256 checksums", "", "| Download | SHA-256 |", "| --- | --- |", *rows, "",
+                        f"[Getting started]({WEB}/blob/{tag}/README.md) · "
+                        f"[Changes since {previous}]({WEB}/compare/{previous}...{tag}) · "
+                        f"[Release qualification]({WEB}/actions/runs/{run_id})"])
+    (output / "assets").mkdir(parents=True, exist_ok=False)
+    for rel in sorted(expected):
+        shutil.copyfile(packages / rel, output / "assets" / Path(rel).name)
+    (output / "release-notes.md").write_bytes((editorial.rstrip() + "\n\n" + footer + "\n").encode())
+
+
+def check_approval(env, commit, reviews, runs):
+    require(env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and env.get("GITHUB_REF") == "refs/heads/main" and env.get("GITHUB_SHA") == commit,
+            "Publication requires the dispatched commit on main")
+    require(any(r["state"].lower() == "approved" and any(e["name"] == "protocol-release" for e in r["environments"])
+                for r in reviews), "Missing recorded protocol-release approval")
+    require(any(r["event"] == "push" and r["head_branch"] == "main" and r["head_sha"] == commit
+                and r["conclusion"] == "success" for r in runs), "Main CI has not passed for the qualified commit")
+
+
+def verify_published(release, tag, notes, digests, tagged_commit, commit):
+    require(release["tag_name"] == tag and not release["draft"] and not release["prerelease"]
+            and release["immutable"] and tagged_commit == commit, "Published release or tag does not match the candidate")
+    require(release["body"].encode() == notes, "Published notes differ from the approved notes")
+    actual = {a["name"]: a["digest"] for a in release["assets"] if a["state"] == "uploaded"}
+    require(actual == digests and len(release["assets"]) == len(digests), "Published asset digests differ")
+
+
+def publish(candidate, tag, previous, commit, run_id):
+    check_approval(os.environ, commit, api(f"actions/runs/{run_id}/approvals"),
+                   api(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={commit}&per_page=1")["workflow_runs"])
+    assets = sorted((candidate / "assets").iterdir())
+    require({p.name for p in assets} == names(tag) and all(p.is_file() for p in assets), "Wrong release files")
+    notes = candidate / "release-notes.md"
+    body = notes.read_bytes()
+    digests = {p.name: "sha256:" + sha256(p) for p in assets}
+    latest = api("releases/latest")
+    if latest["tag_name"] != tag:
+        require(latest["tag_name"] == previous and version(tag) > version(previous), "Previous stable release changed")
+        require(not any(r["ref"] == f"refs/tags/{tag}" for r in api(f"git/matching-refs/tags/{tag}")), "Tag already exists")
+        subprocess.run(["gh", "release", "create", tag, *assets, "--repo", REPO, "--target", commit,
+                        "--title", f"nao {tag}", "--notes-file", notes, "--latest"], check=True)
+        latest = api("releases/latest")
+    verify_published(latest, tag, body, digests, api(f"commits/{tag}")["sha"], commit)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("previous")
+    build = commands.add_parser("prepare")
+    build.add_argument("packages", type=Path)
+    for sub in (build, commands.add_parser("publish")):
+        sub.add_argument("candidate", type=Path)
+        sub.add_argument("previous")
+    args = parser.parse_args()
+    tag = "v" + tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+    if args.command == "previous":
+        released = subprocess.check_output(["gh", "api", "--paginate", f"repos/{REPO}/releases?per_page=100",
+                                            "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name"], text=True)
+        print(previous_release(tag, released.splitlines(), git("tag", "--merged", "HEAD").splitlines()))
+        return
+    commit = git("rev-parse", "HEAD")
+    run_id = os.environ["GITHUB_RUN_ID"]
+    if args.command == "prepare":
+        version(args.previous)
+        git("merge-base", "--is-ancestor", args.previous, commit)
+        editorial = subprocess.check_output([sys.executable, ROOT / "tools/ci/release_notes.py"], text=True)
+        prepare(args.packages, args.candidate, tag, args.previous, commit, run_id, editorial)
+    else:
+        publish(args.candidate, tag, args.previous, commit, run_id)
+
+
+if __name__ == "__main__":
+    main()

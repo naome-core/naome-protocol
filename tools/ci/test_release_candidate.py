@@ -1,0 +1,149 @@
+"""Public release behavior, with isolated packages and a simulated GitHub publisher."""
+
+import hashlib
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import release_candidate as release
+
+
+class CandidateTest(unittest.TestCase):
+    tag = "v0.1.15"
+    previous = "v0.1.14"
+    commit = "b" * 40
+    run_id = "1234"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.packages, self.output = root / "packages", root / "candidate"
+        for label, owner, name, sidecar in release.downloads(self.tag):
+            directory = self.packages / owner
+            directory.mkdir(parents=True, exist_ok=True)
+            data = label.encode()
+            if sidecar:
+                (directory / name).write_bytes(data)
+                (directory / sidecar).write_text(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+            elif name == release.PAPER:
+                (directory / name).write_bytes(b"test paper")
+            else:
+                self.crate = directory / name
+                self.write_crate(self.commit)
+        self.env = dict(GITHUB_REPOSITORY=release.REPO, GITHUB_EVENT_NAME="workflow_dispatch",
+                        GITHUB_REF="refs/heads/main", GITHUB_SHA=self.commit)
+        self.reviews = [dict(state="approved", environments=[dict(name="protocol-release")])]
+        self.runs = [dict(conclusion="success", head_sha=self.commit, head_branch="main", event="push")]
+
+    def write_crate(self, commit):
+        with tarfile.open(self.crate, "w:gz") as archive:
+            for name, data in [(".cargo_vcs_info.json", json.dumps({"git": {"sha1": commit}}).encode()),
+                               ("spec/" + release.PAPER, b"test paper")]:
+                info = tarfile.TarInfo(self.crate.stem + "/" + name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+
+    def prepare(self):
+        release.prepare(self.packages, self.output, self.tag, self.previous, self.commit, self.run_id, "Editorial text\n")
+
+    def test_previous_release_is_published_stable_reachable_and_older(self):
+        published = ["v0.1.9", "v0.1.11", "v0.1.12-rc.1", "v0.1.14", "v0.1.15", "v0.1.16"]
+        reachable = ["v0.1.9", "v0.1.11", "v0.1.12-rc.1", "v0.1.13", "v0.1.15", "v0.1.16"]
+        self.assertEqual(release.previous_release(self.tag, published, reachable), "v0.1.11")
+
+    def test_complete_downloads_have_verified_digests_sidecars_and_links(self):
+        self.prepare()
+        notes = (self.output / "release-notes.md").read_text()
+        self.assertTrue(notes.startswith("Editorial text\n\n### Downloads"))
+        assets = list((self.output / "assets").iterdir())
+        self.assertEqual(len(assets), 8)
+        for asset in assets:
+            self.assertIn(f"/download/{self.tag}/{asset.name})", notes)
+            if not asset.name.endswith(".sha256"):
+                self.assertIn(release.sha256(asset), notes)
+        for link in ("compare/v0.1.14...v0.1.15", "blob/v0.1.15/README.md", "actions/runs/1234"):
+            self.assertIn(link, notes)
+
+    def test_missing_extra_or_corrupt_file_never_produces_a_candidate(self):
+        sidecar = next(self.packages.rglob("*.sha256"))
+        for path, content in [(sidecar, None), (self.packages / "extra", b"extra"), (sidecar, b"bad")]:
+            with self.subTest(path=path, content=content):
+                original = path.read_bytes() if path.exists() else None
+                if content is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(content)
+                with self.assertRaises(ValueError):
+                    self.prepare()
+                self.assertFalse(self.output.exists())
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+
+    def test_mismatched_crate_and_paper_are_rejected(self):
+        self.write_crate("a" * 40)
+        with self.assertRaisesRegex(ValueError, "commit"):
+            self.prepare()
+        self.write_crate(self.commit)
+        (self.crate.parent / release.PAPER).write_bytes(b"different")
+        with self.assertRaisesRegex(ValueError, "whitepapers"):
+            self.prepare()
+
+    def test_approval_and_successful_main_ci_must_match(self):
+        release.check_approval(self.env, self.commit, self.reviews, self.runs)
+        for env, reviews, runs in [
+            (dict(GITHUB_REF="refs/heads/task/release-test"), self.reviews, self.runs),
+            (dict(GITHUB_EVENT_NAME="pull_request"), self.reviews, self.runs),
+            (dict(GITHUB_SHA="a"*40), self.reviews, self.runs),
+            ({}, [], self.runs),
+            ({}, [dict(state="rejected", environments=[dict(name="protocol-release")])], self.runs),
+            ({}, [dict(state="approved", environments=[dict(name="another-environment")])], self.runs),
+            ({}, self.reviews, [dict(self.runs[0], head_sha="a"*40)]),
+            ({}, self.reviews, [dict(self.runs[0], conclusion="failure")]),
+        ]:
+            with self.subTest(env=env, reviews=reviews, runs=runs), self.assertRaises(ValueError):
+                release.check_approval(self.env | env, self.commit, reviews, runs)
+
+    def test_approved_publication_reuses_exact_files_and_verifies_a_retry(self):
+        self.prepare()
+        assets = sorted((self.output / "assets").iterdir())
+        notes = self.output / "release-notes.md"
+        published = dict(tag_name=self.tag, immutable=True, draft=False, prerelease=False, body=notes.read_text(),
+                         assets=[dict(name=p.name, state="uploaded", digest="sha256:" + release.sha256(p)) for p in assets])
+        latest = [{"tag_name": self.previous}]
+        def api(path):
+            if path == "releases/latest":
+                return latest[0]
+            if path.endswith("/approvals"):
+                return self.reviews
+            if path.startswith("actions/workflows/"):
+                return {"workflow_runs": self.runs}
+            if path.startswith("git/matching-refs/"):
+                return []
+            if path == "commits/" + self.tag:
+                return {"sha": self.commit}
+            self.fail(path)
+        def create(argv, check):
+            self.assertTrue(check)
+            self.assertEqual(argv, ["gh", "release", "create", self.tag, *assets, "--repo", release.REPO,
+                                    "--target", self.commit, "--title", "nao " + self.tag, "--notes-file", notes, "--latest"])
+            latest[0] = published
+        with patch.dict("os.environ", self.env), patch.object(release, "api", side_effect=api), \
+                patch.object(release.subprocess, "run", side_effect=create) as mutation:
+            for _ in range(2):
+                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+            self.assertEqual(mutation.call_count, 1)
+            published["assets"][0]["digest"] = "sha256:" + "0"*64
+            with self.assertRaisesRegex(ValueError, "digests"):
+                release.publish(self.output, self.tag, self.previous, self.commit, self.run_id)
+            self.assertEqual(mutation.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
