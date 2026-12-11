@@ -36,7 +36,8 @@ pub struct QuestionArguments {
 #[derive(Args)]
 pub struct ReplayArguments {
     pub(super) receipt: Id,
-    /// Select the enclosing snapshot. Direct replay requires the original horizon to be independently admitted.
+    /// Select the enclosing snapshot. On receipt_horizon_not_admitted, supply this option.
+    /// On receipt_inventory_outside_view, select or import a snapshot enclosing the original inventory.
     #[arg(long)]
     pub(super) head: Option<Id>,
     /// Print the replay report and exit unsuccessfully if the receipt differs.

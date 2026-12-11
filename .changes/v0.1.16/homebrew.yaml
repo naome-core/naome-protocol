@@ -1,0 +1,4 @@
+kind: change
+body: The release workflow passes the protected tap credential to its Homebrew notification so the tap can update the formula after publication.
+custom:
+  area: Homebrew distribution

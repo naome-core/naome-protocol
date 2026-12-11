@@ -1110,7 +1110,7 @@ impl Archive {
         let snapshot = self.linked_snapshot_in(view, id)?;
         ensure!(
             view.covers(&snapshot)?,
-            "receipt inventory outside the selected horizon"
+            super::ArchiveError::ReceiptInventoryOutsideView
         );
         Ok(snapshot)
     }
@@ -1125,10 +1125,7 @@ impl Archive {
                 UNION ALL SELECT 1 FROM custody_heads WHERE id=?1)",
             )?
             .query_row([id.to_string()], |row| row.get(0))?;
-        ensure!(
-            admitted,
-            "receipt horizon was not independently admitted; specify its enclosing snapshot"
-        );
+        ensure!(admitted, super::ArchiveError::ReceiptHorizonNotAdmitted);
         self.load_snapshot_packet(id, &self.resolve_local(id)?)
     }
 }

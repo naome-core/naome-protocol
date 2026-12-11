@@ -1905,10 +1905,37 @@ fn a_detached_receipt_uses_its_verified_enclosing_snapshot() -> Result<()> {
     );
     drop(receiver);
 
+    let narrow_path = directory.path().join("selected recipient.sqlite");
+    let narrow = source
+        .selected_snapshot("receipt inputs", Default::default(), [receipt].into())?
+        .id()?;
+    let mut narrow_recipient = Archive::open(&narrow_path)?;
+    let only_inputs = source.export_exchange_page(narrow, None, 1024)?;
+    assert!(
+        narrow_recipient
+            .import_pinned_exchange_page(narrow, &only_inputs)?
+            .complete
+    );
+    drop(narrow_recipient);
+
     let receipt = receipt.to_string();
     let direct = invoke(&path, directory.path(), &["replay", &receipt])?;
-    assert!(!direct.status.success());
-    assert!(String::from_utf8_lossy(&direct.stderr).contains("specify its enclosing snapshot"));
+    let outside = invoke(
+        &narrow_path,
+        directory.path(),
+        &["replay", &receipt, "--head", &narrow.to_string()],
+    )?;
+    for (rejected, code) in [
+        (direct, "receipt_horizon_not_admitted"),
+        (outside, "receipt_inventory_outside_view"),
+    ] {
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
+            code
+        );
+    }
     let selected = run(
         &path,
         directory.path(),
