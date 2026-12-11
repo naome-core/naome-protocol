@@ -5,6 +5,10 @@ on:
     types: [published]
   workflow_dispatch:
   workflow_call:
+    secrets:
+      NAOME_TAP_APP_PRIVATE_KEY:
+        description: Private key from the homebrew-release environment
+        required: true
 
 permissions: {}
 
