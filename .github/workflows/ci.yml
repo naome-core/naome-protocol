@@ -1,4 +1,7 @@
 name: CI
+run-name: >-
+  ${{ github.event.action == 'edited' && !github.event.changes.base && format('PR text edit (run {0})', github.run_id)
+  || format('Source checks for {0}', github.ref_name) }}
 
 on:
   merge_group:
@@ -7,16 +10,18 @@ on:
     branches:
       - main
   pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
   push:
     branches:
       - main
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.run_id || '' }}
+  # A text edit must never replace a pending run or cancel one already in progress.
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name == 'push' || (github.event.action == 'edited' && !github.event.changes.base)) && github.run_id || '' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -25,15 +30,46 @@ env:
 
 jobs:
   quality:
-    name: Rust quality
+    # Skipped jobs must not report any of the four protected check names.
+    if: &test_source ${{ github.event.action != 'edited' || github.event.changes.base != null }}
+    name: Rust quality${{ github.event.action == 'edited' && !github.event.changes.base && ' (PR text edit)' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
+    outputs:
+      qualify_packages: ${{ steps.plan.outputs.qualify_packages }}
+      qualify_model: ${{ steps.plan.outputs.qualify_model }}
+      prepare_candidate: ${{ steps.plan.outputs.prepare_candidate }}
     steps:
-      - name: Check out repository
+      - name: Check out the tested commit and its history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Plan checks for the tested commit
+        id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args+=(--pr-number "$PR_NUMBER" --pr-head "$PR_HEAD")
+          fi
+          python3 tools/ci/workflow.py plan --event "$GITHUB_EVENT_NAME" --base "$BASE" --head "$GITHUB_SHA" "${args[@]}" > "$RUNNER_TEMP/full-plan.json"
+          cat "$RUNNER_TEMP/full-plan.json"
+          jq -c 'del(.reasons)' "$RUNNER_TEMP/full-plan.json" > "$RUNNER_TEMP/ci-plan.json"
+          jq -r '"qualify_packages=\(.qualify_packages)","qualify_model=\(.qualify_model)","prepare_candidate=\(.prepare_candidate)"' "$RUNNER_TEMP/ci-plan.json" >> "$GITHUB_OUTPUT"
+
+      - name: Retain the tested commit and selected checks
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-plan
+          path: ${{ runner.temp }}/ci-plan.json
+          if-no-files-found: error
+          overwrite: true
 
       - name: Verify pinned Rust toolchain
         run: |
@@ -44,6 +80,12 @@ jobs:
 
       - name: Validate workflow syntax and expressions
         run: python3 tools/ci/check_workflows.py
+
+      - name: Test CI routing, merge decisions and publication checks
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ci-policy"
+          "$RUNNER_TEMP/ci-policy/bin/python" -m pip install --only-binary=:all: --no-deps -r tools/ci/requirements-policy.txt
+          "$RUNNER_TEMP/ci-policy/bin/python" -m unittest discover -s tools/ci -p 'test_*.py'
 
       - name: Audit locked dependencies
         run: python3 tools/ci/audit_dependencies.py
@@ -57,6 +99,7 @@ jobs:
         run: cargo doc --workspace --no-deps --all-features --locked
 
   linux_tests:
+    if: *test_source
     name: Cargo (Linux x86_64)
     uses: ./.github/workflows/rust-tests.yml
     with:
@@ -64,6 +107,7 @@ jobs:
       profile: test
 
   macos_tests:
+    if: *test_source
     name: Cargo (macOS ARM64)
     uses: ./.github/workflows/rust-tests.yml
     with:
@@ -71,6 +115,7 @@ jobs:
       profile: test
 
   windows_tests:
+    if: *test_source
     name: Cargo (Windows x86_64)
     uses: ./.github/workflows/rust-tests.yml
     with:
@@ -79,15 +124,17 @@ jobs:
 
   release:
     name: Release qualification
-    if: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'task/release-') }}
-    uses: ./.github/workflows/full-cargo.yml
+    needs: quality
+    if: ${{ needs.quality.outputs.qualify_packages == 'true' }}
+    uses: ./.github/workflows/qualify.yml
     with:
-      model_search: true
+      prepare_candidate: ${{ needs.quality.outputs.prepare_candidate == 'true' }}
+      model_search: ${{ needs.quality.outputs.qualify_model == 'true' }}
       reuse_platform_debug: true
 
   linux:
-    name: Rust platform (Linux x86_64)
-    if: ${{ always() }}
+    name: Rust platform (Linux x86_64)${{ github.event.action == 'edited' && !github.event.changes.base && ' (PR text edit)' || '' }}
+    if: &finish_source ${{ always() && (github.event.action != 'edited' || github.event.changes.base != null) }}
     needs: linux_tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -102,8 +149,8 @@ jobs:
         run: exit 1
 
   macos:
-    name: Rust platform (macOS ARM64)
-    if: ${{ always() }}
+    name: Rust platform (macOS ARM64)${{ github.event.action == 'edited' && !github.event.changes.base && ' (PR text edit)' || '' }}
+    if: *finish_source
     needs: macos_tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -118,8 +165,8 @@ jobs:
         run: exit 1
 
   required:
-    name: Rust CI
-    if: ${{ always() }}
+    name: Rust CI${{ github.event.action == 'edited' && !github.event.changes.base && ' (PR text edit)' || '' }}
+    if: *finish_source
     needs: [quality, linux, macos, windows_tests, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -131,12 +178,14 @@ jobs:
       - name: Verify required jobs
         env:
           NEEDS: ${{ toJSON(needs) }}
-          RELEASE_REQUIRED: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'task/release-') }}
+          RELEASE_REQUIRED: ${{ needs.quality.outputs.qualify_packages }}
         run: |
           if [ "$RELEASE_REQUIRED" = true ]; then
             python3 tools/ci/check_results.py quality linux macos windows_tests release
-          else
+          elif [ "$RELEASE_REQUIRED" = false ]; then
             python3 tools/ci/check_results.py quality linux macos windows_tests release=skipped
+          else
+            exit 1
           fi
       - name: Reject workflow cancellation
         if: ${{ always() && cancelled() }}

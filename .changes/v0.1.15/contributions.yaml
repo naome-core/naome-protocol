@@ -1,0 +1,4 @@
+kind: change
+body: Contributors can open a bug report or proposal, send sensitive reports privately, and submit a pull request to main. The maintainer personally merges pull requests after the required checks pass and conversations are resolved. A separate GitHub approval is optional. Fork CI still requires maintainer authorization.
+custom:
+  area: Open source contributions

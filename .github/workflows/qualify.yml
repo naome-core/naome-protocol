@@ -1,0 +1,139 @@
+name: Qualify Cargo packages
+
+on:
+  workflow_call:
+    inputs:
+      release_commit:
+        type: string
+        default: ''
+      model_search:
+        type: boolean
+        default: false
+      prepare_candidate:
+        type: boolean
+        default: false
+      reuse_platform_debug:
+        type: boolean
+        default: false
+    outputs:
+      artifact_id:
+        value: ${{ jobs.result.outputs.artifact_id }}
+      artifact_digest:
+        value: ${{ jobs.result.outputs.artifact_digest }}
+      previous:
+        value: ${{ jobs.result.outputs.previous }}
+
+permissions:
+  contents: read
+
+jobs:
+  platform:
+    name: Cargo (${{ matrix.name }}, ${{ matrix.profile }})
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [test, release]
+        runner: [ubuntu-22.04, macos-15, windows-2025]
+        exclude: ${{ fromJSON(inputs.reuse_platform_debug && '[{"runner":"macos-15","profile":"test"},{"runner":"windows-2025","profile":"test"}]' || '[]') }}
+        include:
+          - runner: ubuntu-22.04
+            name: Linux x86_64
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            name: macOS ARM64
+            target: aarch64-apple-darwin
+          - runner: windows-2025
+            name: Windows x86_64
+            target: x86_64-pc-windows-msvc
+    uses: ./.github/workflows/rust-tests.yml
+    with:
+      runner: ${{ matrix.runner }}
+      profile: ${{ matrix.profile }}
+      package_target: ${{ matrix.profile == 'release' && matrix.target || '' }}
+      model_search: ${{ matrix.profile == 'release' && inputs.model_search }}
+      source_commit: ${{ inputs.release_commit || '' }}
+
+  result:
+    name: Full Cargo results
+    if: ${{ always() }}
+    needs: platform
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      previous: ${{ steps.baseline.outputs.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out gate implementation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require all platform runs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 tools/ci/check_results.py platform
+      - name: Reject workflow cancellation
+        if: ${{ always() && cancelled() }}
+        run: exit 1
+
+      - name: Identify the previous stable release
+        id: baseline
+        if: ${{ inputs.prepare_candidate }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python3 tools/ci/release_candidate.py previous)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download the tested packages from this run
+        if: ${{ steps.baseline.outcome == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nao-*
+          path: ${{ runner.temp }}/packages
+
+      - name: Prepare the release candidate
+        if: ${{ steps.baseline.outcome == 'success' }}
+        env:
+          PREVIOUS: ${{ steps.baseline.outputs.tag }}
+        run: |
+          python3 tools/ci/release_candidate.py prepare "$RUNNER_TEMP/packages" "$RUNNER_TEMP/candidate" "$PREVIOUS"
+
+      - name: Save the exact files for review and publication
+        id: upload
+        if: ${{ steps.baseline.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Identify the uploaded candidate for review
+        if: ${{ steps.upload.outcome == 'success' }}
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_SHA256: ${{ steps.upload.outputs.artifact-digest }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          REQUESTED: ${{ github.event.inputs.publish }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          {
+            printf '### Release candidate for run %s, attempt %s\n\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'Artifact [%s](%s), ZIP SHA-256 `%s`.\n\n' "$ARTIFACT_ID" "$ARTIFACT_URL" "$ARTIFACT_SHA256"
+            printf '`python3 tools/ci/release_candidate.py inspect --commit %s --run %s --artifact-id %s --sha256 %s`\n\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_SHA256"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo 'Preview: versioned download links become available after publication.' >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/candidate/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$REQUESTED" == true ]]; then
+            tag=$(jq -er .tag "$RUNNER_TEMP/candidate/candidate.json")
+            {
+              echo
+              echo '### Release operator'
+              echo 'Review the candidate and successful main push CI. With release authorization, create the protected tag if absent. Stop if an existing tag resolves to another commit.'
+              printf '\n`gh api --method POST repos/%s/git/refs -f ref=refs/tags/%s -f sha=%s`\n\n' "$GITHUB_REPOSITORY" "$tag" "$GITHUB_SHA"
+              echo 'Then request the human review of this run in the protocol-release environment.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

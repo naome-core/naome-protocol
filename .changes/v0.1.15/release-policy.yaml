@@ -1,0 +1,5 @@
+kind: upgrade
+body: Candidate inspection checks for a maximum of 64 MiB unpacked, including up to 64 KiB for the manifest and 256 KiB for the notes, before reading any ZIP member. Encrypted entries and decompression failures return invalid_candidate. Before creating a release, the publisher checks that GitHub has immutable releases enabled. A missing credential or an unreadable or disabled setting stops publication. A retry resumes an existing draft when its metadata and uploaded assets match the reviewed candidate. Conflicting drafts remain unpublished. After publication, a retry verifies the approved version by tag even if a newer release is available.
+custom:
+  area: Release publication
+  action: Configure the protocol-release environment secret PROTOCOL_RELEASE_POLICY_TOKEN with Administration read access to this repository before requesting publication.
