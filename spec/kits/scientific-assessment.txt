@@ -50,15 +50,22 @@ coverage selectors, use the source-version and coverage rules in the paper
 and the table-rows.txt or instrument-time.txt definitions when applicable.
 
 Report the selected head and policy, applicable notice IDs, the coverage state
-and outstanding checks. Each argument can contribute support, refutation or
-an open obligation. Opposing admissible sides yield contested. A sole
-unconditional side yields supported or refuted. Open alternatives can leave
-an otherwise one-sided result conditional. Keep conditional results and
-their conditions so a successor can check them without guessing. For
-replay, use the saved query at its historical head. A later notice can change
-a reassessment without changing the historical calculation. The results
-defined below are scientific outcomes and evidence bindings. Byte-identical
-native receipts also depend on the exact native transcript encoding.
+and outstanding checks. First combine the alternatives within each argument.
+Opposing sides make that argument contested. If one side is established but
+an alternative remains unresolved, report the argument as unresolved and
+retain the established side as its conditional result. If all alternatives
+establish the same side, the argument establishes it unconditionally.
+Then combine distinct arguments. If their unconditional or conditional
+warrants include both sides, the claim is contested. Otherwise the available
+unconditional side makes the claim supported or refuted. With neither side
+unconditional, the claim is unresolved. An open argument with no conditional
+result supplies no side. Preserve conditions so a successor can check them.
+
+For replay, use the saved query at its historical head. A later notice can
+change a reassessment without changing the historical calculation. The
+results defined below are scientific outcomes and evidence bindings.
+Byte-identical native receipts also depend on the exact native transcript
+encoding.
 
 2. Metrology
 
@@ -140,7 +147,12 @@ warrant. This permits an independent read of a limited disclosure.
 For the control predicate raw-change-above, use method recorded-difference,
 one reading edge and the same subject, scope, unit and any gauge, event or
 mode explicitly named by the claim. Compare after - before strictly to the
-signed integer threshold. An explicit statement must match those operands.
+signed integer threshold. If present, statement can use "The final reading
+minus the initial reading exceeds T U.", replacing T and U with the
+threshold and unit. A nonnegative threshold also permits "The Q rose by
+more than T U." when the Claim's question edge names a Question in the
+same subject and scope with the title "Did the Q rise or fall?" and Q is
+a nonempty alphabetic name.
 This warrant uses the recorded readings and can survive a correction to the
 calibration of a different measured use.
 
@@ -162,7 +174,8 @@ Require at most one review per criterion per condition. A review names
 criterion and status ("pass", "fail" or "unknown"). It records nonblank
 observation, reason and limits, an assumptions array of nonblank strings
 (possibly empty) and one or more source-input edges. These edges cite exact
-source versions, with the qualifier locating the consulted passage or part.
+source versions. A nonempty qualifier locates the consulted passage or part.
+An empty qualifier cites the source without a narrower locator.
 At least one readable source must differ from the claim, profile, condition
 and other context records. An optional reading field can preserve the
 reviewer's text. Verify a surviving signature on the review under the
