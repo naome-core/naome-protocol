@@ -378,7 +378,8 @@ impl Archive {
             .include(super::SelectedArguments::try_from(arguments.to_vec())?);
         query.current_at = current_at.or(query.current_at);
         let original_tasks = reported_tasks(&recorded, original.open_tasks)?;
-        let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
+        let mut assessment =
+            super::assess_in(self, &view, &query, &mut ReadInventory::default(), None)?;
         let carried_open_tasks = assessment.unchecked_tasks(&original_tasks);
         let id = super::deposit_receipt_in(
             &view,

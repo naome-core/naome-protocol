@@ -480,13 +480,20 @@ impl Archive {
         bytes: &[u8],
         resolve_profile: impl FnOnce(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
+        Self::decode_document_with_profile(bytes, resolve_profile).map(|(document, _)| document)
+    }
+
+    fn decode_document_with_profile(
+        bytes: &[u8],
+        resolve_profile: impl FnOnce(Id) -> Result<Vec<u8>>,
+    ) -> Result<(Document, Id)> {
         let r = Record::decode(bytes)?;
         let profile = supported_profile(r.profile).context("unsupported profile")?;
         ensure!(
             resolve_profile(r.profile)? == profile,
             "inconsistent profile bytes"
         );
-        Document::decode(&r)
+        Ok((Document::decode(&r)?, r.profile))
     }
     fn id_set(&self, sql: &str) -> Result<BTreeSet<Id>> {
         self.db

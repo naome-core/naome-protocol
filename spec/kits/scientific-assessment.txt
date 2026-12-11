@@ -1,0 +1,227 @@
+NAOME Protocol scientific assessment profiles
+Reference contract for the v0.1.16 metrology, source-review and finite-set cases.
+
+1. Common inputs and checks
+
+The paper specifies canonical record identity and verified paged exchange.
+Use research-profile.txt for record bodies and input edges. A paired
+measurement can instead use measurement-profile.txt. These files identify
+encodings by digest. This contract describes the interpretation of records
+using those encodings. A record's subject and scope are exact strings.
+
+Read only from the selected snapshot, with its inventory and applicable
+custody grants verified. The recipient independently selects the query and
+the Policy record with scope "research-policy". The query has target (Claim
+ID), arguments (ordered array of distinct Argument IDs), policy (Policy ID),
+and budget (nonnegative step count). Optional byte_limit defaults to 67108864.
+The reference limits are 100000 steps and 134217728 bytes. Optional
+previous_receipts and required_notices default to empty arrays of distinct IDs.
+Optional current_at is null or an unsigned integer time in seconds.
+Each argument has one claim edge naming the target, matching subject and
+scope, and a method string. Where a claim binds a method operand by typed
+edge, the submitted argument must use the same operand, including qualifiers.
+
+Identify candidate notices and their attestations across the selected
+inventory before relying on an absence of corrections. All relevant record
+IDs must be accounted for. A missing, restricted, opaque or unexamined record
+which could supply a notice or authority leaves coverage open unless the
+recipient can apply a separately admitted classification under the rules in
+the paper. A missing premise leaves its argument open even when notice
+coverage is established. Use the exact source versions from the edges.
+
+For an Ed25519 attestation, require an Attestation record with the signer's
+32-byte public key as lowercase hex in subject, the signed scope, and one
+signed-original edge to the exact target ID. Its fields contain scheme
+"Ed25519", role, context "research-policy" and the 64-byte signature in hex.
+The signed bytes are the compact UTF-8 JSON array
+["REP-attestation",target,signer,scope,role,"Ed25519","research-policy"].
+Check the signature and the signer's membership in policy.fields.keys[role].
+A readable record or valid signature conveys no authority by itself.
+
+For a Notice with a target edge in the argument's dependency closure, match
+its scope and check a surviving "notice" attestation. Its nonempty reason
+explains the action. An admitted "withdraw", "challenge" or "replace" opens
+the affected warrant. Continue evaluating other arguments on their own
+premises. Where a withdrawal specifies mode or interval, only apply it to a
+matching use. An interval is closed and uses signed integer events. A known
+disjoint mode or event excludes the notice. Indeterminate applicability
+leaves the affected warrant open. For a versioned input correction with
+coverage selectors, use the source-version and coverage rules in the paper
+and the table-rows.txt or instrument-time.txt definitions when applicable.
+
+Report the selected head and policy, applicable notice IDs, the coverage state
+and outstanding checks. Each argument can contribute support, refutation or
+an open obligation. Opposing admissible sides yield contested. A sole
+unconditional side yields supported or refuted. Open alternatives can leave
+an otherwise one-sided result conditional. Keep conditional results and
+their conditions so a successor can check them without guessing. For
+replay, use the saved query at its historical head. A later notice can change
+a reassessment without changing the historical calculation. The results
+defined below are scientific outcomes and evidence bindings. Byte-identical
+native receipts also depend on the exact native transcript encoding.
+
+2. Metrology
+
+The Claim uses unit "um" and one of the following predicates.
+
+  above, score-above    threshold is a signed integer t
+  within, score-within band is two signed integers [a,b] with a <= b
+
+The Argument method "simultaneous-bounds" uses empty qualifiers for its
+edges. The following roles are required. Each occurs once except reading.
+
+  claim        Claim
+  plan         Plan with unit "um". Every threshold or band present in the
+               claim equals the corresponding field in the plan.
+  release      Occurrence linking the same plan by its plan edge. Require
+               unsigned integers sealed < released and concealed = true.
+               The metrology calculation uses a Policy with acquisition_basis
+               "admitted-custody". A signed release for downstream training
+               is a separate authority check.
+  calibration  Calibration with unit "um", signed integer bias, mode string
+               and a closed signed integer event interval [start,end].
+  guarantee    Guarantee linking calibration to the same Calibration. Its
+               type is "simultaneous-absolute". Radius is a nonnegative
+               signed integer and unit is "um" or "mm". Multiply an "mm"
+               radius by 1000 exactly.
+  reading      At least two Occurrences, in measurement order. Each has a
+               distinct nonblank gauge, two signed integer positions [before,
+               after], the matching mode and event, unit "um" and one
+               calibration edge to the same Calibration. The paired
+               measurement encoding also carries a source string.
+  stability    Occurrence with stable = true.
+
+Match subject and scope of the plan, release, readings, guarantee and
+stability to the claim. The calibration uses the claim scope. The argument
+supplies the signed integer event. It must fall in the calibration interval.
+The calibration supplies the instrument mode. Any explicit event or mode on
+the claim, plan, release, argument, guarantee or stability must agree.
+
+A direct calibration correction is a Notice with one calibration edge to
+that Calibration and one evidence edge to a laboratory Occurrence. It
+has unit "um", a signed integer replacement bias, nonempty mode and closed
+event interval. It applies only in its scope, mode and interval and under
+an admitted "calibration" attestation on the Notice. The report has the same
+scope, unit and bias. If the report names calibration IDs, it must include
+the Calibration. An explicit report mode must equal the notice mode. An
+explicit report interval must include the event. When checking a use with
+no recorded event, that interval must cover the entire notice interval.
+Check withdrawals of the correction, its signature and report. Another
+admitted, intact signature on the same notice can preserve the warrant.
+If a correction applies but no intact warrant survives, leave the affected
+result unresolved. The paper describes identity evidence for applying a
+foreign calibration notice. Shared names alone establish no such identity.
+
+For each applicable independent bias, in ascending notice ID order, form a
+branch. Use the Calibration bias with notice = null when no correction applies.
+For each reading compute delta = after - before and d = delta - bias. Its
+interval is [d-radius,d+radius]. The hull takes the smallest lower and
+largest upper endpoint. The joint interval takes the largest lower and
+smallest upper endpoint. Keep exact integer arithmetic throughout.
+
+For above, an ordered joint interval [lo,hi] supports the claim if lo > t
+and refutes it if hi <= t. For within it supports the claim if lo >= a and
+hi <= b, and refutes it if hi < a or lo > b. All other cases, including a
+reversed joint interval, are unresolved. The hull score is pass if its
+lower endpoint is > t for score-above, or if both endpoints lie in [a,b] for
+score-within. It is fail otherwise. Scoring predicates are check-only and
+their receipt result is null. A physical measurement branch carries notice,
+bias, mode, event, intervals in reading order, hull, joint, score and physical
+standing. An endpoint from -2^63 through 2^64-1 is a JSON integer. An endpoint
+outside that range is a canonical decimal string.
+
+A certified-hull argument links one Projection via projection. Verify a
+surviving "projection" attestation on that record. Its subject, scope, mode,
+event, unit "um", and supplied threshold or band bind the requested score.
+Its ordered hull has two endpoints in the same integer or string encoding.
+Apply the hull rule only. A physical claim stays unresolved without its joint
+warrant. This permits an independent read of a limited disclosure.
+
+For the control predicate raw-change-above, use method recorded-difference,
+one reading edge and the same subject, scope, unit and any gauge, event or
+mode explicitly named by the claim. Compare after - before strictly to the
+signed integer threshold. An explicit statement must match those operands.
+This warrant uses the recorded readings and can survive a correction to the
+calibration of a different measured use.
+
+3. Documentary and reviewed evidence
+
+For reviewed-warrant, Argument and Policy each link the exact Profile ID
+via warrant-profile. The Profile has predicate equal to the Claim predicate,
+reviewer_role (nonblank text) and criteria (nonempty object mapping criterion
+names to nonblank definitions). For scope "reviewed-warrant", use one
+polarity field ("pro" or "con") and no alternative edges. For scope
+"reviewed-alternatives", use at least two alternative edges to distinct
+conditions, with "pro" or "con" qualifiers and no polarity field. Conditions
+identify the separate interpretations admitted for this warrant.
+
+Each Argument review edge leads to an Assessment of the same subject and
+scope as the Claim. The review links the exact claim and warrant-profile.
+An alternative review also links its condition with an empty qualifier.
+Require at most one review per criterion per condition. A review names
+criterion and status ("pass", "fail" or "unknown"). It records nonblank
+observation, reason and limits, an assumptions array of nonblank strings
+(possibly empty) and one or more source-input edges. These edges cite exact
+source versions, with the qualifier locating the consulted passage or part.
+At least one readable source must differ from the claim, profile, condition
+and other context records. An optional reading field can preserve the
+reviewer's text. Verify a surviving signature on the review under the
+profile's reviewer_role and the recipient's key policy.
+
+Each case requires pass on every criterion. A passing pro case supports
+the claim and a passing con case refutes it. Preserve absent, failed or open
+criteria and show their exact condition. Publish these grounds as review
+entries with argument, profile, criterion, review, signature, sources,
+status and polarity, and condition when present. A notice against one case's
+source removes that warrant, while a correction to a shared premise can
+affect every dependent case. In the trial, one transcription from the same
+manuscript supplies no independent witness. Distinct content IDs for
+transcriptions alone do not prove independent custody.
+
+The source-independence argument for predicate independent-witnesses has
+at least two distinct transcription edges to Derivations of the same subject
+and scope. Trace each submitted transcription's manuscript edge through
+Derivations or Occurrences. Multiple edges to one exemplar are locators on
+the same source. A shared direct or earlier exemplar refutes independence.
+Missing or ambiguous lineage, or simply no demonstrated common source,
+leaves independent acquisition open. Report the count of distinct submitted
+transcriptions and their distinct direct source records.
+
+The descriptive sample predicate sample-reports uses count (unsigned
+integer) and method sample-description. Each distinct response edge points
+to an Occurrence whose scope matches the Claim and whose population field
+equals the Claim subject. Deduplicate nonblank respondent strings. Record
+responses lacking such an identifier separately. The known set is a lower
+bound. The number of unidentified responses bounds the upper extension only
+when the Claim binds the sample by its own response edges. A lower claimed
+count is refuted. A higher count than the bound sample permits is refuted.
+A complete observed count equal to the Claim is supported. Preserve an
+open identity obligation when unidentified responses could change the result.
+For population-effect with survey-identification, observed respondent
+counts alone leave the population and causal warrant open.
+
+4. Restricted finite natural sets
+
+The Claim least-element has domain "finite-nat-sets-containing-zero" and
+unsigned witness 0. An Argument using least-zero has one proof edge to a
+Derivation of the same subject and scope. The proof's kernel is
+"nat-order-zero". Its steps are exactly
+["member-zero","zero-le-every-nat","least-intro"].
+Its conclusion object must equal the proposition
+{"predicate":"least-element","domain":"finite-nat-sets-containing-zero","witness":0}.
+Membership follows from the domain. Zero is at most every natural number.
+Those are the premises of the final least-element step. The result supports
+the restricted proposition.
+
+The Claim covers-domain names domain "nonempty-finite-nat-sets" and
+restricted_domain "finite-nat-sets-containing-zero". The Argument method is
+domain-inclusion, with one restricted edge to the restricted least-element
+Claim of the same subject and scope. Its witness is a nonempty array of
+unsigned integers omitting zero. Such a set is a counterexample to coverage,
+so the result is refuted. Preserve the submitted witness, including its
+order. A different valid witness, such as [1] instead of [3], supports
+independent discovery of the same gap. Reject a witness containing zero.
+A supplied statement must express the exact proposition. The canonical
+sentences for these two examples are "Zero is the least element of every
+finite natural-number set containing zero." and "Every nonempty finite set
+of natural numbers is a finite natural-number set containing zero."

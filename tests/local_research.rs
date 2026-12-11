@@ -3,7 +3,10 @@
 use anyhow::{Result, ensure};
 use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
-    evaluation::{QuestionCoverageReason, ReadStatus, assess, default_byte_limit, deposit_receipt},
+    evaluation::{
+        MAX_EVALUATION_BYTE_LIMIT, QuestionCoverageReason, ReadStatus, assess, default_byte_limit,
+        deposit_receipt,
+    },
     fixture,
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     store::{Archive, ArchiveError},
@@ -1694,7 +1697,7 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let before = fs::read(&path)?;
     for (steps, bytes) in [
         (100_001, default_byte_limit()),
-        (100_000, default_byte_limit() + 1),
+        (100_000, MAX_EVALUATION_BYTE_LIMIT + 1),
     ] {
         query.budget = steps;
         query.byte_limit = bytes;
@@ -1724,6 +1727,112 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let strict = invoke(&path, root, &["replay", receipt, "--require-match"])?;
     assert!(!strict.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&strict.stdout)?, ordinary);
+    Ok(())
+}
+
+#[test]
+fn assessment_session_reuses_verified_records_at_new_heads_and_observes_withdrawal() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join("session.sqlite");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive)?;
+    let public = Id::blob(PUBLIC);
+    let mut query = case.queries[2].clone();
+    let evidence = archive.blob(b"Additional field observation", public)?.id;
+    let mut argument = archive.read_head(case.s0, query.arguments[0], "read")?;
+    let mut stability = archive.read_head(case.s0, argument.one("stability")?, "read")?;
+    stability.inputs.push(link("source-input", evidence));
+    let stability = archive.document(&stability, public)?;
+    argument
+        .inputs
+        .iter_mut()
+        .find(|edge| edge.role == "stability")
+        .unwrap()
+        .target = stability;
+    query.arguments = archive.document(&argument, public)?.into();
+    let first = archive.snapshot_id("before correction", [case.published].into())?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nao"))
+        .current_dir(root)
+        .env("NAO_ARCHIVE", &path)
+        .arg("assess-session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut requests = child.stdin.take().unwrap();
+    let mut responses = BufReader::new(child.stdout.take().unwrap());
+    let mut score = |head: Id, query: &naome_protocol::evaluation::Query| -> Result<Value> {
+        serde_json::to_writer(&mut requests, &json!({"head": head, "query": query}))?;
+        requests.write_all(b"\n")?;
+        requests.flush()?;
+        let mut line = String::new();
+        responses.read_line(&mut line)?;
+        let response: Value = serde_json::from_str(&line)?;
+        ensure!(response["ok"].is_object(), "{response}");
+        let cold = invoke_stdin(
+            &path,
+            root,
+            &["assess", &head.to_string(), "-"],
+            &serde_json::to_vec(query)?,
+        )?;
+        ensure!(
+            cold.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cold.stderr)
+        );
+        let cold: Value = serde_json::from_slice(&cold.stdout)?;
+        assert_eq!(response["ok"]["id"], cold["id"]);
+        assert_eq!(response["ok"]["receipt"], cold["receipt"]);
+        Ok(response["ok"].clone())
+    };
+
+    let original = score(first, &query)?;
+    assert_eq!(original["receipt"]["result"], "supported");
+    assert_eq!(original["notice_scan_work"]["reused_records"], 0);
+
+    let notice = fixture::notice(&archive, case.calibration, 80, 1)?;
+    let updated = archive.snapshot_id("after correction", [first].into())?;
+    let newer = score(updated, &query)?;
+    assert_eq!(newer["receipt"]["result"], "refuted");
+    assert_eq!(newer["receipt"]["applicable_notices"], json!([notice]));
+    assert_eq!(
+        newer["notice_scan_work"]["reused_records"],
+        original["notice_scan_work"]["decoded_records"]
+    );
+    assert!(
+        newer["notice_scan_work"]["decoded_records"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+
+    let historical = score(first, &query)?;
+    assert_eq!(historical["id"], original["id"]);
+    assert_eq!(historical["notice_scan_work"]["decoded_records"], 0);
+    let mut limited = query.clone();
+    limited.budget = 1;
+    let partial = score(first, &limited)?;
+    assert_eq!(partial["receipt"]["horizon_complete"], false);
+
+    archive.withdraw(evidence)?;
+    let after_withdrawal = score(updated, &query)?;
+    assert_eq!(after_withdrawal["notice_scan_work"]["reused_records"], 0);
+    assert_eq!(after_withdrawal["receipt"]["result"], "unresolved");
+    assert!(
+        after_withdrawal["receipt"]["frontier"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(evidence))
+    );
+
+    drop(requests);
+    assert!(child.wait()?.success());
     Ok(())
 }
 
