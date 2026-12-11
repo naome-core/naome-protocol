@@ -317,7 +317,7 @@ class PolicyTests(unittest.TestCase):
 
 class StatusTests(unittest.TestCase):
     pr = dict(headRefOid="head", baseRefOid="base", state="OPEN", isDraft=False, baseRefName="main",
-              mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="APPROVED", url="pr", author={"id": "contributor"}, isCrossRepository=True,
+              mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="", url="pr",
               potentialMergeCommit={"oid": "tested"})
     check = dict(status="COMPLETED", conclusion="SUCCESS", detailsUrl="check")
     ci_run = dict(repository={"full_name": workflow.REPO}, head_sha="head", event="pull_request",
@@ -343,12 +343,11 @@ class StatusTests(unittest.TestCase):
         return download
 
     def decide(self, **changes):
-        args = dict(pr=self.pr, check=self.check, run=self.ci_run, evidence=self.evidence, number=31,
-                    reviews=[dict(user={"id": workflow.MAINTAINER_ID}, state="APPROVED", commit_id="head")])
+        args = dict(pr=self.pr, check=self.check, run=self.ci_run, evidence=self.evidence, number=31)
         return workflow.decide(**(args | changes))["status"]
 
-    def test_only_exact_current_pr_may_be_eligible(self):
-        self.assertEqual(self.decide(), "eligible")
+    def test_only_exact_current_pr_is_handed_to_maintainer(self):
+        self.assertEqual(self.decide(), "personal_merge_required")
         for field in ("pr_head", "base_commit", "tested_commit", "pr_number", "event"):
             self.assertEqual(self.decide(evidence=self.evidence | {field: "different"}), "stale_evidence")
         for field in ("head_sha", "path", "event"):
@@ -409,34 +408,46 @@ class StatusTests(unittest.TestCase):
             result = workflow.pr_status(31)
             self.assertEqual((result["status"], result["run_url"]), ("ci_unsuccessful", run["html_url"]))
 
-    def test_external_pr_eligibility_requires_effective_squash_merge(self):
+    def merge_policy_responses(self):
+        return {
+            "": dict(allow_squash_merge=True, allow_merge_commit=False, allow_auto_merge=False),
+            "/rules/branches/main": [
+                dict(type="pull_request", ruleset_id=1, parameters=dict(required_review_thread_resolution=True,
+                     required_approving_review_count=0, allowed_merge_methods=["squash", "rebase"])),
+                dict(type="required_status_checks", ruleset_id=1, parameters=dict(strict_required_status_checks_policy=True,
+                     required_status_checks=[dict(context=c, integration_id=15368) for c in sorted(workflow.REQUIRED_CHECKS)])),
+                dict(type="required_linear_history", ruleset_id=1),
+                dict(type="update", ruleset_id=2),
+            ],
+            "/rulesets/1": {"bypass_actors": []},
+            "/rulesets/2": {"bypass_actors": [dict(actor_type="User", actor_id=workflow.MAINTAINER_ID, bypass_mode="exempt")],
+                            "rules": [{"type": "update"}]},
+        }
+
+    def test_external_pr_without_approval_is_handed_to_maintainer_when_squash_is_available(self):
         repo = "repos/" + workflow.REPO
         url = f"https://github.com/{workflow.REPO}/actions/runs/123/job/456"
-        pr = self.pr | {"statusCheckRollup": [self.check | dict(name="Rust CI", workflowName="CI", detailsUrl=url)]}
+        pr = self.pr | dict(isCrossRepository=True, statusCheckRollup=[self.check | dict(name="Rust CI", workflowName="CI", detailsUrl=url)])
         data, artifact = self.plan_zip([("ci-plan.json", json.dumps(self.evidence))])
-        rules = [dict(type="pull_request", parameters=dict(required_review_thread_resolution=True,
-                      required_approving_review_count=1, require_code_owner_review=True, dismiss_stale_reviews_on_push=True)),
-                 dict(type="required_status_checks", parameters=dict(strict_required_status_checks_policy=True,
-                      required_status_checks=[dict(context=c, integration_id=15368) for c in workflow.REQUIRED_CHECKS]))]
-        for enabled, methods, expected in ((True, ["squash", "rebase"], "eligible"),
+        for enabled, methods, expected in ((True, ["squash", "rebase"], "personal_merge_required"),
                                            (True, ["rebase"], "policy_mismatch"), (False, ["squash"], "policy_mismatch")):
-            rules[0]["parameters"]["allowed_merge_methods"] = methods
-            responses = {repo: {"allow_squash_merge": enabled}, repo + "/rules/branches/main": rules,
-                         repo + "/actions/runs/123": self.ci_run,
-                         repo + "/actions/runs/123/artifacts?name=ci-plan": [{"artifacts": [artifact | {"expired": True, "id": 80}]}, {"artifacts": [artifact]}],
-                         repo + "/pulls/31/reviews?per_page=100": [[dict(user={"id": workflow.MAINTAINER_ID},
-                             state="APPROVED", commit_id="head")]]}
+            replies = self.merge_policy_responses()
+            replies[""]["allow_squash_merge"] = enabled
+            replies["/rules/branches/main"][0]["parameters"]["allowed_merge_methods"] = methods
+            replies["/actions/runs/123"] = self.ci_run
+            replies["/actions/runs/123/artifacts?name=ci-plan"] = [
+                {"artifacts": [artifact | {"expired": True, "id": 80}]}, {"artifacts": [artifact]}]
             def output(*args):
                 if args[:3] == ("gh", "pr", "view"):
                     return json.dumps(pr)
                 self.assertEqual(args[:2], ("gh", "api"))
-                return json.dumps(responses[args[-1]])
+                return json.dumps(replies[args[-1].removeprefix(repo)])
             with (self.subTest(enabled=enabled, methods=methods), patch.object(workflow, "output", output),
                   patch.object(subprocess, "Popen", self.mock_download(data)) as download):
                 result = workflow.pr_status(31)
                 download.assert_called_once_with(["gh", "api", repo + "/actions/artifacts/81/zip"], stdout=subprocess.PIPE, cwd=workflow.ROOT)
                 self.assertEqual(result["status"], expected)
-                self.assertIs(result["merge_rules"]["squash_merge_available"], expected == "eligible")
+                self.assertIs(result["merge_rules"]["squash_merge_available"], expected == "personal_merge_required")
                 if expected == "policy_mismatch":
                     self.assertEqual(result["next_action"], "inspect_repository_merge_settings_and_main_rules")
 
@@ -495,61 +506,68 @@ class StatusTests(unittest.TestCase):
         names = ["Rust CI", "Rust quality", "Rust platform (Linux x86_64)", "Rust platform (macOS ARM64)"]
         checks = [dict(context=name, integration_id=15368) for name in names]
         params = dict(strict_required_status_checks_policy=True, required_status_checks=checks)
-        review = dict(type="pull_request", parameters=dict(required_review_thread_resolution=True,
-                      required_approving_review_count=1, require_code_owner_review=True, dismiss_stale_reviews_on_push=True))
+        replies = self.merge_policy_responses()
+        status_rule = replies["/rules/branches/main"][1]
         def rules(parameters):
-            return workflow.merge_rules([review, dict(type="required_status_checks", parameters=parameters)])
+            status_rule["parameters"] = parameters
+            return self.audit_merge_rules(replies)
         self.assertTrue(all(rules(params).values()))
-        self.assertFalse(all(rules(params | {"strict_required_status_checks_policy": False}).values()))
+        self.assertFalse(rules(params | {"strict_required_status_checks_policy": False})["current_base_and_actions_gate"])
         for check in checks:
             others = [c for c in checks if c != check]
             for replacement in ([], [dict(context=check["context"])], [check | {"integration_id": 42}]):
                 with self.subTest(name=check["context"], replacement=replacement):
                     self.assertFalse(rules(params | {"required_status_checks": others + replacement})["current_base_and_actions_gate"])
-        split = [dict(type="required_status_checks", parameters=dict(strict_required_status_checks_policy=i == 0,
+        split = [dict(type="required_status_checks", ruleset_id=1, parameters=dict(strict_required_status_checks_policy=i == 0,
                       required_status_checks=[c])) for i, c in enumerate(checks)]
-        self.assertTrue(workflow.merge_rules(split)["current_base_and_actions_gate"])
-        self.assertFalse(all(workflow.merge_rules([]).values()))
+        replies["/rules/branches/main"][1:2] = split
+        self.assertTrue(self.audit_merge_rules(replies)["current_base_and_actions_gate"])
+        replies["/rules/branches/main"] = []
+        self.assertFalse(all(self.audit_merge_rules(replies).values()))
 
-    def test_ownership_includes_the_rules_themselves(self):
-        self.assertTrue(workflow.sole_code_owner((workflow.ROOT / ".github/CODEOWNERS").read_text()))
-        self.assertFalse(workflow.sole_code_owner("src/** @EliasPapavlassopoulos"))
-        self.assertFalse(workflow.sole_code_owner("* @EliasPapavlassopoulos\n.github/ @someone"))
+    def audit_merge_rules(self, replies):
+        with patch.object(workflow, "repository_api", side_effect=replies.__getitem__):
+            return workflow.main_merge_rules(replies[""])
 
-    def test_external_pr_requires_current_personal_github_review(self):
-        approval = dict(user={"id": workflow.MAINTAINER_ID}, state="APPROVED", commit_id="head")
-        for reviews in ([], [approval | {"commit_id": "old"}], [approval | {"user": {"id": 42}}],
-                        [approval, approval | {"state": "DISMISSED"}], [approval, approval | {"state": "CHANGES_REQUESTED"}]):
-            self.assertEqual(self.decide(reviews=reviews), "maintainer_review_required")
-        self.assertEqual(self.decide(reviews=[approval, approval | {"state": "COMMENTED"}]), "eligible")
-        self.assertEqual(self.decide(pr=self.pr | {"reviewDecision": "REVIEW_REQUIRED"}), "maintainer_review_required")
+    def test_maintainer_is_the_only_actor_in_a_separate_update_ruleset(self):
+        replies = self.merge_policy_responses()
+        self.assertTrue(all(self.audit_merge_rules(replies).values()))
+        update = replies["/rulesets/2"]
+        maintainer = update["bypass_actors"][0]
+        for actors in ([], [maintainer | {"actor_id": 42}], [maintainer | {"bypass_mode": "pull_request"}],
+                       [maintainer, maintainer | {"actor_id": 42}]):
+            with self.subTest(actors=actors):
+                update["bypass_actors"] = actors
+                self.assertFalse(self.audit_merge_rules(replies)["maintainer_only_updates"])
+        update["bypass_actors"] = [maintainer]
+        update["rules"].append({"type": "pull_request"})
+        self.assertFalse(self.audit_merge_rules(replies)["maintainer_only_updates"])
+        update["rules"].pop()
+        replies["/rules/branches/main"][-1]["parameters"] = {"update_allows_fetch_and_merge": True}
+        self.assertFalse(self.audit_merge_rules(replies)["maintainer_only_updates"])
+        replies["/rules/branches/main"].pop()
+        self.assertFalse(self.audit_merge_rules(replies)["maintainer_only_updates"])
 
-    def test_unattributed_reviews_do_not_grant_or_cancel_maintainer_approval(self):
-        approval = dict(user={"id": workflow.MAINTAINER_ID}, state="APPROVED", commit_id="head")
-        for author in (None, {}):
-            with self.subTest(author=author):
-                unknown = approval | {"user": author}
-                self.assertEqual(self.decide(reviews=[unknown]), "maintainer_review_required")
-                self.assertEqual(self.decide(reviews=[unknown, approval]), "eligible")
-                self.assertEqual(self.decide(reviews=[approval, unknown | {"state": "CHANGES_REQUESTED"}]), "eligible")
-                self.assertEqual(self.decide(reviews=[unknown, approval | {"commit_id": "old"}]), "maintainer_review_required")
-
-    def test_personal_merge_never_authorizes_an_agent_or_a_foreign_branch(self):
-        own = self.pr | dict(author={"id": workflow.MAINTAINER_NODE}, isCrossRepository=False, reviewDecision="REVIEW_REQUIRED")
-        self.assertEqual(self.decide(pr=own, reviews=[]), "personal_merge_required")
-        self.assertEqual(self.decide(pr=own | {"isCrossRepository": True}, reviews=[]), "maintainer_review_required")
-        self.assertEqual(self.decide(pr=own, check=self.check | {"conclusion": "FAILURE"}), "ci_unsuccessful")
-        self.assertEqual(self.decide(pr=own | {"mergeStateStatus": "BEHIND"}), "behind")
-
-    def test_bot_pr_without_author_id_requires_current_maintainer_review(self):
-        bot = self.pr | dict(author={"is_bot": True, "login": "app/dependabot"}, isCrossRepository=False)
-        self.assertEqual(self.decide(pr=bot, reviews=[]), "maintainer_review_required")
-        self.assertEqual(self.decide(pr=bot), "eligible")
+    def test_pr_and_ci_rules_must_apply_to_maintainer_and_pr_approval_must_be_optional(self):
+        replies = self.merge_policy_responses()
+        replies["/rulesets/1"]["bypass_actors"] = replies["/rulesets/2"]["bypass_actors"]
+        checks = self.audit_merge_rules(replies)
+        self.assertFalse(checks["pull_request_and_resolved_threads"])
+        self.assertFalse(checks["current_base_and_actions_gate"])
+        replies["/rulesets/1"]["bypass_actors"] = []
+        # A second effective ruleset cannot quietly reintroduce a required approval.
+        extra = dict(type="pull_request", ruleset_id=1, parameters={})
+        replies["/rules/branches/main"].append(extra)
+        for params in ({"required_approving_review_count": 1}, {"require_code_owner_review": True},
+                       {"require_last_push_approval": True}, {"required_reviewers": [{"id": 42}]}):
+            with self.subTest(params=params):
+                extra["parameters"] = params
+                self.assertFalse(self.audit_merge_rules(replies)["no_required_pr_approval"])
 
     def test_green_ci_does_not_override_github_merge_state(self):
         for data, expected in [({"isDraft": True}, "draft_ci_passed"), ({"mergeStateStatus": "BEHIND"}, "behind"),
                                ({"mergeable": "CONFLICTING"}, "conflict"), ({"mergeStateStatus": "BLOCKED"}, "merge_blocked"),
-                               ({"reviewDecision": "CHANGES_REQUESTED"}, "changes_requested"), ({"state": "MERGED"}, "merged")]:
+                               ({"mergeStateStatus": "UNKNOWN"}, "merge_blocked"), ({"state": "MERGED"}, "merged")]:
             self.assertEqual(self.decide(pr=self.pr | data), expected)
 
 
