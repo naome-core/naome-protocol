@@ -1,0 +1,4 @@
+kind: change
+body: Assessment sessions reuse verified record decoding across snapshots and report their notice scan work. They recheck current membership and permissions and issue the same receipts as individual assessments. Queries default to 64 MiB and may explicitly allow up to 128 MiB.
+custom:
+  area: Assessment

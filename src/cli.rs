@@ -262,6 +262,7 @@ pub enum ArchiveCommand {
     /// The query accepts a step budget up to 100,000 and a combined scan, origin lookup and source-permission byte limit up to 64 MiB.
     /// List each argument once, in evaluation order. Repeated IDs return duplicate_argument.
     /// The evaluator applies that step budget to notice discovery and to each argument separately.
+    /// The query byte_limit defaults to 64 MiB and accepts up to 128 MiB.
     Assess {
         head: Id,
         /// JSON query file, or - for standard input.
@@ -271,6 +272,11 @@ pub enum ArchiveCommand {
         #[arg(long)]
         explain_warrants: bool,
     },
+    /// Assess JSON lines containing head and query using one open archive.
+    /// Returns one JSON line per request with ok and notice_scan_work, or code and error.
+    /// Reuses verified record decoding while applying the same limits and checks as assess.
+    /// The request limit is 64 KiB per line, including the newline.
+    AssessSession,
     /// Compare the receipt with a replay on its historical horizon. Use reassess to evaluate a later snapshot.
     Replay(DeferredArgs<research::ReplayArguments>),
     /// Re-evaluate a saved query at the given snapshot and save a linked successor receipt.
@@ -546,7 +552,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         ArchiveCommand::Custody(args) => custody::run(&db_path, args.0),
         ArchiveCommand::Capabilities => print(json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
+            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
             "compiled_search_modes": search::COMPILED_MODES,
             "kits": {"A":kit::pin()},
             "profile": Id::blob(profile::PROFILE),
@@ -557,6 +563,11 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             },
             "public": public,
             "receipt_evaluator": evaluation::EVALUATOR_ID,
+            "assessment_limits": {
+                "max_steps": evaluation::MAX_EVALUATION_STEPS,
+                "default_bytes": evaluation::default_byte_limit(),
+                "max_bytes": evaluation::MAX_EVALUATION_BYTE_LIMIT,
+            },
             "notice_coverage": {
                 "role": evaluation::notice_coverage::ROLE,
                 "scope": evaluation::notice_coverage::SCOPE,
@@ -873,6 +884,11 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             }
             print(output)
         }
+        ArchiveCommand::AssessSession => research::assessment_session(
+            &Archive::open_existing(&db_path)?,
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+        ),
         ArchiveCommand::Replay(DeferredArgs(research::ReplayArguments {
             receipt,
             head,

@@ -15,9 +15,9 @@
 \tagpdfsetup{activate,newattribute={columnhead}{/O /Table /Scope /Column}}
 \definecolor{ink}{HTML}{172D37}
 \definecolor{accent}{HTML}{00665C}
-\newcommand{\edition}{1.14}
-\newcommand{\editiondate}{8 December 2026}
-\newcommand{\naorelease}{v0.1.14}
+\newcommand{\edition}{1.16}
+\newcommand{\editiondate}{11 December 2026}
+\newcommand{\naorelease}{v0.1.16}
 \hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,linktoc=page,
   pdftitle={NAOME Research Evidence Protocol},pdfauthor={NAOME},
   pdfsubject={Conditional validity of scientific claims. White paper edition \edition, \editiondate.},
@@ -111,7 +111,8 @@
 \tagpdfparaOn
 {\sffamily NAOME\par}
 {\small Reference implementation \href{https://github.com/naome-core/naome-protocol/releases/tag/\naorelease}{\texttt{nao} \naorelease}.
-\href{https://github.com/naome-core/naome-protocol/tree/\naorelease/spec/kits}{Encoding and scientific profiles}.\par}
+\href{https://github.com/naome-core/naome-protocol/tree/\naorelease/spec/kits}{Encoding profiles}.
+\href{https://github.com/naome-core/naome-protocol/blob/\naorelease/spec/kits/scientific-assessment.txt}{Scientific assessment profiles}.\par}
 
 \topic{Abstract}
 When a cited source is corrected or a premise withdrawn, which conclusions should a recipient revise? The NAOME Research Evidence Protocol lets software agents exchange the evidence, assumptions and inference rules behind a judgement and reassess a claim under a recipient's policy. Investigators choose their methods. A shared record structure carries sources and arguments, while profiles describe the criteria that give an interpretation, proof or measurement its warrant.
@@ -645,6 +646,8 @@ A signed numerical projection binds its permissions through its access reference
 The native receipt contains the evaluator name \texttt{rep-rust-rules} without a source revision. Replay evaluates the stored query at the saved horizon and within any enclosing snapshot's access limits. It compares the reconstructed receipt's identifier with the recorded identifier.
 
 Before issuing a native assessment the evaluator checks any supplied transcript against its own result. Inventory scans, label-origin lookups and source-permission checks share the query byte allowance. Charge each record inspected during the scan and each record or access descriptor read for permissions, including rereads. A cached complete scan incurs its original logical cost. Check origin attestations in candidate-ID order within the limit, using a complete reverse index when available. A partial search lacking required attestations cannot issue a label. If the remaining allowance cannot establish the rights, stop before committing the derivative.
+
+A receiver can reuse verified decoding of immutable records across assessments. For each new snapshot it accounts for the record inventory in order and rechecks membership and read access for both the record and its profile. Notices and signatures are evaluated against the current query's policy. Withdrawals invalidate the affected availability checks. The logical charge is the same as for a cold scan of that query. The physical decode count belongs to local measurements and stays outside the receipt.
 
 \topic{Evaluating the cost of independent custody}
 For a proposed custody trial, hold the question and update fixed across archive sizes and histories. Compare first disclosure, incremental verification and historical replay under concurrent updates, interruption and repeat delivery. Measure checking effort, storage and transfer volume. Check evidence identities, access decisions and verdicts. Report physical laboratory transfers separately from simulation.

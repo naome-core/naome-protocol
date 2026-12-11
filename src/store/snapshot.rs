@@ -159,7 +159,7 @@ enum InventoryView<'a> {
 
 /// Read an authorized snapshot through either its supplied witnesses or its local pages.
 pub(crate) struct InventoryReader<'a> {
-    pub(super) archive: &'a Archive,
+    pub(crate) archive: &'a Archive,
     view: InventoryView<'a>,
     pub(super) tree: RefCell<Tree<'a>>,
 }
@@ -442,6 +442,13 @@ impl<'a> InventoryReader<'a> {
 
     pub(crate) fn read(&self, id: Id) -> Result<Document> {
         self.read_for(id, "read")
+    }
+
+    pub(crate) fn read_with_binding(&self, id: Id) -> Result<(Document, Id, Id)> {
+        let (bytes, access) = self.resolve(id)?;
+        let (document, profile) =
+            Archive::decode_document_with_profile(&bytes, |key| Ok(self.resolve(key)?.0))?;
+        Ok((document, profile, access))
     }
 
     pub(crate) fn read_for(&self, id: Id, purpose: &str) -> Result<Document> {
@@ -778,7 +785,7 @@ impl Archive {
         Ok(head)
     }
 
-    pub(super) fn archive_revision(&self) -> Result<(i64, i64)> {
+    pub(crate) fn archive_revision(&self) -> Result<(i64, i64)> {
         Ok(self.db.query_row(
             "SELECT (SELECT coalesce(max(serial),0) FROM archive_deposits),withdrawn
              FROM archive_epoch WHERE singleton=1",
@@ -1110,7 +1117,7 @@ impl Archive {
         let snapshot = self.linked_snapshot_in(view, id)?;
         ensure!(
             view.covers(&snapshot)?,
-            "receipt inventory outside the selected horizon"
+            super::ArchiveError::ReceiptInventoryOutsideView
         );
         Ok(snapshot)
     }
@@ -1125,10 +1132,7 @@ impl Archive {
                 UNION ALL SELECT 1 FROM custody_heads WHERE id=?1)",
             )?
             .query_row([id.to_string()], |row| row.get(0))?;
-        ensure!(
-            admitted,
-            "receipt horizon was not independently admitted; specify its enclosing snapshot"
-        );
+        ensure!(admitted, super::ArchiveError::ReceiptHorizonNotAdmitted);
         self.load_snapshot_packet(id, &self.resolve_local(id)?)
     }
 }

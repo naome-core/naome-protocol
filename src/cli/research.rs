@@ -1,7 +1,62 @@
-use crate::profile::PublicKey;
-use crate::wire::Id;
+use crate::{
+    evaluation::{AssessmentScope, AssessmentSession, Query, QueryInput},
+    profile::PublicKey,
+    store::Archive,
+    wire::Id,
+};
+use anyhow::{Result, ensure};
 use clap::Args;
+use serde::Deserialize;
+use serde_json::json;
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssessmentRequest {
+    head: Id,
+    query: QueryInput,
+}
+
+pub(super) fn assessment_session(
+    archive: &Archive,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<()> {
+    const LINE_LIMIT: u64 = 64 * 1024;
+    let mut session = AssessmentSession::new(archive);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut input)
+            .take(LINE_LIMIT + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            return Ok(());
+        }
+        ensure!(
+            line.len() as u64 <= LINE_LIMIT,
+            "assessment session request exceeds line budget"
+        );
+        let response = (|| -> Result<_> {
+            let request: AssessmentRequest = serde_json::from_slice(&line)?;
+            let query = Query::try_from(request.query)?;
+            let (id, receipt, work) = session.assess_and_deposit(request.head, &query)?;
+            Ok(json!({
+                "id": id, "receipt": receipt, "notice_scan_work": work,
+                "assessment_scope": AssessmentScope::new(request.head, &query, None)
+            }))
+        })();
+        let response = match response {
+            Ok(result) => json!({"ok": result}),
+            Err(error) => super::error_report(&error),
+        };
+        serde_json::to_writer(&mut output, &response)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+    }
+}
 
 #[derive(Args)]
 pub struct CaptureArguments {
@@ -36,7 +91,8 @@ pub struct QuestionArguments {
 #[derive(Args)]
 pub struct ReplayArguments {
     pub(super) receipt: Id,
-    /// Select the enclosing snapshot. Direct replay requires the original horizon to be independently admitted.
+    /// Select the enclosing snapshot. On receipt_horizon_not_admitted, supply this option.
+    /// On receipt_inventory_outside_view, select or import a snapshot enclosing the original inventory.
     #[arg(long)]
     pub(super) head: Option<Id>,
     /// Print the replay report and exit unsuccessfully if the receipt differs.

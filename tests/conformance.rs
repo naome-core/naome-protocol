@@ -2184,10 +2184,10 @@ fn suite_library_exposes_the_receipt_and_its_query_context() -> Result<()> {
     )]
     .try_into()?;
     let mut excessive = query.clone();
-    excessive.budget = 100_001;
+    excessive.budget = evaluation::MAX_EVALUATION_STEPS + 1;
     assert!(evaluation::assess(&archive, &head, &excessive).is_err());
     excessive = query.clone();
-    excessive.byte_limit = evaluation::default_byte_limit() + 1;
+    excessive.byte_limit = evaluation::MAX_EVALUATION_BYTE_LIMIT + 1;
     assert!(evaluation::assess(&archive, &head, &excessive).is_err());
     let results = run(dir.path(), &cases)?;
     let sample = &results["sample"];

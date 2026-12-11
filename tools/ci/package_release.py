@@ -50,7 +50,7 @@ def transfer_paged(run, head, prefix, receiver, *, sender=None, limit=16):
     raise ValueError("paged transfer never completed")
 
 
-def verify_research_handoff(run):
+def verify_research_handoff(run, invoke):
     study = run("trial", "research trial")
     fixture = study["fixture"]
     origin = Path("research trial") / "east.sqlite"
@@ -74,6 +74,16 @@ def verify_research_handoff(run):
         raise ValueError("received correction did not route original labels")
     if run(*replay, "--head", current) != historical or run(*label) != fixture["labels"][2]:
         raise ValueError("received correction changed historical replay or label derivation")
+
+    query = fixture["queries"][2]
+    requests = "".join(json.dumps({"head": head, "query": query}) + "\n" for head in (initial, current))
+    result = invoke("--db", receiver, "assess-session", input=requests, text=True,
+                    stdout=subprocess.PIPE, check=True)
+    first, second = [json.loads(line)["ok"] for line in result.stdout.splitlines()]
+    if (first["receipt"]["result"] != "supported"
+            or not second["receipt"]["horizon_complete"]
+            or second["notice_scan_work"]["reused_records"] == 0):
+        raise ValueError("packaged assessment session did not reuse the received evidence")
 
 
 def verify_readme_targets(read_packaged):
@@ -154,7 +164,7 @@ def verify(nao, directory, version):
     if unavailable.returncode == 0 or b"unavailable" not in unavailable.stderr:
         raise ValueError("finished inventory incorrectly supplied withdrawn evidence")
 
-    verify_research_handoff(run)
+    verify_research_handoff(run, invoke)
 
     (directory / "stream.txt").write_bytes(b"instrument capture stream")
     stream = run("blob", "stream.txt")["id"]

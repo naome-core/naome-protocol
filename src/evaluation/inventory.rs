@@ -1,5 +1,6 @@
 use super::{
     NoticeSearch, Query, Receipt,
+    coverage_session::CoverageCache,
     notice_coverage::{CoverageAuthority, SearchRole, search_role},
 };
 use crate::{
@@ -39,7 +40,7 @@ pub struct UnscannedRecords {
 impl ReadInventory {
     pub(crate) fn for_replay() -> Self {
         Self {
-            remaining_cache_bytes: Some(super::default_byte_limit()),
+            remaining_cache_bytes: Some(super::MAX_EVALUATION_BYTE_LIMIT),
             ..Self::default()
         }
     }
@@ -159,7 +160,17 @@ impl ReadInventory {
     }
 
     pub(crate) fn read(&mut self, horizon: &InventoryReader<'_>, id: Id, retain: bool) -> bool {
-        let hidden = match horizon.read(id) {
+        self.record_read(horizon, id, horizon.read(id), retain)
+    }
+
+    fn record_read(
+        &mut self,
+        horizon: &InventoryReader<'_>,
+        id: Id,
+        read: Result<Document>,
+        retain: bool,
+    ) -> bool {
+        let hidden = match read {
             Ok(document) => {
                 match search_role(&document) {
                     SearchRole::Notice => {
@@ -207,12 +218,12 @@ impl ReadInventory {
 
     pub(super) fn search(
         &mut self,
-        store: &Archive,
         horizon: &InventoryReader<'_>,
         query: &Query,
         out: &mut Receipt,
         bytes_left: &mut ByteBudget,
         coverage: Option<&CoverageAuthority>,
+        mut cache: Option<&mut CoverageCache>,
     ) -> Result<()> {
         if let Some((records, bytes)) = self.complete_scan
             && records <= query.budget
@@ -245,14 +256,18 @@ impl ReadInventory {
                     break 'pages;
                 }
                 records += 1;
-                let size = self.size(store, id)?;
+                let size = self.size(horizon.archive, id)?;
                 if bytes_left.charge(size).is_err() {
                     out.frontier.insert(id);
                     continue;
                 }
                 if !self.inspected.contains_key(&id) {
                     let retain = self.reserve_cache_bytes(size);
-                    self.read(horizon, id, retain);
+                    let read = match cache.as_deref_mut() {
+                        Some(cache) => cache.read(horizon, id, size),
+                        None => horizon.read(id),
+                    };
+                    self.record_read(horizon, id, read, retain);
                 }
                 if self.notices.contains(&id) {
                     out.visible_notices.insert(id);

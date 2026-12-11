@@ -3,6 +3,8 @@ mod branch;
 pub use branch::{MeasurementInterval, ReceiptBranch};
 pub(crate) mod calibration_identity;
 pub(crate) mod correction;
+mod coverage_session;
+pub use coverage_session::{AssessmentSession, NoticeScanWork};
 pub(crate) mod dependency_correction;
 mod impact;
 mod inventory;
@@ -104,10 +106,13 @@ impl Standing {
 pub fn default_byte_limit() -> usize {
     64 * 1024 * 1024
 }
+pub const MAX_EVALUATION_STEPS: usize = 100_000;
+pub const MAX_EVALUATION_BYTE_LIMIT: usize = 128 * 1024 * 1024;
+
 pub(crate) fn validate_query(query: &Query) -> Result<()> {
     ensure!(
-        query.budget <= 100_000 && query.byte_limit <= default_byte_limit(),
-        "receipt evaluation budget exceeds 100000 steps or 64 MiB"
+        query.budget <= MAX_EVALUATION_STEPS && query.byte_limit <= MAX_EVALUATION_BYTE_LIMIT,
+        "receipt evaluation budget exceeds 100000 steps or 128 MiB"
     );
     for (field, ids) in [
         ("previous_receipts", &query.previous_receipts),
@@ -935,6 +940,7 @@ pub(crate) fn assess_with_inventory(
         &InventoryReader::materialized(store, s),
         q,
         inventory,
+        None,
     )
 }
 
@@ -943,6 +949,7 @@ fn assess_in(
     horizon: &InventoryReader<'_>,
     q: &Query,
     inventory: &mut ReadInventory,
+    cache: Option<&mut coverage_session::CoverageCache>,
 ) -> Result<Assessment> {
     let mut assessment = Assessment {
         receipt: Receipt::default(),
@@ -985,12 +992,12 @@ fn assess_in(
         out.dependencies.extend([q.target, q.policy]);
         let coverage = notice_coverage::CoverageAuthority::from_policy(&policy)?;
         inventory.search(
-            store,
             horizon,
             q,
             out,
             assessment.read_budget.bytes_mut(),
             coverage.as_ref(),
+            cache,
         )?;
         for &id in &q.previous_receipts {
             let prior = horizon.read_bounded(id, &mut assessment.read_budget)?;
@@ -1199,15 +1206,35 @@ fn assess_in(
 impl Archive {
     /// Assess the selected head using bounded inventory pages and store its receipt atomically.
     pub fn assess_and_deposit(&self, head: Id, query: &Query) -> Result<(Id, Receipt)> {
+        self.assess_and_deposit_using(head, query, None)
+    }
+
+    fn assess_and_deposit_using(
+        &self,
+        head: Id,
+        query: &Query,
+        mut cache: Option<&mut coverage_session::CoverageCache>,
+    ) -> Result<(Id, Receipt)> {
         validate_query(query)?;
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
         let horizon = self.inventory_reader(head)?;
-        let mut assessment = assess_in(self, &horizon, query, &mut ReadInventory::default())?;
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.begin(self)?;
+        }
+        let mut inventory = ReadInventory::default();
+        let mut assessment =
+            assess_in(self, &horizon, query, &mut inventory, cache.as_deref_mut())?;
         let id = deposit_receipt_in(&horizon, query, &mut assessment, None)?;
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.after_write(self)?;
+        }
         transaction.commit()?;
+        if let Some(cache) = cache {
+            cache.finish(&mut inventory);
+        }
         Ok((id, assessment.receipt))
     }
 }
@@ -1226,7 +1253,7 @@ pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) ->
         .transpose()?;
     let horizon = InventoryReader::materialized(store, s);
     // Only the evaluator can supply both the authoritative transcript and its remaining budget.
-    let mut assessment = assess_in(store, &horizon, q, &mut ReadInventory::default())?;
+    let mut assessment = assess_in(store, &horizon, q, &mut ReadInventory::default(), None)?;
     ensure!(
         assessment.receipt == *r,
         "supplied receipt differs from the evaluated evidence"

@@ -1,0 +1,1 @@
+Replay failures guide automated recipients to the snapshot they need to reproduce a historical receipt.
