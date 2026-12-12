@@ -1,6 +1,6 @@
 //! A policy admits a profile by content ID. Each signed review explains one criterion.
 use super::{
-    ArgumentEvidence, EvaluationContext, Method, Receipt, Standing, Status,
+    ArgumentEvidence, Assessment, EvaluationContext, Method, Receipt, Standing, Status,
     correction::{MeasurementUse, WithdrawalChecks},
 };
 use crate::{
@@ -343,9 +343,8 @@ impl EvaluationContext<'_, '_> {
         claim: &Document,
         argument: &Document,
         proof: &mut ArgumentEvidence,
-        out: &mut Receipt,
+        assessment: &mut Assessment,
         pending_cases: &BTreeSet<Id>,
-        withdrawals: &mut WithdrawalChecks,
     ) -> Result<Vec<Standing>> {
         let argument_id = proof.argument;
         let profile_id = argument.one("warrant-profile")?;
@@ -359,11 +358,9 @@ impl EvaluationContext<'_, '_> {
         let criteria = ReviewCriteria::from_profile(profile_id, profile, claim)?;
         let claim_id = argument.one("claim")?;
         let mut cases = declared_cases(profile)?;
-        if cases.len() > 1 {
-            ensure!(
-                cases.len() <= self.argument_budget / criteria.definitions.len(),
-                "alternative criterion checks exceed the argument budget"
-            );
+        if cases.len() > 1 && cases.len() > self.argument_budget / criteria.definitions.len() {
+            assessment.coverage_reasons.step_budget.insert(argument_id);
+            anyhow::bail!("alternative criterion checks exceed the argument budget");
         }
         for id in argument.roles("review") {
             let review = self.doc(id, Kind::Assessment)?;
@@ -392,6 +389,8 @@ impl EvaluationContext<'_, '_> {
             );
         }
 
+        let out = &mut assessment.receipt;
+        let withdrawals = &mut assessment.withdrawals;
         let mut bindings = vec![argument_id, profile_id];
         bindings.extend(cases.keys().flatten().copied());
         out.check(

@@ -71,11 +71,14 @@ Native coverage_reasons groups observed gaps by cause, using arrays of IDs.
 An absent group means no such gap was observed. step_budget or byte_budget
 at unscanned_records_from covers the suffix starting at that ID. A byte
 limit can also skip individual records while smaller records still fit.
+When the criteria across review alternatives exceed the step budget,
+step_budget includes the argument ID even if the inventory is complete.
 unavailable_record covers absent, restricted or opaque candidates still
 needed for notice discovery. unavailable_input covers unreadable query
 inputs and evidence dependencies, including sources of a correction.
 depth_limit marks the traversal depth limit. unresolved_notice names a
-required or linked notice of undetermined applicability.
+required or linked notice of undetermined applicability. This includes
+linked calibration notices even when required_notices is empty.
 Multiple causes can coexist. Check the horizon, frontier and open tasks
 even when the groups are empty. These diagnostics describe the current
 evaluation or replay and stay outside the canonical receipt.

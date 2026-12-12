@@ -469,6 +469,61 @@ fn alternative(condition: Id, polarity: &str) -> Link {
 }
 
 #[test]
+fn coverage_reports_the_argument_when_alternative_checks_exceed_the_budget() -> Result<()> {
+    use naome_protocol::evaluation::ReassessmentLimits;
+
+    let db = Archive::memory()?;
+    let criteria = (0..20)
+        .map(|n| (format!("entry-{n}"), json!("Verify the cited entry.")))
+        .collect::<serde_json::Map<_, _>>();
+    let condition = |date| record(&db, Kind::Claim, json!({"date":date}), vec![]);
+    let profile = put(
+        &db,
+        Kind::Profile,
+        "dating",
+        "reviewed-alternatives",
+        json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":criteria}),
+        vec![
+            alternative(condition(1800)?, "pro"),
+            alternative(condition(1801)?, "con"),
+        ],
+    )?;
+    let source = db.blob(b"ledger", Id::blob(PUBLIC))?.id;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let arg = argument(&db, claim, profile, &[])?;
+    let mut q = query(claim, policy(&db, &[profile], source)?, &[arg])?;
+    q.budget = 32;
+    let head = db.snapshot_id("before", Default::default())?;
+    let report = db.assess_and_deposit_report(head, &q)?;
+    assert!(report.receipt.horizon_complete && report.receipt.frontier.is_empty());
+    assert!(report.receipt.branches.is_empty());
+    assert_eq!(json!(report.coverage_reasons), json!({"step_budget":[arg]}));
+    let replay = db.replay_local_assessment(report.id)?;
+    assert!(replay.matches);
+    assert_eq!(replay.coverage_reasons, report.coverage_reasons);
+    let next = db.snapshot_id("after", [head].into())?;
+    let retry = db.reassess_with_limits(
+        next,
+        report.id,
+        &[],
+        None,
+        ReassessmentLimits {
+            budget: Some(40),
+            byte_limit: None,
+        },
+    )?;
+    assert_eq!(retry.coverage_reasons, Default::default());
+    assert_eq!(retry.receipt.branches.len(), 2);
+    assert_eq!(retry.receipt.result, Some(Standing::Unresolved));
+    Ok(())
+}
+
+#[test]
 fn bridge_ledger_preserves_planned_and_completed_readings_after_exchange() -> Result<()> {
     check_interpretations_after_exchange(
         "bridge ledger",

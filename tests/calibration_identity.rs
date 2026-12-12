@@ -547,6 +547,45 @@ fn an_attestation_withdrawal_crosses_calibrations_only_for_an_admitted_signer() 
 }
 
 #[test]
+fn coverage_reports_a_linked_correction_with_an_unknown_interval() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    let mut correction = a.read(&trial.imported, trial.correction, "read")?;
+    correction.fields.insert("interval".into(), json!([2, 1]));
+    let notice = a.document(&correction, Id::blob(PUBLIC))?;
+    fixture::sign(a, notice, FOREIGN, "calibration", 1)?;
+    let (_, unlinked) = assess_with_coverage(a, &trial.head()?, &trial.measured)?;
+    assert!(unlinked.unresolved_notice.is_empty());
+    trial.identity(
+        trial.local_calibration,
+        trial.local_original,
+        "execution",
+        "complete",
+        Status::Pass,
+        8,
+    )?;
+    let head = trial.head()?;
+    let mut q = trial.measured.clone();
+    assert!(q.required_notices.is_empty());
+    for required in [false, true] {
+        if required {
+            q.required_notices.push(notice);
+        }
+        let report = a.assess_and_deposit_report(head.id()?, &q)?;
+        assert_eq!(report.receipt.result, Some(Standing::Unresolved));
+        assert!(!report.receipt.applicable_notices.contains(&notice));
+        assert_eq!(
+            json!(report.coverage_reasons),
+            json!({"unresolved_notice":[notice]})
+        );
+        let replay = a.replay_local_assessment(report.id)?;
+        assert!(replay.matches);
+        assert_eq!(replay.coverage_reasons, report.coverage_reasons);
+    }
+    Ok(())
+}
+
+#[test]
 fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<()> {
     let trial = Scenario::new()?;
     let a = &trial.archive;

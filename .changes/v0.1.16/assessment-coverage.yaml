@@ -1,4 +1,4 @@
 kind: change
-body: Assessment, session, reassessment and replay reports group coverage gaps by cause and record ID in coverage_reasons. Recipients can distinguish exhausted steps or bytes from unavailable evidence without parsing messages. Stored receipt identities are unchanged.
+body: Assessment, session, reassessment and replay reports group gaps by cause and record ID in coverage_reasons. They identify arguments whose review alternatives exceed the step budget and linked notices of uncertain applicability. Stored receipt identities are unchanged.
 custom:
   area: Evidence coverage

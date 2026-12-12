@@ -663,7 +663,7 @@ impl<'db> EvaluationContext<'_, 'db> {
             }
             Method::SignedTests => self.signed_tests(c, a, out, proof, withdrawals),
             Method::ReviewedWarrant => {
-                self.reviewed_warrant(c, a, proof, out, pending_cases, withdrawals)
+                self.reviewed_warrant(c, a, proof, assessment, pending_cases)
             }
             Method::TypedOutcome => {
                 ensure!(
@@ -943,6 +943,7 @@ pub fn assess_with_coverage(
 /// A budget stop at unscanned_records_from identifies the entire remaining suffix.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AssessmentCoverage {
+    /// Unscanned records, unfinished dependencies or arguments over the review step limit.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub step_budget: BTreeSet<Id>,
     /// Evidence dependencies beyond the fixed traversal depth.
