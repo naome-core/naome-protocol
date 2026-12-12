@@ -1,3 +1,4 @@
+use super::Method;
 use crate::{
     profile::{Document, Kind},
     wire::Id,
@@ -40,7 +41,7 @@ impl<'a> MeasurementUse<'a> {
     ) -> Self {
         let mut coordinates = Self::from_reading(document);
         // The simultaneous-bounds warrant takes its mode from the certificate.
-        if document.argument_method() == Some("simultaneous-bounds") {
+        if document.argument_method() == Some(Method::SimultaneousBounds) {
             coordinates.mode = calibration.and_then(|doc| doc.fields.get("mode")?.as_str());
         }
         coordinates
@@ -48,11 +49,11 @@ impl<'a> MeasurementUse<'a> {
 
     pub(crate) fn coordinate_input(argument: &Document) -> Option<Id> {
         match argument.argument_method()? {
-            "recorded-difference" => argument.one("reading").ok(),
-            "simultaneous-bounds" => argument.roles("reading").next(),
-            "certified-hull" => argument.one("projection").ok(),
-            "typed-outcome" => argument.one("outcome").ok(),
-            "delegated" => argument.one("claim").ok(),
+            Method::RecordedDifference => argument.one("reading").ok(),
+            Method::SimultaneousBounds => argument.roles("reading").next(),
+            Method::CertifiedHull => argument.one("projection").ok(),
+            Method::TypedOutcome => argument.one("outcome").ok(),
+            Method::Delegated => argument.one("claim").ok(),
             _ => None,
         }
     }
@@ -65,11 +66,12 @@ impl<'a> MeasurementUse<'a> {
         // Forwarding binds the same claim. A restriction on the original
         // reading alone does not establish the scope of a new use.
         match (argument.argument_method()?, input.kind) {
-            ("delegated", Kind::Claim) => Some(Self::from_claim(input)),
-            ("certified-hull", Kind::Projection)
-            | ("recorded-difference" | "simultaneous-bounds" | "typed-outcome", Kind::Occurrence) => {
-                Some(Self::from_reading(input))
-            }
+            (Method::Delegated, Kind::Claim) => Some(Self::from_claim(input)),
+            (Method::CertifiedHull, Kind::Projection)
+            | (
+                Method::RecordedDifference | Method::SimultaneousBounds | Method::TypedOutcome,
+                Kind::Occurrence,
+            ) => Some(Self::from_reading(input)),
             _ => None,
         }
     }

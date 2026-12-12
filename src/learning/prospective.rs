@@ -1,6 +1,7 @@
 use super::{LabelStanding, RejectionCode, TrainingRejection, TrainingReview};
 use crate::evaluation::correction::{MeasurementUse, Notice};
 use crate::{
+    evaluation::Method,
     profile::{Document, Kind, TrainingAccess},
     store::{AccessUse, Archive, InventoryReader, Snapshot},
     wire::{Id, MAX_BYTES},
@@ -271,7 +272,8 @@ pub(super) fn witnesses(
         let witness_id = argument.one("release")?;
         let witness = store.read_for_training(historical, witness_id, access)?;
         let inputs = &historical_inventory.documents;
-        let measurements: Vec<_> = if argument.argument_method() == Some("simultaneous-bounds") {
+        let measurements: Vec<_> = if argument.argument_method() == Some(Method::SimultaneousBounds)
+        {
             argument
                 .roles("reading")
                 .map(|id| {

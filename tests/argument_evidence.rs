@@ -76,6 +76,49 @@ fn delegate(db: &Archive, target: Id, receipt: Id) -> Result<Id> {
 }
 
 #[test]
+fn unregistered_methods_remain_recordable_and_do_not_gain_a_native_warrant() -> Result<()> {
+    let db = Archive::memory()?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"opening-date"}),
+        vec![],
+    )?;
+    let policy = put(
+        &db,
+        Kind::Policy,
+        "recipient",
+        "research-policy",
+        json!({"keys":{}}),
+        vec![],
+    )?;
+    for (fields, name, reason) in [
+        (json!({}), None, "missing method"),
+        (json!({"method":42}), None, "invalid method"),
+        (
+            json!({"method":"Signed-Tests"}),
+            Some("Signed-Tests"),
+            "unknown predicate or scientific evaluator",
+        ),
+    ] {
+        let argument = record(&db, Kind::Argument, fields, vec![link("claim", claim)])?;
+        let head = db.snapshot_id("declared method", Default::default())?;
+        let (receipt, result) = db.assess_and_deposit(head, &query(claim, policy, &[argument])?)?;
+        assert_eq!(result.result, Some(Standing::Unresolved));
+        let evidence = &result.argument_evidence[0];
+        assert_eq!(evidence.method.as_deref(), name);
+        assert_eq!(evidence.basis, None);
+        assert!(
+            result.checks[evidence.checks.clone()]
+                .iter()
+                .any(|check| check.test == "argument warrant" && check.basis == reason)
+        );
+        assert!(db.replay_local_assessment(receipt)?.matches);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
     let db = Archive::memory()?;
     let source = db.blob(b"date,event\nJune,opening\n", Id::blob(PUBLIC))?.id;

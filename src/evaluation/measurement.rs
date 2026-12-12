@@ -1,5 +1,5 @@
 use super::{
-    AssessmentCoverage, CALIBRATION_IDENTITY_CHECK, EvaluationContext, MeasurementInterval,
+    AssessmentCoverage, CALIBRATION_IDENTITY_CHECK, EvaluationContext, MeasurementInterval, Method,
     Receipt, Standing, Status,
     correction::{
         LinkedCalibrationNotice, MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks,
@@ -202,7 +202,7 @@ impl EvaluationContext<'_, '_> {
                         .or_default()
                         .push(MeasurementUse::from_claim(claim));
                 }
-                Kind::Argument if doc.argument_method() == Some("simultaneous-bounds") => {
+                Kind::Argument if doc.argument_method() == Some(Method::SimultaneousBounds) => {
                     let cal_id = doc.one("calibration")?;
                     let calibration = self.doc(cal_id, Kind::Calibration)?;
                     let MeasurementCoordinates { mode, event } = MeasurementCoordinates::parse(
@@ -214,7 +214,7 @@ impl EvaluationContext<'_, '_> {
                         .push(MeasurementUse::measured(mode, event));
                 }
                 // A recorded difference uses the positions on the gauge record directly.
-                Kind::Argument if doc.argument_method() == Some("recorded-difference") => {}
+                Kind::Argument if doc.argument_method() == Some(Method::RecordedDifference) => {}
                 Kind::Notice | Kind::Policy | Kind::Attestation => {}
                 _ => pending.extend(
                     doc.inputs

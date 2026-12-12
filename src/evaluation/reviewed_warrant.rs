@@ -1,6 +1,6 @@
 //! A policy admits a profile by content ID. Each signed review explains one criterion.
 use super::{
-    ArgumentEvidence, EvaluationContext, Receipt, Standing, Status,
+    ArgumentEvidence, EvaluationContext, Method, Receipt, Standing, Status,
     correction::{MeasurementUse, WithdrawalChecks},
 };
 use crate::{
@@ -100,7 +100,7 @@ impl ReviewDependencies {
         doc: &Document,
         documents: &BTreeMap<Id, Document>,
     ) -> Option<Self> {
-        if doc.argument_method()? != METHOD {
+        if doc.argument_method()? != Method::ReviewedWarrant {
             return None;
         }
         let profile = doc.one("warrant-profile").ok()?;

@@ -1,7 +1,7 @@
 mod calibration_warrants;
 
 use super::{
-    EvidenceView, ReadInventory,
+    EvidenceView, Method, ReadInventory,
     calibration_identity::CalibrationIdentities,
     correction::{CalibrationLimits, MeasurementUse, Notice},
     dependency_correction::{
@@ -300,10 +300,10 @@ fn attestation_uses(
             continue;
         }
         let (operand, role) = match argument.argument_method() {
-            Some("typed-outcome") => ("outcome", Some("outcome")),
-            Some("delegated") => ("receipt", Some("assessor")),
-            Some("certified-hull") => ("projection", Some("projection")),
-            Some("reviewed-warrant") => {
+            Some(Method::TypedOutcome) => ("outcome", Some("outcome")),
+            Some(Method::Delegated) => ("receipt", Some("assessor")),
+            Some(Method::CertifiedHull) => ("projection", Some("projection")),
+            Some(Method::ReviewedWarrant) => {
                 let profile = argument.one("warrant-profile").ok();
                 if policy.is_some_and(|p| !p.roles("warrant-profile").any(|id| Some(id) == profile))
                 {
@@ -314,7 +314,7 @@ fn attestation_uses(
                     .and_then(|d| d.fields.get("reviewer_role")?.as_str());
                 ("review", role)
             }
-            Some("signed-tests") => {
+            Some(Method::SignedTests) => {
                 let role = match policy {
                     Some(p) => {
                         let Some(name) = argument.fields.get("rule").and_then(Value::as_str) else {

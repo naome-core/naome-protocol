@@ -1,6 +1,6 @@
 mod profiles;
 
-use super::{EvidenceView, ReadInventory};
+use super::{EvidenceView, Method, ReadInventory};
 use crate::{
     profile::{Document, Kind, Link, PublicKey},
     store::{Closure, InventoryReader},
@@ -281,7 +281,7 @@ impl ForwardedCorrections {
         view: &super::EvaluationContext<'_, '_>,
         argument: &Document,
     ) -> Option<Self> {
-        if argument.argument_method()? != "delegated" {
+        if argument.argument_method()? != Method::Delegated {
             return None;
         }
         let receipt = argument.one("receipt").ok()?;

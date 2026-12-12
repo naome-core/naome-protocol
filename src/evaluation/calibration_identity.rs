@@ -1,6 +1,6 @@
 //! Admission of evidence that two calibration records describe the same physical event.
 use super::{
-    Status,
+    Method, Status,
     correction::{LinkedCalibrationNotice, MeasurementUse, WithdrawalApplicability},
     inventory::EvidenceView,
 };
@@ -214,7 +214,9 @@ impl CalibrationIdentities {
                 continue;
             }
             let measurement = match document.kind {
-                Kind::Argument if document.argument_method() == Some("simultaneous-bounds") => {
+                Kind::Argument
+                    if document.argument_method() == Some(Method::SimultaneousBounds) =>
+                {
                     MeasurementUse::for_argument(document, |reading| docs.get(&reading))
                 }
                 Kind::Occurrence if document.fields.contains_key("gauge") => {

@@ -25,6 +25,7 @@ mod typed_outcome;
 
 mod finite_sets;
 mod science;
+pub(crate) use argument_evidence::Method;
 #[cfg(feature = "cli")]
 pub(crate) use argument_evidence::argument_methods;
 pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
@@ -650,7 +651,7 @@ impl<'db> EvaluationContext<'_, 'db> {
         let method = a.require_argument_method()?;
         let finite_set = self.check_claim_bindings(method, c, a)?;
         match method {
-            "simultaneous-bounds" => {
+            Method::SimultaneousBounds => {
                 let result =
                     self.measurement(c, a, out, withdrawals, &mut assessment.coverage_reasons)?;
                 for edge in &a.inputs {
@@ -660,11 +661,11 @@ impl<'db> EvaluationContext<'_, 'db> {
                 }
                 Ok(result)
             }
-            "signed-tests" => self.signed_tests(c, a, out, proof, withdrawals),
-            reviewed_warrant::METHOD => {
+            Method::SignedTests => self.signed_tests(c, a, out, proof, withdrawals),
+            Method::ReviewedWarrant => {
                 self.reviewed_warrant(c, a, proof, out, pending_cases, withdrawals)
             }
-            "typed-outcome" => {
+            Method::TypedOutcome => {
                 ensure!(
                     c.field::<String>("predicate")? == "training-target",
                     "wrong predicate for a typed outcome"
@@ -704,7 +705,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                 });
                 Ok(vec![Standing::Supported])
             }
-            "certified-hull" => {
+            Method::CertifiedHull => {
                 let p_id = a.one("projection")?;
                 let p = self.doc(p_id, Kind::Projection)?;
                 let sig = self.warrant_signature(
@@ -754,7 +755,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                 }
                 Ok(vec![])
             }
-            "delegated" => {
+            Method::Delegated => {
                 let (original, r) = self.delegated_assessment(c, a)?;
                 let sig = self.warrant_signature(
                     original,
@@ -1119,7 +1120,7 @@ fn assess_in(
             let recorded_reading = argument
                 .as_ref()
                 .ok()
-                .filter(|a| a.argument_method() == Some("recorded-difference"))
+                .filter(|a| a.argument_method() == Some(Method::RecordedDifference))
                 .and_then(|a| a.one("reading").ok());
             let recorded_premises = recorded_reading
                 .map(|reading| horizon.evidence_walk(&[arg], Some(reading), q.budget));

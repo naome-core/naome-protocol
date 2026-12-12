@@ -1,5 +1,6 @@
 //! Provenance of the arguments behind a verified label.
 use crate::{
+    evaluation::Method,
     profile::{Document, Kind, RESEARCH_POLICY, verify_attestation},
     store::{Archive, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader, Snapshot},
     wire::Id,
@@ -64,7 +65,7 @@ pub(super) fn declared_arguments(
                 && argument.field::<String>("origin")? == origin,
             "requested origin differs from the argument's declared origin"
         );
-        if argument.argument_method() != Some("delegated") {
+        if argument.argument_method() != Some(Method::Delegated) {
             continue;
         }
         let original = argument.one("receipt")?;
