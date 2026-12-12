@@ -17,10 +17,8 @@ pub use exchange::{
 };
 #[cfg(feature = "cli")]
 pub(crate) use search_index::IndexPreparation;
-pub use snapshot::Snapshot;
-pub(crate) use snapshot::{
-    ByteBudget, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader,
-};
+pub(crate) use snapshot::{ByteBudget, InventoryReadBudget, InventoryReader};
+pub use snapshot::{InventoryBudgetExceeded, Snapshot};
 
 use crate::profile::TrainingAccess;
 use crate::{
@@ -44,6 +42,15 @@ pub struct Closure {
     pub visited: BTreeSet<Id>,
     pub frontier: BTreeMap<Id, String>,
 }
+
+/// Keep traversal limits distinct from read failures without interpreting display messages.
+#[derive(Default)]
+pub(crate) struct DependencyWalk {
+    pub closure: Closure,
+    pub step_budget: BTreeSet<Id>,
+    pub depth_limit: BTreeSet<Id>,
+}
+
 /// An exclusive resume position in a particular snapshot's ordered record inventory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
@@ -511,13 +518,14 @@ impl Archive {
         budget: usize,
         depth: usize,
     ) -> Closure {
-        self.dependency_closure(
+        self.dependency_walk(
             roots,
             budget,
             depth,
             |_, _| false,
             |id| self.resolve(s, id, purpose),
         )
+        .closure
     }
     pub(crate) fn explain_for_training(
         &self,
@@ -525,26 +533,30 @@ impl Archive {
         roots: &[Id],
         access: &TrainingAccess<'_>,
     ) -> Closure {
-        self.dependency_closure(
+        self.dependency_walk(
             roots,
             s.objects.len(),
             48,
             |_, _| false,
             |id| self.resolve_for_training(s, id, access),
         )
+        .closure
     }
-    fn dependency_closure(
+    fn dependency_walk(
         &self,
         roots: &[Id],
         budget: usize,
         depth: usize,
         value_only: impl Fn(Id, &Record) -> bool,
         resolve: impl FnMut(Id) -> Result<Vec<u8>>,
-    ) -> Closure {
+    ) -> DependencyWalk {
         self.walk_dependencies(roots, budget, depth, value_only, resolve)
-            .unwrap_or_else(|error| Closure {
-                visited: BTreeSet::new(),
-                frontier: roots.iter().map(|&id| (id, error.to_string())).collect(),
+            .unwrap_or_else(|error| DependencyWalk {
+                closure: Closure {
+                    visited: BTreeSet::new(),
+                    frontier: roots.iter().map(|&id| (id, error.to_string())).collect(),
+                },
+                ..Default::default()
             })
     }
 
@@ -555,8 +567,9 @@ impl Archive {
         depth: usize,
         value_only: impl Fn(Id, &Record) -> bool,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
-    ) -> Result<Closure> {
-        let mut result = Closure::default();
+    ) -> Result<DependencyWalk> {
+        let mut walk = DependencyWalk::default();
+        let result = &mut walk.closure;
         let mut queue: VecDeque<_> = roots.iter().map(|id| (*id, 0)).collect();
         let mut examined = 0;
         while let Some((id, d)) = queue.pop_front() {
@@ -564,6 +577,12 @@ impl Archive {
                 continue;
             }
             if examined >= budget || d > depth {
+                if examined >= budget {
+                    walk.step_budget.insert(id);
+                }
+                if d > depth {
+                    walk.depth_limit.insert(id);
+                }
                 result.frontier.insert(id, "search limit".into());
                 continue;
             }
@@ -591,7 +610,7 @@ impl Archive {
                 }
             }
         }
-        Ok(result)
+        Ok(walk)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn discover(

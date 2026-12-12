@@ -3,6 +3,45 @@ use crate::wire::Id;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// A requested assessment limit exceeds the evaluator's ceiling.
+#[derive(Debug)]
+pub struct AssessmentLimitExceeded {
+    pub field: &'static str,
+    pub requested: usize,
+    pub maximum: usize,
+}
+
+impl std::fmt::Display for AssessmentLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "receipt evaluation budget exceeds the limit for {} ({} > {})",
+            self.field, self.requested, self.maximum
+        )
+    }
+}
+
+impl std::error::Error for AssessmentLimitExceeded {}
+
+pub(crate) fn validate_limits(
+    budget: usize,
+    byte_limit: usize,
+) -> Result<(), AssessmentLimitExceeded> {
+    for (field, requested, maximum) in [
+        ("budget", budget, super::MAX_EVALUATION_STEPS),
+        ("byte_limit", byte_limit, super::MAX_EVALUATION_BYTE_LIMIT),
+    ] {
+        if requested > maximum {
+            return Err(AssessmentLimitExceeded {
+                field,
+                requested,
+                maximum,
+            });
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct DuplicateArgument(pub Id);
 

@@ -1,11 +1,11 @@
 use super::{
-    NoticeSearch, Query, Receipt,
+    Assessment, NoticeSearch, Query,
     coverage_session::CoverageCache,
     notice_coverage::{CoverageAuthority, SearchRole, search_role},
 };
 use crate::{
     profile::{Document, Kind, PublicKey, RESEARCH_POLICY, verify_attestation},
-    store::{Archive, ByteBudget, InventoryReader, RecordCursor, Snapshot},
+    store::{Archive, InventoryReader, RecordCursor, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -220,11 +220,13 @@ impl ReadInventory {
         &mut self,
         horizon: &InventoryReader<'_>,
         query: &Query,
-        out: &mut Receipt,
-        bytes_left: &mut ByteBudget,
+        assessment: &mut Assessment,
         coverage: Option<&CoverageAuthority>,
         mut cache: Option<&mut CoverageCache>,
     ) -> Result<()> {
+        let out = &mut assessment.receipt;
+        let reasons = &mut assessment.coverage_reasons;
+        let bytes_left = assessment.read_budget.bytes_mut();
         if let Some((records, bytes)) = self.complete_scan
             && records <= query.budget
             && bytes <= bytes_left.remaining()
@@ -251,6 +253,12 @@ impl ReadInventory {
                 let position = index;
                 index += 1;
                 if position >= query.budget || bytes_left.remaining() == 0 {
+                    if position >= query.budget {
+                        reasons.step_budget.insert(id);
+                    }
+                    if bytes_left.remaining() == 0 {
+                        reasons.byte_budget.insert(id);
+                    }
                     out.unscanned_records_from = Some(id);
                     out.frontier.insert(id);
                     break 'pages;
@@ -258,6 +266,7 @@ impl ReadInventory {
                 records += 1;
                 let size = self.size(horizon.archive, id)?;
                 if bytes_left.charge(size).is_err() {
+                    reasons.byte_budget.insert(id);
                     out.frontier.insert(id);
                     continue;
                 }
@@ -307,9 +316,10 @@ impl ReadInventory {
             let unresolved = out.frontier.union(&hidden).copied().collect();
             out.notice_search = Some(coverage_report(classified, unresolved));
         }
-        out.frontier.extend(hidden.iter().copied());
+        out.frontier.extend(&hidden);
+        reasons.unavailable_record = hidden;
         ensure!(
-            hidden.is_empty(),
+            reasons.unavailable_record.is_empty(),
             "notice horizon contains inaccessible or opaque records"
         );
         ensure!(out.frontier.is_empty(), "notice search budget exhausted");

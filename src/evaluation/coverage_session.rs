@@ -1,4 +1,4 @@
-use super::{MAX_EVALUATION_BYTE_LIMIT, Query, ReadInventory, Receipt};
+use super::{AssessmentReport, MAX_EVALUATION_BYTE_LIMIT, Query, ReadInventory, Receipt};
 use crate::{
     profile::{Document, supported_profile},
     store::{Archive, InventoryReader},
@@ -39,10 +39,18 @@ impl<'a> AssessmentSession<'a> {
         head: Id,
         query: &Query,
     ) -> Result<(Id, Receipt, NoticeScanWork)> {
-        let (id, receipt) =
-            self.archive
-                .assess_and_deposit_using(head, query, Some(&mut self.cache))?;
-        Ok((id, receipt, self.cache.work))
+        let report = self.assess_and_deposit_report(head, query)?;
+        Ok((report.id, report.receipt, self.cache.work))
+    }
+
+    /// Include observed coverage and per-request scan work, even on a warm cache.
+    pub fn assess_and_deposit_report(
+        &mut self,
+        head: Id,
+        query: &Query,
+    ) -> Result<AssessmentReport> {
+        self.archive
+            .assess_and_deposit_using(head, query, Some(&mut self.cache))
     }
 }
 
@@ -126,7 +134,7 @@ impl CoverageCache {
         Ok(document)
     }
 
-    pub(super) fn finish(&mut self, inventory: &mut ReadInventory) {
+    pub(super) fn finish(&mut self, inventory: &mut ReadInventory) -> NoticeScanWork {
         self.records.clear();
         let mut remaining = MAX_EVALUATION_BYTE_LIMIT;
         for (id, binding) in std::mem::take(&mut self.bindings) {
@@ -137,5 +145,6 @@ impl CoverageCache {
                 self.records.insert(id, (binding, document));
             }
         }
+        self.work
     }
 }

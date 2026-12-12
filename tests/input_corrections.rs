@@ -3,7 +3,7 @@
 use anyhow::Result;
 use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
-    evaluation::{Query, Standing, Status, assess, deposit_receipt},
+    evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
     fixture::{fixture_key, put, sign},
     learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, Link, PUBLIC, link},
@@ -933,7 +933,9 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     for &id in replacement.arguments.iter() {
         affected.arguments.push(id)?;
     }
-    let receipt = assess(&receiver, &pinned, &affected)?;
+    let (receipt, reasons) = assess_with_coverage(&receiver, &pinned, &affected)?;
+    assert!(reasons.unavailable_record.is_empty());
+    assert_eq!(reasons.unavailable_input, [omitted].into());
     assert_eq!(receipt.result, Some(Standing::Unresolved));
     assert!(receipt.horizon_complete);
     assert_eq!(receipt.frontier, [omitted].into());
@@ -952,7 +954,8 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
                 && check.inputs.contains(&correction_signature))
     );
 
-    let receipt = assess(&receiver, &pinned, &outside_query)?;
+    let (receipt, reasons) = assess_with_coverage(&receiver, &pinned, &outside_query)?;
+    assert_eq!(reasons, Default::default());
     assert_eq!(receipt.result, Some(Standing::Supported));
     assert!(receipt.horizon_complete && receipt.frontier.is_empty());
     let search = receipt.notice_search.as_ref().unwrap();
@@ -1002,7 +1005,9 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     assert_eq!(over_budget.result, Some(Standing::Unresolved));
     assert!(!over_budget.notice_search.unwrap().complete);
 
-    let missing_notice = assess(&receive(&[omitted, notice])?, &pinned, &outside_query)?;
+    let (missing_notice, reasons) =
+        assess_with_coverage(&receive(&[omitted, notice])?, &pinned, &outside_query)?;
+    assert_eq!(reasons.unavailable_record, [notice].into());
     assert_eq!(missing_notice.result, Some(Standing::Unresolved));
     let search = missing_notice.notice_search.unwrap();
     assert!(!search.complete && search.unresolved_records.contains(&notice));

@@ -165,7 +165,7 @@ pub(crate) struct InventoryReader<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct InventoryBudgetExceeded;
+pub struct InventoryBudgetExceeded;
 
 impl std::fmt::Display for InventoryBudgetExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -274,17 +274,17 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn explain_recorded_reading(
+    pub(crate) fn explain_argument(
         &self,
         argument: Id,
-        reading: Id,
+        recorded_reading: Option<Id>,
         budget: usize,
-    ) -> super::Closure {
-        self.archive.dependency_closure(
+    ) -> super::DependencyWalk {
+        self.archive.dependency_walk(
             &[argument],
             budget,
             48,
-            |id, _| id == reading,
+            |id, _| Some(id) == recorded_reading,
             |key| Ok(self.resolve(key)?.0),
         )
     }
@@ -502,13 +502,15 @@ impl<'a> InventoryReader<'a> {
         budget: usize,
         depth: usize,
     ) -> super::Closure {
-        self.archive.dependency_closure(
-            roots,
-            budget,
-            depth,
-            |_, _| false,
-            |key| Ok(self.resolve_for(key, purpose)?.0),
-        )
+        self.archive
+            .dependency_walk(
+                roots,
+                budget,
+                depth,
+                |_, _| false,
+                |key| Ok(self.resolve_for(key, purpose)?.0),
+            )
+            .closure
     }
 
     pub(crate) fn readable(&self, id: Id) -> Result<Id> {

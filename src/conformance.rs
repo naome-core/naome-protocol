@@ -1,3 +1,6 @@
+mod witnesses;
+use witnesses::{ExpectedNotice, ExpectedReview};
+
 use crate::{
     evaluation::{
         OpenTaskKey, Query, ReadInventory, Receipt, SourceUse, Standing, Status, WarrantBasis,
@@ -101,6 +104,7 @@ pub(crate) fn add_adjudicated_packet<'a>(
     let head = view.id()?;
     let packet = format!("{name}.json");
     save_json(&dir.join(&packet), &archive.export(view, "read")?)?;
+    let inventory = ReadInventory::load(archive, view, false)?;
     for case in entries {
         let id = format!("{name}/{}", case.name);
         ensure!(!cases.contains_key(&id), "duplicate case ID: {id}");
@@ -112,14 +116,19 @@ pub(crate) fn add_adjudicated_packet<'a>(
                 query: case.query.clone(),
             },
         );
+        let mut arguments = case.arguments;
+        for argument in &mut arguments {
+            argument.bind_witnesses(archive, view, &inventory, case.query.policy, &case.checks)?;
+        }
         key.insert(
             id,
             ExpectedEvidence {
                 verdict: case.verdict.to_owned(),
                 head,
+                visible_notices: inventory.notices.clone(),
                 checks: case.checks,
                 tasks: case.tasks.into_iter().collect(),
-                arguments: case.arguments,
+                arguments,
             },
         );
     }
@@ -188,6 +197,8 @@ pub(crate) struct ExpectedArgument {
     sources: BTreeSet<SourceUse>,
     /// Required scientific tests that passed without a citation.
     uncited_required_tests: BTreeSet<String>,
+    applicable_notices: Vec<ExpectedNotice>,
+    reviews: Vec<ExpectedReview>,
 }
 
 impl ExpectedArgument {
@@ -201,6 +212,8 @@ impl ExpectedArgument {
             source_required: false,
             sources: BTreeSet::new(),
             uncited_required_tests: BTreeSet::new(),
+            applicable_notices: Vec::new(),
+            reviews: Vec::new(),
         }
     }
 
@@ -229,9 +242,11 @@ impl ExpectedArgument {
 
 /// The adjudicated expectations for one case in a suite key.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectedEvidence {
     verdict: String,
     pub(crate) head: Id,
+    visible_notices: BTreeSet<Id>,
     pub(crate) checks: Vec<RequiredCheck>,
     tasks: BTreeSet<OpenTaskKey>,
     arguments: Vec<ExpectedArgument>,
@@ -291,6 +306,7 @@ impl ExpectedEvidence {
                     .or_else(|| self.branch_failure(receipt))
                     .or_else(|| self.obligation_failure(receipt))
                     .or_else(|| self.argument_failure(receipt))
+                    .or_else(|| self.witness_failure(receipt))
             },
         )
     }

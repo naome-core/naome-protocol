@@ -92,6 +92,7 @@ impl InventoryReader<'_> {
                     Ok(Vec::new())
                 }
             })
+            .map(|walk| walk.closure)
     }
 
     pub(crate) fn projection_grant(

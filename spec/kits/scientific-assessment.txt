@@ -61,11 +61,45 @@ unconditional side makes the claim supported or refuted. With neither side
 unconditional, the claim is unresolved. An open argument with no conditional
 result supplies no side. Preserve conditions so a successor can check them.
 
-For replay, use the saved query at its historical head. A later notice can
-change a reassessment without changing the historical calculation. The
-results defined below are scientific outcomes and evidence bindings.
-Byte-identical native receipts also depend on the exact native transcript
-encoding.
+For replay, use the saved query and limits at the historical head. A linked
+reassessment retains each limit unless the recipient overrides it. Save the
+effective limits in the successor's own query. The reassessed-from edge
+names the immediate predecessor. Keep previous_receipts for comparisons.
+The assessment_scope in a report includes budget and byte_limit.
+
+Native coverage_reasons groups observed gaps by cause, using arrays of IDs.
+An absent group means no such gap was observed. step_budget or byte_budget
+at unscanned_records_from covers the suffix starting at that ID. A byte
+limit can also skip individual records while smaller records still fit.
+unavailable_record covers absent, restricted or opaque candidates still
+needed for notice discovery. unavailable_input covers unreadable query
+inputs or argument premises. depth_limit marks argument traversal limits.
+unresolved_notice names a required notice of undetermined applicability.
+Multiple causes can coexist. Check the horizon, frontier and open tasks
+even when the groups are empty. These diagnostics describe the current
+evaluation or replay and stay outside the canonical receipt.
+
+In the native conformance key, visible_notices lists all visible notice IDs.
+The union of the arguments' applicable_notices entries gives exactly the
+receipt's applied notice IDs. Each entry binds a notice, a report (null for
+a scoped notice) and a set of admitted signatures. Supply a passing
+"notice authority" check with inputs [notice, signature, report] or a
+passing "scoped notice" check with [notice, signature] in that argument.
+Use one of the listed signatures for that exact notice.
+
+Match each argument's reviews to the signed judgements in the key. Include
+the profile check with argument, profile and any ordered condition IDs,
+the passing "review signature" check with [argument, profile, review,
+signature], and the criterion check with [review] and the signed status.
+The profile check is named "warrant profile" and passes. The criterion
+check is named "warrant criterion PROFILE/NAME" or "warrant criterion
+PROFILE/CONDITION/NAME" with the actual IDs and criterion name. Match the
+review entry to the same signature, selected from the key's signatures for
+that review. Its source IDs match the adjudicated citations for that review.
+Include check inputs and review sources in dependencies. Reordering sources or
+translating explanations preserves the evidence. Missing, contradictory or
+additional notice and review checks fail grading. Byte-identical native
+receipts also depend on the exact native transcript encoding.
 
 2. Metrology
 

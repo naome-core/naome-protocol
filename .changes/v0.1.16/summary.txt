@@ -1,1 +1,1 @@
-Replay failures guide automated recipients to the snapshot they need to reproduce a historical receipt.
+Recipients can identify gaps in an assessment, retry with different limits and check the signed evidence behind a reported result.

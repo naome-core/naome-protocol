@@ -14,8 +14,10 @@ mod measurement;
 pub(crate) mod notice_coverage;
 mod open_tasks;
 mod query;
-pub(crate) use query::QueryInput;
-pub use query::{DuplicateArgument, DuplicateQueryReference, Query, SelectedArguments};
+pub use query::{
+    AssessmentLimitExceeded, DuplicateArgument, DuplicateQueryReference, Query, SelectedArguments,
+};
+pub(crate) use query::{QueryInput, validate_limits};
 mod question;
 mod replay;
 mod reviewed_warrant;
@@ -41,7 +43,7 @@ pub use open_tasks::{OpenTaskKey, OpenTasks};
 pub use question::{
     AssessmentStatus, QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus,
 };
-pub use replay::{AssessmentScope, Reassessment, ReceiptReplay};
+pub use replay::{AssessmentScope, Reassessment, ReassessmentLimits, ReceiptReplay};
 pub(crate) use replay::{native_assessment_query, rebuild_receipt};
 pub(crate) use reviewed_warrant::ReviewDependencies;
 pub use reviewed_warrant::WarrantReview;
@@ -110,10 +112,7 @@ pub const MAX_EVALUATION_STEPS: usize = 100_000;
 pub const MAX_EVALUATION_BYTE_LIMIT: usize = 128 * 1024 * 1024;
 
 pub(crate) fn validate_query(query: &Query) -> Result<()> {
-    ensure!(
-        query.budget <= MAX_EVALUATION_STEPS && query.byte_limit <= MAX_EVALUATION_BYTE_LIMIT,
-        "receipt evaluation budget exceeds 100000 steps or 128 MiB"
-    );
+    validate_limits(query.budget, query.byte_limit)?;
     for (field, ids) in [
         ("previous_receipts", &query.previous_receipts),
         ("required_notices", &query.required_notices),
@@ -914,15 +913,82 @@ impl<'db> EvaluationContext<'_, 'db> {
     }
 }
 pub fn assess(store: &Archive, s: &Snapshot, q: &Query) -> Result<Receipt> {
+    Ok(assess_with_coverage(store, s, q)?.0)
+}
+
+/// Evaluate without depositing a receipt and identify the limits encountered in this view.
+pub fn assess_with_coverage(
+    store: &Archive,
+    s: &Snapshot,
+    q: &Query,
+) -> Result<(Receipt, AssessmentCoverage)> {
     validate_query(q)?;
     store.with_read_view(|| {
         s.ensure_hydrated()?;
-        Ok(assess_with_inventory(store, s, q, &mut ReadInventory::default())?.receipt)
+        let assessment = assess_with_inventory(store, s, q, &mut ReadInventory::default())?;
+        Ok((assessment.receipt, assessment.coverage_reasons))
     })
+}
+
+/// Observed coverage gaps in the current evaluation, outside the stored transcript.
+/// A budget stop at unscanned_records_from identifies the entire remaining suffix.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AssessmentCoverage {
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub step_budget: BTreeSet<Id>,
+    /// Argument dependencies beyond the fixed traversal depth.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub depth_limit: BTreeSet<Id>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub byte_budget: BTreeSet<Id>,
+    /// Absent, restricted or opaque records still needed for notice discovery.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub unavailable_record: BTreeSet<Id>,
+    /// Query inputs or argument premises unavailable at the requested horizon.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub unavailable_input: BTreeSet<Id>,
+    /// Explicitly requested notices whose applicability remains undetermined.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub unresolved_notice: BTreeSet<Id>,
+}
+
+impl AssessmentCoverage {
+    fn query_input<T>(&mut self, id: Id, read: Result<T>) -> Result<T> {
+        read.inspect_err(|error| {
+            if error.is::<crate::store::InventoryBudgetExceeded>() {
+                self.byte_budget.insert(id);
+            } else {
+                self.unavailable_input.insert(id);
+            }
+        })
+    }
+
+    fn include_premises(&mut self, walk: &crate::store::DependencyWalk) {
+        self.step_budget.extend(&walk.step_budget);
+        self.depth_limit.extend(&walk.depth_limit);
+        self.unavailable_input.extend(
+            walk.closure
+                .frontier
+                .keys()
+                .filter(|id| !walk.step_budget.contains(id) && !walk.depth_limit.contains(id)),
+        );
+    }
+}
+
+/// A stored assessment and the coverage observed while evaluating it.
+#[derive(Serialize)]
+pub struct AssessmentReport {
+    pub id: Id,
+    pub receipt: Receipt,
+    pub assessment_scope: AssessmentScope,
+    pub coverage_reasons: AssessmentCoverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_scan_work: Option<NoticeScanWork>,
 }
 
 pub(crate) struct Assessment {
     pub(crate) receipt: Receipt,
+    coverage_reasons: AssessmentCoverage,
     pub(crate) withdrawals: WithdrawalChecks,
     read_budget: InventoryReadBudget,
     checked_arguments: BTreeSet<Id>,
@@ -953,28 +1019,29 @@ fn assess_in(
 ) -> Result<Assessment> {
     let mut assessment = Assessment {
         receipt: Receipt::default(),
+        coverage_reasons: AssessmentCoverage::default(),
         withdrawals: WithdrawalChecks::default(),
         read_budget: InventoryReadBudget::new(q.byte_limit),
         checked_arguments: BTreeSet::new(),
         fresh_authorities: BTreeSet::new(),
     };
-    let out = &mut assessment.receipt;
-    let withdrawals = &mut assessment.withdrawals;
     let target = horizon.read(q.target);
     let score = target
         .as_ref()
         .ok()
         .and_then(|c| c.field::<String>("predicate").ok())
         .is_some_and(|x| check_only(&x));
-    out.result = if score {
+    assessment.receipt.result = if score {
         None
     } else {
         Some(Standing::Unresolved)
     };
     let run = (|| -> Result<()> {
-        let c = target?;
+        let c = assessment.coverage_reasons.query_input(q.target, target)?;
         ensure!(c.kind == Kind::Claim, "query target is not a claim");
-        let policy = horizon.read(q.policy)?;
+        let policy = assessment
+            .coverage_reasons
+            .query_input(q.policy, horizon.read(q.policy))?;
         ensure!(
             policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
             "unsupported query policy"
@@ -989,18 +1056,15 @@ fn assess_in(
         } else {
             false
         };
-        out.dependencies.extend([q.target, q.policy]);
+        assessment.receipt.dependencies.extend([q.target, q.policy]);
         let coverage = notice_coverage::CoverageAuthority::from_policy(&policy)?;
-        inventory.search(
-            horizon,
-            q,
-            out,
-            assessment.read_budget.bytes_mut(),
-            coverage.as_ref(),
-            cache,
-        )?;
+        inventory.search(horizon, q, &mut assessment, coverage.as_ref(), cache)?;
+        let out = &mut assessment.receipt;
+        let withdrawals = &mut assessment.withdrawals;
         for &id in &q.previous_receipts {
-            let prior = horizon.read_bounded(id, &mut assessment.read_budget)?;
+            let prior = assessment
+                .coverage_reasons
+                .query_input(id, horizon.read_bounded(id, &mut assessment.read_budget))?;
             ensure!(
                 prior.kind == Kind::Assessment && prior.one("claim")? == q.target,
                 "previous receipt covers another target"
@@ -1035,7 +1099,8 @@ fn assess_in(
         let mut correction_exclusions: BTreeMap<Id, usize> = BTreeMap::new();
         for &arg in q.arguments.iter() {
             let earlier_tasks = std::mem::take(&mut out.open_tasks);
-            let evidence = horizon.explain(&[arg], "read", q.budget, 48);
+            let walk = horizon.explain_argument(arg, None, q.budget);
+            let evidence = &walk.closure;
             // Preserve the archival provenance used to replay historical receipts.
             out.dependencies.extend(&evidence.visited);
             let argument = view.doc(arg, Kind::Argument);
@@ -1052,10 +1117,12 @@ fn assess_in(
                 })
                 .and_then(|a| a.one("reading").ok());
             let recorded_premises = recorded_reading
-                .map(|reading| horizon.explain_recorded_reading(arg, reading, q.budget));
-            let premises = recorded_premises.as_ref().unwrap_or(&evidence);
+                .map(|reading| horizon.explain_argument(arg, Some(reading), q.budget));
+            let premise_walk = recorded_premises.as_ref().unwrap_or(&walk);
+            let premises = &premise_walk.closure;
             out.frontier.extend(premises.frontier.keys());
             if !premises.frontier.is_empty() {
+                assessment.coverage_reasons.include_premises(premise_walk);
                 out.unknown(
                     "argument evidence",
                     "argument has missing or restricted inputs",
@@ -1080,16 +1147,15 @@ fn assess_in(
                     let evidence_view = view.evidence_view();
                     let mut pending = false;
                     for entry in &view.input_corrections {
-                        let impact =
-                            entry
-                                .correction
-                                .exposure(&evidence_view, &[arg], &evidence)?;
+                        let impact = entry
+                            .correction
+                            .exposure(&evidence_view, &[arg], evidence)?;
                         if impact != CorrectionImpact::Outside
                             && let Some(cases) = &alternatives
                             && entry.review_cases(
                                 &evidence_view,
                                 cases,
-                                &evidence,
+                                evidence,
                                 out,
                                 &mut pending_cases,
                             )?
@@ -1098,7 +1164,7 @@ fn assess_in(
                         }
                         if impact != CorrectionImpact::Outside
                             && let Some(previous) = &forwarded
-                            && previous.covers(entry, &evidence_view, arg, &evidence)?
+                            && previous.covers(entry, &evidence_view, arg, evidence)?
                         {
                             out.applicable_notices.insert(entry.id);
                             out.check("input correction applicability", Status::Pass,
@@ -1106,7 +1172,7 @@ fn assess_in(
                                 &[entry.id, entry.signature, arg, previous.receipt]);
                             continue;
                         }
-                        if entry.blocks_use(impact, arg, &evidence, out) {
+                        if entry.blocks_use(impact, arg, evidence, out) {
                             pending = true;
                         } else {
                             *correction_exclusions.entry(entry.id).or_default() += 1;
@@ -1173,11 +1239,14 @@ fn assess_in(
                 && !q.arguments.is_empty()
                 && correction_exclusions.get(&notice) == Some(&q.arguments.len())
                 && !withdrawals.reaches_calibration_report(notice);
-            ensure!(
-                applies || excluded || input_excluded,
-                "required notice applicability unknown"
-            );
+            if !(applies || excluded || input_excluded) {
+                assessment.coverage_reasons.unresolved_notice.insert(notice);
+            }
         }
+        ensure!(
+            assessment.coverage_reasons.unresolved_notice.is_empty(),
+            "required notice applicability unknown"
+        );
         if !freshness_complete {
             return Ok(());
         }
@@ -1199,13 +1268,21 @@ fn assess_in(
         Ok(())
     })();
     if let Err(e) = run {
-        out.unknown("query completeness", &e.to_string(), &[q.target, q.policy]);
+        assessment
+            .receipt
+            .unknown("query completeness", &e.to_string(), &[q.target, q.policy]);
     }
     Ok(assessment)
 }
 impl Archive {
     /// Assess the selected head using bounded inventory pages and store its receipt atomically.
     pub fn assess_and_deposit(&self, head: Id, query: &Query) -> Result<(Id, Receipt)> {
+        let report = self.assess_and_deposit_report(head, query)?;
+        Ok((report.id, report.receipt))
+    }
+
+    /// Store the receipt and return the coverage observed in this transaction.
+    pub fn assess_and_deposit_report(&self, head: Id, query: &Query) -> Result<AssessmentReport> {
         self.assess_and_deposit_using(head, query, None)
     }
 
@@ -1214,7 +1291,7 @@ impl Archive {
         head: Id,
         query: &Query,
         mut cache: Option<&mut coverage_session::CoverageCache>,
-    ) -> Result<(Id, Receipt)> {
+    ) -> Result<AssessmentReport> {
         validate_query(query)?;
         let transaction = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -1232,10 +1309,13 @@ impl Archive {
             cache.after_write(self)?;
         }
         transaction.commit()?;
-        if let Some(cache) = cache {
-            cache.finish(&mut inventory);
-        }
-        Ok((id, assessment.receipt))
+        Ok(AssessmentReport {
+            id,
+            receipt: assessment.receipt,
+            assessment_scope: AssessmentScope::new(head, query, None),
+            coverage_reasons: assessment.coverage_reasons,
+            notice_scan_work: cache.map(|cache| cache.finish(&mut inventory)),
+        })
     }
 }
 

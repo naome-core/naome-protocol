@@ -1,0 +1,4 @@
+kind: change
+body: The CLI returns assessment_limit_exceeded with the requested field, value and maximum for excessive limits. It returns byte_budget_exhausted when remaining bytes cannot cover required inventory reads.
+custom:
+  area: CLI errors

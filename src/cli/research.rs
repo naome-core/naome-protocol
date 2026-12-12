@@ -1,5 +1,5 @@
 use crate::{
-    evaluation::{AssessmentScope, AssessmentSession, Query, QueryInput},
+    evaluation::{AssessmentSession, Query, QueryInput},
     profile::PublicKey,
     store::Archive,
     wire::Id,
@@ -42,11 +42,7 @@ pub(super) fn assessment_session(
         let response = (|| -> Result<_> {
             let request: AssessmentRequest = serde_json::from_slice(&line)?;
             let query = Query::try_from(request.query)?;
-            let (id, receipt, work) = session.assess_and_deposit(request.head, &query)?;
-            Ok(json!({
-                "id": id, "receipt": receipt, "notice_scan_work": work,
-                "assessment_scope": AssessmentScope::new(request.head, &query, None)
-            }))
+            session.assess_and_deposit_report(request.head, &query)
         })();
         let response = match response {
             Ok(result) => json!({"ok": result}),
@@ -111,4 +107,10 @@ pub struct ReassessArguments {
     /// Override the saved query time for freshness checks.
     #[arg(long)]
     pub(super) at: Option<u64>,
+    /// Override the saved step budget for the successor only (maximum 100000).
+    #[arg(long)]
+    pub(super) budget: Option<usize>,
+    /// Override the saved byte limit for the successor only (maximum 134217728 bytes, 128 MiB).
+    #[arg(long)]
+    pub(super) byte_limit: Option<usize>,
 }

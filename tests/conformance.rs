@@ -17,6 +17,8 @@ use tempfile::tempdir;
 mod manuscript;
 #[path = "conformance/scientific_exchange.rs"]
 mod scientific_exchange;
+#[path = "conformance/signed_evidence.rs"]
+mod signed_evidence;
 
 #[test]
 fn help_uses_nao_with_an_exe_filename() -> Result<()> {
@@ -2572,7 +2574,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
     .try_into()?;
     let key: SuiteKey = serde_json::from_value(json!({
         (name): {
-            "verdict":"unresolved","head":head.id()?,
+            "verdict":"unresolved","head":head.id()?,"visible_notices":[],
             "checks":[{"argument":arg,"test":"date","status":"pass","inputs":[date,signature],"branches":[]}],
             "tasks":[
                 {"code":"check","argument":arg,"criterion":"argument warrant"},
@@ -2581,7 +2583,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
             "arguments":[{
                 "id":arg,"method":"signed-tests","basis":"attested","result":"unresolved",
                 "source_required":true,"sources":[{"record":date,"source":source}],
-                "uncited_required_tests":["origin"]
+                "uncited_required_tests":["origin"],"applicable_notices":[],"reviews":[]
             }]
         }
     }))?;
