@@ -102,9 +102,6 @@ jobs:
           cargo test --workspace --no-default-features --features cli --test conformance --locked
           cargo test --workspace --no-default-features --features semantic-search --lib --test search_media --test search_multilingual --locked
 
-      - name: Build nao from locked dependencies
-        run: cargo build --workspace --profile "$NAOME_TEST_PROFILE" --locked
-
       - name: Run protocol and conformance tests
         run: cargo test --workspace --profile "$NAOME_TEST_PROFILE" --all-features --all-targets --locked --no-fail-fast
 
@@ -122,6 +119,11 @@ jobs:
         # All release callers also require the same runner's debug job.
         if: ${{ inputs.profile == 'test' }}
         run: cargo test --workspace --doc --all-features --locked
+
+      # Workspace tests enable extra serde_json features for the consumer and can
+      # replace the executable. Package the CLI with its normal dependency features.
+      - name: Build nao from locked dependencies
+        run: cargo build --workspace --profile "$NAOME_TEST_PROFILE" --locked
 
       - name: Set up Python for release verification
         if: ${{ inputs.package_target != '' }}
