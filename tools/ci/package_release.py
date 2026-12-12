@@ -177,15 +177,22 @@ def verify(nao, directory, version):
     tip = captured["head"]
     invoke(*origin, "share", tip, check=True)
     run(*origin, "export-step", tip, "first.frame")
-    assert run(*receiver, "import-step", tip, "first.frame")["head"] == first
+    imported = run(*receiver, "import-step", tip, "first.frame")
+    if imported["head"] != first:
+        raise ValueError("custody import admitted a different first head")
     transfer = run(*receiver, "pull", "origin.sqlite", tip)
-    assert transfer["complete"] and transfer["batches"] == 1
+    if not transfer["complete"] or transfer["batches"] != 1:
+        raise ValueError("custody pull did not finish in one remaining batch")
     invoke(*receiver, "range", tip, stream, "0", str(len(reading)), "range.bin", check=True)
-    assert (directory / "range.bin").read_bytes() == reading
+    if (directory / "range.bin").read_bytes() != reading:
+        raise ValueError("custody transfer changed the captured bytes")
     (directory / "sources.json").write_text(json.dumps([{"head": tip, "db": "receiver.sqlite"}]))
     result = run(*receiver, "review", "sources.json", object_id, "--corrections", "--receipt")
-    assert result["report"]["standing"] == "outside"
-    assert run(*receiver, "receipt", result["receipt"])["heads"] == [tip]
+    if result["report"]["standing"] != "outside":
+        raise ValueError("custody review reported the wrong standing")
+    receipt = run(*receiver, "receipt", result["receipt"])
+    if receipt["heads"] != [tip]:
+        raise ValueError("custody receipt names a different head")
 
     key_directory = directory / "key check"
     key_directory.mkdir()

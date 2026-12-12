@@ -40,8 +40,9 @@ with tempfile.TemporaryDirectory() as directory:
     data = path.read_bytes()
     visual, _ = worker.video_parts(data, "matroska")
     sound, limited = worker.audio_parts(data, "matroska")
-    assert not limited, sound
-    assert visual[0][0]["start_ms"] == 0, visual[0][0]
+    if limited or visual[0][0]["start_ms"] != 0:
+        raise ValueError("incomplete audio or shifted video origin")
     selectors = [(span["start_ms"], span["end_ms"]) for span, _ in sound]
-    assert selectors == [(3000, 4000), (6000, 7000)], selectors
+    if selectors != [(3000, 4000), (6000, 7000)]:
+        raise ValueError(f"audio selectors use the wrong time axis: {selectors}")
     print(selectors)
