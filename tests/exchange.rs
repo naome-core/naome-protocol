@@ -9,6 +9,116 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 #[test]
+fn redelivered_records_repair_only_their_own_question_index_gaps() -> Result<()> {
+    use naome_protocol::{
+        profile::{Document, Kind, link},
+        store::ExchangePage,
+    };
+    let sender = Archive::memory()?;
+    let add = |kind, subject, links| {
+        sender.document(
+            &Document::new(kind, subject, "scope", json!({}), links)?,
+            Id::blob(PUBLIC),
+        )
+    };
+    let question = add(Kind::Question, "question", vec![])?;
+    let plan = add(Kind::Plan, "plan", vec![link("question", question)])?;
+    let unrelated = add(Kind::Question, "independent", vec![])?;
+    let head = sender.snapshot_id("notebook", BTreeSet::new())?;
+    let expected = serde_json::to_value(sender.question_at(Some(head), question, 1)?)?;
+    assert_eq!(expected["limited_coverage"], false);
+    let page = |limit, omitted: &[Id]| -> Result<ExchangePage> {
+        let mut wire = serde_json::to_value(sender.export_exchange_page(head, None, limit)?)?;
+        wire["packets"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|p| !omitted.iter().any(|&id| p["id"] == json!(id)));
+        Ok(serde_json::from_value(wire)?)
+    };
+    // The three records precede bootstrap blobs in the inventory.
+    let records = page(3, &[plan, unrelated])?;
+    let tail = sender.export_exchange_page(head, records.progress().continuation, 64)?;
+    for (first, last, pending) in [(plan, unrelated, false), (unrelated, plan, true)] {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("receiver.sqlite");
+        let mut receiver = Archive::open(&path)?;
+        assert!(
+            !receiver
+                .import_pinned_exchange_page(head, &records)?
+                .complete
+        );
+        if !pending {
+            assert!(receiver.import_pinned_exchange_page(head, &tail)?.complete);
+        }
+        let checkpoint = receiver.exchange_import_status(head)?.unwrap();
+        let partial = page(3, &[last])?;
+        if pending {
+            assert!(
+                receiver
+                    .import_pinned_exchange_page_with_limit(
+                        head,
+                        &partial,
+                        Some(checkpoint.staged_bytes),
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                receiver.exchange_import_status(head)?.as_ref(),
+                Some(&checkpoint)
+            );
+        }
+        let progress = receiver.import_pinned_exchange_page(head, &partial)?;
+        let retry = receiver.import_pinned_exchange_page(head, &partial)?;
+        assert_eq!(retry.checkpoint, progress.checkpoint);
+        if pending {
+            assert_eq!(
+                progress.checkpoint.unwrap().supplied,
+                checkpoint.supplied + 1
+            );
+            assert!(receiver.import_pinned_exchange_page(head, &tail)?.complete);
+        } else {
+            assert_eq!(progress.checkpoint, Some(checkpoint));
+        }
+        let frozen = receiver.exchange_import_status(head)?;
+        assert!(receiver.read_head(head, first, "read").is_ok());
+        assert!(receiver.read_head(head, last, "read").is_err());
+        assert!(
+            receiver
+                .question_at(Some(head), question, 1)?
+                .limited_coverage
+        );
+
+        let mut broken = serde_json::to_value(page(64, &[first])?)?;
+        broken["packets"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["hex"] = json!("01");
+        assert!(
+            receiver
+                .import_pinned_exchange_page(head, &serde_json::from_value(broken)?)
+                .is_err()
+        );
+        drop(receiver);
+        let mut receiver = Archive::open(&path)?;
+        assert!(
+            receiver
+                .question_at(Some(head), question, 1)?
+                .limited_coverage
+        );
+        for delivery in [&page(64, &[first])?, &records] {
+            let progress = receiver.import_pinned_exchange_page(head, delivery)?;
+            assert_eq!(progress.checkpoint, frozen);
+            assert_eq!(
+                serde_json::to_value(receiver.question_at(Some(head), question, 1)?)?,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn textual_identifiers_accept_only_the_canonical_representation() -> Result<()> {
     let digest = "ab".repeat(32);
     for prefix in ["1:0", "1:1"] {

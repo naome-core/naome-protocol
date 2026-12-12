@@ -1,0 +1,4 @@
+kind: change
+body: Verified page retries restore missing reverse links for question queries at the original record budget. An incomplete retry leaves unresolved gaps open and a completed import keeps its original checkpoint.
+custom:
+  area: Exchange
