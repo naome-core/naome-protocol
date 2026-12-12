@@ -187,16 +187,8 @@ impl Archive {
         // A mixed notice has two independent routes. Limits on a calibration use
         // do not narrow an explicit challenge, and a target cannot widen the calibration.
         let mut affected = BTreeSet::new();
-        let linked_uses = |frontier: &mut BTreeSet<Id>| {
-            identities.affected_uses(
-                &evidence,
-                notice,
-                &n,
-                docs.keys().copied(),
-                budget,
-                frontier,
-            )
-        };
+        let linked_uses =
+            || identities.affected_uses(&evidence, notice, &n, docs.keys().copied(), budget);
         if has_calibration {
             match (n.one("calibration"), correction_notice.calibration_limits()) {
                 (Ok(source), Ok(limits)) => {
@@ -205,7 +197,7 @@ impl Archive {
                         correction_notice,
                         &[source].into(),
                         Some(&limits),
-                        linked_uses(&mut frontier)?,
+                        linked_uses()?.collect_into(&mut frontier),
                         |_| Ok(BTreeSet::new()),
                     )?;
                 }
@@ -219,7 +211,7 @@ impl Archive {
             let mut linked_targets = if has_calibration {
                 BTreeSet::new()
             } else {
-                linked_uses(&mut frontier)?
+                linked_uses()?.collect_into(&mut frontier)
             };
             linked_targets.extend(attestation_uses(
                 docs,

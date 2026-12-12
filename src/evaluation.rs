@@ -641,16 +641,18 @@ impl<'db> EvaluationContext<'_, 'db> {
         c: &Document,
         a: &Document,
         proof: &mut ArgumentEvidence,
-        out: &mut Receipt,
-        withdrawals: &mut WithdrawalChecks,
+        assessment: &mut Assessment,
         pending_cases: &BTreeSet<Id>,
     ) -> Result<Vec<Standing>> {
+        let out = &mut assessment.receipt;
+        let withdrawals = &mut assessment.withdrawals;
         let id = proof.argument;
         let method: String = a.field("method")?;
         let finite_set = self.check_claim_bindings(&method, c, a)?;
         match method.as_str() {
             "simultaneous-bounds" => {
-                let result = self.measurement(c, a, out, withdrawals)?;
+                let result =
+                    self.measurement(c, a, out, withdrawals, &mut assessment.coverage_reasons)?;
                 for edge in &a.inputs {
                     if edge.role != "claim" {
                         proof.cite(id, edge.target);
@@ -797,6 +799,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                     original,
                     &lineage.visited,
                     out,
+                    &mut assessment.coverage_reasons,
                 )? {
                     return Ok(vec![]);
                 }
@@ -851,6 +854,7 @@ impl<'db> EvaluationContext<'_, 'db> {
         receipt: Id,
         lineage: &BTreeSet<Id>,
         out: &mut Receipt,
+        coverage: &mut AssessmentCoverage,
     ) -> Result<bool> {
         let mut applied = BTreeSet::new();
         if let Some(transcript) = transcript {
@@ -883,15 +887,19 @@ impl<'db> EvaluationContext<'_, 'db> {
             if DependencyCorrection::is_correction(notice) {
                 continue;
             }
-            let mut frontier = BTreeSet::new();
             let uses = self.calibration_identities.affected_uses(
                 &evidence,
                 id,
                 notice,
                 arguments.iter().copied(),
                 self.horizon.member_count(),
-                &mut frontier,
             )?;
+            if !uses.unknown.is_empty() {
+                coverage.unresolved_notice.insert(id);
+            }
+            coverage.include_premises(&uses.evidence);
+            let mut frontier = BTreeSet::new();
+            let uses = uses.collect_into(&mut frontier);
             let previously_applied = applied.contains(&id);
             let applies = !uses.is_empty();
             if applies {
@@ -936,7 +944,7 @@ pub fn assess_with_coverage(
 pub struct AssessmentCoverage {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub step_budget: BTreeSet<Id>,
-    /// Argument dependencies beyond the fixed traversal depth.
+    /// Evidence dependencies beyond the fixed traversal depth.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub depth_limit: BTreeSet<Id>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -944,10 +952,10 @@ pub struct AssessmentCoverage {
     /// Absent, restricted or opaque records still needed for notice discovery.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub unavailable_record: BTreeSet<Id>,
-    /// Query inputs or argument premises unavailable at the requested horizon.
+    /// Query inputs or evidence dependencies unavailable at the requested horizon.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub unavailable_input: BTreeSet<Id>,
-    /// Explicitly requested notices whose applicability remains undetermined.
+    /// Requested or linked notices whose applicability remains undetermined.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub unresolved_notice: BTreeSet<Id>,
 }
@@ -1059,8 +1067,6 @@ fn assess_in(
         assessment.receipt.dependencies.extend([q.target, q.policy]);
         let coverage = notice_coverage::CoverageAuthority::from_policy(&policy)?;
         inventory.search(horizon, q, &mut assessment, coverage.as_ref(), cache)?;
-        let out = &mut assessment.receipt;
-        let withdrawals = &mut assessment.withdrawals;
         for &id in &q.previous_receipts {
             let prior = assessment
                 .coverage_reasons
@@ -1089,7 +1095,7 @@ fn assess_in(
             argument_budget: q.budget,
         };
         for entry in &view.input_corrections {
-            out.check(
+            assessment.receipt.check(
                 "input correction authority",
                 Status::Pass,
                 "verified signature for the exact source version and correction scope",
@@ -1098,8 +1104,9 @@ fn assess_in(
         }
         let mut correction_exclusions: BTreeMap<Id, usize> = BTreeMap::new();
         for &arg in q.arguments.iter() {
+            let out = &mut assessment.receipt;
             let earlier_tasks = std::mem::take(&mut out.open_tasks);
-            let walk = horizon.explain_argument(arg, None, q.budget);
+            let walk = horizon.evidence_walk(&[arg], None, q.budget);
             let evidence = &walk.closure;
             // Preserve the archival provenance used to replay historical receipts.
             out.dependencies.extend(&evidence.visited);
@@ -1117,7 +1124,7 @@ fn assess_in(
                 })
                 .and_then(|a| a.one("reading").ok());
             let recorded_premises = recorded_reading
-                .map(|reading| horizon.explain_argument(arg, Some(reading), q.budget));
+                .map(|reading| horizon.evidence_walk(&[arg], Some(reading), q.budget));
             let premise_walk = recorded_premises.as_ref().unwrap_or(&walk);
             let premises = &premise_walk.closure;
             out.frontier.extend(premises.frontier.keys());
@@ -1133,6 +1140,7 @@ fn assess_in(
                 continue;
             }
             let result = (|| -> Result<Vec<Standing>> {
+                let out = &mut assessment.receipt;
                 let a = argument?;
                 ensure!(
                     a.subject == c.subject && a.scope == c.scope && a.one("claim")? == q.target,
@@ -1173,6 +1181,9 @@ fn assess_in(
                             continue;
                         }
                         if entry.blocks_use(impact, arg, evidence, out) {
+                            if impact == CorrectionImpact::Open {
+                                assessment.coverage_reasons.include_premises(&walk);
+                            }
                             pending = true;
                         } else {
                             *correction_exclusions.entry(entry.id).or_default() += 1;
@@ -1184,16 +1195,23 @@ fn assess_in(
                     MeasurementUse::for_argument(a, |id| view.inventory.documents.get(&id))
                         .unwrap_or_default();
                 ensure!(
-                    !view.challenged(&c.scope, &premises.visited, measurement, out, withdrawals)?,
+                    !view.challenged(
+                        &c.scope,
+                        &premises.visited,
+                        measurement,
+                        out,
+                        &mut assessment.withdrawals
+                    )?,
                     "argument under an admitted notice"
                 );
-                let results = view.warrant(&c, a, &mut proof, out, withdrawals, &pending_cases)?;
+                let results = view.warrant(&c, a, &mut proof, &mut assessment, &pending_cases)?;
                 proof.require_source()?;
                 Ok(results)
             })();
             if result.is_ok() {
                 assessment.checked_arguments.insert(arg);
             }
+            let out = &mut assessment.receipt;
             match result {
                 Ok(results) if !score => {
                     proof.record_alternatives(&results);
@@ -1211,6 +1229,8 @@ fn assess_in(
             out.finish_argument_tasks(arg, earlier_tasks);
             proof.finish(out);
         }
+        let out = &mut assessment.receipt;
+        let withdrawals = &mut assessment.withdrawals;
         if !q.arguments.is_empty() {
             for entry in &view.input_corrections {
                 if correction_exclusions.get(&entry.id) == Some(&q.arguments.len())
@@ -1231,6 +1251,7 @@ fn assess_in(
             }
             None => true,
         };
+        let mut requirements_met = true;
         for &notice in &q.required_notices {
             let endpoints = BTreeSet::from([notice]);
             let applies = out.applicable_notices.contains(&notice);
@@ -1241,12 +1262,10 @@ fn assess_in(
                 && !withdrawals.reaches_calibration_report(notice);
             if !(applies || excluded || input_excluded) {
                 assessment.coverage_reasons.unresolved_notice.insert(notice);
+                requirements_met = false;
             }
         }
-        ensure!(
-            assessment.coverage_reasons.unresolved_notice.is_empty(),
-            "required notice applicability unknown"
-        );
+        ensure!(requirements_met, "required notice applicability unknown");
         if !freshness_complete {
             return Ok(());
         }

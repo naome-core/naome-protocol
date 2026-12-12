@@ -274,14 +274,14 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn explain_argument(
+    pub(crate) fn evidence_walk(
         &self,
-        argument: Id,
+        roots: &[Id],
         recorded_reading: Option<Id>,
         budget: usize,
     ) -> super::DependencyWalk {
         self.archive.dependency_walk(
-            &[argument],
+            roots,
             budget,
             48,
             |id, _| Some(id) == recorded_reading,

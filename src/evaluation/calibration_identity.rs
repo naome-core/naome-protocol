@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, PublicKey},
+    store::DependencyWalk,
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -58,6 +59,21 @@ pub(crate) struct AdmittedIdentity {
     pub recipient_scope: String,
     pub mode: String,
     pub inputs: BTreeSet<Id>,
+}
+
+#[derive(Default)]
+pub(super) struct LinkedUses {
+    affected: BTreeSet<Id>,
+    pub(super) unknown: BTreeSet<Id>,
+    pub(super) evidence: DependencyWalk,
+}
+
+impl LinkedUses {
+    pub(super) fn collect_into(self, frontier: &mut BTreeSet<Id>) -> BTreeSet<Id> {
+        frontier.extend(self.evidence.closure.frontier.into_keys());
+        frontier.extend(self.unknown);
+        self.affected
+    }
 }
 
 impl CalibrationIdentities {
@@ -159,33 +175,31 @@ impl CalibrationIdentities {
             })
     }
 
-    pub(crate) fn affected_uses(
+    pub(super) fn affected_uses(
         &self,
         evidence: &EvidenceView<'_, '_>,
         notice_id: Id,
         notice: &Document,
         candidates: impl IntoIterator<Item = Id>,
         budget: usize,
-        frontier: &mut BTreeSet<Id>,
-    ) -> Result<BTreeSet<Id>> {
-        let mut foreign_uses = BTreeSet::new();
+    ) -> Result<LinkedUses> {
+        let mut uses = LinkedUses::default();
         let Some(linked) = LinkedCalibrationNotice::parse(notice) else {
-            return Ok(foreign_uses);
+            return Ok(uses);
         };
         let Some(signature) =
             self.correction_signature(evidence, notice_id, &notice.scope, linked.signature_role())
         else {
-            return Ok(foreign_uses);
+            return Ok(uses);
         };
         let recipients: BTreeMap<_, _> = self
             .recipients_for(linked.source)
             .filter(|(_, proof)| proof.source_scope == notice.scope)
             .collect();
         if recipients.is_empty() {
-            return Ok(foreign_uses);
+            return Ok(uses);
         }
         let docs = &evidence.inventory.documents;
-        let mut unknown_uses = BTreeSet::new();
         let mut measurements = Vec::new();
         for id in candidates {
             let Some(document) = docs.get(&id) else {
@@ -216,37 +230,35 @@ impl CalibrationIdentities {
                 continue;
             };
             if !measurement.complete() {
-                unknown_uses.insert(id);
+                uses.unknown.insert(id);
             } else if !measurement.matches_mode(&proof.mode) {
                 continue;
             } else {
                 match linked.applicability(measurement) {
                     WithdrawalApplicability::Applies => {
-                        foreign_uses.insert(id);
+                        uses.affected.insert(id);
                     }
                     WithdrawalApplicability::Unknown(_) => {
-                        unknown_uses.insert(id);
+                        uses.unknown.insert(id);
                     }
                     WithdrawalApplicability::Excluded => continue,
                 }
             }
             measurements.push(measurement);
         }
-        if foreign_uses.is_empty() && unknown_uses.is_empty() {
-            return Ok(foreign_uses);
+        if uses.affected.is_empty() && uses.unknown.is_empty() {
+            return Ok(uses);
         }
         linked.verify_evidence(measurements, |id| {
             docs.get(&id).context("notice evidence unavailable")
         })?;
-        let dependencies = evidence
+        uses.evidence = evidence
             .horizon
-            .explain(&[notice_id, signature], "read", budget, 48);
-        if !dependencies.frontier.is_empty() {
-            foreign_uses.clear();
+            .evidence_walk(&[notice_id, signature], None, budget);
+        if !uses.evidence.closure.frontier.is_empty() {
+            uses.affected.clear();
         }
-        frontier.extend(dependencies.frontier.keys());
-        frontier.extend(unknown_uses);
-        Ok(foreign_uses)
+        Ok(uses)
     }
 
     pub(super) fn correction_keys(&self, scope: &str) -> Option<&BTreeSet<PublicKey>> {

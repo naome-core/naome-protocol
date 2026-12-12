@@ -162,9 +162,23 @@ impl ExpectedNotice {
 }
 
 fn witness_check(check: &Check) -> bool {
+    // Applicability can contradict an otherwise valid authority check. Reserve
+    // the protocol's notice and review checks, leaving other tests to the caller.
     matches!(
         check.test.as_str(),
-        "notice authority" | "scoped notice" | "warrant profile" | "review signature"
+        "notice authority"
+            | "notice applicability"
+            | "scoped notice"
+            | "withdrawal applicability"
+            | "input correction authority"
+            | "input correction applicability"
+            | "calibration correction"
+            | "delegated calibration applicability"
+            | "notice freshness"
+            | "notice freshness witness"
+            | "required freshness notice applicability"
+            | "warrant profile"
+            | "review signature"
     ) || check.test.starts_with("warrant criterion ")
 }
 

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
-    evaluation::{Query, Standing, Status, assess, deposit_receipt},
+    evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
     fixture::{self, Investigation, put},
     learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, PUBLIC, link},
@@ -61,6 +61,50 @@ fn raw_argument(archive: &Archive, claim: Id, reading: Id, edition: u8) -> Resul
         json!({"method":"recorded-difference","edition":edition}),
         vec![link("claim", claim), link("reading", reading)],
     )
+}
+
+#[test]
+fn coverage_reports_missing_sources_of_a_calibration_correction() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = &case.queries[2];
+    let source = archive.blob(b"reference comparison", Id::blob(PUBLIC))?.id;
+    let report = put(
+        &archive,
+        Kind::Occurrence,
+        "lab",
+        SCOPE,
+        json!({"unit":"um","bias":80}),
+        vec![link("source-input", source)],
+    )?;
+    let notice = put(
+        &archive,
+        Kind::Notice,
+        "lab",
+        SCOPE,
+        json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1],"reason":"bias"}),
+        vec![
+            link("calibration", case.calibration),
+            link("evidence", report),
+        ],
+    )?;
+    fixture::sign(&archive, notice, SCOPE, "calibration", 1)?;
+    let view = archive.snapshot("corrected", [case.published].into())?;
+    let mut partial = archive.export(&view, "read")?;
+    partial.packets.retain(|p| p.id != source);
+    partial.omitted.insert(source);
+    let mut peer = Archive::memory()?;
+    peer.import_trusted_bundle(&partial)?;
+    let (receipt, gaps) = assess_with_coverage(&peer, &view, query)?;
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert_eq!(receipt.frontier, [source].into());
+    assert_eq!(gaps.unavailable_input, receipt.frontier);
+    assert!(gaps.unavailable_record.is_empty());
+    peer.import_trusted_bundle(&archive.export(&view, "read")?)?;
+    let (receipt, gaps) = assess_with_coverage(&peer, &view, query)?;
+    assert_eq!(receipt.result, Some(Standing::Refuted));
+    assert_eq!(gaps, Default::default());
+    Ok(())
 }
 
 #[test]

@@ -52,6 +52,25 @@ fn grader_requires_the_exact_notice_and_review_evidence_even_when_verdicts_match
             .status = Status::Fail;
     })?;
     reject(rivals, |r| {
+        r.checks.push(naome_protocol::evaluation::Check {
+            test: "notice applicability".into(),
+            inputs: vec![*r.applicable_notices.first().unwrap()],
+            status: Status::NotApplicable,
+            basis: "outside the measurement interval".into(),
+        });
+        r.argument_evidence[0].checks.end += 1;
+    })?;
+    reject(revised, |r| {
+        let notice = r.checks.iter().find(|c| c.test == "scoped notice").unwrap();
+        r.checks.push(naome_protocol::evaluation::Check {
+            test: "withdrawal applicability".into(),
+            inputs: notice.inputs.clone(),
+            status: Status::NotApplicable,
+            basis: "outside the withdrawn scope".into(),
+        });
+        r.argument_evidence.last_mut().unwrap().checks.end += 1;
+    })?;
+    reject(rivals, |r| {
         let mut checks = r.checks.iter_mut().filter(|c| c.test == "notice authority");
         let first = checks.next().unwrap();
         let second = checks.next().unwrap();
@@ -138,6 +157,12 @@ fn grader_requires_the_exact_notice_and_review_evidence_even_when_verdicts_match
     let mut translated: Submissions = serde_json::from_value(original)?;
     let r = &mut translated.get_mut(reading).unwrap().receipt;
     r.argument_evidence[0].reviews[0].sources.reverse();
+    r.checks.push(naome_protocol::evaluation::Check {
+        test: "additional transcription check".into(),
+        inputs: vec![r.argument_evidence[0].reviews[0].review],
+        status: Status::Pass,
+        basis: "edited reading".into(),
+    });
     for check in &mut r.checks {
         check.basis = "independently described".into();
     }

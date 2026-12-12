@@ -657,7 +657,13 @@ impl EvaluationContext<'_, '_> {
                 .checked_sub(1)
                 .context("scientific verification budget exhausted")?;
             let alternatives = self
-                .measurement(claim, argument, &mut out, &mut Default::default())
+                .measurement(
+                    claim,
+                    argument,
+                    &mut out,
+                    &mut Default::default(),
+                    &mut Default::default(),
+                )
                 .context("reassess the recorded measurement under the recipient policy")?;
             let warrant = CaseWarrant::from_alternatives(&alternatives);
             return Ok(Some(CheckedWarrant {
