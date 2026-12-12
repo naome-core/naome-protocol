@@ -1,0 +1,5 @@
+kind: upgrade
+body: New inventory and custody pages can store repeated identifiers once per page. Their commitments, exchange bytes and historical snapshots stay unchanged. Older readers cannot decode the compact local representation.
+custom:
+  area: Archive storage
+  action: Update every process that opens the same SQLite archive before writing new pages. Use verified paged exchange to share snapshots with older readers.
