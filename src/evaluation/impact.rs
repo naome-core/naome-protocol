@@ -299,7 +299,7 @@ fn attestation_uses(
         if argument.kind != Kind::Argument || !notice.in_scope(&argument.scope) {
             continue;
         }
-        let (operand, role) = match argument.fields.get("method").and_then(Value::as_str) {
+        let (operand, role) = match argument.argument_method() {
             Some("typed-outcome") => ("outcome", Some("outcome")),
             Some("delegated") => ("receipt", Some("assessor")),
             Some("certified-hull") => ("projection", Some("projection")),

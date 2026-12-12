@@ -40,20 +40,14 @@ impl<'a> MeasurementUse<'a> {
     ) -> Self {
         let mut coordinates = Self::from_reading(document);
         // The simultaneous-bounds warrant takes its mode from the certificate.
-        if document.kind == Kind::Argument
-            && document
-                .fields
-                .get("method")
-                .and_then(serde_json::Value::as_str)
-                == Some("simultaneous-bounds")
-        {
+        if document.argument_method() == Some("simultaneous-bounds") {
             coordinates.mode = calibration.and_then(|doc| doc.fields.get("mode")?.as_str());
         }
         coordinates
     }
 
     pub(crate) fn coordinate_input(argument: &Document) -> Option<Id> {
-        match argument.fields.get("method")?.as_str()? {
+        match argument.argument_method()? {
             "recorded-difference" => argument.one("reading").ok(),
             "simultaneous-bounds" => argument.roles("reading").next(),
             "certified-hull" => argument.one("projection").ok(),
@@ -70,7 +64,7 @@ impl<'a> MeasurementUse<'a> {
         let input = Self::coordinate_input(argument).and_then(lookup)?;
         // Forwarding binds the same claim. A restriction on the original
         // reading alone does not establish the scope of a new use.
-        match (argument.fields.get("method")?.as_str()?, input.kind) {
+        match (argument.argument_method()?, input.kind) {
             ("delegated", Kind::Claim) => Some(Self::from_claim(input)),
             ("certified-hull", Kind::Projection)
             | ("recorded-difference" | "simultaneous-bounds" | "typed-outcome", Kind::Occurrence) => {

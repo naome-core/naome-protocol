@@ -236,6 +236,25 @@ impl ExpectedArgument {
 
 impl ExpectedEvidence {
     pub(super) fn witness_failure(&self, receipt: &Receipt) -> Option<String> {
+        let reported = receipt
+            .notice_search
+            .as_ref()
+            .and_then(|s| s.classified_records.as_ref());
+        if reported.map_or(0, BTreeMap::len) != self.notice_classifications.len()
+            || self
+                .notice_classifications
+                .iter()
+                .any(|(target, signatures)| {
+                    !reported
+                        .and_then(|m| m.get(target))
+                        .is_some_and(|signature| {
+                            signatures.contains(signature)
+                                && receipt.dependencies.contains(signature)
+                        })
+                })
+        {
+            return Some("missing or unverified notice classification".into());
+        }
         let applied = self
             .arguments
             .iter()
@@ -252,14 +271,6 @@ impl ExpectedEvidence {
             .iter()
             .map(|check| witness_check(check).then_some(check))
             .collect();
-        if remaining
-            .iter()
-            .flatten()
-            .flat_map(|c| &c.inputs)
-            .any(|id| !receipt.dependencies.contains(id))
-        {
-            return Some("missing notice or review dependency".into());
-        }
         for expected in &self.arguments {
             let Some(arg) = receipt
                 .argument_evidence

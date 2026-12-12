@@ -1,5 +1,5 @@
 kind: upgrade
-body: Grading checks visible and applied notices, their authority and laboratory reports, and the signed reviews behind each argument. The new evidence key changes the suite ID.
+body: Grading checks each required observation and its dependencies across branches, signed notice classifications, notice authority, laboratory reports and signed reviews. The new evidence key changes the suite ID.
 custom:
   area: Conformance
   action: Regenerate the trial or obtain the updated evidence key from the adjudicator. Independently pin the new suite ID before grading.

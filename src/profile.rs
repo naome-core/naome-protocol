@@ -303,6 +303,24 @@ impl Document {
         ensure!(r.next().is_none(), "ambiguous {role}");
         Ok(id)
     }
+    pub(crate) fn argument_method(&self) -> Option<&str> {
+        if self.kind != Kind::Argument {
+            return None;
+        }
+        self.fields.get("method")?.as_str()
+    }
+
+    pub(crate) fn require_argument_method(&self) -> Result<&str> {
+        // These diagnostics are also frozen in unresolved assessment transcripts.
+        self.argument_method().with_context(|| {
+            if self.fields.contains_key("method") {
+                "invalid method"
+            } else {
+                "missing method"
+            }
+        })
+    }
+
     pub fn field<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
         serde_json::from_value(
             self.fields

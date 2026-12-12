@@ -281,7 +281,7 @@ impl ForwardedCorrections {
         view: &super::EvaluationContext<'_, '_>,
         argument: &Document,
     ) -> Option<Self> {
-        if argument.fields.get("method")?.as_str()? != "delegated" {
+        if argument.argument_method()? != "delegated" {
             return None;
         }
         let receipt = argument.one("receipt").ok()?;

@@ -864,6 +864,7 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
 enum OutcomeStorage {
     Raw,
     JsonChunks {
+        media: &'static str,
         raw_suffix: &'static [u8],
         chunk_prefix: &'static [u8],
         chunks_at_cutoff: bool,
@@ -899,6 +900,7 @@ fn check_outcome_cutoff(
     let (exposed, recorded_payload) = match storage {
         OutcomeStorage::Raw => (raw_id, raw_id),
         OutcomeStorage::JsonChunks {
+            media,
             chunk_prefix,
             chunks_at_cutoff,
             ..
@@ -911,12 +913,8 @@ fn check_outcome_cutoff(
                 );
             }
             let bytes = [chunk_prefix, raw.as_slice()].concat();
-            let captured = archive.capture(
-                bytes.as_slice(),
-                "application/json",
-                raw.len() / 2,
-                Id::blob(PUBLIC),
-            )?;
+            let captured =
+                archive.capture(bytes.as_slice(), media, raw.len() / 2, Id::blob(PUBLIC))?;
             if chunks_at_cutoff {
                 (captured, raw_id)
             } else {
@@ -1030,6 +1028,7 @@ fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Res
     for storage in [
         OutcomeStorage::Raw,
         OutcomeStorage::JsonChunks {
+            media: "application/json",
             raw_suffix: b"",
             chunk_prefix: b"\n",
             chunks_at_cutoff: false,
@@ -1047,11 +1046,33 @@ fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Res
                 true,
                 true,
                 OutcomeStorage::JsonChunks {
+                    media: "application/json",
                     raw_suffix,
                     chunk_prefix,
                     chunks_at_cutoff,
                 },
             )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn forecast_json_exposure_uses_the_declared_media_type_in_both_directions() -> Result<()> {
+    for media in [
+        "Application/JSON",
+        "application/json; charset=utf-8",
+        "application/example+json",
+    ] {
+        for chunks_at_cutoff in [true, false] {
+            let storage = OutcomeStorage::JsonChunks {
+                media,
+                raw_suffix: b"\n",
+                chunk_prefix: b"",
+                chunks_at_cutoff,
+            };
+            check_outcome_cutoff(false, false, storage)?;
+            check_outcome_cutoff(true, true, storage)?;
         }
     }
     Ok(())

@@ -80,6 +80,22 @@ Multiple causes can coexist. Check the horizon, frontier and open tasks
 even when the groups are empty. These diagnostics describe the current
 evaluation or replay and stay outside the canonical receipt.
 
+For each argument in a native conformance submission, match one check per
+required entry in the adjudicated key. Match its test, status and all listed
+input IDs within that argument's check range. Preserve multiplicity across
+branches. For example, two calibration alternatives can require two passing
+arithmetic replays on the same readings and opposite scores on the same plan.
+Reject extra or contradictory instances of an adjudicated check, including
+an instance outside its argument. Other tests may supplement the evidence.
+Dependencies include each argument, all check inputs and each citation's
+record and source.
+
+The key's notice_classifications maps each unavailable record requiring a
+notice-search exclusion to the signatures admitted by the policy for that
+record in the packet. Match exactly those records in classified_records,
+using one admitted signature per record and including it in dependencies.
+With an empty map, report no classifications.
+
 In the native conformance key, visible_notices lists all visible notice IDs.
 The union of the arguments' applicable_notices entries gives exactly the
 receipt's applied notice IDs. Each entry binds a notice, a report (null for

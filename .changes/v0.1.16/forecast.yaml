@@ -1,0 +1,4 @@
+kind: change
+body: Prospective training detects earlier JSON outcomes across raw and chunked representations even when the descriptor uses mixed case, media parameters or a structured +json suffix.
+custom:
+  area: Training

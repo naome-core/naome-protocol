@@ -2574,7 +2574,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
     .try_into()?;
     let key: SuiteKey = serde_json::from_value(json!({
         (name): {
-            "verdict":"unresolved","head":head.id()?,"visible_notices":[],
+            "verdict":"unresolved","head":head.id()?,"visible_notices":[],"notice_classifications":{},
             "checks":[{"argument":arg,"test":"date","status":"pass","inputs":[date,signature],"branches":[]}],
             "tasks":[
                 {"code":"check","argument":arg,"criterion":"argument warrant"},

@@ -6,7 +6,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
@@ -65,7 +64,7 @@ pub(super) fn declared_arguments(
                 && argument.field::<String>("origin")? == origin,
             "requested origin differs from the argument's declared origin"
         );
-        if argument.fields.get("method").and_then(Value::as_str) != Some("delegated") {
+        if argument.argument_method() != Some("delegated") {
             continue;
         }
         let original = argument.one("receipt")?;

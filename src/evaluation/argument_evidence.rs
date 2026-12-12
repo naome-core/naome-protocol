@@ -68,6 +68,13 @@ const METHODS: &[(&str, WarrantBasis, &[&str])] = &[
     ),
 ];
 
+fn registered_method(name: &str) -> Option<(WarrantBasis, &'static [&'static str])> {
+    METHODS
+        .iter()
+        .find(|(method, _, _)| *method == name)
+        .map(|&(_, basis, roles)| (basis, roles))
+}
+
 pub(super) fn check_claim_operands(
     method: &str,
     claim: &Document,
@@ -80,7 +87,7 @@ pub(super) fn check_claim_operands(
             .map(|edge| (edge.target, edge.qualifier.as_str()))
             .collect()
     }
-    if let Some(&(_, _, roles)) = METHODS.iter().find(|(name, _, _)| *name == method) {
+    if let Some((_, roles)) = registered_method(method) {
         for &role in roles {
             if claim.roles(role).next().is_some() {
                 ensure!(
@@ -174,11 +181,8 @@ impl ArgumentEvidence {
         required: bool,
         receipt: &Receipt,
     ) -> Self {
-        let method = document.and_then(|d| d.fields.get("method")?.as_str());
-        let basis = METHODS
-            .iter()
-            .find(|(name, _, _)| Some(*name) == method)
-            .map(|&(_, basis, _)| basis);
+        let method = document.and_then(Document::argument_method);
+        let basis = method.and_then(registered_method).map(|(basis, _)| basis);
         Self {
             argument,
             method: method.map(str::to_owned),
@@ -723,7 +727,7 @@ impl EvaluationContext<'_, '_> {
                                 && arg.scope == claim.scope,
                             "recorded argument targets another claim; reassess"
                         );
-                        let method: String = arg.field("method")?;
+                        let method = arg.require_argument_method()?;
                         let verdict = if method == "delegated" {
                             let (id, nested) = self.delegated_assessment(claim, arg)?;
                             let warrant = match nested_warrants.entry(id) {
@@ -748,9 +752,9 @@ impl EvaluationContext<'_, '_> {
                             };
                             Some(Rc::clone(warrant))
                         } else {
-                            let finite_set = self.check_claim_bindings(&method, claim, arg)?;
+                            let finite_set = self.check_claim_bindings(method, claim, arg)?;
                             self.verify_computed_rule(
-                                &method,
+                                method,
                                 claim,
                                 arg,
                                 finite_set,

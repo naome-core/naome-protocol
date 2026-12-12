@@ -202,10 +202,7 @@ impl EvaluationContext<'_, '_> {
                         .or_default()
                         .push(MeasurementUse::from_claim(claim));
                 }
-                Kind::Argument
-                    if doc.fields.get("method").and_then(|v| v.as_str())
-                        == Some("simultaneous-bounds") =>
-                {
+                Kind::Argument if doc.argument_method() == Some("simultaneous-bounds") => {
                     let cal_id = doc.one("calibration")?;
                     let calibration = self.doc(cal_id, Kind::Calibration)?;
                     let MeasurementCoordinates { mode, event } = MeasurementCoordinates::parse(
@@ -217,9 +214,7 @@ impl EvaluationContext<'_, '_> {
                         .push(MeasurementUse::measured(mode, event));
                 }
                 // A recorded difference uses the positions on the gauge record directly.
-                Kind::Argument
-                    if doc.fields.get("method").and_then(|v| v.as_str())
-                        == Some("recorded-difference") => {}
+                Kind::Argument if doc.argument_method() == Some("recorded-difference") => {}
                 Kind::Notice | Kind::Policy | Kind::Attestation => {}
                 _ => pending.extend(
                     doc.inputs

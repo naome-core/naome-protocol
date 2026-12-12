@@ -10,7 +10,6 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Keys = BTreeMap<String, BTreeSet<PublicKey>>;
@@ -215,10 +214,7 @@ impl CalibrationIdentities {
                 continue;
             }
             let measurement = match document.kind {
-                Kind::Argument
-                    if document.fields.get("method").and_then(Value::as_str)
-                        == Some("simultaneous-bounds") =>
-                {
+                Kind::Argument if document.argument_method() == Some("simultaneous-bounds") => {
                     MeasurementUse::for_argument(document, |reading| docs.get(&reading))
                 }
                 Kind::Occurrence if document.fields.contains_key("gauge") => {

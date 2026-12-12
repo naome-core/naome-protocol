@@ -364,7 +364,7 @@ fn feature_coordinate_input<'a>(
     };
     let id = MeasurementUse::coordinate_input(argument)?;
     let input = read(id)?;
-    if argument.fields.get("method").and_then(Value::as_str) == Some("simultaneous-bounds") {
+    if argument.argument_method() == Some("simultaneous-bounds") {
         // Simultaneous readings must describe the same use. A disagreement
         // cannot establish that the feature is outside the withdrawal.
         let measurement = MeasurementUse::from_reading(input);

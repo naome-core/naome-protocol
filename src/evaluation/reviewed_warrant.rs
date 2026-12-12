@@ -100,7 +100,7 @@ impl ReviewDependencies {
         doc: &Document,
         documents: &BTreeMap<Id, Document>,
     ) -> Option<Self> {
-        if doc.fields.get("method")?.as_str()? != METHOD {
+        if doc.argument_method()? != METHOD {
             return None;
         }
         let profile = doc.one("warrant-profile").ok()?;

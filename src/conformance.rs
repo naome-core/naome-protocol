@@ -3,8 +3,8 @@ use witnesses::{ExpectedNotice, ExpectedReview};
 
 use crate::{
     evaluation::{
-        OpenTaskKey, Query, ReadInventory, Receipt, SourceUse, Standing, Status, WarrantBasis,
-        assess_with_inventory, validate_query,
+        Check, OpenTaskKey, Query, ReadInventory, Receipt, SourceUse, Standing, Status,
+        WarrantBasis, assess_with_inventory, validate_query,
     },
     store::{Archive, Bundle, Snapshot},
     wire::Id,
@@ -126,6 +126,11 @@ pub(crate) fn add_adjudicated_packet<'a>(
                 verdict: case.verdict.to_owned(),
                 head,
                 visible_notices: inventory.notices.clone(),
+                notice_classifications: inventory.adjudicated_classifications(
+                    archive,
+                    view,
+                    case.query.policy,
+                )?,
                 checks: case.checks,
                 tasks: case.tasks.into_iter().collect(),
                 arguments,
@@ -167,19 +172,8 @@ impl RequiredCheck {
         self
     }
 
-    fn present(&self, receipt: &Receipt) -> bool {
-        receipt
-            .argument_evidence
-            .iter()
-            .find(|entry| entry.argument == self.argument)
-            .and_then(|entry| receipt.checks.get(entry.checks.clone()))
-            .is_some_and(|checks| {
-                checks.iter().any(|check| {
-                    check.test == self.test
-                        && check.status == self.status
-                        && self.inputs.iter().all(|id| check.inputs.contains(id))
-                })
-            })
+    fn concerns(&self, check: &Check) -> bool {
+        check.test == self.test && self.inputs.iter().all(|id| check.inputs.contains(id))
     }
 }
 
@@ -247,6 +241,7 @@ pub struct ExpectedEvidence {
     verdict: String,
     pub(crate) head: Id,
     visible_notices: BTreeSet<Id>,
+    notice_classifications: BTreeMap<Id, BTreeSet<Id>>,
     pub(crate) checks: Vec<RequiredCheck>,
     tasks: BTreeSet<OpenTaskKey>,
     arguments: Vec<ExpectedArgument>,
@@ -294,21 +289,58 @@ impl ExpectedEvidence {
             } else if let Err(error) = receipt.validate_argument_ranges() {
                 Some(error.to_string())
             } else {
-                self.checks
-                    .iter()
-                    .find(|check| !check.present(receipt))
-                    .map(|check| {
-                        format!(
-                            "missing {:?} check '{}' for argument {}",
-                            check.status, check.test, check.argument
-                        )
-                    })
+                self.check_failure(receipt)
                     .or_else(|| self.branch_failure(receipt))
                     .or_else(|| self.obligation_failure(receipt))
                     .or_else(|| self.argument_failure(receipt))
                     .or_else(|| self.witness_failure(receipt))
             },
         )
+    }
+
+    fn check_failure(&self, receipt: &Receipt) -> Option<String> {
+        if receipt
+            .checks
+            .iter()
+            .flat_map(|c| &c.inputs)
+            .any(|id| !receipt.dependencies.contains(id))
+            || receipt
+                .argument_evidence
+                .iter()
+                .any(|arg| !receipt.dependencies.contains(&arg.argument))
+        {
+            return Some("missing check or argument dependency".into());
+        }
+
+        // Match a multiset. Rival branches can legitimately have the same test and
+        // inputs, even with opposite scores. A single pass cannot stand for both.
+        let mut remaining: Vec<_> = self.checks.iter().collect();
+        for (index, check) in receipt.checks.iter().enumerate() {
+            if !self.checks.iter().any(|required| required.concerns(check)) {
+                continue;
+            }
+            let owner = receipt
+                .argument_evidence
+                .iter()
+                .find(|arg| arg.checks.contains(&index));
+            let Some(matched) = remaining.iter().position(|required| {
+                owner.is_some_and(|arg| arg.argument == required.argument)
+                    && required.status == check.status
+                    && required.concerns(check)
+            }) else {
+                return Some(format!(
+                    "unexpected or contradictory '{}' check",
+                    check.test
+                ));
+            };
+            remaining.swap_remove(matched);
+        }
+        remaining.first().map(|check| {
+            format!(
+                "missing {:?} check '{}' for argument {}",
+                check.status, check.test, check.argument
+            )
+        })
     }
 
     fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
@@ -349,6 +381,10 @@ impl ExpectedEvidence {
             };
             if arg.source_required != expected.source_required
                 || !sources_match
+                || arg.sources.iter().any(|s| {
+                    !receipt.dependencies.contains(&s.record)
+                        || !receipt.dependencies.contains(&s.source)
+                })
                 || arg.uncited_required_tests != expected.uncited_required_tests
             {
                 return Some(format!(

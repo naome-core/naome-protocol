@@ -548,22 +548,58 @@ pub fn trial(directory: &Path) -> Result<Value> {
                     "stability",
                 ]
             };
-            let check = if name == "restricted" {
-                let projection = vec![inputs.one("projection")?];
-                if outcome == "unresolved" {
-                    RequiredCheck::new(argument, "physical warrant", Status::Unknown, projection)
+            let mut checks = Vec::new();
+            if name == "restricted" {
+                let (test, status) = if outcome == "unresolved" {
+                    ("physical warrant", Status::Unknown)
                 } else {
-                    RequiredCheck::new(argument, "certified hull score", Status::Fail, projection)
-                }
+                    ("certified hull score", Status::Fail)
+                };
+                checks.push(
+                    RequiredCheck::new(argument, test, status, vec![inputs.one("projection")?])
+                        .with_branches(branches.clone()),
+                );
             } else {
-                RequiredCheck::new(
+                let release = inputs.one("release")?;
+                let plan = inputs.one("plan")?;
+                checks.push(RequiredCheck::new(
                     argument,
-                    "arithmetic replay",
+                    "acquisition policy",
                     Status::Pass,
-                    inputs.roles("reading").collect(),
-                )
-            };
-            let mut checks = vec![check.with_branches(branches.clone())];
+                    vec![release],
+                ));
+                checks.push(RequiredCheck::new(
+                    argument,
+                    "scope and exposure",
+                    Status::Pass,
+                    vec![
+                        inputs.one("calibration")?,
+                        plan,
+                        release,
+                        inputs.one("guarantee")?,
+                        inputs.one("stability")?,
+                    ],
+                ));
+                for branch in &branches {
+                    checks.push(
+                        RequiredCheck::new(
+                            argument,
+                            "arithmetic replay",
+                            Status::Pass,
+                            inputs.roles("reading").collect(),
+                        )
+                        .with_branches(vec![branch.clone()]),
+                    );
+                    if crate::evaluation::check_only(suffix) {
+                        checks.push(RequiredCheck::new(
+                            argument,
+                            suffix,
+                            serde_json::from_value(branch["score"].clone())?,
+                            vec![plan],
+                        ));
+                    }
+                }
+            }
             for &notice in &notices {
                 let report = archive.read(view, notice, "read")?.one("evidence")?;
                 checks.push(RequiredCheck::new(

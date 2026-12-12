@@ -6,7 +6,6 @@ use crate::{
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cell::OnceCell,
@@ -50,7 +49,7 @@ impl CutoffPayloads {
                 && let Ok(digest) = doc.field::<String>("sha256")
             {
                 index.descriptors.entry(digest).or_default().push(id);
-                if doc.subject == "application/json"
+                if doc.declares_json()
                     && doc
                         .field::<u64>("length")
                         .is_ok_and(|n| n <= MAX_BYTES as u64)
@@ -188,7 +187,7 @@ impl CutoffPayloads {
                     "outcome evidence visible at the feature cutoff"
                 )
             );
-            if descriptor.subject == "application/json"
+            if descriptor.declares_json()
                 && let Some(inner) = json_value_id(&bytes)
             {
                 ensure!(
@@ -272,9 +271,7 @@ pub(super) fn witnesses(
         let witness_id = argument.one("release")?;
         let witness = store.read_for_training(historical, witness_id, access)?;
         let inputs = &historical_inventory.documents;
-        let measurements: Vec<_> = if argument.fields.get("method").and_then(Value::as_str)
-            == Some("simultaneous-bounds")
-        {
+        let measurements: Vec<_> = if argument.argument_method() == Some("simultaneous-bounds") {
             argument
                 .roles("reading")
                 .map(|id| {

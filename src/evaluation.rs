@@ -49,7 +49,7 @@ pub(crate) use reviewed_warrant::ReviewDependencies;
 pub use reviewed_warrant::WarrantReview;
 
 pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules";
-fn check_only(predicate: &str) -> bool {
+pub(crate) fn check_only(predicate: &str) -> bool {
     matches!(predicate, "score-above" | "score-within")
 }
 
@@ -60,7 +60,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 const WITHDRAWAL_APPLICABILITY: &str = "withdrawal applicability";
@@ -647,9 +647,9 @@ impl<'db> EvaluationContext<'_, 'db> {
         let out = &mut assessment.receipt;
         let withdrawals = &mut assessment.withdrawals;
         let id = proof.argument;
-        let method: String = a.field("method")?;
-        let finite_set = self.check_claim_bindings(&method, c, a)?;
-        match method.as_str() {
+        let method = a.require_argument_method()?;
+        let finite_set = self.check_claim_bindings(method, c, a)?;
+        match method {
             "simultaneous-bounds" => {
                 let result =
                     self.measurement(c, a, out, withdrawals, &mut assessment.coverage_reasons)?;
@@ -1119,9 +1119,7 @@ fn assess_in(
             let recorded_reading = argument
                 .as_ref()
                 .ok()
-                .filter(|a| {
-                    a.fields.get("method").and_then(Value::as_str) == Some("recorded-difference")
-                })
+                .filter(|a| a.argument_method() == Some("recorded-difference"))
                 .and_then(|a| a.one("reading").ok());
             let recorded_premises = recorded_reading
                 .map(|reading| horizon.evidence_walk(&[arg], Some(reading), q.budget));

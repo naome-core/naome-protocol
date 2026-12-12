@@ -1,5 +1,5 @@
-use super::{EmbeddedMedia, Embedder, EmbeddingInput, MediaInput, media_type};
-use crate::wire::Id;
+use super::{EmbeddedMedia, Embedder, EmbeddingInput, MediaInput};
+use crate::{payload::media_type, wire::Id};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::de::DeserializeOwned;

@@ -1,9 +1,9 @@
 //! Ranked local retrieval over a fixed archive snapshot.
 
+use crate::payload::{json_media_type, media_type};
 use crate::{profile::Kind, wire::Id};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 
 #[cfg(feature = "semantic-search")]
 mod gemma;
@@ -95,24 +95,14 @@ pub struct MediaPart {
     pub vector: Vec<f32>,
 }
 
-pub(crate) fn media_type(value: &str) -> Cow<'_, str> {
-    let value = value.split(';').next().unwrap_or_default().trim();
-    if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        Cow::Owned(value.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(value)
-    }
-}
-
 pub fn text_media(value: &str) -> bool {
     let value = media_type(value);
     value.starts_with("text/")
-        || value.ends_with("+json")
+        || json_media_type(&value)
         || value.ends_with("+xml")
         || matches!(
             value.as_ref(),
-            "application/json"
-                | "application/x-ndjson"
+            "application/x-ndjson"
                 | "application/xml"
                 | "application/javascript"
                 | "application/yaml"
