@@ -13,6 +13,16 @@ use naome_protocol::{
 use serde_json::json;
 use std::collections::BTreeSet;
 
+// Derivations identify the sorted grant, independent of the test process's map order.
+fn training_grant(project: &str, start: u64, expires: u64) -> Result<Vec<u8>> {
+    let mut grant = json!({
+        "version":1,"purposes":["read","train"],
+        "training":{"project":project,"not_before":start,"expires":expires}
+    });
+    grant.sort_all_objects();
+    Ok(serde_json::to_vec(&grant)?)
+}
+
 #[test]
 fn learning_cutoff_permissions_independence_and_false_labels() -> Result<()> {
     let a = Archive::memory()?;
@@ -624,8 +634,7 @@ fn adoption_compares_frozen_arms_and_rejects_exposure() -> Result<()> {
     let no_trigger = make_plan("held-out family", "")?;
     let sealed = a.snapshot("precommit", BTreeSet::new())?;
     let sealed_head = a.deposit_manifest(&sealed)?;
-    let scoped = serde_json::to_vec(&json!({"version":1,"purposes":["read","train"],
-        "training":{"project":"trial-methods","not_before":0,"expires":4102444800_u64}}))?;
+    let scoped = training_grant("trial-methods", 0, 4_102_444_800)?;
     a.blob(&scoped, Id::blob(PUBLIC))?;
     for (plan, exposures, grant, empty_field) in [
         (plan, 0, PUBLIC, None),
@@ -1174,13 +1183,7 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
     let read_only = Id::blob(READ_ONLY);
     let grant = |project: &str, start: u64, end: u64| {
         common
-            .blob(
-                &serde_json::to_vec(&json!({
-                    "version":1,"purposes":["read","train"],
-                    "training":{"project":project,"not_before":start,"expires":end}
-                }))?,
-                public,
-            )
+            .blob(&training_grant(project, start, end)?, public)
             .map(|deposit| deposit.id)
     };
     let optics = grant("optics", 1, u64::MAX)?;
@@ -1312,15 +1315,8 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
     let a = Archive::memory()?;
     let unrestricted = Id::blob(PUBLIC);
     let grant = |expires| {
-        a.blob(
-            &serde_json::to_vec(&json!({
-                "version":1,"purposes":["read","train"],"training":{
-                    "project":"methods-study","not_before":0,"expires":expires
-                }
-            }))?,
-            unrestricted,
-        )
-        .map(|deposit| deposit.id)
+        a.blob(&training_grant("methods-study", 0, expires)?, unrestricted)
+            .map(|deposit| deposit.id)
     };
     let restricted = a
         .blob(b"synthetic baseline, one participant", grant(u64::MAX)?)?

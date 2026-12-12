@@ -1,4 +1,4 @@
 kind: change
-body: Rust applications get the same research record, derived grant and review receipt identifiers when another dependency enables preserve_order or arbitrary_precision in serde_json. The writer rejects numbers outside the finite binary64 range.
+body: Rust applications get the same research record, derived grant, receipt and trial suite identifiers when another dependency enables preserve_order or arbitrary_precision in serde_json. The writer rejects numbers outside the finite binary64 range.
 custom:
   area: Rust library

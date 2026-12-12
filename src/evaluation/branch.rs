@@ -1,6 +1,6 @@
 use super::{Standing, Status};
-use crate::{training_target::AttestedTarget, wire::Id};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use crate::{profile::unique_json::sorted_fields, training_target::AttestedTarget, wire::Id};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -95,14 +95,7 @@ pub enum ReceiptBranch {
         training_target: AttestedTarget,
     },
     /// Other method-specific evidence has no conditional standing or measurement score.
-    Diagnostic(#[serde(deserialize_with = "diagnostic")] Value),
-}
-
-// Receipt JSON historically ordered nested target fields lexicographically.
-fn sorted_fields<T: Serialize, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    serde_json::to_value(value)
-        .map_err(serde::ser::Error::custom)?
-        .serialize(serializer)
+    Diagnostic(#[serde(deserialize_with = "diagnostic", serialize_with = "sorted_fields")] Value),
 }
 
 fn present_targets<'de, D: Deserializer<'de>>(

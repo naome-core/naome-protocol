@@ -2259,6 +2259,11 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         std::fs::write(path, bytes)?;
     }
     let suite_id = score["suite_id"].as_str().unwrap();
+    // Independent builds must export the same adjudicated key and packet bytes.
+    assert_eq!(
+        suite_id,
+        "1:1:9ea20d6f7b5fdae8970c3bb0e544c9cec4696abce998fa0c74d5d5bc028fcc83"
+    );
     let pinned_grade = || {
         Command::new(nao)
             .arg("grade")

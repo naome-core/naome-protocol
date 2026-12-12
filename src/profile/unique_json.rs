@@ -1,5 +1,6 @@
 //! Read research fields before a map can discard an earlier value of the same key.
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Serialize, Serializer};
 use serde_json::{Number, Value, value::RawValue};
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
@@ -129,4 +130,14 @@ pub(super) fn normalize(value: &mut Value) -> serde_json::Result<()> {
 pub(crate) fn canonical_bytes(mut value: Value) -> serde_json::Result<Vec<u8>> {
     normalize(&mut value)?;
     serde_json::to_vec(&value)
+}
+
+/// Keep dynamic subtrees canonical without reordering the surrounding typed fields.
+pub(crate) fn sorted_fields<T: Serialize, S: Serializer>(
+    value: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut fields = serde_json::to_value(value).map_err(serde::ser::Error::custom)?;
+    normalize(&mut fields).map_err(serde::ser::Error::custom)?;
+    fields.serialize(serializer)
 }

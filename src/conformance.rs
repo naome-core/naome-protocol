@@ -148,6 +148,7 @@ pub(crate) struct RequiredCheck {
     status: Status,
     inputs: Vec<Id>,
     /// Scientific values this check contributes to its argument's branch range.
+    #[serde(serialize_with = "crate::profile::unique_json::sorted_fields")]
     branches: Vec<Value>,
 }
 

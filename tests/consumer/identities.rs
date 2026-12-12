@@ -1,6 +1,7 @@
 //! Use the library as a downstream package which selects its own JSON features.
 use anyhow::Result;
 use naome_protocol::{
+    evaluation::ReceiptBranch,
     profile::{Document, Kind, PUBLIC},
     store::{
         Archive,
@@ -46,6 +47,24 @@ fn typed_and_constructed_documents_share_the_reference_bytes() -> Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_receipt_fields_have_fixed_bytes() -> Result<()> {
+    for (input, expected) in [
+        (
+            r#"{"training_target":{"ticks":1,"unit":"mm","scale":0,"kind":"quantity"}}"#,
+            r#"{"training_target":{"kind":"quantity","scale":0,"ticks":1,"unit":"mm"}}"#,
+        ),
+        (
+            r#"{"z":[{"y":0,"a":1}],"a":"report"}"#,
+            r#"{"a":"report","z":[{"a":1,"y":0}]}"#,
+        ),
+    ] {
+        let branch: ReceiptBranch = serde_json::from_str(input)?;
+        assert_eq!(serde_json::to_string(&branch)?, expected);
     }
     Ok(())
 }
