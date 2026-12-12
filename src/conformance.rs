@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{BufWriter, Read, Write},
     path::Path,
@@ -313,9 +313,9 @@ impl ExpectedEvidence {
             return Some("missing check or argument dependency".into());
         }
 
-        // Match a multiset. Rival branches can legitimately have the same test and
-        // inputs, even with opposite scores. A single pass cannot stand for both.
-        let mut remaining: Vec<_> = self.checks.iter().collect();
+        // Each obligation needs a distinct observation. An observation can meet
+        // several input subsets, so its first possible assignment is provisional.
+        let mut assigned = vec![None; self.checks.len()];
         for (index, check) in receipt.checks.iter().enumerate() {
             if !self.checks.iter().any(|required| required.concerns(check)) {
                 continue;
@@ -324,24 +324,60 @@ impl ExpectedEvidence {
                 .argument_evidence
                 .iter()
                 .find(|arg| arg.checks.contains(&index));
-            let Some(matched) = remaining.iter().position(|required| {
-                owner.is_some_and(|arg| arg.argument == required.argument)
-                    && required.status == check.status
-                    && required.concerns(check)
-            }) else {
+            if !owner.is_some_and(|arg| {
+                self.assign_check(arg.argument, &receipt.checks, index, &mut assigned)
+            }) {
                 return Some(format!(
                     "unexpected or contradictory '{}' check",
                     check.test
                 ));
-            };
-            remaining.swap_remove(matched);
+            }
         }
-        remaining.first().map(|check| {
+        assigned.iter().position(Option::is_none).map(|index| {
+            let check = &self.checks[index];
             format!(
                 "missing {:?} check '{}' for argument {}",
                 check.status, check.test, check.argument
             )
         })
+    }
+
+    /// Find an augmenting path within one argument. Only update the matching
+    /// after reaching a free slot, without recursing on caller-supplied data.
+    fn assign_check(
+        &self,
+        argument: Id,
+        checks: &[Check],
+        index: usize,
+        assigned: &mut [Option<usize>],
+    ) -> bool {
+        let mut queue = VecDeque::from([(index, None)]);
+        let mut path = vec![None; assigned.len()];
+        while let Some((candidate, previous)) = queue.pop_front() {
+            let check = &checks[candidate];
+            for (slot, required) in self.checks.iter().enumerate() {
+                if path[slot].is_some()
+                    || required.argument != argument
+                    || required.status != check.status
+                    || !required.concerns(check)
+                {
+                    continue;
+                }
+                path[slot] = Some((candidate, previous));
+                if let Some(displaced) = assigned[slot] {
+                    queue.push_back((displaced, Some(slot)));
+                    continue;
+                }
+                let mut next = Some(slot);
+                while let Some(current) = next {
+                    let (observation, parent) = path[current].unwrap();
+                    assigned[current] = Some(observation);
+                    next = parent;
+                }
+                return true;
+            }
+        }
+        false
     }
 
     fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {

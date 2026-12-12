@@ -280,6 +280,28 @@ impl ExpectedEvidence {
                 return Some(format!("missing argument {}", expected.id));
             };
             let checks = &mut remaining[arg.checks.clone()];
+            // An exclusion is evidence about this argument only. Another argument
+            // can still apply the same notice to a different measurement.
+            for exclusion in self.checks.iter().filter(|check| {
+                check.argument == expected.id
+                    && check.status == Status::NotApplicable
+                    && matches!(
+                        check.test.as_str(),
+                        "notice applicability" | "withdrawal applicability"
+                    )
+            }) {
+                if !exclusion.inputs.first().is_some_and(|id| {
+                    self.visible_notices.contains(id)
+                        && !expected.applicable_notices.iter().any(|n| n.notice == *id)
+                }) || !take_check(checks, Status::NotApplicable, |check| {
+                    check.test == exclusion.test && check.inputs == exclusion.inputs
+                }) {
+                    return Some(format!(
+                        "invalid notice exclusion for argument {}",
+                        expected.id
+                    ));
+                }
+            }
             for notice in &expected.applicable_notices {
                 if !take_check(checks, Status::Pass, |check| notice.accepts(check)) {
                     return Some(format!(

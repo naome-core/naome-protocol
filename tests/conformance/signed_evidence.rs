@@ -11,6 +11,73 @@ use serde_json::{Value, json};
 use std::fs;
 
 #[test]
+fn overlapping_checks_require_a_complete_assignment_in_any_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fixture::trial(dir.path())?;
+    let suite = dir.path().join("conformance");
+    let name = "finite-set-proof/restricted-theorem";
+    let mut cases: Cases = serde_json::from_slice(&fs::read(suite.join("cases.json"))?)?;
+    cases.retain(|id, _| id == name);
+    let mut key: Value = serde_json::from_slice(&fs::read(suite.join("evidence.json"))?)?;
+    key.as_object_mut().unwrap().retain(|id, _| id == name);
+    let q = &cases[name].query;
+    let (a, b, c) = (q.target, q.policy, q.arguments[0]);
+    let mut reports = run(&suite, &cases)?;
+    let original = reports[name].receipt.checks.len();
+    let requirements = |required: &[Vec<Id>]| -> Result<SuiteKey> {
+        let mut wanted = key.clone();
+        let checks = wanted[name]["checks"].as_array_mut().unwrap();
+        for inputs in required {
+            checks.push(json!({"argument":c,"test":"cross-check","status":"pass",
+                               "inputs":inputs,"branches":[]}));
+        }
+        Ok(serde_json::from_value(wanted)?)
+    };
+    let mut accepts = |expected: &SuiteKey, submitted: &[Vec<Id>]| -> Result<bool> {
+        let r = &mut reports.get_mut(name).unwrap().receipt;
+        r.checks.truncate(original);
+        for inputs in submitted {
+            r.checks.push(Check {
+                test: "cross-check".into(),
+                status: Status::Pass,
+                inputs: inputs.clone(),
+                basis: "control".into(),
+            });
+        }
+        r.argument_evidence[0].checks.end = r.checks.len();
+        Ok(grade(&cases, expected, &reports)?.correct == 1)
+    };
+    for required in [[vec![a], vec![a, b]], [vec![a, b], vec![a]]] {
+        let expected = requirements(&required)?;
+        assert!(accepts(&expected, &[vec![a, b], vec![a]])?);
+        assert!(accepts(&expected, &[vec![a], vec![a, b]])?);
+        assert!(!accepts(&expected, &[vec![a], vec![a]])?);
+    }
+
+    // Compare every three-by-three overlap pattern with all six possible assignments.
+    let expected = requirements(&[vec![a], vec![b], vec![c]])?;
+    for mask in 0..512 {
+        let submitted = [0, 1, 2].map(|i| {
+            [a, b, c]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(j, id)| (mask & (1 << (3 * i + j)) != 0).then_some(id))
+                .collect::<Vec<_>>()
+        });
+        let possible = (0..3).any(|i| {
+            (0..3).any(|j| {
+                i != j
+                    && submitted[i].contains(&a)
+                    && submitted[j].contains(&b)
+                    && submitted[3 - i - j].contains(&c)
+            })
+        });
+        assert_eq!(accepts(&expected, &submitted)?, possible, "mask {mask:09b}");
+    }
+    Ok(())
+}
+
+#[test]
 fn required_evidence_is_consistent_per_argument_input_and_branch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fixture::trial(dir.path())?;

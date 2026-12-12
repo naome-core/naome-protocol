@@ -481,6 +481,100 @@ fn radial_growth_corrections_need_a_report_covering_the_measurement() -> Result<
 }
 
 #[test]
+fn grading_accepts_only_the_adjudicated_notice_exclusion() -> Result<()> {
+    use naome_protocol::conformance::{Case, CaseReceipt, Cases, Submissions, SuiteKey, grade};
+
+    let (db, mut q, notice, head) = CalibrationTrial {
+        subject: "Wool yarn F17 extension",
+        mode: "tensile",
+        notice_mode: "tensile",
+        notice_interval: [6, 6],
+        report: json!({"mode":"tensile","interval":[6,6],"unit":"um","bias":50}),
+        signed: true,
+    }
+    .archive()?;
+    let arg = q.arguments[0];
+    let argument = db.read(&head, arg, "read")?;
+    let calibration = argument.one("calibration")?;
+    let withdrawal = put(
+        &db,
+        Kind::Notice,
+        &argument.subject,
+        &argument.scope,
+        json!({"action":"withdraw","interval":[8,9],"reason":"Later load cycles only"}),
+        vec![link("target", calibration)],
+    )?;
+    let signer = fixture::sign(&db, withdrawal, &argument.scope, "notice", 9)?;
+    let mut policy = db.read(&head, q.policy, "read")?;
+    policy.fields.get_mut("keys").unwrap()["notice"] = json!([hex::encode(
+        fixture::fixture_key(9).verifying_key().to_bytes()
+    )]);
+    q.policy = db.document(&policy, Id::blob(PUBLIC))?;
+    q.required_notices.extend([notice, withdrawal]);
+    let head = db.snapshot("excluded notices", [head.id()?].into())?;
+    let sources: Vec<_> = argument
+        .inputs
+        .iter()
+        .filter(|l| l.role != "claim")
+        .map(|l| json!({"record":arg,"source":l.target}))
+        .collect();
+    let (_, _, receipt) = assess_on_both(&db, &head, &q)?;
+    let cases = Cases::try_from([(
+        "yarn".into(),
+        Case {
+            family: "metrology".into(),
+            packet: "yarn.json".into(),
+            query: q.clone(),
+        },
+    )])?;
+    let mut key = json!({"yarn":{
+        "head":head.id()?, "verdict":"supported", "visible_notices":[notice,withdrawal],
+        "notice_classifications":{}, "tasks":[],
+        "arguments":[{"id":arg, "method":"simultaneous-bounds", "basis":"computed",
+                      "result":"supported", "sources":sources, "source_required":false,
+                      "uncited_required_tests":[], "applicable_notices":[], "reviews":[]}],
+        "checks":[
+            {"argument":arg,"test":"arithmetic replay","status":"pass",
+             "inputs":argument.roles("reading").collect::<Vec<_>>(), "branches":receipt.branches},
+            {"argument":arg,"test":"withdrawal applicability","status":"not_applicable",
+             "inputs":[withdrawal,signer,calibration],"branches":[]},
+            {"argument":arg,"test":"notice applicability","status":"not_applicable",
+             "inputs":[notice],"branches":[]}
+        ]
+    }});
+    let mut reports = Submissions::try_from([(
+        "yarn".into(),
+        CaseReceipt {
+            head: head.id()?,
+            query: q,
+            receipt,
+        },
+    )])?;
+    let expected: SuiteKey = serde_json::from_value(key.clone())?;
+    let result = grade(&cases, &expected, &reports)?;
+    assert_eq!(result.correct, 1, "{:?}", result.evidence_failures);
+    key["yarn"]["checks"].as_array_mut().unwrap().pop();
+    assert_eq!(
+        grade(&cases, &serde_json::from_value(key)?, &reports)?.correct,
+        0
+    );
+    let receipt = &reports["yarn"].receipt;
+    let index = |name| receipt.checks.iter().position(|c| c.test == name).unwrap();
+    let correction = index("notice applicability");
+    let withdrawal = index("withdrawal applicability");
+    // Both inputs are dependencies. Their roles still matter for an exclusion.
+    reports.get_mut("yarn").unwrap().receipt.checks[withdrawal]
+        .inputs
+        .swap(1, 2);
+    assert_eq!(grade(&cases, &expected, &reports)?.correct, 0);
+    let checks = &mut reports.get_mut("yarn").unwrap().receipt.checks;
+    checks[withdrawal].inputs.swap(1, 2);
+    checks[correction].status = Status::Pass;
+    assert_eq!(grade(&cases, &expected, &reports)?.correct, 0);
+    Ok(())
+}
+
+#[test]
 fn yarn_extension_excludes_required_corrections_outside_the_load_cycle() -> Result<()> {
     use Standing::{Refuted, Supported};
     for (mode, interval, expected) in [

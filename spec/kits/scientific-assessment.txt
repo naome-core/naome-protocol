@@ -85,8 +85,10 @@ evaluation or replay and stay outside the canonical receipt.
 
 For each argument in a native conformance submission, match one check per
 required entry in the adjudicated key. Match its test, status and all listed
-input IDs within that argument's check range. Preserve multiplicity across
-branches. For example, two calibration alternatives can require two passing
+input IDs within that argument's check range. Each submitted check can
+satisfy at most one entry. When input sets overlap, accept any complete
+assignment regardless of order. Preserve multiplicity across branches.
+For example, two calibration alternatives can require two passing
 arithmetic replays on the same readings and opposite scores on the same plan.
 Reject extra or contradictory instances of an adjudicated check, including
 an instance outside its argument. Other tests may supplement the evidence.
@@ -106,6 +108,12 @@ a scoped notice) and a set of admitted signatures. Supply a passing
 "notice authority" check with inputs [notice, signature, report] or a
 passing "scoped notice" check with [notice, signature] in that argument.
 Use one of the listed signatures for that exact notice.
+
+An argument can exclude a visible notice that applies to a different
+argument. For an exclusion, the key must specify "notice applicability"
+or "withdrawal applicability" with status "not_applicable" and the exact
+inputs, starting with the notice ID. The same argument cannot also list
+that notice in applicable_notices.
 
 Match each argument's reviews to the signed judgements in the key. Include
 the profile check with argument, profile and any ordered condition IDs,
