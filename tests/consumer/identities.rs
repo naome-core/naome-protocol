@@ -81,6 +81,35 @@ fn literal_keys_are_never_number_tokens() -> Result<()> {
 }
 
 #[test]
+fn reserved_first_keys_are_literal_in_writes_reads_and_streams() -> Result<()> {
+    let public = Id::blob(PUBLIC);
+    for key in [
+        "$serde_json::private::RawValue",
+        "$serde_json::private::Number",
+    ] {
+        let fields = json!({ (key): "1.25", "nested": [{ (key): false, "x": 1e-5 }] });
+        let doc = Document::new(Kind::Occurrence, "s", "p", fields.clone(), vec![])?;
+        let record = doc.encode(public)?;
+        let input = raw(&serde_json::to_string(&fields)?);
+        assert_eq!(Document::decode(&record)?, doc);
+        assert_eq!(serde_json::from_str::<Document>(&input)?, doc);
+        assert_eq!(
+            serde_json::from_reader::<_, Document>(input.as_bytes())?,
+            doc
+        );
+        assert_eq!(
+            serde_json::from_value::<Document>(serde_json::to_value(&doc)?)?,
+            doc
+        );
+        assert_eq!(doc.fields[key], "1.25");
+        assert_eq!(doc.fields["nested"][0][key], false);
+        let duplicate = format!(r#"{{"outer":{{"{key}":1,"{key}":2}}}}"#);
+        assert!(serde_json::from_str::<Document>(&raw(&duplicate)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn overflow_is_rejected_even_for_mutable_fields() -> Result<()> {
     let input = raw(r#"{"n":[1e400]}"#);
     assert!(serde_json::from_str::<Document>(&input).is_err());

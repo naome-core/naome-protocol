@@ -1,18 +1,13 @@
 //! Read research fields before a map can discard an earlier value of the same key.
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Serialize, Serializer};
-use serde_json::{Number, Value, value::RawValue};
+use serde_json::{Number, Value};
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
 pub(super) fn fields<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<BTreeMap<String, Value>, D::Error> {
-    let raw = Box::<RawValue>::deserialize(input)?;
-    parse_fields(&raw).map_err(de::Error::custom)
-}
-
-pub(super) fn parse_fields(raw: &RawValue) -> serde_json::Result<BTreeMap<String, Value>> {
-    serde_json::Deserializer::from_str(raw.get()).deserialize_map(UniqueNames(JsonValue(0)))
+    input.deserialize_map(UniqueNames(JsonValue))
 }
 
 /// Decode named resources and case IDs before a map can overwrite an earlier entry.
@@ -32,8 +27,22 @@ impl<'de, S: Copy + DeserializeSeed<'de>> Visitor<'de> for UniqueNames<S> {
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let first = map.next_key::<String>()?;
+        self.read(map, first)
+    }
+}
+
+impl<S> UniqueNames<S> {
+    fn read<'de, M: MapAccess<'de>>(
+        self,
+        mut map: M,
+        mut next: Option<String>,
+    ) -> Result<BTreeMap<String, S::Value>, M::Error>
+    where
+        S: Copy + DeserializeSeed<'de>,
+    {
         let mut fields = BTreeMap::new();
-        while let Some(key) = map.next_key::<String>()? {
+        while let Some(key) = next {
             match fields.entry(key) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(map.next_value_seed(self.0)?);
@@ -45,49 +54,60 @@ impl<'de, S: Copy + DeserializeSeed<'de>> Visitor<'de> for UniqueNames<S> {
                     )));
                 }
             }
+            next = map.next_key()?;
         }
         Ok(fields)
     }
 }
 
-// A downstream crate can enable arbitrary_precision, where deserialize_any
-// presents some numbers as synthetic maps. Read the actual token so that
-// user-defined keys (including serializer-reserved names) remain ordinary keys.
+// With arbitrary_precision, serde_json presents some numbers as a synthetic
+// one-entry map. Real JSON keys honor a newtype wrapper, including literal
+// keys with the same spelling. Only the synthetic marker bypasses the wrapper.
+enum FirstKey {
+    Name(String),
+    Number,
+}
+
+impl<'de> Deserialize<'de> for FirstKey {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Key;
+        impl<'de> Visitor<'de> for Key {
+            type Value = FirstKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object key")
+            }
+
+            fn visit_newtype_struct<D: Deserializer<'de>>(
+                self,
+                key: D,
+            ) -> Result<FirstKey, D::Error> {
+                String::deserialize(key).map(FirstKey::Name)
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<FirstKey, E> {
+                match key {
+                    "$serde_json::private::Number" => Ok(FirstKey::Number),
+                    _ => Ok(FirstKey::Name(key.into())),
+                }
+            }
+        }
+        input.deserialize_newtype_struct("JsonObjectKey", Key)
+    }
+}
+
 #[derive(Clone, Copy)]
-struct JsonValue(u8);
+struct JsonValue;
 
 pub(crate) fn value<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Error> {
-    let raw = Box::<RawValue>::deserialize(input)?;
-    JsonValue(0).parse(raw.get()).map_err(de::Error::custom)
+    input.deserialize_any(JsonValue)
 }
 
 impl<'de> DeserializeSeed<'de> for JsonValue {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<Value, D::Error> {
-        // Nested values borrow from one contiguous input, even for a stream reader.
-        let raw = <&RawValue>::deserialize(input)?;
-        self.parse(raw.get()).map_err(de::Error::custom)
-    }
-}
-
-impl JsonValue {
-    fn parse(self, raw: &str) -> serde_json::Result<Value> {
-        // Each nested raw fragment starts a fresh decoder. Preserve the JSON
-        // nesting bound for the enclosing research array and fields object.
-        let mut input = serde_json::Deserializer::from_str(raw);
-        match raw.as_bytes()[0] {
-            b'{' | b'[' if self.0 >= 125 => Err(de::Error::custom("recursion limit exceeded")),
-            b'{' => input
-                .deserialize_map(UniqueNames(Self(self.0 + 1)))
-                .map(|fields| Value::Object(fields.into_iter().collect())),
-            b'[' => input.deserialize_seq(Self(self.0 + 1)),
-            _ => {
-                let mut value = serde_json::from_str(raw)?;
-                normalize(&mut value)?;
-                Ok(value)
-            }
-        }
+        value(input)
     }
 }
 
@@ -95,7 +115,24 @@ impl<'de> Visitor<'de> for JsonValue {
     type Value = Value;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of JSON values")
+        f.write_str("a JSON value with unique object keys")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let first = match map.next_key::<FirstKey>()? {
+            Some(FirstKey::Number) => {
+                let number = map
+                    .next_value::<String>()?
+                    .parse()
+                    .map_err(de::Error::custom)?;
+                return self.visit_f64(number);
+            }
+            Some(FirstKey::Name(name)) => Some(name),
+            None => None,
+        };
+        Ok(Value::Object(
+            UniqueNames(self).read(map, first)?.into_iter().collect(),
+        ))
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
@@ -104,6 +141,49 @@ impl<'de> Visitor<'de> for JsonValue {
             values.push(value);
         }
         Ok(Value::Array(values))
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        // JSON zero is unsigned. A signed zero can arrive through an existing
+        // arbitrary-precision Value when the original token was -0.
+        if value == 0 {
+            return self.visit_f64(-0.0);
+        }
+        Ok(value.into())
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i128<E: de::Error>(self, value: i128) -> Result<Value, E> {
+        self.visit_f64(value as f64)
+    }
+
+    fn visit_u128<E: de::Error>(self, value: u128) -> Result<Value, E> {
+        self.visit_f64(value as f64)
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("number out of range"))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
     }
 }
 

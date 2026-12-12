@@ -7,6 +7,7 @@ publish = false
 [features]
 ordering = ["serde_json/preserve_order"]
 precision = ["serde_json/arbitrary_precision"]
+raw = ["serde_json/raw_value"]
 
 [dev-dependencies]
 anyhow = "1"

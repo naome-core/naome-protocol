@@ -92,7 +92,8 @@ jobs:
       - name: Check record and receipt identities under downstream JSON features
         if: ${{ inputs.profile == 'test' && inputs.runner == 'ubuntu-24.04' }}
         run: |
-          for features in '' ordering precision ordering,precision; do
+          for features in '' ordering precision ordering,precision \
+              raw raw,ordering raw,precision raw,ordering,precision; do
             cargo test -p protocol-consumer --features "$features" --locked
           done
 

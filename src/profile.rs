@@ -226,8 +226,14 @@ impl Document {
             let Term::Bytes(bytes) = &r.body else {
                 bail!("invalid research body")
             };
-            let (subject, scope, fields) = serde_json::from_slice(bytes)?;
-            (subject, scope, unique_json::parse_fields(fields)?)
+            #[derive(Deserialize)]
+            struct Body(
+                String,
+                String,
+                #[serde(deserialize_with = "unique_json::fields")] BTreeMap<String, Value>,
+            );
+            let Body(subject, scope, fields) = serde_json::from_slice(bytes)?;
+            (subject, scope, fields)
         } else {
             ensure!(kind == Kind::Occurrence, "invalid measurement kind");
             measurement::Fields::decode(&r.body)?
