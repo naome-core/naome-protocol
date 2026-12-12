@@ -54,6 +54,11 @@ pub struct FindArguments {
     #[arg(long, default_value_t = SearchOptions::default().limit)]
     #[serde(default = "default_limit")]
     limit: usize,
+    /// Maximum readable links per hit (0 to 64). Zero skips link reads. The preview
+    /// checks at most 64 non-chunk inputs. See link_preview for coverage and show for all declared inputs.
+    #[arg(long, default_value_t = SearchOptions::default().link_limit)]
+    #[serde(default = "default_link_limit")]
+    link_limit: usize,
     /// Maximum records to prepare per search while this snapshot's index is incomplete.
     #[arg(long, default_value_t = SearchOptions::default().index_budget)]
     #[serde(default = "default_index_budget")]
@@ -380,6 +385,7 @@ impl LocalSearch {
             subject: args.subject.as_deref(),
             scope: args.scope.as_deref(),
             limit: args.limit,
+            link_limit: args.link_limit,
             index_budget: args.index_budget,
             vector_budget: args.vector_budget,
         };
@@ -477,6 +483,9 @@ impl SearchRequest {
 
 fn default_limit() -> usize {
     SearchOptions::default().limit
+}
+fn default_link_limit() -> usize {
+    SearchOptions::default().link_limit
 }
 fn default_index_budget() -> usize {
     SearchOptions::default().index_budget

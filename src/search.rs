@@ -51,6 +51,8 @@ pub enum EmbeddingInput {
 
 /// Maximum encoded media size per archive descriptor or query file.
 pub const MAX_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum non-chunk inputs examined for a single search hit.
+pub const MAX_LINK_CANDIDATES: usize = 64;
 pub(crate) const MAX_TEXT_QUERY_BYTES: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -147,6 +149,8 @@ pub struct SearchOptions<'a> {
     pub subject: Option<&'a str>,
     pub scope: Option<&'a str>,
     pub limit: usize,
+    /// Return up to this many verified, readable links per hit. Zero skips the preview.
+    pub link_limit: usize,
     pub index_budget: usize,
     pub vector_budget: usize,
 }
@@ -159,6 +163,7 @@ impl Default for SearchOptions<'_> {
             subject: None,
             scope: None,
             limit: 10,
+            link_limit: 8,
             index_budget: 512,
             vector_budget: 50_000,
         }
@@ -184,6 +189,31 @@ pub enum SearchLocation {
     },
 }
 
+#[derive(Debug)]
+pub struct LinkLimitExceeded(pub usize);
+
+impl std::fmt::Display for LinkLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "search link limit exceeds {MAX_LINK_CANDIDATES}")
+    }
+}
+
+impl std::error::Error for LinkLimitExceeded {}
+
+/// Per-hit coverage of non-chunk inputs, independent of ranking and index coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkPreview {
+    /// All non-chunk inputs were readable and are present.
+    Complete,
+    /// The caller disabled link resolution.
+    Omitted,
+    /// The document or an input was unavailable. No unexamined suffix remains.
+    Unavailable,
+    /// The output limit or candidate bound left inputs unexamined.
+    Truncated,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub id: Id,
@@ -201,6 +231,7 @@ pub struct SearchHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_similarity: Option<f32>,
     pub links: Vec<crate::profile::Link>,
+    pub link_preview: LinkPreview,
 }
 
 #[derive(Debug, Serialize)]

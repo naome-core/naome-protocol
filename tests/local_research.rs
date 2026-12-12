@@ -3165,6 +3165,84 @@ fn federation_identifies_each_source_open_failure_even_with_a_saved_receipt() ->
 }
 
 #[test]
+fn search_previews_skip_hidden_links_and_avoid_unrequested_payload_reads() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("archive");
+    let db = Archive::open(&path)?;
+    let public = Id::blob(PUBLIC);
+    let withheld = db.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
+    let private = db.blob(b"private", withheld)?.id;
+    let visible = db.blob(b"visible", public)?.id;
+    let mut links = (0..7)
+        .map(|n| link("ref", Id::blob(&[n])))
+        .collect::<Vec<_>>();
+    links.extend([link("ref", private), link("ref", visible)]);
+    let doc = Document::new(Kind::Claim, "linkexample", "study", json!({}), links)?;
+    let id = db.document(&doc, public)?.to_string();
+    let head = db.snapshot("links", Default::default())?;
+    db.prepare_search(&head, 50, None)?;
+    drop(db);
+    let limits = &run(&path, root, &["capabilities"])?["search_limits"];
+    assert_eq!(
+        limits,
+        &json!({"default_links":8, "max_link_candidates":64})
+    );
+    let excess = invoke(&path, root, &["find", &id, "--link-limit", "65"])?;
+    assert!(!excess.status.success());
+    let error = serde_json::from_slice::<Value>(&excess.stderr)?;
+    assert_eq!(error["code"], "search_limit_exceeded");
+    assert_eq!(error["field"], "link_limit");
+    assert_eq!(error["requested"], 65);
+    assert_eq!(error["maximum"], 64);
+
+    let conn = rusqlite::Connection::open(&path)?;
+    // Permission checks must precede any linked payload access.
+    conn.execute(
+        "UPDATE objects SET data=x'00' WHERE id=?",
+        [private.to_string()],
+    )?;
+    for query in [&*id, "linkexample"] {
+        let report = run(&path, root, &["find", query])?;
+        let hit = &report["hits"][0];
+        assert_eq!(hit["id"], id);
+        assert_eq!(hit["links"], json!([link("ref", visible)]));
+        assert_eq!(hit["link_preview"], "unavailable");
+        assert!(!report.to_string().contains(&private.to_string()));
+    }
+
+    conn.execute(
+        "UPDATE objects SET data=x'00' WHERE id=?",
+        [visible.to_string()],
+    )?;
+    drop(conn);
+    for query in [&*id, "linkexample"] {
+        let damaged = invoke(&path, root, &["find", query])?;
+        assert!(!damaged.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&damaged.stderr)?["code"],
+            "archive_read_failed"
+        );
+        let report = run(&path, root, &["find", query, "--link-limit", "0"])?;
+        assert_eq!(report["hits"][0]["id"], id);
+        assert_eq!(report["hits"][0]["links"], json!([]));
+        assert_eq!(report["hits"][0]["link_preview"], "omitted");
+        let request = json!({"op":"find","query":query,"link_limit":0});
+        let output = invoke_stdin(
+            &path,
+            root,
+            &["search-session"],
+            &serde_json::to_vec(&request)?,
+        )?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout)?["ok"],
+            report
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn exact_search_distinguishes_unreadable_content_from_an_absent_or_withheld_member() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

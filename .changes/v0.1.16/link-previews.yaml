@@ -1,0 +1,5 @@
+kind: upgrade
+body: Search previews return up to eight readable links by default and check up to 64 non-chunk inputs per hit. Each hit reports link_preview as complete, unavailable, truncated or omitted. Exact and ranked previews check access before verifying linked bytes.
+custom:
+  area: Search
+  action: Add link_limit to explicit Rust SearchOptions literals or use the default. Use --link-limit 0 or a session link_limit of zero to skip preview reads. For a truncated preview, request a higher limit up to 64 or inspect declared inputs with show.

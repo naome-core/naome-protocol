@@ -13,8 +13,9 @@ use super::{Archive, ArchiveError, InventoryReader, NotVisible, Snapshot};
 use crate::{
     profile::Document,
     search::{
-        Embedder, MAX_MEDIA_BYTES, SearchExecution, SearchHit, SearchInput, SearchLocation,
-        SearchMode, SearchOptions, SearchPreparation, SearchRanking, SearchReport, native_media,
+        Embedder, LinkLimitExceeded, LinkPreview, MAX_LINK_CANDIDATES, MAX_MEDIA_BYTES,
+        SearchExecution, SearchHit, SearchInput, SearchLocation, SearchMode, SearchOptions,
+        SearchPreparation, SearchRanking, SearchReport, native_media,
     },
     wire::Id,
 };
@@ -524,13 +525,13 @@ impl Archive {
                 };
                 Some(snippet)
             };
-            let mut hit = Self::search_hit(
-                |key| Ok(inventory.resolve(key).is_ok()),
+            let mut hit = self.search_hit(
+                &inventory,
                 candidate.id,
                 Some(&document),
                 location,
                 snippet,
-                false,
+                options.link_limit,
             )?;
             hit.lexical_rank = candidate.lexical.map(|item| item.rank);
             hit.semantic_rank = candidate.semantic.map(|item| item.rank);
@@ -541,26 +542,29 @@ impl Archive {
         Ok(finish(ranking, hits))
     }
 
+    // Both ranked and exact hits check permission before reading and verifying
+    // linked content. An unreadable target discloses neither its ID nor its role.
+    fn search_bytes(&self, inventory: &InventoryReader<'_>, key: Id) -> Result<Vec<u8>> {
+        inventory.readable(key).map_err(|error| {
+            if error.is::<NotVisible>() {
+                error
+            } else {
+                ArchiveError::ArchiveReadFailed.into()
+            }
+        })?;
+        self.raw_catalog_bytes(key)
+            .map_err(|_| ArchiveError::ArchiveReadFailed)?
+            .map(|(bytes, _)| bytes)
+            .context(ArchiveError::ArchiveReadFailed)
+    }
+
     fn exact_report(
         &self,
         inventory: &InventoryReader<'_>,
         id: Id,
         options: SearchOptions,
     ) -> Result<SearchReport> {
-        // Check the grant before fetching the content, including for profile and link lookups.
-        let resolve = |key| -> Result<Vec<u8>> {
-            inventory.readable(key).map_err(|error| {
-                if error.is::<NotVisible>() {
-                    error
-                } else {
-                    ArchiveError::ArchiveReadFailed.into()
-                }
-            })?;
-            self.raw_catalog_bytes(key)
-                .map_err(|_| ArchiveError::ArchiveReadFailed)?
-                .map(|(bytes, _)| bytes)
-                .context(ArchiveError::ArchiveReadFailed)
-        };
+        let resolve = |key| self.search_bytes(inventory, key);
         let mut hits = Vec::new();
         let visible = |key| match resolve(key) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -587,13 +591,13 @@ impl Archive {
                     .scope
                     .is_none_or(|scope| document.as_ref().is_some_and(|d| d.scope == scope))
             {
-                hits.push(Self::search_hit(
-                    |key| Ok(visible(key)?.is_some()),
+                hits.push(self.search_hit(
+                    inventory,
                     id,
                     document.as_ref(),
                     SearchLocation::Object,
                     None,
-                    true,
+                    options.link_limit,
                 )?);
             }
         }
@@ -605,24 +609,38 @@ impl Archive {
     }
 
     fn search_hit(
-        mut readable: impl FnMut(Id) -> Result<bool>,
+        &self,
+        inventory: &InventoryReader<'_>,
         id: Id,
         document: Option<&Document>,
         location: SearchLocation,
         snippet: Option<String>,
-        exact_id: bool,
+        link_limit: usize,
     ) -> Result<SearchHit> {
         let mut links = Vec::new();
-        for link in document
-            .into_iter()
-            .flat_map(|d| &d.inputs)
-            .filter(|link| link.role != "chunk")
-            .take(8)
-        {
-            if readable(link.target)? {
-                links.push(link.clone());
+        let link_preview = if link_limit == 0 {
+            LinkPreview::Omitted
+        } else if let Some(document) = document {
+            let mut status = LinkPreview::Complete;
+            let inputs = document.inputs.iter().filter(|link| link.role != "chunk");
+            for (examined, link) in inputs.enumerate() {
+                if links.len() == link_limit || examined == MAX_LINK_CANDIDATES {
+                    status = LinkPreview::Truncated;
+                    break;
+                }
+                match self.search_bytes(inventory, link.target) {
+                    Ok(_) => links.push(link.clone()),
+                    Err(error) if error.is::<NotVisible>() => status = LinkPreview::Unavailable,
+                    Err(error) => return Err(error),
+                }
             }
-        }
+            status
+        } else if id.is_record() {
+            LinkPreview::Unavailable
+        } else {
+            LinkPreview::Complete
+        };
+        let exact_id = location == SearchLocation::Object;
         Ok(SearchHit {
             id,
             kind: document.map(|d| d.kind),
@@ -638,11 +656,16 @@ impl Archive {
             semantic_rank: None,
             semantic_similarity: None,
             links,
+            link_preview,
         })
     }
 }
 
 fn validate_search_options(options: SearchOptions) -> Result<()> {
+    ensure!(
+        options.link_limit <= MAX_LINK_CANDIDATES,
+        LinkLimitExceeded(options.link_limit)
+    );
     ensure!(
         (1..=100).contains(&options.limit),
         "search limit must be between 1 and 100"

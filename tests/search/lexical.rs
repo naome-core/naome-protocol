@@ -1,6 +1,73 @@
 use super::*;
 
 #[test]
+fn link_limits_count_readable_results_and_bound_the_candidates_checked() -> Result<()> {
+    use naome_protocol::search::{LinkLimitExceeded, LinkPreview, MAX_LINK_CANDIDATES};
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let targets = (0..9_u8)
+        .map(|n| Ok(link("ref", archive.blob(&[n], public)?.id)))
+        .collect::<Result<Vec<_>>>()?;
+    let add = |name, inputs| {
+        archive.document(
+            &Document::new(Kind::Claim, name, "study", json!({}), inputs)?,
+            public,
+        )
+    };
+    let all = add("visiblelinks", targets.clone())?;
+    let hidden: Vec<_> = (0..MAX_LINK_CANDIDATES)
+        .map(|i| link("ref", Id::blob(format!("missing{i}").as_bytes())))
+        .collect();
+    let at = add("atbound", [&hidden[1..], &targets[..1]].concat())?;
+    let past = add("pastbound", [&hidden, &targets[..1]].concat())?;
+    let head = archive.snapshot("links", Default::default())?;
+    let find = |query: &str, link_limit| {
+        archive.find(
+            &head,
+            query,
+            SearchOptions {
+                link_limit,
+                ..Default::default()
+            },
+            None,
+        )
+    };
+    for query in [all.to_string().as_str(), "visiblelinks"] {
+        for (limit, length, status) in [
+            (0, 0, LinkPreview::Omitted),
+            (8, 8, LinkPreview::Truncated),
+            (9, 9, LinkPreview::Complete),
+            (MAX_LINK_CANDIDATES, 9, LinkPreview::Complete),
+        ] {
+            let report = find(query, limit)?;
+            let hit = &report.hits[0];
+            assert_eq!(hit.id, all);
+            assert_eq!(hit.links, targets[..length]);
+            assert_eq!(hit.link_preview, status);
+            if let Some(ranking) = report.ranking() {
+                assert!(ranking.index_complete && !ranking.limited_coverage);
+            }
+        }
+        assert!(
+            find(query, MAX_LINK_CANDIDATES + 1)
+                .unwrap_err()
+                .is::<LinkLimitExceeded>()
+        );
+    }
+    let edge = find(&at.to_string(), 1)?;
+    assert_eq!(edge.hits[0].links, targets[..1]);
+    assert_eq!(edge.hits[0].link_preview, LinkPreview::Unavailable);
+    let beyond = find(&past.to_string(), 1)?;
+    assert!(beyond.hits[0].links.is_empty());
+    assert_eq!(beyond.hits[0].link_preview, LinkPreview::Truncated);
+    archive.withdraw(targets[0].target)?;
+    let after = find("visiblelinks", 8)?;
+    assert_eq!(after.hits[0].links, targets[1..]);
+    assert_eq!(after.hits[0].link_preview, LinkPreview::Unavailable);
+    Ok(())
+}
+
+#[test]
 fn authorized_snapshot_coverage_controls_results_and_stable_ranking() -> Result<()> {
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
