@@ -1,0 +1,18 @@
+[package]
+name = "protocol-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+ordering = ["serde_json/preserve_order"]
+precision = ["serde_json/arbitrary_precision"]
+
+[dev-dependencies]
+anyhow = "1"
+naome-protocol = { path = "../..", default-features = false }
+serde_json = "1"
+
+[[test]]
+name = "identities"
+path = "identities.rs"

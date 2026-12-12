@@ -361,12 +361,14 @@ impl Review {
             &self.dependents
         };
         let outcome = serde_json::to_value(self.outcome)?;
-        Ok(serde_json::to_vec(&serde_json::json!({
-            "evaluator": self.evaluator, "view": self.view, "heads": self.heads, "target": self.target,
-            "correction_search": self.correction_search, "budget": self.budget,
-            "standing": outcome["standing"], "reason": outcome.get("reason"),
-            "result_count": matches.len(), "result_digest": Id::blob(&serde_json::to_vec(matches)?)
-        }))?)
+        Ok(crate::profile::unique_json::canonical_bytes(
+            serde_json::json!({
+                "evaluator": self.evaluator, "view": self.view, "heads": self.heads, "target": self.target,
+                "correction_search": self.correction_search, "budget": self.budget,
+                "standing": outcome["standing"], "reason": outcome.get("reason"),
+                "result_count": matches.len(), "result_digest": Id::blob(&serde_json::to_vec(matches)?)
+            }),
+        )?)
     }
 }
 

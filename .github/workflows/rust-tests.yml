@@ -89,6 +89,13 @@ jobs:
       - name: Test the independent protocol library
         run: cargo test -p naome-protocol --no-default-features --profile "$NAOME_TEST_PROFILE" --locked
 
+      - name: Check record and receipt identities under downstream JSON features
+        if: ${{ inputs.profile == 'test' && inputs.runner == 'ubuntu-24.04' }}
+        run: |
+          for features in '' ordering precision ordering,precision; do
+            cargo test -p protocol-consumer --features "$features" --locked
+          done
+
       - name: Test the independent CLI and semantic search features
         if: ${{ inputs.profile == 'test' && inputs.runner == 'ubuntu-24.04' }}
         run: |

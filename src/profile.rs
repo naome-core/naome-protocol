@@ -135,12 +135,16 @@ impl Document {
         fields: Value,
         inputs: Vec<Link>,
     ) -> Result<Self> {
+        let Value::Object(mut fields) = fields else {
+            bail!("research fields must be an object")
+        };
+        fields.values_mut().try_for_each(unique_json::normalize)?;
         Ok(Self {
             profile: None,
             kind,
             subject: subject.into(),
             scope: scope.into(),
-            fields: serde_json::from_value(fields)?,
+            fields: fields.into_iter().collect(),
             inputs,
         })
     }
@@ -169,9 +173,12 @@ impl Document {
     }
 
     fn encode_research(&self, access: Id) -> Result<Record> {
-        let mut body = json!([self.subject, self.scope, self.fields]);
-        body.sort_all_objects();
-        self.envelope(PROFILE, Term::Bytes(serde_json::to_vec(&body)?), access)
+        let body = unique_json::canonical_bytes(serde_json::to_value((
+            &self.subject,
+            &self.scope,
+            &self.fields,
+        ))?)?;
+        self.envelope(PROFILE, Term::Bytes(body), access)
     }
     fn measurement_fields(&self) -> Option<measurement::Fields> {
         if self.kind != Kind::Occurrence {
@@ -219,7 +226,8 @@ impl Document {
             let Term::Bytes(bytes) = &r.body else {
                 bail!("invalid research body")
             };
-            serde_json::from_slice(bytes)?
+            let (subject, scope, fields) = serde_json::from_slice(bytes)?;
+            (subject, scope, unique_json::parse_fields(fields)?)
         } else {
             ensure!(kind == Kind::Occurrence, "invalid measurement kind");
             measurement::Fields::decode(&r.body)?
@@ -401,7 +409,7 @@ impl Access {
 
     pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
         // Match the sorted keys of the bootstrap grants and the research JSON grammar.
-        Ok(serde_json::to_vec(&serde_json::to_value(self)?)?)
+        Ok(unique_json::canonical_bytes(serde_json::to_value(self)?)?)
     }
 }
 
