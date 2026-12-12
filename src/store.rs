@@ -359,6 +359,10 @@ impl Archive {
         })
     }
 
+    pub(crate) fn read_local(&self, id: Id) -> Result<Document> {
+        self.read_with(id, |key| self.resolve_local(key))
+    }
+
     pub(crate) fn resolve_local(&self, id: Id) -> Result<Vec<u8>> {
         let (bytes, access) = self.raw(id)?.context("unavailable")?;
         self.check_access(access, |policy| allows(policy, "read"))?;

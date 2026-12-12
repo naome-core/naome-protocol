@@ -665,7 +665,7 @@ impl Archive {
             if let Some((previous, parent_epoch, withdrawal_serial)) = self
                 .db
                 .query_row(
-                    "SELECT high_water,epoch,coalesce(withdrawal_serial,0)
+                    "SELECT high_water,epoch,withdrawal_serial
                      FROM archive_seals WHERE id=? AND source=?",
                     params![parent.to_string(), source],
                     |r| {
@@ -707,8 +707,7 @@ impl Archive {
     }
 
     fn full_parent_available(&self, parent: Id, withdrawal_serial: i64) -> Result<bool> {
-        // The parent already excludes withdrawals recorded at its seal. Historical seals
-        // without a journal position inspect the complete withdrawal log.
+        // The parent already excludes withdrawals recorded at its seal.
         let mut query = self.db.prepare_cached(
             "SELECT object FROM custody_withdrawal_log WHERE serial>? ORDER BY serial",
         )?;
