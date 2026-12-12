@@ -10,9 +10,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::{
-    io::{BufRead, Read, Write},
+    io::{BufRead, Write},
     path::{Path, PathBuf},
 };
 
@@ -434,38 +433,15 @@ impl LocalSearch {
     fn serve_using(
         &mut self,
         archive: SearchArchive<'_>,
-        mut input: impl BufRead,
-        mut output: impl Write,
+        input: impl BufRead,
+        output: impl Write,
     ) -> Result<()> {
-        const LINE_LIMIT: u64 = 64 * 1024;
-        loop {
-            let mut line = String::new();
-            if (&mut input).take(LINE_LIMIT + 1).read_line(&mut line)? == 0 {
-                break;
-            }
-            ensure!(
-                line.len() as u64 <= LINE_LIMIT,
-                "search session request exceeds line budget"
-            );
-            let response = self.execute_line(archive, &line);
-            let response = match response {
-                Ok(value) => json!({"ok":value}),
-                Err(error) => super::error_report(&error),
-            };
-            serde_json::to_writer(&mut output, &response)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
-        }
-        Ok(())
-    }
-
-    fn execute_line(&mut self, archive: SearchArchive<'_>, line: &str) -> Result<Value> {
-        match serde_json::from_str(line)? {
+        super::session::serve(input, output, |request| match request {
             SearchRequest::Find(args) => Ok(serde_json::to_value(self.find_using(archive, args)?)?),
             SearchRequest::PrepareSearch(args) => {
                 archive.write(|db| Ok(serde_json::to_value(self.prepare(db, args)?)?))
             }
-        }
+        })
     }
 }
 

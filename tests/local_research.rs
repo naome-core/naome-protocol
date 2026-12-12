@@ -1983,6 +1983,55 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
 }
 
 #[test]
+fn json_sessions_recover_per_line_and_stop_at_the_same_byte_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sessions.sqlite");
+    let archive = Archive::open(&path)?;
+    let study = fixture::seed(&archive)?;
+    let head = study.s0;
+    drop(archive);
+    for (command, request) in [
+        (
+            "assess-session",
+            json!({"head":head, "query":study.queries[2]}),
+        ),
+        (
+            "search-session",
+            json!({"op":"find","head":head,"query":study.queries[2].target}),
+        ),
+    ] {
+        let good = serde_json::to_vec(&request)?;
+        let mut line = good.clone();
+        line.resize(65_535, b' ');
+        let input = [line.as_slice(), b"\n\xff\n{\n", &good].concat();
+        let out = invoke_stdin(&path, dir.path(), &[command], &input)?;
+        assert!(
+            out.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let replies: Vec<Value> = String::from_utf8(out.stdout)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(replies.len(), 4);
+        assert!(replies[0].get("ok").is_some(), "{command}: {}", replies[0]);
+        assert_eq!(replies[1]["code"], "invalid_json");
+        assert_eq!(replies[2]["code"], "invalid_json");
+        assert!(replies[3].get("ok").is_some());
+        // The delimiter counts. A terminal error never executes a truncated request.
+        line.extend_from_slice(b" \n");
+        let out = invoke_stdin(&path, dir.path(), &[command], &line)?;
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(err["code"], "session_request_too_large");
+        assert_eq!(err["maximum_bytes"], 65_536);
+        assert_eq!(err["terminal"], true);
+    }
+    Ok(())
+}
+
+#[test]
 fn assessment_session_reuses_verified_records_at_new_heads_and_observes_withdrawal() -> Result<()> {
     use std::{
         io::{BufRead, BufReader, Write},

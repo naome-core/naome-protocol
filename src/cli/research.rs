@@ -4,11 +4,10 @@ use crate::{
     store::Archive,
     wire::Id,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use clap::Args;
 use serde::Deserialize;
-use serde_json::json;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 #[derive(Deserialize)]
@@ -20,38 +19,14 @@ struct AssessmentRequest {
 
 pub(super) fn assessment_session(
     archive: &Archive,
-    mut input: impl BufRead,
-    mut output: impl Write,
+    input: impl BufRead,
+    output: impl Write,
 ) -> Result<()> {
-    const LINE_LIMIT: u64 = 64 * 1024;
     let mut session = AssessmentSession::new(archive);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if (&mut input)
-            .take(LINE_LIMIT + 1)
-            .read_until(b'\n', &mut line)?
-            == 0
-        {
-            return Ok(());
-        }
-        ensure!(
-            line.len() as u64 <= LINE_LIMIT,
-            "assessment session request exceeds line budget"
-        );
-        let response = (|| -> Result<_> {
-            let request: AssessmentRequest = serde_json::from_slice(&line)?;
-            let query = Query::try_from(request.query)?;
-            session.assess_and_deposit_report(request.head, &query)
-        })();
-        let response = match response {
-            Ok(result) => json!({"ok": result}),
-            Err(error) => super::error_report(&error),
-        };
-        serde_json::to_writer(&mut output, &response)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
-    }
+    super::session::serve(input, output, |request: AssessmentRequest| {
+        let query = Query::try_from(request.query)?;
+        session.assess_and_deposit_report(request.head, &query)
+    })
 }
 
 #[derive(Args)]

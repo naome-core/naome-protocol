@@ -2,6 +2,7 @@ mod custody;
 mod projection;
 mod research;
 mod search;
+mod session;
 #[cfg(windows)]
 mod windows_key;
 pub use search::{FindArguments, LocalSearch, PrepareSearchArguments, SearchRequest};
@@ -242,6 +243,8 @@ pub enum ArchiveCommand {
     /// Prepare archive text, media and embeddings independently of a search.
     PrepareSearch(DeferredArgs<PrepareSearchArguments>),
     /// Reuse a local model for JSON-line find and prepare-search requests on stdin.
+    /// Invalid JSON or UTF-8 returns invalid_json for that line. A request over
+    /// 64 KiB including the newline ends the session with session_request_too_large on stderr.
     SearchSession,
     /// Trace required input edges and the unresolved frontier.
     Explain {
@@ -282,7 +285,8 @@ pub enum ArchiveCommand {
     /// Assess JSON lines containing head and query using one open archive.
     /// Returns one JSON line per request with ok including coverage_reasons and notice_scan_work, or code and error.
     /// Reuses verified record decoding while applying the same limits and checks as assess.
-    /// The request limit is 64 KiB per line, including the newline.
+    /// Invalid JSON or UTF-8 returns invalid_json for that line. A request over
+    /// 64 KiB including the newline ends the session with session_request_too_large on stderr.
     AssessSession,
     /// Compare the receipt with a replay on its historical horizon. Use reassess to evaluate a later snapshot.
     /// coverage_reasons describes this replay using the saved query limits.
@@ -480,8 +484,14 @@ fn unix_time() -> Result<u64> {
         .as_secs())
 }
 
-/// The same failure envelope is used on CLI stderr and in a search-session response.
+/// CLI stderr and per-request session errors share a failure envelope.
 pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
+    if error.is::<session::RequestTooLarge>() {
+        return json!({
+            "code": "session_request_too_large", "maximum_bytes": session::LINE_LIMIT,
+            "terminal": true, "error": error.to_string(),
+        });
+    }
     if let Some(rejection) = error.downcast_ref::<crate::executor::ReservationRejection>() {
         let mut report = json!(rejection);
         report["error"] = json!(format!("{error:#}"));
