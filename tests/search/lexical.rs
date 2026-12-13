@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn link_limits_count_readable_results_and_bound_the_candidates_checked() -> Result<()> {
-    use naome_protocol::search::{LinkLimitExceeded, LinkPreview, MAX_LINK_CANDIDATES};
+    use naome_protocol::search::{LinkPreview, MAX_LINK_CANDIDATES, SearchLimitExceeded};
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let targets = (0..9_u8)
@@ -48,11 +48,10 @@ fn link_limits_count_readable_results_and_bound_the_candidates_checked() -> Resu
                 assert!(ranking.index_complete && !ranking.limited_coverage);
             }
         }
-        assert!(
-            find(query, MAX_LINK_CANDIDATES + 1)
-                .unwrap_err()
-                .is::<LinkLimitExceeded>()
-        );
+        let error = find(query, MAX_LINK_CANDIDATES + 1).unwrap_err();
+        let limit = error.downcast_ref::<SearchLimitExceeded>().unwrap();
+        assert_eq!(limit.field, "link_limit");
+        assert_eq!(limit.maximum, Some(MAX_LINK_CANDIDATES));
     }
     let edge = find(&at.to_string(), 1)?;
     assert_eq!(edge.hits[0].links, targets[..1]);

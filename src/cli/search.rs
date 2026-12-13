@@ -1,7 +1,7 @@
 use super::load;
 use crate::{
     search::{
-        Embedder, MAX_MEDIA_BYTES, MediaInput, SearchInput, SearchMode, SearchOptions,
+        Embedder, MAX_MEDIA_BYTES, MediaInput, SearchInput, SearchLimit, SearchMode, SearchOptions,
         SearchPreparation, SearchReport, text_media,
     },
     store::{Archive, IndexPreparation},
@@ -25,6 +25,31 @@ pub(super) const COMPILED_MODES: &[SearchMode] = if cfg!(feature = "semantic-sea
 } else {
     &[SearchMode::Lexical]
 };
+
+pub(super) fn limits() -> serde_json::Value {
+    use crate::search::{MAX_LINK_CANDIDATES, MAX_QUERY_PASSAGES, MAX_TEXT_QUERY_BYTES};
+    let defaults = SearchOptions::default();
+    let mut limits = serde_json::json!({
+        "default_limit": defaults.limit,
+        "default_links": defaults.link_limit,
+        "max_link_candidates": MAX_LINK_CANDIDATES,
+        "default_index_budget": defaults.index_budget,
+        "default_vector_budget": defaults.vector_budget,
+        "max_text_query_bytes": MAX_TEXT_QUERY_BYTES,
+        "max_media_bytes": MAX_MEDIA_BYTES,
+        "max_query_passages": MAX_QUERY_PASSAGES,
+    });
+    for bound in [
+        SearchLimit::HITS,
+        SearchLimit::LINKS,
+        SearchLimit::INDEX,
+        SearchLimit::VECTORS,
+    ] {
+        limits[format!("min_{}", bound.field)] = serde_json::json!(bound.minimum);
+        limits[format!("max_{}", bound.field)] = serde_json::json!(bound.maximum);
+    }
+    limits
+}
 
 #[derive(Args, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +76,7 @@ pub struct FindArguments {
     subject: Option<String>,
     #[arg(long)]
     scope: Option<String>,
+    /// Maximum hits to return (1 to 100).
     #[arg(long, default_value_t = SearchOptions::default().limit)]
     #[serde(default = "default_limit")]
     limit: usize,
@@ -59,11 +85,11 @@ pub struct FindArguments {
     #[arg(long, default_value_t = SearchOptions::default().link_limit)]
     #[serde(default = "default_link_limit")]
     link_limit: usize,
-    /// Maximum records to prepare per search while this snapshot's index is incomplete.
+    /// Maximum records to prepare while the index is incomplete (at least 1).
     #[arg(long, default_value_t = SearchOptions::default().index_budget)]
     #[serde(default = "default_index_budget")]
     index_budget: usize,
-    /// Maximum full-vector equivalents to spend on semantic comparisons.
+    /// Maximum full-vector equivalents to spend on semantic comparisons (at least 1).
     #[arg(long, default_value_t = SearchOptions::default().vector_budget)]
     #[serde(default = "default_vector_budget")]
     vector_budget: usize,
@@ -82,7 +108,7 @@ pub struct PrepareSearchArguments {
     /// Prepare this snapshot. Defaults to the active search snapshot.
     #[arg(long)]
     head: Option<Id>,
-    /// Maximum records and passages to prepare in this invocation.
+    /// Maximum records and passages to prepare in this invocation (at least 1).
     #[arg(long, default_value_t = SearchOptions::default().index_budget)]
     #[serde(default = "default_index_budget")]
     index_budget: usize,
@@ -316,6 +342,7 @@ impl LocalSearch {
         archive: &Archive,
         args: PrepareSearchArguments,
     ) -> Result<SearchPreparation> {
+        SearchLimit::INDEX.check(args.index_budget)?;
         let model = if args.lexical {
             None
         } else {
@@ -340,6 +367,23 @@ impl LocalSearch {
         archive: SearchArchive<'_>,
         args: FindArguments,
     ) -> Result<SearchReport> {
+        let directory = args.model.directory();
+        let mode = args.mode.unwrap_or(if directory.is_some() {
+            SearchMode::Hybrid
+        } else {
+            SearchMode::Lexical
+        });
+        let options = SearchOptions {
+            mode,
+            kind: args.kind,
+            subject: args.subject.as_deref(),
+            scope: args.scope.as_deref(),
+            limit: args.limit,
+            link_limit: args.link_limit,
+            index_budget: args.index_budget,
+            vector_budget: args.vector_budget,
+        };
+        options.validate()?;
         let bytes;
         let input = match (args.query.as_deref(), args.input.as_deref()) {
             (Some(query), None) => {
@@ -372,22 +416,6 @@ impl LocalSearch {
                 }
             }
             _ => anyhow::bail!("expected a search query or --input FILE"),
-        };
-        let directory = args.model.directory();
-        let mode = args.mode.unwrap_or(if directory.is_some() {
-            SearchMode::Hybrid
-        } else {
-            SearchMode::Lexical
-        });
-        let options = SearchOptions {
-            mode,
-            kind: args.kind,
-            subject: args.subject.as_deref(),
-            scope: args.scope.as_deref(),
-            limit: args.limit,
-            link_limit: args.link_limit,
-            index_budget: args.index_budget,
-            vector_budget: args.vector_budget,
         };
         if let Some(id) = input.exact_id() {
             ensure!(

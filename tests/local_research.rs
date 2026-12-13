@@ -3165,6 +3165,101 @@ fn federation_identifies_each_source_open_failure_even_with_a_saved_receipt() ->
 }
 
 #[test]
+fn search_limits_agree_across_capabilities_commands_and_sessions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("archive");
+    let limits = &run(&path, root, &["capabilities"])?["search_limits"];
+    assert_eq!(limits["max_text_query_bytes"], 4096);
+    assert_eq!(limits["max_media_bytes"], 32 * 1024 * 1024);
+    assert_eq!(limits["max_query_passages"], 24);
+    assert_eq!(limits["default_links"], 8);
+    assert_eq!(limits["max_link_candidates"], 64);
+    assert_eq!(limits["default_limit"], 10);
+    assert_eq!(limits["default_index_budget"], 512);
+    assert_eq!(limits["default_vector_budget"], 50_000);
+    assert!(!path.exists());
+    let db = Archive::open(&path)?;
+    let id = db.blob(b"pond", Id::blob(PUBLIC))?.id.to_string();
+    db.snapshot("limits", Default::default())?;
+    drop(db);
+
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    for (field, requested, minimum, maximum) in [
+        ("limit", 0, 1, Some(100)),
+        ("limit", 101, 1, Some(100)),
+        ("link_limit", 65, 0, Some(64)),
+        ("index_budget", 0, 1, None),
+        ("vector_budget", 0, 1, None),
+    ] {
+        assert_eq!(limits[format!("min_{field}")], minimum);
+        assert_eq!(limits.get(format!("max_{field}")), Some(&json!(maximum)));
+        let option = format!("--{}", field.replace('_', "-"));
+        let value = requested.to_string();
+        for query in ["pond", id.as_str()] {
+            let output = invoke(&path, root, &["find", query, &option, &value])?;
+            assert!(!output.status.success());
+            let error: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(error["code"], "search_limit_exceeded");
+            assert_eq!(error["field"], field);
+            assert_eq!(error["requested"], requested);
+            assert_eq!(error["minimum"], minimum);
+            assert_eq!(error.get("maximum"), Some(&json!(maximum)));
+            expected.push(error);
+            serde_json::to_writer(
+                &mut input,
+                &json!({"op":"find","query":query,(field):requested}),
+            )?;
+            input.push(b'\n');
+        }
+        if field == "index_budget" {
+            let output = invoke(
+                &path,
+                root,
+                &["prepare-search", "--lexical", &option, &value],
+            )?;
+            assert!(!output.status.success());
+            let error: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(Some(&error), expected.last());
+            expected.push(error);
+            input.extend_from_slice(
+                b"{\"op\":\"prepare_search\",\"index_budget\":0,\"lexical\":true}\n",
+            );
+        }
+    }
+    // Even an invalid explicit model must not start a worker before checking limits.
+    let output = invoke(
+        &path,
+        root,
+        &["find", "pond", "--model", "absent", "--limit", "0"],
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr)?,
+        expected[0]
+    );
+    let output = invoke(&path, root, &["find", "--input", "absent", "--limit", "0"])?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr)?,
+        expected[0]
+    );
+    serde_json::to_writer(
+        &mut input,
+        &json!({"op":"find","query":id,"limit":100,
+        "link_limit":64,"index_budget":1,"vector_budget":1}),
+    )?;
+    let output = invoke_stdin(&path, root, &["search-session"], &input)?;
+    assert!(output.status.success());
+    let responses: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<serde_json::Result<_>>()?;
+    assert_eq!(responses.len(), expected.len() + 1);
+    assert_eq!(responses[..expected.len()], expected);
+    assert_eq!(responses.last().unwrap()["ok"]["hits"][0]["id"], id);
+    Ok(())
+}
+
+#[test]
 fn search_previews_skip_hidden_links_and_avoid_unrequested_payload_reads() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -3183,19 +3278,6 @@ fn search_previews_skip_hidden_links_and_avoid_unrequested_payload_reads() -> Re
     let head = db.snapshot("links", Default::default())?;
     db.prepare_search(&head, 50, None)?;
     drop(db);
-    let limits = &run(&path, root, &["capabilities"])?["search_limits"];
-    assert_eq!(
-        limits,
-        &json!({"default_links":8, "max_link_candidates":64})
-    );
-    let excess = invoke(&path, root, &["find", &id, "--link-limit", "65"])?;
-    assert!(!excess.status.success());
-    let error = serde_json::from_slice::<Value>(&excess.stderr)?;
-    assert_eq!(error["code"], "search_limit_exceeded");
-    assert_eq!(error["field"], "link_limit");
-    assert_eq!(error["requested"], 65);
-    assert_eq!(error["maximum"], 64);
-
     let conn = rusqlite::Connection::open(&path)?;
     // Permission checks must precede any linked payload access.
     conn.execute(

@@ -13,9 +13,9 @@ use super::{Archive, ArchiveError, InventoryReader, NotVisible, Snapshot};
 use crate::{
     profile::Document,
     search::{
-        Embedder, LinkLimitExceeded, LinkPreview, MAX_LINK_CANDIDATES, MAX_MEDIA_BYTES,
-        SearchExecution, SearchHit, SearchInput, SearchLocation, SearchMode, SearchOptions,
-        SearchPreparation, SearchRanking, SearchReport, native_media,
+        Embedder, LinkPreview, MAX_LINK_CANDIDATES, MAX_MEDIA_BYTES, MAX_QUERY_PASSAGES,
+        SearchExecution, SearchHit, SearchInput, SearchLimit, SearchLocation, SearchMode,
+        SearchOptions, SearchPreparation, SearchRanking, SearchReport, native_media,
     },
     wire::Id,
 };
@@ -24,8 +24,6 @@ use cache::coverage;
 use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
 use vectors::{embed_query, missing_vectors};
-
-const MAX_QUERY_PASSAGES: usize = 24;
 
 pub(super) fn invalidate_access_scope(db: &rusqlite::Connection, head: &str) -> Result<()> {
     if search_installed(db)?
@@ -140,7 +138,7 @@ impl Archive {
     ) -> Result<SearchReport> {
         self.with_read_view(|| {
             let inventory = self.inventory_reader(self.selected_search_id(head)?)?;
-            validate_search_options(options)?;
+            options.validate()?;
             self.exact_report(&inventory, id, options)
         })
     }
@@ -267,7 +265,7 @@ impl Archive {
         model: Option<&mut dyn Embedder>,
         rebuild: bool,
     ) -> Result<SearchPreparation> {
-        ensure!(budget > 0, "positive index budget required");
+        SearchLimit::INDEX.check(budget)?;
         let head = inventory.id()?;
         let key = head.to_string();
         self.prepare_lexical_index(&mut inventory, &key, budget, rebuild)?;
@@ -334,6 +332,7 @@ impl Archive {
         model: Option<&mut dyn Embedder>,
         preparation: IndexPreparation,
     ) -> Result<SearchReport> {
+        options.validate()?;
         let (text, media, limited) = match input {
             SearchInput::Text(query) => {
                 let query = query.trim();
@@ -369,7 +368,6 @@ impl Archive {
                 (Vec::new(), Some(media), false)
             }
         };
-        validate_search_options(options)?;
         let head_id = inventory.id()?;
         if let Some(id) = input.exact_id() {
             return self.with_read_view(|| self.exact_report(&inventory, id, options));
@@ -659,22 +657,6 @@ impl Archive {
             link_preview,
         })
     }
-}
-
-fn validate_search_options(options: SearchOptions) -> Result<()> {
-    ensure!(
-        options.link_limit <= MAX_LINK_CANDIDATES,
-        LinkLimitExceeded(options.link_limit)
-    );
-    ensure!(
-        (1..=100).contains(&options.limit),
-        "search limit must be between 1 and 100"
-    );
-    ensure!(
-        options.index_budget > 0 && options.vector_budget > 0,
-        "positive search budgets required"
-    );
-    Ok(())
 }
 
 fn semantic_coverage(

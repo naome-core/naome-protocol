@@ -54,6 +54,7 @@ pub const MAX_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum non-chunk inputs examined for a single search hit.
 pub const MAX_LINK_CANDIDATES: usize = 64;
 pub(crate) const MAX_TEXT_QUERY_BYTES: usize = 4096;
+pub(crate) const MAX_QUERY_PASSAGES: usize = 24;
 
 #[derive(Clone, Copy)]
 pub enum SearchInput<'a> {
@@ -189,16 +190,80 @@ pub enum SearchLocation {
     },
 }
 
-#[derive(Debug)]
-pub struct LinkLimitExceeded(pub usize);
+/// An invalid numeric search option. A missing maximum means that the
+/// search imposes no upper bound beyond the integer type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SearchLimitExceeded {
+    pub field: &'static str,
+    pub requested: usize,
+    pub minimum: usize,
+    pub maximum: Option<usize>,
+}
 
-impl std::fmt::Display for LinkLimitExceeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "search link limit exceeds {MAX_LINK_CANDIDATES}")
+/// The CLI advertises these same bounds before a caller selects a search budget.
+#[derive(Clone, Copy)]
+pub(crate) struct SearchLimit {
+    pub field: &'static str,
+    pub minimum: usize,
+    pub maximum: Option<usize>,
+}
+
+impl SearchLimit {
+    pub const HITS: Self = Self {
+        field: "limit",
+        minimum: 1,
+        maximum: Some(100),
+    };
+    pub const LINKS: Self = Self {
+        field: "link_limit",
+        minimum: 0,
+        maximum: Some(MAX_LINK_CANDIDATES),
+    };
+    pub const INDEX: Self = Self {
+        field: "index_budget",
+        minimum: 1,
+        maximum: None,
+    };
+    pub const VECTORS: Self = Self {
+        field: "vector_budget",
+        minimum: 1,
+        maximum: None,
+    };
+
+    pub fn check(self, requested: usize) -> Result<(), SearchLimitExceeded> {
+        if requested < self.minimum || self.maximum.is_some_and(|max| requested > max) {
+            return Err(SearchLimitExceeded {
+                field: self.field,
+                requested,
+                minimum: self.minimum,
+                maximum: self.maximum,
+            });
+        }
+        Ok(())
     }
 }
 
-impl std::error::Error for LinkLimitExceeded {}
+impl SearchOptions<'_> {
+    /// Validate the same limits used for exact, ranked and prepared searches.
+    pub fn validate(&self) -> Result<(), SearchLimitExceeded> {
+        SearchLimit::LINKS.check(self.link_limit)?;
+        SearchLimit::HITS.check(self.limit)?;
+        SearchLimit::INDEX.check(self.index_budget)?;
+        SearchLimit::VECTORS.check(self.vector_budget)
+    }
+}
+
+impl std::fmt::Display for SearchLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "search {} must be ", self.field)?;
+        match self.maximum {
+            Some(max) => write!(f, "between {} and {max}", self.minimum),
+            None => write!(f, "at least {}", self.minimum),
+        }
+    }
+}
+
+impl std::error::Error for SearchLimitExceeded {}
 
 /// Per-hit coverage of non-chunk inputs, independent of ranking and index coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

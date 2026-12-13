@@ -524,11 +524,11 @@ pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
             "requested": limit.requested, "maximum": limit.maximum, "error": format!("{error:#}"),
         });
     }
-    if let Some(limit) = error.downcast_ref::<crate::search::LinkLimitExceeded>() {
-        return json!({
-            "code": "search_limit_exceeded", "field": "link_limit",
-            "requested": limit.0, "maximum": crate::search::MAX_LINK_CANDIDATES, "error": format!("{error:#}"),
-        });
+    if let Some(limit) = error.downcast_ref::<crate::search::SearchLimitExceeded>() {
+        let mut report = json!(limit);
+        report["code"] = json!("search_limit_exceeded");
+        report["error"] = json!(format!("{error:#}"));
+        return report;
     }
     let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
         json!(condition)
@@ -587,10 +587,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             "version": env!("CARGO_PKG_VERSION"),
             "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
             "compiled_search_modes": search::COMPILED_MODES,
-            "search_limits": {
-                "default_links": crate::search::SearchOptions::default().link_limit,
-                "max_link_candidates": crate::search::MAX_LINK_CANDIDATES,
-            },
+            "search_limits": search::limits(),
             "kits": {"A":kit::pin()},
             "profile": Id::blob(profile::PROFILE),
             "measurement_profile": Id::blob(profile::MEASUREMENT_PROFILE),

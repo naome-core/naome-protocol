@@ -1,0 +1,4 @@
+kind: change
+body: Invalid search limits and budgets now identify the field, requested value and bounds through SearchLimitExceeded in Rust and search_limit_exceeded in CLI and session responses. The capabilities command lists defaults and bounds. A null maximum means the budget has no cap beyond its integer type.
+custom:
+  area: Search limits
