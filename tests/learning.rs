@@ -870,11 +870,18 @@ fn training_rejects_duplicate_targets_false_origins_and_superseded_labels() -> R
 }
 
 #[derive(Clone, Copy)]
+enum RawJson {
+    Compact(&'static [u8]),
+    Indented,
+    ChangedText,
+}
+
+#[derive(Clone, Copy)]
 enum OutcomeStorage {
     Raw,
     JsonChunks {
         media: &'static str,
-        raw_suffix: &'static [u8],
+        raw: RawJson,
         chunk_prefix: &'static [u8],
         chunks_at_cutoff: bool,
     },
@@ -895,10 +902,22 @@ fn check_outcome_cutoff(
     let existing_outcome = argument.roles("reading").next().unwrap();
     let mut outcome = archive.read(&old, existing_outcome, "read")?;
     let raw = serde_json::to_vec(&outcome.fields)?;
-    let mut raw_bytes = raw.clone();
-    if let OutcomeStorage::JsonChunks { raw_suffix, .. } = storage {
-        raw_bytes.extend_from_slice(raw_suffix);
-    }
+    let raw_format = match storage {
+        OutcomeStorage::JsonChunks { raw, .. } => raw,
+        _ => RawJson::Compact(b""),
+    };
+    let raw_bytes = match raw_format {
+        RawJson::Compact(suffix) => [raw.as_slice(), suffix].concat(),
+        RawJson::Indented => serde_json::to_vec_pretty(&outcome.fields)?,
+        RawJson::ChangedText => {
+            let mut other = outcome.fields.clone();
+            other.insert(
+                "source".into(),
+                json!(format!("{} ", outcome.field::<String>("source")?)),
+            );
+            serde_json::to_vec_pretty(&other)?
+        }
+    };
     let raw_id = archive.blob(&raw_bytes, Id::blob(PUBLIC))?.id;
     let baseline = archive
         .blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?
@@ -1016,7 +1035,8 @@ fn check_outcome_cutoff(
             partition: "test".into(),
         }],
     })?;
-    if early || use_outcome_feature {
+    let outcome_visible = early && !matches!(raw_format, RawJson::ChangedText);
+    if outcome_visible || (use_outcome_feature && !early) {
         assert!(result.included().next().is_none());
         assert_eq!(
             result.rows[0].rejection.as_ref().unwrap().code,
@@ -1038,7 +1058,7 @@ fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Res
         OutcomeStorage::Raw,
         OutcomeStorage::JsonChunks {
             media: "application/json",
-            raw_suffix: b"",
+            raw: RawJson::Compact(b""),
             chunk_prefix: b"\n",
             chunks_at_cutoff: false,
         },
@@ -1056,7 +1076,7 @@ fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Res
                 true,
                 OutcomeStorage::JsonChunks {
                     media: "application/json",
-                    raw_suffix,
+                    raw: RawJson::Compact(raw_suffix),
                     chunk_prefix,
                     chunks_at_cutoff,
                 },
@@ -1076,12 +1096,31 @@ fn forecast_json_exposure_uses_the_declared_media_type_in_both_directions() -> R
         for chunks_at_cutoff in [true, false] {
             let storage = OutcomeStorage::JsonChunks {
                 media,
-                raw_suffix: b"\n",
+                raw: RawJson::Compact(b"\n"),
                 chunk_prefix: b"",
                 chunks_at_cutoff,
             };
             check_outcome_cutoff(false, false, storage)?;
             check_outcome_cutoff(true, true, storage)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn forecast_json_exposure_ignores_formatting_but_preserves_source_text() -> Result<()> {
+    for chunks_at_cutoff in [true, false] {
+        for raw in [RawJson::Indented, RawJson::ChangedText] {
+            check_outcome_cutoff(
+                true,
+                true,
+                OutcomeStorage::JsonChunks {
+                    media: "application/json",
+                    raw,
+                    chunk_prefix: b"",
+                    chunks_at_cutoff,
+                },
+            )?;
         }
     }
     Ok(())
