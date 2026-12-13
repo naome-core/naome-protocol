@@ -1,7 +1,7 @@
 //! Adjudicate signed evidence from the original packet, independently of any submission.
 use super::{ExpectedArgument, ExpectedEvidence, RequiredCheck};
 use crate::{
-    evaluation::{Check, ReadInventory, Receipt, Status, WarrantReview},
+    evaluation::{Check, OpenTaskKey, ReadInventory, Receipt, Status, WarrantReview},
     profile::{PublicKey, RESEARCH_POLICY, verify_attestation},
     store::{Archive, Snapshot},
     wire::Id,
@@ -142,7 +142,7 @@ impl ExpectedArgument {
             && actual.status == expected.status
             && actual.polarity == expected.polarity
             && expected.signatures.contains(&actual.signature)
-            && actual.sources.len() == sources.len()
+            // A signed review can cite several locators in one source.
             && actual.sources.iter().copied().collect::<BTreeSet<_>>() == sources
     }
 }
@@ -196,8 +196,20 @@ fn take_check(
     })
 }
 
+fn criterion_test(profile: Id, condition: Option<Id>, name: &str) -> String {
+    match condition {
+        Some(id) => format!("warrant criterion {profile}/{id}/{name}"),
+        None => format!("warrant criterion {profile}/{name}"),
+    }
+}
+
 impl ExpectedArgument {
-    fn review_checks(&self, reviews: &[WarrantReview], checks: &mut [Option<&Check>]) -> bool {
+    fn review_checks(
+        &self,
+        tasks: &BTreeSet<OpenTaskKey>,
+        reviews: &[WarrantReview],
+        checks: &mut [Option<&Check>],
+    ) -> bool {
         if reviews.len() != self.reviews.len() {
             return false;
         }
@@ -211,15 +223,42 @@ impl ExpectedArgument {
                 .entry(profile)
                 .or_default()
                 .extend(review.condition);
-            let criterion = match review.condition {
-                Some(id) => format!("warrant criterion {profile}/{id}/{}", review.criterion),
-                None => format!("warrant criterion {profile}/{}", review.criterion),
-            };
+            let criterion = criterion_test(profile, review.condition, &review.criterion);
             if !take_check(checks, Status::Pass, |check| {
                 check.test == "review signature"
                     && check.inputs == [self.id, profile, review.review, actual.signature]
             }) || !take_check(checks, review.status, |check| {
                 check.test == criterion && check.inputs == [review.review]
+            }) {
+                return false;
+            }
+        }
+        // The adjudicator's open tasks also bind criteria with no signed review.
+        // A signed unknown already consumed its own check above.
+        for task in tasks
+            .iter()
+            .filter(|task| task.argument == Some(self.id) && task.code == "review-criterion")
+        {
+            let (Some(&profile), Some(name)) = (task.inputs.first(), task.criterion.as_deref())
+            else {
+                return false;
+            };
+            if task.inputs.len() != 1 {
+                return false;
+            }
+            if let Some(review) = self.reviews.iter().find(|r| {
+                r.profile == profile && r.condition == task.condition && r.criterion == name
+            }) {
+                if review.status != Status::Unknown {
+                    return false;
+                }
+                continue;
+            }
+            profiles.entry(profile).or_default().extend(task.condition);
+            let criterion = criterion_test(profile, task.condition, name);
+            if !take_check(checks, Status::Unknown, |check| {
+                check.test == criterion
+                    && check.inputs == [self.id, task.condition.unwrap_or(profile)]
             }) {
                 return false;
             }
@@ -315,7 +354,7 @@ impl ExpectedEvidence {
                 .iter()
                 .flat_map(|review| &review.sources)
                 .any(|id| !receipt.dependencies.contains(id))
-                || !expected.review_checks(&arg.reviews, checks)
+                || !expected.review_checks(&self.tasks, &arg.reviews, checks)
             {
                 return Some(format!(
                     "wrong signed review evidence for argument {}",

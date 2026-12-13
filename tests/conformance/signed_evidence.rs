@@ -339,7 +339,10 @@ fn grader_requires_the_exact_notice_and_review_evidence_even_when_verdicts_match
 
     let mut translated: Submissions = serde_json::from_value(original)?;
     let r = &mut translated.get_mut(reading).unwrap().receipt;
-    r.argument_evidence[0].reviews[0].sources.reverse();
+    let sources = &mut r.argument_evidence[0].reviews[0].sources;
+    sources.reverse();
+    // Two locators can resolve to the same source record.
+    sources.push(sources[0]);
     r.checks.push(naome_protocol::evaluation::Check {
         test: "additional transcription check".into(),
         inputs: vec![r.argument_evidence[0].reviews[0].review],

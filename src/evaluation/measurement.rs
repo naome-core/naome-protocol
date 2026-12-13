@@ -432,10 +432,7 @@ impl EvaluationContext<'_, '_> {
                         );
                         continue;
                     }
-                    WithdrawalApplicability::Unknown(error) => {
-                        coverage.unresolved_notice.insert(id);
-                        return Err(error);
-                    }
+                    WithdrawalApplicability::Unknown(error) => return Err(error),
                     WithdrawalApplicability::Applies if linked_notice.withdrawal => {
                         linked_notice
                             .verify_evidence([measurement], |id| self.doc(id, Kind::Occurrence))?;

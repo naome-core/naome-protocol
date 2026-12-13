@@ -469,6 +469,122 @@ fn alternative(condition: Id, polarity: &str) -> Link {
 }
 
 #[test]
+fn grading_separates_a_missing_review_from_a_signed_open_judgement() -> Result<()> {
+    use naome_protocol::conformance::{Case, CaseReceipt, Cases, Submissions, SuiteKey, grade};
+
+    let db = Archive::memory()?;
+    let source = db.blob(b"1 June: bridge opening", Id::blob(PUBLIC))?.id;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"historical-attribution"}),
+        vec![],
+    )?;
+    let condition = |kind| record(&db, Kind::Claim, json!({"entry":kind}), vec![]);
+    let first = condition("event")?;
+    let second = condition("plan")?;
+    let profile = put(
+        &db,
+        Kind::Profile,
+        "dating",
+        "reviewed-alternatives",
+        json!({"predicate":"historical-attribution","reviewer_role":"archivist",
+            "criteria":{"dating":"Does the entry document an actual opening?"}}),
+        vec![alternative(first, "pro"), alternative(second, "con")],
+    )?;
+    let policy = policy(&db, &[profile], source)?;
+    let mut entry = review(
+        claim,
+        profile,
+        source,
+        "line 1",
+        "An opening is listed.",
+        "The heading is missing.",
+    )?;
+    entry.fields.insert("status".into(), json!("unknown"));
+    entry.inputs.push(link("condition", first));
+    let mut margin = link("source-input", source);
+    margin.qualifier = "margin".into();
+    entry.inputs.push(margin);
+    let (review, signature) = submit(&db, &entry, 10)?;
+    let arg = argument(&db, claim, profile, &[review])?;
+    let q = query(claim, policy, &[arg])?;
+    let view = db.snapshot("partial review", Default::default())?;
+    let head = view.id()?;
+    let receipt = assess(&db, &view, &q)?;
+    let cases = Cases::try_from([(
+        "dating".into(),
+        Case {
+            family: "reading".into(),
+            packet: "register.json".into(),
+            query: q.clone(),
+        },
+    )])?;
+    let mut reports = Submissions::try_from([(
+        "dating".into(),
+        CaseReceipt {
+            head,
+            query: q,
+            receipt,
+        },
+    )])?;
+    let mut conditions = [first, second];
+    conditions.sort();
+    let test = |id: Id| format!("warrant criterion {profile}/{id}/dating");
+    let open = |id: Id| {
+        json!({"code":"review-criterion","argument":arg,"inputs":[profile],
+                              "criterion":"dating","condition":id})
+    };
+    let key: SuiteKey = serde_json::from_value(json!({"dating":{
+        "head":head,"verdict":"unresolved","visible_notices":[],"notice_classifications":{},
+        "tasks":[open(first),open(second),{"code":"establish-warrant"}],
+        "checks":[
+            {"argument":arg,"test":"warrant profile","status":"pass",
+             "inputs":[arg,profile,conditions[0],conditions[1]],"branches":[
+                 {"condition":first,"result":"unresolved"},{"condition":second,"result":"unresolved"}]},
+            {"argument":arg,"test":"review signature","status":"pass","inputs":[review],"branches":[]},
+            {"argument":arg,"test":test(first),"status":"unknown","inputs":[review],"branches":[]},
+            {"argument":arg,"test":test(second),"status":"unknown","inputs":[arg,second],"branches":[]}],
+        "arguments":[{"id":arg,"method":METHOD,"basis":"reviewed","result":"unresolved",
+             "source_required":true,"sources":[{"record":review,"source":source}],
+             "uncited_required_tests":[],"applicable_notices":[],"reviews":[{
+                 "review":review,"profile":profile,"condition":first,"criterion":"dating",
+                 "status":"unknown","polarity":"pro","signatures":[signature]}]}]
+    }}))?;
+    let receipt = &mut reports.get_mut("dating").unwrap().receipt;
+    assert_eq!(
+        receipt.argument_evidence[0].reviews[0].sources,
+        [source, source]
+    );
+    receipt.checks.reverse();
+    let result = grade(&cases, &key, &reports)?;
+    assert_eq!(result.correct, 1, "{:?}", result.evidence_failures);
+    let original = serde_json::to_value(&reports)?;
+    for (name, extra) in [
+        (test(first), second),
+        (test(second), review),
+        ("warrant profile".into(), first),
+    ] {
+        let mut changed: Submissions = serde_json::from_value(original.clone())?;
+        let check = changed
+            .get_mut("dating")
+            .unwrap()
+            .receipt
+            .checks
+            .iter_mut()
+            .find(|c| c.test == name)
+            .unwrap();
+        check.inputs.push(extra);
+        assert_eq!(grade(&cases, &key, &changed)?.correct, 0, "{name}");
+    }
+    reports.get_mut("dating").unwrap().receipt.argument_evidence[0]
+        .reviews
+        .clear();
+    assert_eq!(grade(&cases, &key, &reports)?.correct, 0);
+    Ok(())
+}
+
+#[test]
 fn coverage_reports_the_argument_when_alternative_checks_exceed_the_budget() -> Result<()> {
     use naome_protocol::evaluation::ReassessmentLimits;
 

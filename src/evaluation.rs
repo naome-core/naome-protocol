@@ -957,7 +957,7 @@ pub struct AssessmentCoverage {
     /// Query inputs or evidence dependencies unavailable at the requested horizon.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub unavailable_input: BTreeSet<Id>,
-    /// Requested or linked notices whose applicability remains undetermined.
+    /// Required, directly targeted or linked notices with undetermined applicability.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub unresolved_notice: BTreeSet<Id>,
 }
@@ -1291,6 +1291,10 @@ fn assess_in(
             .receipt
             .unknown("query completeness", &e.to_string(), &[q.target, q.policy]);
     }
+    assessment
+        .coverage_reasons
+        .unresolved_notice
+        .append(&mut assessment.withdrawals.unresolved_notices);
     Ok(assessment)
 }
 impl Archive {

@@ -854,10 +854,15 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
         Some(Standing::Supported)
     );
 
+    let mut unresolved = std::collections::BTreeSet::new();
     for (limits, reason) in [
         (
             json!({"mode":"axial"}),
             "withdrawal needs a measurement mode",
+        ),
+        (
+            json!({"interval":[3,5]}),
+            "withdrawal needs a measurement event",
         ),
         (json!({"interval":[5,3]}), "reversed withdrawal interval"),
     ] {
@@ -876,11 +881,20 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
         let head = archive.snapshot("limited notice", [before.id()?].into())?;
         let impact = archive.impact(&head, notice, head.objects.len())?;
         assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
+        unresolved.insert(notice);
+        let report = archive.assess_and_deposit_report(head.id()?, &query)?;
+        assert_eq!(report.coverage_reasons.unresolved_notice, unresolved);
+        assert_eq!(report.receipt.result, Some(Standing::Unresolved));
+        assert!(report.receipt.horizon_complete);
+        let replay = archive.replay_local_assessment(report.id)?;
+        assert!(replay.matches);
+        assert_eq!(replay.coverage_reasons, report.coverage_reasons);
         let required = Query {
             required_notices: vec![notice],
             ..query.clone()
         };
-        let receipt = assess(&archive, &head, &required)?;
+        let (receipt, reasons) = assess_with_coverage(&archive, &head, &required)?;
+        assert_eq!(reasons.unresolved_notice, unresolved);
         assert_eq!(receipt.result, Some(Standing::Unresolved));
         assert!(!receipt.horizon_complete);
         assert!(!receipt.applicable_notices.contains(&notice));
@@ -910,7 +924,8 @@ fn a_known_mismatch_excludes_a_withdrawal_with_an_invalid_restriction() -> Resul
         assert_eq!(original.result, Some(Standing::Supported));
         let notice = signed_withdrawal(&archive, case.calibration, fields)?;
         let after = archive.snapshot("withdrawal", [before.id()?].into())?;
-        let result = assess(&archive, &after, &query)?;
+        let (result, coverage) = assess_with_coverage(&archive, &after, &query)?;
+        assert!(coverage.unresolved_notice.is_empty());
         assert_eq!(result.result, original.result);
         assert_eq!(result.branches, original.branches);
         assert!(

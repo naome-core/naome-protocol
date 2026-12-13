@@ -425,11 +425,14 @@ impl CalibrationLimits<'_> {
 #[derive(Default)]
 pub(crate) struct WithdrawalChecks {
     withdrawals: BTreeMap<Id, BTreeMap<Id, bool>>,
+    // Keep diagnostics with the checked witnesses until the evaluator selects them.
+    pub(super) unresolved_notices: BTreeSet<Id>,
     calibration_report_corrections: BTreeSet<Id>,
 }
 
 impl WithdrawalChecks {
     pub(super) fn merge(&mut self, other: Self) {
+        self.unresolved_notices.extend(other.unresolved_notices);
         for (notice, premises) in other.withdrawals {
             let checked = self.withdrawals.entry(notice).or_default();
             for (target, excluded) in premises {
@@ -458,6 +461,9 @@ impl WithdrawalChecks {
         targets: &[Id],
         applicability: &WithdrawalApplicability,
     ) {
+        if matches!(applicability, WithdrawalApplicability::Unknown(_)) {
+            self.unresolved_notices.insert(notice);
+        }
         let excluded = matches!(applicability, WithdrawalApplicability::Excluded);
         let premises = self.withdrawals.entry(notice).or_default();
         for &target in targets {
