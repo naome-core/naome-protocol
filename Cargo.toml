@@ -13,7 +13,8 @@ repository = "https://github.com/naome-core/naome-protocol"
 description = "An offline, content-addressed research evidence archive and evaluator"
 readme = "README.md"
 include = [
-    "src/**", "spec/kits/*", "spec/examples/exchange.json",
+    "src/**/*.rs", "src/**/*.sql", "src/search/gemma_worker.py",
+    "spec/kits/*.json", "spec/kits/*.txt", "spec/examples/exchange.json",
     "spec/research-evidence-protocol.tex", "spec/research-evidence-protocol.pdf",
     "README.md", "LICENSE", "requirements-search*.txt",
 ]
