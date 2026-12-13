@@ -1,7 +1,10 @@
+mod witnesses;
+use witnesses::{ExpectedNotice, ExpectedReview};
+
 use crate::{
     evaluation::{
-        OpenTaskKey, Query, ReadInventory, Receipt, SourceUse, Standing, Status, WarrantBasis,
-        assess_with_inventory, validate_query,
+        Check, OpenTaskKey, Query, ReadInventory, Receipt, SourceUse, Standing, Status,
+        WarrantBasis, assess_with_inventory, validate_query,
     },
     store::{Archive, Bundle, Snapshot},
     wire::Id,
@@ -10,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{BufWriter, Read, Write},
     path::Path,
@@ -101,6 +104,7 @@ pub(crate) fn add_adjudicated_packet<'a>(
     let head = view.id()?;
     let packet = format!("{name}.json");
     save_json(&dir.join(&packet), &archive.export(view, "read")?)?;
+    let inventory = ReadInventory::load(archive, view, false)?;
     for case in entries {
         let id = format!("{name}/{}", case.name);
         ensure!(!cases.contains_key(&id), "duplicate case ID: {id}");
@@ -112,14 +116,24 @@ pub(crate) fn add_adjudicated_packet<'a>(
                 query: case.query.clone(),
             },
         );
+        let mut arguments = case.arguments;
+        for argument in &mut arguments {
+            argument.bind_witnesses(archive, view, &inventory, case.query.policy, &case.checks)?;
+        }
         key.insert(
             id,
             ExpectedEvidence {
                 verdict: case.verdict.to_owned(),
                 head,
+                visible_notices: inventory.notices.clone(),
+                notice_classifications: inventory.adjudicated_classifications(
+                    archive,
+                    view,
+                    case.query.policy,
+                )?,
                 checks: case.checks,
                 tasks: case.tasks.into_iter().collect(),
-                arguments: case.arguments,
+                arguments,
             },
         );
     }
@@ -134,6 +148,7 @@ pub(crate) struct RequiredCheck {
     status: Status,
     inputs: Vec<Id>,
     /// Scientific values this check contributes to its argument's branch range.
+    #[serde(serialize_with = "crate::profile::unique_json::sorted_fields")]
     branches: Vec<Value>,
 }
 
@@ -158,19 +173,8 @@ impl RequiredCheck {
         self
     }
 
-    fn present(&self, receipt: &Receipt) -> bool {
-        receipt
-            .argument_evidence
-            .iter()
-            .find(|entry| entry.argument == self.argument)
-            .and_then(|entry| receipt.checks.get(entry.checks.clone()))
-            .is_some_and(|checks| {
-                checks.iter().any(|check| {
-                    check.test == self.test
-                        && check.status == self.status
-                        && self.inputs.iter().all(|id| check.inputs.contains(id))
-                })
-            })
+    fn concerns(&self, check: &Check) -> bool {
+        check.test == self.test && self.inputs.iter().all(|id| check.inputs.contains(id))
     }
 }
 
@@ -188,6 +192,8 @@ pub(crate) struct ExpectedArgument {
     sources: BTreeSet<SourceUse>,
     /// Required scientific tests that passed without a citation.
     uncited_required_tests: BTreeSet<String>,
+    applicable_notices: Vec<ExpectedNotice>,
+    reviews: Vec<ExpectedReview>,
 }
 
 impl ExpectedArgument {
@@ -201,6 +207,8 @@ impl ExpectedArgument {
             source_required: false,
             sources: BTreeSet::new(),
             uncited_required_tests: BTreeSet::new(),
+            applicable_notices: Vec::new(),
+            reviews: Vec::new(),
         }
     }
 
@@ -229,9 +237,12 @@ impl ExpectedArgument {
 
 /// The adjudicated expectations for one case in a suite key.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectedEvidence {
     verdict: String,
     pub(crate) head: Id,
+    visible_notices: BTreeSet<Id>,
+    notice_classifications: BTreeMap<Id, BTreeSet<Id>>,
     pub(crate) checks: Vec<RequiredCheck>,
     tasks: BTreeSet<OpenTaskKey>,
     arguments: Vec<ExpectedArgument>,
@@ -279,20 +290,94 @@ impl ExpectedEvidence {
             } else if let Err(error) = receipt.validate_argument_ranges() {
                 Some(error.to_string())
             } else {
-                self.checks
-                    .iter()
-                    .find(|check| !check.present(receipt))
-                    .map(|check| {
-                        format!(
-                            "missing {:?} check '{}' for argument {}",
-                            check.status, check.test, check.argument
-                        )
-                    })
+                self.check_failure(receipt)
                     .or_else(|| self.branch_failure(receipt))
                     .or_else(|| self.obligation_failure(receipt))
                     .or_else(|| self.argument_failure(receipt))
+                    .or_else(|| self.witness_failure(receipt))
             },
         )
+    }
+
+    fn check_failure(&self, receipt: &Receipt) -> Option<String> {
+        if receipt
+            .checks
+            .iter()
+            .flat_map(|c| &c.inputs)
+            .any(|id| !receipt.dependencies.contains(id))
+            || receipt
+                .argument_evidence
+                .iter()
+                .any(|arg| !receipt.dependencies.contains(&arg.argument))
+        {
+            return Some("missing check or argument dependency".into());
+        }
+
+        // Each obligation needs a distinct observation. An observation can meet
+        // several input subsets, so its first possible assignment is provisional.
+        let mut assigned = vec![None; self.checks.len()];
+        for (index, check) in receipt.checks.iter().enumerate() {
+            if !self.checks.iter().any(|required| required.concerns(check)) {
+                continue;
+            }
+            let owner = receipt
+                .argument_evidence
+                .iter()
+                .find(|arg| arg.checks.contains(&index));
+            if !owner.is_some_and(|arg| {
+                self.assign_check(arg.argument, &receipt.checks, index, &mut assigned)
+            }) {
+                return Some(format!(
+                    "unexpected or contradictory '{}' check",
+                    check.test
+                ));
+            }
+        }
+        assigned.iter().position(Option::is_none).map(|index| {
+            let check = &self.checks[index];
+            format!(
+                "missing {:?} check '{}' for argument {}",
+                check.status, check.test, check.argument
+            )
+        })
+    }
+
+    /// Find an augmenting path within one argument. Only update the matching
+    /// after reaching a free slot, without recursing on caller-supplied data.
+    fn assign_check(
+        &self,
+        argument: Id,
+        checks: &[Check],
+        index: usize,
+        assigned: &mut [Option<usize>],
+    ) -> bool {
+        let mut queue = VecDeque::from([(index, None)]);
+        let mut path = vec![None; assigned.len()];
+        while let Some((candidate, previous)) = queue.pop_front() {
+            let check = &checks[candidate];
+            for (slot, required) in self.checks.iter().enumerate() {
+                if path[slot].is_some()
+                    || required.argument != argument
+                    || required.status != check.status
+                    || !required.concerns(check)
+                {
+                    continue;
+                }
+                path[slot] = Some((candidate, previous));
+                if let Some(displaced) = assigned[slot] {
+                    queue.push_back((displaced, Some(slot)));
+                    continue;
+                }
+                let mut next = Some(slot);
+                while let Some(current) = next {
+                    let (observation, parent) = path[current].unwrap();
+                    assigned[current] = Some(observation);
+                    next = parent;
+                }
+                return true;
+            }
+        }
+        false
     }
 
     fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
@@ -333,6 +418,10 @@ impl ExpectedEvidence {
             };
             if arg.source_required != expected.source_required
                 || !sources_match
+                || arg.sources.iter().any(|s| {
+                    !receipt.dependencies.contains(&s.record)
+                        || !receipt.dependencies.contains(&s.source)
+                })
                 || arg.uncited_required_tests != expected.uncited_required_tests
             {
                 return Some(format!(

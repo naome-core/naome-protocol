@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
-    evaluation::{Query, Standing, Status, assess, deposit_receipt},
+    evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
     fixture::{self, Investigation, put},
     learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, PUBLIC, link},
@@ -61,6 +61,50 @@ fn raw_argument(archive: &Archive, claim: Id, reading: Id, edition: u8) -> Resul
         json!({"method":"recorded-difference","edition":edition}),
         vec![link("claim", claim), link("reading", reading)],
     )
+}
+
+#[test]
+fn coverage_reports_missing_sources_of_a_calibration_correction() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = &case.queries[2];
+    let source = archive.blob(b"reference comparison", Id::blob(PUBLIC))?.id;
+    let report = put(
+        &archive,
+        Kind::Occurrence,
+        "lab",
+        SCOPE,
+        json!({"unit":"um","bias":80}),
+        vec![link("source-input", source)],
+    )?;
+    let notice = put(
+        &archive,
+        Kind::Notice,
+        "lab",
+        SCOPE,
+        json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1],"reason":"bias"}),
+        vec![
+            link("calibration", case.calibration),
+            link("evidence", report),
+        ],
+    )?;
+    fixture::sign(&archive, notice, SCOPE, "calibration", 1)?;
+    let view = archive.snapshot("corrected", [case.published].into())?;
+    let mut partial = archive.export(&view, "read")?;
+    partial.packets.retain(|p| p.id != source);
+    partial.omitted.insert(source);
+    let mut peer = Archive::memory()?;
+    peer.import_trusted_bundle(&partial)?;
+    let (receipt, gaps) = assess_with_coverage(&peer, &view, query)?;
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    assert_eq!(receipt.frontier, [source].into());
+    assert_eq!(gaps.unavailable_input, receipt.frontier);
+    assert!(gaps.unavailable_record.is_empty());
+    peer.import_trusted_bundle(&archive.export(&view, "read")?)?;
+    let (receipt, gaps) = assess_with_coverage(&peer, &view, query)?;
+    assert_eq!(receipt.result, Some(Standing::Refuted));
+    assert_eq!(gaps, Default::default());
+    Ok(())
 }
 
 #[test]
@@ -810,10 +854,15 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
         Some(Standing::Supported)
     );
 
+    let mut unresolved = std::collections::BTreeSet::new();
     for (limits, reason) in [
         (
             json!({"mode":"axial"}),
             "withdrawal needs a measurement mode",
+        ),
+        (
+            json!({"interval":[3,5]}),
+            "withdrawal needs a measurement event",
         ),
         (json!({"interval":[5,3]}), "reversed withdrawal interval"),
     ] {
@@ -832,11 +881,20 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
         let head = archive.snapshot("limited notice", [before.id()?].into())?;
         let impact = archive.impact(&head, notice, head.objects.len())?;
         assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
+        unresolved.insert(notice);
+        let report = archive.assess_and_deposit_report(head.id()?, &query)?;
+        assert_eq!(report.coverage_reasons.unresolved_notice, unresolved);
+        assert_eq!(report.receipt.result, Some(Standing::Unresolved));
+        assert!(report.receipt.horizon_complete);
+        let replay = archive.replay_local_assessment(report.id)?;
+        assert!(replay.matches);
+        assert_eq!(replay.coverage_reasons, report.coverage_reasons);
         let required = Query {
             required_notices: vec![notice],
             ..query.clone()
         };
-        let receipt = assess(&archive, &head, &required)?;
+        let (receipt, reasons) = assess_with_coverage(&archive, &head, &required)?;
+        assert_eq!(reasons.unresolved_notice, unresolved);
         assert_eq!(receipt.result, Some(Standing::Unresolved));
         assert!(!receipt.horizon_complete);
         assert!(!receipt.applicable_notices.contains(&notice));
@@ -866,7 +924,8 @@ fn a_known_mismatch_excludes_a_withdrawal_with_an_invalid_restriction() -> Resul
         assert_eq!(original.result, Some(Standing::Supported));
         let notice = signed_withdrawal(&archive, case.calibration, fields)?;
         let after = archive.snapshot("withdrawal", [before.id()?].into())?;
-        let result = assess(&archive, &after, &query)?;
+        let (result, coverage) = assess_with_coverage(&archive, &after, &query)?;
+        assert!(coverage.unresolved_notice.is_empty());
         assert_eq!(result.result, original.result);
         assert_eq!(result.branches, original.branches);
         assert!(

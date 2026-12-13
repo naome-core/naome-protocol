@@ -55,6 +55,22 @@ fn hybrid_search_resumes_vector_index_and_reuses_only_matching_models() -> Resul
     let warm = archive.find(&snapshot, "Vibration", options, Some(&mut model))?;
     assert_eq!(warm.hits[0].id, note);
     assert_eq!(warm.hits[0].links[0].target, reading);
+    let omitted = archive.find(
+        &snapshot,
+        "Vibration",
+        SearchOptions {
+            link_limit: 0,
+            ..options
+        },
+        Some(&mut model),
+    )?;
+    assert_eq!(omitted.hits[0].id, note);
+    assert_eq!(omitted.hits[0].semantic_rank, warm.hits[0].semantic_rank);
+    assert!(omitted.hits[0].links.is_empty());
+    assert_eq!(
+        omitted.hits[0].link_preview,
+        naome_protocol::search::LinkPreview::Omitted
+    );
     assert!(
         warm.hits
             .iter()

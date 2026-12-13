@@ -1,3 +1,4 @@
+use super::Method;
 use crate::{
     profile::{Document, Kind},
     wire::Id,
@@ -40,25 +41,19 @@ impl<'a> MeasurementUse<'a> {
     ) -> Self {
         let mut coordinates = Self::from_reading(document);
         // The simultaneous-bounds warrant takes its mode from the certificate.
-        if document.kind == Kind::Argument
-            && document
-                .fields
-                .get("method")
-                .and_then(serde_json::Value::as_str)
-                == Some("simultaneous-bounds")
-        {
+        if document.argument_method() == Some(Method::SimultaneousBounds) {
             coordinates.mode = calibration.and_then(|doc| doc.fields.get("mode")?.as_str());
         }
         coordinates
     }
 
     pub(crate) fn coordinate_input(argument: &Document) -> Option<Id> {
-        match argument.fields.get("method")?.as_str()? {
-            "recorded-difference" => argument.one("reading").ok(),
-            "simultaneous-bounds" => argument.roles("reading").next(),
-            "certified-hull" => argument.one("projection").ok(),
-            "typed-outcome" => argument.one("outcome").ok(),
-            "delegated" => argument.one("claim").ok(),
+        match argument.argument_method()? {
+            Method::RecordedDifference => argument.one("reading").ok(),
+            Method::SimultaneousBounds => argument.roles("reading").next(),
+            Method::CertifiedHull => argument.one("projection").ok(),
+            Method::TypedOutcome => argument.one("outcome").ok(),
+            Method::Delegated => argument.one("claim").ok(),
             _ => None,
         }
     }
@@ -70,12 +65,13 @@ impl<'a> MeasurementUse<'a> {
         let input = Self::coordinate_input(argument).and_then(lookup)?;
         // Forwarding binds the same claim. A restriction on the original
         // reading alone does not establish the scope of a new use.
-        match (argument.fields.get("method")?.as_str()?, input.kind) {
-            ("delegated", Kind::Claim) => Some(Self::from_claim(input)),
-            ("certified-hull", Kind::Projection)
-            | ("recorded-difference" | "simultaneous-bounds" | "typed-outcome", Kind::Occurrence) => {
-                Some(Self::from_reading(input))
-            }
+        match (argument.argument_method()?, input.kind) {
+            (Method::Delegated, Kind::Claim) => Some(Self::from_claim(input)),
+            (Method::CertifiedHull, Kind::Projection)
+            | (
+                Method::RecordedDifference | Method::SimultaneousBounds | Method::TypedOutcome,
+                Kind::Occurrence,
+            ) => Some(Self::from_reading(input)),
             _ => None,
         }
     }
@@ -429,11 +425,14 @@ impl CalibrationLimits<'_> {
 #[derive(Default)]
 pub(crate) struct WithdrawalChecks {
     withdrawals: BTreeMap<Id, BTreeMap<Id, bool>>,
+    // Keep diagnostics with the checked witnesses until the evaluator selects them.
+    pub(super) unresolved_notices: BTreeSet<Id>,
     calibration_report_corrections: BTreeSet<Id>,
 }
 
 impl WithdrawalChecks {
     pub(super) fn merge(&mut self, other: Self) {
+        self.unresolved_notices.extend(other.unresolved_notices);
         for (notice, premises) in other.withdrawals {
             let checked = self.withdrawals.entry(notice).or_default();
             for (target, excluded) in premises {
@@ -462,6 +461,9 @@ impl WithdrawalChecks {
         targets: &[Id],
         applicability: &WithdrawalApplicability,
     ) {
+        if matches!(applicability, WithdrawalApplicability::Unknown(_)) {
+            self.unresolved_notices.insert(notice);
+        }
         let excluded = matches!(applicability, WithdrawalApplicability::Excluded);
         let premises = self.withdrawals.entry(notice).or_default();
         for &target in targets {

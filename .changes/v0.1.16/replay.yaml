@@ -1,0 +1,5 @@
+kind: upgrade
+body: Replay distinguishes a historical horizon that was not independently admitted from an enclosing snapshot that does not cover the original inventory.
+custom:
+  area: CLI replay
+  action: On receipt_horizon_not_admitted, supply the enclosing snapshot with --head. On receipt_inventory_outside_view, select or import an enclosure that covers the original inventory and retry.

@@ -1,10 +1,11 @@
 use super::{
-    NoticeSearch, Query, Receipt,
+    Assessment, NoticeSearch, Query,
+    coverage_session::CoverageCache,
     notice_coverage::{CoverageAuthority, SearchRole, search_role},
 };
 use crate::{
     profile::{Document, Kind, PublicKey, RESEARCH_POLICY, verify_attestation},
-    store::{Archive, ByteBudget, InventoryReader, RecordCursor, Snapshot},
+    store::{Archive, InventoryReader, RecordCursor, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -39,7 +40,7 @@ pub struct UnscannedRecords {
 impl ReadInventory {
     pub(crate) fn for_replay() -> Self {
         Self {
-            remaining_cache_bytes: Some(super::default_byte_limit()),
+            remaining_cache_bytes: Some(super::MAX_EVALUATION_BYTE_LIMIT),
             ..Self::default()
         }
     }
@@ -132,6 +133,40 @@ impl ReadInventory {
             .map(|&id| (id, &self.documents[&id]))
     }
 
+    #[cfg(feature = "cli")]
+    pub(crate) fn adjudicated_classifications(
+        &self,
+        archive: &Archive,
+        snapshot: &Snapshot,
+        policy: Id,
+    ) -> Result<BTreeMap<Id, BTreeSet<Id>>> {
+        let policy = archive.read(snapshot, policy, "read")?;
+        let Some(authority) = CoverageAuthority::from_policy(&policy)? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut allowed = BTreeMap::new();
+        for (&id, &hidden) in &self.inspected {
+            if hidden && archive.readable(snapshot, id).is_err() {
+                let signatures: BTreeSet<_> = self.classifications(id, &authority).collect();
+                ensure!(
+                    !signatures.is_empty(),
+                    "missing notice classification for {id}"
+                );
+                allowed.insert(id, signatures);
+            }
+        }
+        Ok(allowed)
+    }
+
+    fn classifications(
+        &self,
+        target: Id,
+        authority: &CoverageAuthority,
+    ) -> impl Iterator<Item = Id> {
+        self.attestations(target)
+            .filter_map(move |(id, doc)| authority.admits(doc, target).then_some(id))
+    }
+
     pub(super) fn matching_notices(
         &self,
         premises: &BTreeSet<Id>,
@@ -159,7 +194,17 @@ impl ReadInventory {
     }
 
     pub(crate) fn read(&mut self, horizon: &InventoryReader<'_>, id: Id, retain: bool) -> bool {
-        let hidden = match horizon.read(id) {
+        self.record_read(horizon, id, horizon.read(id), retain)
+    }
+
+    fn record_read(
+        &mut self,
+        horizon: &InventoryReader<'_>,
+        id: Id,
+        read: Result<Document>,
+        retain: bool,
+    ) -> bool {
+        let hidden = match read {
             Ok(document) => {
                 match search_role(&document) {
                     SearchRole::Notice => {
@@ -207,13 +252,15 @@ impl ReadInventory {
 
     pub(super) fn search(
         &mut self,
-        store: &Archive,
         horizon: &InventoryReader<'_>,
         query: &Query,
-        out: &mut Receipt,
-        bytes_left: &mut ByteBudget,
+        assessment: &mut Assessment,
         coverage: Option<&CoverageAuthority>,
+        mut cache: Option<&mut CoverageCache>,
     ) -> Result<()> {
+        let out = &mut assessment.receipt;
+        let reasons = &mut assessment.coverage_reasons;
+        let bytes_left = assessment.read_budget.bytes_mut();
         if let Some((records, bytes)) = self.complete_scan
             && records <= query.budget
             && bytes <= bytes_left.remaining()
@@ -240,19 +287,30 @@ impl ReadInventory {
                 let position = index;
                 index += 1;
                 if position >= query.budget || bytes_left.remaining() == 0 {
+                    if position >= query.budget {
+                        reasons.step_budget.insert(id);
+                    }
+                    if bytes_left.remaining() == 0 {
+                        reasons.byte_budget.insert(id);
+                    }
                     out.unscanned_records_from = Some(id);
                     out.frontier.insert(id);
                     break 'pages;
                 }
                 records += 1;
-                let size = self.size(store, id)?;
+                let size = self.size(horizon.archive, id)?;
                 if bytes_left.charge(size).is_err() {
+                    reasons.byte_budget.insert(id);
                     out.frontier.insert(id);
                     continue;
                 }
                 if !self.inspected.contains_key(&id) {
                     let retain = self.reserve_cache_bytes(size);
-                    self.read(horizon, id, retain);
+                    let read = match cache.as_deref_mut() {
+                        Some(cache) => cache.read(horizon, id, size),
+                        None => horizon.read(id),
+                    };
+                    self.record_read(horizon, id, read, retain);
                 }
                 if self.notices.contains(&id) {
                     out.visible_notices.insert(id);
@@ -277,10 +335,7 @@ impl ReadInventory {
                     if horizon.readable(*id).is_ok() {
                         return true;
                     }
-                    if let Some((signature, _)) = self
-                        .attestations(*id)
-                        .find(|(_, attestation)| coverage.admits(attestation, *id))
-                    {
+                    if let Some(signature) = self.classifications(*id, coverage).next() {
                         classified.insert(*id, signature);
                         out.dependencies.insert(signature);
                         false
@@ -292,9 +347,10 @@ impl ReadInventory {
             let unresolved = out.frontier.union(&hidden).copied().collect();
             out.notice_search = Some(coverage_report(classified, unresolved));
         }
-        out.frontier.extend(hidden.iter().copied());
+        out.frontier.extend(&hidden);
+        reasons.unavailable_record = hidden;
         ensure!(
-            hidden.is_empty(),
+            reasons.unavailable_record.is_empty(),
             "notice horizon contains inaccessible or opaque records"
         );
         ensure!(out.frontier.is_empty(), "notice search budget exhausted");

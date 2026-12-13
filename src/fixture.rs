@@ -482,7 +482,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
     };
     let original_branch = measured_branch(0, None, "pass", "supported");
     let corrected_branch = measured_branch(80, Some(n), "fail", "refuted");
-    for (name, archive, view, qs, want, branches) in [
+    for (name, archive, view, qs, want, branches, notices) in [
         (
             "source",
             &a,
@@ -490,6 +490,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             i.queries.as_slice(),
             ["pass", "pass", "supported", "supported"],
             vec![original_branch.clone()],
+            vec![],
         ),
         (
             "native",
@@ -498,6 +499,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             native_queries.as_slice(),
             ["pass", "pass", "supported", "supported"],
             vec![original_branch.clone()],
+            vec![],
         ),
         (
             "corrected",
@@ -506,6 +508,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             native_queries.as_slice(),
             ["fail", "fail", "refuted", "refuted"],
             vec![corrected_branch.clone()],
+            vec![n],
         ),
         (
             "rivals",
@@ -517,6 +520,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
                 corrected_branch,
                 measured_branch(10, Some(m), "pass", "supported"),
             ],
+            vec![n, m],
         ),
         (
             "restricted",
@@ -525,6 +529,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
             qs.as_slice(),
             ["fail", "fail", "unresolved", "unresolved"],
             vec![json!({"mode":"axial","event":1,"hull":[140,210],"score":"fail"})],
+            vec![],
         ),
     ] {
         let mut entries = Vec::new();
@@ -543,26 +548,72 @@ pub fn trial(directory: &Path) -> Result<Value> {
                     "stability",
                 ]
             };
-            let check = if name == "restricted" {
-                let projection = vec![inputs.one("projection")?];
-                if outcome == "unresolved" {
-                    RequiredCheck::new(argument, "physical warrant", Status::Unknown, projection)
+            let mut checks = Vec::new();
+            if name == "restricted" {
+                let (test, status) = if outcome == "unresolved" {
+                    ("physical warrant", Status::Unknown)
                 } else {
-                    RequiredCheck::new(argument, "certified hull score", Status::Fail, projection)
-                }
+                    ("certified hull score", Status::Fail)
+                };
+                checks.push(
+                    RequiredCheck::new(argument, test, status, vec![inputs.one("projection")?])
+                        .with_branches(branches.clone()),
+                );
             } else {
-                RequiredCheck::new(
+                let release = inputs.one("release")?;
+                let plan = inputs.one("plan")?;
+                checks.push(RequiredCheck::new(
                     argument,
-                    "arithmetic replay",
+                    "acquisition policy",
                     Status::Pass,
-                    inputs.roles("reading").collect(),
-                )
-            };
+                    vec![release],
+                ));
+                checks.push(RequiredCheck::new(
+                    argument,
+                    "scope and exposure",
+                    Status::Pass,
+                    vec![
+                        inputs.one("calibration")?,
+                        plan,
+                        release,
+                        inputs.one("guarantee")?,
+                        inputs.one("stability")?,
+                    ],
+                ));
+                for branch in &branches {
+                    checks.push(
+                        RequiredCheck::new(
+                            argument,
+                            "arithmetic replay",
+                            Status::Pass,
+                            inputs.roles("reading").collect(),
+                        )
+                        .with_branches(vec![branch.clone()]),
+                    );
+                    if crate::evaluation::check_only(suffix) {
+                        checks.push(RequiredCheck::new(
+                            argument,
+                            suffix,
+                            serde_json::from_value(branch["score"].clone())?,
+                            vec![plan],
+                        ));
+                    }
+                }
+            }
+            for &notice in &notices {
+                let report = archive.read(view, notice, "read")?.one("evidence")?;
+                checks.push(RequiredCheck::new(
+                    argument,
+                    "notice authority",
+                    Status::Pass,
+                    vec![notice, report],
+                ));
+            }
             entries.push(AdjudicatedCase {
                 name: suffix,
                 query: q,
                 verdict: outcome,
-                checks: vec![check.with_branches(branches.clone())],
+                checks,
                 tasks: match outcome {
                     "contested" => vec![OpenTaskKey::new("adjudicate-conflict", None, &[])],
                     "unresolved" => vec![

@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
 };
+mod packing;
 
 const FANOUT: usize = 32;
 const MAX_PAGE: usize = 16 * 1024;
@@ -43,7 +44,8 @@ pub struct PageIo {
 const COMPRESSED: u8 = 3;
 
 /// Physical encoding only. Inventory identity always commits the canonical JSON.
-pub(in crate::store) fn encode_page(bytes: Vec<u8>) -> Vec<u8> {
+pub(in crate::store) fn encode_page(page: &Page, bytes: Vec<u8>) -> Vec<u8> {
+    let bytes = packing::encode(page).unwrap_or(bytes);
     if bytes.len() >= 64 {
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1);
         if compressed.len() + 1 < bytes.len() {
@@ -94,14 +96,12 @@ impl<'a> Tree<'a> {
         ensure!(stored.len() <= MAX_PAGE, "oversized backing page");
         self.io.backing_reads += 1;
         self.io.backing_read_bytes += stored.len() as u64;
-        let bytes = if stored.first() == Some(&COMPRESSED) {
+        if stored.first() == Some(&COMPRESSED) {
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&stored[1..], MAX_PAGE)
-                .map_err(|_| anyhow::anyhow!("invalid compressed inventory page"))?
+                .map_err(|_| anyhow::anyhow!("invalid compressed inventory page"))
         } else {
-            stored
-        };
-        id.verify(&bytes)?;
-        Ok(bytes)
+            Ok(stored)
+        }
     }
     pub(in crate::store) fn read(&mut self, id: Id) -> Result<Page> {
         self.read_with_staged(id, None)
@@ -111,10 +111,21 @@ impl<'a> Tree<'a> {
         id: Id,
         pending: Option<&str>,
     ) -> Result<Page> {
-        let bytes = self.backing(id, pending)?;
+        let stored = self.backing(id, pending)?;
+        let packed = packing::decode(&stored)?;
+        let bytes = if let Some(page) = &packed {
+            serde_json::to_vec(page)?
+        } else {
+            stored
+        };
+        ensure!(bytes.len() <= MAX_PAGE, "oversized inventory page");
+        id.verify(&bytes)?;
         self.io.reads += 1;
         self.io.read_bytes += bytes.len() as u64;
-        Ok(serde_json::from_slice(&bytes)?)
+        match packed {
+            Some(page) => Ok(page),
+            None => Ok(serde_json::from_slice(&bytes)?),
+        }
     }
     fn save(&mut self, rows: Vec<Entry>, branch: bool) -> Result<Vec<Entry>> {
         let groups = rows.len().div_ceil(FANOUT);
@@ -133,7 +144,7 @@ impl<'a> Tree<'a> {
             ensure!(bytes.len() <= MAX_PAGE, "oversized inventory page");
             let id = Id::blob(&bytes);
             let logical_size = bytes.len();
-            let stored = encode_page(bytes);
+            let stored = encode_page(&page, bytes);
             if self
                 .db
                 .prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?

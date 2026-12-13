@@ -700,6 +700,40 @@ fn a_pinned_but_incomplete_index_cannot_exclude_a_notice() -> Result<()> {
 }
 
 #[test]
+fn repeated_page_identifiers_fit_once_and_still_commit_the_full_page() -> Result<()> {
+    let archive = store()?;
+    let target = public();
+    let entries: BTreeMap<_, _> = (0..32_u8)
+        .map(|n| {
+            let record = Id::record(&[n]);
+            (format!("r/{target}/{record}"), record)
+        })
+        .collect();
+    let mut tree = Tree::new(&archive.db);
+    let root = tree.apply(None, entries.clone())?;
+    let expected = tree::Page::Leaf(entries.into_iter().collect());
+    assert_eq!(root, Id::blob(&serde_json::to_vec(&expected)?));
+    assert_eq!(tree.read(root)?, expected);
+    assert_eq!(tree.io.backing_reads, 1);
+    // One digest per distinct ID plus class, row and dictionary references.
+    assert!(tree.io.backing_written_bytes <= 1 + 33 * 33 + 3 * 32);
+    let mut stored: Vec<u8> = archive.db.query_row(
+        "SELECT data FROM custody_pages WHERE id=?",
+        [root.to_string()],
+        |row| row.get(0),
+    )?;
+    stored[4] ^= 1;
+    for data in [&stored[..], &stored[..stored.len() - 1]] {
+        archive.db.execute(
+            "UPDATE custody_pages SET data=? WHERE id=?",
+            params![data, root.to_string()],
+        )?;
+        assert!(tree.read(root).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn independent_pages_preserve_roots_and_need_one_backing_read() -> Result<()> {
     let a = store()?;
     let mut tree = Tree::new(&a.db);

@@ -159,13 +159,13 @@ enum InventoryView<'a> {
 
 /// Read an authorized snapshot through either its supplied witnesses or its local pages.
 pub(crate) struct InventoryReader<'a> {
-    pub(super) archive: &'a Archive,
+    pub(crate) archive: &'a Archive,
     view: InventoryView<'a>,
     pub(super) tree: RefCell<Tree<'a>>,
 }
 
 #[derive(Debug)]
-pub(crate) struct InventoryBudgetExceeded;
+pub struct InventoryBudgetExceeded;
 
 impl std::fmt::Display for InventoryBudgetExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -274,17 +274,17 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn explain_recorded_reading(
+    pub(crate) fn evidence_walk(
         &self,
-        argument: Id,
-        reading: Id,
+        roots: &[Id],
+        recorded_reading: Option<Id>,
         budget: usize,
-    ) -> super::Closure {
-        self.archive.dependency_closure(
-            &[argument],
+    ) -> super::DependencyWalk {
+        self.archive.dependency_walk(
+            roots,
             budget,
             48,
-            |id, _| id == reading,
+            |id, _| Some(id) == recorded_reading,
             |key| Ok(self.resolve(key)?.0),
         )
     }
@@ -444,6 +444,13 @@ impl<'a> InventoryReader<'a> {
         self.read_for(id, "read")
     }
 
+    pub(crate) fn read_with_binding(&self, id: Id) -> Result<(Document, Id, Id)> {
+        let (bytes, access) = self.resolve(id)?;
+        let (document, profile) =
+            Archive::decode_document_with_profile(&bytes, |key| Ok(self.resolve(key)?.0))?;
+        Ok((document, profile, access))
+    }
+
     pub(crate) fn read_for(&self, id: Id, purpose: &str) -> Result<Document> {
         self.archive
             .read_document_for(id, purpose, |key, usage| self.resolve_for(key, usage))
@@ -495,13 +502,15 @@ impl<'a> InventoryReader<'a> {
         budget: usize,
         depth: usize,
     ) -> super::Closure {
-        self.archive.dependency_closure(
-            roots,
-            budget,
-            depth,
-            |_, _| false,
-            |key| Ok(self.resolve_for(key, purpose)?.0),
-        )
+        self.archive
+            .dependency_walk(
+                roots,
+                budget,
+                depth,
+                |_, _| false,
+                |key| Ok(self.resolve_for(key, purpose)?.0),
+            )
+            .closure
     }
 
     pub(crate) fn readable(&self, id: Id) -> Result<Id> {
@@ -656,7 +665,7 @@ impl Archive {
             if let Some((previous, parent_epoch, withdrawal_serial)) = self
                 .db
                 .query_row(
-                    "SELECT high_water,epoch,coalesce(withdrawal_serial,0)
+                    "SELECT high_water,epoch,withdrawal_serial
                      FROM archive_seals WHERE id=? AND source=?",
                     params![parent.to_string(), source],
                     |r| {
@@ -698,8 +707,7 @@ impl Archive {
     }
 
     fn full_parent_available(&self, parent: Id, withdrawal_serial: i64) -> Result<bool> {
-        // The parent already excludes withdrawals recorded at its seal. Historical seals
-        // without a journal position inspect the complete withdrawal log.
+        // The parent already excludes withdrawals recorded at its seal.
         let mut query = self.db.prepare_cached(
             "SELECT object FROM custody_withdrawal_log WHERE serial>? ORDER BY serial",
         )?;
@@ -778,7 +786,7 @@ impl Archive {
         Ok(head)
     }
 
-    pub(super) fn archive_revision(&self) -> Result<(i64, i64)> {
+    pub(crate) fn archive_revision(&self) -> Result<(i64, i64)> {
         Ok(self.db.query_row(
             "SELECT (SELECT coalesce(max(serial),0) FROM archive_deposits),withdrawn
              FROM archive_epoch WHERE singleton=1",
@@ -1110,7 +1118,7 @@ impl Archive {
         let snapshot = self.linked_snapshot_in(view, id)?;
         ensure!(
             view.covers(&snapshot)?,
-            "receipt inventory outside the selected horizon"
+            super::ArchiveError::ReceiptInventoryOutsideView
         );
         Ok(snapshot)
     }
@@ -1125,10 +1133,7 @@ impl Archive {
                 UNION ALL SELECT 1 FROM custody_heads WHERE id=?1)",
             )?
             .query_row([id.to_string()], |row| row.get(0))?;
-        ensure!(
-            admitted,
-            "receipt horizon was not independently admitted; specify its enclosing snapshot"
-        );
+        ensure!(admitted, super::ArchiveError::ReceiptHorizonNotAdmitted);
         self.load_snapshot_packet(id, &self.resolve_local(id)?)
     }
 }

@@ -1,0 +1,304 @@
+NAOME Protocol scientific assessment profiles
+Implementation reference for v0.1.16
+
+References are to the bundled white paper, edition 1.16
+(../research-evidence-protocol.pdf). See Appendices F and G for record
+identity and paged exchange. Use research-profile.txt for record bodies
+and edges and measurement-profile.txt for paired measurement bodies.
+
+1. Query and evidence
+
+Verify the selected snapshot, inventory and custody grants. Read only at
+that head. The recipient selects the query and a Policy with scope
+"research-policy".
+
+  target              Claim ID
+  arguments           ordered array of distinct Argument IDs
+  policy              Policy ID
+  budget              0 to 100000 steps
+  byte_limit          0 to 134217728 bytes, default 67108864
+  previous_receipts   distinct receipt IDs, default []
+  required_notices    distinct notice IDs, default []
+  current_at          unsigned integer seconds or null, default null
+
+Each Argument names a method and has one claim edge to the target. Match
+subject and scope exactly. For each method operand role bound by the Claim,
+require the same set of (target ID, qualifier) pairs in the Argument.
+
+Account for all potential notices and attestations in the inventory.
+Unexamined candidates leave coverage open unless excluded under Appendix E,
+"Classifying a record for notice discovery" (pp. 26-27). A missing premise
+still leaves its argument open.
+
+An Attestation has the signer's 32-byte public key in lowercase hex as
+subject, the signed scope and one signed-original edge to the target ID.
+Require scheme "Ed25519", role, context "research-policy" and signature
+(64 bytes in hex). Verify the signature over this compact UTF-8 JSON array
+and require the key in policy.fields.keys[role].
+
+  ["REP-attestation",target,signer,scope,role,"Ed25519","research-policy"]
+
+Here target is the exact ID string and signer is the Attestation subject.
+
+For a Notice with a target edge into the argument's dependency closure,
+require matching scope, a surviving "notice" attestation and a nonempty
+reason. Actions "withdraw", "challenge" and "replace" open the affected
+warrant. A withdrawal may specify mode and a closed interval of signed
+integer events. A known mismatch on either excludes it. Unknown applicability
+leaves the warrant open. For versioned input corrections use Section 4 and
+the half-open selectors in table-rows.txt or instrument-time.txt.
+
+Apply Section 1.2 (pp. 4-5) to alternatives and Table 3 to the arguments.
+For argument ranges, conditional_result, citations and open_tasks use
+Appendix H, "A common receipt" (pp. 30-31).
+
+For replay and inherited limits see Appendix E,
+"Replaying a historical judgement" (p. 27). Include budget and byte_limit
+in assessment_scope. Link the immediate predecessor via reassessed-from.
+Use previous_receipts for comparisons.
+
+Coverage diagnostics
+
+coverage_reasons maps each observed cause to an array of IDs. Omit empty
+groups. These diagnostics describe the current run, outside the receipt.
+
+  step_budget         Unscanned records or unfinished dependencies at the
+                      step limit. For reviewed-alternatives include the
+                      Argument ID when alternatives x criteria > budget,
+                      even with a complete inventory.
+  byte_budget         Records skipped for lack of bytes. Smaller records
+                      may still fit.
+  unavailable_record  Absent, restricted or opaque notice-search candidates.
+  unavailable_input   Unreadable query inputs or dependencies, including
+                      correction sources.
+  depth_limit         Dependencies beyond the traversal depth limit.
+  unresolved_notice   Notices of uncertain applicability, including direct
+                      withdrawals and linked calibration notices even when
+                      required_notices is empty.
+
+A step_budget or byte_budget entry at unscanned_records_from covers the
+remaining suffix. Causes may coexist. Always check the horizon, frontier
+and open tasks.
+
+Conformance checks
+
+Apply Section 9.4 (pp. 20-21) for suite identity, query, horizon and sources.
+Within each argument's check range, match every required entry to a distinct
+check with the same test and status and all listed input IDs. Accept any
+complete assignment regardless of order, even for overlapping input sets.
+Preserve multiplicity across branches. Reject extra or contradictory
+instances, including checks outside their argument. Other tests may
+supplement the evidence. Include argument IDs, check inputs and each
+citation's record and source in dependencies.
+
+In notice_search.classified_records map exactly the unavailable IDs in
+the key's notice_classifications to one admitted signature each. Include
+the signatures in dependencies. An empty key map permits no classifications.
+
+Match visible_notices exactly. The receipt's applicable_notices is the
+union of the notice IDs in the key's per-argument applicable_notices.
+For each entry require one passing check in that argument, using a
+signature from the entry's signatures and its exact report, if any.
+
+  "notice authority"  [notice, signature, report]
+  "scoped notice"     [notice, signature] when the key's report is null
+
+An exclusion requires an explicit check in the key for that argument.
+Match "notice applicability" or "withdrawal applicability" with status
+"not_applicable" and exact inputs starting with the visible notice ID.
+Only a different argument may apply the excluded notice.
+
+Match reviews to the key. Collect the profile and distinct conditions
+for each argument from both signed reviews and review-criterion tasks
+in the key. Require one profile check with condition IDs in ascending
+order. Require a signature check and a criterion check for each signed
+review, including one with status unknown.
+
+  "warrant profile"     pass, [argument, profile, ...ordered condition IDs]
+  "review signature"    pass, [argument, profile, review, signature]
+  criterion check       signed status, [review]
+
+Use "warrant criterion PROFILE/NAME" or
+"warrant criterion PROFILE/CONDITION/NAME" with the actual IDs and name.
+For a review-criterion task without a signed review, require the
+criterion check with status unknown and inputs [argument, condition]
+or [argument, profile] for an unconditional criterion. Do not supply
+a signature check for a missing review.
+
+Use the same admitted signature in the review entry and check. Compare
+source IDs as sets and include them in dependencies. Multiple locators
+in one source remain part of the signed record. Translated explanations
+do not affect grading. Reject missing, extra or contradictory notice
+and review checks. Byte-identical receipts also require the native
+transcript encoding.
+
+2. Metrology
+
+For simultaneous-bounds require Policy acquisition_basis "admitted-custody".
+Downstream training checks release authority separately. The Claim uses
+unit "um" and a signed threshold t (above, score-above) or a signed pair
+band = [a,b] with a <= b (within, score-within). Integer inputs here are
+64-bit. Require exactly these Argument roles with empty qualifiers, once
+each except reading.
+
+  claim        Target Claim.
+  plan         Plan with unit "um" matching every threshold and band
+               supplied by the Claim.
+  release      Occurrence with a plan edge to that Plan, unsigned
+               sealed < released and concealed = true.
+  calibration  Calibration with unit "um", signed bias, mode string and
+               closed interval [start,end] of signed events.
+  guarantee    Guarantee with a calibration edge to that Calibration,
+               type "simultaneous-absolute" and nonnegative signed radius.
+               Use unit "um" or convert "mm" to "um" by multiplying by 1000.
+  reading      At least two Occurrences in measurement order. Each has a
+               distinct nonblank gauge, signed positions [before,after],
+               matching mode and event, unit "um" and one calibration edge
+               to that Calibration. The paired encoding adds a source string.
+  stability    Occurrence with stable = true.
+
+All roles match the Claim's scope. All except calibration also match its
+subject. The Argument supplies a signed event in the Calibration interval.
+The Calibration supplies the mode. Any explicit event or mode on the Claim,
+Plan, release, Argument, Guarantee or stability record must agree.
+
+Calibration corrections
+
+A direct Notice has one calibration edge to that Calibration and one evidence
+edge to a laboratory Occurrence. Require unit "um", signed replacement bias,
+nonempty mode, a closed event interval and an admitted "calibration"
+attestation. Apply only within scope, mode and interval. For a foreign
+Calibration require the identity evidence in Section 4.2 (p. 10).
+
+The laboratory report must match the Notice's scope, unit and bias.
+If present, its calibration edges must include the Calibration, its mode
+must match the Notice and its interval must cover the event (the whole
+Notice interval if the event is unknown). Check withdrawals of the Notice,
+report and signature. Another admitted signature can replace a withdrawn
+one. An applicable correction without a surviving warrant leaves the
+result unresolved.
+
+Branch calculation
+
+Form one branch per applicable correction in ascending notice ID order.
+With none, use the Calibration bias and notice = null. Compute one interval
+per reading, then the hull and joint over all readings in exact integer
+micrometres.
+
+  d                  = after - before - bias
+  interval [l,h]     = [d - radius, d + radius]
+  hull [L,H]         = [min(l), max(h)]
+  joint [lo,hi]      = [max(l), min(h)]
+
+Apply the physical predicates only if lo <= hi. Any case meeting neither
+test or having lo > hi is unresolved.
+
+  Predicate       Supported              Refuted
+  above           lo > t                 hi <= t
+  within          lo >= a and hi <= b    hi < a or lo > b
+
+  Predicate       Pass                   Otherwise
+  score-above     L > t                  fail
+  score-within    L >= a and H <= b      fail
+
+Record notice, bias, mode, event, intervals in reading order, hull, joint,
+score and physical. Encode signed 128-bit endpoints from -2^63 through
+2^64-1 as JSON integers and all others as canonical decimal strings.
+The two score predicates are check-only with receipt result null.
+
+For certified-hull require one projection edge to a Projection with a
+surviving "projection" attestation. Bind its subject, scope, mode, event,
+unit "um" and supplied threshold or band to the Claim. Decode its ordered
+hull as above. Apply only the score rule. A physical claim stays unresolved
+without the joint warrant.
+
+For raw-change-above use recorded-difference and one reading edge to an
+Occurrence. Match subject, scope, unit and any gauge, event or mode named
+by the Claim. Compare after - before > T for signed threshold T and unit U.
+An optional statement must match one of these forms exactly.
+
+  "The final reading minus the initial reading exceeds T U."
+  "The Q rose by more than T U."
+
+The second requires T >= 0 and a question edge from the Claim to a Question
+of the same subject and scope titled "Did the Q rise or fall?" with Q a
+nonempty alphabetic name. A calibration correction to another use of the
+reading need not defeat this argument.
+
+3. Sources and surveys
+
+For reviewed-warrant apply Appendix H, "A source review" (pp. 31-32),
+with these additional checks.
+
+  Profile     Require nonblank predicate, reviewer_role, criterion names
+              and definitions. Scope reviewed-warrant forbids alternative
+              edges. Scope reviewed-alternatives requires distinct condition
+              IDs and forbids a profile-level polarity.
+  Assessment  Each review edge targets an Assessment with one claim and
+              one warrant-profile edge. Require nonblank observation,
+              reason, limits and each entry in assumptions.
+              The optional reading preserves the reviewer's text. Require
+              a surviving signature under reviewer_role and a readable
+              source-input distinct from the argument, claim, policy,
+              snapshot, profile and all declared conditions.
+  Result      All criteria must pass for pro to support or con to refute.
+              Otherwise the case stays unresolved. A defeated source
+              affects every case that depends on it.
+  reviews     Record argument, profile, criterion, review, signature,
+              sources, status, polarity and condition when present.
+
+For independent-witnesses use source-independence and Section 5.2,
+"Shared witnesses and restricted testimony" (p. 14). Require at least two
+distinct transcription targets, each a Derivation matching Claim subject
+and scope. Trace manuscript edges through Derivations or Occurrences.
+Report documents (distinct transcriptions) and distinct_source_records
+(direct exemplars). If only earlier ancestry reveals the overlap,
+include shared_manuscript.
+
+For both survey methods require at least one response edge. Count each
+target ID once. Each target must be an Occurrence whose scope matches the
+Claim and whose population equals the Claim subject. Let K count distinct
+nonblank respondent strings, compared exactly. Let U count response records
+with a missing, non-string or blank respondent.
+
+For sample-reports use sample-description and unsigned count N.
+
+  Refuted     N < K, or N > K + U when the Claim binds the sample with
+              its own response edges.
+  Supported   U = 0 and N = K.
+  Unresolved  All other cases. An unbound sample has no upper bound.
+
+If U = 0 report unique_reported_units = K. Otherwise report response_records,
+identified_units = K and unidentified_responses = U. List the unidentified
+record IDs in the "respondent identity" check with status unknown.
+
+For population-effect use survey-identification. Counts alone leave the
+result unresolved. Open non-rider-coverage if every sampling_frame is
+"route-riders", otherwise population-coverage. Open causal-identification
+with a comparison edge and causal-comparison without one.
+
+4. Restricted finite natural sets
+
+See Section 5.2, "A proof for a narrower theorem" (p. 14). Match the
+subject and scope of each linked record to the Claim.
+
+least-element
+  Require domain "finite-nat-sets-containing-zero" and unsigned witness 0.
+  Method least-zero uses one proof edge to a Derivation. Require exactly
+  this kernel, ordered steps and conclusion for support.
+
+  kernel      "nat-order-zero"
+  steps       ["member-zero","zero-le-every-nat","least-intro"]
+  conclusion  {"predicate":"least-element","domain":"finite-nat-sets-containing-zero","witness":0}
+
+covers-domain
+  Require domain "nonempty-finite-nat-sets" and restricted_domain
+  "finite-nat-sets-containing-zero". Method domain-inclusion uses one
+  restricted edge to the least-element Claim above. The Argument's witness
+  must be a nonempty array of unsigned integers omitting zero. It refutes
+  coverage. Preserve its order in counterexample.
+
+If supplied, statement must match the corresponding sentence exactly.
+
+  Zero is the least element of every finite natural-number set containing zero.
+  Every nonempty finite set of natural numbers is a finite natural-number set containing zero.

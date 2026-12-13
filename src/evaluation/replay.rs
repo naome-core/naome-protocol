@@ -1,6 +1,6 @@
 use super::{
-    Assessment, OpenTaskKey, OpenTasks, Query, ReadInventory, Receipt, Standing,
-    assess_with_inventory, receipt_document, validate_query,
+    Assessment, AssessmentCoverage, OpenTaskKey, OpenTasks, Query, ReadInventory, Receipt,
+    Standing, assess_with_inventory, receipt_document, validate_query,
 };
 use crate::{
     profile::{Document, Kind},
@@ -19,6 +19,8 @@ pub struct AssessmentScope {
     pub target: Id,
     pub policy: Id,
     pub selected_arguments: super::SelectedArguments,
+    pub budget: usize,
+    pub byte_limit: usize,
     pub freshness_at: Option<u64>,
     pub reassessed_from: Option<Id>,
 }
@@ -30,6 +32,8 @@ impl AssessmentScope {
             target: query.target,
             policy: query.policy,
             selected_arguments: query.arguments.clone(),
+            budget: query.budget,
+            byte_limit: query.byte_limit,
             freshness_at: query.current_at,
             reassessed_from: previous,
         }
@@ -46,9 +50,18 @@ pub struct ReceiptReplay {
     pub assessment_scope: AssessmentScope,
     pub recorded_standing: Option<Standing>,
     pub replayed: Receipt,
+    /// Gaps encountered during this historical replay, even when the receipt differs.
+    pub coverage_reasons: AssessmentCoverage,
     /// Outstanding tasks reported by the predecessor identified in the assessment scope.
     #[serde(skip_serializing_if = "OpenTasks::is_empty")]
     pub carried_open_tasks: OpenTasks,
+}
+
+/// Limits for a successor only. Omitted values retain the predecessor's budget.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReassessmentLimits {
+    pub budget: Option<usize>,
+    pub byte_limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +73,7 @@ pub struct Reassessment {
     pub head: Id,
     pub id: Id,
     pub receipt: Receipt,
+    pub coverage_reasons: AssessmentCoverage,
     /// Outstanding tasks from the reported predecessor that this assessment could not revisit.
     pub carried_open_tasks: OpenTasks,
     /// Task-key differences against the reported predecessor.
@@ -69,6 +83,7 @@ pub struct Reassessment {
 
 pub(crate) struct RebuiltReceipt {
     pub(crate) receipt: Receipt,
+    coverage_reasons: AssessmentCoverage,
     pub(crate) bytes_left: ByteBudget,
     pub(crate) identity: Id,
     carried_open_tasks: OpenTasks,
@@ -167,6 +182,7 @@ pub(crate) fn rebuild_receipt(
     };
     let Assessment {
         receipt,
+        coverage_reasons,
         mut read_budget,
         ..
     } = assessment;
@@ -182,6 +198,7 @@ pub(crate) fn rebuild_receipt(
     let identity = Id::record(&document.encode(Id::blob(&grant))?.encode());
     Ok(RebuiltReceipt {
         receipt,
+        coverage_reasons,
         bytes_left: read_budget.into_bytes(),
         identity,
         carried_open_tasks,
@@ -355,6 +372,7 @@ impl Archive {
                 matches: replay.identity == id,
                 recorded_standing: recorded.field("result")?,
                 replayed: replay.receipt,
+                coverage_reasons: replay.coverage_reasons,
                 carried_open_tasks: replay.carried_open_tasks,
             })
         })
@@ -368,17 +386,39 @@ impl Archive {
         arguments: &[Id],
         current_at: Option<u64>,
     ) -> Result<Reassessment> {
+        self.reassess_with_limits(
+            head,
+            previous,
+            arguments,
+            current_at,
+            ReassessmentLimits::default(),
+        )
+    }
+
+    /// Reassess with explicit resource limits, preserving the original query for replay.
+    pub fn reassess_with_limits(
+        &self,
+        head: Id,
+        previous: Id,
+        arguments: &[Id],
+        current_at: Option<u64>,
+        limits: ReassessmentLimits,
+    ) -> Result<Reassessment> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let view = self.inventory_reader(head)?;
         let recorded = view.read(previous)?;
         let mut query = native_assessment_query(&recorded)?;
+        query.budget = limits.budget.unwrap_or(query.budget);
+        query.byte_limit = limits.byte_limit.unwrap_or(query.byte_limit);
+        super::validate_limits(query.budget, query.byte_limit)?;
         let original: Receipt = recorded.field("original_transcript")?;
         query
             .arguments
             .include(super::SelectedArguments::try_from(arguments.to_vec())?);
         query.current_at = current_at.or(query.current_at);
         let original_tasks = reported_tasks(&recorded, original.open_tasks)?;
-        let mut assessment = super::assess_in(self, &view, &query, &mut ReadInventory::default())?;
+        let mut assessment =
+            super::assess_in(self, &view, &query, &mut ReadInventory::default(), None)?;
         let carried_open_tasks = assessment.unchecked_tasks(&original_tasks);
         let id = super::deposit_receipt_in(
             &view,
@@ -405,6 +445,7 @@ impl Archive {
             new_open_tasks,
             cleared_open_tasks,
             receipt,
+            coverage_reasons: assessment.coverage_reasons,
             carried_open_tasks,
         };
         tx.commit()?;

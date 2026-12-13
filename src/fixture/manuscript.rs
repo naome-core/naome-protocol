@@ -296,6 +296,12 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                         let profile = arg.one("warrant-profile")?;
                         checks.push(RequiredCheck::new(
                             id,
+                            "review signature",
+                            Status::Pass,
+                            vec![review],
+                        ));
+                        checks.push(RequiredCheck::new(
+                            id,
                             format!("warrant criterion {profile}/reading"),
                             Status::Pass,
                             vec![review],

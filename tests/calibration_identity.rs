@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
-    evaluation::{Query, Standing, Status, assess, deposit_receipt},
+    evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
     fixture::{self, put},
     learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, Link, PUBLIC, link},
@@ -547,6 +547,45 @@ fn an_attestation_withdrawal_crosses_calibrations_only_for_an_admitted_signer() 
 }
 
 #[test]
+fn coverage_reports_a_linked_correction_with_an_unknown_interval() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    let mut correction = a.read(&trial.imported, trial.correction, "read")?;
+    correction.fields.insert("interval".into(), json!([2, 1]));
+    let notice = a.document(&correction, Id::blob(PUBLIC))?;
+    fixture::sign(a, notice, FOREIGN, "calibration", 1)?;
+    let (_, unlinked) = assess_with_coverage(a, &trial.head()?, &trial.measured)?;
+    assert!(unlinked.unresolved_notice.is_empty());
+    trial.identity(
+        trial.local_calibration,
+        trial.local_original,
+        "execution",
+        "complete",
+        Status::Pass,
+        8,
+    )?;
+    let head = trial.head()?;
+    let mut q = trial.measured.clone();
+    assert!(q.required_notices.is_empty());
+    for required in [false, true] {
+        if required {
+            q.required_notices.push(notice);
+        }
+        let report = a.assess_and_deposit_report(head.id()?, &q)?;
+        assert_eq!(report.receipt.result, Some(Standing::Unresolved));
+        assert!(!report.receipt.applicable_notices.contains(&notice));
+        assert_eq!(
+            json!(report.coverage_reasons),
+            json!({"unresolved_notice":[notice]})
+        );
+        let replay = a.replay_local_assessment(report.id)?;
+        assert!(replay.matches);
+        assert_eq!(replay.coverage_reasons, report.coverage_reasons);
+    }
+    Ok(())
+}
+
+#[test]
 fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<()> {
     let trial = Scenario::new()?;
     let a = &trial.archive;
@@ -682,6 +721,42 @@ fn delegate(
         arguments: argument.into(),
         ..query.clone()
     })
+}
+
+#[test]
+fn delegated_corrections_report_missing_foreign_inputs() -> Result<()> {
+    let trial = Scenario::new()?;
+    let archive = &trial.archive;
+    let query = delegate(archive, &trial.before, &trial.measured, Standing::Supported)?;
+    trial.identity(
+        trial.local_calibration,
+        trial.local_original,
+        "execution",
+        "complete",
+        Status::Pass,
+        8,
+    )?;
+    let public = Id::blob(PUBLIC);
+    let source = archive.blob(b"foreign reference", public)?.id;
+    let mut correction = archive.read(&trial.imported, trial.correction, "read")?;
+    correction.inputs.push(link("source-input", source));
+    let notice = archive.document(&correction, public)?;
+    fixture::sign(archive, notice, FOREIGN, "calibration", 1)?;
+    let head = trial.head()?;
+    let mut partial = archive.export(&head, "read")?;
+    partial.packets.retain(|p| p.id != source);
+    partial.omitted.insert(source);
+    let mut peer = Archive::memory()?;
+    peer.import_trusted_bundle(&partial)?;
+    let (receipt, gaps) = assess_with_coverage(&peer, &head, &query)?;
+    assert_eq!(receipt.frontier, [source].into());
+    assert_eq!(gaps.unavailable_input, receipt.frontier);
+    assert_eq!(receipt.result, Some(Standing::Unresolved));
+    let (complete, gaps) = assess_with_coverage(archive, &head, &query)?;
+    assert_eq!(gaps, Default::default());
+    assert!(complete.applicable_notices.contains(&notice));
+    assert_eq!(complete.result, Some(Standing::Unresolved));
+    Ok(())
 }
 
 #[test]

@@ -1,7 +1,33 @@
-use crate::profile::PublicKey;
-use crate::wire::Id;
+use crate::{
+    evaluation::{AssessmentSession, Query, QueryInput},
+    profile::PublicKey,
+    store::Archive,
+    wire::Id,
+};
+use anyhow::Result;
 use clap::Args;
+use serde::Deserialize;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssessmentRequest {
+    head: Id,
+    query: QueryInput,
+}
+
+pub(super) fn assessment_session(
+    archive: &Archive,
+    input: impl BufRead,
+    output: impl Write,
+) -> Result<()> {
+    let mut session = AssessmentSession::new(archive);
+    super::session::serve(input, output, |request: AssessmentRequest| {
+        let query = Query::try_from(request.query)?;
+        session.assess_and_deposit_report(request.head, &query)
+    })
+}
 
 #[derive(Args)]
 pub struct CaptureArguments {
@@ -36,7 +62,8 @@ pub struct QuestionArguments {
 #[derive(Args)]
 pub struct ReplayArguments {
     pub(super) receipt: Id,
-    /// Select the enclosing snapshot. Direct replay requires the original horizon to be independently admitted.
+    /// Select the enclosing snapshot. On receipt_horizon_not_admitted, supply this option.
+    /// On receipt_inventory_outside_view, select or import a snapshot enclosing the original inventory.
     #[arg(long)]
     pub(super) head: Option<Id>,
     /// Print the replay report and exit unsuccessfully if the receipt differs.
@@ -55,4 +82,10 @@ pub struct ReassessArguments {
     /// Override the saved query time for freshness checks.
     #[arg(long)]
     pub(super) at: Option<u64>,
+    /// Override the saved step budget for the successor only (maximum 100000).
+    #[arg(long)]
+    pub(super) budget: Option<usize>,
+    /// Override the saved byte limit for the successor only (maximum 134217728 bytes, 128 MiB).
+    #[arg(long)]
+    pub(super) byte_limit: Option<usize>,
 }

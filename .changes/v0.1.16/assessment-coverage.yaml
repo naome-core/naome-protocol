@@ -1,0 +1,4 @@
+kind: change
+body: Assessment, session, reassessment and replay reports group gaps by cause and record ID in coverage_reasons. They identify arguments over the review step budget and flag uncertain withdrawals and linked calibration notices even when required_notices is empty. Stored receipt identities are unchanged.
+custom:
+  area: Evidence coverage

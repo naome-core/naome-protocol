@@ -1,9 +1,9 @@
 //! Ranked local retrieval over a fixed archive snapshot.
 
+use crate::payload::{json_media_type, media_type};
 use crate::{profile::Kind, wire::Id};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 
 #[cfg(feature = "semantic-search")]
 mod gemma;
@@ -51,7 +51,10 @@ pub enum EmbeddingInput {
 
 /// Maximum encoded media size per archive descriptor or query file.
 pub const MAX_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum non-chunk inputs examined for a single search hit.
+pub const MAX_LINK_CANDIDATES: usize = 64;
 pub(crate) const MAX_TEXT_QUERY_BYTES: usize = 4096;
+pub(crate) const MAX_QUERY_PASSAGES: usize = 24;
 
 #[derive(Clone, Copy)]
 pub enum SearchInput<'a> {
@@ -95,24 +98,14 @@ pub struct MediaPart {
     pub vector: Vec<f32>,
 }
 
-pub(crate) fn media_type(value: &str) -> Cow<'_, str> {
-    let value = value.split(';').next().unwrap_or_default().trim();
-    if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        Cow::Owned(value.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(value)
-    }
-}
-
 pub fn text_media(value: &str) -> bool {
     let value = media_type(value);
     value.starts_with("text/")
-        || value.ends_with("+json")
+        || json_media_type(&value)
         || value.ends_with("+xml")
         || matches!(
             value.as_ref(),
-            "application/json"
-                | "application/x-ndjson"
+            "application/x-ndjson"
                 | "application/xml"
                 | "application/javascript"
                 | "application/yaml"
@@ -157,6 +150,8 @@ pub struct SearchOptions<'a> {
     pub subject: Option<&'a str>,
     pub scope: Option<&'a str>,
     pub limit: usize,
+    /// Return up to this many verified, readable links per hit. Zero skips the preview.
+    pub link_limit: usize,
     pub index_budget: usize,
     pub vector_budget: usize,
 }
@@ -169,6 +164,7 @@ impl Default for SearchOptions<'_> {
             subject: None,
             scope: None,
             limit: 10,
+            link_limit: 8,
             index_budget: 512,
             vector_budget: 50_000,
         }
@@ -194,6 +190,95 @@ pub enum SearchLocation {
     },
 }
 
+/// An invalid numeric search option. A missing maximum means that the
+/// search imposes no upper bound beyond the integer type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SearchLimitExceeded {
+    pub field: &'static str,
+    pub requested: usize,
+    pub minimum: usize,
+    pub maximum: Option<usize>,
+}
+
+/// The CLI advertises these same bounds before a caller selects a search budget.
+#[derive(Clone, Copy)]
+pub(crate) struct SearchLimit {
+    pub field: &'static str,
+    pub minimum: usize,
+    pub maximum: Option<usize>,
+}
+
+impl SearchLimit {
+    pub const HITS: Self = Self {
+        field: "limit",
+        minimum: 1,
+        maximum: Some(100),
+    };
+    pub const LINKS: Self = Self {
+        field: "link_limit",
+        minimum: 0,
+        maximum: Some(MAX_LINK_CANDIDATES),
+    };
+    pub const INDEX: Self = Self {
+        field: "index_budget",
+        minimum: 1,
+        maximum: None,
+    };
+    pub const VECTORS: Self = Self {
+        field: "vector_budget",
+        minimum: 1,
+        maximum: None,
+    };
+
+    pub fn check(self, requested: usize) -> Result<(), SearchLimitExceeded> {
+        if requested < self.minimum || self.maximum.is_some_and(|max| requested > max) {
+            return Err(SearchLimitExceeded {
+                field: self.field,
+                requested,
+                minimum: self.minimum,
+                maximum: self.maximum,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl SearchOptions<'_> {
+    /// Validate the same limits used for exact, ranked and prepared searches.
+    pub fn validate(&self) -> Result<(), SearchLimitExceeded> {
+        SearchLimit::LINKS.check(self.link_limit)?;
+        SearchLimit::HITS.check(self.limit)?;
+        SearchLimit::INDEX.check(self.index_budget)?;
+        SearchLimit::VECTORS.check(self.vector_budget)
+    }
+}
+
+impl std::fmt::Display for SearchLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "search {} must be ", self.field)?;
+        match self.maximum {
+            Some(max) => write!(f, "between {} and {max}", self.minimum),
+            None => write!(f, "at least {}", self.minimum),
+        }
+    }
+}
+
+impl std::error::Error for SearchLimitExceeded {}
+
+/// Per-hit coverage of non-chunk inputs, independent of ranking and index coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkPreview {
+    /// All non-chunk inputs were readable and are present.
+    Complete,
+    /// The caller disabled link resolution.
+    Omitted,
+    /// The document or an input was unavailable. No unexamined suffix remains.
+    Unavailable,
+    /// The output limit or candidate bound left inputs unexamined.
+    Truncated,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub id: Id,
@@ -211,6 +296,7 @@ pub struct SearchHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_similarity: Option<f32>,
     pub links: Vec<crate::profile::Link>,
+    pub link_preview: LinkPreview,
 }
 
 #[derive(Debug, Serialize)]

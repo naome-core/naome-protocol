@@ -85,7 +85,10 @@ impl Id {
         };
         Self::checked_reference(*s, *c, d)
     }
-    fn checked_reference(suite: u64, class: u64, digest: &[u8]) -> Result<Self> {
+    pub(crate) fn reference_parts(&self) -> (u8, u8, &[u8; 32]) {
+        (self.suite, self.class, &self.digest)
+    }
+    pub(crate) fn checked_reference(suite: u64, class: u64, digest: &[u8]) -> Result<Self> {
         ensure!(
             matches!((suite, class), (1, 0) | (1, 1)),
             "unknown reference suite or class"

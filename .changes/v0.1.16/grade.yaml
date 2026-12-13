@@ -1,0 +1,5 @@
+kind: upgrade
+body: Grading matches overlapping checks in any order and verifies dependencies, signed classifications, notice authority, explicit exclusions, laboratory reports and signed reviews. It accepts multiple locators in one source and distinguishes missing reviews from signed unknown judgements. The updated evidence key changes the suite ID.
+custom:
+  area: Conformance
+  action: Regenerate the trial or obtain the updated evidence key from the adjudicator. Independently pin the new suite ID before grading.

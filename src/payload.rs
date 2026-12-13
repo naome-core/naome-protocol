@@ -8,10 +8,28 @@ use rusqlite::{Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::{
+    borrow::Cow,
+    io::{Read, Write},
+};
 
 const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";
 pub(crate) const CAPTURED_EVIDENCE_SCOPE: &str = "captured-evidence";
+
+/// Compare the media type independently of spelling and parameters. The exact
+/// declared representation remains part of the descriptor's identity.
+pub(crate) fn media_type(value: &str) -> Cow<'_, str> {
+    let value = value.split(';').next().unwrap_or_default().trim();
+    if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(value.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
+pub(crate) fn json_media_type(media: &str) -> bool {
+    media == "application/json" || media.ends_with("+json")
+}
 
 /// Result recorded by the native exact-byte check. Only `Verified` establishes a match.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -233,6 +251,10 @@ impl Archive {
 }
 
 impl Document {
+    pub(crate) fn declares_json(&self) -> bool {
+        json_media_type(&media_type(&self.subject))
+    }
+
     /// A reported observation has a result. Confirmed non-execution has none.
     pub(crate) fn payload_check_result(&self, execution: &str) -> Result<Option<bool>> {
         if execution == "not-executed" {

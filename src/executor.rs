@@ -180,7 +180,7 @@ impl Archive {
                 let report = if s.objects.contains(&id) {
                     self.read(s, id, "read")?
                 } else {
-                    self.read_with(id, |key| self.resolve_local(key))?
+                    self.read_local(id)?
                 };
                 ensure!(
                     self.readback_state(r, &report)? == state,
@@ -277,7 +277,7 @@ impl Archive {
     }
     /// Check a witness against the decision already authenticated by this ledger.
     fn readback_state(&self, req: &Request, d: &Document) -> Result<String> {
-        let decision = self.read_with(req.decision, |id| self.resolve_local(id))?;
+        let decision = self.read_local(req.decision)?;
         ensure!(
             d.kind == Kind::Occurrence
                 && d.subject == req.subject
@@ -288,8 +288,7 @@ impl Archive {
         );
         let state: String = d.field("execution")?;
         d.check_reported_action(&req.operation, || {
-            self.read_with(decision.one("plan")?, |id| self.resolve_local(id))?
-                .one("descriptor")
+            self.read_local(decision.one("plan")?)?.one("descriptor")
         })?;
         ensure!(
             ["observed", "not-executed"].contains(&state.as_str()),
@@ -309,17 +308,30 @@ impl Archive {
         signature: Id,
         keys: &BTreeSet<PublicKey>,
     ) -> Result<ReconciledReadback> {
+        self.reconcile_with(attempt, occurrence, signature, keys, |id| {
+            self.read(s, id, "read")
+        })
+    }
+
+    pub(crate) fn reconcile_with(
+        &self,
+        attempt: &str,
+        occurrence: Id,
+        signature: Id,
+        keys: &BTreeSet<PublicKey>,
+        read: impl Fn(Id) -> Result<Document>,
+    ) -> Result<ReconciledReadback> {
         let input: Vec<u8> =
             self.db
                 .query_row("SELECT request FROM attempts WHERE id=?", [attempt], |r| {
                     r.get(0)
                 })?;
         let req: Request = serde_json::from_slice(&input)?;
-        let d = self.read(s, occurrence, "read")?;
+        let d = read(occurrence)?;
         let state = self.readback_state(&req, &d)?;
         let attestation = ReadbackAttestation::verify(
             signature,
-            &self.read(s, signature, "read")?,
+            &read(signature)?,
             occurrence,
             &d.scope,
             Some(keys),

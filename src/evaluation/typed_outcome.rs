@@ -1,5 +1,7 @@
 //! Keep conditional target values and omissions attached to the warrants that supplied them.
-use super::{ArgumentEvidence, EvaluationContext, Receipt, ReceiptBranch, Standing, WarrantBasis};
+use super::{
+    ArgumentEvidence, EvaluationContext, Method, Receipt, ReceiptBranch, Standing, WarrantBasis,
+};
 use crate::{
     profile::{Document, Kind},
     training_target::{AttestedTarget, EventStatus, TrainingTarget},
@@ -159,7 +161,7 @@ impl Receipt {
         for arg in &self.argument_evidence {
             // Only an attributed review is known to contribute a judgement
             // without reporting a value. An opaque positive warrant can omit one.
-            if arg.method.as_deref() == Some(super::reviewed_warrant::METHOD) {
+            if arg.method.as_deref().map(Method::identify) == Some(Method::ReviewedWarrant) {
                 continue;
             }
             let branches = self

@@ -3,7 +3,10 @@
 use anyhow::{Result, ensure};
 use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
-    evaluation::{QuestionCoverageReason, ReadStatus, assess, default_byte_limit, deposit_receipt},
+    evaluation::{
+        MAX_EVALUATION_BYTE_LIMIT, QuestionCoverageReason, ReadStatus, assess,
+        assess_with_coverage, default_byte_limit, deposit_receipt,
+    },
     fixture,
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     store::{Archive, ArchiveError},
@@ -422,6 +425,7 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
         assessment["assessment_scope"],
         json!({
             "evidence_head":first,"target":claim,"policy":policy,"selected_arguments":[argument],
+            "budget":100,"byte_limit":default_byte_limit(),
             "freshness_at":null,"reassessed_from":null
         })
     );
@@ -1045,6 +1049,245 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
             .one("reassessed-from")?,
         identifier(&last_predecessor).parse::<Id>()?
     );
+    Ok(())
+}
+
+#[test]
+fn coverage_distinguishes_the_same_frontier_and_mixed_causes_without_changing_receipts()
+-> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let mut query = case.queries[2].clone();
+    query.byte_limit = 128 * 1024;
+    let large = fixture::put(
+        &archive,
+        Kind::Occurrence,
+        "long trace",
+        "trial",
+        json!({"trace": "x".repeat(256 * 1024)}),
+        vec![],
+    )?;
+    let other = fixture::put(
+        &archive,
+        Kind::Occurrence,
+        "second trace",
+        "trial",
+        json!({}),
+        vec![],
+    )?;
+    let horizon = archive.snapshot("additional observations", [case.published].into())?;
+    let head = horizon.id()?;
+    let complete = archive.assess_and_deposit_report(head, &query)?;
+    assert_eq!(complete.coverage_reasons.byte_budget, [large].into());
+    assert!(complete.coverage_reasons.unavailable_record.is_empty());
+    assert_eq!(complete.receipt.frontier, [large].into());
+    assert_eq!(
+        complete.id,
+        deposit_receipt(&archive, &horizon, &query, &complete.receipt)?
+    );
+    let replay = archive.replay_local_assessment(complete.id)?;
+    assert!(replay.matches);
+    assert_eq!(replay.coverage_reasons, complete.coverage_reasons);
+
+    let receive_without = |missing| -> Result<Archive> {
+        let mut bundle = archive.export(&horizon, "read")?;
+        bundle.packets.retain(|packet| packet.id != missing);
+        bundle.omitted.insert(missing);
+        let mut peer = Archive::memory()?;
+        peer.import_trusted_bundle(&bundle)?;
+        Ok(peer)
+    };
+    let peer = receive_without(large)?;
+    let sparse = peer.assess_and_deposit_report(head, &query)?;
+    assert_eq!(sparse.receipt.frontier, complete.receipt.frontier);
+    assert!(sparse.coverage_reasons.byte_budget.is_empty());
+    assert_eq!(sparse.coverage_reasons.unavailable_record, [large].into());
+
+    let mixed = receive_without(other)?;
+    let horizon = mixed.head(head)?;
+    let (partial, reasons) = assess_with_coverage(&mixed, &horizon, &query)?;
+    assert_eq!(partial.frontier, [large, other].into());
+    assert_eq!(reasons.byte_budget, [large].into());
+    assert_eq!(reasons.unavailable_record, [other].into());
+    query.byte_limit = default_byte_limit();
+    let (partial, reasons) = assess_with_coverage(&mixed, &horizon, &query)?;
+    assert!(!partial.horizon_complete);
+    assert_eq!(partial.frontier, [other].into());
+    assert!(reasons.byte_budget.is_empty());
+    assert_eq!(reasons.unavailable_record, [other].into());
+
+    query.budget = 0;
+    query.byte_limit = 0;
+    let (partial, reasons) = assess_with_coverage(&mixed, &horizon, &query)?;
+    let first = partial.unscanned_records_from.unwrap();
+    assert_eq!(reasons.byte_budget, [first].into());
+    assert_eq!(reasons.step_budget, [first].into());
+    assert!(reasons.unavailable_record.is_empty());
+    Ok(())
+}
+
+#[test]
+fn coverage_keeps_argument_limits_separate_from_unavailable_inputs() -> Result<()> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let mut query = case.queries[2].clone();
+    let mut argument = archive.read_head(case.s0, query.arguments[0], "read")?;
+    let public = Id::blob(PUBLIC);
+    let mut chain = case.calibration;
+    for _ in 0..50 {
+        chain = fixture::put(
+            &archive,
+            Kind::Derivation,
+            "trace",
+            "study",
+            json!({}),
+            vec![link("input", chain)],
+        )?;
+    }
+    argument.inputs.push(link("trace", chain));
+    for index in 0..160u16 {
+        let id = archive.blob(&index.to_be_bytes(), public)?.id;
+        argument.inputs.push(link("source-input", id));
+    }
+    query.arguments = archive.document(&argument, public)?.into();
+    let view = archive.snapshot("extended argument", [case.published].into())?;
+    query.budget = view.objects.iter().filter(|id| id.is_record()).count();
+    let (receipt, gaps) = assess_with_coverage(&archive, &view, &query)?;
+    assert!(receipt.horizon_complete && !receipt.frontier.is_empty());
+    assert_eq!(receipt.frontier, gaps.step_budget);
+    assert!(gaps.unavailable_input.is_empty());
+    query.budget = 10000;
+    let (receipt, gaps) = assess_with_coverage(&archive, &view, &query)?;
+    assert_eq!(gaps.depth_limit.len(), 1);
+    assert_eq!(receipt.frontier, gaps.depth_limit);
+    assert!(gaps.step_budget.is_empty() && gaps.unavailable_input.is_empty());
+
+    let mut required = case.queries[2].clone();
+    required.required_notices = vec![Id::record(b"first"), Id::record(b"second")];
+    let (receipt, gaps) = assess_with_coverage(&archive, &view, &required)?;
+    assert!(!receipt.horizon_complete);
+    assert_eq!(
+        gaps.unresolved_notice,
+        required.required_notices.into_iter().collect()
+    );
+    Ok(())
+}
+
+#[test]
+fn reassessment_overrides_only_requested_limits_and_replays_every_generation() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let path = root.join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive)?;
+    let mut query = case.queries[2].clone();
+    query.budget = 1;
+    query.byte_limit = 128 * 1024;
+    let (first, original) = archive.assess_and_deposit(case.s0, &query)?;
+    let large = fixture::put(
+        &archive,
+        Kind::Occurrence,
+        "additional trace",
+        "trial",
+        json!({"trace": "x".repeat(256 * 1024)}),
+        vec![],
+    )?;
+    let head = archive
+        .snapshot_id("new evidence", [case.published].into())?
+        .to_string();
+    let first = first.to_string();
+    let base = ["reassess", &first, "--head", &head];
+    let unchanged = run(&path, root, &base)?;
+    let start = &unchanged["receipt"]["unscanned_records_from"];
+    assert!(start.is_string());
+    assert_eq!(
+        unchanged["coverage_reasons"],
+        json!({"step_budget":[start]})
+    );
+    let steps = run(&path, root, &[&base[..], &["--budget", "100000"]].concat())?;
+    assert_eq!(steps["coverage_reasons"], json!({"byte_budget":[large]}));
+    assert_eq!(steps["receipt"]["result"], "unresolved");
+    assert_eq!(steps["cleared_open_tasks"], json!([]));
+    let later = archive
+        .snapshot_id("new assessment", [head.parse()?].into())?
+        .to_string();
+    let previous = identifier(&steps["id"]);
+    let next = run(
+        &path,
+        root,
+        &[
+            "reassess",
+            previous,
+            "--head",
+            &later,
+            "--byte-limit",
+            "134217728",
+        ],
+    )?;
+    assert_eq!(next["coverage_reasons"], json!({}));
+    assert_eq!(next["receipt"]["result"], "supported");
+    assert_eq!(next["assessment_scope"]["reassessed_from"], previous);
+    assert_eq!(next["cleared_open_tasks"], steps["receipt"]["open_tasks"]);
+    assert_eq!(next["carried_open_tasks"], json!([]));
+    let issued = archive
+        .snapshot_id("all reports", [later.parse()?].into())?
+        .to_string();
+    for (id, budget, bytes, prior) in [
+        (first.as_str(), 1, query.byte_limit, None),
+        (
+            identifier(&unchanged["id"]),
+            1,
+            query.byte_limit,
+            Some(first.as_str()),
+        ),
+        (previous, 100000, query.byte_limit, Some(first.as_str())),
+        (
+            identifier(&next["id"]),
+            100000,
+            MAX_EVALUATION_BYTE_LIMIT,
+            Some(previous),
+        ),
+    ] {
+        let doc = run(&path, root, &["show", &issued, id])?;
+        let saved = &doc["fields"]["original_query"];
+        assert_eq!(saved["budget"], budget);
+        assert_eq!(saved["byte_limit"], bytes);
+        assert_eq!(saved["previous_receipts"], json!([]));
+        let replay = run(&path, root, &["replay", id, "--require-match"])?;
+        assert_eq!(replay["matches"], true);
+        assert_eq!(replay["assessment_scope"]["budget"], budget);
+        assert_eq!(replay["assessment_scope"]["byte_limit"], bytes);
+        assert_eq!(replay["assessment_scope"]["reassessed_from"], json!(prior));
+        if id == first {
+            assert_eq!(replay["replayed"], json!(original));
+        }
+    }
+
+    let before = fs::read(&path)?;
+    for (flag, value, field, maximum) in [
+        ("--budget", "100001", "budget", 100000),
+        (
+            "--byte-limit",
+            "134217729",
+            "byte_limit",
+            MAX_EVALUATION_BYTE_LIMIT,
+        ),
+    ] {
+        let failed = invoke(&path, root, &[&base[..], &[flag, value]].concat())?;
+        assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(error["code"], "assessment_limit_exceeded");
+        assert_eq!(error["field"], field);
+        assert_eq!(error["maximum"], maximum);
+        assert_eq!(error["requested"], maximum + 1);
+    }
+    let failed = invoke(&path, root, &[&base[..], &["--byte-limit", "1"]].concat())?;
+    assert!(!failed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&failed.stderr)?["code"],
+        "byte_budget_exhausted"
+    );
+    assert_eq!(fs::read(&path)?, before);
     Ok(())
 }
 
@@ -1677,6 +1920,14 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
     let path = root.join("archive.sqlite");
+    let help = invoke(&path, root, &["assess", "--help"])?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    let limits = &run(&path, root, &["capabilities"])?["assessment_limits"];
+    let mib = |field: &str| limits[field].as_u64().unwrap() >> 20;
+    assert!(help.contains(&format!("defaults to {} MiB", mib("default_bytes"))));
+    assert!(help.contains(&format!("up to {} MiB", mib("max_bytes"))));
+    assert!(!help.contains(&format!("up to {} MiB", mib("default_bytes"))));
     let archive = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
     let case = fixture::seed(&archive)?;
@@ -1694,7 +1945,7 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let before = fs::read(&path)?;
     for (steps, bytes) in [
         (100_001, default_byte_limit()),
-        (100_000, default_byte_limit() + 1),
+        (100_000, MAX_EVALUATION_BYTE_LIMIT + 1),
     ] {
         query.budget = steps;
         query.byte_limit = bytes;
@@ -1702,6 +1953,10 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
         fs::write(root.join("query.json"), serde_json::to_vec(&query)?)?;
         let rejected = invoke(&path, root, &["assess", &head, "query.json"])?;
         assert!(!rejected.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
+            "assessment_limit_exceeded"
+        );
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("receipt evaluation budget"));
         assert_eq!(fs::read(&path)?, before);
     }
@@ -1724,6 +1979,170 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let strict = invoke(&path, root, &["replay", receipt, "--require-match"])?;
     assert!(!strict.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&strict.stdout)?, ordinary);
+    Ok(())
+}
+
+#[test]
+fn json_sessions_recover_per_line_and_stop_at_the_same_byte_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sessions.sqlite");
+    let archive = Archive::open(&path)?;
+    let study = fixture::seed(&archive)?;
+    let head = study.s0;
+    drop(archive);
+    for (command, request) in [
+        (
+            "assess-session",
+            json!({"head":head, "query":study.queries[2]}),
+        ),
+        (
+            "search-session",
+            json!({"op":"find","head":head,"query":study.queries[2].target}),
+        ),
+    ] {
+        let good = serde_json::to_vec(&request)?;
+        let mut line = good.clone();
+        line.resize(65_535, b' ');
+        let input = [line.as_slice(), b"\n\xff\n{\n", &good].concat();
+        let out = invoke_stdin(&path, dir.path(), &[command], &input)?;
+        assert!(
+            out.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let replies: Vec<Value> = String::from_utf8(out.stdout)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(replies.len(), 4);
+        assert!(replies[0].get("ok").is_some(), "{command}: {}", replies[0]);
+        assert_eq!(replies[1]["code"], "invalid_json");
+        assert_eq!(replies[2]["code"], "invalid_json");
+        assert!(replies[3].get("ok").is_some());
+        // The delimiter counts. A terminal error never executes a truncated request.
+        line.extend_from_slice(b" \n");
+        let out = invoke_stdin(&path, dir.path(), &[command], &line)?;
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(err["code"], "session_request_too_large");
+        assert_eq!(err["maximum_bytes"], 65_536);
+        assert_eq!(err["terminal"], true);
+    }
+    Ok(())
+}
+
+#[test]
+fn assessment_session_reuses_verified_records_at_new_heads_and_observes_withdrawal() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join("session.sqlite");
+    let archive = Archive::open(&path)?;
+    let case = fixture::seed(&archive)?;
+    let public = Id::blob(PUBLIC);
+    let mut query = case.queries[2].clone();
+    let evidence = archive.blob(b"Additional field observation", public)?.id;
+    let mut argument = archive.read_head(case.s0, query.arguments[0], "read")?;
+    let mut stability = archive.read_head(case.s0, argument.one("stability")?, "read")?;
+    stability.inputs.push(link("source-input", evidence));
+    let stability = archive.document(&stability, public)?;
+    argument
+        .inputs
+        .iter_mut()
+        .find(|edge| edge.role == "stability")
+        .unwrap()
+        .target = stability;
+    query.arguments = archive.document(&argument, public)?.into();
+    let first = archive.snapshot_id("before correction", [case.published].into())?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nao"))
+        .current_dir(root)
+        .env("NAO_ARCHIVE", &path)
+        .arg("assess-session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut requests = child.stdin.take().unwrap();
+    let mut responses = BufReader::new(child.stdout.take().unwrap());
+    let mut score = |head: Id, query: &naome_protocol::evaluation::Query| -> Result<Value> {
+        serde_json::to_writer(&mut requests, &json!({"head": head, "query": query}))?;
+        requests.write_all(b"\n")?;
+        requests.flush()?;
+        let mut line = String::new();
+        responses.read_line(&mut line)?;
+        let response: Value = serde_json::from_str(&line)?;
+        ensure!(response["ok"].is_object(), "{response}");
+        let cold = invoke_stdin(
+            &path,
+            root,
+            &["assess", &head.to_string(), "-"],
+            &serde_json::to_vec(query)?,
+        )?;
+        ensure!(
+            cold.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cold.stderr)
+        );
+        let cold: Value = serde_json::from_slice(&cold.stdout)?;
+        assert_eq!(response["ok"]["id"], cold["id"]);
+        assert_eq!(response["ok"]["receipt"], cold["receipt"]);
+        assert_eq!(response["ok"]["coverage_reasons"], cold["coverage_reasons"]);
+        Ok(response["ok"].clone())
+    };
+
+    let original = score(first, &query)?;
+    assert_eq!(original["receipt"]["result"], "supported");
+    assert_eq!(original["notice_scan_work"]["reused_records"], 0);
+
+    let notice = fixture::notice(&archive, case.calibration, 80, 1)?;
+    let updated = archive.snapshot_id("after correction", [first].into())?;
+    let newer = score(updated, &query)?;
+    assert_eq!(newer["receipt"]["result"], "refuted");
+    assert_eq!(newer["receipt"]["applicable_notices"], json!([notice]));
+    assert_eq!(
+        newer["notice_scan_work"]["reused_records"],
+        original["notice_scan_work"]["decoded_records"]
+    );
+    assert!(
+        newer["notice_scan_work"]["decoded_records"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+
+    let historical = score(first, &query)?;
+    assert_eq!(historical["id"], original["id"]);
+    assert_eq!(historical["notice_scan_work"]["decoded_records"], 0);
+    let mut limited = query.clone();
+    limited.budget = 1;
+    let partial = score(first, &limited)?;
+    assert_eq!(partial["receipt"]["horizon_complete"], false);
+    assert_eq!(
+        partial["coverage_reasons"],
+        json!({"step_budget": [partial["receipt"]["unscanned_records_from"]]})
+    );
+
+    archive.withdraw(evidence)?;
+    let after_withdrawal = score(updated, &query)?;
+    assert_eq!(after_withdrawal["notice_scan_work"]["reused_records"], 0);
+    assert_eq!(after_withdrawal["receipt"]["result"], "unresolved");
+    assert_eq!(
+        after_withdrawal["coverage_reasons"],
+        json!({"unavailable_input":[evidence]})
+    );
+    assert!(
+        after_withdrawal["receipt"]["frontier"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(evidence))
+    );
+
+    drop(requests);
+    assert!(child.wait()?.success());
     Ok(())
 }
 
@@ -1905,10 +2324,37 @@ fn a_detached_receipt_uses_its_verified_enclosing_snapshot() -> Result<()> {
     );
     drop(receiver);
 
+    let narrow_path = directory.path().join("selected recipient.sqlite");
+    let narrow = source
+        .selected_snapshot("receipt inputs", Default::default(), [receipt].into())?
+        .id()?;
+    let mut narrow_recipient = Archive::open(&narrow_path)?;
+    let only_inputs = source.export_exchange_page(narrow, None, 1024)?;
+    assert!(
+        narrow_recipient
+            .import_pinned_exchange_page(narrow, &only_inputs)?
+            .complete
+    );
+    drop(narrow_recipient);
+
     let receipt = receipt.to_string();
     let direct = invoke(&path, directory.path(), &["replay", &receipt])?;
-    assert!(!direct.status.success());
-    assert!(String::from_utf8_lossy(&direct.stderr).contains("specify its enclosing snapshot"));
+    let outside = invoke(
+        &narrow_path,
+        directory.path(),
+        &["replay", &receipt, "--head", &narrow.to_string()],
+    )?;
+    for (rejected, code) in [
+        (direct, "receipt_horizon_not_admitted"),
+        (outside, "receipt_inventory_outside_view"),
+    ] {
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
+            code
+        );
+    }
     let selected = run(
         &path,
         directory.path(),
@@ -2715,6 +3161,166 @@ fn federation_identifies_each_source_open_failure_even_with_a_saved_receipt() ->
     assert_eq!(report["source_errors"][&second], "archive_not_found");
     assert!(!missing.exists());
     assert!(fs::read(unsupported)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn search_limits_agree_across_capabilities_commands_and_sessions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("archive");
+    let limits = &run(&path, root, &["capabilities"])?["search_limits"];
+    assert_eq!(limits["max_text_query_bytes"], 4096);
+    assert_eq!(limits["max_media_bytes"], 32 * 1024 * 1024);
+    assert_eq!(limits["max_query_passages"], 24);
+    assert_eq!(limits["default_links"], 8);
+    assert_eq!(limits["max_link_candidates"], 64);
+    assert_eq!(limits["default_limit"], 10);
+    assert_eq!(limits["default_index_budget"], 512);
+    assert_eq!(limits["default_vector_budget"], 50_000);
+    assert!(!path.exists());
+    let db = Archive::open(&path)?;
+    let id = db.blob(b"pond", Id::blob(PUBLIC))?.id.to_string();
+    db.snapshot("limits", Default::default())?;
+    drop(db);
+
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    for (field, requested, minimum, maximum) in [
+        ("limit", 0, 1, Some(100)),
+        ("limit", 101, 1, Some(100)),
+        ("link_limit", 65, 0, Some(64)),
+        ("index_budget", 0, 1, None),
+        ("vector_budget", 0, 1, None),
+    ] {
+        assert_eq!(limits[format!("min_{field}")], minimum);
+        assert_eq!(limits.get(format!("max_{field}")), Some(&json!(maximum)));
+        let option = format!("--{}", field.replace('_', "-"));
+        let value = requested.to_string();
+        for query in ["pond", id.as_str()] {
+            let output = invoke(&path, root, &["find", query, &option, &value])?;
+            assert!(!output.status.success());
+            let error: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(error["code"], "search_limit_exceeded");
+            assert_eq!(error["field"], field);
+            assert_eq!(error["requested"], requested);
+            assert_eq!(error["minimum"], minimum);
+            assert_eq!(error.get("maximum"), Some(&json!(maximum)));
+            expected.push(error);
+            serde_json::to_writer(
+                &mut input,
+                &json!({"op":"find","query":query,(field):requested}),
+            )?;
+            input.push(b'\n');
+        }
+        if field == "index_budget" {
+            let output = invoke(
+                &path,
+                root,
+                &["prepare-search", "--lexical", &option, &value],
+            )?;
+            assert!(!output.status.success());
+            let error: Value = serde_json::from_slice(&output.stderr)?;
+            assert_eq!(Some(&error), expected.last());
+            expected.push(error);
+            input.extend_from_slice(
+                b"{\"op\":\"prepare_search\",\"index_budget\":0,\"lexical\":true}\n",
+            );
+        }
+    }
+    // Even an invalid explicit model must not start a worker before checking limits.
+    let output = invoke(
+        &path,
+        root,
+        &["find", "pond", "--model", "absent", "--limit", "0"],
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr)?,
+        expected[0]
+    );
+    let output = invoke(&path, root, &["find", "--input", "absent", "--limit", "0"])?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr)?,
+        expected[0]
+    );
+    serde_json::to_writer(
+        &mut input,
+        &json!({"op":"find","query":id,"limit":100,
+        "link_limit":64,"index_budget":1,"vector_budget":1}),
+    )?;
+    let output = invoke_stdin(&path, root, &["search-session"], &input)?;
+    assert!(output.status.success());
+    let responses: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<serde_json::Result<_>>()?;
+    assert_eq!(responses.len(), expected.len() + 1);
+    assert_eq!(responses[..expected.len()], expected);
+    assert_eq!(responses.last().unwrap()["ok"]["hits"][0]["id"], id);
+    Ok(())
+}
+
+#[test]
+fn search_previews_skip_hidden_links_and_avoid_unrequested_payload_reads() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("archive");
+    let db = Archive::open(&path)?;
+    let public = Id::blob(PUBLIC);
+    let withheld = db.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
+    let private = db.blob(b"private", withheld)?.id;
+    let visible = db.blob(b"visible", public)?.id;
+    let mut links = (0..7)
+        .map(|n| link("ref", Id::blob(&[n])))
+        .collect::<Vec<_>>();
+    links.extend([link("ref", private), link("ref", visible)]);
+    let doc = Document::new(Kind::Claim, "linkexample", "study", json!({}), links)?;
+    let id = db.document(&doc, public)?.to_string();
+    let head = db.snapshot("links", Default::default())?;
+    db.prepare_search(&head, 50, None)?;
+    drop(db);
+    let conn = rusqlite::Connection::open(&path)?;
+    // Permission checks must precede any linked payload access.
+    conn.execute(
+        "UPDATE objects SET data=x'00' WHERE id=?",
+        [private.to_string()],
+    )?;
+    for query in [&*id, "linkexample"] {
+        let report = run(&path, root, &["find", query])?;
+        let hit = &report["hits"][0];
+        assert_eq!(hit["id"], id);
+        assert_eq!(hit["links"], json!([link("ref", visible)]));
+        assert_eq!(hit["link_preview"], "unavailable");
+        assert!(!report.to_string().contains(&private.to_string()));
+    }
+
+    conn.execute(
+        "UPDATE objects SET data=x'00' WHERE id=?",
+        [visible.to_string()],
+    )?;
+    drop(conn);
+    for query in [&*id, "linkexample"] {
+        let damaged = invoke(&path, root, &["find", query])?;
+        assert!(!damaged.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&damaged.stderr)?["code"],
+            "archive_read_failed"
+        );
+        let report = run(&path, root, &["find", query, "--link-limit", "0"])?;
+        assert_eq!(report["hits"][0]["id"], id);
+        assert_eq!(report["hits"][0]["links"], json!([]));
+        assert_eq!(report["hits"][0]["link_preview"], "omitted");
+        let request = json!({"op":"find","query":query,"link_limit":0});
+        let output = invoke_stdin(
+            &path,
+            root,
+            &["search-session"],
+            &serde_json::to_vec(&request)?,
+        )?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout)?["ok"],
+            report
+        );
+    }
     Ok(())
 }
 

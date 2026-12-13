@@ -1,0 +1,4 @@
+kind: change
+body: Local payload checks reconcile and close against the current transaction without creating full snapshots. The working snapshot and search head stay in place until the caller includes the new evidence with snapshot --continue or another explicit snapshot.
+custom:
+  area: Execution

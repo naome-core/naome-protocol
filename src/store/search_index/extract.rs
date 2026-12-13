@@ -4,8 +4,9 @@ use super::{
     text::{MAX_TEXT_BYTES, Utf8Check, VerifiedTextChunk, payload_passages},
 };
 use crate::{
+    payload::media_type,
     profile::Document,
-    search::{MAX_MEDIA_BYTES, MediaSpan, SearchLocation, media_type, native_media, text_media},
+    search::{MAX_MEDIA_BYTES, MediaSpan, SearchLocation, native_media, text_media},
     store::{AccessUse, Archive, InventoryReader},
     wire::Id,
 };

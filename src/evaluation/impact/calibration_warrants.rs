@@ -117,7 +117,9 @@ impl<'a> CalibrationWarrants<'a> {
                     within_challenge(MeasurementUse::calibration_use(argument, cal))
                 });
             users.extend(
-                identities.affected_uses(evidence, id, correction, candidates, budget, frontier)?,
+                identities
+                    .affected_uses(evidence, id, correction, candidates, budget)?
+                    .collect_into(frontier),
             );
         }
         Ok(users)

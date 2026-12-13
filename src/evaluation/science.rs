@@ -1,5 +1,5 @@
 use crate::{
-    evaluation::{ArgumentEvidence, Receipt, Standing, Status},
+    evaluation::{ArgumentEvidence, Method, Receipt, Standing, Status},
     profile::{Document, Kind},
     wire::Id,
 };
@@ -186,7 +186,7 @@ pub(super) fn display_sample_count(claim: &Document) -> Option<String> {
 }
 
 pub(super) fn evaluate<'a>(
-    method: &str,
+    method: Method,
     c: &Document,
     a: &Document,
     finite_set: Option<super::finite_sets::Proposition>,
@@ -207,7 +207,7 @@ pub(super) fn evaluate<'a>(
         Ok(d)
     };
     let conclusion = match (method, pred.as_str()) {
-        ("recorded-difference", "raw-change-above") => {
+        (Method::RecordedDifference, "raw-change-above") => {
             let change = RawChange::from_claim(c)?;
             let r = evidence("reading", Kind::Occurrence)?;
             ensure!(
@@ -227,7 +227,7 @@ pub(super) fn evaluate<'a>(
                 Standing::Refuted
             }
         }
-        ("least-zero", "least-element") => {
+        (Method::LeastZero, "least-element") => {
             let theorem = evidence("proof", Kind::Derivation)?;
             let conclusion = finite_set
                 .context("missing finite-set proposition")?
@@ -237,7 +237,7 @@ pub(super) fn evaluate<'a>(
             ));
             Standing::Supported
         }
-        ("domain-inclusion", "covers-domain") => {
+        (Method::DomainInclusion, "covers-domain") => {
             let narrow = evidence("restricted", Kind::Claim)?;
             let conclusion = finite_set
                 .context("missing finite-set proposition")?
@@ -252,11 +252,11 @@ pub(super) fn evaluate<'a>(
             ));
             Standing::Refuted
         }
-        ("source-independence", "independent-witnesses") => {
+        (Method::SourceIndependence, "independent-witnesses") => {
             source_independence(c, a, argument, source, out)?
         }
-        ("sample-description", "sample-reports")
-        | ("survey-identification", "population-effect") => {
+        (Method::SampleDescription, "sample-reports")
+        | (Method::SurveyIdentification, "population-effect") => {
             let mut units = BTreeSet::new();
             let mut rider_only = true;
             let responses: BTreeSet<_> = a.roles("response").collect();
@@ -331,7 +331,7 @@ pub(super) fn evaluate<'a>(
                 Standing::Unresolved
             }
         }
-        ("unit-grid-map", "exact-translation") => {
+        (Method::UnitGridMap, "exact-translation") => {
             let u = evidence("source-profile", Kind::Profile)?;
             let m = evidence("target-profile", Kind::Profile)?;
             ensure!(
@@ -439,7 +439,7 @@ pub(super) fn evaluate<'a>(
         _ => bail!("unknown predicate or scientific evaluator"),
     };
     out.checks.push(crate::evaluation::Check {
-        test: method.into(),
+        test: proof.method.clone().context("missing method")?,
         status: if conclusion == Standing::Unresolved {
             Status::Unknown
         } else {

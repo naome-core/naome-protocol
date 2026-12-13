@@ -1,7 +1,11 @@
+[workspace]
+members = ["tests/consumer"]
+default-members = ["."]
+
 [package]
 name = "naome-protocol"
 default-run = "nao"
-version = "0.1.15"
+version = "0.1.16"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -9,7 +13,8 @@ repository = "https://github.com/naome-core/naome-protocol"
 description = "An offline, content-addressed research evidence archive and evaluator"
 readme = "README.md"
 include = [
-    "src/**", "spec/kits/*", "spec/examples/exchange.json",
+    "src/**/*.rs", "src/**/*.sql", "src/search/gemma_worker.py",
+    "spec/kits/*.json", "spec/kits/*.txt", "spec/examples/exchange.json",
     "spec/research-evidence-protocol.tex", "spec/research-evidence-protocol.pdf",
     "README.md", "LICENSE", "requirements-search*.txt",
 ]

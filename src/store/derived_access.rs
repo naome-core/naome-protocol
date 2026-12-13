@@ -1,5 +1,5 @@
 //! Rights of scientific values derived from a pinned evidence graph.
-use super::{ByteBudget, Closure, InventoryReader, ObjectAvailability, Snapshot};
+use super::{Archive, ByteBudget, Closure, InventoryReader, ObjectAvailability, Snapshot};
 use crate::{
     profile::{
         Access, Document, Kind, PUBLIC, READ_ONLY, TrainingAccess, allows, supported_profile,
@@ -8,6 +8,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
+
+const NO_GRANT: &[u8] = br#"{"purposes":[],"version":1}"#;
 
 impl InventoryReader<'_> {
     pub(crate) fn derived_access(
@@ -49,7 +51,7 @@ impl InventoryReader<'_> {
                     .frontier
                     .is_empty()
             {
-                return Ok(br#"{"purposes":[],"version":1}"#.to_vec());
+                return Ok(NO_GRANT.to_vec());
             }
         }
         access.bytes()
@@ -62,35 +64,9 @@ impl InventoryReader<'_> {
         budget: &mut ByteBudget,
         value_only: impl Fn(Id, &Record) -> bool,
     ) -> Result<Closure> {
-        let mut checked = BTreeSet::new();
         self.archive
-            .walk_dependencies(sources, 100_000, 48, value_only, |id| {
-                // A head-specific point disclosure cannot confer transferable rights.
-                let acl = self.read_access(id, false)?;
-                if !checked.contains(&acl) {
-                    budget.charge(self.archive.size(acl)?)?;
-                    let (bytes, parent) = self
-                        .archive
-                        .raw(acl)?
-                        .context("missing source access policy")?;
-                    ensure!(
-                        !acl.is_record() && parent == Id::blob(PUBLIC),
-                        "invalid source access policy"
-                    );
-                    access.restrict_to(&bytes)?;
-                    checked.insert(acl);
-                }
-                if id.is_record() {
-                    budget.charge(self.archive.size(id)?)?;
-                    Ok(self
-                        .archive
-                        .raw(id)?
-                        .context("unavailable source record")?
-                        .0)
-                } else {
-                    // Blob contents are unnecessary to establish their rights.
-                    Ok(Vec::new())
-                }
+            .collect_source_grants(sources, access, budget, value_only, |id| {
+                self.read_access(id, false)
             })
     }
 
@@ -159,15 +135,94 @@ impl InventoryReader<'_> {
         verified_head: Option<&Snapshot>,
     ) -> Result<Id> {
         let bytes = self.access_for_derivative(doc, budget, verified_head)?;
+        self.archive.deposit_with_grant(doc, &bytes)
+    }
+}
+
+impl Archive {
+    fn collect_source_grants(
+        &self,
+        sources: &[Id],
+        access: &mut Access,
+        budget: &mut ByteBudget,
+        value_only: impl Fn(Id, &Record) -> bool,
+        mut read_access: impl FnMut(Id) -> Result<Id>,
+    ) -> Result<Closure> {
+        let mut checked = BTreeSet::new();
+        self.walk_dependencies(sources, 100_000, 48, value_only, |id| {
+            // A head-specific point disclosure cannot confer transferable rights.
+            let acl = read_access(id)?;
+            if !checked.contains(&acl) {
+                budget.charge(self.size(acl)?)?;
+                let (bytes, parent) = self.raw(acl)?.context("missing source access policy")?;
+                ensure!(
+                    !acl.is_record() && parent == Id::blob(PUBLIC),
+                    "invalid source access policy"
+                );
+                access.restrict_to(&bytes)?;
+                checked.insert(acl);
+            }
+            if id.is_record() {
+                budget.charge(self.size(id)?)?;
+                Ok(self.raw(id)?.context("unavailable source record")?.0)
+            } else {
+                // Blob contents are unnecessary to establish their rights.
+                Ok(Vec::new())
+            }
+        })
+        .map(|walk| walk.closure)
+    }
+
+    /// The signed observation can postdate the dispatch snapshot. Follow just the
+    /// closure's dependencies in the same transaction that reconciles the witness.
+    pub(crate) fn deposit_local_closure(
+        &self,
+        doc: &Document,
+        budget: &mut ByteBudget,
+    ) -> Result<Id> {
+        ensure!(
+            doc.kind == Kind::Closure && !self.db.is_autocommit(),
+            "expected a local closure transaction"
+        );
+        let sources = doc
+            .inputs
+            .iter()
+            .map(|edge| edge.target)
+            .collect::<Vec<_>>();
+        let mut grant = Access::derived();
+        let mut deposits = self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_deposits WHERE id=?)")?;
+        let closure = self.collect_source_grants(
+            &sources,
+            &mut grant,
+            budget,
+            |_, _| false,
+            |id| {
+                self.read_access_with(
+                    id,
+                    |member| Ok(deposits.query_row([member.to_string()], |row| row.get(0))?),
+                    |acl| self.require_point_scope(id, acl, None),
+                )
+            },
+        )?;
+        if closure.frontier.is_empty() {
+            self.deposit_with_grant(doc, &grant.bytes()?)
+        } else {
+            self.deposit_with_grant(doc, NO_GRANT)
+        }
+    }
+
+    fn deposit_with_grant(&self, doc: &Document, bytes: &[u8]) -> Result<Id> {
         let crate::store::BlobDeposit {
             id: acl,
             availability: state,
-        } = self.archive.blob(&bytes, Id::blob(PUBLIC))?;
+        } = self.blob(bytes, Id::blob(PUBLIC))?;
         ensure!(
             state == ObjectAvailability::Available,
             "derived access descriptor unavailable"
         );
-        self.archive.document(doc, acl)
+        self.document(doc, acl)
     }
 }
 

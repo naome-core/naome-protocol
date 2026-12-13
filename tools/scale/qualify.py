@@ -56,11 +56,16 @@ WORKLOADS = [
 ]
 
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
 def deterministic_fields(data):
     if not isinstance(data, dict):
         return data
     if "reads" in data:
-        assert data["reads"] <= data["backing_reads"] <= 5 * data["reads"]
+        require(data["reads"] <= data["backing_reads"] <= 5 * data["reads"], "invalid backing read count")
     variable = {"elapsed_ms", "writer_finish_us", "queue_full_events", "receiver_growth"}
     return {k: deterministic_fields(v) for k, v in data.items() if k not in variable}
 
@@ -75,39 +80,51 @@ def verify(report):
     quick = {(p, sizes[0]) for phases, sizes in WORKLOADS for p in phases}
     for row in samples:
         phase, size = key = row["phase"], row["size"]
-        seen = by_trial.setdefault(row["repetition"], set())
-        assert key in full and key not in seen, key
+        repetition = row["repetition"]
+        require(type(repetition) is int and repetition > 0, "invalid repetition number")
+        seen = by_trial.setdefault(repetition, set())
+        require(key in full, f"unknown workload {key}")
+        require(key not in seen, f"duplicate workload {key} in repetition {repetition}")
         seen.add(key)
         result = row["result"]
         if phase == "inventory":
-            assert result["root"] == INVENTORY_ROOTS[size]
-            assert result["delta_io"]["reads"] <= result["height"]
-            assert result["delta_io"]["writes"] <= 2 * result["height"] + 1
+            require(result["root"] == INVENTORY_ROOTS[size], f"unexpected inventory root for {size}")
+            require(result["delta_io"]["reads"] <= result["height"]
+                    and result["delta_io"]["writes"] <= 2 * result["height"] + 1,
+                    f"inventory delta exceeded tree bounds for {size}")
         elif phase == "point":
-            assert result["payload_bytes"] > 0 and result["point_json_bytes"] < 256 * 1024
+            require(result["payload_bytes"] > 0 and result["point_json_bytes"] < 256 * 1024,
+                    f"empty or oversized point disclosure for {size}")
             if size >= 1024:
-                assert result["point_json_bytes"] < result["full_json_bytes"]
+                require(result["point_json_bytes"] < result["full_json_bytes"],
+                        f"point disclosure did not reduce transfer for {size}")
         elif phase == "history":
-            assert result["commits"] == 512 and result["records"] == 4096 and result["checked_heads"] == 9
-            assert result["io"]["backing_reads"] == result["io"]["reads"]
+            require(result["commits"] == 512 and result["records"] == 4096 and result["checked_heads"] == 9,
+                    "incomplete historical read checks")
+            require(result["io"]["backing_reads"] == result["io"]["reads"],
+                    "historical read amplification")
         elif phase == "mixed":
-            assert result["writers"] == len(set(result["federated_tips"])) == 2
-            assert result["batches"] == result["receiver_reopens"] == size
-            assert result["payload_bytes"] == 1595726 and result["queue_capacity"] == 2
-            assert result["duplicate_deliveries"] == 8 and result["review_standing"] == "review"
+            require(result["writers"] == len(set(result["federated_tips"])) == 2, "missing writer tips")
+            require(result["batches"] == result["receiver_reopens"] == size, "missing receiver reopen")
+            require(result["payload_bytes"] == 1595726 and result["queue_capacity"] == 2,
+                    "unexpected mixed workload")
+            require(result["duplicate_deliveries"] == 8 and result["review_standing"] == "review",
+                    "unexpected retry or review outcome")
         elif phase in {"first", "pull-first"}:
-            assert result["payload_bytes"] == PAYLOAD_BYTES[size]
+            require(result["payload_bytes"] == PAYLOAD_BYTES[size], f"wrong initial payload for {key}")
             if phase == "pull-first":
-                assert result["batches"] == size // 64
+                require(result["batches"] == size // 64, f"wrong batch count for {key}")
         else:
-            assert result["payload_bytes"] == 203
+            require(result["payload_bytes"] == 203, f"wrong delta payload for {key}")
             if phase == "pull-delta":
-                assert result["batches"] == 1 and result["descriptor_bytes"] <= 32 * 1024
+                require(result["batches"] == 1 and result["descriptor_bytes"] <= 32 * 1024,
+                        f"unexpected delta transfer for {size}")
         observed = deterministic_fields(result)
-        assert observed == first.setdefault(key, observed), key
-    assert by_trial and set(by_trial) == set(range(1, len(by_trial) + 1))
+        reference = first.setdefault(key, observed)
+        require(observed == reference, f"inconsistent results for {key} in repetition {repetition}")
+    require(by_trial and set(by_trial) == set(range(1, len(by_trial) + 1)), "missing repetitions")
     expected = full if set(first) == full else quick
-    assert all(seen == expected for seen in by_trial.values()), "incomplete workload"
+    require(all(seen == expected for seen in by_trial.values()), "incomplete workload")
     print(f"Verified archive workloads and deterministic observations in {len(samples)} samples.")
 
 

@@ -419,7 +419,7 @@ impl Archive {
         let mut bytes = Vec::new();
         let mut previous = None;
         let mut link_budget = MAX_INDEXED_EDGES;
-        let mut indexed_records = 0;
+        let mut indexed = BTreeSet::new();
         let mut supplied = 0;
         let mut backlinks =
             tx.prepare_cached("INSERT OR IGNORE INTO archive_exchange_backlinks VALUES(?,?,?)")?;
@@ -457,7 +457,7 @@ impl Archive {
                 && let Some(remaining) = link_budget.checked_sub(record.edges.len())
             {
                 link_budget = remaining;
-                indexed_records += 1;
+                indexed.insert(p.id);
                 let record_id = p.id.to_string();
                 for edge in record.edges {
                     staged_bytes += super::staging::ENTRY_BYTES
@@ -472,6 +472,40 @@ impl Archive {
         let encoded_descriptor = serde_json::to_vec(descriptor)?;
         let mut access_changed = false;
         if duplicate {
+            // An empty target denotes a record whose outgoing links are still unknown.
+            // It cannot match an Id lookup. Only the first verified retry of that
+            // particular record earns credit, even for overlapping deliveries.
+            let mut repair = tx.prepare_cached(
+                "DELETE FROM archive_exchange_backlinks WHERE head=? AND target='' AND record=?",
+            )?;
+            let mut repaired = 0;
+            for id in &indexed {
+                repaired += repair.execute(params![key, id.to_string()])?;
+            }
+            if page.after.is_none()
+                && page.last == cursor
+                && descriptor.opaque == 0
+                && indexed.len() == ids.iter().filter(|id| id.is_record()).count()
+            {
+                // A verified replay of the entire acknowledged range proves
+                // coverage directly, independent of any previous gap accounting.
+                tx.execute(
+                    "UPDATE archive_exchange_backlink_state SET seen=?,covered=1 WHERE head=?",
+                    params![seen, key],
+                )?;
+            } else if repaired != 0 {
+                tx.execute(
+                    "UPDATE archive_exchange_backlink_state SET seen=seen+? WHERE head=?",
+                    params![i64::try_from(repaired)?, key],
+                )?;
+            }
+            if !complete {
+                // Replacing a gap stages either a new packet or its previously
+                // budget-limited edges, each charged at least one entry.
+                staged_bytes = staged_bytes
+                    .checked_sub(repaired * super::staging::ENTRY_BYTES)
+                    .context("missing staging charge for repaired backlinks")?;
+            }
             if supplied != 0 {
                 tx.execute(
                     "UPDATE archive_exchange_sessions SET supplied=supplied+?
@@ -488,17 +522,27 @@ impl Archive {
                 "exchange count differs from manifest"
             );
             {
-                let covered = descriptor.opaque == 0
-                    && indexed_records == ids.iter().filter(|id| id.is_record()).count();
-                // Every acknowledged range must index all its records for coverage to be complete.
+                // Count blobs and fully indexed records separately from the durable
+                // cursor. Missing records can be repaired without rescanning the head.
+                let mut gaps = 0;
+                let mut gap =
+                    tx.prepare_cached("INSERT INTO archive_exchange_backlinks VALUES(?,'',?)")?;
+                for id in ids
+                    .iter()
+                    .filter(|id| id.is_record() && !indexed.contains(id))
+                {
+                    gaps += gap.execute(params![key, id.to_string()])?;
+                }
+                staged_bytes += gaps * super::staging::ENTRY_BYTES;
                 tx.execute(
-                    "INSERT INTO archive_exchange_backlink_state VALUES(
-                         ?1,?2,?3 AND (?4=0 OR EXISTS (
-                             SELECT 1 FROM archive_exchange_backlink_state
-                             WHERE head=?1 AND seen=?4 AND covered
-                         ))
-                     ) ON CONFLICT(head) DO UPDATE SET seen=excluded.seen,covered=excluded.covered",
-                    params![key, i64::try_from(total)?, covered, seen],
+                    "INSERT INTO archive_exchange_backlink_state VALUES(?,?,?)
+                     ON CONFLICT(head) DO UPDATE SET seen=seen+excluded.seen,
+                         covered=covered AND excluded.covered",
+                    params![
+                        key,
+                        i64::try_from(ids.len() - gaps)?,
+                        descriptor.opaque == 0
+                    ],
                 )?;
             }
             if finished {

@@ -1,0 +1,4 @@
+kind: change
+body: The downloads include field, edge, authority and decision rules for independently checking the metrology, source-review and finite-set examples.
+custom:
+  area: Interoperability

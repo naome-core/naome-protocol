@@ -82,3 +82,5 @@ jobs:
   notify_homebrew:
     needs: publish
     uses: ./.github/workflows/notify-homebrew.yml
+    secrets:
+      NAOME_TAP_APP_PRIVATE_KEY: ${{ secrets.NAOME_TAP_APP_PRIVATE_KEY }}

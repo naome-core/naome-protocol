@@ -15,9 +15,9 @@
 \tagpdfsetup{activate,newattribute={columnhead}{/O /Table /Scope /Column}}
 \definecolor{ink}{HTML}{172D37}
 \definecolor{accent}{HTML}{00665C}
-\newcommand{\edition}{1.14}
-\newcommand{\editiondate}{8 December 2026}
-\newcommand{\naorelease}{v0.1.14}
+\newcommand{\edition}{1.16}
+\newcommand{\editiondate}{11 December 2026}
+\newcommand{\naorelease}{v0.1.16}
 \hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,linktoc=page,
   pdftitle={NAOME Research Evidence Protocol},pdfauthor={NAOME},
   pdfsubject={Conditional validity of scientific claims. White paper edition \edition, \editiondate.},
@@ -111,7 +111,8 @@
 \tagpdfparaOn
 {\sffamily NAOME\par}
 {\small Reference implementation \href{https://github.com/naome-core/naome-protocol/releases/tag/\naorelease}{\texttt{nao} \naorelease}.
-\href{https://github.com/naome-core/naome-protocol/tree/\naorelease/spec/kits}{Encoding and scientific profiles}.\par}
+\href{https://github.com/naome-core/naome-protocol/tree/\naorelease/spec/kits}{Encoding profiles}.
+\href{https://github.com/naome-core/naome-protocol/blob/\naorelease/spec/kits/scientific-assessment.txt}{Scientific assessment profiles}.\par}
 
 \topic{Abstract}
 When a cited source is corrected or a premise withdrawn, which conclusions should a recipient revise? The NAOME Research Evidence Protocol lets software agents exchange the evidence, assumptions and inference rules behind a judgement and reassess a claim under a recipient's policy. Investigators choose their methods. A shared record structure carries sources and arguments, while profiles describe the criteria that give an interpretation, proof or measurement its warrant.
@@ -543,7 +544,11 @@ Under the admitting policy, require \texttt{horizon\_complete} to be true, the o
 \paperitem Return recipient-issued $M$ against the original $K$. Verify both branches, contested verdicts, affected descendants and control at both archives (Table~\ref{tab:exchange-fixtures}). Separately supply distinct calibration records sharing an instrument name. Applying the foreign notice requires admitted physical identity and scope.
 \end{papersteps}
 
-Each native conformance submission identifies the evidence head and returns the complete assessment query with its receipt. The grader compares the target, policy, ordered arguments, budgets, previous receipts, required notices and freshness time with the case catalogue. Case names must be unique in the catalogue, evidence key and submission. A graded receipt requires a complete horizon, an empty evidence frontier and no unscanned suffix. Any reported notice search must also be complete. Argument check ranges must be ordered, disjoint and within the transcript. For partial disclosures, compare the returned checks and frontier with the expected omissions. The native suite digest's preimage is a compact UTF-8 JSON array containing the string \texttt{REP-conformance-suite}, the blob identifiers of the exact case catalogue and evidence key files, and an object mapping each referenced packet filename to its file blob identifier. Sort the ASCII filenames by byte value and encode identifiers as strings. A recipient can pin the digest independently and impose evaluation and transfer budgets. The evidence key specifies the citing record and source for each admissible citation. A report must supply every adjudicated pair for a source-required argument and may supply any subset for an argument with optional citations. It must match the key's \texttt{uncited\_required\_tests} list of passing required scientific tests that lack a citation.
+Each native submission identifies the evidence head and returns the complete query with its receipt. Compare the target, policy, ordered arguments, budgets, previous receipts, required notices and freshness time with the catalogue. Case names must be unique in the catalogue, evidence key and submission. Grading requires a complete horizon and notice search, an empty frontier and no unscanned suffix. Argument check ranges must be ordered, disjoint and within the transcript. For partial disclosures, compare checks and frontier with the expected omissions.
+
+The evidence key distinguishes visible notices from those applied to each argument. Match each applied notice to an admitted signature and any required laboratory report. Bind each review to its argument, profile, condition, criterion, stance, status, sources and an admitted signature. The corresponding checks must agree. Require every adjudicated citing record and source pair for a source-required argument and allow any subset for optional citations. Match \texttt{uncited\_required\_tests} against the passing required tests without citations.
+
+The suite identifier is the blob ID of a compact UTF-8 JSON array. In order, include the string \texttt{REP-conformance-suite}, the blob IDs of the exact catalogue and evidence key files, and an object mapping each referenced packet filename to its file blob ID. Sort ASCII filenames by byte value and encode IDs as strings. Recipients can pin the digest independently and impose evaluation and transfer budgets.
 
 Each recipient must identify the evidence for each verdict, exclusions for each restricted view and remaining obligations. Report conformance, handoff utility and setup costs separately.
 
@@ -642,9 +647,11 @@ Receipts record notice coverage, authority, applicability and open obligations. 
 A signed numerical projection binds its permissions through its access reference. The reference writer grants read access by default. A training grant can narrow source permissions by project and validity interval. The claim, attestation and disclosed range carry the same grant. A certified hull and each claim evaluated against it name the same instrument mode and integer event. Subsequent disclosures preserve both coordinates and the scoring rules present in the source claim. A threshold alone permits the threshold score, and a band alone permits the containment score.
 
 \topic{Replaying a historical judgement}
-The native receipt contains the evaluator name \texttt{rep-rust-rules} without a source revision. Replay evaluates the stored query at the saved horizon and within any enclosing snapshot's access limits. It compares the reconstructed receipt's identifier with the recorded identifier.
+The native receipt names \texttt{rep-rust-rules} without a source revision. Replay uses the saved query, limits and horizon within the enclosing snapshot's access constraints and compares the reconstructed identifier with the original. A successor inherits each budget unless the recipient explicitly changes it. The successor records its own limits. Evaluation reports group coverage gaps by cause and identifier, distinguishing exhausted steps or bytes from unavailable evidence. These observations describe the current run and remain outside the stored transcript.
 
 Before issuing a native assessment the evaluator checks any supplied transcript against its own result. Inventory scans, label-origin lookups and source-permission checks share the query byte allowance. Charge each record inspected during the scan and each record or access descriptor read for permissions, including rereads. A cached complete scan incurs its original logical cost. Check origin attestations in candidate-ID order within the limit, using a complete reverse index when available. A partial search lacking required attestations cannot issue a label. If the remaining allowance cannot establish the rights, stop before committing the derivative.
+
+A receiver can reuse verified decoding of immutable records across assessments. For each new snapshot it accounts for the record inventory in order and rechecks membership and read access for both the record and its profile. Notices and signatures are evaluated against the current query's policy. Withdrawals invalidate the affected availability checks. The logical charge is the same as for a cold scan of that query. The physical decode count belongs to local measurements and stays outside the receipt.
 
 \topic{Evaluating the cost of independent custody}
 For a proposed custody trial, hold the question and update fixed across archive sizes and histories. Compare first disclosure, incremental verification and historical replay under concurrent updates, interruption and repeat delivery. Measure checking effort, storage and transfer volume. Check evidence identities, access decisions and verdicts. Report physical laboratory transfers separately from simulation.

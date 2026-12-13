@@ -28,10 +28,33 @@ pub enum WarrantBasis {
 
 use WarrantBasis::{Attested, Computed, Delegated, Reviewed};
 
+/// Recognition is exact. Unregistered names are retained in the evidence,
+/// but never acquire a native evaluator, operand rule or warrant basis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Method {
+    SimultaneousBounds,
+    CertifiedHull,
+    SignedTests,
+    ReviewedWarrant,
+    TypedOutcome,
+    Delegated,
+    RecordedDifference,
+    LeastZero,
+    DomainInclusion,
+    SourceIndependence,
+    SampleDescription,
+    SurveyIdentification,
+    UnitGridMap,
+    Unregistered,
+}
+
+type Registration = (&'static str, Method, WarrantBasis, &'static [&'static str]);
+
 // Only operands consumed by this warrant can be matched against a claim binding.
-const METHODS: &[(&str, WarrantBasis, &[&str])] = &[
+const METHODS: &[Registration] = &[
     (
         "simultaneous-bounds",
+        Method::SimultaneousBounds,
         Computed,
         &[
             "plan",
@@ -42,34 +65,105 @@ const METHODS: &[(&str, WarrantBasis, &[&str])] = &[
             "stability",
         ],
     ),
-    ("certified-hull", Attested, &["projection"]),
-    ("signed-tests", Attested, &["test"]),
+    (
+        "certified-hull",
+        Method::CertifiedHull,
+        Attested,
+        &["projection"],
+    ),
+    ("signed-tests", Method::SignedTests, Attested, &["test"]),
     (
         super::reviewed_warrant::METHOD,
+        Method::ReviewedWarrant,
         Reviewed,
         &["warrant-profile", "review"],
     ),
-    ("typed-outcome", Attested, &["outcome"]),
-    ("delegated", Delegated, &["receipt"]),
-    ("recorded-difference", Computed, &["reading"]),
-    ("least-zero", Computed, &["proof"]),
-    ("domain-inclusion", Computed, &["restricted"]),
-    ("source-independence", Computed, &["transcription"]),
-    ("sample-description", Computed, &["response"]),
+    (
+        "typed-outcome",
+        Method::TypedOutcome,
+        Attested,
+        &["outcome"],
+    ),
+    ("delegated", Method::Delegated, Delegated, &["receipt"]),
+    (
+        "recorded-difference",
+        Method::RecordedDifference,
+        Computed,
+        &["reading"],
+    ),
+    ("least-zero", Method::LeastZero, Computed, &["proof"]),
+    (
+        "domain-inclusion",
+        Method::DomainInclusion,
+        Computed,
+        &["restricted"],
+    ),
+    (
+        "source-independence",
+        Method::SourceIndependence,
+        Computed,
+        &["transcription"],
+    ),
+    (
+        "sample-description",
+        Method::SampleDescription,
+        Computed,
+        &["response"],
+    ),
     (
         "survey-identification",
+        Method::SurveyIdentification,
         Computed,
         &["response", "comparison"],
     ),
     (
         "unit-grid-map",
+        Method::UnitGridMap,
         Computed,
         &["source-profile", "target-profile", "trace"],
     ),
 ];
 
+fn registered_method(name: &str) -> Option<&'static Registration> {
+    METHODS.iter().find(|(registered, ..)| *registered == name)
+}
+
+impl Method {
+    pub(super) fn identify(name: &str) -> Self {
+        registered_method(name).map_or(Self::Unregistered, |&(_, method, ..)| method)
+    }
+
+    fn registration(self) -> Option<&'static Registration> {
+        METHODS.iter().find(|(_, method, ..)| *method == self)
+    }
+}
+
+impl Document {
+    fn argument_method_name(&self) -> Option<&str> {
+        if self.kind != Kind::Argument {
+            return None;
+        }
+        self.fields.get("method")?.as_str()
+    }
+
+    pub(crate) fn argument_method(&self) -> Option<Method> {
+        self.argument_method_name().map(Method::identify)
+    }
+
+    pub(super) fn require_argument_method(&self) -> Result<Method> {
+        // These diagnostics are also frozen in unresolved assessment transcripts.
+        self.argument_method().with_context(|| {
+            if self.fields.contains_key("method") {
+                "invalid method"
+            } else {
+                "missing method"
+            }
+        })
+    }
+}
+
 pub(super) fn check_claim_operands(
-    method: &str,
+    method: Method,
     claim: &Document,
     argument: &Document,
 ) -> Result<()> {
@@ -80,7 +174,7 @@ pub(super) fn check_claim_operands(
             .map(|edge| (edge.target, edge.qualifier.as_str()))
             .collect()
     }
-    if let Some(&(_, _, roles)) = METHODS.iter().find(|(name, _, _)| *name == method) {
+    if let Some(&(_, _, _, roles)) = method.registration() {
         for &role in roles {
             if claim.roles(role).next().is_some() {
                 ensure!(
@@ -95,7 +189,7 @@ pub(super) fn check_claim_operands(
 
 #[cfg(feature = "cli")]
 pub(crate) fn argument_methods() -> impl Iterator<Item = &'static str> {
-    METHODS.iter().map(|&(method, _, _)| method)
+    METHODS.iter().map(|&(name, ..)| name)
 }
 
 /// Read the citing record at the pinned head to recover the exact edge and its locator.
@@ -174,11 +268,10 @@ impl ArgumentEvidence {
         required: bool,
         receipt: &Receipt,
     ) -> Self {
-        let method = document.and_then(|d| d.fields.get("method")?.as_str());
-        let basis = METHODS
-            .iter()
-            .find(|(name, _, _)| Some(*name) == method)
-            .map(|&(_, basis, _)| basis);
+        let method = document.and_then(Document::argument_method_name);
+        let basis = method
+            .and_then(registered_method)
+            .map(|&(_, _, basis, _)| basis);
         Self {
             argument,
             method: method.map(str::to_owned),
@@ -542,7 +635,7 @@ impl EvaluationContext<'_, '_> {
     /// relying on a native computation preserved inside a signed assessment.
     pub(super) fn check_claim_bindings(
         &self,
-        method: &str,
+        method: Method,
         claim: &Document,
         argument: &Document,
     ) -> Result<Option<Proposition>> {
@@ -557,7 +650,7 @@ impl EvaluationContext<'_, '_> {
             .transpose()?;
         if predicate == Some("training-target") {
             let proposition = super::typed_outcome::OutcomeClaim::checked(claim)?;
-            if method == "typed-outcome" {
+            if method == Method::TypedOutcome {
                 let outcome = self.doc(argument.one("outcome")?, Kind::Occurrence)?;
                 ensure!(
                     super::correction::MeasurementUse::from_reading(outcome)
@@ -579,7 +672,7 @@ impl EvaluationContext<'_, '_> {
                 .is_none_or(|value| source.fields.get(field) == Some(value))
         };
         match method {
-            "recorded-difference" => {
+            Method::RecordedDifference => {
                 let reading = self.doc(argument.one("reading")?, Kind::Occurrence)?;
                 ensure!(
                     ["gauge", "mode", "event"]
@@ -588,7 +681,7 @@ impl EvaluationContext<'_, '_> {
                     "reading outside scope"
                 );
             }
-            "simultaneous-bounds" => {
+            Method::SimultaneousBounds => {
                 let cal = self.doc(argument.one("calibration")?, Kind::Calibration)?;
                 let coordinates = MeasurementCoordinates::parse(
                     cal.fields.get("mode"),
@@ -609,7 +702,7 @@ impl EvaluationContext<'_, '_> {
                     "measurement event or mode differs from the claim"
                 );
             }
-            "certified-hull" => {
+            Method::CertifiedHull => {
                 let projection = self.doc(argument.one("projection")?, Kind::Projection)?;
                 let disclosed = MeasurementCoordinates::parse(
                     projection.fields.get("mode"),
@@ -624,7 +717,7 @@ impl EvaluationContext<'_, '_> {
                     "certified measurement event or mode differs from the claim"
                 );
             }
-            "unit-grid-map" => {
+            Method::UnitGridMap => {
                 let source = self.doc(argument.one("source-profile")?, Kind::Profile)?;
                 let target = self.doc(argument.one("target-profile")?, Kind::Profile)?;
                 let frame: String = source.field("reference_frame")?;
@@ -640,7 +733,7 @@ impl EvaluationContext<'_, '_> {
 
     fn verify_computed_rule(
         &self,
-        method: &str,
+        method: Method,
         claim: &Document,
         argument: &Document,
         finite_set: Option<Proposition>,
@@ -652,12 +745,18 @@ impl EvaluationContext<'_, '_> {
         if proof.basis != Some(Computed) {
             return Ok(None);
         }
-        if method == "simultaneous-bounds" {
+        if method == Method::SimultaneousBounds {
             *remaining = remaining
                 .checked_sub(1)
                 .context("scientific verification budget exhausted")?;
             let alternatives = self
-                .measurement(claim, argument, &mut out, &mut Default::default())
+                .measurement(
+                    claim,
+                    argument,
+                    &mut out,
+                    &mut Default::default(),
+                    &mut Default::default(),
+                )
                 .context("reassess the recorded measurement under the recipient policy")?;
             let warrant = CaseWarrant::from_alternatives(&alternatives);
             return Ok(Some(CheckedWarrant {
@@ -717,8 +816,8 @@ impl EvaluationContext<'_, '_> {
                                 && arg.scope == claim.scope,
                             "recorded argument targets another claim; reassess"
                         );
-                        let method: String = arg.field("method")?;
-                        let verdict = if method == "delegated" {
+                        let method = arg.require_argument_method()?;
+                        let verdict = if method == Method::Delegated {
                             let (id, nested) = self.delegated_assessment(claim, arg)?;
                             let warrant = match nested_warrants.entry(id) {
                                 std::collections::btree_map::Entry::Occupied(entry) => {
@@ -742,9 +841,9 @@ impl EvaluationContext<'_, '_> {
                             };
                             Some(Rc::clone(warrant))
                         } else {
-                            let finite_set = self.check_claim_bindings(&method, claim, arg)?;
+                            let finite_set = self.check_claim_bindings(method, claim, arg)?;
                             self.verify_computed_rule(
-                                &method,
+                                method,
                                 claim,
                                 arg,
                                 finite_set,

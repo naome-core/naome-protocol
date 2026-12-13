@@ -1,0 +1,4 @@
+kind: change
+body: search-session and assess-session return invalid_json for a malformed line, including invalid UTF-8, and continue reading. A line over 64 KiB ends either session with session_request_too_large, the byte limit and a terminal flag.
+custom:
+  area: CLI sessions

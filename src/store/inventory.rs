@@ -290,5 +290,5 @@ pub(super) fn stored_page(id: Id, page: &Page) -> Result<Vec<u8>> {
         "invalid witness page"
     );
     id.verify(&bytes)?;
-    Ok(super::custody::tree::encode_page(bytes))
+    Ok(super::custody::tree::encode_page(page, bytes))
 }

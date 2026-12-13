@@ -17,10 +17,8 @@ pub use exchange::{
 };
 #[cfg(feature = "cli")]
 pub(crate) use search_index::IndexPreparation;
-pub use snapshot::Snapshot;
-pub(crate) use snapshot::{
-    ByteBudget, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader,
-};
+pub(crate) use snapshot::{ByteBudget, InventoryReadBudget, InventoryReader};
+pub use snapshot::{InventoryBudgetExceeded, Snapshot};
 
 use crate::profile::TrainingAccess;
 use crate::{
@@ -44,6 +42,15 @@ pub struct Closure {
     pub visited: BTreeSet<Id>,
     pub frontier: BTreeMap<Id, String>,
 }
+
+/// Keep traversal limits distinct from read failures without interpreting display messages.
+#[derive(Default)]
+pub(crate) struct DependencyWalk {
+    pub closure: Closure,
+    pub step_budget: BTreeSet<Id>,
+    pub depth_limit: BTreeSet<Id>,
+}
+
 /// An exclusive resume position in a particular snapshot's ordered record inventory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
@@ -118,6 +125,8 @@ pub enum ArchiveError {
     UnsupportedArchiveSchema,
     ArchiveReadFailed,
     UnknownSnapshot,
+    ReceiptHorizonNotAdmitted,
+    ReceiptInventoryOutsideView,
     SnapshotManifestWithdrawn,
     ProjectionMappingAccessWithdrawn,
     InvalidSnapshotParent,
@@ -136,6 +145,8 @@ impl std::fmt::Display for ArchiveError {
             Self::NoFullTip => "no full local tip to continue",
             Self::AmbiguousTip => "multiple local tips compete for continuation; select a source or an explicit parent",
             Self::UnknownSnapshot => "unknown snapshot",
+            Self::ReceiptHorizonNotAdmitted => "receipt horizon was not independently admitted; specify its enclosing snapshot",
+            Self::ReceiptInventoryOutsideView => "receipt inventory outside the selected horizon",
             Self::SnapshotManifestWithdrawn => "snapshot manifest was withdrawn",
             Self::ProjectionMappingAccessWithdrawn => "the private projection mapping access descriptor was withdrawn",
             Self::InvalidSnapshotParent => "snapshot parents must be manifest blob identifiers",
@@ -348,6 +359,10 @@ impl Archive {
         })
     }
 
+    pub(crate) fn read_local(&self, id: Id) -> Result<Document> {
+        self.read_with(id, |key| self.resolve_local(key))
+    }
+
     pub(crate) fn resolve_local(&self, id: Id) -> Result<Vec<u8>> {
         let (bytes, access) = self.raw(id)?.context("unavailable")?;
         self.check_access(access, |policy| allows(policy, "read"))?;
@@ -476,13 +491,20 @@ impl Archive {
         bytes: &[u8],
         resolve_profile: impl FnOnce(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
+        Self::decode_document_with_profile(bytes, resolve_profile).map(|(document, _)| document)
+    }
+
+    fn decode_document_with_profile(
+        bytes: &[u8],
+        resolve_profile: impl FnOnce(Id) -> Result<Vec<u8>>,
+    ) -> Result<(Document, Id)> {
         let r = Record::decode(bytes)?;
         let profile = supported_profile(r.profile).context("unsupported profile")?;
         ensure!(
             resolve_profile(r.profile)? == profile,
             "inconsistent profile bytes"
         );
-        Document::decode(&r)
+        Ok((Document::decode(&r)?, r.profile))
     }
     fn id_set(&self, sql: &str) -> Result<BTreeSet<Id>> {
         self.db
@@ -500,13 +522,14 @@ impl Archive {
         budget: usize,
         depth: usize,
     ) -> Closure {
-        self.dependency_closure(
+        self.dependency_walk(
             roots,
             budget,
             depth,
             |_, _| false,
             |id| self.resolve(s, id, purpose),
         )
+        .closure
     }
     pub(crate) fn explain_for_training(
         &self,
@@ -514,26 +537,30 @@ impl Archive {
         roots: &[Id],
         access: &TrainingAccess<'_>,
     ) -> Closure {
-        self.dependency_closure(
+        self.dependency_walk(
             roots,
             s.objects.len(),
             48,
             |_, _| false,
             |id| self.resolve_for_training(s, id, access),
         )
+        .closure
     }
-    fn dependency_closure(
+    fn dependency_walk(
         &self,
         roots: &[Id],
         budget: usize,
         depth: usize,
         value_only: impl Fn(Id, &Record) -> bool,
         resolve: impl FnMut(Id) -> Result<Vec<u8>>,
-    ) -> Closure {
+    ) -> DependencyWalk {
         self.walk_dependencies(roots, budget, depth, value_only, resolve)
-            .unwrap_or_else(|error| Closure {
-                visited: BTreeSet::new(),
-                frontier: roots.iter().map(|&id| (id, error.to_string())).collect(),
+            .unwrap_or_else(|error| DependencyWalk {
+                closure: Closure {
+                    visited: BTreeSet::new(),
+                    frontier: roots.iter().map(|&id| (id, error.to_string())).collect(),
+                },
+                ..Default::default()
             })
     }
 
@@ -544,8 +571,9 @@ impl Archive {
         depth: usize,
         value_only: impl Fn(Id, &Record) -> bool,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
-    ) -> Result<Closure> {
-        let mut result = Closure::default();
+    ) -> Result<DependencyWalk> {
+        let mut walk = DependencyWalk::default();
+        let result = &mut walk.closure;
         let mut queue: VecDeque<_> = roots.iter().map(|id| (*id, 0)).collect();
         let mut examined = 0;
         while let Some((id, d)) = queue.pop_front() {
@@ -553,6 +581,12 @@ impl Archive {
                 continue;
             }
             if examined >= budget || d > depth {
+                if examined >= budget {
+                    walk.step_budget.insert(id);
+                }
+                if d > depth {
+                    walk.depth_limit.insert(id);
+                }
                 result.frontier.insert(id, "search limit".into());
                 continue;
             }
@@ -580,7 +614,7 @@ impl Archive {
                 }
             }
         }
-        Ok(result)
+        Ok(walk)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn discover(

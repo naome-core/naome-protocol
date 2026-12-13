@@ -139,6 +139,24 @@ class RoutingTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_release_passes_the_homebrew_environment_secret_to_the_reusable_workflow(self):
+        workflows = workflow.ROOT / ".github/workflows"
+        release = yaml.load((workflows / "full-cargo.yml").read_bytes(), Loader=yaml.BaseLoader)
+        notify = yaml.load((workflows / "notify-homebrew.yml").read_bytes(), Loader=yaml.BaseLoader)
+        key = "NAOME_TAP_APP_PRIVATE_KEY"
+        reference = "${{ secrets." + key + " }}"
+        caller = release["jobs"]["notify_homebrew"]
+        self.assertEqual(caller["needs"], "publish")
+        self.assertEqual(caller["uses"], "./.github/workflows/notify-homebrew.yml")
+        self.assertEqual(caller["secrets"], {key: reference})
+        self.assertEqual(notify["on"]["workflow_call"]["secrets"][key]["required"], "true")
+        dispatch = notify["jobs"]["dispatch"]
+        self.assertEqual(dispatch["environment"], "homebrew-release")
+        token = next(step for step in dispatch["steps"] if step.get("id") == "tap-token")
+        self.assertEqual(token["with"]["private-key"], reference)
+        self.assertEqual(token["with"]["repositories"], "homebrew-tap")
+        self.assertEqual(token["with"]["permission-actions"], "write")
+
     def test_ci_handles_retargeting_and_regular_pr_updates_on_main(self):
         ci = workflow.ROOT / ".github/workflows/ci.yml"
         trigger = yaml.load(ci.read_bytes(), Loader=yaml.BaseLoader)["on"]["pull_request"]

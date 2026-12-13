@@ -1,12 +1,12 @@
 use super::{LabelStanding, RejectionCode, TrainingRejection, TrainingReview};
 use crate::evaluation::correction::{MeasurementUse, Notice};
 use crate::{
+    evaluation::Method,
     profile::{Document, Kind, TrainingAccess},
     store::{AccessUse, Archive, InventoryReader, Snapshot},
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cell::OnceCell,
@@ -18,14 +18,28 @@ use std::{
 #[derive(Default)]
 pub(super) struct CutoffPayloads {
     descriptors: BTreeMap<String, Vec<Id>>,
-    padded_json_blobs: OnceCell<BTreeSet<Id>>,
+    formatted_json_blobs: OnceCell<BTreeSet<Id>>,
     json_descriptors: Vec<Id>,
     json_values: OnceCell<BTreeSet<Id>>,
 }
 
-fn json_value_id(bytes: &[u8]) -> Option<Id> {
-    serde_json::from_slice::<serde::de::IgnoredAny>(bytes).ok()?;
-    Some(Id::blob(bytes.trim_ascii()))
+/// Comparison only. Validate before stripping whitespace so invalid tokens cannot
+/// join. Keep string escapes, number spellings, key order and duplicate keys intact.
+fn json_comparison_id(mut bytes: Vec<u8>) -> Option<Id> {
+    serde_json::from_str::<serde::de::IgnoredAny>(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let mut quoted = false;
+    let mut escaped = false;
+    bytes.retain(|&byte| {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b' ' | b'\t' | b'\r' | b'\n' if !quoted => return false,
+            _ => {}
+        }
+        true
+    });
+    Some(Id::blob(&bytes))
 }
 
 // Either grant can establish prior exposure. This lookup only disqualifies examples.
@@ -50,7 +64,7 @@ impl CutoffPayloads {
                 && let Ok(digest) = doc.field::<String>("sha256")
             {
                 index.descriptors.entry(digest).or_default().push(id);
-                if doc.subject == "application/json"
+                if doc.declares_json()
                     && doc
                         .field::<u64>("length")
                         .is_ok_and(|n| n <= MAX_BYTES as u64)
@@ -94,25 +108,25 @@ impl CutoffPayloads {
         ))
     }
 
-    /// Compact JSON already has its blob ID in the inventory. Only padded
+    /// Compact JSON already has its blob ID in the inventory. Only formatted
     /// representations need an additional lookup key for this cutoff.
-    fn padded_json_blobs(
+    fn formatted_json_blobs(
         &self,
         store: &Archive,
         before: &Snapshot,
         access: &TrainingAccess<'_>,
     ) -> &BTreeSet<Id> {
-        self.padded_json_blobs.get_or_init(|| {
+        self.formatted_json_blobs.get_or_init(|| {
             before
                 .objects
                 .iter()
                 .filter(|id| !id.is_record())
                 .filter_map(|&id| {
                     let bytes = visible_at_cutoff(store, before, id, access).ok()?;
-                    if bytes.trim_ascii().len() == bytes.len() {
+                    if !bytes.iter().any(u8::is_ascii_whitespace) {
                         return None;
                     }
-                    json_value_id(&bytes)
+                    json_comparison_id(bytes).filter(|key| *key != id)
                 })
                 .collect()
         })
@@ -148,7 +162,7 @@ impl CutoffPayloads {
                                 .0)
                         })
                         .ok()?;
-                    json_value_id(&bytes)
+                    json_comparison_id(bytes)
                 })
                 .collect()
         });
@@ -188,13 +202,13 @@ impl CutoffPayloads {
                     "outcome evidence visible at the feature cutoff"
                 )
             );
-            if descriptor.subject == "application/json"
-                && let Some(inner) = json_value_id(&bytes)
+            if descriptor.declares_json()
+                && let Some(inner) = json_comparison_id(bytes)
             {
                 ensure!(
                     !before.objects.contains(&inner)
                         && !self
-                            .padded_json_blobs(store, before, access)
+                            .formatted_json_blobs(store, before, access)
                             .contains(&inner),
                     TrainingRejection::new(
                         RejectionCode::OutcomeExposed,
@@ -272,8 +286,7 @@ pub(super) fn witnesses(
         let witness_id = argument.one("release")?;
         let witness = store.read_for_training(historical, witness_id, access)?;
         let inputs = &historical_inventory.documents;
-        let measurements: Vec<_> = if argument.fields.get("method").and_then(Value::as_str)
-            == Some("simultaneous-bounds")
+        let measurements: Vec<_> = if argument.argument_method() == Some(Method::SimultaneousBounds)
         {
             argument
                 .roles("reading")
@@ -384,7 +397,7 @@ pub(super) fn witnesses(
                     &hex::encode(Sha256::digest(&bytes)),
                 )?;
                 if !cutoff_payloads.json_descriptors.is_empty()
-                    && let Some(value) = json_value_id(&bytes)
+                    && let Some(value) = json_comparison_id(bytes)
                 {
                     cutoff_payloads.check_json_descriptors(store, before, access, value)?;
                 }
@@ -393,4 +406,34 @@ pub(super) fn witnesses(
         witnesses.insert(signature);
     }
     Ok(witnesses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_comparison_removes_only_inter_token_whitespace() {
+        let key = |bytes: &[u8]| json_comparison_id(bytes.to_vec());
+        let compact = br#"{"a b":["a\" b","c\\","x\\\" y",1e+2],"a b":null}"#;
+        let formatted = br#" {
+            "a b" : [ "a\" b", "c\\" , "x\\\" y" , 1e+2 ],
+            "a b": null
+        } "#;
+        assert_ne!(Id::blob(compact), Id::blob(formatted));
+        assert_eq!(key(formatted), Some(Id::blob(compact)));
+        assert_eq!(key(b"\t[1,\r\n2] "), key(b"[1,2]"));
+        assert_ne!(key(br#""a\" b""#), key(br#""a\"b""#));
+        assert_ne!(key(b"1.0"), key(b"1"));
+        assert_ne!(key(br#""\u0061""#), key(br#""a""#));
+        assert_ne!(key(br#"{"a":1,"b":2}"#), key(br#"{"b":2,"a":1}"#));
+        for invalid in [
+            b"1 2".as_slice(),
+            b"[tr ue]",
+            b"\"unterminated",
+            b"\"\xff\"",
+        ] {
+            assert_eq!(key(invalid), None);
+        }
+    }
 }

@@ -441,6 +441,40 @@ fn capture_compute_close_and_retry_without_redispatch() -> Result<()> {
 }
 
 #[test]
+fn execution_and_retry_leave_the_working_head_for_explicit_continuation() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("execution.sqlite");
+    let mut archive = Archive::open(&path)?;
+    let target = archive.capture(&b"abcdefgh"[..], "text/plain", 4, Id::blob(PUBLIC))?;
+    let request = payload_check_request(&archive, target, "work")?;
+    archive.resource("bytes", 8)?;
+    let key = fixture::fixture_key(8);
+    let keys = [key.verifying_key().into()].into();
+    let before = archive.snapshot("work", Default::default())?;
+    let first = archive.execute_payload_check(&before, &request, &keys, &key, 50)?;
+    drop(archive);
+    let mut archive = Archive::open(&path)?;
+    for now in [51, 52] {
+        let status = archive.status()?;
+        assert_eq!(status.search_head, Some(before.id()?));
+        assert_eq!(status.full_snapshot.unwrap().id, before.id()?);
+        assert_eq!(status.pending_objects, 3);
+        let retry = archive.execute_payload_check(&before, &request, &keys, &key, now)?;
+        assert_eq!(
+            (retry.occurrence, retry.closure),
+            (first.occurrence, first.closure)
+        );
+    }
+    let complete = archive.continue_local_tip(None)?;
+    assert_eq!(archive.head(complete)?.parents, [before.id()?].into());
+    assert_eq!(archive.status()?.pending_objects, 0);
+    let closure = archive.read_head(complete, first.closure.unwrap(), "read")?;
+    assert_eq!(closure.one("occurrence")?, first.occurrence.unwrap());
+    assert_eq!(closure.field::<String>("result")?, "success");
+    Ok(())
+}
+
+#[test]
 fn observed_retry_keeps_the_original_closure_after_source_withdrawal() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("research.sqlite");

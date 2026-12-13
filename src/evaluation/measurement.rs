@@ -1,5 +1,6 @@
 use super::{
-    CALIBRATION_IDENTITY_CHECK, EvaluationContext, MeasurementInterval, Receipt, Standing, Status,
+    AssessmentCoverage, CALIBRATION_IDENTITY_CHECK, EvaluationContext, MeasurementInterval, Method,
+    Receipt, Standing, Status,
     correction::{
         LinkedCalibrationNotice, MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks,
         require_micrometres,
@@ -201,10 +202,7 @@ impl EvaluationContext<'_, '_> {
                         .or_default()
                         .push(MeasurementUse::from_claim(claim));
                 }
-                Kind::Argument
-                    if doc.fields.get("method").and_then(|v| v.as_str())
-                        == Some("simultaneous-bounds") =>
-                {
+                Kind::Argument if doc.argument_method() == Some(Method::SimultaneousBounds) => {
                     let cal_id = doc.one("calibration")?;
                     let calibration = self.doc(cal_id, Kind::Calibration)?;
                     let MeasurementCoordinates { mode, event } = MeasurementCoordinates::parse(
@@ -216,9 +214,7 @@ impl EvaluationContext<'_, '_> {
                         .push(MeasurementUse::measured(mode, event));
                 }
                 // A recorded difference uses the positions on the gauge record directly.
-                Kind::Argument
-                    if doc.fields.get("method").and_then(|v| v.as_str())
-                        == Some("recorded-difference") => {}
+                Kind::Argument if doc.argument_method() == Some(Method::RecordedDifference) => {}
                 Kind::Notice | Kind::Policy | Kind::Attestation => {}
                 _ => pending.extend(
                     doc.inputs
@@ -238,20 +234,21 @@ impl EvaluationContext<'_, '_> {
 
     fn correction_warrant_intact(
         &self,
-        id: Id,
-        signature: Id,
-        report: Id,
+        [id, signature, report]: [Id; 3],
         measurement: MeasurementUse<'_>,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
+        coverage: &mut AssessmentCoverage,
     ) -> Result<bool> {
         // A correction is discovered at the notice horizon, outside the original argument.
         // Its warrant includes the laboratory evidence and the attestation actually used.
-        let premises =
-            self.horizon
-                .explain(&[id, signature], "read", self.horizon.member_count(), 48);
+        let walk = self
+            .horizon
+            .evidence_walk(&[id, signature], None, self.horizon.member_count());
+        let premises = &walk.closure;
         out.frontier.extend(premises.frontier.keys());
         if !premises.frontier.is_empty() {
+            coverage.include_premises(&walk);
             out.unknown(
                 "calibration correction",
                 "correction has missing or restricted inputs",
@@ -264,8 +261,8 @@ impl EvaluationContext<'_, '_> {
         for entry in &self.input_corrections {
             let impact = entry
                 .correction
-                .exposure(&evidence_view, &[report], &premises)?;
-            if entry.blocks_use(impact, report, &premises, out) {
+                .exposure(&evidence_view, &[report], premises)?;
+            if entry.blocks_use(impact, report, premises, out) {
                 withdrawals.record_calibration_report_correction(entry.id);
                 report_blocked = true;
             }
@@ -301,12 +298,11 @@ impl EvaluationContext<'_, '_> {
         for signature in std::iter::once(first).chain(alternatives) {
             if matches!(
                 self.correction_warrant_intact(
-                    id,
-                    signature,
-                    report,
+                    [id, signature, report],
                     measurement,
                     &mut Receipt::default(),
-                    &mut WithdrawalChecks::default()
+                    &mut WithdrawalChecks::default(),
+                    &mut AssessmentCoverage::default()
                 ),
                 Ok(true)
             ) {
@@ -322,11 +318,11 @@ impl EvaluationContext<'_, '_> {
     fn applicable(
         &self,
         target: Id,
-        mode: &str,
-        event: i64,
+        MeasurementCoordinates { mode, event }: MeasurementCoordinates<'_>,
         scope: &str,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
+        coverage: &mut AssessmentCoverage,
     ) -> Result<Vec<(Id, i64)>> {
         let measurement = MeasurementUse::measured(mode, event);
         let evidence = self.evidence_view();
@@ -460,13 +456,20 @@ impl EvaluationContext<'_, '_> {
             out.applicable_notices.insert(id);
             correction_applies = true;
             for sig in std::iter::once(signature).chain(alternatives) {
+                let inputs = [id, sig, report];
                 out.check(
                     "notice authority",
                     Status::Pass,
                     "verified Ed25519 signature and matching laboratory evidence",
-                    &[id, sig, report],
+                    &inputs,
                 );
-                if self.correction_warrant_intact(id, sig, report, measurement, out, withdrawals)? {
+                if self.correction_warrant_intact(
+                    inputs,
+                    measurement,
+                    out,
+                    withdrawals,
+                    coverage,
+                )? {
                     branches.insert(id, n.field("bias")?);
                     break;
                 }
@@ -484,6 +487,7 @@ impl EvaluationContext<'_, '_> {
         a: &Document,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
+        coverage: &mut AssessmentCoverage,
     ) -> Result<Vec<Standing>> {
         let plan = self.doc(a.one("plan")?, Kind::Plan)?;
         require_micrometres(plan)?;
@@ -591,7 +595,8 @@ impl EvaluationContext<'_, '_> {
             &[a.one("release")?],
         );
         out.check("scope and exposure",Status::Pass,"same displacement, shared calibration, simultaneous absolute guarantees and controlled release",&[cal_id,a.one("plan")?,a.one("release")?,a.one("guarantee")?,a.one("stability")?]);
-        let corrected = self.applicable(cal_id, mode, event, &c.scope, out, withdrawals)?;
+        let corrected =
+            self.applicable(cal_id, coordinates, &c.scope, out, withdrawals, coverage)?;
         let mut biases: Vec<_> = corrected.into_iter().map(|(id, b)| (Some(id), b)).collect();
         if biases.is_empty() {
             biases.push((None, cal.field("bias")?))

@@ -1,12 +1,12 @@
 //! Provenance of the arguments behind a verified label.
 use crate::{
+    evaluation::Method,
     profile::{Document, Kind, RESEARCH_POLICY, verify_attestation},
     store::{Archive, InventoryBudgetExceeded, InventoryReadBudget, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
@@ -65,7 +65,7 @@ pub(super) fn declared_arguments(
                 && argument.field::<String>("origin")? == origin,
             "requested origin differs from the argument's declared origin"
         );
-        if argument.fields.get("method").and_then(Value::as_str) != Some("delegated") {
+        if argument.argument_method() != Some(Method::Delegated) {
             continue;
         }
         let original = argument.one("receipt")?;

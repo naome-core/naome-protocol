@@ -264,9 +264,10 @@ impl Archive {
             &attest(id, &decision.scope, "readback", RESEARCH_POLICY, witness)?,
             access,
         )?;
-        let head = self.snapshot("local-executor", [s.id()?].into())?;
         let trusted = [PublicKey::from(witness.verifying_key())].into();
-        self.reconcile_attempt(&head, &r.attempt, id, signature, &trusted)?;
+        self.reconcile_with(&r.attempt, id, signature, &trusted, |key| {
+            self.read_local(key)
+        })?;
         let closure = self.close_payload_check(&tx, r, &decision, plan_id, target, id)?;
         tx.commit()?;
         Ok(Execution {
@@ -296,18 +297,12 @@ impl Archive {
                 .payload_check_result(&readback.field::<String>("execution")?)?
                 .context("closure requires an observed payload check")
         };
+        let passed = check_readback(self.read_local(id)?)?;
         if let Some(closure) = saved {
-            // Revalidate the recorded witness without sealing a new head on a retry.
-            check_readback(self.read_with(id, |key| self.resolve_local(key))?)?;
             return closure.parse();
         }
-        let head = self.snapshot("local-readback", BTreeSet::new())?;
-        let result = if check_readback(self.read(&head, id, "read")?)? {
-            "success"
-        } else {
-            "inconclusive"
-        };
-        let closure = InventoryReader::materialized(self, &head).deposit_derived(
+        let result = if passed { "success" } else { "inconclusive" };
+        let closure = self.deposit_local_closure(
             &Document::new(
                 Kind::Closure,
                 &r.subject,
@@ -327,7 +322,6 @@ impl Archive {
                 ],
             )?,
             &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
-            None,
         )?;
         tx.execute(
             "UPDATE attempts SET closure=? WHERE id=?",

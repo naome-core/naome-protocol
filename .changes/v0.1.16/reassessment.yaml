@@ -1,0 +1,4 @@
+kind: change
+body: Reassess accepts --budget and --byte-limit for a linked successor. Omitted limits retain their saved values. Each report shows its effective limits and historical replay uses the original query.
+custom:
+  area: Reassessment

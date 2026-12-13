@@ -17,6 +17,8 @@ use tempfile::tempdir;
 mod manuscript;
 #[path = "conformance/scientific_exchange.rs"]
 mod scientific_exchange;
+#[path = "conformance/signed_evidence.rs"]
+mod signed_evidence;
 
 #[test]
 fn help_uses_nao_with_an_exe_filename() -> Result<()> {
@@ -2184,10 +2186,10 @@ fn suite_library_exposes_the_receipt_and_its_query_context() -> Result<()> {
     )]
     .try_into()?;
     let mut excessive = query.clone();
-    excessive.budget = 100_001;
+    excessive.budget = evaluation::MAX_EVALUATION_STEPS + 1;
     assert!(evaluation::assess(&archive, &head, &excessive).is_err());
     excessive = query.clone();
-    excessive.byte_limit = evaluation::default_byte_limit() + 1;
+    excessive.byte_limit = evaluation::MAX_EVALUATION_BYTE_LIMIT + 1;
     assert!(evaluation::assess(&archive, &head, &excessive).is_err());
     let results = run(dir.path(), &cases)?;
     let sample = &results["sample"];
@@ -2257,6 +2259,11 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         std::fs::write(path, bytes)?;
     }
     let suite_id = score["suite_id"].as_str().unwrap();
+    // Independent builds must export the same adjudicated key and packet bytes.
+    assert_eq!(
+        suite_id,
+        "1:1:9ea20d6f7b5fdae8970c3bb0e544c9cec4696abce998fa0c74d5d5bc028fcc83"
+    );
     let pinned_grade = || {
         Command::new(nao)
             .arg("grade")
@@ -2572,7 +2579,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
     .try_into()?;
     let key: SuiteKey = serde_json::from_value(json!({
         (name): {
-            "verdict":"unresolved","head":head.id()?,
+            "verdict":"unresolved","head":head.id()?,"visible_notices":[],"notice_classifications":{},
             "checks":[{"argument":arg,"test":"date","status":"pass","inputs":[date,signature],"branches":[]}],
             "tasks":[
                 {"code":"check","argument":arg,"criterion":"argument warrant"},
@@ -2581,7 +2588,7 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
             "arguments":[{
                 "id":arg,"method":"signed-tests","basis":"attested","result":"unresolved",
                 "source_required":true,"sources":[{"record":date,"source":source}],
-                "uncited_required_tests":["origin"]
+                "uncited_required_tests":["origin"],"applicable_notices":[],"reviews":[]
             }]
         }
     }))?;

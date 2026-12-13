@@ -2,6 +2,7 @@ mod custody;
 mod projection;
 mod research;
 mod search;
+mod session;
 #[cfg(windows)]
 mod windows_key;
 pub use search::{FindArguments, LocalSearch, PrepareSearchArguments, SearchRequest};
@@ -242,6 +243,8 @@ pub enum ArchiveCommand {
     /// Prepare archive text, media and embeddings independently of a search.
     PrepareSearch(DeferredArgs<PrepareSearchArguments>),
     /// Reuse a local model for JSON-line find and prepare-search requests on stdin.
+    /// Invalid JSON or UTF-8 returns invalid_json for that line. A request over
+    /// 64 KiB including the newline ends the session with session_request_too_large on stderr.
     SearchSession,
     /// Trace required input edges and the unresolved frontier.
     Explain {
@@ -259,9 +262,17 @@ pub enum ArchiveCommand {
     },
     /// Save an assessment receipt with checked query limits.
     ///
-    /// The query accepts a step budget up to 100,000 and a combined scan, origin lookup and source-permission byte limit up to 64 MiB.
+    /// The query accepts a step budget up to 100,000. The combined byte_limit for scans,
+    /// origin lookups and source-permission checks defaults to 64 MiB and accepts up to 128 MiB.
     /// List each argument once, in evaluation order. Repeated IDs return duplicate_argument.
     /// The evaluator applies that step budget to notice discovery and to each argument separately.
+    ///
+    /// coverage_reasons groups record IDs by step_budget, byte_budget, unavailable_record,
+    /// unavailable_input, depth_limit or unresolved_notice. A budget stop at unscanned_records_from
+    /// covers the remaining suffix. Unavailable records may be absent, restricted or opaque.
+    ///
+    /// A limit above the maximum returns assessment_limit_exceeded. If the remaining bytes
+    /// cannot cover required permission checks, byte_budget_exhausted leaves no receipt.
     Assess {
         head: Id,
         /// JSON query file, or - for standard input.
@@ -271,9 +282,17 @@ pub enum ArchiveCommand {
         #[arg(long)]
         explain_warrants: bool,
     },
+    /// Assess JSON lines containing head and query using one open archive.
+    /// Returns one JSON line per request with ok including coverage_reasons and notice_scan_work, or code and error.
+    /// Reuses verified record decoding while applying the same limits and checks as assess.
+    /// Invalid JSON or UTF-8 returns invalid_json for that line. A request over
+    /// 64 KiB including the newline ends the session with session_request_too_large on stderr.
+    AssessSession,
     /// Compare the receipt with a replay on its historical horizon. Use reassess to evaluate a later snapshot.
+    /// coverage_reasons describes this replay using the saved query limits.
     Replay(DeferredArgs<research::ReplayArguments>),
     /// Re-evaluate a saved query at the given snapshot and save a linked successor receipt.
+    /// Inherit each limit unless overridden. Returns coverage_reasons as in assess.
     Reassess(DeferredArgs<research::ReassessArguments>),
     /// Export a verified exchange page by default. Continue with the returned cursor until complete.
     Export {
@@ -465,8 +484,14 @@ fn unix_time() -> Result<u64> {
         .as_secs())
 }
 
-/// The same failure envelope is used on CLI stderr and in a search-session response.
+/// CLI stderr and per-request session errors share a failure envelope.
 pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
+    if error.is::<session::RequestTooLarge>() {
+        return json!({
+            "code": "session_request_too_large", "maximum_bytes": session::LINE_LIMIT,
+            "terminal": true, "error": error.to_string(),
+        });
+    }
     if let Some(rejection) = error.downcast_ref::<crate::executor::ReservationRejection>() {
         let mut report = json!(rejection);
         report["error"] = json!(format!("{error:#}"));
@@ -493,8 +518,22 @@ pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
     if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateArgument>() {
         return json!({"code": "duplicate_argument", "argument": duplicate.0, "error": format!("{error:#}")});
     }
+    if let Some(limit) = error.downcast_ref::<evaluation::AssessmentLimitExceeded>() {
+        return json!({
+            "code": "assessment_limit_exceeded", "field": limit.field,
+            "requested": limit.requested, "maximum": limit.maximum, "error": format!("{error:#}"),
+        });
+    }
+    if let Some(limit) = error.downcast_ref::<crate::search::SearchLimitExceeded>() {
+        let mut report = json!(limit);
+        report["code"] = json!("search_limit_exceeded");
+        report["error"] = json!(format!("{error:#}"));
+        return report;
+    }
     let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
         json!(condition)
+    } else if error.is::<crate::store::InventoryBudgetExceeded>() {
+        json!("byte_budget_exhausted")
     } else if let Some(condition) = error.downcast_ref::<projection::ProjectionError>() {
         json!(condition)
     } else if error.is::<learning::InvalidLabelSelector>() {
@@ -546,8 +585,9 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         ArchiveCommand::Custody(args) => custody::run(&db_path, args.0),
         ArchiveCommand::Capabilities => print(json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
+            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
             "compiled_search_modes": search::COMPILED_MODES,
+            "search_limits": search::limits(),
             "kits": {"A":kit::pin()},
             "profile": Id::blob(profile::PROFILE),
             "measurement_profile": Id::blob(profile::MEASUREMENT_PROFILE),
@@ -557,6 +597,11 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             },
             "public": public,
             "receipt_evaluator": evaluation::EVALUATOR_ID,
+            "assessment_limits": {
+                "max_steps": evaluation::MAX_EVALUATION_STEPS,
+                "default_bytes": evaluation::default_byte_limit(),
+                "max_bytes": evaluation::MAX_EVALUATION_BYTE_LIMIT,
+            },
             "notice_coverage": {
                 "role": evaluation::notice_coverage::ROLE,
                 "scope": evaluation::notice_coverage::SCOPE,
@@ -840,9 +885,10 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             let q = evaluation::Query::try_from(input::<evaluation::QueryInput>(&query)?)?;
             evaluation::validate_query(&q)?;
             let db = open()?;
-            let (id, r) = db.assess_and_deposit(head, &q)?;
-            let mut output = json!({"id":id,"receipt":r,"assessment_scope":evaluation::AssessmentScope::new(head, &q, None)});
+            let report = db.assess_and_deposit_report(head, &q)?;
+            let mut output = serde_json::to_value(&report)?;
             if explain_warrants {
+                let r = &report.receipt;
                 let mut details = std::collections::BTreeMap::new();
                 for proof in &r.argument_evidence {
                     let ids = std::iter::once(proof.argument)
@@ -873,6 +919,11 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             }
             print(output)
         }
+        ArchiveCommand::AssessSession => research::assessment_session(
+            &Archive::open_existing(&db_path)?,
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+        ),
         ArchiveCommand::Replay(DeferredArgs(research::ReplayArguments {
             receipt,
             head,
@@ -896,7 +947,21 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             head,
             argument,
             at,
-        })) => print(open()?.reassess(head, receipt, &argument, at)?),
+            budget,
+            byte_limit,
+        })) => {
+            evaluation::validate_limits(
+                budget.unwrap_or_default(),
+                byte_limit.unwrap_or_default(),
+            )?;
+            print(Archive::open_existing(&db_path)?.reassess_with_limits(
+                head,
+                receipt,
+                &argument,
+                at,
+                evaluation::ReassessmentLimits { budget, byte_limit },
+            )?)
+        }
         ArchiveCommand::Export {
             head,
             member,
