@@ -1,0 +1,4 @@
+kind: change
+body: Inline text queries outside 1 to 4096 UTF-8 bytes after trimming whitespace return SearchLimitExceeded in Rust and search_limit_exceeded in find and search-session. The text_query_bytes field reports the requested length and bounds before the CLI loads a model. Capabilities lists both bounds.
+custom:
+  area: Search limits

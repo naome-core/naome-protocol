@@ -3418,6 +3418,32 @@ fn search_limits_agree_across_capabilities_commands_and_sessions() -> Result<()>
         serde_json::from_slice::<Value>(&output.stderr)?,
         expected[0]
     );
+    let max_query = "é".repeat(2048);
+    for (query, requested) in [
+        (" \t\u{2003}".to_owned(), 0),
+        (format!(" {max_query}x "), 4097),
+    ] {
+        let output = invoke(&path, root, &["find", &query, "--model", "absent"])?;
+        assert!(!output.status.success());
+        let error: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["code"], "search_limit_exceeded", "{error}");
+        assert_eq!(error["field"], "text_query_bytes");
+        assert_eq!(error["requested"], requested);
+        assert_eq!(error["minimum"], 1);
+        assert_eq!(error["maximum"], 4096);
+        expected.push(error);
+        serde_json::to_writer(
+            &mut input,
+            &json!({"op":"find","query":query,"model":"absent"}),
+        )?;
+        input.push(b'\n');
+    }
+    assert_eq!(limits["min_text_query_bytes"], 1);
+    let padded = format!(" {max_query}\t");
+    let accepted = run(&path, root, &["find", &padded])?;
+    serde_json::to_writer(&mut input, &json!({"op":"find","query":padded}))?;
+    input.push(b'\n');
+    expected.push(json!({"ok":accepted}));
     serde_json::to_writer(
         &mut input,
         &json!({"op":"find","query":id,"limit":100,

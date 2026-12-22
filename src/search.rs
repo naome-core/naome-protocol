@@ -58,6 +58,7 @@ pub(crate) const MAX_QUERY_PASSAGES: usize = 24;
 
 #[derive(Clone, Copy)]
 pub enum SearchInput<'a> {
+    /// Inline text, limited to 1 through 4096 UTF-8 bytes after trimming whitespace.
     Text(&'a str),
     TextFile(&'a str),
     Media(MediaInput<'a>),
@@ -190,7 +191,7 @@ pub enum SearchLocation {
     },
 }
 
-/// An invalid numeric search option. A missing maximum means that the
+/// An invalid search limit or input length. A missing maximum means that the
 /// search imposes no upper bound beyond the integer type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SearchLimitExceeded {
@@ -209,6 +210,11 @@ pub(crate) struct SearchLimit {
 }
 
 impl SearchLimit {
+    pub const TEXT_QUERY_BYTES: Self = Self {
+        field: "text_query_bytes",
+        minimum: 1,
+        maximum: Some(MAX_TEXT_QUERY_BYTES),
+    };
     pub const HITS: Self = Self {
         field: "limit",
         minimum: 1,
@@ -241,6 +247,12 @@ impl SearchLimit {
         }
         Ok(())
     }
+}
+
+pub(crate) fn checked_text_query(query: &str) -> Result<&str, SearchLimitExceeded> {
+    let query = query.trim();
+    SearchLimit::TEXT_QUERY_BYTES.check(query.len())?;
+    Ok(query)
 }
 
 impl SearchOptions<'_> {

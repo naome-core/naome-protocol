@@ -335,12 +335,7 @@ impl Archive {
         options.validate()?;
         let (text, media, limited) = match input {
             SearchInput::Text(query) => {
-                let query = query.trim();
-                ensure!(
-                    !query.is_empty() && query.len() <= crate::search::MAX_TEXT_QUERY_BYTES,
-                    "expected a search query of 1 to 4096 bytes"
-                );
-                (vec![query], None, false)
+                (vec![crate::search::checked_text_query(query)?], None, false)
             }
             SearchInput::TextFile(text) => {
                 let mut passages: Vec<_> = lexical::ranges(text)
