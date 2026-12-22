@@ -1,0 +1,4 @@
+kind: change
+body: Question views retain links to readable evidence blobs checked within the scan budget. The original role, target and qualifier connect observations to corrections of the same source. Descriptor chunks remain summarised by chunk_availability.
+custom:
+  area: Question views

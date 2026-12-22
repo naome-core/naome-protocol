@@ -232,10 +232,13 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
         json!({"statement":"Which element is least?"}),
         vec![],
     )?;
+    let data = archive.blob(b"3,1,2", Id::blob(PUBLIC))?.id;
+    let mut source = link("source-input", data);
+    source.qualifier = "column 1".into();
     let plan = deposit(
         Kind::Plan,
         json!({"title":"Sort the items"}),
-        vec![link("question", question)],
+        vec![link("question", question), source.clone()],
     )?;
     for index in 0..48 {
         deposit(
@@ -258,7 +261,8 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["id"] == json!(plan))
+            .any(|entry| entry["id"] == json!(plan)
+                && entry["links"].as_array().unwrap().contains(&json!(source)))
     );
 
     let mut cursor = None;
@@ -614,6 +618,7 @@ fn question_distinguishes_unexamined_file_chunks_from_readable_chunks() -> Resul
             .find(|r| r["id"] == descriptor)
             .unwrap();
         assert_eq!(record["chunk_availability"], availability);
+        assert_eq!(record["links"], json!([]));
         assert_eq!(view["limited_coverage"], limited);
         assert_eq!(
             view["coverage_reasons"],
@@ -1411,6 +1416,49 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
 }
 
 #[test]
+fn question_links_only_show_checked_readable_sources_within_budget() -> Result<()> {
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let withheld = archive.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
+    let first = archive.blob(b"first", public)?.id;
+    let second = archive.blob(b"second", public)?.id;
+    let private = archive.blob(b"private", withheld)?.id;
+    let question = fixture::put(
+        &archive,
+        Kind::Question,
+        "samples",
+        "lab",
+        json!({}),
+        vec![
+            link("source-input", first),
+            link("source-input", second),
+            link("source-input", private),
+        ],
+    )?;
+    let head = archive.snapshot("samples", Default::default())?;
+    let limited = archive.question_view(&head, question, 1)?;
+    assert_eq!(limited.records[0].links, [link("source-input", first)]);
+    assert!(
+        limited
+            .coverage_reasons
+            .contains(&QuestionCoverageReason::DependencyBudget)
+    );
+    assert!(limited.unavailable_inputs.is_empty());
+    let checked = archive.question_at(Some(head.id()?), question, 3)?;
+    assert_eq!(
+        checked.records[0].links,
+        [link("source-input", first), link("source-input", second)]
+    );
+    assert_eq!(checked.unavailable_inputs, [private].into());
+    assert!(
+        checked
+            .coverage_reasons
+            .contains(&QuestionCoverageReason::UnavailableInput)
+    );
+    Ok(())
+}
+
+#[test]
 fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Result<()> {
     for captured in [false, true] {
         let dir = tempfile::tempdir()?;
@@ -1433,7 +1481,7 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         let observation = put(
             Kind::Occurrence,
             json!({}),
-            vec![link("question", question), source],
+            vec![link("question", question), source.clone()],
         )?;
         let old = archive.snapshot_id("measurements", Default::default())?;
         let evidence = archive
@@ -1477,11 +1525,25 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
                 ],
             )
         };
+        let has_link = |records: &[Value], id, edge: &naome_protocol::profile::Link| {
+            records.iter().any(|r| {
+                r["id"] == json!(id) && r["links"].as_array().unwrap().contains(&json!(edge))
+            })
+        };
         for (head, expected) in [(old, false), (corrected, true)] {
             let report = inspect(head, "100")?;
             assert_eq!(report["limited_coverage"], false);
             let records = report["records"].as_array().unwrap();
             assert!(records.iter().any(|r| r["id"] == json!(observation)));
+            assert!(has_link(records, observation, &source));
+            assert_eq!(
+                has_link(records, notice, &link("source-version", data)),
+                expected
+            );
+            assert_eq!(
+                has_link(records, payload_notice, &link("source-version", payload)),
+                expected
+            );
             assert_eq!(records.iter().any(|r| r["id"] == json!(notice)), expected);
             assert_eq!(
                 records.iter().any(|r| r["id"] == json!(payload_notice)),
@@ -1518,6 +1580,16 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         assert!(records.iter().any(|r| r["id"] == json!(observation)));
         assert!(records.iter().any(|r| r["id"] == json!(notice)));
         assert!(records.iter().any(|r| r["id"] == json!(payload_notice)));
+        assert_eq!(has_link(records, observation, &source), captured);
+        assert_eq!(
+            has_link(records, notice, &link("source-version", data)),
+            captured
+        );
+        assert!(!has_link(
+            records,
+            payload_notice,
+            &link("source-version", payload)
+        ));
     }
     Ok(())
 }

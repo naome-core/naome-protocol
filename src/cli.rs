@@ -200,7 +200,8 @@ pub enum ArchiveCommand {
     /// Readback attestations identify signatures valid under the named key. The recipient decides
     /// which signers to trust. The view follows verified signatures on typed outcomes and calibration corrections
     /// and notices targeting those signatures. Use assess to check their effect under a policy.
-    /// Chunk availability reports read access at this snapshot within the
+    /// Links preserve roles and qualifiers for visible records and readable evidence blobs
+    /// checked within the budget. Chunk availability reports read access at this snapshot within the
     /// scan budget. Materialize the file to verify its complete contents.
     /// assessment_status distinguishes external, native and invalid_native assessment reports.
     /// Native status describes a readable report. Use replay to verify it.

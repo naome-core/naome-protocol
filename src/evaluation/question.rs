@@ -74,6 +74,8 @@ pub struct QuestionRecord {
     /// The author's wording when the native sample count is rendered from its operands.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authored_text: Option<String>,
+    /// Links to visible records and readable evidence blobs checked within the budget.
+    /// Descriptor chunks are summarised by `chunk_availability`.
     pub links: Vec<Link>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_status: Option<String>,
@@ -498,6 +500,7 @@ impl QuestionWalk<'_> {
                     *id,
                     document,
                     &related,
+                    &self.dependencies,
                     signatures.remove(id).unwrap_or_default(),
                     successors.remove(id).unwrap_or_default(),
                     chunk_availability,
@@ -531,8 +534,9 @@ fn is_evidence_followup(document: &Document) -> bool {
 
 fn question_record(
     id: Id,
-    document: Document,
+    mut document: Document,
     related: &BTreeSet<Id>,
+    dependencies: &BTreeMap<Id, Option<ReadStatus>>,
     readback_attestations: Vec<ReadbackAttestation>,
     visible_reassessments: Vec<Id>,
     chunk_availability: Option<ReadStatus>,
@@ -577,6 +581,13 @@ fn question_record(
             Kind::Closure => document.field("result").ok(),
             _ => None,
         });
+    let mut links = std::mem::take(&mut document.inputs);
+    links.retain(|link| {
+        related.contains(&link.target)
+            || (link.role != "chunk"
+                && is_support(&document, link)
+                && dependencies.get(&link.target) == Some(&Some(ReadStatus::Readable)))
+    });
     QuestionRecord {
         selection_status: if document.kind == Kind::Selection {
             document.field("status").ok()
@@ -596,11 +607,7 @@ fn question_record(
         subject: document.subject,
         scope: document.scope,
         text,
-        links: document
-            .inputs
-            .into_iter()
-            .filter(|link| related.contains(&link.target))
-            .collect(),
+        links,
         assessment_status,
         reported_standing: record.as_ref().and_then(|r| r.result),
         open_checks: record
