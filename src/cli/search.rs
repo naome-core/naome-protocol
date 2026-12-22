@@ -77,6 +77,9 @@ pub struct FindArguments {
     #[arg(long)]
     scope: Option<String>,
     /// Maximum hits to return (1 to 100).
+    /// Ranked result_coverage is complete if all matches fit, truncated if another
+    /// readable match exists, or unknown if indexing, access, query or scoring
+    /// limits prevent the check. Exact ID results omit this field.
     #[arg(long, default_value_t = SearchOptions::default().limit)]
     #[serde(default = "default_limit")]
     limit: usize,

@@ -90,6 +90,7 @@ fn authorized_snapshot_coverage_controls_results_and_stable_ranking() -> Result<
     let first = archive.find(&snapshot, query, SearchOptions::default(), None)?;
     let ranking = first.ranking().unwrap();
     assert!(ranking.index_complete && ranking.limited_coverage);
+    assert_eq!(ranking.result_coverage, ResultCoverage::Unknown);
     assert_eq!(
         first.hits.iter().map(|item| item.id).collect::<Vec<_>>(),
         [allowed]
@@ -240,6 +241,10 @@ fn text_queries_and_large_captures_use_later_passages() -> Result<()> {
         None,
     )?;
     assert_eq!(early.hits[0].id, payload);
+    assert_eq!(
+        early.ranking().unwrap().result_coverage,
+        ResultCoverage::Unknown
+    );
     assert_eq!(early.hits[0].snippet.as_deref(), Some("earlyfield"));
     let third = archive.prepare_search(&snapshot, 4, None)?;
     assert!(third.index_complete && !third.limited_coverage);
@@ -262,6 +267,17 @@ fn text_queries_and_large_captures_use_later_passages() -> Result<()> {
     )?;
     assert_eq!(file.hits[0].id, street);
     assert!(!file.ranking().unwrap().query_limited);
+    let large = archive.find_input(
+        &snapshot,
+        SearchInput::TextFile(&input.repeat(40)),
+        SearchOptions::default(),
+        None,
+    )?;
+    assert!(large.ranking().unwrap().query_limited);
+    assert_eq!(
+        large.ranking().unwrap().result_coverage,
+        ResultCoverage::Unknown
+    );
     assert_eq!(
         archive
             .find(&snapshot, "ΟΣ", SearchOptions::default(), None)?

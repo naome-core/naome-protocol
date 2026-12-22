@@ -54,6 +54,11 @@ pub(super) struct SemanticQuery<'a> {
     pub(super) minimum: f32,
 }
 
+pub(super) struct RankedCandidates {
+    pub(super) items: Vec<Candidate>,
+    pub(super) shortlist_limited: bool,
+}
+
 pub(super) fn rank(
     db: &Connection,
     head: &str,
@@ -62,14 +67,18 @@ pub(super) fn rank(
     semantic: Option<SemanticQuery<'_>>,
     work: &mut VectorWork,
     entry_allowed: &mut dyn FnMut(i64) -> bool,
-) -> Result<Vec<Candidate>> {
+) -> Result<RankedCandidates> {
     let bound = (options.limit * 4).max(40);
     let mut candidates = BTreeMap::new();
+    let mut lexical_cut = false;
     if options.mode != SearchMode::Semantic {
+        // Hybrid filtering can discard even a full lexical shortlist. Probe one
+        // more distinct permitted object without changing the ranking pool.
+        let probe = usize::from(options.mode == SearchMode::Hybrid);
+        let matches = lexical(db, head, queries, options, bound + probe, entry_allowed)?;
+        lexical_cut = matches.len() > bound;
         for (rank, (id, passage, strength, exact_key)) in
-            lexical(db, head, queries, options, bound, entry_allowed)?
-                .into_iter()
-                .enumerate()
+            matches.into_iter().take(bound).enumerate()
         {
             candidates.insert(
                 id,
@@ -124,8 +133,13 @@ pub(super) fn rank(
         })
         .collect();
     candidates.sort_by_key(Candidate::order);
-    candidates.truncate(options.limit);
-    Ok(candidates)
+    // Every semantic match survives the hybrid filter. Its bound is already
+    // larger than the requested list and the single verification probe.
+    candidates.truncate(options.limit + 1);
+    Ok(RankedCandidates {
+        shortlist_limited: lexical_cut && candidates.len() <= options.limit,
+        items: candidates,
+    })
 }
 
 fn lexical(

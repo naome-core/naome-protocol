@@ -3288,6 +3288,58 @@ fn federation_identifies_each_source_open_failure_even_with_a_saved_receipt() ->
 }
 
 #[test]
+fn ranked_search_distinguishes_an_exact_fit_from_a_truncated_list() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("archive");
+    let db = Archive::open(&path)?;
+    let mut requests = Vec::new();
+    let mut expected = Vec::new();
+    for (count, coverage) in [(10, "complete"), (12, "truncated")] {
+        for i in 0..count {
+            fixture::put(
+                &db,
+                Kind::Claim,
+                &format!("polarbear {i}"),
+                "survey",
+                json!({"title":"polarbear","text":"polarbear"}),
+                vec![],
+            )?;
+        }
+        let head = db.snapshot_id("survey", Default::default())?.to_string();
+        let report = run(&path, root, &["find", "polarbear", "--head", &head])?;
+        assert_eq!(report["hits"].as_array().unwrap().len(), 10);
+        assert_eq!(report["index_complete"], true);
+        assert_eq!(report["limited_coverage"], false);
+        assert_eq!(report["result_coverage"], coverage);
+        serde_json::to_writer(
+            &mut requests,
+            &json!({"op":"find","query":"polarbear","head":head}),
+        )?;
+        requests.push(b'\n');
+        expected.push(json!({"ok":report}));
+        let all = run(
+            &path,
+            root,
+            &["find", "polarbear", "--head", &head, "--limit", "12"],
+        )?;
+        assert_eq!(all["hits"].as_array().unwrap().len(), count);
+        assert_eq!(all["result_coverage"], "complete");
+        assert_eq!(
+            &all["hits"].as_array().unwrap()[..10],
+            report["hits"].as_array().unwrap()
+        );
+    }
+    let output = invoke_stdin(&path, root, &["search-session"], &requests)?;
+    assert!(output.status.success());
+    let responses: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<serde_json::Result<_>>()?;
+    assert_eq!(responses, expected);
+    Ok(())
+}
+
+#[test]
 fn search_limits_agree_across_capabilities_commands_and_sessions() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

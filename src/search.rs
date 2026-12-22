@@ -337,8 +337,23 @@ impl SearchReport {
     }
 }
 
+/// Coverage of distinct matches for this query, mode, snapshot and filters.
+/// This says nothing about the scientific relevance of the matches.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultCoverage {
+    /// All matches fit, including a list exactly as long as the requested limit.
+    Complete,
+    /// At least one more readable match was verified beyond the requested limit.
+    Truncated,
+    /// Incomplete indexing, access, query processing or scoring prevents a conclusion.
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct SearchRanking {
+    pub result_coverage: ResultCoverage,
     pub model: Option<Id>,
     pub minimum_similarity: Option<f32>,
     pub index_complete: bool,
