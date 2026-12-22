@@ -795,11 +795,7 @@ impl Archive {
         origin: &str,
         selector: LabelSelector<'_>,
     ) -> Result<Id> {
-        let tx = self
-            .db
-            .is_autocommit()
-            .then(|| self.db.unchecked_transaction())
-            .transpose()?;
+        let tx = self.deferred_write_transaction()?;
         if matches!(selector, LabelSelector::Check(name) if name.trim().is_empty()) {
             return Err(InvalidLabelSelector.into());
         }
@@ -835,23 +831,12 @@ impl Archive {
             budget.bytes_mut(),
             None,
         )?;
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
+        tx.commit()?;
         Ok(id)
     }
     pub fn training_manifest(&self, request: &TrainingRequest) -> Result<Extraction> {
         // Hold a stable custody view across cached reads and the manifest write.
-        let transaction = self
-            .db
-            .is_autocommit()
-            .then(|| {
-                rusqlite::Transaction::new_unchecked(
-                    &self.db,
-                    rusqlite::TransactionBehavior::Immediate,
-                )
-            })
-            .transpose()?;
+        let transaction = self.write_transaction()?;
         let before = self.head(request.feature_cutoff)?;
         let after = self.head(request.label_head)?;
         ensure!(
@@ -985,9 +970,7 @@ impl Archive {
             links,
         )?;
         let manifest = self.document(&d, Id::blob(PUBLIC))?;
-        if let Some(transaction) = transaction {
-            transaction.commit()?;
-        }
+        transaction.commit()?;
         Ok(Extraction { manifest, rows })
     }
 }

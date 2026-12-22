@@ -54,11 +54,7 @@ impl Archive {
         request: &Adoption,
         keys: &BTreeSet<PublicKey>,
     ) -> Result<Id> {
-        let transaction = self
-            .db
-            .is_autocommit()
-            .then(|| self.db.unchecked_transaction())
-            .transpose()?;
+        let transaction = self.deferred_write_transaction()?;
         let plan = self.read(s, request.plan, "read")?;
         let o = self.read(s, request.observation, "read")?;
         let mut sealed = self.head(request.sealed_head)?;
@@ -188,9 +184,7 @@ impl Archive {
             &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
             Some(&sealed),
         )?;
-        if let Some(transaction) = transaction {
-            transaction.commit()?;
-        }
+        transaction.commit()?;
         Ok(id)
     }
 

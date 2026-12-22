@@ -1344,16 +1344,7 @@ impl Archive {
 
 pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) -> Result<Id> {
     validate_query(q)?;
-    let transaction = store
-        .db
-        .is_autocommit()
-        .then(|| {
-            rusqlite::Transaction::new_unchecked(
-                &store.db,
-                rusqlite::TransactionBehavior::Immediate,
-            )
-        })
-        .transpose()?;
+    let transaction = store.write_transaction()?;
     let horizon = InventoryReader::materialized(store, s);
     // Only the evaluator can supply both the authoritative transcript and its remaining budget.
     let mut assessment = assess_in(store, &horizon, q, &mut ReadInventory::default(), None)?;
@@ -1362,9 +1353,7 @@ pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) ->
         "supplied receipt differs from the evaluated evidence"
     );
     let id = deposit_receipt_in(&horizon, q, &mut assessment, None)?;
-    if let Some(transaction) = transaction {
-        transaction.commit()?;
-    }
+    transaction.commit()?;
     Ok(id)
 }
 
