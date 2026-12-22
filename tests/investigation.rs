@@ -606,10 +606,9 @@ fn payload_readers_report_hash_mismatches_for_inline_and_block_storage() -> Resu
             ],
         )?;
         assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains(&PayloadCheckOutcome::IntegrityMismatch.to_string())
-        );
+        let failure: Value = serde_json::from_slice(&result.stderr)?;
+        assert_eq!(failure["code"], "payload_integrity_mismatch");
+        assert_eq!(failure["input"], chunk);
         assert!(!destination.exists());
         archive.withdraw(Id::blob(&bytes))?;
     }

@@ -1,0 +1,4 @@
+kind: change
+body: Recover reports payload_budget_exhausted with the required and supplied byte counts, payload_input_unavailable with the input identifier, or output_exists for a destination collision. Separate codes distinguish an invalid descriptor from a payload integrity mismatch. Each response identifies the head, descriptor and next action.
+custom:
+  area: Recovery

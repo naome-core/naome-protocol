@@ -2344,32 +2344,83 @@ fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
         300_000,
         Id::blob(READ_ONLY),
     )?;
+    let withheld = archive
+        .blob(br#"{"purposes":[],"version":1}"#, Id::blob(PUBLIC))?
+        .id;
+    let private = archive.capture(&b"restricted"[..], "text/plain", 10, withheld)?;
     let head = archive.snapshot_id("capture", Default::default())?;
     let document = archive.read_head(head, descriptor, "read")?;
     assert_eq!(document.scope, "ordered-chunks");
     let chunk = document.roles("chunk").last().unwrap();
-    let head = head.to_string();
-    let descriptor = descriptor.to_string();
-    let recover = |name| {
+    let recover = |id: Id, name: &str, budget: &str| {
         invoke(
             &path,
             root,
-            &["recover", &head, &descriptor, name, "--bytes", "700000"],
+            &[
+                "recover",
+                &head.to_string(),
+                &id.to_string(),
+                name,
+                "--bytes",
+                budget,
+            ],
         )
+    };
+    let failure = |id, name: &str, budget: &str, code: &str| -> Result<Value> {
+        let output = recover(id, name, budget)?;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["code"], code, "{error}");
+        assert_eq!(error["head"], json!(head));
+        assert_eq!(error["descriptor"], json!(id));
+        Ok(error)
     };
 
     let before = fs::read(&path)?;
-    let recovered = recover("complete.bin")?;
+    let short = failure(
+        descriptor,
+        "complete.bin",
+        "699999",
+        "payload_budget_exhausted",
+    )?;
+    assert_eq!(short["budget_bytes"], 699_999);
+    assert_eq!(short["required_bytes"], 700_000);
+    assert_eq!(short["next_action"], "increase_byte_budget");
+    assert!(!root.join("complete.bin").exists());
+    let recovered = recover(
+        descriptor,
+        "complete.bin",
+        &short["required_bytes"].to_string(),
+    )?;
     assert!(recovered.status.success());
     assert_eq!(serde_json::from_slice::<u64>(&recovered.stdout)?, 700_000);
     assert_eq!(fs::read(root.join("complete.bin"))?, content);
-    assert!(!recover("complete.bin")?.status.success());
-    assert_eq!(fs::read(root.join("complete.bin"))?, content);
+    fs::write(root.join("existing.bin"), b"keep original bytes")?;
+    let exists = failure(descriptor, "existing.bin", "700000", "output_exists")?;
+    assert_eq!(exists["next_action"], "choose_new_output");
+    assert_eq!(fs::read(root.join("existing.bin"))?, b"keep original bytes");
+    failure(chunk, "invalid.bin", "700000", "invalid_payload_descriptor")?;
+    assert!(!root.join("invalid.bin").exists());
+    let denied = failure(private, "private.bin", "0", "payload_input_unavailable")?;
+    assert_eq!(denied["input"], json!(private));
+    assert!(denied.get("required_bytes").is_none());
+    assert!(
+        !denied
+            .to_string()
+            .contains(&Id::blob(b"restricted").to_string())
+    );
+    assert!(!root.join("private.bin").exists());
     assert_eq!(fs::read(&path)?, before);
 
     archive.withdraw(chunk)?;
-    let incomplete = recover("incomplete.bin")?;
-    assert!(!incomplete.status.success());
+    let incomplete = failure(
+        descriptor,
+        "incomplete.bin",
+        "700000",
+        "payload_input_unavailable",
+    )?;
+    assert_eq!(incomplete["input"], json!(chunk));
+    assert_eq!(incomplete["next_action"], "obtain_readable_input");
     assert!(!root.join("incomplete.bin").exists());
     Ok(())
 }

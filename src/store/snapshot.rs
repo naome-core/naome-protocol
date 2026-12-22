@@ -410,14 +410,7 @@ impl<'a> InventoryReader<'a> {
             );
             self.archive
                 .raw_catalog_bytes(id)
-                .map_err(|error| {
-                    let outcome = if error.is::<crate::wire::IdentityMismatch>() {
-                        IntegrityMismatch
-                    } else {
-                        InputUnavailable
-                    };
-                    error.context(outcome)
-                })?
+                .map_err(crate::payload::input_error)?
                 .context(InputUnavailable)
         })
     }

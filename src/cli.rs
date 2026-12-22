@@ -127,6 +127,11 @@ pub enum ArchiveCommand {
     /// Capture a complete file atomically as a digest-checked descriptor for recover.
     Capture(DeferredArgs<research::CaptureArguments>),
     /// Verify and recover a complete chunked payload into a new file.
+    ///
+    /// Failures identify the head, descriptor and next_action. payload_budget_exhausted
+    /// reports budget_bytes and required_bytes. payload_input_unavailable identifies
+    /// the unreadable input. Check invalid_payload_descriptor or payload_integrity_mismatch
+    /// before retrying. On output_exists, select a new path.
     Recover {
         head: Id,
         descriptor: Id,
@@ -487,6 +492,11 @@ fn unix_time() -> Result<u64> {
 
 /// CLI stderr and per-request session errors share a failure envelope.
 pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
+    if let Some(request) = error.downcast_ref::<research::RecoveryRequest>()
+        && let Some(report) = request.failure(error)
+    {
+        return report;
+    }
     if error.is::<session::RequestTooLarge>() {
         return json!({
             "code": "session_request_too_large", "maximum_bytes": session::LINE_LIMIT,
@@ -708,9 +718,16 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             bytes,
         } => {
             let db = reader()?;
-            print(publish(&path, |file| {
-                db.materialize_at(head, descriptor, bytes, file)
-            })?)
+            print(
+                publish(&path, |file| {
+                    db.materialize_at(head, descriptor, bytes, file)
+                })
+                .context(research::RecoveryRequest {
+                    head,
+                    descriptor,
+                    budget_bytes: bytes,
+                })?,
+            )
         }
         ArchiveCommand::Select { head, request } => {
             let db = open()?;
