@@ -9,8 +9,9 @@ use std::{
 };
 mod packing;
 
-const FANOUT: usize = 32;
-const MAX_PAGE: usize = 16 * 1024;
+pub(in crate::store) const FANOUT: usize = 32;
+pub(in crate::store) const MAX_DEPTH: usize = 32;
+pub(in crate::store) const MAX_PAGE: usize = 16 * 1024;
 type Entry = (String, Id);
 
 #[derive(Debug)]
@@ -28,6 +29,26 @@ impl std::error::Error for MissingPage {}
 pub enum Page {
     Leaf(Vec<Entry>),
     Branch(Vec<Entry>),
+}
+
+impl Page {
+    pub(in crate::store) fn entries(&self) -> &[Entry] {
+        match self {
+            Self::Leaf(rows) | Self::Branch(rows) => rows,
+        }
+    }
+
+    /// The lower key names this subtree. The next sibling's key is exclusive.
+    pub(in crate::store) fn keys_in_interval(
+        &self,
+        lower: Option<&str>,
+        upper: Option<&str>,
+    ) -> bool {
+        let rows = self.entries();
+        rows.windows(2).all(|w| w[0].0 < w[1].0)
+            && lower.is_none_or(|low| rows.first().is_some_and(|(k, _)| k == low))
+            && upper.is_none_or(|high| rows.last().is_none_or(|(k, _)| k.as_str() < high))
+    }
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -272,7 +293,7 @@ impl<'a> Tree<'a> {
         depth: usize,
         found: &mut BTreeMap<String, Id>,
     ) -> Result<()> {
-        ensure!(depth <= 32, "tree depth limit");
+        ensure!(depth <= MAX_DEPTH, "tree depth limit");
         if keys.is_empty() {
             return Ok(());
         }
@@ -299,7 +320,7 @@ impl<'a> Tree<'a> {
         Ok(())
     }
     pub fn get(&mut self, mut root: Id, key: &str) -> Result<Option<Id>> {
-        for _ in 0..=32 {
+        for _ in 0..=MAX_DEPTH {
             match self.cached(root)?.as_ref() {
                 Page::Leaf(rows) => {
                     return Ok(rows
@@ -320,11 +341,9 @@ impl<'a> Tree<'a> {
     }
     /// Seek the greatest key at or below an inclusive upper bound.
     pub(super) fn last_at_or_before(&mut self, mut root: Id, upper: &str) -> Result<Option<Entry>> {
-        for _ in 0..=32 {
+        for _ in 0..=MAX_DEPTH {
             let page = self.cached(root)?;
-            let entries = match page.as_ref() {
-                Page::Leaf(entries) | Page::Branch(entries) => entries,
-            };
+            let entries = page.entries();
             let end = entries.partition_point(|(key, _)| key.as_str() <= upper);
             let Some(entry) = entries[..end].last() else {
                 return Ok(None);

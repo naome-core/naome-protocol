@@ -2,6 +2,47 @@ use super::{Bundle, decode_packet_hex};
 use anyhow::Result;
 
 #[test]
+fn inventory_walk_and_member_paths_agree_on_page_boundaries() -> Result<()> {
+    use super::{Manifest, Pages, inventory::Page, member};
+    use crate::wire::Id;
+
+    let mut keys: Vec<_> = (0..33u8).map(|i| Id::blob(&[i])).collect();
+    keys.sort();
+    let check = |members: &[Id], depth: usize, valid: bool| -> Result<()> {
+        let mut pages = Pages::new();
+        let mut page = Page::Leaf(members.iter().map(|id| (id.to_string(), *id)).collect());
+        let first = members[0].to_string();
+        let mut root = Id::blob(&serde_json::to_vec(&page)?);
+        for _ in 0..depth {
+            pages.insert(root, page);
+            page = Page::Branch(vec![(first.clone(), root)]);
+            root = Id::blob(&serde_json::to_vec(&page)?);
+        }
+        pages.insert(root, page);
+        let manifest = Manifest {
+            inventory: root,
+            count: members.len() as u64,
+            source: "test".into(),
+            parents: Default::default(),
+            custody: Id::blob(b"custody"),
+        };
+        let load = |id| Ok(pages[&id].clone());
+        assert_eq!(manifest.walk(load, |_| Ok(())).is_ok(), valid);
+        let found = member::path(root, &first, load);
+        assert_eq!(found.is_ok(), valid);
+        if valid {
+            assert_eq!(found?, members[0]);
+        }
+        Ok(())
+    };
+    check(&keys[..32], 32, true)?;
+    check(&keys[..32], 33, false)?;
+    check(&keys, 0, false)?;
+    check(&[keys[0], keys[0]], 1, false)?;
+    check(&[keys[1], keys[0]], 1, false)
+}
+
+#[test]
 fn import_limit_counts_trailing_whitespace_and_rejects_truncated_json() -> Result<()> {
     let input = include_bytes!("../../../spec/examples/exchange.json");
     let limit = input.len() as u64;

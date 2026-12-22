@@ -48,9 +48,11 @@ pub struct Manifest {
     pub custody: Id,
 }
 impl Manifest {
+    pub(super) const MAX_PACKET_BYTES: usize = 32 * 1024;
+
     /// A disclosed blob can name a historical inventory only under its canonical head ID.
     pub(super) fn from_packet(id: Id, bytes: &[u8]) -> Option<Self> {
-        if id.blob_digest().is_none() || bytes.len() > 32768 {
+        if id.blob_digest().is_none() || bytes.len() > Self::MAX_PACKET_BYTES {
             return None;
         }
         let manifest: Self = serde_json::from_slice(bytes).ok()?;
@@ -78,7 +80,7 @@ impl Manifest {
 }
 
 pub use super::custody::tree::Page;
-use super::custody::tree::Tree;
+use super::custody::tree::{self, Tree};
 use anyhow::Context;
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
@@ -105,20 +107,19 @@ fn visit(
     page: &mut impl FnMut(Id) -> Result<Page>,
     member: &mut impl FnMut(Id) -> Result<bool>,
 ) -> Result<bool> {
-    ensure!(depth <= 32, InvalidInventory("inventory depth limit"));
-    let node = page(id)?;
-    let (leaf, entries) = match &node {
-        Page::Leaf(v) => (true, v),
-        Page::Branch(v) => (false, v),
-    };
     ensure!(
-        entries.len() <= 32 && (!entries.is_empty() || leaf && depth == 0),
+        depth <= tree::MAX_DEPTH,
+        InvalidInventory("inventory depth limit")
+    );
+    let node = page(id)?;
+    let leaf = matches!(node, Page::Leaf(_));
+    let entries = node.entries();
+    ensure!(
+        entries.len() <= tree::FANOUT && (!entries.is_empty() || leaf && depth == 0),
         InvalidInventory("invalid inventory page size")
     );
     ensure!(
-        entries.windows(2).all(|w| w[0].0 < w[1].0)
-            && lower.is_none_or(|low| entries.first().is_some_and(|(k, _)| k == low))
-            && upper.is_none_or(|high| entries.last().is_none_or(|(k, _)| k.as_str() < high)),
+        node.keys_in_interval(lower, upper),
         InvalidInventory("invalid inventory key bounds")
     );
     for (i, (key, value)) in entries.iter().enumerate() {
@@ -286,9 +287,9 @@ pub(super) fn install_page(db: &Connection, id: Id, page: &Page) -> Result<()> {
 pub(super) fn stored_page(id: Id, page: &Page) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(page)?;
     ensure!(
-        bytes.len() <= 16384 && id.blob_digest().is_some(),
+        bytes.len() <= tree::MAX_PAGE && id.blob_digest().is_some(),
         "invalid witness page"
     );
     id.verify(&bytes)?;
-    Ok(super::custody::tree::encode_page(page, bytes))
+    Ok(tree::encode_page(page, bytes))
 }
