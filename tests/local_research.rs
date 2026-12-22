@@ -3128,6 +3128,9 @@ fn search_failures_have_the_same_codes_on_stderr_and_in_session_responses() -> R
             .collect::<serde_json::Result<_>>()?;
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[0]["code"], "invalid_json");
+        for response in &responses {
+            assert!(response["error"].as_str().is_some_and(|s| !s.is_empty()));
+        }
         assert_eq!(responses[1], diagnostic);
         assert_eq!(fs::read(&path)?, before);
     }

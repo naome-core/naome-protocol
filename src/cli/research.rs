@@ -7,7 +7,6 @@ use crate::{
 use anyhow::Result;
 use clap::Args;
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
@@ -44,59 +43,6 @@ pub struct CaptureArguments {
     /// Record an explicit note about this use of the evidence.
     #[arg(long, requires = "context")]
     pub(super) note: Option<String>,
-}
-
-#[derive(Debug)]
-pub(super) struct RecoveryRequest {
-    pub head: Id,
-    pub descriptor: Id,
-    pub budget_bytes: u64,
-}
-
-impl std::fmt::Display for RecoveryRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "recovering {} at {}", self.descriptor, self.head)
-    }
-}
-
-impl RecoveryRequest {
-    pub(super) fn failure(&self, error: &anyhow::Error) -> Option<Value> {
-        use crate::payload::{PayloadCheckOutcome, RecoveryDetail};
-        let (code, action) = match error.downcast_ref::<PayloadCheckOutcome>() {
-            Some(PayloadCheckOutcome::BudgetExhausted) => {
-                ("payload_budget_exhausted", "increase_byte_budget")
-            }
-            Some(PayloadCheckOutcome::InputUnavailable) => {
-                ("payload_input_unavailable", "obtain_readable_input")
-            }
-            Some(PayloadCheckOutcome::IntegrityMismatch) => {
-                ("payload_integrity_mismatch", "verify_payload")
-            }
-            Some(PayloadCheckOutcome::InvalidDescriptor) => {
-                ("invalid_payload_descriptor", "check_descriptor")
-            }
-            None if error
-                .downcast_ref::<tempfile::PersistError>()
-                .is_some_and(|e| e.error.kind() == std::io::ErrorKind::AlreadyExists) =>
-            {
-                ("output_exists", "choose_new_output")
-            }
-            _ => return None,
-        };
-        let mut report = json!({
-            "code": code, "next_action": action, "head": self.head,
-            "descriptor": self.descriptor, "error": format!("{error:#}"),
-        });
-        match error.downcast_ref::<RecoveryDetail>() {
-            Some(RecoveryDetail::Input(id)) => report["input"] = json!(id),
-            Some(RecoveryDetail::RequiredBytes(bytes)) => {
-                report["budget_bytes"] = json!(self.budget_bytes);
-                report["required_bytes"] = json!(bytes);
-            }
-            None => {}
-        }
-        Some(report)
-    }
 }
 
 #[derive(Args)]

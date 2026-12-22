@@ -1,10 +1,12 @@
 mod custody;
+mod error;
 mod projection;
 mod research;
 mod search;
 mod session;
 #[cfg(windows)]
 mod windows_key;
+pub use error::error_report;
 pub use search::{FindArguments, LocalSearch, PrepareSearchArguments, SearchRequest};
 
 use crate::{
@@ -492,89 +494,6 @@ fn unix_time() -> Result<u64> {
         .as_secs())
 }
 
-/// CLI stderr and per-request session errors share a failure envelope.
-pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
-    if let Some(request) = error.downcast_ref::<research::RecoveryRequest>()
-        && let Some(report) = request.failure(error)
-    {
-        return report;
-    }
-    if error.is::<session::RequestTooLarge>() {
-        return json!({
-            "code": "session_request_too_large", "maximum_bytes": session::LINE_LIMIT,
-            "terminal": true, "error": error.to_string(),
-        });
-    }
-    if let Some(rejection) = error.downcast_ref::<crate::executor::ReservationRejection>() {
-        let mut report = json!(rejection);
-        report["error"] = json!(format!("{error:#}"));
-        return report;
-    }
-    if let Some(condition) =
-        error.downcast_ref::<crate::investigation::SelectionInputsUnavailable>()
-    {
-        return json!({
-            "code": "selection_inputs_unavailable",
-            "inputs": condition.inputs,
-            "error": format!("{error:#}"),
-        });
-    }
-    if let Some(field) = error.downcast_ref::<crate::investigation::SelectionRequestMismatch>() {
-        return json!({"code": "selection_request_mismatch", "field": field, "error": format!("{error:#}")});
-    }
-    if let Some(field) = error.downcast_ref::<crate::adoption::EmptyAdoptionField>() {
-        return json!({"code": "invalid_adoption_plan", "field": field.0, "error": format!("{error:#}")});
-    }
-    if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateQueryReference>() {
-        return json!({"code": "duplicate_query_reference", "field": duplicate.field, "id": duplicate.id, "error": format!("{error:#}")});
-    }
-    if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateArgument>() {
-        return json!({"code": "duplicate_argument", "argument": duplicate.0, "error": format!("{error:#}")});
-    }
-    if let Some(limit) = error.downcast_ref::<evaluation::AssessmentLimitExceeded>() {
-        return json!({
-            "code": "assessment_limit_exceeded", "field": limit.field,
-            "requested": limit.requested, "maximum": limit.maximum, "error": format!("{error:#}"),
-        });
-    }
-    if let Some(limit) = error.downcast_ref::<crate::search::SearchLimitExceeded>() {
-        let mut report = json!(limit);
-        report["code"] = json!("search_limit_exceeded");
-        report["error"] = json!(format!("{error:#}"));
-        return report;
-    }
-    if let Some(mismatch) = error.downcast_ref::<crate::store::ExchangeCursorMismatch>() {
-        let mut report = json!(mismatch);
-        report["code"] = json!("exchange_cursor_mismatch");
-        report["next_action"] = json!(if mismatch.expected_after.is_some() {
-            "request_page_after_cursor"
-        } else {
-            "request_first_page"
-        });
-        report["error"] = json!(format!("{error:#}"));
-        return report;
-    }
-    let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
-        json!(condition)
-    } else if error.is::<crate::store::InventoryBudgetExceeded>() {
-        json!("byte_budget_exhausted")
-    } else if let Some(condition) = error.downcast_ref::<projection::ProjectionError>() {
-        json!(condition)
-    } else if error.is::<learning::InvalidLabelSelector>() {
-        json!(learning::RejectionCode::InvalidLabelSelector)
-    } else if error.is::<clap::Error>() {
-        json!("invalid_arguments")
-    } else if error
-        .downcast_ref::<serde_json::Error>()
-        .is_some_and(|e| !e.is_io())
-    {
-        json!("invalid_json")
-    } else {
-        json!("command_failed")
-    };
-    json!({"code": code, "error": format!("{error:#}")})
-}
-
 fn print<T: Serialize>(v: T) -> Result<()> {
     serde_json::to_writer_pretty(std::io::stdout().lock(), &v)?;
     println!();
@@ -735,7 +654,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 publish(&path, |file| {
                     db.materialize_at(head, descriptor, bytes, file)
                 })
-                .context(research::RecoveryRequest {
+                .context(error::RecoveryRequest {
                     head,
                     descriptor,
                     budget_bytes: bytes,
