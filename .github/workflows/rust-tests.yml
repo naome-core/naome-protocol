@@ -163,8 +163,12 @@ jobs:
               vcpkg install --triplet x64-windows-static-md libjpeg-turbo zlib libwebp 'tiff[core,jpeg,zip]' 'freetype[core]'
               export JPEG_ROOT="$VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md"
               export ZLIB_ROOT="$JPEG_ROOT" WEBP_ROOT="$JPEG_ROOT" TIFF_ROOT="$JPEG_ROOT" FREETYPE_ROOT="$JPEG_ROOT"
-              # Static WebP uses SharpYUV for colour conversion.
-              export LINK="$JPEG_ROOT\lib\sharpyuv.lib"
+              # vcpkg builds zlib 1.4 as libzs.lib. Pillow looks for zlib.lib.
+              libs="$(cygpath -u "$JPEG_ROOT")/lib"
+              cp "$libs/libzs.lib" "$libs/zlib.lib"
+              # Static WebP needs the MSVC build of SharpYUV.
+              test -f "$libs/libsharpyuv.lib"
+              export LINK="$JPEG_ROOT\lib\libsharpyuv.lib"
               ;;
           esac
           if [[ "$RUNNER_OS" != macOS ]]; then

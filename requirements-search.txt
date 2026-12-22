@@ -6,6 +6,9 @@ huggingface-hub==2.8.0
 numpy==2.5.5
 # Build the upstream fix for GHSA-rr9w-vmjp-9cg9 until a patched wheel is released.
 # Install a C compiler and the JPEG, zlib, WebP and TIFF development libraries first.
+# With static vcpkg libraries on Windows, set JPEG_ROOT, ZLIB_ROOT, WEBP_ROOT and
+# TIFF_ROOT to the triplet prefix. Copy libzs.lib to zlib.lib in its lib directory
+# and set LINK to the full path of libsharpyuv.lib before installing.
 pillow @ https://codeload.github.com/python-pillow/Pillow/tar.gz/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08#sha256=df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05
 av==19.0.2
 pypdfium2==5.15.2
