@@ -878,7 +878,10 @@ enum RawJson {
 
 #[derive(Clone, Copy)]
 enum OutcomeStorage {
-    Raw,
+    Raw {
+        earlier: RawJson,
+        later: RawJson,
+    },
     JsonChunks {
         media: &'static str,
         raw: RawJson,
@@ -893,7 +896,13 @@ fn check_outcome_cutoff(
     use_outcome_feature: bool,
     storage: OutcomeStorage,
 ) -> Result<()> {
-    let archive = Archive::memory()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.sqlite");
+    let archive = if matches!(storage, OutcomeStorage::Raw { .. }) {
+        Archive::open(&path)?
+    } else {
+        Archive::memory()?
+    };
     let data = fixture::seed(&archive)?;
     let old = archive.head(data.s0)?;
     let mut q = data.queries[2].clone();
@@ -903,22 +912,26 @@ fn check_outcome_cutoff(
     let mut outcome = archive.read(&old, existing_outcome, "read")?;
     let raw = serde_json::to_vec(&outcome.fields)?;
     let raw_format = match storage {
+        OutcomeStorage::Raw { earlier, .. } => earlier,
         OutcomeStorage::JsonChunks { raw, .. } => raw,
-        _ => RawJson::Compact(b""),
+        OutcomeStorage::CsvChunks => RawJson::Compact(b""),
     };
-    let raw_bytes = match raw_format {
-        RawJson::Compact(suffix) => [raw.as_slice(), suffix].concat(),
-        RawJson::Indented => serde_json::to_vec_pretty(&outcome.fields)?,
-        RawJson::ChangedText => {
-            let mut other = outcome.fields.clone();
-            other.insert(
-                "source".into(),
-                json!(format!("{} ", outcome.field::<String>("source")?)),
-            );
-            serde_json::to_vec_pretty(&other)?
-        }
+    let deposit_raw = |format| -> Result<Id> {
+        let bytes = match format {
+            RawJson::Compact(suffix) => [raw.as_slice(), suffix].concat(),
+            RawJson::Indented => serde_json::to_vec_pretty(&outcome.fields)?,
+            RawJson::ChangedText => {
+                let mut other = outcome.fields.clone();
+                other.insert(
+                    "source".into(),
+                    json!(format!("{} ", outcome.field::<String>("source")?)),
+                );
+                serde_json::to_vec_pretty(&other)?
+            }
+        };
+        Ok(archive.blob(&bytes, Id::blob(PUBLIC))?.id)
     };
-    let raw_id = archive.blob(&raw_bytes, Id::blob(PUBLIC))?.id;
+    let raw_id = deposit_raw(raw_format)?;
     let baseline = archive
         .blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?
         .id;
@@ -926,7 +939,7 @@ fn check_outcome_cutoff(
     let mut members = before.objects.clone();
     members.insert(baseline);
     let (exposed, recorded_payload) = match storage {
-        OutcomeStorage::Raw => (raw_id, raw_id),
+        OutcomeStorage::Raw { later, .. } => (raw_id, deposit_raw(later)?),
         OutcomeStorage::JsonChunks {
             media,
             chunk_prefix,
@@ -1016,7 +1029,7 @@ fn check_outcome_cutoff(
     let receipts = archive.snapshot("receipts", [horizon.id()?].into())?;
     let label = archive.label(&receipts, receipt_id, "synthetic", LabelSelector::Claim)?;
     let labeled = archive.snapshot("labeled", [receipts.id()?].into())?;
-    let result = archive.training_manifest(&TrainingRequest {
+    let request = TrainingRequest {
         feature_cutoff: cutoff,
         label_head: labeled.id()?,
         policy: data.policy,
@@ -1034,7 +1047,23 @@ fn check_outcome_cutoff(
             label,
             partition: "test".into(),
         }],
-    })?;
+    };
+    let result = archive.training_manifest(&request)?;
+    if matches!(storage, OutcomeStorage::Raw { .. }) {
+        let file = dir.path().join("train.json");
+        std::fs::write(&file, serde_json::to_vec(&request)?)?;
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
+            .arg("--db")
+            .arg(path)
+            .arg("train")
+            .arg(file)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)?,
+            serde_json::to_value(&result)?
+        );
+    }
     let outcome_visible = early && !matches!(raw_format, RawJson::ChangedText);
     if outcome_visible || (use_outcome_feature && !early) {
         assert!(result.included().next().is_none());
@@ -1055,7 +1084,10 @@ fn check_outcome_cutoff(
 #[test]
 fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Result<()> {
     for storage in [
-        OutcomeStorage::Raw,
+        OutcomeStorage::Raw {
+            earlier: RawJson::Compact(b""),
+            later: RawJson::Compact(b""),
+        },
         OutcomeStorage::JsonChunks {
             media: "application/json",
             raw: RawJson::Compact(b""),
@@ -1084,6 +1116,25 @@ fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Res
         }
     }
     Ok(())
+}
+
+#[test]
+fn forecast_checks_raw_json_in_both_directions_without_a_descriptor() -> Result<()> {
+    use RawJson::{ChangedText, Compact, Indented};
+    for (earlier, later) in [
+        (Compact(b""), Indented),
+        (Indented, Compact(b"")),
+        (Indented, Compact(b"\r\n")),
+        (ChangedText, Compact(b"")),
+    ] {
+        check_outcome_cutoff(true, true, OutcomeStorage::Raw { earlier, later })?;
+    }
+    let storage = OutcomeStorage::Raw {
+        earlier: Indented,
+        later: Compact(b""),
+    };
+    check_outcome_cutoff(false, false, storage)?;
+    check_outcome_cutoff(true, false, storage)
 }
 
 #[test]

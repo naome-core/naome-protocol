@@ -132,13 +132,26 @@ impl CutoffPayloads {
         })
     }
 
-    fn check_json_descriptors(
+    fn check_json(
         &self,
         store: &Archive,
         before: &Snapshot,
         access: &TrainingAccess<'_>,
-        value: Id,
+        bytes: Vec<u8>,
     ) -> Result<()> {
+        let Some(value) = json_comparison_id(bytes) else {
+            return Ok(());
+        };
+        ensure!(
+            !before.objects.contains(&value)
+                && !self
+                    .formatted_json_blobs(store, before, access)
+                    .contains(&value),
+            TrainingRejection::new(
+                RejectionCode::OutcomeExposed,
+                "outcome evidence visible at the feature cutoff"
+            )
+        );
         let values = self.json_values.get_or_init(|| {
             self.json_descriptors
                 .iter()
@@ -202,20 +215,8 @@ impl CutoffPayloads {
                     "outcome evidence visible at the feature cutoff"
                 )
             );
-            if descriptor.declares_json()
-                && let Some(inner) = json_comparison_id(bytes)
-            {
-                ensure!(
-                    !before.objects.contains(&inner)
-                        && !self
-                            .formatted_json_blobs(store, before, access)
-                            .contains(&inner),
-                    TrainingRejection::new(
-                        RejectionCode::OutcomeExposed,
-                        "outcome evidence visible at the feature cutoff"
-                    )
-                );
-                self.check_json_descriptors(store, before, access, inner)?;
+            if descriptor.declares_json() {
+                self.check_json(store, before, access, bytes)?;
             }
         } else {
             descriptor.materialize(length, std::io::sink(), resolve)?;
@@ -388,19 +389,17 @@ pub(super) fn witnesses(
                 } else {
                     outcomes.extend(evidence.outcome_inputs());
                 }
-            } else if !cutoff_payloads.descriptors.is_empty() {
+            } else {
                 let bytes = store.resolve_for_training(historical, outcome, access)?;
-                cutoff_payloads.check_digest(
-                    store,
-                    before,
-                    access,
-                    &hex::encode(Sha256::digest(&bytes)),
-                )?;
-                if !cutoff_payloads.json_descriptors.is_empty()
-                    && let Some(value) = json_comparison_id(bytes)
-                {
-                    cutoff_payloads.check_json_descriptors(store, before, access, value)?;
+                if !cutoff_payloads.descriptors.is_empty() {
+                    cutoff_payloads.check_digest(
+                        store,
+                        before,
+                        access,
+                        &hex::encode(Sha256::digest(&bytes)),
+                    )?;
                 }
+                cutoff_payloads.check_json(store, before, access, bytes)?;
             }
         }
         witnesses.insert(signature);
