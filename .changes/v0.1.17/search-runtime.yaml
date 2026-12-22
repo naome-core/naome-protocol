@@ -1,0 +1,5 @@
+kind: upgrade
+body: The optional search runtime uses Transformers 5.25.1 and builds Pillow 13.1.0.dev0 from a verified source archive containing the fix for GHSA-rr9w-vmjp-9cg9. This changes the model fingerprint.
+custom:
+  area: Semantic search
+  action: Install a C compiler and the JPEG, zlib, WebP and TIFF development libraries, reinstall requirements-search.txt and run prepare-search with --rebuild-index for the selected head.

@@ -149,6 +149,24 @@ jobs:
       - name: Install the qualified inference runtime
         if: ${{ inputs.model_search }}
         run: |
+          # The pinned Pillow fix is a source archive. Build the image codecs
+          # used by the search worker and the font support for the PDF fixture.
+          case "$RUNNER_OS" in
+            Linux)
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev libwebp-dev libtiff-dev libfreetype-dev
+              ;;
+            macOS)
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install jpeg-turbo webp libtiff freetype
+              ;;
+            Windows)
+              vcpkg install --triplet x64-windows-static-md libjpeg-turbo zlib libwebp 'tiff[core,jpeg,zip]' 'freetype[core]'
+              export JPEG_ROOT="$VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md"
+              export ZLIB_ROOT="$JPEG_ROOT" WEBP_ROOT="$JPEG_ROOT" TIFF_ROOT="$JPEG_ROOT" FREETYPE_ROOT="$JPEG_ROOT"
+              # Static WebP uses SharpYUV for colour conversion.
+              export LINK="$JPEG_ROOT\lib\sharpyuv.lib"
+              ;;
+          esac
           if [[ "$RUNNER_OS" != macOS ]]; then
             python -m pip install --only-binary=:all: --no-deps --index-url https://download.pytorch.org/whl/cpu -r requirements-search-torch.txt
           fi

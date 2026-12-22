@@ -1,9 +1,11 @@
 -r requirements-search-torch.txt
 setuptools==84.2.1
-transformers==5.24.0
+transformers==5.25.1
 sentence-transformers==6.3.0
-huggingface-hub==1.33.0
+huggingface-hub==2.8.0
 numpy==2.5.5
-pillow==13.0.0
+# Build the upstream fix for GHSA-rr9w-vmjp-9cg9 until a patched wheel is released.
+# Install a C compiler and the JPEG, zlib, WebP and TIFF development libraries first.
+pillow @ https://codeload.github.com/python-pillow/Pillow/tar.gz/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08#sha256=df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05
 av==19.0.2
 pypdfium2==5.15.2
