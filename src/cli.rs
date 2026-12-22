@@ -128,7 +128,7 @@ pub enum ArchiveCommand {
     Capture(DeferredArgs<research::CaptureArguments>),
     /// Verify and recover a complete chunked payload into a new file.
     ///
-    /// Failures identify the head, descriptor and next_action. payload_budget_exhausted
+    /// Payload and output_exists errors identify the head, descriptor and next_action. payload_budget_exhausted
     /// reports budget_bytes and required_bytes. payload_input_unavailable identifies
     /// the unreadable input. Check invalid_payload_descriptor or payload_integrity_mismatch
     /// before retrying. On output_exists, select a new path.
@@ -205,7 +205,7 @@ pub enum ArchiveCommand {
     /// Readback attestations identify signatures valid under the named key. The recipient decides
     /// which signers to trust. The view follows verified signatures on typed outcomes and calibration corrections
     /// and notices targeting those signatures. Use assess to check their effect under a policy.
-    /// Links preserve roles and qualifiers for visible records and readable evidence blobs
+    /// Links preserve roles and qualifiers for visible records and verified evidence blobs
     /// checked within the budget. Chunk availability reports read access at this snapshot within the
     /// scan budget. Materialize the file to verify its complete contents.
     /// assessment_status distinguishes external, native and invalid_native assessment reports.

@@ -74,7 +74,7 @@ pub struct QuestionRecord {
     /// The author's wording when the native sample count is rendered from its operands.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authored_text: Option<String>,
-    /// Links to visible records and readable evidence blobs checked within the budget.
+    /// Links to visible records and verified evidence blobs checked within the budget.
     /// Descriptor chunks are summarised by `chunk_availability`.
     pub links: Vec<Link>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,6 +199,7 @@ struct QuestionWalk<'a> {
     records_left: usize,
     dependency_limit: usize,
     dependencies: BTreeMap<Id, Option<ReadStatus>>,
+    verified_sources: BTreeSet<Id>,
     read_budget: InventoryReadBudget,
     reasons: BTreeSet<QuestionCoverageReason>,
     unscanned_from: Option<Id>,
@@ -350,13 +351,27 @@ impl QuestionWalk<'_> {
             .collect()
     }
 
-    fn blob_dependency(&mut self, id: Id) -> ReadStatus {
+    fn blob_dependency(&mut self, id: Id, chunk: bool) -> ReadStatus {
         let state = self
             .dependencies
             .get_mut(&id)
             .expect("dependency was counted");
+        // A chunk grant alone cannot establish that the same ID is usable as a
+        // directly cited source. Upgrade that check once, in the same read view.
+        if !chunk && *state == Some(ReadStatus::Readable) && !self.verified_sources.contains(&id) {
+            *state = None;
+        }
         let state = *state.get_or_insert_with(|| {
-            match self.inventory.readable_bounded(id, &mut self.read_budget) {
+            let checked = if chunk {
+                self.inventory.readable_bounded(id, &mut self.read_budget)
+            } else {
+                self.inventory
+                    .resolve_bounded(id, &mut self.read_budget)
+                    .map(|_| {
+                        self.verified_sources.insert(id);
+                    })
+            };
+            match checked {
                 Ok(()) => ReadStatus::Readable,
                 Err(error) if error.is::<InventoryBudgetExceeded>() => ReadStatus::Unexamined,
                 Err(_) => ReadStatus::Unavailable,
@@ -401,14 +416,14 @@ impl QuestionWalk<'_> {
                 .inputs
                 .iter()
                 .filter(|edge| is_support(&self.documents[&id], edge))
-                .map(|edge| edge.target)
+                .map(|edge| (edge.target, edge.role == "chunk"))
                 .collect();
-            for target in inputs {
+            for (target, chunk) in inputs {
                 if !self.consider_dependency(target) {
                     break;
                 }
                 if !target.is_record() {
-                    let status = self.blob_dependency(target);
+                    let status = self.blob_dependency(target, chunk);
                     if status == ReadStatus::Unavailable {
                         unavailable_inputs.insert(target);
                     }
@@ -446,7 +461,7 @@ impl QuestionWalk<'_> {
             let state = if target.is_record() {
                 ReadStatus::Unavailable
             } else {
-                self.blob_dependency(target)
+                self.blob_dependency(target, true)
             };
             if state == ReadStatus::Unavailable {
                 unavailable_inputs.insert(target);
@@ -500,7 +515,7 @@ impl QuestionWalk<'_> {
                     *id,
                     document,
                     &related,
-                    &self.dependencies,
+                    &self.verified_sources,
                     signatures.remove(id).unwrap_or_default(),
                     successors.remove(id).unwrap_or_default(),
                     chunk_availability,
@@ -536,7 +551,7 @@ fn question_record(
     id: Id,
     mut document: Document,
     related: &BTreeSet<Id>,
-    dependencies: &BTreeMap<Id, Option<ReadStatus>>,
+    verified_sources: &BTreeSet<Id>,
     readback_attestations: Vec<ReadbackAttestation>,
     visible_reassessments: Vec<Id>,
     chunk_availability: Option<ReadStatus>,
@@ -586,7 +601,7 @@ fn question_record(
         related.contains(&link.target)
             || (link.role != "chunk"
                 && is_support(&document, link)
-                && dependencies.get(&link.target) == Some(&Some(ReadStatus::Readable)))
+                && verified_sources.contains(&link.target))
     });
     QuestionRecord {
         selection_status: if document.kind == Kind::Selection {
@@ -683,6 +698,7 @@ impl Archive {
             records_left: budget,
             dependency_limit: budget,
             dependencies: BTreeMap::new(),
+            verified_sources: BTreeSet::new(),
             read_budget,
             reasons: BTreeSet::new(),
             unscanned_from: None,
@@ -692,82 +708,4 @@ impl Archive {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::profile::{PROFILE, PUBLIC, link};
-    use serde_json::json;
-
-    #[test]
-    fn question_budget_bounds_forward_blob_probes() -> Result<()> {
-        let archive = Archive::memory()?;
-        let members: Vec<_> = (0_u8..64).map(|n| Id::blob(&[n])).collect();
-        let document = Document::new(
-            Kind::Question,
-            "question with unavailable evidence",
-            "test",
-            json!({}),
-            members.iter().map(|&id| link("evidence", id)).collect(),
-        )?;
-        let question = archive.document(&document, Id::blob(PUBLIC))?;
-        let snapshot = archive.snapshot("dependency budget", Default::default())?;
-        let report = archive.question_view(&snapshot, question, 1)?;
-        assert_eq!(report.unavailable_inputs, [members[0]].into());
-        assert!(report.limited_coverage);
-        let report = archive.question_view(&snapshot, question, members.len())?;
-        assert_eq!(report.unavailable_inputs, members.into_iter().collect());
-        Ok(())
-    }
-
-    #[test]
-    fn payload_budget_charges_the_root_profile_and_reused_acl() -> Result<()> {
-        let archive = Archive::memory()?;
-        let public = Id::blob(PUBLIC);
-        let policy =
-            serde_json::to_vec(&json!({"version": 1, "purposes": ["read", "x".repeat(4096)]}))?;
-        let acl = archive.blob(&policy, public)?.id;
-        let question = archive.document(
-            &Document::new(Kind::Question, "test question", "test", json!({}), vec![])?,
-            acl,
-        )?;
-        let mut candidates = 0;
-        for name in ["first plan", "second plan"] {
-            let id = archive.document(
-                &Document::new(
-                    Kind::Plan,
-                    name,
-                    "test",
-                    json!({}),
-                    vec![link("question", question)],
-                )?,
-                acl,
-            )?;
-            candidates += archive.size(id)?;
-        }
-        let snapshot = archive.snapshot("question scope", Default::default())?;
-        let root_bytes = archive.size(question)? + policy.len() + PROFILE.len() + PUBLIC.len();
-        let inspect = |bytes| {
-            archive.with_read_view(|| {
-                archive.inspect_question(
-                    InventoryReader::materialized(&archive, &snapshot),
-                    question,
-                    8,
-                    bytes,
-                )
-            })
-        };
-        assert!(
-            matches!(inspect(root_bytes - 1), Err(error) if error.is::<InventoryBudgetExceeded>())
-        );
-        let limited = inspect(root_bytes + candidates - 1)?;
-        assert_eq!(limited.records.len(), 2);
-        assert_eq!(
-            limited.coverage_reasons,
-            [QuestionCoverageReason::ByteBudget].into()
-        );
-        assert!(limited.limited_coverage);
-        let complete = inspect(root_bytes + candidates)?;
-        assert_eq!(complete.records.len(), 3);
-        assert!(!complete.limited_coverage);
-        Ok(())
-    }
-}
+mod tests;

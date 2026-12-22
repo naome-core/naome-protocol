@@ -1417,7 +1417,9 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
 
 #[test]
 fn question_links_only_show_checked_readable_sources_within_budget() -> Result<()> {
-    let archive = Archive::memory()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.sqlite");
+    let archive = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
     let withheld = archive.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
     let first = archive.blob(b"first", public)?.id;
@@ -1455,6 +1457,19 @@ fn question_links_only_show_checked_readable_sources_within_budget() -> Result<(
             .coverage_reasons
             .contains(&QuestionCoverageReason::UnavailableInput)
     );
+    // The access grant still exists, but the bytes no longer match their identifier.
+    let storage = rusqlite::Connection::open(&path)?;
+    assert_eq!(
+        storage.execute(
+            "UPDATE objects SET data=zeroblob(length(data)) WHERE id=?",
+            [second.to_string()]
+        )?,
+        1
+    );
+    assert!(archive.resolve_head(head.id()?, second, "read").is_err());
+    let damaged = archive.question_at(Some(head.id()?), question, 3)?;
+    assert_eq!(damaged.records[0].links, [link("source-input", first)]);
+    assert_eq!(damaged.unavailable_inputs, [private, second].into());
     Ok(())
 }
 

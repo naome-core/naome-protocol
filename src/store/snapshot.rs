@@ -458,17 +458,27 @@ impl<'a> InventoryReader<'a> {
             if let Some(profile) = budget.profiles.get(&key) {
                 return Ok(profile.clone());
             }
-            self.readable_bounded(key, budget)?;
-            budget.bytes.charge(self.archive.size(key)?)?;
-            let (bytes, _) = self
-                .archive
-                .raw_catalog_bytes(key)?
-                .context("unavailable")?;
+            let bytes = self.resolve_bounded(key, budget)?;
             if key != id {
                 budget.profiles.insert(key, bytes.clone());
             }
             Ok(bytes)
         })
+    }
+
+    /// Check membership and permission, then charge before reading and verifying the bytes.
+    pub(crate) fn resolve_bounded(
+        &self,
+        id: Id,
+        budget: &mut InventoryReadBudget,
+    ) -> Result<Vec<u8>> {
+        self.readable_bounded(id, budget)?;
+        budget.bytes.charge(self.archive.size(id)?)?;
+        Ok(self
+            .archive
+            .raw_catalog_bytes(id)?
+            .context("unavailable")?
+            .0)
     }
 
     pub(crate) fn readable_bounded(&self, id: Id, budget: &mut InventoryReadBudget) -> Result<()> {
