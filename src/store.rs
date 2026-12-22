@@ -13,7 +13,8 @@ pub mod sharing;
 mod snapshot;
 pub(crate) use backlinks::BacklinkIndex;
 pub use exchange::{
-    Bundle, ExchangeImportStatus, ExchangePage, ExchangeProgress, MemberProof, Packet,
+    Bundle, ExchangeCursorMismatch, ExchangeImportStatus, ExchangePage, ExchangeProgress,
+    MemberProof, Packet,
 };
 #[cfg(feature = "cli")]
 pub(crate) use search_index::IndexPreparation;

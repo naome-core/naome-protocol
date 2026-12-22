@@ -1,0 +1,4 @@
+kind: change
+body: A gap or partial overlap in a verified import returns ExchangeCursorMismatch in Rust and exchange_cursor_mismatch in the CLI. Request the same head with expected_after as the export cursor, or request the first page when it is null. The receiver keeps its checkpoint and still accepts verified redelivery.
+custom:
+  area: Exchange

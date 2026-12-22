@@ -328,6 +328,8 @@ pub enum ArchiveCommand {
         /// Exchange file, or - for standard input. Verified page imports return the cumulative receiver checkpoint.
         file: PathBuf,
         /// Independently obtained snapshot ID. Required for verified paged imports.
+        /// On exchange_cursor_mismatch request an export at the same head using
+        /// expected_after as --after. Omit --after when expected_after is null.
         #[arg(long, conflicts_with_all = ["member_head", "trust_sender", "stream"])]
         expected_head: Option<Id>,
         /// Interpret a point disclosure against this independently obtained head.
@@ -538,6 +540,17 @@ pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
     if let Some(limit) = error.downcast_ref::<crate::search::SearchLimitExceeded>() {
         let mut report = json!(limit);
         report["code"] = json!("search_limit_exceeded");
+        report["error"] = json!(format!("{error:#}"));
+        return report;
+    }
+    if let Some(mismatch) = error.downcast_ref::<crate::store::ExchangeCursorMismatch>() {
+        let mut report = json!(mismatch);
+        report["code"] = json!("exchange_cursor_mismatch");
+        report["next_action"] = json!(if mismatch.expected_after.is_some() {
+            "request_page_after_cursor"
+        } else {
+            "request_first_page"
+        });
         report["error"] = json!(format!("{error:#}"));
         return report;
     }

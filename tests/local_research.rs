@@ -2838,6 +2838,91 @@ fn json_import_accepts_only_manifests_the_archive_can_reopen() -> Result<()> {
 }
 
 #[test]
+fn import_reports_the_receivers_cursor_and_resumes_after_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let source = root.join("source");
+    let path = root.join("receiver");
+    let sender = Archive::open(&source)?;
+    for i in 0..6u8 {
+        sender.blob(&[i], Id::blob(PUBLIC))?;
+    }
+    let head = sender.snapshot_id("paged", Default::default())?.to_string();
+    let export = |name, after: &Value, limit| {
+        let mut args = vec!["export", &head, name, "--limit", limit];
+        if let Some(after) = after.as_str() {
+            args.extend(["--after", after]);
+        }
+        run(&source, root, &args)
+    };
+    let import = |name| run(&path, root, &["import", name, "--expected-head", &head]);
+    let status = || run(&path, root, &["import-status", &head]);
+    let mismatch = |name, expected: &Value, received: &Value| -> Result<Value> {
+        let before = status()?;
+        let failed = invoke(
+            &path,
+            root,
+            &[
+                "import",
+                name,
+                "--expected-head",
+                &head,
+                "--max-staged-bytes",
+                "1",
+            ],
+        )?;
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(error["code"], "exchange_cursor_mismatch", "{error}");
+        assert_eq!(error["head"], head);
+        assert_eq!(error.get("expected_after"), Some(expected));
+        assert_eq!(error.get("received_after"), Some(received));
+        assert_eq!(
+            error["next_action"],
+            if expected.is_null() {
+                "request_first_page"
+            } else {
+                "request_page_after_cursor"
+            }
+        );
+        assert_eq!(status()?, before);
+        assert!(Archive::open_for_read(&path)?.head(head.parse()?).is_err());
+        Ok(error)
+    };
+    run(&path, root, &["init"])?;
+    let first = export("first", &Value::Null, "2")?;
+    let next = &first["continuation"];
+    let second = export("second", next, "2")?;
+    export("overlap", &Value::Null, "3")?;
+    export("tail", &second["continuation"], "1024")?;
+    mismatch("second", &Value::Null, next)?;
+    let acknowledged = import("first")?;
+    assert_eq!(acknowledged["continuation"], *next);
+    assert_eq!(import("first")?, acknowledged);
+    mismatch("tail", next, &second["continuation"])?;
+    let error = mismatch("overlap", next, &Value::Null)?;
+    export("resumed", &error["expected_after"], "2")?;
+    assert_eq!(import("resumed")?["continuation"], second["continuation"]);
+    assert_eq!(
+        run(&path, root, &["import-cancel", &head])?["cancelled"],
+        true
+    );
+    mismatch("second", &Value::Null, next)?;
+    import("first")?;
+    import("second")?;
+    let complete = import("tail")?;
+    assert_eq!(complete["complete"], true);
+    assert_eq!(import("first")?["checkpoint"], complete["checkpoint"]);
+    assert_eq!(status()?["staging"]["charged_bytes"], 0);
+    let receiver = Archive::open_for_read(&path)?;
+    assert_eq!(
+        receiver.resolve_head(head.parse()?, Id::blob(&[5]), "read")?,
+        [5]
+    );
+    Ok(())
+}
+
+#[test]
 fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Result<()> {
     use std::collections::BTreeMap;
     let temp = tempfile::tempdir()?;
