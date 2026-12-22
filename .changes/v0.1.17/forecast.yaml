@@ -1,4 +1,4 @@
 kind: change
-body: Prospective training rejects a declared JSON outcome already present as a raw blob at the feature cutoff even when both copies are raw and differ in formatting. Whitespace inside strings still matters. The comparison leaves stored bytes and identifiers unchanged.
+body: Prospective training detects an earlier copy of a raw JSON outcome at the feature cutoff even when neither copy has a file descriptor. The comparison ignores only JSON whitespace outside strings and leaves stored bytes and identifiers unchanged.
 custom:
   area: Training

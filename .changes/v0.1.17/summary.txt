@@ -1,0 +1,1 @@
+Agents can trace source corrections, tell when a ranked search leaves matches out and resume a transfer from the receiver's confirmed position. Prospective training also detects earlier outcomes in reformatted raw JSON.

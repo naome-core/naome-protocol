@@ -1,7 +1,7 @@
 NAOME Protocol scientific assessment profiles
-Implementation reference for v0.1.16
+Implementation reference for v0.1.17
 
-References are to the bundled white paper, edition 1.16
+References are to the bundled white paper, edition 1.17
 (../research-evidence-protocol.pdf). See Appendices F and G for record
 identity and paged exchange. Use research-profile.txt for record bodies
 and edges and measurement-profile.txt for paired measurement bodies.
