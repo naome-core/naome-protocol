@@ -429,11 +429,7 @@ impl Archive {
     }
 
     fn select_in(&self, inventory: InventoryReader<'_>, request: &Selection) -> Result<Id> {
-        let tx = self
-            .db
-            .is_autocommit()
-            .then(|| Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate))
-            .transpose()?;
+        let tx = self.write_transaction()?;
         let question = self.read_with(request.question, |id| {
             inventory
                 .resolve(id)
@@ -556,9 +552,7 @@ impl Archive {
             &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
             None,
         )?;
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
+        tx.commit()?;
         Ok(id)
     }
 }

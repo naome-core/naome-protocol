@@ -52,6 +52,24 @@ pub struct ExchangeProgress {
     pub checkpoint: Option<ExchangeImportStatus>,
 }
 
+/// A new range does not start at the pinned receiver's acknowledged position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ExchangeCursorMismatch {
+    pub head: Id,
+    /// Pass this value to export_exchange_page for this head. None requests the first page.
+    pub expected_after: Option<Id>,
+    /// The position declared by the rejected page, not a verified checkpoint.
+    pub received_after: Option<Id>,
+}
+
+impl std::fmt::Display for ExchangeCursorMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("exchange page does not follow the acknowledged cursor")
+    }
+}
+
+impl std::error::Error for ExchangeCursorMismatch {}
+
 /// Durable checkpoint of a paged import.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ExchangeImportStatus {
@@ -338,8 +356,9 @@ impl Archive {
         access.map(|id| id.parse()).transpose()
     }
 
-    // The receiver already holds the inventory path for an acknowledged cursor.
     /// Verify the page at a head the caller obtained independently of the transfer.
+    /// A gap or partial overlap returns [ExchangeCursorMismatch] without advancing
+    /// the checkpoint. Already acknowledged ranges can be redelivered.
     pub fn import_pinned_exchange_page(
         &mut self,
         head: Id,
@@ -386,7 +405,11 @@ impl Archive {
         let duplicate = complete || (cursor.is_some() && page.last <= cursor);
         ensure!(
             page.after == cursor || duplicate,
-            "previous exchange page has not been acknowledged"
+            ExchangeCursorMismatch {
+                head,
+                expected_after: cursor,
+                received_after: page.after,
+            }
         );
         let pending = (!complete).then_some(key.as_str());
         let witnesses = Witnesses::for_import(&tx, pending)?;

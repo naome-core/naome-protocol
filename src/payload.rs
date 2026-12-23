@@ -56,6 +56,33 @@ impl std::fmt::Display for PayloadCheckOutcome {
 
 impl std::error::Error for PayloadCheckOutcome {}
 
+pub(crate) fn input_error(error: anyhow::Error) -> anyhow::Error {
+    let outcome = if error.is::<crate::wire::IdentityMismatch>() {
+        PayloadCheckOutcome::IntegrityMismatch
+    } else {
+        PayloadCheckOutcome::InputUnavailable
+    };
+    error.context(outcome)
+}
+
+/// Retry information for file recovery, kept out of signed execution reports.
+#[cfg(feature = "cli")]
+#[derive(Debug)]
+pub(crate) enum RecoveryDetail {
+    Input(Id),
+    RequiredBytes(u64),
+}
+
+#[cfg(feature = "cli")]
+impl std::fmt::Display for RecoveryDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(id) => write!(f, "reading payload input {id}"),
+            Self::RequiredBytes(bytes) => write!(f, "payload requires {bytes} bytes"),
+        }
+    }
+}
+
 pub struct CaptureContext<'a> {
     pub target: Id,
     pub note: Option<&'a str>,
@@ -206,6 +233,21 @@ impl Archive {
         )?;
         self.document(&d, access)
     }
+    fn payload_descriptor(
+        &self,
+        id: Id,
+        mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
+    ) -> Result<Document> {
+        self.read_with(id, |input| resolve(input).map_err(input_error))
+            .map_err(|error| {
+                if error.is::<PayloadCheckOutcome>() {
+                    error
+                } else {
+                    error.context(PayloadCheckOutcome::InvalidDescriptor)
+                }
+            })
+    }
+
     /// Write into an unpublished staging destination. Success certifies the complete sequence.
     pub fn materialize(
         &self,
@@ -215,12 +257,8 @@ impl Archive {
         budget: u64,
         output: impl Write,
     ) -> Result<u64> {
-        let resolve = |input| {
-            self.resolve(s, input, purpose)
-                .context(PayloadCheckOutcome::InputUnavailable)
-        };
         let inventory = InventoryReader::materialized(self, s);
-        self.read_with(id, resolve)?
+        self.payload_descriptor(id, |input| self.resolve(s, input, purpose))?
             .materialize(budget, output, |chunk, remaining| {
                 Ok(inventory
                     .resolve_chunk(chunk, remaining, AccessUse::Purpose(purpose))?
@@ -238,15 +276,30 @@ impl Archive {
     ) -> Result<u64> {
         let (inventory, descriptor) = self.with_read_view(|| {
             let inventory = self.inventory_reader(head)?;
-            let descriptor = inventory.read(id)?;
+            let descriptor = self.payload_descriptor(id, |input| {
+                inventory
+                    .resolve(input)
+                    .map(|p| p.0)
+                    .context(RecoveryDetail::Input(input))
+            })?;
             Ok((inventory, descriptor))
         })?;
         // Output I/O can take arbitrarily long. Release each read view before writing.
-        descriptor.materialize(budget, output, |chunk, remaining| {
-            Ok(inventory
-                .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))?
-                .0)
-        })
+        descriptor
+            .materialize(budget, output, |chunk, remaining| {
+                inventory
+                    .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))
+                    .map(|p| p.0)
+                    .context(RecoveryDetail::Input(chunk))
+            })
+            .map_err(|error| {
+                if error.downcast_ref() == Some(&PayloadCheckOutcome::BudgetExhausted)
+                    && let Ok(length) = descriptor.field("length")
+                {
+                    return error.context(RecoveryDetail::RequiredBytes(length));
+                }
+                error
+            })
     }
 }
 
@@ -388,7 +441,13 @@ mod tests {
             .materialize_at(head, descriptor, 9, &mut sink)
             .unwrap_err();
         assert!(sink.wrote, "{error:#}");
-        assert!(error.to_string().contains("unavailable"));
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&PayloadCheckOutcome::InputUnavailable)
+        );
+        assert!(
+            matches!(error.downcast_ref(), Some(RecoveryDetail::Input(id)) if *id == sink.chunk)
+        );
         Ok(())
     }
 }

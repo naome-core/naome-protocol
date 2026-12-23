@@ -3,8 +3,10 @@
 from importlib.metadata import distribution
 import json
 from pathlib import Path
+import re
 import time
 from urllib.error import URLError
+from urllib.parse import urldefrag
 from urllib.request import Request, urlopen
 
 from packaging.requirements import Requirement
@@ -21,6 +23,17 @@ def requirements(path):
             yield Requirement(line)
 
 
+def check_source(dist, url):
+    # A direct reference has no version specifier. Check pip's installed
+    # provenance before reporting the package's public version to OSV.
+    source, fragment = urldefrag(url)
+    pin = re.fullmatch(r"sha256=([0-9a-f]{64})", fragment)
+    origin = json.loads(dist.read_text("direct_url.json") or "{}")
+    digest = origin.get("archive_info", {}).get("hashes", {}).get("sha256")
+    if not pin or origin.get("url") != source or digest != pin[1]:
+        raise ValueError(f"installed source does not match {url}")
+
+
 def installed_packages(roots):
     pending = [(req, "") for req in roots]
     visited = set()
@@ -32,6 +45,8 @@ def installed_packages(roots):
         name = canonicalize_name(req.name)
         dist = distribution(name)
         version = Version(dist.version)
+        if req.url:
+            check_source(dist, req.url)
         if req.specifier and version not in req.specifier:
             raise ValueError(f"{name} {version} does not satisfy {req}")
         # OSV indexes the upstream public version of local builds such as CPU wheels.

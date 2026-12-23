@@ -1,7 +1,7 @@
 use anyhow::Result;
 use naome_protocol::{
     profile::{Document, Kind, PUBLIC, link},
-    search::{Embedder, EmbeddingInput, SearchLocation, SearchMode, SearchOptions},
+    search::{Embedder, EmbeddingInput, ResultCoverage, SearchLocation, SearchMode, SearchOptions},
     store::Archive,
     wire::Id,
 };

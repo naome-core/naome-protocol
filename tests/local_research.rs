@@ -232,10 +232,13 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
         json!({"statement":"Which element is least?"}),
         vec![],
     )?;
+    let data = archive.blob(b"3,1,2", Id::blob(PUBLIC))?.id;
+    let mut source = link("source-input", data);
+    source.qualifier = "column 1".into();
     let plan = deposit(
         Kind::Plan,
         json!({"title":"Sort the items"}),
-        vec![link("question", question)],
+        vec![link("question", question), source.clone()],
     )?;
     for index in 0..48 {
         deposit(
@@ -258,7 +261,8 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["id"] == json!(plan))
+            .any(|entry| entry["id"] == json!(plan)
+                && entry["links"].as_array().unwrap().contains(&json!(source)))
     );
 
     let mut cursor = None;
@@ -614,6 +618,7 @@ fn question_distinguishes_unexamined_file_chunks_from_readable_chunks() -> Resul
             .find(|r| r["id"] == descriptor)
             .unwrap();
         assert_eq!(record["chunk_availability"], availability);
+        assert_eq!(record["links"], json!([]));
         assert_eq!(view["limited_coverage"], limited);
         assert_eq!(
             view["coverage_reasons"],
@@ -1411,6 +1416,64 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
 }
 
 #[test]
+fn question_links_only_show_checked_readable_sources_within_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.sqlite");
+    let archive = Archive::open(&path)?;
+    let public = Id::blob(PUBLIC);
+    let withheld = archive.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
+    let first = archive.blob(b"first", public)?.id;
+    let second = archive.blob(b"second", public)?.id;
+    let private = archive.blob(b"private", withheld)?.id;
+    let question = fixture::put(
+        &archive,
+        Kind::Question,
+        "samples",
+        "lab",
+        json!({}),
+        vec![
+            link("source-input", first),
+            link("source-input", second),
+            link("source-input", private),
+        ],
+    )?;
+    let head = archive.snapshot("samples", Default::default())?;
+    let limited = archive.question_view(&head, question, 1)?;
+    assert_eq!(limited.records[0].links, [link("source-input", first)]);
+    assert!(
+        limited
+            .coverage_reasons
+            .contains(&QuestionCoverageReason::DependencyBudget)
+    );
+    assert!(limited.unavailable_inputs.is_empty());
+    let checked = archive.question_at(Some(head.id()?), question, 3)?;
+    assert_eq!(
+        checked.records[0].links,
+        [link("source-input", first), link("source-input", second)]
+    );
+    assert_eq!(checked.unavailable_inputs, [private].into());
+    assert!(
+        checked
+            .coverage_reasons
+            .contains(&QuestionCoverageReason::UnavailableInput)
+    );
+    // The access grant still exists, but the bytes no longer match their identifier.
+    let storage = rusqlite::Connection::open(&path)?;
+    assert_eq!(
+        storage.execute(
+            "UPDATE objects SET data=zeroblob(length(data)) WHERE id=?",
+            [second.to_string()]
+        )?,
+        1
+    );
+    assert!(archive.resolve_head(head.id()?, second, "read").is_err());
+    let damaged = archive.question_at(Some(head.id()?), question, 3)?;
+    assert_eq!(damaged.records[0].links, [link("source-input", first)]);
+    assert_eq!(damaged.unavailable_inputs, [private, second].into());
+    Ok(())
+}
+
+#[test]
 fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Result<()> {
     for captured in [false, true] {
         let dir = tempfile::tempdir()?;
@@ -1433,7 +1496,7 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         let observation = put(
             Kind::Occurrence,
             json!({}),
-            vec![link("question", question), source],
+            vec![link("question", question), source.clone()],
         )?;
         let old = archive.snapshot_id("measurements", Default::default())?;
         let evidence = archive
@@ -1477,11 +1540,25 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
                 ],
             )
         };
+        let has_link = |records: &[Value], id, edge: &naome_protocol::profile::Link| {
+            records.iter().any(|r| {
+                r["id"] == json!(id) && r["links"].as_array().unwrap().contains(&json!(edge))
+            })
+        };
         for (head, expected) in [(old, false), (corrected, true)] {
             let report = inspect(head, "100")?;
             assert_eq!(report["limited_coverage"], false);
             let records = report["records"].as_array().unwrap();
             assert!(records.iter().any(|r| r["id"] == json!(observation)));
+            assert!(has_link(records, observation, &source));
+            assert_eq!(
+                has_link(records, notice, &link("source-version", data)),
+                expected
+            );
+            assert_eq!(
+                has_link(records, payload_notice, &link("source-version", payload)),
+                expected
+            );
             assert_eq!(records.iter().any(|r| r["id"] == json!(notice)), expected);
             assert_eq!(
                 records.iter().any(|r| r["id"] == json!(payload_notice)),
@@ -1518,6 +1595,16 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         assert!(records.iter().any(|r| r["id"] == json!(observation)));
         assert!(records.iter().any(|r| r["id"] == json!(notice)));
         assert!(records.iter().any(|r| r["id"] == json!(payload_notice)));
+        assert_eq!(has_link(records, observation, &source), captured);
+        assert_eq!(
+            has_link(records, notice, &link("source-version", data)),
+            captured
+        );
+        assert!(!has_link(
+            records,
+            payload_notice,
+            &link("source-version", payload)
+        ));
     }
     Ok(())
 }
@@ -2272,32 +2359,83 @@ fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
         300_000,
         Id::blob(READ_ONLY),
     )?;
+    let withheld = archive
+        .blob(br#"{"purposes":[],"version":1}"#, Id::blob(PUBLIC))?
+        .id;
+    let private = archive.capture(&b"restricted"[..], "text/plain", 10, withheld)?;
     let head = archive.snapshot_id("capture", Default::default())?;
     let document = archive.read_head(head, descriptor, "read")?;
     assert_eq!(document.scope, "ordered-chunks");
     let chunk = document.roles("chunk").last().unwrap();
-    let head = head.to_string();
-    let descriptor = descriptor.to_string();
-    let recover = |name| {
+    let recover = |id: Id, name: &str, budget: &str| {
         invoke(
             &path,
             root,
-            &["recover", &head, &descriptor, name, "--bytes", "700000"],
+            &[
+                "recover",
+                &head.to_string(),
+                &id.to_string(),
+                name,
+                "--bytes",
+                budget,
+            ],
         )
+    };
+    let failure = |id, name: &str, budget: &str, code: &str| -> Result<Value> {
+        let output = recover(id, name, budget)?;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["code"], code, "{error}");
+        assert_eq!(error["head"], json!(head));
+        assert_eq!(error["descriptor"], json!(id));
+        Ok(error)
     };
 
     let before = fs::read(&path)?;
-    let recovered = recover("complete.bin")?;
+    let short = failure(
+        descriptor,
+        "complete.bin",
+        "699999",
+        "payload_budget_exhausted",
+    )?;
+    assert_eq!(short["budget_bytes"], 699_999);
+    assert_eq!(short["required_bytes"], 700_000);
+    assert_eq!(short["next_action"], "increase_byte_budget");
+    assert!(!root.join("complete.bin").exists());
+    let recovered = recover(
+        descriptor,
+        "complete.bin",
+        &short["required_bytes"].to_string(),
+    )?;
     assert!(recovered.status.success());
     assert_eq!(serde_json::from_slice::<u64>(&recovered.stdout)?, 700_000);
     assert_eq!(fs::read(root.join("complete.bin"))?, content);
-    assert!(!recover("complete.bin")?.status.success());
-    assert_eq!(fs::read(root.join("complete.bin"))?, content);
+    fs::write(root.join("existing.bin"), b"keep original bytes")?;
+    let exists = failure(descriptor, "existing.bin", "700000", "output_exists")?;
+    assert_eq!(exists["next_action"], "choose_new_output");
+    assert_eq!(fs::read(root.join("existing.bin"))?, b"keep original bytes");
+    failure(chunk, "invalid.bin", "700000", "invalid_payload_descriptor")?;
+    assert!(!root.join("invalid.bin").exists());
+    let denied = failure(private, "private.bin", "0", "payload_input_unavailable")?;
+    assert_eq!(denied["input"], json!(private));
+    assert!(denied.get("required_bytes").is_none());
+    assert!(
+        !denied
+            .to_string()
+            .contains(&Id::blob(b"restricted").to_string())
+    );
+    assert!(!root.join("private.bin").exists());
     assert_eq!(fs::read(&path)?, before);
 
     archive.withdraw(chunk)?;
-    let incomplete = recover("incomplete.bin")?;
-    assert!(!incomplete.status.success());
+    let incomplete = failure(
+        descriptor,
+        "incomplete.bin",
+        "700000",
+        "payload_input_unavailable",
+    )?;
+    assert_eq!(incomplete["input"], json!(chunk));
+    assert_eq!(incomplete["next_action"], "obtain_readable_input");
     assert!(!root.join("incomplete.bin").exists());
     Ok(())
 }
@@ -2715,6 +2853,91 @@ fn json_import_accepts_only_manifests_the_archive_can_reopen() -> Result<()> {
 }
 
 #[test]
+fn import_reports_the_receivers_cursor_and_resumes_after_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let source = root.join("source");
+    let path = root.join("receiver");
+    let sender = Archive::open(&source)?;
+    for i in 0..6u8 {
+        sender.blob(&[i], Id::blob(PUBLIC))?;
+    }
+    let head = sender.snapshot_id("paged", Default::default())?.to_string();
+    let export = |name, after: &Value, limit| {
+        let mut args = vec!["export", &head, name, "--limit", limit];
+        if let Some(after) = after.as_str() {
+            args.extend(["--after", after]);
+        }
+        run(&source, root, &args)
+    };
+    let import = |name| run(&path, root, &["import", name, "--expected-head", &head]);
+    let status = || run(&path, root, &["import-status", &head]);
+    let mismatch = |name, expected: &Value, received: &Value| -> Result<Value> {
+        let before = status()?;
+        let failed = invoke(
+            &path,
+            root,
+            &[
+                "import",
+                name,
+                "--expected-head",
+                &head,
+                "--max-staged-bytes",
+                "1",
+            ],
+        )?;
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&failed.stderr)?;
+        assert_eq!(error["code"], "exchange_cursor_mismatch", "{error}");
+        assert_eq!(error["head"], head);
+        assert_eq!(error.get("expected_after"), Some(expected));
+        assert_eq!(error.get("received_after"), Some(received));
+        assert_eq!(
+            error["next_action"],
+            if expected.is_null() {
+                "request_first_page"
+            } else {
+                "request_page_after_cursor"
+            }
+        );
+        assert_eq!(status()?, before);
+        assert!(Archive::open_for_read(&path)?.head(head.parse()?).is_err());
+        Ok(error)
+    };
+    run(&path, root, &["init"])?;
+    let first = export("first", &Value::Null, "2")?;
+    let next = &first["continuation"];
+    let second = export("second", next, "2")?;
+    export("overlap", &Value::Null, "3")?;
+    export("tail", &second["continuation"], "1024")?;
+    mismatch("second", &Value::Null, next)?;
+    let acknowledged = import("first")?;
+    assert_eq!(acknowledged["continuation"], *next);
+    assert_eq!(import("first")?, acknowledged);
+    mismatch("tail", next, &second["continuation"])?;
+    let error = mismatch("overlap", next, &Value::Null)?;
+    export("resumed", &error["expected_after"], "2")?;
+    assert_eq!(import("resumed")?["continuation"], second["continuation"]);
+    assert_eq!(
+        run(&path, root, &["import-cancel", &head])?["cancelled"],
+        true
+    );
+    mismatch("second", &Value::Null, next)?;
+    import("first")?;
+    import("second")?;
+    let complete = import("tail")?;
+    assert_eq!(complete["complete"], true);
+    assert_eq!(import("first")?["checkpoint"], complete["checkpoint"]);
+    assert_eq!(status()?["staging"]["charged_bytes"], 0);
+    let receiver = Archive::open_for_read(&path)?;
+    assert_eq!(
+        receiver.resolve_head(head.parse()?, Id::blob(&[5]), "read")?,
+        [5]
+    );
+    Ok(())
+}
+
+#[test]
 fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Result<()> {
     use std::collections::BTreeMap;
     let temp = tempfile::tempdir()?;
@@ -2905,6 +3128,9 @@ fn search_failures_have_the_same_codes_on_stderr_and_in_session_responses() -> R
             .collect::<serde_json::Result<_>>()?;
         assert_eq!(responses.len(), 2);
         assert_eq!(responses[0]["code"], "invalid_json");
+        for response in &responses {
+            assert!(response["error"].as_str().is_some_and(|s| !s.is_empty()));
+        }
         assert_eq!(responses[1], diagnostic);
         assert_eq!(fs::read(&path)?, before);
     }
@@ -3165,6 +3391,59 @@ fn federation_identifies_each_source_open_failure_even_with_a_saved_receipt() ->
 }
 
 #[test]
+fn ranked_search_distinguishes_an_exact_fit_from_a_truncated_list() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let path = root.join("archive");
+    let db = Archive::open(&path)?;
+    let mut requests = Vec::new();
+    let mut expected = Vec::new();
+    for (count, coverage) in [(10, "complete"), (12, "truncated")] {
+        for i in 0..count {
+            fixture::put(
+                &db,
+                Kind::Claim,
+                &format!("polarbear {i}"),
+                "survey",
+                json!({"title":"polarbear","text":"polarbear"}),
+                vec![],
+            )?;
+        }
+        let head = db.snapshot_id("survey", Default::default())?.to_string();
+        let report = run(&path, root, &["find", "polarbear", "--head", &head])?;
+        assert_eq!(report["hits"].as_array().unwrap().len(), 10);
+        assert_eq!(report["index_complete"], true);
+        assert_eq!(report["limited_coverage"], false);
+        assert_eq!(report["lexical_shortlist_limited"], false);
+        assert_eq!(report["result_coverage"], coverage);
+        serde_json::to_writer(
+            &mut requests,
+            &json!({"op":"find","query":"polarbear","head":head}),
+        )?;
+        requests.push(b'\n');
+        expected.push(json!({"ok":report}));
+        let all = run(
+            &path,
+            root,
+            &["find", "polarbear", "--head", &head, "--limit", "12"],
+        )?;
+        assert_eq!(all["hits"].as_array().unwrap().len(), count);
+        assert_eq!(all["result_coverage"], "complete");
+        assert_eq!(
+            &all["hits"].as_array().unwrap()[..10],
+            report["hits"].as_array().unwrap()
+        );
+    }
+    let output = invoke_stdin(&path, root, &["search-session"], &requests)?;
+    assert!(output.status.success());
+    let responses: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<serde_json::Result<_>>()?;
+    assert_eq!(responses, expected);
+    Ok(())
+}
+
+#[test]
 fn search_limits_agree_across_capabilities_commands_and_sessions() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -3243,6 +3522,32 @@ fn search_limits_agree_across_capabilities_commands_and_sessions() -> Result<()>
         serde_json::from_slice::<Value>(&output.stderr)?,
         expected[0]
     );
+    let max_query = "é".repeat(2048);
+    for (query, requested) in [
+        (" \t\u{2003}".to_owned(), 0),
+        (format!(" {max_query}x "), 4097),
+    ] {
+        let output = invoke(&path, root, &["find", &query, "--model", "absent"])?;
+        assert!(!output.status.success());
+        let error: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(error["code"], "search_limit_exceeded", "{error}");
+        assert_eq!(error["field"], "text_query_bytes");
+        assert_eq!(error["requested"], requested);
+        assert_eq!(error["minimum"], 1);
+        assert_eq!(error["maximum"], 4096);
+        expected.push(error);
+        serde_json::to_writer(
+            &mut input,
+            &json!({"op":"find","query":query,"model":"absent"}),
+        )?;
+        input.push(b'\n');
+    }
+    assert_eq!(limits["min_text_query_bytes"], 1);
+    let padded = format!(" {max_query}\t");
+    let accepted = run(&path, root, &["find", &padded])?;
+    serde_json::to_writer(&mut input, &json!({"op":"find","query":padded}))?;
+    input.push(b'\n');
+    expected.push(json!({"ok":accepted}));
     serde_json::to_writer(
         &mut input,
         &json!({"op":"find","query":id,"limit":100,

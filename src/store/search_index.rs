@@ -14,8 +14,8 @@ use crate::{
     profile::Document,
     search::{
         Embedder, LinkPreview, MAX_LINK_CANDIDATES, MAX_MEDIA_BYTES, MAX_QUERY_PASSAGES,
-        SearchExecution, SearchHit, SearchInput, SearchLimit, SearchLocation, SearchMode,
-        SearchOptions, SearchPreparation, SearchRanking, SearchReport, native_media,
+        ResultCoverage, SearchExecution, SearchHit, SearchInput, SearchLimit, SearchLocation,
+        SearchMode, SearchOptions, SearchPreparation, SearchRanking, SearchReport, native_media,
     },
     wire::Id,
 };
@@ -335,12 +335,7 @@ impl Archive {
         options.validate()?;
         let (text, media, limited) = match input {
             SearchInput::Text(query) => {
-                let query = query.trim();
-                ensure!(
-                    !query.is_empty() && query.len() <= crate::search::MAX_TEXT_QUERY_BYTES,
-                    "expected a search query of 1 to 4096 bytes"
-                );
-                (vec![query], None, false)
+                (vec![crate::search::checked_text_query(query)?], None, false)
             }
             SearchInput::TextFile(text) => {
                 let mut passages: Vec<_> = lexical::ranges(text)
@@ -489,7 +484,17 @@ impl Archive {
         ranking.vector_products = work.products;
         ranking.vector_rows_examined = work.rows_examined;
         ranking.vector_rows_loaded = work.vectors_loaded;
-        for candidate in candidates {
+        ranking.lexical_shortlist_limited = candidates.shortlist_limited;
+        let exhaustive = ranking.index_complete
+            && ranking.semantic_index_complete != Some(false)
+            && !ranking.query_limited
+            && !ranking.vector_budget_exhausted
+            && !ranking.lexical_shortlist_limited;
+        let mut coverage = ResultCoverage::Complete;
+        for candidate in candidates.items {
+            if hits.len() == options.limit && (!exhaustive || ranking.limited_coverage) {
+                break;
+            }
             let Ok(document) = inventory.read(candidate.id) else {
                 ranking.limited_coverage = true;
                 continue;
@@ -523,6 +528,12 @@ impl Archive {
                 };
                 Some(snippet)
             };
+            // Confirm an additional readable match in this same view. No link
+            // preview or identifier for the extra match leaves the ranking pass.
+            if hits.len() == options.limit {
+                coverage = ResultCoverage::Truncated;
+                break;
+            }
             let mut hit = self.search_hit(
                 &inventory,
                 candidate.id,
@@ -535,6 +546,9 @@ impl Archive {
             hit.semantic_rank = candidate.semantic.map(|item| item.rank);
             hit.semantic_similarity = candidate.semantic.and_then(|item| item.similarity);
             hits.push(hit);
+        }
+        if exhaustive && !ranking.limited_coverage {
+            ranking.result_coverage = coverage;
         }
         read.commit()?;
         Ok(finish(ranking, hits))

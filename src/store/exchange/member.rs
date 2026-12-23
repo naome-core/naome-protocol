@@ -4,7 +4,10 @@ use crate::{
     profile::{PUBLIC, allows},
     store::{
         ObjectAvailability,
-        custody::{Head, MEMBERS, tree::Tree},
+        custody::{
+            Head, MEMBERS,
+            tree::{self, Tree},
+        },
         insert_bytes,
         inventory::{Page, Pages},
         point,
@@ -20,6 +23,11 @@ use std::{
 };
 
 const MAX_PROOF_BYTES: usize = 4 * MAX_BYTES + 8 * 1024 * 1024;
+const PROOF_VERSION: u8 = 2;
+// The member, its profile, both access policies and the public root. Each
+// packet can carry an inventory path and a custody path including their roots.
+const PACKETS_PER_MEMBER: usize = 5;
+const PAGES_PER_MEMBER: usize = PACKETS_PER_MEMBER * 2 * (tree::MAX_DEPTH + 1);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,26 +46,21 @@ pub(super) fn path(
     mut load: impl FnMut(Id) -> Result<Page>,
 ) -> Result<Id> {
     let (mut low, mut high) = (None::<String>, None::<String>);
-    for _ in 0..=32 {
+    for _ in 0..=tree::MAX_DEPTH {
         let page = load(root)?;
         let bytes = serde_json::to_vec(&page)?;
-        ensure!(bytes.len() <= 16384, "oversized path page");
+        ensure!(bytes.len() <= tree::MAX_PAGE, "oversized path page");
         root.verify(&bytes)?;
-        let (leaf, rows) = match page {
-            Page::Leaf(rows) => (true, rows),
-            Page::Branch(rows) => (false, rows),
-        };
+        let rows = page.entries();
         ensure!(
-            (1..=32).contains(&rows.len())
-                && rows.windows(2).all(|w| w[0].0 < w[1].0)
-                && low.as_ref().is_none_or(|k| k == &rows[0].0)
-                && high.as_ref().is_none_or(|k| &rows[rows.len() - 1].0 < k),
+            (1..=tree::FANOUT).contains(&rows.len())
+                && page.keys_in_interval(low.as_deref(), high.as_deref()),
             "invalid path interval"
         );
         let n = rows.partition_point(|(k, _)| k.as_str() <= key);
         ensure!(n > 0, crate::store::NotVisible("key outside proven path"));
         let (first, value) = &rows[n - 1];
-        if leaf {
+        if matches!(page, Page::Leaf(_)) {
             ensure!(first == key, crate::store::NotVisible("missing proven key"));
             return Ok(*value);
         }
@@ -81,7 +84,7 @@ pub(super) fn committed_access(
 impl MemberProof {
     pub fn requested(&self) -> Result<&[Id]> {
         ensure!(
-            self.version == 2
+            self.version == PROOF_VERSION
                 && (1..=MEMBERS).contains(&self.members.len())
                 && self.members.windows(2).all(|w| w[0] < w[1]),
             "invalid member proof selection"
@@ -162,7 +165,7 @@ impl Archive {
                 );
             }
             Ok(MemberProof {
-                version: 2,
+                version: PROOF_VERSION,
                 members: ids,
                 descriptor: h,
                 pages,
@@ -185,8 +188,8 @@ impl Archive {
         h.manifest()?.verify(head)?;
         ensure!(
             !h.restricted
-                && (1..=5 * requested.len()).contains(&proof.packets.len())
-                && proof.pages.len() <= 330 * requested.len(),
+                && (1..=PACKETS_PER_MEMBER * requested.len()).contains(&proof.packets.len())
+                && proof.pages.len() <= PAGES_PER_MEMBER * requested.len(),
             "invalid point disclosure"
         );
         let mut used = BTreeSet::new();

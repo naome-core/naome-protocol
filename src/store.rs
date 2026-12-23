@@ -13,7 +13,8 @@ pub mod sharing;
 mod snapshot;
 pub(crate) use backlinks::BacklinkIndex;
 pub use exchange::{
-    Bundle, ExchangeImportStatus, ExchangePage, ExchangeProgress, MemberProof, Packet,
+    Bundle, ExchangeCursorMismatch, ExchangeImportStatus, ExchangePage, ExchangeProgress,
+    MemberProof, Packet,
 };
 #[cfg(feature = "cli")]
 pub(crate) use search_index::IndexPreparation;
@@ -29,7 +30,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use derived_access::AccessUse;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -170,6 +171,29 @@ impl std::error::Error for NotVisible {}
 pub struct Archive {
     pub(crate) db: Connection,
 }
+
+/// A nested deposit joins its caller's transaction. Only the owner commits or
+/// rolls back, so a failed batch cannot leave a successfully nested write behind.
+#[must_use]
+pub(crate) struct WriteTransaction<'a>(Option<Transaction<'a>>);
+
+impl<'a> WriteTransaction<'a> {
+    fn begin(db: &'a Connection, behavior: TransactionBehavior) -> Result<Self> {
+        let owned = db
+            .is_autocommit()
+            .then(|| Transaction::new_unchecked(db, behavior))
+            .transpose()?;
+        Ok(Self(owned))
+    }
+
+    pub(crate) fn commit(self) -> Result<()> {
+        if let Some(tx) = self.0 {
+            tx.commit()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 pub struct ArchiveStatus {
     pub reservation_ledger: String,
@@ -224,10 +248,7 @@ impl Archive {
         let empty = allow_create
             && db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))? == 0;
         let archive = Self { db };
-        let tx = rusqlite::Transaction::new_unchecked(
-            &archive.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = Transaction::new_unchecked(&archive.db, TransactionBehavior::Immediate)?;
         // A concurrent opener may have initialized the empty file before we took the lock.
         let initialize = empty
             && tx.query_row(
@@ -251,6 +272,16 @@ impl Archive {
     }
     pub(crate) fn check_schema(&self) -> Result<()> {
         schema::check(&self.db)
+    }
+
+    /// Reserve the writer before reading the inputs used by the deposit.
+    pub(crate) fn write_transaction(&self) -> Result<WriteTransaction<'_>> {
+        WriteTransaction::begin(&self.db, TransactionBehavior::Immediate)
+    }
+
+    /// Defer the writer lock until the first write.
+    pub(crate) fn deferred_write_transaction(&self) -> Result<WriteTransaction<'_>> {
+        WriteTransaction::begin(&self.db, TransactionBehavior::Deferred)
     }
 
     /// All reads observe one custody state, including when called inside an existing transaction.
@@ -297,10 +328,7 @@ impl Archive {
                 && supported_profile(id).is_none(),
             "withdraw a non-bootstrap payload"
         );
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         ensure!(
             tx.execute("UPDATE objects SET data=NULL WHERE id=?", [id.to_string()])? == 1,
             "unknown payload"
@@ -787,25 +815,18 @@ pub enum ObjectAvailability {
 }
 
 fn insert(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectAvailability> {
-    let tx = if db.is_autocommit() {
-        Some(rusqlite::Transaction::new_unchecked(
-            db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?)
-    } else {
-        None
-    };
+    let tx = WriteTransaction::begin(db, TransactionBehavior::Immediate)?;
     let available = insert_bytes(db, id, b, access)?;
     if available == ObjectAvailability::Available {
         point::promote(db, &id.to_string())?;
     }
-    if let Some(tx) = tx {
-        tx.commit()?;
-    }
+    tx.commit()?;
     Ok(available)
 }
 
+/// Both full admission and point disclosure own a transaction around this write.
 fn insert_bytes(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectAvailability> {
+    debug_assert!(!db.is_autocommit());
     if id.is_record()
         && db
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM custody_records WHERE id=? AND access=?)")?

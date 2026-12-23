@@ -9,6 +9,42 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 #[test]
+fn rejected_range_identifies_the_pinned_head_and_the_receivers_cursor() -> Result<()> {
+    use naome_protocol::store::ExchangeCursorMismatch;
+
+    let sender = Archive::memory()?;
+    for i in 0..4 {
+        sender.blob(&[i], Id::blob(PUBLIC))?;
+    }
+    let head = sender.snapshot_id("ranges", BTreeSet::new())?;
+    let first = sender.export_exchange_page(head, None, 1)?;
+    let skip = sender.export_exchange_page(head, None, 2)?;
+    let after = skip.progress().continuation;
+    let tail = sender.export_exchange_page(head, after, 64)?;
+    let mut receiver = Archive::memory()?;
+    for expected_after in [None, first.progress().continuation] {
+        let before = receiver.exchange_import_status(head)?;
+        let error = receiver
+            .import_pinned_exchange_page(head, &tail)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&ExchangeCursorMismatch {
+                head,
+                expected_after,
+                received_after: after
+            })
+        );
+        assert_eq!(receiver.exchange_import_status(head)?, before);
+        let page = sender.export_exchange_page(head, expected_after, 1)?;
+        receiver.import_pinned_exchange_page(head, &page)?;
+    }
+    assert!(receiver.import_pinned_exchange_page(head, &tail)?.complete);
+    Ok(())
+}
+
+#[test]
 fn redelivered_records_repair_only_their_own_question_index_gaps() -> Result<()> {
     use naome_protocol::{
         profile::{Document, Kind, link},

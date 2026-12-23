@@ -17,7 +17,7 @@ use std::{
 mod member;
 mod page;
 mod staging;
-pub use page::{ExchangeImportStatus, ExchangePage, ExchangeProgress};
+pub use page::{ExchangeCursorMismatch, ExchangeImportStatus, ExchangePage, ExchangeProgress};
 mod stream;
 pub use member::MemberProof;
 

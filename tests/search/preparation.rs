@@ -24,6 +24,10 @@ fn preparation_reuses_objects_across_snapshots_and_keeps_queries_read_only() -> 
         Some(&mut model),
     )?;
     assert!(!report.ranking().unwrap().index_complete && report.hits.is_empty());
+    assert_eq!(
+        report.ranking().unwrap().result_coverage,
+        ResultCoverage::Unknown
+    );
     assert_eq!(model.embedded_passages, 0);
     let first_state = archive.prepare_search(&first, 100, Some(&mut model))?;
     assert_eq!(first_state.semantic_index_complete, Some(true));

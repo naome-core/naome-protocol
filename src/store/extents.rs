@@ -2,20 +2,12 @@
 use super::{ObjectAvailability, custody::BLOCK};
 use crate::wire::Id;
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 // This keeps small values in one indexed row on the default SQLite page size.
 const INLINE_BYTES: usize = 512;
 
 pub(super) fn put(db: &Connection, id: Id, data: &[u8], access: Id) -> Result<ObjectAvailability> {
-    let tx = if db.is_autocommit() {
-        Some(rusqlite::Transaction::new_unchecked(
-            db,
-            TransactionBehavior::Immediate,
-        )?)
-    } else {
-        None
-    };
     let key = id.to_string();
     let existing: Option<(String, bool)> = db
         .query_row(
@@ -41,9 +33,6 @@ pub(super) fn put(db: &Connection, id: Id, data: &[u8], access: Id) -> Result<Ob
     store(db, &key, data)?;
     db.prepare_cached("UPDATE objects SET data=x'' WHERE id=? AND length(data)>0")?
         .execute([&key])?;
-    if let Some(tx) = tx {
-        tx.commit()?
-    }
     Ok(ObjectAvailability::Available)
 }
 /// Write validated bytes by content ID inside the caller's write transaction.

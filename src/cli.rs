@@ -1,10 +1,12 @@
 mod custody;
+mod error;
 mod projection;
 mod research;
 mod search;
 mod session;
 #[cfg(windows)]
 mod windows_key;
+pub use error::error_report;
 pub use search::{FindArguments, LocalSearch, PrepareSearchArguments, SearchRequest};
 
 use crate::{
@@ -127,6 +129,11 @@ pub enum ArchiveCommand {
     /// Capture a complete file atomically as a digest-checked descriptor for recover.
     Capture(DeferredArgs<research::CaptureArguments>),
     /// Verify and recover a complete chunked payload into a new file.
+    ///
+    /// Payload and output_exists errors identify the head, descriptor and next_action. payload_budget_exhausted
+    /// reports budget_bytes and required_bytes. payload_input_unavailable identifies
+    /// the unreadable input. Check invalid_payload_descriptor or payload_integrity_mismatch
+    /// before retrying. On output_exists, select a new path.
     Recover {
         head: Id,
         descriptor: Id,
@@ -200,7 +207,8 @@ pub enum ArchiveCommand {
     /// Readback attestations identify signatures valid under the named key. The recipient decides
     /// which signers to trust. The view follows verified signatures on typed outcomes and calibration corrections
     /// and notices targeting those signatures. Use assess to check their effect under a policy.
-    /// Chunk availability reports read access at this snapshot within the
+    /// Links preserve roles and qualifiers for visible records and verified evidence blobs
+    /// checked within the budget. Chunk availability reports read access at this snapshot within the
     /// scan budget. Materialize the file to verify its complete contents.
     /// assessment_status distinguishes external, native and invalid_native assessment reports.
     /// Native status describes a readable report. Use replay to verify it.
@@ -322,6 +330,8 @@ pub enum ArchiveCommand {
         /// Exchange file, or - for standard input. Verified page imports return the cumulative receiver checkpoint.
         file: PathBuf,
         /// Independently obtained snapshot ID. Required for verified paged imports.
+        /// On exchange_cursor_mismatch request an export at the same head using
+        /// expected_after as --after. Omit --after when expected_after is null.
         #[arg(long, conflicts_with_all = ["member_head", "trust_sender", "stream"])]
         expected_head: Option<Id>,
         /// Interpret a point disclosure against this independently obtained head.
@@ -484,73 +494,6 @@ fn unix_time() -> Result<u64> {
         .as_secs())
 }
 
-/// CLI stderr and per-request session errors share a failure envelope.
-pub fn error_report(error: &anyhow::Error) -> serde_json::Value {
-    if error.is::<session::RequestTooLarge>() {
-        return json!({
-            "code": "session_request_too_large", "maximum_bytes": session::LINE_LIMIT,
-            "terminal": true, "error": error.to_string(),
-        });
-    }
-    if let Some(rejection) = error.downcast_ref::<crate::executor::ReservationRejection>() {
-        let mut report = json!(rejection);
-        report["error"] = json!(format!("{error:#}"));
-        return report;
-    }
-    if let Some(condition) =
-        error.downcast_ref::<crate::investigation::SelectionInputsUnavailable>()
-    {
-        return json!({
-            "code": "selection_inputs_unavailable",
-            "inputs": condition.inputs,
-            "error": format!("{error:#}"),
-        });
-    }
-    if let Some(field) = error.downcast_ref::<crate::investigation::SelectionRequestMismatch>() {
-        return json!({"code": "selection_request_mismatch", "field": field, "error": format!("{error:#}")});
-    }
-    if let Some(field) = error.downcast_ref::<crate::adoption::EmptyAdoptionField>() {
-        return json!({"code": "invalid_adoption_plan", "field": field.0, "error": format!("{error:#}")});
-    }
-    if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateQueryReference>() {
-        return json!({"code": "duplicate_query_reference", "field": duplicate.field, "id": duplicate.id, "error": format!("{error:#}")});
-    }
-    if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateArgument>() {
-        return json!({"code": "duplicate_argument", "argument": duplicate.0, "error": format!("{error:#}")});
-    }
-    if let Some(limit) = error.downcast_ref::<evaluation::AssessmentLimitExceeded>() {
-        return json!({
-            "code": "assessment_limit_exceeded", "field": limit.field,
-            "requested": limit.requested, "maximum": limit.maximum, "error": format!("{error:#}"),
-        });
-    }
-    if let Some(limit) = error.downcast_ref::<crate::search::SearchLimitExceeded>() {
-        let mut report = json!(limit);
-        report["code"] = json!("search_limit_exceeded");
-        report["error"] = json!(format!("{error:#}"));
-        return report;
-    }
-    let code = if let Some(condition) = error.downcast_ref::<crate::store::ArchiveError>() {
-        json!(condition)
-    } else if error.is::<crate::store::InventoryBudgetExceeded>() {
-        json!("byte_budget_exhausted")
-    } else if let Some(condition) = error.downcast_ref::<projection::ProjectionError>() {
-        json!(condition)
-    } else if error.is::<learning::InvalidLabelSelector>() {
-        json!(learning::RejectionCode::InvalidLabelSelector)
-    } else if error.is::<clap::Error>() {
-        json!("invalid_arguments")
-    } else if error
-        .downcast_ref::<serde_json::Error>()
-        .is_some_and(|e| !e.is_io())
-    {
-        json!("invalid_json")
-    } else {
-        json!("command_failed")
-    };
-    json!({"code": code, "error": format!("{error:#}")})
-}
-
 fn print<T: Serialize>(v: T) -> Result<()> {
     serde_json::to_writer_pretty(std::io::stdout().lock(), &v)?;
     println!();
@@ -707,9 +650,16 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             bytes,
         } => {
             let db = reader()?;
-            print(publish(&path, |file| {
-                db.materialize_at(head, descriptor, bytes, file)
-            })?)
+            print(
+                publish(&path, |file| {
+                    db.materialize_at(head, descriptor, bytes, file)
+                })
+                .context(error::RecoveryRequest {
+                    head,
+                    descriptor,
+                    budget_bytes: bytes,
+                })?,
+            )
         }
         ArchiveCommand::Select { head, request } => {
             let db = open()?;

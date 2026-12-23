@@ -2,6 +2,7 @@ use super::{LabelStanding, RejectionCode, TrainingRejection, TrainingReview};
 use crate::evaluation::correction::{MeasurementUse, Notice};
 use crate::{
     evaluation::Method,
+    payload::PayloadCheckOutcome,
     profile::{Document, Kind, TrainingAccess},
     store::{AccessUse, Archive, InventoryReader, Snapshot},
     wire::{Id, MAX_BYTES},
@@ -18,9 +19,37 @@ use std::{
 #[derive(Default)]
 pub(super) struct CutoffPayloads {
     descriptors: BTreeMap<String, Vec<Id>>,
-    formatted_json_blobs: OnceCell<BTreeSet<Id>>,
+    formatted_json_blobs: OnceCell<JsonComparisons>,
     json_descriptors: Vec<Id>,
-    json_values: OnceCell<BTreeSet<Id>>,
+    json_files: OnceCell<JsonComparisons>,
+}
+
+/// A verified non-JSON input cannot match. A missing input might have matched
+/// before withdrawal, so it prevents a negative result but never proves exposure.
+#[derive(Default)]
+struct JsonComparisons {
+    values: BTreeSet<Id>,
+    incomplete: bool,
+}
+
+impl JsonComparisons {
+    fn scan(keys: impl Iterator<Item = Result<Option<Id>>>) -> Self {
+        let mut index = Self::default();
+        for key in keys {
+            match key {
+                Ok(Some(id)) => {
+                    index.values.insert(id);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // A structurally invalid descriptor cannot represent a file.
+                    index.incomplete |= error.downcast_ref::<PayloadCheckOutcome>()
+                        != Some(&PayloadCheckOutcome::InvalidDescriptor);
+                }
+            }
+        }
+        index
+    }
 }
 
 /// Comparison only. Validate before stripping whitespace so invalid tokens cannot
@@ -52,6 +81,13 @@ fn visible_at_cutoff(
     store
         .resolve(before, id, "read")
         .or_else(|_| store.resolve_for_training(before, id, access))
+}
+
+fn outcome_exposed() -> TrainingRejection {
+    TrainingRejection::new(
+        RejectionCode::OutcomeExposed,
+        "outcome evidence visible at the feature cutoff",
+    )
 }
 
 impl CutoffPayloads {
@@ -96,10 +132,7 @@ impl CutoffPayloads {
                 })
             });
             if verified.is_ok() {
-                anyhow::bail!(TrainingRejection::new(
-                    RejectionCode::OutcomeExposed,
-                    "outcome evidence visible at the feature cutoff"
-                ));
+                anyhow::bail!(outcome_exposed());
             }
         }
         anyhow::bail!(TrainingRejection::new(
@@ -115,62 +148,72 @@ impl CutoffPayloads {
         store: &Archive,
         before: &Snapshot,
         access: &TrainingAccess<'_>,
-    ) -> &BTreeSet<Id> {
+    ) -> &JsonComparisons {
         self.formatted_json_blobs.get_or_init(|| {
-            before
-                .objects
-                .iter()
-                .filter(|id| !id.is_record())
-                .filter_map(|&id| {
-                    let bytes = visible_at_cutoff(store, before, id, access).ok()?;
-                    if !bytes.iter().any(u8::is_ascii_whitespace) {
-                        return None;
-                    }
-                    json_comparison_id(bytes).filter(|key| *key != id)
-                })
-                .collect()
+            let blobs = before.objects.iter().filter(|id| !id.is_record());
+            JsonComparisons::scan(blobs.map(|&id| {
+                let bytes = visible_at_cutoff(store, before, id, access)?;
+                if !bytes.iter().any(u8::is_ascii_whitespace) {
+                    return Ok(None);
+                }
+                Ok(json_comparison_id(bytes).filter(|key| *key != id))
+            }))
         })
     }
 
-    fn check_json_descriptors(
+    fn json_files(
         &self,
         store: &Archive,
         before: &Snapshot,
         access: &TrainingAccess<'_>,
-        value: Id,
+    ) -> &JsonComparisons {
+        self.json_files.get_or_init(|| {
+            let inventory = InventoryReader::materialized(store, before);
+            JsonComparisons::scan(self.json_descriptors.iter().map(|&id| {
+                let mut bytes = Vec::new();
+                let resolve = |key| visible_at_cutoff(store, before, key, access);
+                store.read_with(id, resolve)?.materialize(
+                    MAX_BYTES as u64,
+                    &mut bytes,
+                    |chunk, remaining| {
+                        Ok(inventory
+                            .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))
+                            .or_else(|_| {
+                                inventory.resolve_chunk(
+                                    chunk,
+                                    remaining,
+                                    AccessUse::Training(access),
+                                )
+                            })?
+                            .0)
+                    },
+                )?;
+                Ok(json_comparison_id(bytes))
+            }))
+        })
+    }
+
+    fn check_json(
+        &self,
+        store: &Archive,
+        before: &Snapshot,
+        access: &TrainingAccess<'_>,
+        bytes: Vec<u8>,
     ) -> Result<()> {
-        let values = self.json_values.get_or_init(|| {
-            self.json_descriptors
-                .iter()
-                .filter_map(|&id| {
-                    let mut bytes = Vec::new();
-                    let resolve = |key| visible_at_cutoff(store, before, key, access);
-                    let inventory = InventoryReader::materialized(store, before);
-                    store
-                        .read_with(id, resolve)
-                        .ok()?
-                        .materialize(MAX_BYTES as u64, &mut bytes, |chunk, remaining| {
-                            Ok(inventory
-                                .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))
-                                .or_else(|_| {
-                                    inventory.resolve_chunk(
-                                        chunk,
-                                        remaining,
-                                        AccessUse::Training(access),
-                                    )
-                                })?
-                                .0)
-                        })
-                        .ok()?;
-                    json_comparison_id(bytes)
-                })
-                .collect()
-        });
+        let Some(value) = json_comparison_id(bytes) else {
+            return Ok(());
+        };
+        // A known match takes precedence over gaps elsewhere in the inventory.
+        ensure!(!before.objects.contains(&value), outcome_exposed());
+        let blobs = self.formatted_json_blobs(store, before, access);
+        ensure!(!blobs.values.contains(&value), outcome_exposed());
+        let files = self.json_files(store, before, access);
+        ensure!(!files.values.contains(&value), outcome_exposed());
         ensure!(
-            !values.contains(&value),
+            !blobs.incomplete && !files.incomplete,
             TrainingRejection::new(
-                RejectionCode::OutcomeExposed,
-                "outcome evidence visible at the feature cutoff"
+                RejectionCode::InputUnavailable,
+                "incomplete JSON comparison at the feature cutoff"
             )
         );
         Ok(())
@@ -197,25 +240,10 @@ impl CutoffPayloads {
             descriptor.materialize(length, &mut bytes, resolve)?;
             ensure!(
                 !before.objects.contains(&Id::blob(&bytes)),
-                TrainingRejection::new(
-                    RejectionCode::OutcomeExposed,
-                    "outcome evidence visible at the feature cutoff"
-                )
+                outcome_exposed()
             );
-            if descriptor.declares_json()
-                && let Some(inner) = json_comparison_id(bytes)
-            {
-                ensure!(
-                    !before.objects.contains(&inner)
-                        && !self
-                            .formatted_json_blobs(store, before, access)
-                            .contains(&inner),
-                    TrainingRejection::new(
-                        RejectionCode::OutcomeExposed,
-                        "outcome evidence visible at the feature cutoff"
-                    )
-                );
-                self.check_json_descriptors(store, before, access, inner)?;
+            if descriptor.declares_json() {
+                self.check_json(store, before, access, bytes)?;
             }
         } else {
             descriptor.materialize(length, std::io::sink(), resolve)?;
@@ -366,13 +394,7 @@ pub(super) fn witnesses(
             if !checked_outcomes.insert(outcome) {
                 continue;
             }
-            ensure!(
-                !before.objects.contains(&outcome),
-                TrainingRejection::new(
-                    RejectionCode::OutcomeExposed,
-                    "outcome evidence visible at the feature cutoff"
-                )
-            );
+            ensure!(!before.objects.contains(&outcome), outcome_exposed());
             ensure!(
                 historical.objects.contains(&outcome),
                 TrainingRejection::new(
@@ -388,19 +410,17 @@ pub(super) fn witnesses(
                 } else {
                     outcomes.extend(evidence.outcome_inputs());
                 }
-            } else if !cutoff_payloads.descriptors.is_empty() {
+            } else {
                 let bytes = store.resolve_for_training(historical, outcome, access)?;
-                cutoff_payloads.check_digest(
-                    store,
-                    before,
-                    access,
-                    &hex::encode(Sha256::digest(&bytes)),
-                )?;
-                if !cutoff_payloads.json_descriptors.is_empty()
-                    && let Some(value) = json_comparison_id(bytes)
-                {
-                    cutoff_payloads.check_json_descriptors(store, before, access, value)?;
+                if !cutoff_payloads.descriptors.is_empty() {
+                    cutoff_payloads.check_digest(
+                        store,
+                        before,
+                        access,
+                        &hex::encode(Sha256::digest(&bytes)),
+                    )?;
                 }
+                cutoff_payloads.check_json(store, before, access, bytes)?;
             }
         }
         witnesses.insert(signature);

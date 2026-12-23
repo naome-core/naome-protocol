@@ -1,6 +1,7 @@
 """Run the offline multilingual and multimodal release cases with pinned inputs."""
 
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,20 @@ FIXTURES = {
         "9e42e31cbc41cb3c31dc4ddb1dc05fef322c61b98cc03a38c06749b2db94f6b2",
     ),
 }
+
+
+def check_image_codecs():
+    # A source build can succeed without the optional WebP or TIFF libraries.
+    sample = Image.new("RGB", (4, 3))
+    for codec in ("PNG", "JPEG", "GIF", "WEBP", "TIFF"):
+        data = BytesIO()
+        options = {"compression": "tiff_lzw"} if codec == "TIFF" else {}
+        sample.save(data, codec, **options)
+        with Image.open(data, formats=[codec]) as decoded:
+            decoded.load()
+            if decoded.size != sample.size:
+                raise ValueError(f"{codec} image size changed during decoding")
+    print("Verified PNG, JPEG, GIF, WebP and compressed TIFF codecs")
 
 
 def create_fixtures(directory):
@@ -71,6 +86,7 @@ def verify_packaged_search(nao, root, environment):
 
 
 def qualify(nao=None):
+    check_image_codecs()
     with tempfile.TemporaryDirectory(prefix="nao-search-qualification-") as temporary:
         root = Path(temporary)
         environment = os.environ.copy()

@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn text_query_limits_use_trimmed_utf8_bytes_before_indexing_or_embedding() -> Result<()> {
+    use naome_protocol::search::{SearchInput, SearchLimitExceeded};
+    let archive = Archive::memory()?;
+    let maximum = "é".repeat(2048);
+    let id = claim(&archive, "x", &maximum, Id::blob(PUBLIC))?;
+    let head = archive.snapshot("query bounds", Default::default())?;
+    for (query, requested) in [
+        (String::new(), 0),
+        (" \n\u{2003}".into(), 0),
+        (format!("\t{maximum}z "), 4097),
+    ] {
+        let expected = SearchLimitExceeded {
+            field: "text_query_bytes",
+            requested,
+            minimum: 1,
+            maximum: Some(4096),
+        };
+        let options = SearchOptions {
+            mode: SearchMode::Semantic,
+            ..Default::default()
+        };
+        for result in [
+            archive.find(&head, &query, SearchOptions::default(), None),
+            archive.search_prepared(&head, SearchInput::Text(&query), options, None),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&expected), "{error:#}");
+        }
+    }
+    for query in ["x", &format!("\u{2003}{maximum}\t")] {
+        let report = archive.find(&head, query, SearchOptions::default(), None)?;
+        assert_eq!(report.hits[0].id, id);
+    }
+    Ok(())
+}
+
+#[test]
 fn link_limits_count_readable_results_and_bound_the_candidates_checked() -> Result<()> {
     use naome_protocol::search::{LinkPreview, MAX_LINK_CANDIDATES, SearchLimitExceeded};
     let archive = Archive::memory()?;
@@ -90,6 +127,7 @@ fn authorized_snapshot_coverage_controls_results_and_stable_ranking() -> Result<
     let first = archive.find(&snapshot, query, SearchOptions::default(), None)?;
     let ranking = first.ranking().unwrap();
     assert!(ranking.index_complete && ranking.limited_coverage);
+    assert_eq!(ranking.result_coverage, ResultCoverage::Unknown);
     assert_eq!(
         first.hits.iter().map(|item| item.id).collect::<Vec<_>>(),
         [allowed]
@@ -240,6 +278,10 @@ fn text_queries_and_large_captures_use_later_passages() -> Result<()> {
         None,
     )?;
     assert_eq!(early.hits[0].id, payload);
+    assert_eq!(
+        early.ranking().unwrap().result_coverage,
+        ResultCoverage::Unknown
+    );
     assert_eq!(early.hits[0].snippet.as_deref(), Some("earlyfield"));
     let third = archive.prepare_search(&snapshot, 4, None)?;
     assert!(third.index_complete && !third.limited_coverage);
@@ -262,6 +304,17 @@ fn text_queries_and_large_captures_use_later_passages() -> Result<()> {
     )?;
     assert_eq!(file.hits[0].id, street);
     assert!(!file.ranking().unwrap().query_limited);
+    let large = archive.find_input(
+        &snapshot,
+        SearchInput::TextFile(&input.repeat(40)),
+        SearchOptions::default(),
+        None,
+    )?;
+    assert!(large.ranking().unwrap().query_limited);
+    assert_eq!(
+        large.ranking().unwrap().result_coverage,
+        ResultCoverage::Unknown
+    );
     assert_eq!(
         archive
             .find(&snapshot, "ΟΣ", SearchOptions::default(), None)?

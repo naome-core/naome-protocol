@@ -410,14 +410,7 @@ impl<'a> InventoryReader<'a> {
             );
             self.archive
                 .raw_catalog_bytes(id)
-                .map_err(|error| {
-                    let outcome = if error.is::<crate::wire::IdentityMismatch>() {
-                        IntegrityMismatch
-                    } else {
-                        InputUnavailable
-                    };
-                    error.context(outcome)
-                })?
+                .map_err(crate::payload::input_error)?
                 .context(InputUnavailable)
         })
     }
@@ -465,17 +458,27 @@ impl<'a> InventoryReader<'a> {
             if let Some(profile) = budget.profiles.get(&key) {
                 return Ok(profile.clone());
             }
-            self.readable_bounded(key, budget)?;
-            budget.bytes.charge(self.archive.size(key)?)?;
-            let (bytes, _) = self
-                .archive
-                .raw_catalog_bytes(key)?
-                .context("unavailable")?;
+            let bytes = self.resolve_bounded(key, budget)?;
             if key != id {
                 budget.profiles.insert(key, bytes.clone());
             }
             Ok(bytes)
         })
+    }
+
+    /// Check membership and permission, then charge before reading and verifying the bytes.
+    pub(crate) fn resolve_bounded(
+        &self,
+        id: Id,
+        budget: &mut InventoryReadBudget,
+    ) -> Result<Vec<u8>> {
+        self.readable_bounded(id, budget)?;
+        budget.bytes.charge(self.archive.size(id)?)?;
+        Ok(self
+            .archive
+            .raw_catalog_bytes(id)?
+            .context("unavailable")?
+            .0)
     }
 
     pub(crate) fn readable_bounded(&self, id: Id, budget: &mut InventoryReadBudget) -> Result<()> {
@@ -636,14 +639,7 @@ impl Archive {
     /// full parent reuses its trees and reads only catalog rows deposited since that parent.
     pub fn snapshot_id(&self, source: &str, parents: BTreeSet<Id>) -> Result<Id> {
         inventory::validate_parents(&parents)?;
-        let tx = if self.db.is_autocommit() {
-            Some(rusqlite::Transaction::new_unchecked(
-                &self.db,
-                rusqlite::TransactionBehavior::Immediate,
-            )?)
-        } else {
-            None
-        };
+        let tx = self.write_transaction()?;
         let (water, epoch) = self.archive_revision()?;
         let encoded = serde_json::to_string(&parents)?;
         let existing: Option<String> = self
@@ -700,9 +696,7 @@ impl Archive {
                  withdrawal_serial=excluded.withdrawal_serial",
             params![head.to_string(), source, encoded, water, epoch],
         )?;
-        if let Some(tx) = tx {
-            tx.commit()?
-        }
+        tx.commit()?;
         Ok(head)
     }
 
@@ -871,14 +865,7 @@ impl Archive {
             withheld.is_subset(&objects),
             "withheld member outside inventory"
         );
-        let tx = if self.db.is_autocommit() {
-            Some(rusqlite::Transaction::new_unchecked(
-                &self.db,
-                rusqlite::TransactionBehavior::Immediate,
-            )?)
-        } else {
-            None
-        };
+        let tx = self.write_transaction()?;
         let head = self.seal_ids(
             source,
             &parents,
@@ -888,9 +875,7 @@ impl Archive {
         )?;
         let snapshot = self.head(head)?;
         ensure!(snapshot.objects == objects, "sealed inventory differs");
-        if let Some(tx) = tx {
-            tx.commit()?
-        }
+        tx.commit()?;
         Ok(snapshot)
     }
     fn seal_ids(
@@ -1141,6 +1126,31 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_deposits_and_seals_follow_the_outer_commit_or_rollback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.sqlite");
+        let archive = Archive::open(&path)?;
+        let peer = Archive::open_for_read(&path)?;
+        let payload = vec![42; crate::store::custody::BLOCK + 1];
+        let deposit = || -> Result<_> {
+            let id = archive.blob(&payload, Id::blob(PUBLIC))?.id;
+            let head = archive.snapshot_id("batch", BTreeSet::new())?;
+            assert_eq!(archive.resolve_head(head, id, "read")?, payload);
+            assert!(peer.head(head).is_err());
+            Ok((head, id))
+        };
+        let batch = archive.db.unchecked_transaction()?;
+        let (head, id) = deposit()?;
+        batch.rollback()?;
+        assert!(archive.raw(id)?.is_none() && archive.head(head).is_err());
+        let retry = archive.db.unchecked_transaction()?;
+        assert_eq!(deposit()?, (head, id));
+        retry.commit()?;
+        assert_eq!(peer.resolve_head(head, id, "read")?, payload);
+        Ok(())
+    }
 
     #[test]
     fn continuing_a_cached_full_seal_checks_its_logical_parents() -> Result<()> {

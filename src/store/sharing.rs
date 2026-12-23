@@ -324,7 +324,7 @@ impl Archive {
             }
             let size = self.size(id)?;
             total = charge_member(total, size)?;
-            if !id.is_record() && size <= 32768 {
+            if !id.is_record() && size <= super::Manifest::MAX_PACKET_BYTES {
                 let (bytes, _) = self.resolve_with(
                     snapshot,
                     id,

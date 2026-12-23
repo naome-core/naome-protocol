@@ -2,6 +2,141 @@ use super::*;
 use naome_protocol::search::{EmbeddedMedia, MediaInput, MediaPart, MediaSpan, SearchInput};
 
 #[test]
+fn ranked_coverage_counts_distinct_readable_hits_after_filtering() -> Result<()> {
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    for i in 0..3 {
+        claim(
+            &archive,
+            &format!("Vibration {i}"),
+            "Vibration Vibration",
+            public,
+        )?;
+    }
+    let snapshot = archive.snapshot("readings", Default::default())?;
+    let mut model = TestEmbedder {
+        id: Id::blob(b"coverage model"),
+        embedded_passages: 0,
+    };
+    for mode in [
+        SearchMode::Lexical,
+        SearchMode::Hybrid,
+        SearchMode::Semantic,
+    ] {
+        for (limit, subject, expected, coverage) in [
+            (2, None, 2, ResultCoverage::Truncated),
+            (3, None, 3, ResultCoverage::Complete),
+            (1, Some("Vibration 0"), 1, ResultCoverage::Complete),
+            (1, Some("outside"), 0, ResultCoverage::Complete),
+        ] {
+            let options = SearchOptions {
+                mode,
+                limit,
+                subject,
+                ..Default::default()
+            };
+            let result = archive.find(&snapshot, "Vibration", options, Some(&mut model))?;
+            assert_eq!(result.hits.len(), expected, "{mode:?}");
+            assert!(!result.ranking().unwrap().lexical_shortlist_limited);
+            assert_eq!(
+                result.ranking().unwrap().result_coverage,
+                coverage,
+                "{mode:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn filtered_hybrid_shortlist_cannot_certify_the_absence_of_more_matches() -> Result<()> {
+    let archive = Archive::memory()?;
+    let mut model = TestEmbedder {
+        id: Id::blob(b"weak lexical matches"),
+        embedded_passages: 0,
+    };
+    // One of three query terms matches. These candidates fall below both
+    // thresholds. A 41st distinct object exceeds the ten-hit lexical pool.
+    for i in 1..=41 {
+        claim(&archive, &format!("lake {i}"), "survey", Id::blob(PUBLIC))?;
+        if i >= 40 {
+            let snapshot = archive.snapshot("survey", Default::default())?;
+            let options = SearchOptions {
+                mode: SearchMode::Hybrid,
+                ..Default::default()
+            };
+            let report =
+                archive.find(&snapshot, "Vibration blue lake", options, Some(&mut model))?;
+            assert!(report.hits.is_empty());
+            let ranking = report.ranking().unwrap();
+            assert!(ranking.index_complete && ranking.semantic_index_complete == Some(true));
+            let expected = if i == 40 {
+                ResultCoverage::Complete
+            } else {
+                ResultCoverage::Unknown
+            };
+            assert_eq!(ranking.result_coverage, expected);
+            assert_eq!(ranking.lexical_shortlist_limited, i > 40);
+
+            let abundant = archive.find(&snapshot, "lake", options, Some(&mut model))?;
+            let ranking = abundant.ranking().unwrap();
+            assert_eq!(ranking.result_coverage, ResultCoverage::Truncated);
+            assert!(!ranking.lexical_shortlist_limited);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hybrid_search_identifies_when_a_larger_lexical_pool_can_reveal_a_hit() -> Result<()> {
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    for i in 0..40 {
+        claim(&archive, &format!("record {i}"), "alpha beta", public)?;
+    }
+    let target = claim(&archive, "special", "needle", public)?;
+    let snapshot = archive.snapshot("two passages", Default::default())?;
+    let mut model = TestEmbedder {
+        id: Id::blob(b"no semantic matches"),
+        embedded_passages: 0,
+    };
+    // Two terms from the first passage rank above one from the second,
+    // but only the latter meets the hybrid match fraction (1/2 vs 2/5).
+    let query = format!(
+        "{:<768}Vibration needle",
+        "Vibration alpha beta gamma delta"
+    );
+    for (limit, expected) in [(10, vec![]), (11, vec![target])] {
+        let report = archive.find_input(
+            &snapshot,
+            SearchInput::TextFile(&query),
+            SearchOptions {
+                mode: SearchMode::Hybrid,
+                limit,
+                ..Default::default()
+            },
+            Some(&mut model),
+        )?;
+        assert_eq!(
+            report.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            expected
+        );
+        let ranking = report.ranking().unwrap();
+        assert!(ranking.index_complete && ranking.semantic_index_complete == Some(true));
+        assert!(
+            !ranking.limited_coverage && !ranking.query_limited && !ranking.vector_budget_exhausted
+        );
+        let result = serde_json::to_value(&report)?;
+        assert_eq!(
+            result["result_coverage"],
+            if limit == 10 { "unknown" } else { "complete" }
+        );
+        assert_eq!(result["lexical_shortlist_limited"], limit == 10);
+    }
+    Ok(())
+}
+
+#[test]
 fn hybrid_search_resumes_vector_index_and_reuses_only_matching_models() -> Result<()> {
     let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
@@ -40,6 +175,7 @@ fn hybrid_search_resumes_vector_index_and_reuses_only_matching_models() -> Resul
     let first = archive.find(&snapshot, "Vibration", options, Some(&mut model))?;
     let ranking = first.ranking().unwrap();
     assert!(!ranking.index_complete && ranking.semantic_index_complete == Some(false));
+    assert_eq!(ranking.result_coverage, ResultCoverage::Unknown);
     let options = SearchOptions {
         index_budget: 100,
         ..options
@@ -48,11 +184,16 @@ fn hybrid_search_resumes_vector_index_and_reuses_only_matching_models() -> Resul
     let ranking = complete.ranking().unwrap();
     assert!(ranking.index_complete && ranking.semantic_index_complete == Some(true));
     assert!(ranking.vector_budget_exhausted);
+    assert_eq!(ranking.result_coverage, ResultCoverage::Unknown);
     let options = SearchOptions {
         vector_budget: 100,
         ..options
     };
     let warm = archive.find(&snapshot, "Vibration", options, Some(&mut model))?;
+    assert_eq!(
+        warm.ranking().unwrap().result_coverage,
+        ResultCoverage::Complete
+    );
     assert_eq!(warm.hits[0].id, note);
     assert_eq!(warm.hits[0].links[0].target, reading);
     let omitted = archive.find(

@@ -878,7 +878,10 @@ enum RawJson {
 
 #[derive(Clone, Copy)]
 enum OutcomeStorage {
-    Raw,
+    Raw {
+        earlier: RawJson,
+        later: RawJson,
+    },
     JsonChunks {
         media: &'static str,
         raw: RawJson,
@@ -888,13 +891,23 @@ enum OutcomeStorage {
     CsvChunks,
 }
 
-fn check_outcome_cutoff(
+impl OutcomeStorage {
+    fn raw_format(self) -> RawJson {
+        match self {
+            Self::Raw { earlier, .. } => earlier,
+            Self::JsonChunks { raw, .. } => raw,
+            Self::CsvChunks => RawJson::Compact(b""),
+        }
+    }
+}
+
+fn outcome_request(
+    archive: &Archive,
     early: bool,
     use_outcome_feature: bool,
     storage: OutcomeStorage,
-) -> Result<()> {
-    let archive = Archive::memory()?;
-    let data = fixture::seed(&archive)?;
+) -> Result<(TrainingRequest, Id)> {
+    let data = fixture::seed(archive)?;
     let old = archive.head(data.s0)?;
     let mut q = data.queries[2].clone();
     let mut argument = archive.read(&old, q.arguments[0], "read")?;
@@ -902,23 +915,22 @@ fn check_outcome_cutoff(
     let existing_outcome = argument.roles("reading").next().unwrap();
     let mut outcome = archive.read(&old, existing_outcome, "read")?;
     let raw = serde_json::to_vec(&outcome.fields)?;
-    let raw_format = match storage {
-        OutcomeStorage::JsonChunks { raw, .. } => raw,
-        _ => RawJson::Compact(b""),
+    let deposit_raw = |format| -> Result<Id> {
+        let bytes = match format {
+            RawJson::Compact(suffix) => [raw.as_slice(), suffix].concat(),
+            RawJson::Indented => serde_json::to_vec_pretty(&outcome.fields)?,
+            RawJson::ChangedText => {
+                let mut other = outcome.fields.clone();
+                other.insert(
+                    "source".into(),
+                    json!(format!("{} ", outcome.field::<String>("source")?)),
+                );
+                serde_json::to_vec_pretty(&other)?
+            }
+        };
+        Ok(archive.blob(&bytes, Id::blob(PUBLIC))?.id)
     };
-    let raw_bytes = match raw_format {
-        RawJson::Compact(suffix) => [raw.as_slice(), suffix].concat(),
-        RawJson::Indented => serde_json::to_vec_pretty(&outcome.fields)?,
-        RawJson::ChangedText => {
-            let mut other = outcome.fields.clone();
-            other.insert(
-                "source".into(),
-                json!(format!("{} ", outcome.field::<String>("source")?)),
-            );
-            serde_json::to_vec_pretty(&other)?
-        }
-    };
-    let raw_id = archive.blob(&raw_bytes, Id::blob(PUBLIC))?.id;
+    let raw_id = deposit_raw(storage.raw_format())?;
     let baseline = archive
         .blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?
         .id;
@@ -926,7 +938,7 @@ fn check_outcome_cutoff(
     let mut members = before.objects.clone();
     members.insert(baseline);
     let (exposed, recorded_payload) = match storage {
-        OutcomeStorage::Raw => (raw_id, raw_id),
+        OutcomeStorage::Raw { later, .. } => (raw_id, deposit_raw(later)?),
         OutcomeStorage::JsonChunks {
             media,
             chunk_prefix,
@@ -997,7 +1009,7 @@ fn check_outcome_cutoff(
         .fields
         .insert("source".into(), json!("synthetic prospective review"));
     let witness = archive.document(&release, Id::blob(PUBLIC))?;
-    fixture::sign(&archive, witness, &release.scope, "release", 6)?;
+    fixture::sign(archive, witness, &release.scope, "release", 6)?;
     for edge in &mut argument.inputs {
         if edge.role == "release" {
             edge.target = witness;
@@ -1007,16 +1019,16 @@ fn check_outcome_cutoff(
         }
     }
     let revised = archive.document(&argument, Id::blob(PUBLIC))?;
-    fixture::sign(&archive, revised, &release.scope, "data-origin", 7)?;
+    fixture::sign(archive, revised, &release.scope, "data-origin", 7)?;
     q.arguments = revised.into();
     let horizon = archive.snapshot("assessment", [data.s0].into())?;
-    let receipt = evaluation::assess(&archive, &horizon, &q)?;
+    let receipt = evaluation::assess(archive, &horizon, &q)?;
     assert_eq!(receipt.result, Some(Standing::Supported));
-    let receipt_id = evaluation::deposit_receipt(&archive, &horizon, &q, &receipt)?;
+    let receipt_id = evaluation::deposit_receipt(archive, &horizon, &q, &receipt)?;
     let receipts = archive.snapshot("receipts", [horizon.id()?].into())?;
     let label = archive.label(&receipts, receipt_id, "synthetic", LabelSelector::Claim)?;
     let labeled = archive.snapshot("labeled", [receipts.id()?].into())?;
-    let result = archive.training_manifest(&TrainingRequest {
+    let request = TrainingRequest {
         feature_cutoff: cutoff,
         label_head: labeled.id()?,
         policy: data.policy,
@@ -1034,8 +1046,41 @@ fn check_outcome_cutoff(
             label,
             partition: "test".into(),
         }],
-    })?;
-    let outcome_visible = early && !matches!(raw_format, RawJson::ChangedText);
+    };
+    Ok((request, exposed))
+}
+
+fn train_cli(path: &std::path::Path, request: &TrainingRequest) -> Result<serde_json::Value> {
+    let file = path.with_extension("json");
+    std::fs::write(&file, serde_json::to_vec(request)?)?;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
+        .arg("--db")
+        .arg(path)
+        .arg("train")
+        .arg(file)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn check_outcome_cutoff(
+    early: bool,
+    use_outcome_feature: bool,
+    storage: OutcomeStorage,
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("archive.sqlite");
+    let archive = if matches!(storage, OutcomeStorage::Raw { .. }) {
+        Archive::open(&path)?
+    } else {
+        Archive::memory()?
+    };
+    let (request, _) = outcome_request(&archive, early, use_outcome_feature, storage)?;
+    let result = archive.training_manifest(&request)?;
+    if matches!(storage, OutcomeStorage::Raw { .. }) {
+        assert_eq!(train_cli(&path, &request)?, serde_json::to_value(&result)?);
+    }
+    let outcome_visible = early && !matches!(storage.raw_format(), RawJson::ChangedText);
     if outcome_visible || (use_outcome_feature && !early) {
         assert!(result.included().next().is_none());
         assert_eq!(
@@ -1047,7 +1092,10 @@ fn check_outcome_cutoff(
             }
         );
     } else {
-        assert_eq!(result.included().collect::<Vec<_>>(), [label]);
+        assert_eq!(
+            result.included().collect::<Vec<_>>(),
+            [request.examples[0].label]
+        );
     }
     Ok(())
 }
@@ -1055,7 +1103,10 @@ fn check_outcome_cutoff(
 #[test]
 fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Result<()> {
     for storage in [
-        OutcomeStorage::Raw,
+        OutcomeStorage::Raw {
+            earlier: RawJson::Compact(b""),
+            later: RawJson::Compact(b""),
+        },
         OutcomeStorage::JsonChunks {
             media: "application/json",
             raw: RawJson::Compact(b""),
@@ -1083,6 +1134,197 @@ fn forecasts_check_declared_outcome_lineage_and_accept_shared_baselines() -> Res
             )?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn forecast_checks_raw_json_in_both_directions_without_a_descriptor() -> Result<()> {
+    use RawJson::{ChangedText, Compact, Indented};
+    for (earlier, later) in [
+        (Compact(b""), Indented),
+        (Indented, Compact(b"")),
+        (Indented, Compact(b"\r\n")),
+        (ChangedText, Compact(b"")),
+    ] {
+        check_outcome_cutoff(true, true, OutcomeStorage::Raw { earlier, later })?;
+    }
+    let storage = OutcomeStorage::Raw {
+        earlier: Indented,
+        later: Compact(b""),
+    };
+    check_outcome_cutoff(false, false, storage)?;
+    check_outcome_cutoff(true, false, storage)
+}
+
+#[test]
+fn withdrawing_a_cutoff_copy_cannot_make_a_json_outcome_prospective() -> Result<()> {
+    use RawJson::{Compact, Indented};
+    use RejectionCode::{InputUnavailable, OutcomeExposed};
+    use naome_protocol::learning::LabelStanding::{Current, Historical};
+
+    let captured = |chunks_at_cutoff| OutcomeStorage::JsonChunks {
+        media: "application/example+json",
+        raw: Indented,
+        chunk_prefix: b"",
+        chunks_at_cutoff,
+    };
+    for (storage, expected) in [
+        (
+            OutcomeStorage::Raw {
+                earlier: Indented,
+                later: Compact(b""),
+            },
+            InputUnavailable,
+        ),
+        (captured(false), InputUnavailable),
+        (captured(true), InputUnavailable),
+        // The compact blob ID remains in the sealed inventory after withdrawal.
+        (
+            OutcomeStorage::Raw {
+                earlier: Compact(b""),
+                later: Indented,
+            },
+            OutcomeExposed,
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.sqlite");
+        let archive = Archive::open(&path)?;
+        // The example uses only a separate baseline. Missing feature bytes
+        // must not be the reason this example stays out of the manifest.
+        let (mut request, earlier) = outcome_request(&archive, true, false, storage)?;
+        let cutoff = archive.head(request.feature_cutoff)?;
+        let withdrawn = if earlier.is_record() {
+            archive
+                .read(&cutoff, earlier, "read")?
+                .roles("chunk")
+                .next()
+                .unwrap()
+        } else {
+            earlier
+        };
+        for standing in [Current, Historical] {
+            request.standing = standing;
+            let result = archive.training_manifest(&request)?;
+            assert_eq!(
+                result.rows[0].rejection.as_ref().map(|r| r.code),
+                Some(OutcomeExposed)
+            );
+        }
+        archive.withdraw(withdrawn)?;
+        drop(archive);
+        let archive = Archive::open(&path)?;
+        assert!(archive.resolve(&cutoff, withdrawn, "read").is_err());
+        for standing in [Current, Historical] {
+            request.standing = standing;
+            let result = archive.training_manifest(&request)?;
+            assert_eq!(
+                result.rows[0].rejection.as_ref().map(|r| r.code),
+                Some(expected)
+            );
+            assert_eq!(train_cli(&path, &request)?, serde_json::to_value(&result)?);
+            let head = archive.snapshot("review", Default::default())?;
+            let manifest = archive.read(&head, result.manifest, "read")?;
+            assert_eq!(
+                manifest.field::<String>("exposure")?,
+                "no eligible examples"
+            );
+            assert!(manifest.roles("label").next().is_none());
+            assert!(manifest.roles("release-attestation").next().is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_gap_at_the_cutoff_only_blocks_inconclusive_json_comparisons() -> Result<()> {
+    let distinct = OutcomeStorage::Raw {
+        earlier: RawJson::ChangedText,
+        later: RawJson::Compact(b""),
+    };
+    let matching_file = OutcomeStorage::JsonChunks {
+        media: "application/json",
+        raw: RawJson::Indented,
+        chunk_prefix: b"",
+        chunks_at_cutoff: true,
+    };
+    for (storage, early, expected) in [
+        (distinct, true, Some(RejectionCode::InputUnavailable)),
+        (matching_file, true, Some(RejectionCode::OutcomeExposed)),
+        (OutcomeStorage::CsvChunks, false, None),
+    ] {
+        let archive = Archive::memory()?;
+        let unrelated = archive.blob(b"earlier notes", Id::blob(PUBLIC))?.id;
+        let (request, _) = outcome_request(&archive, early, false, storage)?;
+        assert!(
+            archive
+                .head(request.feature_cutoff)?
+                .objects
+                .contains(&unrelated)
+        );
+        archive.withdraw(unrelated)?;
+        // First extraction after withdrawal, with no cached comparison.
+        let result = archive.training_manifest(&request)?;
+        assert_eq!(result.rows[0].rejection.as_ref().map(|r| r.code), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn cutoff_file_comparisons_distinguish_missing_bytes_from_invalid_descriptors() -> Result<()> {
+    for missing in [true, false] {
+        let archive = Archive::memory()?;
+        let public = Id::blob(PUBLIC);
+        let id = archive.capture(
+            br#"{ "earlier": true }"#.as_slice(),
+            "application/json",
+            8,
+            public,
+        )?;
+        let snapshot = archive.snapshot("file", Default::default())?;
+        let mut file = archive.read(&snapshot, id, "read")?;
+        let first = file.roles("chunk").next().unwrap();
+        if missing {
+            // Only the descriptor and remaining chunks will be in the cutoff.
+            archive.withdraw(first)?;
+        } else {
+            file.fields.insert("algorithm".into(), json!("unsupported"));
+            archive.document(&file, public)?;
+        }
+        let storage = OutcomeStorage::Raw {
+            earlier: RawJson::ChangedText,
+            later: RawJson::Compact(b""),
+        };
+        let (request, _) = outcome_request(&archive, true, false, storage)?;
+        let cutoff = archive.head(request.feature_cutoff)?;
+        assert!(cutoff.objects.contains(&id));
+        assert_eq!(cutoff.objects.contains(&first), !missing);
+        let result = archive.training_manifest(&request)?;
+        assert_eq!(
+            result.rows[0].rejection.as_ref().map(|r| r.code),
+            missing.then_some(RejectionCode::InputUnavailable)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn withdrawing_json_outside_the_cutoff_does_not_block_a_distinct_outcome() -> Result<()> {
+    let archive = Archive::memory()?;
+    let storage = OutcomeStorage::Raw {
+        earlier: RawJson::ChangedText,
+        later: RawJson::Compact(b""),
+    };
+    let (request, _) = outcome_request(&archive, true, false, storage)?;
+    let unrelated = archive
+        .blob(br#"{ "unrelated": true }"#, Id::blob(PUBLIC))?
+        .id;
+    archive.withdraw(unrelated)?;
+    let result = archive.training_manifest(&request)?;
+    assert_eq!(
+        result.included().collect::<Vec<_>>(),
+        [request.examples[0].label]
+    );
     Ok(())
 }
 

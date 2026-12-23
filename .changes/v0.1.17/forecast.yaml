@@ -1,0 +1,4 @@
+kind: change
+body: Prospective training checks raw JSON and declared JSON files for earlier outcomes, ignoring only whitespace outside strings. A confirmed match returns outcome_exposed. If unavailable cutoff data prevents ruling out a match, training withholds the example with input_unavailable. Stored bytes and identifiers are unchanged.
+custom:
+  area: Training

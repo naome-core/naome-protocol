@@ -2,7 +2,7 @@ use super::load;
 use crate::{
     search::{
         Embedder, MAX_MEDIA_BYTES, MediaInput, SearchInput, SearchLimit, SearchMode, SearchOptions,
-        SearchPreparation, SearchReport, text_media,
+        SearchPreparation, SearchReport, checked_text_query, text_media,
     },
     store::{Archive, IndexPreparation},
     wire::Id,
@@ -27,7 +27,7 @@ pub(super) const COMPILED_MODES: &[SearchMode] = if cfg!(feature = "semantic-sea
 };
 
 pub(super) fn limits() -> serde_json::Value {
-    use crate::search::{MAX_LINK_CANDIDATES, MAX_QUERY_PASSAGES, MAX_TEXT_QUERY_BYTES};
+    use crate::search::{MAX_LINK_CANDIDATES, MAX_QUERY_PASSAGES};
     let defaults = SearchOptions::default();
     let mut limits = serde_json::json!({
         "default_limit": defaults.limit,
@@ -35,11 +35,11 @@ pub(super) fn limits() -> serde_json::Value {
         "max_link_candidates": MAX_LINK_CANDIDATES,
         "default_index_budget": defaults.index_budget,
         "default_vector_budget": defaults.vector_budget,
-        "max_text_query_bytes": MAX_TEXT_QUERY_BYTES,
         "max_media_bytes": MAX_MEDIA_BYTES,
         "max_query_passages": MAX_QUERY_PASSAGES,
     });
     for bound in [
+        SearchLimit::TEXT_QUERY_BYTES,
         SearchLimit::HITS,
         SearchLimit::LINKS,
         SearchLimit::INDEX,
@@ -55,6 +55,8 @@ pub(super) fn limits() -> serde_json::Value {
 #[serde(deny_unknown_fields)]
 pub struct FindArguments {
     /// A content identifier, words, or a natural-language query.
+    /// Use 1 to 4096 UTF-8 bytes after trimming surrounding whitespace.
+    /// search_limit_exceeded reports text_query_bytes outside this range.
     #[arg(required_unless_present = "input", conflicts_with = "input")]
     query: Option<String>,
     /// Use a local image, audio, video, PDF, code or data file as the query.
@@ -77,6 +79,12 @@ pub struct FindArguments {
     #[arg(long)]
     scope: Option<String>,
     /// Maximum hits to return (1 to 100).
+    /// Ranked result_coverage is complete if all matches fit, truncated if another
+    /// readable match exists, or unknown if indexing, access, query or scoring
+    /// limits prevent the check. Exact ID results omit this field.
+    /// If lexical_shortlist_limited is true, hybrid ranking used only the
+    /// first max(40, 4 × limit) lexical candidates. Narrow the filters or
+    /// increase --limit to at least 11 to expand the shortlist.
     #[arg(long, default_value_t = SearchOptions::default().limit)]
     #[serde(default = "default_limit")]
     limit: usize,
@@ -391,7 +399,7 @@ impl LocalSearch {
                     args.media_type.is_none(),
                     "a media type requires --input FILE"
                 );
-                SearchInput::Text(query)
+                SearchInput::Text(checked_text_query(query)?)
             }
             (None, Some(path)) => {
                 bytes = load(path, MAX_MEDIA_BYTES as usize)?;
