@@ -1,4 +1,4 @@
 kind: change
-body: Prospective training detects an earlier copy of a raw JSON outcome at the feature cutoff even when neither copy has a file descriptor. The comparison ignores only JSON whitespace outside strings and leaves stored bytes and identifiers unchanged.
+body: Prospective training checks raw JSON and declared JSON files for earlier outcomes, ignoring only whitespace outside strings. A confirmed match returns outcome_exposed. If unavailable cutoff data prevents ruling out a match, training withholds the example with input_unavailable. Stored bytes and identifiers are unchanged.
 custom:
   area: Training
