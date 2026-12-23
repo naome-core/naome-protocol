@@ -82,6 +82,9 @@ pub struct FindArguments {
     /// Ranked result_coverage is complete if all matches fit, truncated if another
     /// readable match exists, or unknown if indexing, access, query or scoring
     /// limits prevent the check. Exact ID results omit this field.
+    /// If lexical_shortlist_limited is true, hybrid ranking used only the
+    /// first max(40, 4 × limit) lexical candidates. Narrow the filters or
+    /// increase --limit to at least 11 to expand the shortlist.
     #[arg(long, default_value_t = SearchOptions::default().limit)]
     #[serde(default = "default_limit")]
     limit: usize,

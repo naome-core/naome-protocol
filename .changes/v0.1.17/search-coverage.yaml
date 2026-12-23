@@ -1,5 +1,5 @@
 kind: upgrade
-body: Ranked searches report result_coverage as complete when all distinct matches fit, truncated when another readable match was verified, or unknown when coverage or scoring limits prevent a conclusion. Exact ID results still omit ranking fields.
+body: Ranked searches report result_coverage as complete when all distinct matches fit, truncated when another readable match was verified, or unknown when coverage or scoring limits prevent a conclusion. Hybrid search sets lexical_shortlist_limited when its lexical candidate limit prevents this check. Exact ID results still omit ranking fields.
 custom:
   area: Search
-  action: Use result_coverage to decide whether to increase the hit limit. For unknown, inspect the index, query and vector budget flags before relying on the result. Include the new field in explicit Rust SearchRanking literals.
+  action: For unknown coverage, inspect the index, query and vector budget flags. If lexical_shortlist_limited is true, narrow the filters or increase the hit limit to at least 11. Include both new fields in explicit Rust SearchRanking literals.

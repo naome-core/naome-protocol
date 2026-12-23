@@ -378,4 +378,7 @@ pub struct SearchRanking {
     pub vector_rows_loaded: usize,
     pub limited_coverage: bool,
     pub query_limited: bool,
+    /// Hybrid filtering left too few hits to decide coverage within the lexical
+    /// shortlist. Narrow the scope or request more hits (at least 11).
+    pub lexical_shortlist_limited: bool,
 }

@@ -3414,6 +3414,7 @@ fn ranked_search_distinguishes_an_exact_fit_from_a_truncated_list() -> Result<()
         assert_eq!(report["hits"].as_array().unwrap().len(), 10);
         assert_eq!(report["index_complete"], true);
         assert_eq!(report["limited_coverage"], false);
+        assert_eq!(report["lexical_shortlist_limited"], false);
         assert_eq!(report["result_coverage"], coverage);
         serde_json::to_writer(
             &mut requests,

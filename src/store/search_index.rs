@@ -484,11 +484,12 @@ impl Archive {
         ranking.vector_products = work.products;
         ranking.vector_rows_examined = work.rows_examined;
         ranking.vector_rows_loaded = work.vectors_loaded;
+        ranking.lexical_shortlist_limited = candidates.shortlist_limited;
         let exhaustive = ranking.index_complete
             && ranking.semantic_index_complete != Some(false)
             && !ranking.query_limited
             && !ranking.vector_budget_exhausted
-            && !candidates.shortlist_limited;
+            && !ranking.lexical_shortlist_limited;
         let mut coverage = ResultCoverage::Complete;
         for candidate in candidates.items {
             if hits.len() == options.limit && (!exhaustive || ranking.limited_coverage) {
