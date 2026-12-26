@@ -361,8 +361,13 @@ reduced value and division by zero leave the calculation open.
                    label. Require 1 to 1024 fields.
   sequence         Link item-type to the type of each member.
   method, rule     See 5.3.
+  datatype         Define a family of terms as in 5.4.
+  assumption       Supply a closed term as value and a type link to its
+                   datatype. This is an independently admitted premise.
+  evaluator        Define a function or decision by cases as in 5.5.
 
-Data types are quantity, point, vocabulary, structure and sequence IDs.
+Data types are quantity, point, vocabulary, structure, sequence and
+datatype IDs. Neither programs nor assumptions are data types.
 For example, the following body introduces a new scale on the quantity
 identified by its quantity link, independently of any existing symbol.
 
@@ -406,15 +411,15 @@ for an instruction carry its index as qualifier.
               result-kind to a linear quantity of the product dimension.
   divide      As above with quotient dimension. No point operands in
               either product or quotient.
-  equal       Compare like scalars or Booleans at left and right.
+  equal       Compare like scalars, terms or Booleans at left and right.
   greater     Strictly compare numbers of identical kind at left and right.
   and, or     Combine Boolean results at left and right.
   not         Negate Boolean input.
   choose      Boolean condition selects yes or no of identical type.
   call        Bind function to a program. Supply args in parameter order.
-  fold        Bind function to a method. For each member of sequence,
-              call with the accumulator (starting at initial), the member
-              and optional extra args. Preserve the accumulator type.
+  fold        Bind function to a value-returning program. For each member
+              of sequence, call with the accumulator (starting at initial),
+              the member and optional extra args. Preserve the accumulator type.
 
 Evaluate all steps in order, including both arms of a choice. Every
 parameter and every step must contribute to the last result or a required
@@ -425,11 +430,121 @@ with a parameter link named x and a unit link at index 1 can test a bound.
     {"op":"input","name":"x"},{"op":"constant","value":[3,1]},
     {"op":"greater","left":0,"right":1}]}
 
-5.4 Assessment
+5.4 Terms and source bytes
 
-An unqualified science-rule link on the Claim selects the rule. Require
-a predicate label. Other fields must be strings. Authored wording has no
-computational meaning. Use method "defined-rule" on the Argument,
+The constructors object maps 1 to 1024 distinct labels to ordered arrays
+of 0 to 32 operand types. Use "self" for recursion within this datatype.
+For each other type label supply one component-type link qualified by
+that label to a data type. Use every binding. For example, a language
+with two atoms and implication can be defined without external types.
+
+  {"type":"datatype","constructors":{
+    "P":[],"Q":[],"implies":["self","self"]}}
+
+A term is a nonempty array. The first element is a constructor label.
+Check the remaining elements against its operand types in order. A
+closed term uses only constructors, including for every nested operand.
+For example, ["implies",["P"],["Q"]] is a closed term of this type.
+An identical spelling in another datatype has a different identity.
+
+For a term Occurrence bind type and source-input and supply the single
+field value. The root must be a constructor. A nested operand may also
+be a label referring to one input link qualified by that label. Use
+each link exactly once. Read these inputs in label order under 5.2.
+This allows a term such as ["length","x"] to contain a measurement
+with its own source and unit. Assumptions and proof goals never accept
+such substitutions.
+
+An optional nonempty tokens object specifies a byte encoding. It
+maps every constructor label to its prefix of 0 to 256 bytes expressed
+as lowercase hexadecimal. Every component type must itself have an
+encoding. For example, an internal node can have an empty prefix.
+
+  {"type":"datatype","constructors":{
+    "pair":["self","self"],"north":[],"east":[]},
+   "tokens":{"pair":"","north":"4e","east":"45"}}
+
+For an Occurrence of an encoded type, visit the term in preorder,
+appending each constructor's prefix before visiting its operands from
+left to right. Compute the blob ID of the concatenation. It must equal
+the entire source-input ID even if the edge carries a locator. Thus
+["pair",["north"],["east"]] matches the bytes 4e45. Report
+source_bytes_mismatch with the Occurrence ID on disagreement. Access
+to the source is still mandatory. A match establishes byte agreement
+only. Ambiguous encodings, different parses and competing readings can
+yield the same bytes. With no encoding, the source is an ordinary citation.
+
+5.5 Evaluators
+
+Declare parameters and parameter links as in 5.3. A result-type link
+declares a value-returning function. Without it, require a Boolean.
+An evaluator may call or be called by another evaluator, method or rule
+subject to these signatures. Its cases array contains 1 to 256 objects
+with when, optional guard and then. Validate every pattern, expression
+and named import before selecting a case, including unreached branches.
+Use one definition admission per exact referenced ID. There is no host
+code, I/O, clock, random state or implicit lookup in an evaluator.
+
+Match the when array in parameter order, one pattern per parameter.
+A label binds the value to a variable local to that case. "_" matches
+anything and never binds. Repeating a variable requires the same type
+and equal values. A constructor pattern matches the exact constructor
+and recursively matches its operands in order. Compare terms by type,
+constructor and ordered operands. Compare numeric leaves on the reference
+scale, symbols by vocabulary and term, groups by schema and record ID.
+
+Use the following expressions in guard and then.
+
+  "x"                         Read a variable bound by this case.
+  true or false               A Boolean.
+  ["tag",expr,...]            Construct a term of the expected type.
+  {"assume":"a"}              Read the value of the assumption linked
+                              by assumption with qualifier a.
+  {"call":"f","args":[...]}   Evaluate arguments left to right and invoke
+                              the program linked by function with
+                              qualifier f, in its declared parameter order.
+                              The name "self" calls this evaluator without
+                              a link. Reserve "self" in both import roles.
+
+Names are labels. Each imported name must be used. Bind repeated imports
+of the same role and name to a single edge. Select the first matching
+case whose Boolean guard is true. An omitted guard is true. A failed
+calculation in a guard or result propagates immediately. Only a pattern
+mismatch or a computed false guard proceeds to the next case. If none
+applies, return no_matching_case with the evaluator ID.
+
+For example, link both parameters and result-type to the formula
+datatype above. The repeated x checks the antecedent in modus ponens.
+
+  {"type":"evaluator","parameters":["major","minor"],"cases":[
+    {"when":[["implies","x","y"],"x"],"then":"y"}]}
+
+A second evaluator checks proof trees. Declare the tree type and two
+assumptions, each with a type link to the formula datatype.
+
+  {"type":"datatype","constructors":{"p":[],"pq":[],"apply":["self","self"]}}
+  {"type":"assumption","value":["P"]}
+  {"type":"assumption","value":["implies",["P"],["Q"]]}
+
+Bind parameter proof to the tree type and result-type to the formula
+datatype. Bind function detach to the preceding evaluator. Bind assumption
+p and pq to the first and second assumptions respectively.
+
+  {"type":"evaluator","parameters":["proof"],"cases":[
+    {"when":[["p"]],"then":{"assume":"p"}},
+    {"when":[["pq"]],"then":{"assume":"pq"}},
+    {"when":[["apply","a","b"]],"then":{"call":"detach","args":[
+      {"call":"self","args":["a"]},{"call":"self","args":["b"]}]}}]}
+
+This checker derives ["Q"] from ["apply",["pq"],["p"]]. Reversing
+the premises leaves the inference open. The checker, its inference rule
+and both assumptions are independently selectable definitions. A verifier
+must still consider whether the chosen calculus and axioms are justified.
+
+5.6 Assessment
+
+An unqualified science-rule link on the Claim selects the program. Require
+a predicate label. Use method "defined-rule" on the Argument,
 with claim and matching science-rule links and a named input per parameter.
 An optional origin label makes a declaration for the usual data-origin
 attestation. It has no effect on the calculation or access rights.
@@ -437,27 +552,63 @@ If the Claim fixes any inputs, require the same complete set of bindings
 on the Argument. Otherwise arguments may offer different observations.
 To require a particular method, bind its Derivation on the Claim or call
 it inside the rule. A parameter name alone does not impose a procedure.
-The rule supplies the verdict even for a label used by a built-in
-profile. A signature alone cannot replace this computation.
+For a proof require exactly these Claim fields, with goal a closed term
+of the program's declared result type. For example, link the checker
+above and supply the proof Occurrence as the Argument's input proof.
 
-Check all evidence and notices under section 1. True supports and false
-refutes this conditional proposition. A failed prerequisite, incompatible
+  {"predicate":"derivable","goal":["Q"]}
+
+The program must return a term equal to the exact goal. A match supports
+the claim under the admitted premises. A different conclusion leaves
+it open with conclusion_mismatch. A Boolean cannot prove a goal.
+
+For any other predicate, omit goal and require string fields. Authored
+wording has no computational meaning. The rule must return a Boolean,
+even for a label used by a built-in profile. True supports and false
+refutes the rule's conditional proposition. A signature alone cannot
+replace either computation.
+
+Check all evidence and notices under section 1. A failed prerequisite, incompatible
 type, unknown instruction, unavailable input, missing admission or
 exhausted limit supplies neither result. Inspect the argument's open
-tasks. A successful calculation records the Boolean value, definition
-IDs, intermediate derivation values, source pairs and operation count.
-The rule and argument identify the instructions and inputs for replay.
+tasks. A successful calculation records the actual value, definition IDs,
+intermediate derivation values, source pairs and operation count. A term
+result carries type "term", schema, constructor and ordered args. When
+nonempty, assumptions lists the premise IDs read during execution and
+matched_source_bytes lists the Occurrence IDs checked against whole blobs.
+These are distinct from the full definition set, which includes imports in
+unselected cases. The program and argument identify the inputs for replay.
 
 An invalid_science_definition task identifies the definition with an
 unsupported or malformed body. An unadmitted_definition task identifies
 the exact definition needing local review. Neither blocks an unrelated
 calculation in the same archive.
 
-Limit each calculation to 1024 distinct definitions, 1024 input records,
-1027 links per typed record and nesting depth 16 starting at zero. Charge
-one operation per data or definition request (including cache hits) and
-per executed instruction against the argument budget. Use a fresh cache
-per argument. On science_budget_exhausted, the caller can retry with a
+5.7 Resource accounting
+
+Limit each calculation to 1024 distinct definitions, 1024 input records
+and 1027 links per typed record. Each term contains at most 1024 expanded
+nodes including its leaves. Count shared subtrees on each reference.
+Allow at most 8192 such nodes across the result and all retained term
+derivations, counting the result again if it is also a derivation.
+
+Nesting depth is at most 16 starting at zero. Each data or program call
+descends one level. While binding an evaluator, patterns and expressions
+start one level below its definition. A named import is resolved at the
+depth of the expression that references it. During execution, patterns,
+guards and results start at the call depth. Descend one level per child
+pattern, operand or nested call. A direct self call as the entire then
+expression replaces the inputs and restarts the case list at the current
+depth. Independently bound term depth to 16 from the root.
+
+Charge one operation per data or definition request (including cache
+hits), executed instruction, pattern or expression node visited during
+binding or evaluation, including the default true guard. A direct tail
+call charges the call expression and arguments without another definition
+lookup. Additionally charge one per expanded node of each constructed
+term, including literal subterms, and of the left term in each equality
+test. Source matching costs one per node and byte emitted. Use a fresh
+cache per argument. On science_budget_exhausted, the caller can retry with a
 larger budget. A science_depth_limit or science_limit requires a smaller
 graph, program or record. A computation on its own checks no notices and
 confers no scientific standing. The standalone calculation traverses up

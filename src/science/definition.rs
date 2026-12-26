@@ -4,7 +4,9 @@ use super::{
     Document, Engine, Fraction, Id, Kind, MAX_ITEMS,
     Problem::*,
     SCOPE, Value,
+    evaluator::Equations,
     program::{Body, Program},
+    term::{Constructors, Datatype},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -88,6 +90,11 @@ enum Definition {
     },
     Structure {},
     Sequence {},
+    Datatype(Constructors),
+    Assumption {
+        value: serde_json::Value,
+    },
+    Evaluator(Equations),
     Method(Body),
     Rule(Body),
 }
@@ -128,6 +135,8 @@ pub(super) enum Type {
     Vocabulary(BTreeSet<String>),
     Structure(BTreeMap<String, Id>),
     Sequence(Id),
+    Datatype(Datatype),
+    Assumption(Value),
     Program(Program),
 }
 impl Type {
@@ -135,7 +144,7 @@ impl Type {
         ensure!(
             !matches!(
                 self,
-                Self::Program(_) | Self::Unit { .. } | Self::Dimension(_)
+                Self::Program(_) | Self::Assumption(_) | Self::Unit { .. } | Self::Dimension(_)
             ),
             Incompatible
         );
@@ -280,6 +289,13 @@ impl Engine<'_> {
                 self.definition(t, child)?.data_type()?;
                 Type::Sequence(t)
             }
+            Definition::Datatype(body) => Type::Datatype(body.bind(id, &mut links, self, child)?),
+            Definition::Assumption { value } => {
+                let schema = links.one("type")?;
+                self.definition(schema, child)?;
+                Type::Assumption(self.literal(schema, &value)?)
+            }
+            Definition::Evaluator(body) => Type::Program(body.bind(id, &mut links, self, child)?),
             Definition::Method(body) => Type::Program(body.bind(&mut links, true, self, child)?),
             Definition::Rule(body) => Type::Program(body.bind(&mut links, false, self, child)?),
         };

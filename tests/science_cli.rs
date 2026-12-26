@@ -328,3 +328,184 @@ fn post_build_units_and_median_travel_by_verified_pages_and_replay() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn an_imported_relation_and_checker_need_independent_admission_even_after_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let sender = Client {
+        root,
+        db: "author.sqlite",
+    };
+    let reader = Client {
+        root,
+        db: "recipient.sqlite",
+    };
+    let capabilities = sender.call(&["capabilities"])?;
+    let science = &capabilities["science"];
+    for name in ["datatype", "assumption", "evaluator"] {
+        assert!(
+            science["definition_types"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(name))
+        );
+    }
+    let scope = science["scope"].as_str().unwrap();
+    let relation = format!("precedes-{}", root.file_name().unwrap().to_string_lossy());
+    let source = sender.blob("order", "The relation is transitive. A precedes B.")?;
+    let witness = sender.blob("observation", "B precedes C.")?;
+    let owner = sender.blob("author", "Cataloguer")?;
+    let read_only = sender.blob("access", r#"{"purposes":["read"],"version":1}"#)?;
+    let define = |body: Value, mut links: Vec<Value>| -> Result<String> {
+        links.extend([
+            edge("source-input", &source, ""),
+            edge("responsible", &owner, ""),
+        ]);
+        Ok(serde_json::from_value(sender.run(
+            &["put", "-", "--access", &read_only],
+            json!({"kind":"profile","subject":"order","scope":scope,"inputs":links,
+                "fields":{"domain":"*","version":"1","definition":body}}),
+            true,
+        )?)?)
+    };
+    let object = define(
+        json!({"type":"datatype","constructors":{"A":[],"B":[],"C":[]}}),
+        vec![],
+    )?;
+    let pair = define(
+        json!({"type":"datatype","constructors":{(relation.clone()):["object","object"]}}),
+        vec![edge("component-type", &object, "object")],
+    )?;
+    let axiom = define(
+        json!({"type":"assumption","value":[relation,["A"],["B"]]}),
+        vec![edge("type", &pair, "")],
+    )?;
+    let transitive = define(
+        json!({"type":"evaluator","parameters":["left","right"],"cases":[
+            {"when":[[relation,"a","b"],[relation,"b","c"]],"then":[relation,"a","c"]}
+        ]}),
+        vec![
+            edge("parameter", &pair, "left"),
+            edge("parameter", &pair, "right"),
+            edge("result-type", &pair, ""),
+        ],
+    )?;
+    let checker = define(
+        json!({"type":"evaluator","parameters":["observed"],"cases":[
+            {"when":["x"],"then":{"call":"compose","args":[{"assume":"first"},"x"]}}
+        ]}),
+        vec![
+            edge("parameter", &pair, "observed"),
+            edge("result-type", &pair, ""),
+            edge("assumption", &axiom, "first"),
+            edge("function", &transitive, "compose"),
+        ],
+    )?;
+    let future = json!({"type":"evaluator","parameters":["observed"],"cases":[
+        {"when":["x"],"then":{"foreign-calculus":"x"}}
+    ]});
+    let opaque = define(
+        future.clone(),
+        vec![
+            edge("parameter", &pair, "observed"),
+            edge("result-type", &pair, ""),
+        ],
+    )?;
+    let input = sender.put(
+        "occurrence",
+        "catalogue",
+        "order",
+        json!({"value":[relation,["B"],["C"]]}),
+        vec![edge("type", &pair, ""), edge("source-input", &witness, "")],
+    )?;
+    let goal = json!([relation, ["A"], ["C"]]);
+    let query = |rule: &str| -> Result<Value> {
+        let claim = sender.put(
+            "claim",
+            "catalogue",
+            "order",
+            json!({"predicate":science["goal_predicate"],"goal":goal}),
+            vec![edge("science-rule", rule, "")],
+        )?;
+        let argument = sender.put(
+            "argument",
+            "catalogue",
+            "order",
+            json!({"method":"defined-rule"}),
+            vec![
+                edge("claim", &claim, ""),
+                edge("science-rule", rule, ""),
+                edge("input", &input, "observed"),
+            ],
+        )?;
+        Ok(json!({"target":claim,"arguments":[argument],"budget":1000}))
+    };
+    let mut known = query(&checker)?;
+    let mut unknown = query(&opaque)?;
+    let admit = ["science", "admit", "author", "-"];
+    let defs = json!([object, pair, axiom, transitive, checker]);
+    known["policy"] = sender.run(&admit, defs.clone(), true)?;
+    let initial = sender.call(&["snapshot", "order"])?;
+    let report = sender.run(
+        &["assess", initial.as_str().unwrap(), "-"],
+        known.clone(),
+        true,
+    )?;
+    assert_eq!(report["receipt"]["result"], "supported");
+    let issued = sender.call(&["snapshot", "order", "--continue"])?;
+    let issued = issued.as_str().unwrap();
+    sender.send(&reader, issued, &opaque)?;
+    assert_eq!(
+        reader.call(&["show", issued, &opaque])?["fields"]["definition"],
+        future
+    );
+    reader.call(&["show", issued, &input, "--purpose", "train"])?;
+    reader.run(
+        &["show", issued, &checker, "--purpose", "train"],
+        Value::Null,
+        false,
+    )?;
+    let replay = reader.call(&[
+        "replay",
+        report["id"].as_str().unwrap(),
+        "--head",
+        issued,
+        "--require-match",
+    ])?;
+    assert_eq!(replay["replayed"], report["receipt"]);
+
+    let choose = ["science", "admit", "reviewer", "-"];
+    known["policy"] = reader.run(&choose, json!([object, pair, transitive, checker]), true)?;
+    unknown["policy"] = reader.run(&choose, json!([object, pair, opaque]), true)?;
+    let complete = reader.run(&choose, defs, true)?;
+    let local = reader.call(&["snapshot", "review", "--parent", issued])?;
+    let assess = ["assess", local.as_str().unwrap(), "-"];
+    for (q, code, id) in [
+        (known.clone(), "unadmitted_definition", axiom.as_str()),
+        (unknown, "invalid_science_definition", opaque.as_str()),
+    ] {
+        let result = reader.run(&assess, q, true)?;
+        assert_eq!(result["receipt"]["result"], "unresolved");
+        assert!(
+            result["receipt"]["open_tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|task| task["key"]["code"] == code && task["key"]["inputs"] == json!([id]))
+        );
+    }
+    known["policy"] = complete;
+    let checked = reader.run(&assess, known, true)?;
+    assert_eq!(checked["receipt"]["result"], "supported");
+    assert_eq!(
+        checked["receipt"]["branches"],
+        report["receipt"]["branches"]
+    );
+    let calculation = &checked["receipt"]["branches"][0]["calculation"];
+    assert_eq!(calculation["assumptions"], json!([axiom]));
+    assert_eq!(calculation["value"]["schema"], pair);
+    assert_eq!(calculation["value"]["constructor"], relation);
+    assert_eq!(calculation["value"]["args"][1]["constructor"], "C");
+    Ok(())
+}

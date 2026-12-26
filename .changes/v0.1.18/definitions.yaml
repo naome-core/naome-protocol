@@ -1,4 +1,4 @@
 kind: change
-body: Use put to record dimensions, quantities, units, vocabularies, structures and sequences. The science admit command records a local research policy for the selected definition IDs. Identical names and symbols can have different meanings.
+body: Use put to record dimensions, quantities, units, vocabularies, structures, sequences and recursive data types. The science admit command records a research policy for the selected definition IDs. Identical names and symbols can have different meanings.
 custom:
   area: Scientific definitions

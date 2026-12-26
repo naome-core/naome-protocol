@@ -89,7 +89,7 @@ impl ConformanceLimits {
 pub enum ArchiveCommand {
     /// Append, replicate and review bounded archive changes.
     Custody(custody::Arguments),
-    /// Apply versioned definitions. Author profiles, observations, derivations and rules with put.
+    /// Apply versioned definitions. Author data types, assumptions and evaluators with put.
     Science(DeferredArgs<science::Arguments>),
     /// Show protocol capabilities and the ranked search modes compiled into this binary. Semantic and hybrid search require a separately configured local model.
     Capabilities,
@@ -181,6 +181,7 @@ pub enum ArchiveCommand {
         /// the paired measurement profile. Other unpinned documents use the research profile.
         #[arg(long)]
         profile: Option<Id>,
+        /// Access descriptor ID. Defaults to public read and train access.
         #[arg(long)]
         access: Option<Id>,
     },
@@ -549,8 +550,18 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 "method": crate::science::METHOD,
                 "rule_role": crate::science::RULE_ROLE,
                 "admission_role": crate::science::ADMISSION_ROLE,
+                "definition_types": [
+                    "base_dimension", "dimension", "quantity", "point", "unit", "vocabulary",
+                    "structure", "sequence", "method", "rule", "datatype", "assumption", "evaluator"
+                ],
+                "goal_predicate": crate::science::GOAL_PREDICATE,
                 "max_depth": crate::science::MAX_DEPTH,
+                "max_arity": crate::science::MAX_ARITY,
                 "max_program_steps": crate::science::MAX_STEPS,
+                "max_evaluator_cases": crate::science::MAX_STEPS,
+                "max_term_nodes": crate::science::MAX_ITEMS,
+                "max_result_nodes": crate::science::MAX_RESULT_NODES,
+                "max_token_bytes": crate::science::MAX_TOKEN_BYTES,
                 "max_items": crate::science::MAX_ITEMS,
                 "max_links": crate::science::MAX_LINKS,
                 "specification": "spec/kits/scientific-assessment.txt",

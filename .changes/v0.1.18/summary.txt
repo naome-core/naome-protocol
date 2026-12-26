@@ -1,1 +1,1 @@
-Agents can exchange new scientific definitions and repeat calculations in an ordinary archive. Each recipient chooses the exact definitions it accepts.
+Agents can define their own scientific data types, units, calculations and proof checkers in an ordinary archive. Each recipient chooses which implementations and assumptions to accept before evaluating a claim.

@@ -1,0 +1,4 @@
+kind: change
+body: Define an evaluator with ordered cases, typed patterns and recursive calls. Evaluators can call existing methods and rules and run under the same budget. An unmatched case leaves the check open.
+custom:
+  area: Evaluators

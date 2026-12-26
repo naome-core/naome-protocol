@@ -9,7 +9,7 @@ pub struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Record a research policy admitting exactly the listed definition IDs.
+    /// Admit exactly the listed definitions, evaluators and assumptions by ID.
     /// No notice keys are included. Use put for a policy with authorities.
     Admit {
         receiver: String,
@@ -19,7 +19,7 @@ enum Command {
         #[arg(long)]
         access: Option<Id>,
     },
-    /// Recompute a reported value without issuing a scientific verdict.
+    /// Recompute a reported value or an evaluator's conclusion without issuing a verdict.
     /// Use assess with a defined-rule argument to check notices and a claim.
     Compute {
         head: Id,

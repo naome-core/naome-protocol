@@ -1,0 +1,4 @@
+kind: change
+body: A derivable claim binds a formal goal to a checker. The checker must return that exact conclusion. The receipt identifies the assumptions used, and a different conclusion leaves the claim open.
+custom:
+  area: Proofs

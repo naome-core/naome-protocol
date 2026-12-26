@@ -1,10 +1,11 @@
-//! A program is a finite list of typed, backwards-only references. No host
-//! effects, implicit conversions between quantity kinds or ambient lookups.
+//! Both straight-line programs and recursive evaluators use the same typed
+//! call boundary. Neither can look up an ambient name or invoke host code.
 use super::{
-    Engine, Fraction, Id, MAX_STEPS,
+    Engine, Fraction, Id, MAX_ARITY, MAX_STEPS,
     Problem::*,
     Value,
     definition::{Bindings, Named, Type, label},
+    evaluator::Cases,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -92,10 +93,60 @@ enum Op {
 use Op::*;
 
 pub(super) struct Program {
-    parameters: Vec<(String, Id)>,
-    steps: Vec<(Op, Option<Id>)>,
-    requires: Vec<usize>,
-    output: Option<Id>,
+    pub signature: Signature,
+    code: Code,
+}
+
+enum Code {
+    Steps {
+        steps: Vec<(Op, Option<Id>)>,
+        requires: Vec<usize>,
+    },
+    Cases(Cases),
+}
+
+pub(super) struct Signature {
+    pub parameters: Vec<(String, Id)>,
+    pub output: Option<Id>,
+}
+
+impl Signature {
+    pub fn bind(
+        names: Vec<String>,
+        links: &mut Bindings<'_>,
+        method: bool,
+        engine: &mut Engine<'_>,
+        depth: usize,
+    ) -> Result<Self> {
+        ensure!((1..=MAX_ARITY).contains(&names.len()), Invalid);
+        let mut parameters = Vec::new();
+        for name in names {
+            ensure!(label(&name), Invalid);
+            let kind = links.named("parameter", &name)?;
+            engine.definition(kind, depth)?.data_type()?;
+            parameters.push((name, kind));
+        }
+        let output = if method {
+            let kind = links.one("result-type")?;
+            engine.definition(kind, depth)?.data_type()?;
+            Some(kind)
+        } else {
+            None
+        };
+        Ok(Self { parameters, output })
+    }
+
+    pub fn argument_types(&self, expected: Option<Id>) -> Result<Vec<Id>> {
+        ensure!(self.output == expected, Incompatible);
+        Ok(self.parameters.iter().map(|(_, kind)| *kind).collect())
+    }
+
+    pub fn with_cases(self, cases: Cases) -> Program {
+        Program {
+            signature: self,
+            code: Code::Cases(cases),
+        }
+    }
 }
 
 impl Body {
@@ -165,26 +216,11 @@ impl Body {
         depth: usize,
     ) -> Result<Program> {
         ensure!(
-            (1..=32).contains(&self.parameters.len())
-                && (1..=MAX_STEPS).contains(&self.steps.len())
-                && self.requires.len() <= MAX_STEPS,
+            (1..=MAX_STEPS).contains(&self.steps.len()) && self.requires.len() <= MAX_STEPS,
             Invalid
         );
         self.check_flow()?;
-        let mut parameters = Vec::new();
-        for name in self.parameters {
-            ensure!(label(&name), Invalid);
-            let kind = links.named("parameter", &name)?;
-            engine.definition(kind, depth)?.data_type()?;
-            parameters.push((name, kind));
-        }
-        let output = if method {
-            let kind = links.one("result-type")?;
-            engine.definition(kind, depth)?.data_type()?;
-            Some(kind)
-        } else {
-            None
-        };
+        let signature = Signature::bind(self.parameters, links, method, engine, depth)?;
         let mut steps = Vec::new();
         for (i, step) in self.steps.into_iter().enumerate() {
             let role = match &step {
@@ -192,7 +228,7 @@ impl Body {
                 Symbol { .. } => Some("vocabulary"),
                 Multiply { .. } | Divide { .. } => Some("result-kind"),
                 Call { args } | Fold { args, .. } => {
-                    ensure!(args.len() <= 32, Invalid);
+                    ensure!(args.len() <= MAX_ARITY, Invalid);
                     Some("function")
                 }
                 _ => None,
@@ -207,10 +243,11 @@ impl Body {
             steps.push((step, reference));
         }
         Ok(Program {
-            parameters,
-            steps,
-            requires: self.requires,
-            output,
+            signature,
+            code: Code::Steps {
+                steps,
+                requires: self.requires,
+            },
         })
     }
 }
@@ -227,7 +264,7 @@ impl Engine<'_> {
             bail!(Incompatible)
         };
         let mut args = Vec::new();
-        for (name, _) in &program.parameters {
+        for (name, _) in &program.signature.parameters {
             let id = inputs.remove(name.as_str()).context(Invalid)?;
             args.push(self.data(id, depth + 1)?);
         }
@@ -235,7 +272,7 @@ impl Engine<'_> {
         self.run(program, &args, depth)
     }
 
-    fn call(&mut self, id: Id, inputs: &[Value], depth: usize) -> Result<Value> {
+    pub(super) fn call(&mut self, id: Id, inputs: &[Value], depth: usize) -> Result<Value> {
         let t = self.definition(id, depth)?;
         let Type::Program(program) = &*t else {
             bail!(Incompatible)
@@ -244,31 +281,36 @@ impl Engine<'_> {
     }
 
     fn run(&mut self, p: &Program, args: &[Value], depth: usize) -> Result<Value> {
+        let parameters = &p.signature.parameters;
         ensure!(
-            args.len() == p.parameters.len()
+            args.len() == parameters.len()
                 && args
                     .iter()
-                    .zip(&p.parameters)
+                    .zip(parameters)
                     .all(|(v, (_, kind))| v.kind() == Some(*kind)),
             Incompatible
         );
-        let inputs = p
-            .parameters
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .zip(args)
-            .collect::<BTreeMap<_, _>>();
-        let mut registers = Vec::with_capacity(p.steps.len());
-        for (op, reference) in &p.steps {
-            self.charge(depth)?;
-            let value = self.execute(op, *reference, &inputs, &registers, depth)?;
-            registers.push(value);
-        }
-        for &i in &p.requires {
-            ensure!(registers[i].truth()?, Prerequisite);
-        }
-        let result = registers.pop().context(Invalid)?;
-        ensure!(result.kind() == p.output, Incompatible);
+        let result = match &p.code {
+            Code::Cases(cases) => cases.evaluate(self, args, depth)?,
+            Code::Steps { steps, requires } => {
+                let inputs = parameters
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .zip(args)
+                    .collect::<BTreeMap<_, _>>();
+                let mut registers = Vec::with_capacity(steps.len());
+                for (op, reference) in steps {
+                    self.charge(depth)?;
+                    let value = self.execute(op, *reference, &inputs, &registers, depth)?;
+                    registers.push(value);
+                }
+                for &i in requires {
+                    ensure!(registers[i].truth()?, Prerequisite);
+                }
+                registers.pop().context(Invalid)?
+            }
+        };
+        ensure!(result.kind() == p.signature.output, Incompatible);
         Ok(result)
     }
 
@@ -311,11 +353,10 @@ impl Engine<'_> {
             }
             Equal { left, right } => {
                 let (l, r) = (get(*left)?, get(*right)?);
-                ensure!(
-                    l.kind() == r.kind() && !matches!(l, Value::Group { .. }),
-                    Incompatible
-                );
-                Value::Truth { value: l == r }
+                ensure!(!matches!(l, Value::Group { .. }), Incompatible);
+                Value::Truth {
+                    value: self.same(l, r)?,
+                }
             }
             Greater { left, right } => {
                 let (a, x) = get(*left)?.number()?;

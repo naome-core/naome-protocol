@@ -172,23 +172,20 @@ fn same_symbol_and_new_quantity_checked_by_both_recipients() -> Result<()> {
 }
 
 #[cfg(feature = "cli")]
-#[test]
-fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Result<()> {
-    use naome_protocol::fixture::{fixture_key, sign};
-    let mut study = Study::new()?;
-    let quantity = study.quantity()?;
-    let base = study.unit(quantity, [1, 1])?;
-    let old = study.unit(quantity, [2, 1])?;
-    let rule = study.above(quantity, base, 3)?;
-    let policy = |s: &Study, omit: Option<Id>| -> Result<Id> {
-        let key = hex::encode(fixture_key(10).verifying_key().to_bytes());
-        let links = s
+impl Study {
+    fn notice_policy(&self, omit: Option<Id>) -> Result<Id> {
+        let key = hex::encode(
+            naome_protocol::fixture::fixture_key(10)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let links = self
             .definitions
             .iter()
             .filter(|&&id| Some(id) != omit)
             .map(|&id| link("admit-definition", id))
             .collect();
-        s.db.document(
+        self.db.document(
             &Document::new(
                 Kind::Policy,
                 "reader",
@@ -198,8 +195,19 @@ fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Resu
             )?,
             Id::blob(READ_ONLY),
         )
-    };
-    let original = policy(&study, None)?;
+    }
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Result<()> {
+    use naome_protocol::fixture::sign;
+    let mut study = Study::new()?;
+    let quantity = study.quantity()?;
+    let base = study.unit(quantity, [1, 1])?;
+    let old = study.unit(quantity, [2, 1])?;
+    let rule = study.above(quantity, base, 3)?;
+    let original = study.notice_policy(None)?;
     let q = study.query(rule, study.number(old, 2)?, original)?;
     let first = study.db.snapshot_id("before", Default::default())?;
     let (receipt, report) = study.db.assess_and_deposit(first, &q)?;
@@ -215,7 +223,7 @@ fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Resu
         vec![link("target", old), link("replacement", new)],
     )?;
     sign(&study.db, notice, SCOPE, "notice", 10)?;
-    let current = study.query(rule, replacement, policy(&study, Some(old))?)?;
+    let current = study.query(rule, replacement, study.notice_policy(Some(old))?)?;
     let unauthorized = study.query(rule, replacement, original)?;
     // The superseded unit is also cited as a current source on a second path.
     let reused = study.put(
@@ -223,7 +231,7 @@ fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Resu
         json!({"value":[2,1]}),
         vec![link("unit", new), link("source-input", old)],
     )?;
-    let active = study.query(rule, reused, policy(&study, None)?)?;
+    let active = study.query(rule, reused, study.notice_policy(None)?)?;
     let next = study.db.snapshot_id("after", [first].into())?;
     let prior = study.db.reassess(next, receipt, &[], None)?;
     assert_eq!(prior.receipt.result, Some(Standing::Unresolved));
@@ -859,3 +867,6 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
     assert_eq!(assess("science-rule")?, Some(Standing::Unresolved));
     Ok(())
 }
+
+#[path = "science/foundations.rs"]
+mod foundations;

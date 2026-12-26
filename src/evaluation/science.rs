@@ -26,14 +26,13 @@ impl super::EvaluationContext<'_, '_> {
         proof: &mut ArgumentEvidence,
         out: &mut Receipt,
     ) -> Result<Standing> {
-        let calculation = science::evaluate(
+        let (calculation, value) = science::evaluate(
             &self.inventory.documents,
             &self.policy,
             claim,
             argument,
             self.argument_budget,
         )?;
-        let value = calculation.value.truth()?;
         let target = argument.one("claim")?;
         for &(record, source) in &calculation.sources {
             ensure!(

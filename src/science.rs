@@ -5,8 +5,10 @@
 //! Use `Archive::document` or `nao put` for authoring. See the scientific
 //! assessment specification for the record and instruction vocabulary.
 mod definition;
+mod evaluator;
 mod number;
 mod program;
+mod term;
 
 use crate::{
     profile::{Document, Kind, RESEARCH_POLICY},
@@ -21,15 +23,21 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
+    sync::Arc,
 };
 
 pub const SCOPE: &str = "science-definition/1";
 pub const METHOD: &str = "defined-rule";
 pub const RULE_ROLE: &str = "science-rule";
 pub const ADMISSION_ROLE: &str = "admit-definition";
+pub const GOAL_PREDICATE: &str = "derivable";
 pub const MAX_DEPTH: usize = 16;
 pub const MAX_STEPS: usize = 256;
 pub const MAX_ITEMS: usize = 1024;
+pub const MAX_ARITY: usize = 32;
+pub const MAX_TOKEN_BYTES: usize = 256;
+/// Bound the fully expanded terms in a calculation, including its derivations.
+pub const MAX_RESULT_NODES: usize = 8192;
 /// A full structure definition can also link its source, author and predecessor.
 pub const MAX_LINKS: usize = MAX_ITEMS + 3;
 
@@ -63,6 +71,9 @@ pub enum Problem {
     Incompatible,
     Arithmetic,
     Prerequisite,
+    NoCase(Id),
+    SourceMismatch(Id),
+    ConclusionMismatch,
     Budget,
     Depth,
     Limit,
@@ -78,6 +89,9 @@ impl Problem {
             Incompatible => "incompatible_science_types",
             Arithmetic => "undefined_arithmetic",
             Prerequisite => "unmet_prerequisite",
+            NoCase(_) => "no_matching_case",
+            SourceMismatch(_) => "source_bytes_mismatch",
+            ConclusionMismatch => "conclusion_mismatch",
             Budget => "science_budget_exhausted",
             Depth => "science_depth_limit",
             Limit => "science_limit",
@@ -85,7 +99,11 @@ impl Problem {
     }
     pub fn input(self) -> Option<Id> {
         match self {
-            InvalidDefinition(id) | Unavailable(id) | Unadmitted(id) => Some(id),
+            InvalidDefinition(id)
+            | Unavailable(id)
+            | Unadmitted(id)
+            | NoCase(id)
+            | SourceMismatch(id) => Some(id),
             _ => None,
         }
     }
@@ -98,7 +116,8 @@ impl std::fmt::Display for Problem {
 impl std::error::Error for Problem {}
 
 /// Numbers are in the quantity's reference scale unless a unit was requested.
-/// Compound values retain their record identity to avoid duplicating subgraphs.
+/// Groups retain their record identity. Terms have structural equality and
+/// share immutable subtrees during evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Value {
@@ -116,6 +135,11 @@ pub enum Value {
         schema: Id,
         record: Id,
     },
+    Term {
+        schema: Id,
+        constructor: String,
+        args: Arc<[Value]>,
+    },
     Truth {
         value: bool,
     },
@@ -125,7 +149,7 @@ impl Value {
         match self {
             Self::Number { quantity, .. } => Some(*quantity),
             Self::Symbol { vocabulary, .. } => Some(*vocabulary),
-            Self::Group { schema, .. } => Some(*schema),
+            Self::Group { schema, .. } | Self::Term { schema, .. } => Some(*schema),
             Self::Truth { .. } => None,
         }
     }
@@ -140,7 +164,7 @@ impl Value {
         };
         Ok((*quantity, *value))
     }
-    pub(crate) fn truth(&self) -> Result<bool> {
+    fn truth(&self) -> Result<bool> {
         let Self::Truth { value } = self else {
             bail!(Incompatible)
         };
@@ -153,9 +177,15 @@ impl Value {
 pub struct Calculation {
     pub value: Value,
     pub definitions: BTreeSet<Id>,
+    /// Admitted premises read while evaluating guards and selected results.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub assumptions: BTreeSet<Id>,
     pub derivations: BTreeMap<Id, Value>,
     /// Each pair identifies the citing occurrence and its original source.
     pub sources: BTreeSet<(Id, Id)>,
+    /// Occurrences whose token expansion matched the complete cited blob.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub matched_source_bytes: BTreeSet<Id>,
     pub operations: usize,
 }
 
@@ -169,8 +199,10 @@ struct Engine<'a> {
     scope: &'a str,
     admitted: BTreeSet<Id>,
     types: BTreeMap<Id, Rc<Type>>,
+    assumptions: BTreeSet<Id>,
     values: BTreeMap<Id, Value>,
     sources: BTreeSet<(Id, Id)>,
+    matched_source_bytes: BTreeSet<Id>,
     budget: usize,
     operations: usize,
 }
@@ -201,8 +233,10 @@ impl<'a> Engine<'a> {
             scope: &target.scope,
             admitted,
             types: BTreeMap::new(),
+            assumptions: BTreeSet::new(),
             values: BTreeMap::new(),
             sources: BTreeSet::new(),
+            matched_source_bytes: BTreeSet::new(),
             budget,
             operations: 0,
         })
@@ -210,8 +244,12 @@ impl<'a> Engine<'a> {
 
     fn charge(&mut self, depth: usize) -> Result<()> {
         ensure!(depth <= MAX_DEPTH, Depth);
-        ensure!(self.operations < self.budget, Budget);
-        self.operations += 1;
+        self.spend(1)
+    }
+
+    fn spend(&mut self, units: usize) -> Result<()> {
+        ensure!(units <= self.budget - self.operations, Budget);
+        self.operations += units;
         Ok(())
     }
 
@@ -219,18 +257,27 @@ impl<'a> Engine<'a> {
         self.docs.get(&id).context(Unavailable(id))
     }
 
-    fn finish(self, value: Value) -> Calculation {
-        Calculation {
+    fn finish(self, value: Value) -> Result<Calculation> {
+        let derivations: BTreeMap<_, _> = self
+            .values
+            .into_iter()
+            .filter(|(id, _)| self.docs[id].kind == Kind::Derivation)
+            .collect();
+        let mut remaining = MAX_RESULT_NODES;
+        for result in derivations.values().chain([&value]) {
+            if matches!(result, Value::Term { .. }) {
+                result.count_nodes(0, &mut remaining)?;
+            }
+        }
+        Ok(Calculation {
             value,
             definitions: self.types.into_keys().collect(),
-            derivations: self
-                .values
-                .into_iter()
-                .filter(|(id, _)| self.docs[id].kind == Kind::Derivation)
-                .collect(),
+            assumptions: self.assumptions,
+            derivations,
             sources: self.sources,
+            matched_source_bytes: self.matched_source_bytes,
             operations: self.operations,
-        }
+        })
     }
 
     fn data(&mut self, id: Id, depth: usize) -> Result<Value> {
@@ -261,6 +308,16 @@ impl<'a> Engine<'a> {
             Kind::Occurrence => {
                 let schema = links.one("type")?;
                 match &*self.definition(schema, depth + 1)? {
+                    Type::Datatype(datatype) => {
+                        let source = self.cite(id, doc, &mut links)?;
+                        let term = doc.fields.get("value").context(Invalid)?;
+                        let value =
+                            self.observed_term(schema, term, links.take("input"), depth + 1)?;
+                        if datatype.encoded() {
+                            self.match_source(id, source, &value)?;
+                        }
+                        value
+                    }
                     Type::Vocabulary(terms) => {
                         self.cite(id, doc, &mut links)?;
                         let term: String = doc.field("value").context(Invalid)?;
@@ -304,16 +361,16 @@ impl<'a> Engine<'a> {
         Ok(value)
     }
 
-    fn cite(&mut self, id: Id, doc: &Document, links: &mut Bindings<'_>) -> Result<()> {
+    fn cite(&mut self, id: Id, doc: &Document, links: &mut Bindings<'_>) -> Result<Id> {
         ensure!(doc.fields.len() == 1, Invalid);
         let source = links.source()?;
         self.sources.insert((id, source));
-        Ok(())
+        Ok(source)
     }
 }
 
 impl Archive {
-    /// Record the receiver's explicit choice of definitions, with no implied
+    /// Record the receiver's explicit choice of definitions and assumptions, with no implied
     /// permissions, transitive admission or assertion of validity. For notice
     /// keys and other conditions use the ordinary research policy document.
     pub fn science_policy(&self, receiver: &str, definitions: &[Id], access: Id) -> Result<Id> {
@@ -388,7 +445,7 @@ impl Archive {
             } else {
                 value
             };
-            Ok(engine.finish(result))
+            engine.finish(result)
         })
     }
 }
@@ -400,19 +457,30 @@ pub(crate) fn evaluate(
     claim: &Document,
     argument: &Document,
     budget: usize,
-) -> Result<Calculation> {
+) -> Result<(Calculation, bool)> {
     let mut engine = Engine::new(docs, policy, claim, budget)?;
     let rule = claim.one(RULE_ROLE).context(Invalid)?;
+    let predicate = claim
+        .fields
+        .get("predicate")
+        .and_then(|v| v.as_str())
+        .context(Invalid)?;
+    let goal = claim.fields.get("goal");
+    if predicate == GOAL_PREDICATE {
+        ensure!(
+            claim.fields.len() == 2 && goal.is_some_and(|v| v.is_array()),
+            Invalid
+        );
+    } else {
+        ensure!(
+            label(predicate) && goal.is_none() && claim.fields.values().all(|v| v.is_string()),
+            Invalid
+        );
+    }
     ensure!(
-        claim
-            .fields
-            .get("predicate")
-            .and_then(|v| v.as_str())
-            .is_some_and(label)
-            && claim.fields.values().all(|v| v.is_string())
-            && argument.fields.iter().all(|(name, value)| {
-                matches!(name.as_str(), "method" | "origin") && value.as_str().is_some_and(label)
-            }),
+        argument.fields.iter().all(|(name, value)| {
+            matches!(name.as_str(), "method" | "origin") && value.as_str().is_some_and(label)
+        }),
         Invalid
     );
     let mut bindings = Bindings::new(argument)?;
@@ -421,5 +489,15 @@ pub(crate) fn evaluate(
     let inputs = bindings.take("input");
     bindings.finish()?;
     let result = engine.apply(rule, inputs, 0)?;
-    Ok(engine.finish(result))
+    let verdict = if let Some(goal) = goal {
+        let Value::Term { schema, .. } = &result else {
+            bail!(Incompatible)
+        };
+        let expected = engine.literal(*schema, goal)?;
+        ensure!(engine.same(&result, &expected)?, ConclusionMismatch);
+        true
+    } else {
+        result.truth()?
+    };
+    Ok((engine.finish(result)?, verdict))
 }
