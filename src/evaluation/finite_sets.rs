@@ -42,12 +42,12 @@ impl Proposition {
 
     fn from_claim(claim: &Document) -> Result<Self> {
         let domain = claim.field("domain")?;
-        match claim.field::<String>("predicate")?.as_str() {
-            "least-element" => Ok(Self::LeastElement {
+        match claim.builtin_predicate() {
+            Some("least-element") => Ok(Self::LeastElement {
                 domain,
                 witness: claim.field("witness")?,
             }),
-            "covers-domain" => Ok(Self::CoversDomain {
+            Some("covers-domain") => Ok(Self::CoversDomain {
                 domain,
                 restricted_domain: claim.field("restricted_domain")?,
             }),
@@ -124,7 +124,7 @@ impl Proposition {
 pub(super) fn display_claim(document: &Document) -> Option<String> {
     if document.kind != Kind::Claim
         || !matches!(
-            document.fields.get("predicate")?.as_str()?,
+            document.builtin_predicate()?,
             "least-element" | "covers-domain"
         )
     {

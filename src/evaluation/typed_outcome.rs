@@ -86,7 +86,7 @@ fn target_statement(target: &TrainingTarget) -> String {
 
 pub(super) fn display(document: &Document) -> Option<String> {
     match document.kind {
-        Kind::Claim if document.fields.get("predicate")?.as_str()? == "training-target" => {
+        Kind::Claim if document.builtin_predicate()? == "training-target" => {
             Some(OutcomeClaim::from_claim(document).map_or_else(
                 |_| "Unrecognized typed outcome proposition".into(),
                 |claim| claim.statement(),

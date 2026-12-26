@@ -194,7 +194,7 @@ impl<'a> LabelSelector<'a> {
 
 fn label_value(
     receipt: &crate::evaluation::Receipt,
-    predicate: &str,
+    document: &Document,
     selector: LabelSelector<'_>,
 ) -> Result<Value> {
     if !receipt.horizon_complete {
@@ -219,7 +219,9 @@ fn label_value(
                 aggregate
             }
         };
-        if predicate == "training-target" && standing == crate::evaluation::Standing::Supported {
+        if document.builtin_predicate() == Some("training-target")
+            && standing == crate::evaluation::Standing::Supported
+        {
             let targets = receipt
                 .training_targets(condition)?
                 .filter(|values| !values.is_empty())
@@ -588,7 +590,7 @@ impl TrainingReview<'_> {
         );
         let replay = rebuilt.receipt;
         ensure!(
-            &label_value(&replay, &predicate, selector)? == value,
+            &label_value(&replay, &receipt, selector)? == value,
             TrainingRejection::new(
                 RejectionCode::ReplayMismatch,
                 "label disagrees with the assessed predicate"
@@ -668,7 +670,7 @@ impl TrainingReview<'_> {
             ensure!(
                 current.horizon_complete
                     && current.frontier.is_empty()
-                    && label_value(&current, &predicate, selector)? == *value
+                    && label_value(&current, &receipt, selector)? == *value
                     && current.applicable_notices == replay.applicable_notices,
                 TrainingRejection::new(
                     RejectionCode::ReassessmentRequired,
@@ -804,7 +806,7 @@ impl Archive {
         let mut budget = crate::store::InventoryReadBudget::with_bytes(verified.bytes_left);
         let origins = origin::attestations(self, s, &d, origin, &mut budget, query.budget)?;
         let predicate: String = d.field("predicate")?;
-        let value = label_value(&verified.receipt, &predicate, selector)?;
+        let value = label_value(&verified.receipt, &d, selector)?;
         let predicate = selector.predicate(&predicate);
         let sources = reading_sources(&value)?;
         let mut fields = json!({"value":value,"origin":origin,"predicate":predicate});

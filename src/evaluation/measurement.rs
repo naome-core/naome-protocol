@@ -666,7 +666,7 @@ pub(super) enum Predicate {
 }
 impl Predicate {
     pub(super) fn display_claim(claim: &Document) -> Option<String> {
-        let predicate = claim.fields.get("predicate")?.as_str()?;
+        let predicate = claim.builtin_predicate()?;
         if claim.kind != Kind::Claim
             || !matches!(
                 predicate,

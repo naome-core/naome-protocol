@@ -1,11 +1,92 @@
 use crate::{
     evaluation::{ArgumentEvidence, Method, Receipt, Standing, Status},
     profile::{Document, Kind},
+    science::{self, Problem},
     wire::Id,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+
+impl Document {
+    /// Predicate names only select a built-in interpretation without a rule binding.
+    pub(crate) fn builtin_predicate(&self) -> Option<&str> {
+        if self.has_science_rule() {
+            return None;
+        }
+        self.fields.get("predicate")?.as_str()
+    }
+}
+
+impl super::EvaluationContext<'_, '_> {
+    pub(super) fn defined_rule(
+        &self,
+        claim: &Document,
+        argument: &Document,
+        proof: &mut ArgumentEvidence,
+        out: &mut Receipt,
+    ) -> Result<Standing> {
+        let calculation = science::evaluate(
+            &self.inventory.documents,
+            &self.policy,
+            claim,
+            argument,
+            self.argument_budget,
+        )?;
+        let value = calculation.value.truth()?;
+        let target = argument.one("claim")?;
+        for &(record, source) in &calculation.sources {
+            ensure!(
+                source != target && source != self.policy_id,
+                Problem::Invalid
+            );
+            proof.cite(record, source);
+        }
+        out.check(
+            science::METHOD,
+            Status::Pass,
+            "evaluated the admitted rule on reported inputs",
+            &[proof.argument, argument.one(science::RULE_ROLE)?],
+        );
+        out.branches.push(super::ReceiptBranch::Diagnostic(
+            json!({"calculation":calculation}),
+        ));
+        Ok(if value {
+            Standing::Supported
+        } else {
+            Standing::Refuted
+        })
+    }
+}
+
+impl Receipt {
+    pub(super) fn warrant_error(
+        &mut self,
+        argument: Id,
+        error: &anyhow::Error,
+        reasons: &mut super::AssessmentCoverage,
+    ) {
+        let Some(problem) = error.downcast_ref::<Problem>() else {
+            return self.unknown("argument warrant", &error.to_string(), &[argument]);
+        };
+        match problem {
+            Problem::Budget => {
+                reasons.step_budget.insert(argument);
+            }
+            Problem::Depth => {
+                reasons.depth_limit.insert(argument);
+            }
+            _ => {}
+        }
+        self.open_named(problem.code(), problem.input().as_slice(), problem.code());
+        self.check(
+            "argument warrant",
+            Status::Unknown,
+            problem.code(),
+            &[argument],
+        );
+    }
+}
 
 /// The predicate compares the signed endpoint difference to a strict threshold.
 pub(super) struct RawChange {
@@ -22,9 +103,7 @@ impl RawChange {
     }
 
     pub(super) fn display_claim(document: &Document) -> Option<String> {
-        if document.kind != Kind::Claim
-            || document.fields.get("predicate")?.as_str()? != "raw-change-above"
-        {
+        if document.kind != Kind::Claim || document.builtin_predicate()? != "raw-change-above" {
             return None;
         }
         Some(Self::from_claim(document).map_or_else(
@@ -176,7 +255,7 @@ fn source_independence<'a>(
 }
 
 pub(super) fn display_sample_count(claim: &Document) -> Option<String> {
-    if claim.kind != Kind::Claim || claim.fields.get("predicate")?.as_str()? != "sample-reports" {
+    if claim.kind != Kind::Claim || claim.builtin_predicate()? != "sample-reports" {
         return None;
     }
     Some(claim.field::<u64>("count").map_or_else(

@@ -651,6 +651,7 @@ impl<'db> EvaluationContext<'_, 'db> {
         let method = a.require_argument_method()?;
         let finite_set = self.check_claim_bindings(method, c, a)?;
         match method {
+            Method::DefinedRule => Ok(vec![self.defined_rule(c, a, proof, out)?]),
             Method::SimultaneousBounds => {
                 let result =
                     self.measurement(c, a, out, withdrawals, &mut assessment.coverage_reasons)?;
@@ -943,10 +944,10 @@ pub fn assess_with_coverage(
 /// A budget stop at unscanned_records_from identifies the entire remaining suffix.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AssessmentCoverage {
-    /// Unscanned records, unfinished dependencies or arguments over the review step limit.
+    /// Unscanned records, unfinished dependencies or arguments over their step limit.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub step_budget: BTreeSet<Id>,
-    /// Evidence dependencies beyond the fixed traversal depth.
+    /// Evidence dependencies or programs beyond their nesting limit.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub depth_limit: BTreeSet<Id>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -1039,8 +1040,8 @@ fn assess_in(
     let score = target
         .as_ref()
         .ok()
-        .and_then(|c| c.field::<String>("predicate").ok())
-        .is_some_and(|x| check_only(&x));
+        .and_then(Document::builtin_predicate)
+        .is_some_and(check_only);
     assessment.receipt.result = if score {
         None
     } else {
@@ -1108,11 +1109,16 @@ fn assess_in(
         for &arg in q.arguments.iter() {
             let out = &mut assessment.receipt;
             let earlier_tasks = std::mem::take(&mut out.open_tasks);
-            let walk = horizon.evidence_walk(&[arg], None, q.budget);
-            let evidence = &walk.closure;
-            // Preserve the archival provenance used to replay historical receipts.
-            out.dependencies.extend(&evidence.visited);
+            let mut walk = horizon.evidence_walk(&[arg], None, q.budget);
             let argument = view.doc(arg, Kind::Argument);
+            if argument
+                .as_ref()
+                .is_ok_and(|a| a.argument_method() == Some(Method::DefinedRule))
+            {
+                view.retain_rule_premises(arg, &mut walk.closure)?;
+            }
+            let evidence = &walk.closure;
+            out.dependencies.extend(&evidence.visited);
             let mut proof =
                 ArgumentEvidence::new(arg, argument.as_ref().ok().copied(), source_required, out);
             if !score {
@@ -1224,7 +1230,7 @@ fn assess_in(
                     }
                 }
                 Ok(_) => {}
-                Err(e) => out.unknown("argument warrant", &e.to_string(), &[arg]),
+                Err(error) => out.warrant_error(arg, &error, &mut assessment.coverage_reasons),
             }
             out.finish_argument_tasks(arg, earlier_tasks);
             proof.finish(out);
@@ -1407,6 +1413,9 @@ pub(crate) fn receipt_document(
             .map(|x| link("required-notice", *x)),
     );
     let claim = horizon.read(q.target).ok();
+    if let Some(c) = claim.as_ref().filter(|c| c.kind == Kind::Claim) {
+        edges.extend(c.science_rules().cloned());
+    }
     let subject = claim.as_ref().map_or("opaque target", |c| &c.subject);
     let scope = claim
         .as_ref()

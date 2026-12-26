@@ -11,6 +11,9 @@ pub fn error_report(error: &anyhow::Error) -> Value {
 }
 
 fn fields(error: &anyhow::Error) -> Value {
+    if let Some(problem) = error.downcast_ref::<crate::science::Problem>() {
+        return json!({"code":problem.code(),"input":problem.input()});
+    }
     if let Some(request) = error.downcast_ref::<RecoveryRequest>()
         && let Some(report) = request.fields(error)
     {

@@ -1,7 +1,7 @@
 NAOME Protocol scientific assessment profiles
-Implementation reference for v0.1.17
+Implementation reference for v0.1.18
 
-References are to the bundled white paper, edition 1.17
+References are to the bundled white paper, edition 1.18
 (../research-evidence-protocol.pdf). See Appendices F and G for record
 identity and paged exchange. Use research-profile.txt for record bodies
 and edges and measurement-profile.txt for paired measurement bodies.
@@ -65,13 +65,14 @@ groups. These diagnostics describe the current run, outside the receipt.
   step_budget         Unscanned records or unfinished dependencies at the
                       step limit. For reviewed-alternatives include the
                       Argument ID when alternatives x criteria > budget,
-                      even with a complete inventory.
+                      even with a complete inventory. Also include an
+                      Argument ID when its program exhausts its budget.
   byte_budget         Records skipped for lack of bytes. Smaller records
                       may still fit.
   unavailable_record  Absent, restricted or opaque notice-search candidates.
   unavailable_input   Unreadable query inputs or dependencies, including
                       correction sources.
-  depth_limit         Dependencies beyond the traversal depth limit.
+  depth_limit         Dependencies or programs beyond the nesting limit.
   unresolved_notice   Notices of uncertain applicability, including direct
                       withdrawals and linked calibration notices even when
                       required_notices is empty.
@@ -302,3 +303,163 @@ If supplied, statement must match the corresponding sentence exactly.
 
   Zero is the least element of every finite natural-number set containing zero.
   Every nonempty finite set of natural numbers is a finite natural-number set containing zero.
+
+5. Definitions supplied by investigators
+
+Use ordinary research records, snapshots and access descriptors. A name,
+symbol or version string never identifies a meaning. Use the complete
+record ID. A recipient chooses each admissible definition separately
+through an unqualified admit-definition edge on its research-policy.
+Transfer, references and admission of a parent grant no other admission
+or access. Unknown definitions may travel as research data. Leave a
+dependent judgement open if an operation cannot be interpreted.
+
+5.1 Definitions
+
+Write a Profile with subject naming the definition, scope
+"science-definition/1" and exactly these fields.
+
+  version      Nonblank local version label
+  domain       Exact study scope or "*" for general applicability
+  definition   Object with a type tag and the members specified below
+
+Bind one source-input for the reference material and one responsible
+for the party or attribution statement. An optional previous-version
+identifies a definition with a different version label. Keep the full
+lineage for access and replay. Following that edge alone neither uses
+the predecessor as a premise nor admits it. Any other active path to
+the predecessor still counts for notices. Never replace a reference
+in place.
+
+Labels contain 1 to 256 UTF-8 bytes, no control characters and at least
+one non-whitespace character. Compare text literally. All links below
+have empty qualifiers unless specified. Each (role, qualifier) occurs
+once. A source-input may carry a locator. Indexed links use canonical
+decimal zero-based qualifiers. Require all listed members and bindings
+and reject unexpected ones in the typed calculation.
+
+A fraction [n,d] consists of two signed 64-bit integers in lowest terms,
+d positive. Reduce after every elementary operation. Overflow of the
+reduced value and division by zero leave the calculation open.
+
+  base_dimension   Its own ID supplies an independent axis.
+  dimension        powers is an array of up to 32 nonzero signed 8-bit
+                   exponents. Link factor at each index to a dimension.
+                   Sum the powered vectors in order, cancelling zeros.
+                   Empty powers give a dimensionless quantity. Keep at
+                   most 32 axes with exponents between -64 and 64.
+  quantity         Bind dimension to a dimension definition. Two quantities
+                   with equal dimensions still have distinct meanings.
+  point            Bind difference to a linear quantity on the same axis.
+  unit             Supply a symbol label and positive factor. An optional
+                   offset defaults to [0,1] and must be zero for linear
+                   quantities. Bind quantity to a quantity or point.
+                   Reference value = reading * factor + offset. Invert
+                   only within the identical quantity or point definition.
+  vocabulary       terms is a list of 1 to 1024 distinct labels.
+  structure        One field-type link per named field, qualified by its
+                   label. Require 1 to 1024 fields.
+  sequence         Link item-type to the type of each member.
+  method, rule     See 5.3.
+
+Data types are quantity, point, vocabulary, structure and sequence IDs.
+For example, the following body introduces a new scale on the quantity
+identified by its quantity link, independently of any existing symbol.
+
+  {"type":"unit","symbol":"q","factor":[7,3]}
+
+5.2 Reported values
+
+Require the subject and scope of each input to match the study subject
+and scope. For a scalar Occurrence, use the single field value and one
+source-input. A number is a fraction with a unit link. A symbol is an
+exact term with a type link to its vocabulary. Checking the reported
+value does not establish that the source was read or measured correctly.
+
+A compound Occurrence has empty fields and a type link. For a structure
+bind one field link per declared name, qualified by that name. For a
+sequence bind 1 to 1024 item links in index order by qualifier. Each link
+targets an Occurrence or Derivation of the declared type. A Derivation
+has empty fields, a method link and one input link per parameter,
+qualified by the parameter name. Recompute the method at each horizon.
+
+5.3 Programs
+
+Both method and rule definitions supply parameters (1 to 32 distinct
+labels), steps (1 to 256 instructions) and optionally requires (up to 256
+step indices). Each parameter has a parameter link qualified by its name
+to the expected type. A method has a result-type link. A rule returns
+a Boolean. Each instruction is an object tagged op. Its result has the
+index of the instruction. Read only earlier results. Reference links
+for an instruction carry its index as qualifier.
+
+  input       name selects a parameter.
+  constant    value is a fraction. Bind unit.
+  symbol      term belongs to the linked vocabulary.
+  field       record selects a structure. Read field name.
+  at          sequence selects a sequence. Read the indicated index.
+  add         left and right are the same linear quantity, or a point
+              and its difference in either order.
+  subtract    Subtract like quantities, a difference from its point, or
+              like points to obtain their difference. Use left and right.
+  multiply    Multiply left and right on the reference scale. Bind
+              result-kind to a linear quantity of the product dimension.
+  divide      As above with quotient dimension. No point operands in
+              either product or quotient.
+  equal       Compare like scalars or Booleans at left and right.
+  greater     Strictly compare numbers of identical kind at left and right.
+  and, or     Combine Boolean results at left and right.
+  not         Negate Boolean input.
+  choose      Boolean condition selects yes or no of identical type.
+  call        Bind function to a program. Supply args in parameter order.
+  fold        Bind function to a method. For each member of sequence,
+              call with the accumulator (starting at initial), the member
+              and optional extra args. Preserve the accumulator type.
+
+Evaluate all steps in order, including both arms of a choice. Every
+parameter and every step must contribute to the last result or a required
+test. Every requires entry must evaluate to true. For example, a rule
+with a parameter link named x and a unit link at index 1 can test a bound.
+
+  {"type":"rule","parameters":["x"],"steps":[
+    {"op":"input","name":"x"},{"op":"constant","value":[3,1]},
+    {"op":"greater","left":0,"right":1}]}
+
+5.4 Assessment
+
+An unqualified science-rule link on the Claim selects the rule. Require
+a predicate label. Other fields must be strings. Authored wording has no
+computational meaning. Use method "defined-rule" on the Argument,
+with claim and matching science-rule links and a named input per parameter.
+An optional origin label makes a declaration for the usual data-origin
+attestation. It has no effect on the calculation or access rights.
+If the Claim fixes any inputs, require the same complete set of bindings
+on the Argument. Otherwise arguments may offer different observations.
+To require a particular method, bind its Derivation on the Claim or call
+it inside the rule. A parameter name alone does not impose a procedure.
+The rule supplies the verdict even for a label used by a built-in
+profile. A signature alone cannot replace this computation.
+
+Check all evidence and notices under section 1. True supports and false
+refutes this conditional proposition. A failed prerequisite, incompatible
+type, unknown instruction, unavailable input, missing admission or
+exhausted limit supplies neither result. Inspect the argument's open
+tasks. A successful calculation records the Boolean value, definition
+IDs, intermediate derivation values, source pairs and operation count.
+The rule and argument identify the instructions and inputs for replay.
+
+An invalid_science_definition task identifies the definition with an
+unsupported or malformed body. An unadmitted_definition task identifies
+the exact definition needing local review. Neither blocks an unrelated
+calculation in the same archive.
+
+Limit each calculation to 1024 distinct definitions, 1024 input records,
+1027 links per typed record and nesting depth 16 starting at zero. Charge
+one operation per data or definition request (including cache hits) and
+per executed instruction against the argument budget. Use a fresh cache
+per argument. On science_budget_exhausted, the caller can retry with a
+larger budget. A science_depth_limit or science_limit requires a smaller
+graph, program or record. A computation on its own checks no notices and
+confers no scientific standing. The standalone calculation traverses up
+to 48 dependency levels and reads at most 67108864 bytes. Its traversal
+and execution each use the supplied step budget.

@@ -17,6 +17,7 @@ pub mod learning;
 pub mod payload;
 pub mod profile;
 pub mod projection;
+pub mod science;
 pub mod search;
 pub mod store;
 pub mod training_target;

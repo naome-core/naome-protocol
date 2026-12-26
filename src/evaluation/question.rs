@@ -71,7 +71,7 @@ pub struct QuestionRecord {
     pub subject: String,
     pub scope: String,
     pub text: Option<String>,
-    /// The author's wording when the native sample count is rendered from its operands.
+    /// The author's wording, kept separate from a structured count or rule label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authored_text: Option<String>,
     /// Links to visible records and verified evidence blobs checked within the budget.
@@ -569,13 +569,17 @@ fn question_record(
         Some(report) => (Some(report.receipt), Some(report.scope), report.carried),
         None => (None, None, None),
     };
-    let sample_count = super::science::display_sample_count(&document);
-    let authored_text = sample_count.as_ref().and_then(|_| {
+    let proposition = if document.kind == Kind::Claim && document.has_science_rule() {
+        document.field("predicate").ok()
+    } else {
+        super::science::display_sample_count(&document)
+    };
+    let authored_text = proposition.as_ref().and_then(|_| {
         ["proposition", "statement", "title"]
             .into_iter()
             .find_map(|key| document.field(key).ok())
     });
-    let text = sample_count
+    let text = proposition
         .or_else(|| super::finite_sets::display_claim(&document))
         .or_else(|| super::measurement::Predicate::display_claim(&document))
         .or_else(|| super::science::RawChange::display_claim(&document))

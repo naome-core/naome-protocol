@@ -10,7 +10,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -32,6 +31,7 @@ use WarrantBasis::{Attested, Computed, Delegated, Reviewed};
 /// but never acquire a native evaluator, operand rule or warrant basis.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Method {
+    DefinedRule,
     SimultaneousBounds,
     CertifiedHull,
     SignedTests,
@@ -52,6 +52,12 @@ type Registration = (&'static str, Method, WarrantBasis, &'static [&'static str]
 
 // Only operands consumed by this warrant can be matched against a claim binding.
 const METHODS: &[Registration] = &[
+    (
+        crate::science::METHOD,
+        Method::DefinedRule,
+        Computed,
+        &[crate::science::RULE_ROLE, "input"],
+    ),
     (
         "simultaneous-bounds",
         Method::SimultaneousBounds,
@@ -631,6 +637,47 @@ impl Receipt {
 }
 
 impl EvaluationContext<'_, '_> {
+    /// Permissions and availability have already been checked on the full
+    /// graph. Revisit only that bounded graph, preserving every active route
+    /// to a source also mentioned in the history of a definition.
+    pub(super) fn retain_rule_premises(
+        &self,
+        root: Id,
+        all: &mut crate::store::Closure,
+    ) -> Result<()> {
+        if !all.frontier.is_empty()
+            || !all
+                .visited
+                .iter()
+                .filter_map(|id| self.inventory.documents.get(id))
+                .any(|d| d.inputs.iter().any(|e| d.definition_history(e)))
+        {
+            return Ok(());
+        }
+        let mut active = BTreeSet::new();
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if !active.insert(id) || !id.is_record() {
+                continue;
+            }
+            ensure!(all.visited.contains(&id), "incomplete definition history");
+            let record = crate::wire::Record::decode(&self.horizon.resolve(id)?.0)?;
+            pending.extend([record.access, record.profile]);
+            if let Some(doc) = self.inventory.documents.get(&id) {
+                pending.extend(
+                    doc.inputs
+                        .iter()
+                        .filter(|e| !doc.definition_history(e))
+                        .map(|e| e.target),
+                );
+            } else {
+                pending.extend(record.inputs());
+            }
+        }
+        all.visited = active;
+        Ok(())
+    }
+
     /// Apply the same scientific bindings when computing a warrant and when
     /// relying on a native computation preserved inside a signed assessment.
     pub(super) fn check_claim_bindings(
@@ -640,7 +687,11 @@ impl EvaluationContext<'_, '_> {
         argument: &Document,
     ) -> Result<Option<Proposition>> {
         check_claim_operands(method, claim, argument)?;
-        let predicate = claim.fields.get("predicate").and_then(Value::as_str);
+        ensure!(
+            claim.has_science_rule() == (method == Method::DefinedRule),
+            "a defined proposition requires its exact rule"
+        );
+        let predicate = claim.builtin_predicate();
         if predicate == Some("raw-change-above") {
             super::science::RawChange::from_claim(claim)?
                 .check_statement(claim, |id| self.doc(id, Kind::Question))?;

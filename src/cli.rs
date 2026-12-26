@@ -2,6 +2,7 @@ mod custody;
 mod error;
 mod projection;
 mod research;
+mod science;
 mod search;
 mod session;
 #[cfg(windows)]
@@ -88,6 +89,8 @@ impl ConformanceLimits {
 pub enum ArchiveCommand {
     /// Append, replicate and review bounded archive changes.
     Custody(custody::Arguments),
+    /// Apply versioned definitions. Author profiles, observations, derivations and rules with put.
+    Science(DeferredArgs<science::Arguments>),
     /// Show protocol capabilities and the ranked search modes compiled into this binary. Semantic and hybrid search require a separately configured local model.
     Capabilities,
     /// Run all cases in an externally pinned bootstrap package.
@@ -526,6 +529,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
     let reader = || Archive::open_for_read(&db_path);
     match command {
         ArchiveCommand::Custody(args) => custody::run(&db_path, args.0),
+        ArchiveCommand::Science(DeferredArgs(args)) => science::run(&db_path, args),
         ArchiveCommand::Capabilities => print(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
@@ -540,6 +544,17 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             },
             "public": public,
             "receipt_evaluator": evaluation::EVALUATOR_ID,
+            "science": {
+                "scope": crate::science::SCOPE,
+                "method": crate::science::METHOD,
+                "rule_role": crate::science::RULE_ROLE,
+                "admission_role": crate::science::ADMISSION_ROLE,
+                "max_depth": crate::science::MAX_DEPTH,
+                "max_program_steps": crate::science::MAX_STEPS,
+                "max_items": crate::science::MAX_ITEMS,
+                "max_links": crate::science::MAX_LINKS,
+                "specification": "spec/kits/scientific-assessment.txt",
+            },
             "assessment_limits": {
                 "max_steps": evaluation::MAX_EVALUATION_STEPS,
                 "default_bytes": evaluation::default_byte_limit(),

@@ -255,7 +255,8 @@ fn native_transcript(document: &Document) -> Result<Option<(Query, Receipt)>> {
             || selected.eq(query.arguments.iter().copied()),
         "native receipt argument evidence differs from its query; reassess"
     );
-    let expected = if super::check_only(&document.field::<String>("predicate")?) {
+    let predicate: String = document.field("predicate")?;
+    let expected = if !document.has_science_rule() && super::check_only(&predicate) {
         None
     } else if transcript.horizon_complete {
         Some(transcript.claim_standing(None)?)

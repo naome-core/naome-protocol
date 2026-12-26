@@ -22,11 +22,7 @@ impl<'a> MeasurementUse<'a> {
     }
 
     pub(super) fn from_claim(claim: &'a Document) -> Self {
-        match claim
-            .fields
-            .get("predicate")
-            .and_then(serde_json::Value::as_str)
-        {
+        match claim.builtin_predicate() {
             Some(
                 "above" | "within" | "score-above" | "score-within" | "raw-change-above"
                 | "training-target",

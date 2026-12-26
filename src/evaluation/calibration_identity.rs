@@ -286,7 +286,7 @@ fn endpoints<'a>(
         .context("identity claim unavailable")?;
     ensure!(
         claim.kind == Kind::Claim
-            && claim.field::<String>("predicate")? == CALIBRATION_EVENT_IDENTITY
+            && claim.builtin_predicate() == Some(CALIBRATION_EVENT_IDENTITY)
             && claim.field::<String>("granularity")? == "execution"
             && claim.scope == assertion.scope
             && claim.subject == assertion.subject,

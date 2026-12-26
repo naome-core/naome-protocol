@@ -600,6 +600,28 @@ impl Archive {
         value_only: impl Fn(Id, &Record) -> bool,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<DependencyWalk> {
+        Self::walk_inputs(roots, budget, depth, |id| {
+            let bytes = resolve(id)?;
+            if !id.is_record() {
+                return Ok(vec![]);
+            }
+            let r = Record::decode(&bytes)?;
+            Ok(if value_only(id, &r) {
+                vec![r.profile, r.access]
+            } else {
+                r.inputs().collect()
+            })
+        })
+    }
+
+    /// Visit each input once, including blobs. The reader decides which
+    /// dependencies to follow and whether to retain a decoded record.
+    pub(crate) fn walk_inputs(
+        roots: &[Id],
+        budget: usize,
+        depth: usize,
+        mut inputs: impl FnMut(Id) -> Result<Vec<Id>>,
+    ) -> Result<DependencyWalk> {
         let mut walk = DependencyWalk::default();
         let result = &mut walk.closure;
         let mut queue: VecDeque<_> = roots.iter().map(|id| (*id, 0)).collect();
@@ -619,19 +641,7 @@ impl Archive {
                 continue;
             }
             examined += 1;
-            let next = (|| -> Result<Vec<Id>> {
-                let bytes = resolve(id)?;
-                if !id.is_record() {
-                    return Ok(vec![]);
-                }
-                let r = Record::decode(&bytes)?;
-                Ok(if value_only(id, &r) {
-                    vec![r.profile, r.access]
-                } else {
-                    r.inputs().collect()
-                })
-            })();
-            match next {
+            match inputs(id) {
                 Ok(inputs) => {
                     result.visited.insert(id);
                     queue.extend(inputs.into_iter().map(|i| (i, d + 1)));

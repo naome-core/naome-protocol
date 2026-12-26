@@ -1,0 +1,1 @@
+Agents can exchange new scientific definitions and repeat calculations in an ordinary archive. Each recipient chooses the exact definitions it accepts.

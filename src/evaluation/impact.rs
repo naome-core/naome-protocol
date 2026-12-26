@@ -428,12 +428,14 @@ fn trace_notice_impact(
             direct.insert(id);
         }
         for edge in &d.inputs {
+            if d.definition_history(edge) {
+                continue;
+            }
             if matches!(
                 edge.role.as_str(),
                 "source-calibration" | "recipient-calibration"
             ) && d.kind == Kind::Claim
-                && d.fields.get("predicate").and_then(Value::as_str)
-                    == Some(CALIBRATION_EVENT_IDENTITY)
+                && d.builtin_predicate() == Some(CALIBRATION_EVENT_IDENTITY)
             {
                 continue;
             }
