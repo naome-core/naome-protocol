@@ -5,6 +5,7 @@ use super::{
     label,
 };
 use crate::evaluation::{MeasurementInterval, ReceiptBranch, Standing, Status, check_operand};
+use crate::profile::audit_role;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
@@ -70,6 +71,7 @@ impl RecordInput {
     ) -> Result<()> {
         ensure!(
             self.field.as_deref().is_none_or(label)
+                && self.links.iter().all(|role| !audit_role(role))
                 && (self.field.is_some() || self.index.is_none() && !self.convert && !self.int64),
             Invalid
         );
@@ -183,6 +185,7 @@ fn identity_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Strin
 
 fn operand(role: &str) -> bool {
     label(role)
+        && !audit_role(role)
         && !matches!(
             role,
             "claim" | super::RULE_ROLE | "reading" | "input" | "calibration"
@@ -526,7 +529,10 @@ impl Evidence<'_> {
             } => {
                 let id = match role {
                     Some(role) => single(role)?,
-                    None => argument.one("reading")?,
+                    None => {
+                        self.bind_role(claim, "reading")?;
+                        argument.one("reading")?
+                    }
                 };
                 let d = engine.scoped_source(self.id, id, Kind::Occurrence)?;
                 if role.is_some() {
@@ -629,6 +635,7 @@ impl Evidence<'_> {
                 return Ok(test.test(bounds, closed));
             }
             Shared { role, parent } => {
+                ensure!(!audit_role(parent), Invalid);
                 let roots = records(role)?;
                 ensure!(roots.len() >= 2, "need more witnesses");
                 let mut owners: BTreeMap<_, _> = roots.iter().map(|&id| (id, id)).collect();
@@ -671,6 +678,7 @@ impl Evidence<'_> {
                 shared.is_some()
             }
             Embedding(spec) => {
+                ensure!(!audit_role(&spec.unit), Invalid);
                 let mut profile = |role: &str| -> Result<_> {
                     ensure!(records(role)?.len() == 1, Invalid);
                     engine.scoped_source(argument_id, argument.one(role)?, Kind::Profile)

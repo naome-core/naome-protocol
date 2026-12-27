@@ -65,7 +65,7 @@ impl Archive {
             let (plans, calculation) = science::generate_plans(
                 science::Inputs {
                     docs: &docs,
-                    read_blob: Some(&mut |id| inventory.resolve_bounded(id, &mut bytes)),
+                    reader: Some(&mut (&inventory, &mut bytes)),
                 },
                 &grants,
                 question,

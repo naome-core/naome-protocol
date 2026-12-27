@@ -95,6 +95,12 @@ pub(crate) enum DependencyRole {
     ReceiptContext,
 }
 
+/// Audit links do not participate in source-correction propagation. They
+/// cannot independently bind an observation in a scientific program.
+pub(crate) fn audit_role(role: &str) -> bool {
+    matches!(role, "correction" | "previous-result" | "previous-version")
+}
+
 impl Document {
     pub fn new(
         kind: Kind,
@@ -209,11 +215,14 @@ impl Document {
             {
                 DependencyRole::History
             }
-            "correction" | "previous-result" | "previous-version" => DependencyRole::Audit,
-            role if self.kind == Kind::Assessment && self.fields.contains_key("original_transcript") =>
+            role if audit_role(role) => DependencyRole::Audit,
+            role if self.kind == Kind::Assessment
+                && self.fields.contains_key("original_transcript") =>
             {
                 match role {
-                    "visible-notice" | "previous-receipt" | "reassessed-from" => DependencyRole::History,
+                    "visible-notice" | "previous-receipt" | "reassessed-from" => {
+                        DependencyRole::History
+                    }
                     "dependency" | "required-notice" => DependencyRole::ReceiptContext,
                     _ => DependencyRole::Evidence,
                 }
@@ -225,7 +234,9 @@ impl Document {
     /// Comparison history still constrains access. It cannot alone make a
     /// previous use current. Keep recorded dependencies and required notices.
     pub(crate) fn active_links(&self) -> impl Iterator<Item = &Link> {
-        self.inputs.iter().filter(|edge| self.dependency_role(edge) != DependencyRole::History)
+        self.inputs
+            .iter()
+            .filter(|edge| self.dependency_role(edge) != DependencyRole::History)
     }
 
     pub(crate) fn is_premise(&self, edge: &Link) -> bool {

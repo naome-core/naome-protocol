@@ -1,5 +1,5 @@
 kind: upgrade
-body: The review command checks existing assessment receipts for provenance, independence, prior exposure and corrections. A definition's previous version remains subject to access checks. Only a separate active use makes it evidence for the current review.
+body: The review command checks existing assessment receipts for provenance, independence, prior exposure and corrections. Delegation, review and impact analysis distinguish current evidence from earlier versions, comparison receipts and merely visible notices. Access checks still cover the full history.
 custom:
   area: Evidence
   action: Replace label and train requests with review requests that cite receipts and specify the evidence horizon.

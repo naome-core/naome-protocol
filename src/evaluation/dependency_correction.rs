@@ -2,7 +2,7 @@ use super::{EvidenceView, Method, ReadInventory};
 use crate::{
     profile::{Document, Kind, Link, PublicKey},
     science::{SelectorRule, SelectorScope as Scope},
-    store::{Closure, InventoryReader},
+    store::{Closure, InventoryReader, ReadBudget},
     wire::Id,
 };
 use anyhow::Result;
@@ -86,9 +86,10 @@ impl<'a> DependencyCorrection<'a> {
         view: EvidenceView<'a, '_>,
         policy: &Document,
         budget: usize,
+        bytes: &ReadBudget,
     ) {
         if let Some(inputs) = self.selector_inputs(view.horizon, policy, budget) {
-            self.bind_checked(notice, view, policy, budget, &inputs);
+            self.bind_checked(notice, view, policy, budget, &inputs, bytes);
         }
     }
 
@@ -99,6 +100,7 @@ impl<'a> DependencyCorrection<'a> {
         policy: &Document,
         budget: usize,
         inputs: &BTreeSet<Id>,
+        bytes: &ReadBudget,
     ) {
         let Some(Scope {
             profile: method,
@@ -149,14 +151,12 @@ impl<'a> DependencyCorrection<'a> {
         // The premise walk and the calculation have separate step limits,
         // as in standalone calculations. All uses share one program budget.
         self.rule = SelectorRule::bind(
-            &view.inventory.documents,
+            view,
             policy,
             notice,
             *method,
             selector,
-            (!self.source.is_record())
-                .then(|| view.horizon.archive.size(self.source).ok())
-                .flatten(),
+            bytes.shared_allowance(),
             budget.min(super::MAX_EVALUATION_STEPS),
         )
         .ok()
@@ -190,6 +190,7 @@ impl<'a> DependencyCorrection<'a> {
 
     fn edge_impact(
         &self,
+        id: Id,
         document: &Document,
         edge: &Link,
         docs: &BTreeMap<Id, Document>,
@@ -210,8 +211,7 @@ impl<'a> DependencyCorrection<'a> {
             {
                 return None;
             }
-            rule.overlaps(&scope.selector, document.fields.get("byte_range"))
-                .ok()
+            rule.overlaps(id, &scope.selector, document).ok()
         };
         let impact = match compare() {
             Some(true) => CorrectionImpact::Affected,
@@ -262,7 +262,7 @@ impl<'a> DependencyCorrection<'a> {
                     let stored = impacts.entry(id).or_insert(CorrectionImpact::Open);
                     *stored = (*stored).max(CorrectionImpact::Open);
                 }
-                if let Some(impact) = self.edge_impact(document, edge, docs, &mut available) {
+                if let Some(impact) = self.edge_impact(id, document, edge, docs, &mut available) {
                     let stored = impacts.entry(id).or_insert(impact);
                     *stored = (*stored).max(impact);
                 } else {
@@ -360,7 +360,7 @@ impl<'a> DependencyCorrection<'a> {
                         impact = impact.max(CorrectionImpact::Open);
                     }
                     if let Some(direct) =
-                        self.edge_impact(document, edge, &view.inventory.documents, |id| {
+                        self.edge_impact(id, document, edge, &view.inventory.documents, |id| {
                             view.horizon.readable(id).is_ok()
                         })
                     {
@@ -531,7 +531,7 @@ impl super::EvaluationContext<'_, '_> {
                         .exposure(&self.evidence, &[dependent], premises)?,
                 );
             }
-            if entry.blocks_use(impacts[index], dependent, premises, out) {
+            if entry.blocks_use(impacts[index], dependent, None, premises, out, withdrawals) {
                 withdrawals.other_corrections.insert(entry.id);
                 blocked = true;
             }
@@ -541,33 +541,45 @@ impl super::EvaluationContext<'_, '_> {
 }
 
 impl AdmittedCorrection<'_> {
+    /// One decision updates both the stored check and the independent
+    /// coverage report, also for notices the caller did not yet know about.
     pub(super) fn blocks_use(
         &self,
         impact: CorrectionImpact,
         dependent: Id,
+        alternative: Option<(Id, Id)>,
         premises: &Closure,
         out: &mut super::Receipt,
+        withdrawals: &mut super::WithdrawalChecks,
     ) -> bool {
-        let inputs = [self.id, self.signature, dependent];
-        match impact {
-            CorrectionImpact::Outside => return false,
-            CorrectionImpact::Affected => {
-                out.applicable_notices.insert(self.id);
-                out.check(
-                    "input correction applicability",
-                    super::Status::Pass,
-                    "admitted notice overlaps a declared source dependency",
-                    &inputs,
-                );
-            }
-            CorrectionImpact::Open => {
-                out.frontier.extend(premises.frontier.keys());
-                out.unknown(
-                    "input correction applicability",
-                    "declared input coverage cannot exclude this correction",
-                    &inputs,
-                );
-            }
+        if impact == CorrectionImpact::Outside {
+            return false;
+        }
+        let mut inputs = vec![self.id, self.signature, dependent];
+        let (overlap, uncertain) = if let Some((profile, condition)) = alternative {
+            inputs.extend([profile, condition]);
+            (
+                "admitted correction overlaps this review alternative",
+                "review alternative cannot exclude the corrected source scope",
+            )
+        } else {
+            (
+                "admitted notice overlaps a declared source dependency",
+                "declared input coverage cannot exclude this correction",
+            )
+        };
+        if impact == CorrectionImpact::Affected {
+            out.applicable_notices.insert(self.id);
+            out.check(
+                "input correction applicability",
+                super::Status::Pass,
+                overlap,
+                &inputs,
+            );
+        } else {
+            withdrawals.unresolved_notices.insert(self.id);
+            out.frontier.extend(premises.frontier.keys());
+            out.unknown("input correction applicability", uncertain, &inputs);
         }
         true
     }
@@ -580,6 +592,7 @@ impl AdmittedCorrection<'_> {
         reviews: &super::ReviewDependencies,
         premises: &Closure,
         out: &mut super::Receipt,
+        withdrawals: &mut super::WithdrawalChecks,
         pending: &mut BTreeSet<Id>,
     ) -> Result<bool> {
         let mut roots = vec![reviews.argument];
@@ -615,31 +628,15 @@ impl AdmittedCorrection<'_> {
                 .copied()
                 .fold(shared, CorrectionImpact::max);
             let condition = *condition;
-            let inputs = [
-                self.id,
-                self.signature,
+            if !self.blocks_use(
+                impact,
                 reviews.argument,
-                reviews.profile,
-                condition,
-            ];
-            match impact {
-                CorrectionImpact::Outside => continue,
-                CorrectionImpact::Affected => {
-                    out.applicable_notices.insert(self.id);
-                    out.check(
-                        "input correction applicability",
-                        super::Status::Pass,
-                        "admitted correction overlaps this review alternative",
-                        &inputs,
-                    );
-                }
-                CorrectionImpact::Open => {
-                    out.unknown(
-                        "input correction applicability",
-                        "review alternative cannot exclude the corrected source scope",
-                        &inputs,
-                    );
-                }
+                Some((reviews.profile, condition)),
+                premises,
+                out,
+                withdrawals,
+            ) {
+                continue;
             }
             pending.insert(condition);
             let mut key = super::OpenTaskKey::new(
@@ -660,6 +657,7 @@ pub(crate) fn admitted_corrections<'a>(
     keys: &CorrectionKeys,
     policy: &Document,
     budget: usize,
+    bytes: &ReadBudget,
 ) -> Result<Vec<AdmittedCorrection<'a>>> {
     let mut admitted = Vec::new();
     if !keys.is_empty() {
@@ -676,7 +674,7 @@ pub(crate) fn admitted_corrections<'a>(
                 view.inventory.attestations(id),
             ) {
                 let mut correction = DependencyCorrection::parse(notice, view.horizon)?;
-                correction.bind(notice, *view, policy, budget);
+                correction.bind(notice, *view, policy, budget, bytes);
                 admitted.push(AdmittedCorrection {
                     id,
                     signature,

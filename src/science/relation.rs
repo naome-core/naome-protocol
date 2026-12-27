@@ -283,15 +283,7 @@ impl<'a> Relations<'a> {
         target: &'a Document,
         budget: usize,
     ) -> Result<Self> {
-        let mut engine = Engine::new(
-            Inputs {
-                docs,
-                read_blob: None,
-            },
-            policy,
-            target,
-            budget,
-        )?;
+        let mut engine = Engine::new(Inputs { docs, reader: None }, policy, target, budget)?;
         let mut by_role = BTreeMap::<_, Vec<_>>::new();
         for id in engine.grants.relations.clone() {
             let definition = engine.definition(id, 0)?;
@@ -329,7 +321,7 @@ impl<'a> Relations<'a> {
             let mut reader = Engine::new(
                 Inputs {
                     docs: &docs,
-                    read_blob: None,
+                    reader: None,
                 },
                 self.policy,
                 engine.target,

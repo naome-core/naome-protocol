@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from jsonschema import Draft202012Validator
-from independent.wire import resolve
+from independent.wire import Protocol, resolve
 
 
 def compact(value):
@@ -113,6 +113,43 @@ def verify(nao, directory):
         check("Fraction", bad, reject=True)
     for bad in [{"op": "missing"}, {"op": "input"}, {"op": "input", "name": "x", "position": 1}]:
         check("Op", bad, reject=True)
+
+    # Build the descriptor independently, including its exact record ID.
+    protocol = Protocol(index, pin)
+    media, data = "application/octet-stream", b"\x00abcdabcd\xff"
+    (directory / "sample").write_bytes(data)
+
+    def cli(*args, value=None):
+        return json.loads(run("--db", "windows", *args, data=None if value is None else compact(value)))
+
+    blob = cli("blob", "sample")["id"]
+    schema_id = cli("put", "-", value=dict(
+        kind="profile", subject="octets", scope=protocol.caps["science"]["scope"],
+        fields=dict(domain="*", version="1", definition=dict(type="bytes")),
+        inputs=[dict(role=role, target=blob) for role in ("source-input", "responsible")]))
+    reader = cli("science", "admit", "recipient", "-", "--require-source-bytes", value=[schema_id])
+    for width in (2, 4):
+        source = cli("capture", "sample", media, "--chunk-size", str(width))
+        doc = dict(kind="descriptor", scope="ordered-chunks", subject=media,
+                   fields=dict(algorithm="SHA-256", media=media, length=len(data),
+                               sha256=hashlib.sha256(data).hexdigest()),
+                   inputs=[dict(role="chunk", qualifier=str(i), target=identifier(data[i:i+width]))
+                           for i in range(0, len(data), width)])
+        if source != identifier(protocol.write(doc), "0"):
+            raise ValueError("capture differs from independent ordered chunks")
+        for start, end in [(1, 9), (0, len(data))]:
+            observation = cli("put", "-", value=dict(
+                kind="occurrence", subject="sample", scope="run", fields=dict(byte_range=[start, end]),
+                inputs=[dict(role="type", target=schema_id), dict(role="source-input", target=source)]))
+            head = cli("snapshot", "window")
+            result = cli("science", "compute", head, reader, observation)
+            check("Calculation", result)
+            expected = dict(byte_range=[start, end], total_bytes=len(data),
+                            payload_sha256_verified=(start == 0 and end == len(data)))
+            if (result["value"]["hex"] != data[start:end].hex()
+                    or result["sources"] != [[observation, source]]
+                    or result["source_reads"] != {observation: expected}):
+                raise ValueError("source read differs from independent byte slice")
 
     run("trial", "trial")
     suite = directory / "trial/conformance"

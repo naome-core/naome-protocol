@@ -1,0 +1,4 @@
+kind: change
+body: Cite a capture descriptor as source-input to check or interpret a byte range across storage blocks. Calculations identify the file and range and report whether they verified the complete file digest.
+custom:
+  area: Evidence

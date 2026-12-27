@@ -286,6 +286,9 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
         ],
     )?;
     sign(&db, notice, SCOPE, "input-correction", 11)?;
+    let mut unverified = db.read_head(initial, policy, "read")?;
+    unverified.inputs.retain(|e| e.role != "compare-selector");
+    let optional = query(opening, db.document(&unverified, public)?, &[watch_arg])?;
     let amended = db.snapshot("amended watch register", [initial].into())?;
     let after = amended.id()?.to_string();
     let reader_dir = tempfile::tempdir()?;
@@ -301,6 +304,18 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
         assess_cli(reader_dir.path(), initial, &watch_query, true)?,
         opening_result
     );
+    let unknown = assess_cli(root, amended.id()?, &optional, false)?;
+    assert_eq!(
+        assess_cli(reader_dir.path(), amended.id()?, &optional, false)?,
+        unknown
+    );
+    assert_eq!(
+        unknown["coverage_reasons"],
+        json!({"unresolved_notice":[notice]})
+    );
+    assert_eq!(unknown["receipt"]["applicable_notices"], json!([]));
+    assert_eq!(unknown["receipt"]["result"], "unresolved");
+    assert!(unknown["receipt"].get("coverage_reasons").is_none());
     for (original, standing) in [
         (&order_result, "supported"),
         (&opening_result, "unresolved"),
@@ -1350,7 +1365,14 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
     )?;
     sign(&db, notice, SCOPE, "input-correction", 11)?;
     let head = db.snapshot("admitted correction", Default::default())?;
+    let mut unverified = db.read(&head, policy, "read")?;
+    unverified.inputs.retain(|e| e.role != "compare-selector");
+    let unverified = db.document(&unverified, Id::blob(PUBLIC))?;
+    let optional = db.snapshot_id("open selector", [head.id()?].into())?;
     for args in [vec![bundled], split] {
+        let open = db.assess_and_deposit_report(optional, &query(claim, unverified, &args)?)?;
+        assert_eq!(open.coverage_reasons.unresolved_notice, [notice].into());
+        assert!(open.receipt.applicable_notices.is_empty());
         let mut q = query(claim, policy, &args)?;
         q.required_notices.push(notice);
         let (receipt_id, receipt) = db.assess_and_deposit(head.id()?, &q)?;

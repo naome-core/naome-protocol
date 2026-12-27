@@ -501,13 +501,18 @@
           "role": "audit-source"
         },
         "source_interpretation": {
+          "blob": true,
           "chunk_field": "chunk_bytes",
+          "descriptor_scope": "ordered-chunks",
           "end_exclusive": true,
+          "first_offset": 0,
           "max_bytes": 134217728,
           "max_chunk_bytes": 4194304,
           "max_chunks": 1024,
+          "offset_unit": "byte",
           "policy_field": "require_source_bytes",
           "role": "interpret",
+          "source_role": "source-input",
           "window": "byte_range"
         },
         "study_roles": [
@@ -585,6 +590,7 @@
           "execution_proof_required",
           "invalid_execution_proof",
           "invalid_source_range",
+          "invalid_source_payload",
           "invalid_generated_plans",
           "source_byte_budget_exhausted",
           "machine_not_authorized",
@@ -808,7 +814,7 @@
           }
         }
       ],
-      "entry": "A rule with a predicate label and parameters [] is an assessment entry point. Match the Claim predicate exactly. A formal goal requires a separate typed proof. The rule reads linked evidence through observe instructions at the checked horizon. The Claim can bind the full set of (target,qualifier) pairs for each selected role. Check these before deduplicating records by target ID. Each record read consumes a step and contributes its actual citation to the calculation. Definition admission, domain, notices and argument authorization still apply.",
+      "entry": "A rule with a predicate label and parameters [] is an assessment entry point. Match the Claim predicate exactly. A formal goal requires a separate typed proof. The rule reads linked evidence through observe instructions at the checked horizon. Reserve correction, previous-result and previous-version for audit links. Reject their use as observation operands, read link constraints, shared parent roles or embedding unit links. This restriction applies to record roles only. The Claim can bind the full set of (target,qualifier) pairs for each selected role. Check these before deduplicating records by target ID. Each record read consumes a step and contributes its actual citation to the calculation. Definition admission, domain, notices and argument authorization still apply.",
       "originals": "When reading an Occurrence, Guarantee or Plan with read, each Occurrence with all or a named difference, or each member with ranges, check any calibration link against the Argument calibration. Charge one operation per other active record link. For each such linked data context as defined in rules.values.links.context, Mapping, Calibration or Guarantee require a direct citation from the Argument in this run. An unchecked original yields unbound_scientific_evidence with its ID.",
       "projection": "After original binding, and independently on each distinct or embedding sample and each registration release, check any raw Occurrence quoting another Occurrence by source-input. Require the same subject and scope. Every quoted field must be present in that original with the same canonical JSON value. Checking a different field of the original does not establish this equality. If the check fails return unbound_scientific_evidence with the cited ID. Walk the quotations with a stack, processing each record edge in stored order for one additional operation. Check each copy even on a shared path, expanding each distinct original once per check. Stop at a blob or a different record kind. Mappings and derivations remain premises when counting identities. Use typed calculations for transformations. Signed reports follow their own rule.",
       "references": "Except for a signed report, inspect record links context, source-input and calibration on the Claim. For predicate programs also inspect context and source-input record links on the Argument. Charge one operation per such link after binding the rule. A linked data context, Mapping, Calibration or Guarantee must be evaluated as an input of the calculation or directly read by this predicate program. Otherwise emit unbound_scientific_evidence with the unconsumed ID. Only difference with the reserved reading role can use a recorded value independently of its provenance.",
@@ -816,7 +822,7 @@
     },
     "observations": {
       "all": "Read each of the nonempty set of Occurrences selected by role. Require the exact scope. Return true only if every selected fields object contains field with the supplied JSON value, including any nested content. Compare without converting numeric strings or substituting null for an absent field. Visit all selected IDs even after a mismatch. When count is supplied require exactly that many distinct IDs before reading members, otherwise invalid. If the selected record has a calibration edge require it to match the Argument calibration.",
-      "difference": "Read a single reading Occurrence of the Claim subject and scope. Subtract the first of two signed 64-bit integers in field from the second in signed 128-bit arithmetic. Require the string named by unit on both records to agree and every Claim field named in matching to agree. Report difference as an exact interval endpoint and apply compare. A reading supplies only its value and coordinates. Keep its full provenance for source corrections. A rule using it cannot mix in other observation tests. To combine several sources specify a different role for each difference. Each named role must resolve to a single Occurrence and requires full provenance. The reserved reading role is selected only by omitting role. An optional projection uses the position selectors in rules.observation_binding.embedding on a nonempty array instead of a pair. Charge each array element for an explicit projection.",
+      "difference": "Read a single reading Occurrence of the Claim subject and scope. Subtract the first of two signed 64-bit integers in field from the second in signed 128-bit arithmetic. Require the string named by unit on both records to agree and every Claim field named in matching to agree. Report difference as an exact interval endpoint and apply compare. A reading supplies only its value and coordinates. Keep its full provenance for source corrections. A rule using it cannot mix in other observation tests. To combine several sources specify a different role for each difference. Each named role must resolve to a single Occurrence and requires full provenance. The reserved reading role is selected only by omitting role. Count that reading as a bound operand, including when evidence-rule pins the application. An optional projection uses the position selectors in rules.observation_binding.embedding on a nonempty array instead of a pair. Charge each array element for an explicit projection.",
       "distinct": "With role, select a nonempty set of Occurrences in scope. For EACH Occurrence compare its subject to Claim.subject. When the test supplies subject as a field name, compare that Occurrence's fields[subject] string to Claim.subject instead. Do not look up the field on the Claim. Count distinct nonblank strings named by key in the selected Occurrences. Report records, distinct K and missing U. List missing, blank and non-string identities in an unknown check named by key. Test [K,K+U] if compare is specified. Otherwise successful enumeration returns true. With roles instead, test the identities of the selected Occurrence operands under rules.observation_binding.",
       "embedding": "Use source and target Profile roles and the samples role of traces with integer arrays in field. Supply frame, projection, limit, unit and probe as in rules.observation_binding.embedding. Only ratio is optional. Charge each observed trace element.",
       "present": "Test whether role has any targets. Presence alone cites no source.",
@@ -949,10 +955,16 @@
     ],
     "sources": {
       "audit": [
-        "Use a Derivation with empty fields, observation pointing to a typed Occurrence and audit-source pointing to a Boolean program admitted by both admit-definition and admit-auditor. Use this Derivation where the checked value is needed. The checker receives the same source window and the actual computed or reported value, in that order. Use rules.sources.interpret for the first parameter. Preserve the partition when the Occurrence sets chunk_bytes. For a reported scalar without a range the checker sees the complete blob. A locator narrowing the report cannot narrow the checker's dependency on the whole source.",
+        "Use a Derivation with empty fields, observation pointing to a typed Occurrence and audit-source pointing to a Boolean program admitted by both admit-definition and admit-auditor. Use this Derivation where the checked value is needed. The checker receives the same source window and the actual computed or reported value, in that order. Use rules.sources.interpret for the first parameter. Preserve the partition when the Occurrence sets chunk_bytes. For a reported scalar without a range the checker sees the complete source. A locator narrowing the report cannot narrow the checker's dependency on the whole source.",
         "A four-parameter checker may also use verified execution under rules.execution. Its third argument is the verified description as JSON bytes matching ExecutionEvidence.",
         "The inputs object maps names to blob IDs. The fourth argument is a sequence of the actual input blobs as bytes, format, json or text values, in ascending UTF-8 order of those names. Require this item type even for a Plan without inputs. Each read consumes the shared byte budget. There is no implicit access to a host process. The checker may compute an independent prediction and compare it to the output.",
         "True returns the observed value unchanged and records the checker ID in calculation.audits under the Occurrence ID. False yields source_audit_failed. A missing grant yields unadmitted_auditor. Unknown, a trap or an invalid input cannot pass. A Policy with require_audit true requires at least one successful check for every cited observation in the calculation (source_audit_required). The recipient still decides whether the checker is independent and adequate."
+      ],
+      "files": [
+        "Apply the descriptor header, roles and order of rules.research.payload. Verify the record and profile at the pinned horizon. Bound the selected length by source_bytes before collecting data. Charge one operation per physical chunk edge on every file read, including repeat positions and audit reads. Use checked addition from offset zero with the readable stored byte length of each referenced blob. Require every length in 1 through wire_limits.bytes, all offsets exact and the final sum equal to the declared length.",
+        "Keep all chunk IDs in the dependency walk. Require membership, availability and read permission for every block even outside the range. For a file used only through byte-consuming observations defer block contents to the reader. A separate direct dependency on a block or a whole file still requires its own checks. Preserve all transitive restrictions on derivatives and training. Evidence review may reuse just-replayed file checks while enforcing the requested rights again.",
+        "In descriptor order charge the full stored size of each intersecting block occurrence to the shared byte allowance before fetching it, verify its blob identity and length and append only its intersection. Require exactly the selected length. For a whole window also verify the descriptor SHA-256 over the concatenation. Invalid layout or full digest yields invalid_source_payload with the descriptor ID. Missing, inaccessible or unverifiable inputs and exhausted reads cannot supply a value. Report the failed dependency in the frontier or science_input_unavailable, and a failed block charge as source_byte_budget_exhausted with the block ID.",
+        "For files only, include payload_sha256_verified in SourceRead. True requires a verified whole window. False certifies only the selected bytes at offsets based on the committed layout and stored lengths. It makes no claim about the full digest or content outside the verified blocks, even when all blocks happen to intersect. A missing or withdrawn block prevents a read because its authorized length is unavailable."
       ],
       "interpret": {
         "binary": "Use one bytes, format, json or text value and omit chunk_bytes.",
@@ -960,12 +972,13 @@
         "octets": "Omit chunk_bytes. Map each octet in a nonempty window to a value [octet,1] of one dimensionless linear quantity. Charge one extra operation per octet."
       },
       "verification": [
-        "For example, fold can pass the previous sample's state and a count to a function on each block. This permits an event crossing a block boundary to be counted once. The same source window and the entire program remain subject to the receiver's budgets. The archive reads the blob in full even for a range. Chunking bounds individual values and can bound the memory of a called function. It does not imply streaming from the storage medium.",
-        "If value is present, compare the computed value with that closed reported result. A mismatch yields source_bytes_mismatch. Otherwise the interpreter supplies the value. Record byte_range, total_bytes, any chunk_bytes and any interpreter ID in source_reads by Occurrence. Record whole-blob token or binary matches in matched_source_bytes. A Policy with require_source_bytes true rejects citations without a whole match or a recorded read (source_bytes_unchecked). A byte match or interpreter run establishes neither a unique parsing nor a correct measurement."
+        "A blob is read in full even for a range. For either source kind, apply chunk_bytes only after selecting the window. Start its partition at the first selected byte independently of all physical block boundaries. For example, fold can carry a sample across partitions. The selected bytes and program remain subject to the receiver's budgets.",
+        "If value is present, compare the computed value with that closed reported result. A mismatch yields source_bytes_mismatch. Otherwise the interpreter supplies the value. Record byte_range, total_bytes, any chunk_bytes and any interpreter ID in source_reads by Occurrence. Record whole-source token or binary matches in matched_source_bytes. A Policy with require_source_bytes true rejects citations without a whole match or a recorded read (source_bytes_unchecked). A byte match or interpreter run establishes neither a unique parsing nor a correct measurement."
       ],
       "windows": [
-        "An Occurrence of an encoded datatype may add byte_range [start,end]. Use zero-based byte offsets into the exact source-input blob, start inclusive and end exclusive, with 0 <= start < end <= blob length. Compare the complete token expansion to just these bytes. An ordinary locator alone still selects no bytes for this check.",
-        "Alternatively, bind interpret to a value-returning program and source-input to a blob. The optional fields are byte_range, chunk_bytes and value. Use the complete blob when byte_range is absent. Supply the selected data to the program's single parameter in one of these forms."
+        "Use one source-input to identify a blob or the exact ordered-chunks Descriptor of rules.research.payload. For the latter use the descriptor ID itself, including when capture also created a contextual Occurrence. The descriptor identifies one version and layout. Never substitute another descriptor or a chunk with the same bytes.",
+        "For an encoded datatype, a binary, text or JSON value or a source interpreter, byte_range is an optional pair [start,end] of unsigned byte offsets from zero into this source. Require 0 <= start < end <= total_bytes. Invalid explicit bounds yield invalid_source_range with the Occurrence ID. Select start inclusive and end exclusive. Omission selects the entire source, including an empty one. A locator alone selects no bytes.",
+        "For an encoded datatype compare the entire token expansion to the selected bytes. Alternatively bind interpret to a value-returning program. The optional fields are byte_range, chunk_bytes and value. Supply the selected data to the program's single parameter in one of the forms in rules.sources.interpret."
       ]
     },
     "study": {
@@ -984,12 +997,12 @@
       "A term is a nonempty array. The first element is a constructor label. Check the remaining elements against its operand types in order. A closed term uses only constructors, including for every nested operand. For example, [\"implies\",[\"P\"],[\"Q\"]] is a closed term of examples.datatype. An identical spelling in another datatype has a different identity.",
       "For a term Occurrence bind type and source-input and supply the single field value. The root must be a constructor. A nested operand may also be a label referring to one input link qualified by that label. Use each link exactly once. Read these inputs in label order under rules.values. This allows a term such as [\"length\",\"x\"] to contain a measurement with its own source and unit. Assumptions and proof goals never accept such substitutions.",
       "An optional nonempty tokens object specifies a byte encoding. It maps every constructor label to its prefix of 0 to max_token_bytes bytes expressed as lowercase hexadecimal. Every component type must itself have an encoding.",
-      "For an Occurrence of an encoded type, visit the term in preorder, appending each constructor's prefix before visiting its operands from left to right. Compute the blob ID of the concatenation. It must equal the entire source-input ID even if the edge carries a locator, except when the Occurrence explicitly sets byte_range as in rules.sources. Report source_bytes_mismatch with the Occurrence ID on disagreement. Access to the source is still mandatory. A match establishes byte agreement only. Ambiguous encodings, different parses and competing readings can yield the same bytes. With no encoding, the source is an ordinary citation."
+      "For an Occurrence of an encoded type, visit the term in preorder, appending each constructor's prefix before visiting its operands from left to right. For a whole blob without byte_range, require the blob ID of the concatenation to equal the source-input ID. For an explicit range or file use rules.sources. Report source_bytes_mismatch with the Occurrence ID on disagreement. Access to the source is still mandatory. A match establishes byte agreement only. Ambiguous encodings, different parses and competing readings can yield the same bytes. With no encoding, the source is an ordinary citation."
     ],
     "values": {
       "json": {
         "input": "Parse one complete UTF-8 JSON value with unique keys at every depth. Reject a second value or duplicate key as invalid_typed_bytes with the definition ID. Apply rules.research.json and rules.research.numbers. The input and the canonical representation must each fit max_value_bytes. Retain the original source bytes independently.",
-        "occurrence": "Bind type and source-input. Read the source window as in rules.sources. The only optional fields are byte_range and value. The latter is a JSON subtree. Require it to equal the decoded value or report source_bytes_mismatch with the Occurrence ID. A successful read can satisfy require_source_bytes. Mark matched_source_bytes only when the canonical bytes equal the entire original blob.",
+        "occurrence": "Bind type and source-input. Read the source window as in rules.sources. The only optional fields are byte_range and value. The latter is a JSON subtree. Require it to equal the decoded value or report source_bytes_mismatch with the Occurrence ID. A successful read can satisfy require_source_bytes. Mark matched_source_bytes only when the canonical bytes equal the entire original source.",
         "output": "Return a ScientificValue tagged json with schema equal to the definition ID and value equal to the JSON subtree. Compare definition ID and canonical bytes for equality. Preserve array order, integer precision and the distinction between integer and decimal tokens. Apply binary block charges and retained node limits to JSON bytes. Charge incoming bytes before normalization and compare using the canonical length."
       },
       "links": {
@@ -1001,7 +1014,7 @@
       "reported": [
         "Require the subject and scope of each input to match its study. rules.mapping defines the explicit Mapping between studies. For a scalar Occurrence, use the single field value and one source-input. A number is a fraction with a unit link. A symbol is an exact term with a type link to its vocabulary. Checking the reported value does not establish that the source was read or measured correctly. In an assessment, neither the target Claim nor the selected Policy can serve as the source for a calculation, including an interpretation.",
         "Use {\"type\":\"bytes\"} for arbitrary data. For a new representation, use a definition such as {\"type\":\"format\",\"encoding\":\"interval-set\"} and one validator link to a Boolean program with a single bytes parameter. The encoding is a label. The definition ID binds its meaning. Require true on the exact bytes whenever creating a value of this type, including program results and reported values. False yields invalid_typed_bytes. An indeterminate or unavailable check supplies no value. Two formats with the same spelling or byte layout are distinct unless their IDs agree.",
-        "For bytes and format, link type and source-input on an Occurrence. Read the exact blob, optionally restricted to byte_range (rules.sources). If the optional value field is present it must give those bytes in lowercase hexadecimal, two digits per octet without a prefix. A calculation returns a value with type \"bytes\", schema equal to the definition ID and hex containing that encoding. One binary value holds at most max_value_bytes bytes. rules.sources describes how to read larger observations.",
+        "For bytes and format, link type and source-input on an Occurrence. Read the exact source, optionally restricted to byte_range (rules.sources). If the optional value field is present it must give those bytes in lowercase hexadecimal, two digits per octet without a prefix. A calculation returns a value with type \"bytes\", schema equal to the definition ID and hex containing that encoding. One binary value holds at most max_value_bytes bytes. rules.sources describes how to read larger observations.",
         "A compound Occurrence has empty fields and a type link. For a structure bind one field link per declared name, qualified by that name. For a sequence bind 1 through max_items item links in index order by qualifier. Each link targets an Occurrence, Derivation or Mapping of the declared type. A data Derivation has empty fields, a method link and one input link per parameter, qualified by the parameter name. Recompute the method at each horizon. For an interpretation of checked arguments use the form in rules.interpretation.",
         "When a typed Occurrence cites another Occurrence, Derivation or Mapping as source-input, evaluate that original at the next depth under the same policy and meter. Require equality of their typed results after normalization. An unequal copy yields source_bytes_mismatch on the copy. A structurally invalid original or a Calibration or Guarantee used as a scalar source yields unbound_scientific_evidence on the original. Use a Derivation for a transformation. A blob citation alone asserts a reported value. Use the independent checks in rules.sources to verify the bytes or their interpretation."
       ],
@@ -3903,6 +3916,16 @@
             "anyOf": [
               {
                 "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "payload_sha256_verified": {
+            "anyOf": [
+              {
+                "type": "boolean"
               },
               {
                 "type": "null"

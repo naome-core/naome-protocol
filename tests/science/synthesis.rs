@@ -292,7 +292,13 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
     let corrected = study
         .db
         .snapshot_id("interpretation corrections", [after].into())?;
-    let observed = checked(&study.db, corrected, &q, Standing::Contested)?;
+    let unrequired = study.db.assess_and_deposit_report(corrected, &q)?;
+    let replay = study.db.replay_local_assessment(unrequired.id)?;
+    assert!(replay.matches);
+    assert_eq!(unrequired.coverage_reasons.unresolved_notice, corrections);
+    assert_eq!(replay.coverage_reasons, unrequired.coverage_reasons);
+    let observed = unrequired.receipt;
+    assert_eq!(observed.result, Some(Standing::Contested));
     assert!(observed.synthesis.is_none());
     let mut reached = std::collections::BTreeSet::new();
     for check in observed

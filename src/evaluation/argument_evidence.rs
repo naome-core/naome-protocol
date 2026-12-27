@@ -607,21 +607,36 @@ impl EvaluationContext<'_, '_> {
         let mut history = false;
         let budget = self.argument_budget;
         let docs = &self.evidence.inventory.documents;
-        let full = self
-            .evidence
-            .horizon
-            .evidence_walk(&[root], budget, |id, record| {
-                if filter_history {
+        let horizon = self.evidence.horizon;
+        let full = if filter_history {
+            crate::science::walk_sources(
+                &[root],
+                budget,
+                |_| true,
+                |id, mode| {
+                    if mode == crate::science::Read::ChunkAccess {
+                        horizon.readable(id)?;
+                        Ok(vec![])
+                    } else {
+                        Ok(horizon.resolve(id)?.0)
+                    }
+                },
+                |id, record, _| {
                     let mut inputs = vec![record.profile, record.access];
                     if let Some(doc) = docs.get(&id) {
-                        history |= doc.inputs.iter().any(|e| doc.dependency_role(e) == crate::profile::DependencyRole::History);
+                        history |= doc.inputs.iter().any(|e| {
+                            doc.dependency_role(e) == crate::profile::DependencyRole::History
+                        });
                     } else {
                         inputs.extend(record.edges.iter().map(|e| e.target));
                     }
                     envelopes.insert(id, inputs);
-                }
-                false
-            });
+                    Ok(())
+                },
+            )?
+        } else {
+            horizon.evidence_walk(&[root], budget, |_, _| false)
+        };
         if !full.closure.frontier.is_empty() {
             // A value-only walk can still finish when provenance is unavailable.
             let partial = reading.map(|r| {

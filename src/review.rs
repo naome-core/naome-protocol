@@ -229,10 +229,7 @@ fn feature_notice_blocks(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let document = |id| records.get(&id).and_then(|(doc, _)| doc.as_ref());
-    let reports = MeasurementUse::reports(
-        records.values().filter_map(|(doc, _)| doc.as_ref()),
-        document,
-    );
+    let mut reports = BTreeMap::new();
     let mut pending: Vec<_> = roots.iter().map(|&id| (id, None)).collect();
     let mut visited = BTreeSet::new();
     while let Some((id, enclosing)) = pending.pop() {
@@ -259,20 +256,25 @@ fn feature_notice_blocks(
         }
         if let Some(notices) = notices.get(&id) {
             let owner = context.and_then(document);
-            let measurement = owner.map_or_else(MeasurementUse::default, |doc| {
-                if doc.kind == Kind::Argument {
-                    doc.one("claim")
-                        .ok()
-                        .and_then(|claim| reports(claim, id))
-                        .or_else(|| MeasurementUse::for_argument(doc, document))
-                        .unwrap_or_default()
-                } else {
-                    MeasurementUse::from_reading(doc)
-                }
-            });
-            if notices.iter().any(|notice| {
-                let scope = owner.map_or(notice.0.scope.as_str(), |doc| doc.scope.as_str());
-                notice.blocks_use(scope, measurement)
+            let (common, report) = match owner {
+                Some(doc) if doc.kind == Kind::Argument => (
+                    MeasurementUse::for_argument(doc, document).unwrap_or_default(),
+                    reports
+                        .entry(context)
+                        .or_insert_with(|| MeasurementUse::reports(doc, document))
+                        .as_ref()
+                        .and_then(|resolve| resolve(id)),
+                ),
+                _ => (
+                    owner.map(MeasurementUse::from_reading).unwrap_or_default(),
+                    None,
+                ),
+            };
+            if common.uses(report).any(|measurement| {
+                notices.iter().any(|notice| {
+                    let scope = owner.map_or(notice.0.scope.as_str(), |doc| doc.scope.as_str());
+                    notice.blocks_use(scope, measurement)
+                })
             }) {
                 return Ok(true);
             }
@@ -433,7 +435,31 @@ impl Reviewer<'_> {
         let witnesses = prospective::witnesses(self, &receipt, &original.arguments)?;
         let mut axes = BTreeSet::from([("claim".to_owned(), claim)]);
         let features = store.explain_for_review(before, &ex.features, access);
-        let closure = store.explain_for_review(after, &roots, access);
+        // The replay just reverified these exact reads. The review still needs
+        // fresh permission for every block, including for training.
+        let mut reads = BTreeSet::new();
+        for branch in &replay.branches {
+            if let crate::evaluation::ReceiptBranch::Calculation { calculation } = branch {
+                reads.extend(calculation.source_reads.keys().copied());
+            }
+        }
+        let horizon = crate::store::InventoryReader::materialized(store, after);
+        let closure = crate::science::walk_sources(
+            &roots,
+            after.objects.len(),
+            |id| reads.contains(&id),
+            |id, mode| {
+                if mode == crate::science::Read::ChunkAccess {
+                    let acl = horizon.read_access(id, false)?;
+                    store.check_access(acl, |policy| access.allows(policy))?;
+                    Ok(vec![])
+                } else {
+                    store.resolve_for_review(after, id, access)
+                }
+            },
+            |_, _, _| Ok(()),
+        )?
+        .closure;
         ensure!(
             features.frontier.is_empty() && closure.frontier.is_empty(),
             Rejection::new(
@@ -504,6 +530,7 @@ impl Reviewer<'_> {
                 &trust.correction_keys,
                 &trust.policy,
                 original.budget,
+                &crate::store::ReadBudget::new(original.byte_limit),
             )?;
             let siblings = condition
                 .filter(|_| !corrections.is_empty())

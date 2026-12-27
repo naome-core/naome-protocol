@@ -557,6 +557,9 @@ def observations(p, root, index, export):
                       [link("science-rule", delta)])
     reading = s.document("occurrence", dict(positions=[5, 8], unit="m", mode="steady"))
     assess("difference", rise, delta, [link("reading", reading)], "supported")
+    bound = s.document("claim", dict(predicate="rise", unit="m", mode="steady", threshold=3),
+                       [link("evidence-rule", delta), link("reading", reading)])
+    assess("bound-difference", bound, delta, [link("reading", reading)], "refuted")
     audit = rule("audit", [dict(op="observe", test="all", count=1, field="complete", role="record", value=True),
                            dict(op="observe", test="present", role="comparison"),
                            dict(op="and", left=0, right=1)])
@@ -564,6 +567,9 @@ def observations(p, root, index, export):
     sample = s.document("occurrence", dict(complete=True))
     assess("complete", complete, audit, [link("record", sample), link("comparison", reading)], "supported")
     assess("no-comparison", complete, audit, [link("record", sample)], "refuted")
+    past = rule("past", [dict(op="observe", test="all", role="previous-result", field="complete", value=True)])
+    historical = s.document("claim", dict(predicate="past"), [link("science-rule", past)])
+    assess("historical-operand", historical, past, [link("previous-result", sample)], "unresolved")
     ancestry = rule("independent", p.spec["examples"]["witnesses"])
     claim = s.document("claim", dict(predicate="independent"), [link("science-rule", ancestry)])
     texts = [s.document("derivation", dict(label=i), [link("manuscript", parent)])

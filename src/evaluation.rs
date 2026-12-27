@@ -262,7 +262,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                     self.challenged(
                         scope,
                         &targets,
-                        |_| measurement,
+                        |_| [measurement],
                         &mut Receipt::default(),
                         &mut WithdrawalChecks::default()
                     ),
@@ -272,21 +272,21 @@ impl<'db> EvaluationContext<'_, 'db> {
                 blocked.insert(signature);
                 continue;
             }
-            if !self.challenged(scope, &targets, |_| measurement, out, withdrawals)? {
+            if !self.challenged(scope, &targets, |_| [measurement], out, withdrawals)? {
                 return Ok(signature);
             }
         }
         if !blocked.is_empty() {
-            self.challenged(scope, &blocked, |_| measurement, out, withdrawals)?;
+            self.challenged(scope, &blocked, |_| [measurement], out, withdrawals)?;
         }
         anyhow::bail!("no admissible {role} signature")
     }
 
-    fn challenged<'m>(
+    fn challenged<'m, M: IntoIterator<Item = MeasurementUse<'m>>>(
         &self,
         scope: &str,
         premises: &BTreeSet<Id>,
-        measurement: impl Fn(Id) -> MeasurementUse<'m>,
+        measurement: impl Fn(Id) -> M,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
     ) -> Result<bool> {
@@ -324,7 +324,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                         id,
                         &affected,
                         source_scope,
-                        |_| MeasurementUse::default(),
+                        |_| [MeasurementUse::default()],
                         out,
                         withdrawals,
                     )?;
@@ -334,12 +334,12 @@ impl<'db> EvaluationContext<'_, 'db> {
         Ok(open)
     }
 
-    fn check_notice<'m>(
+    fn check_notice<'m, M: IntoIterator<Item = MeasurementUse<'m>>>(
         &self,
         id: Id,
         targets: &[Id],
         scope: &str,
-        measurement: impl Fn(Id) -> MeasurementUse<'m>,
+        measurement: impl Fn(Id) -> M,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
     ) -> Result<bool> {
@@ -368,12 +368,14 @@ impl<'db> EvaluationContext<'_, 'db> {
             // over an unknown use, which in turn precludes complete exclusion.
             let mut applicability = WithdrawalApplicability::Excluded;
             for &target in targets {
-                let effect = notice.withdrawal(scope, measurement(target));
-                withdrawals.record(id, &[target], &effect);
-                if matches!(applicability, WithdrawalApplicability::Excluded)
-                    || matches!(effect, WithdrawalApplicability::Applies)
-                {
-                    applicability = effect;
+                for usage in measurement(target) {
+                    let effect = notice.withdrawal(scope, usage);
+                    withdrawals.record(id, target, &effect);
+                    if matches!(applicability, WithdrawalApplicability::Excluded)
+                        || matches!(effect, WithdrawalApplicability::Applies)
+                    {
+                        applicability = effect;
+                    }
                 }
             }
             match applicability {
@@ -494,7 +496,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                         self.challenged(
                             scope,
                             &BTreeSet::from([id, h]),
-                            |_| measurement,
+                            |_| [measurement],
                             &mut rejected,
                             &mut freshness_withdrawals,
                         ),
@@ -565,7 +567,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                 id,
                 &targets,
                 scope,
-                |_| MeasurementUse::default(),
+                |_| [MeasurementUse::default()],
                 &mut trace,
                 withdrawals,
             )?;
@@ -1104,6 +1106,7 @@ fn assess_in(
             &correction_keys(&policy)?,
             &policy,
             q.budget,
+            &assessment.read_budget,
         )?;
         let view = EvaluationContext {
             keys: policy.field("keys"),
@@ -1191,6 +1194,7 @@ fn assess_in(
                                 cases,
                                 evidence,
                                 out,
+                                &mut assessment.withdrawals,
                                 &mut pending_cases,
                             )?
                         {
@@ -1206,7 +1210,14 @@ fn assess_in(
                                 &[entry.id, entry.signature, arg, previous.receipt]);
                             continue;
                         }
-                        if entry.blocks_use(impact, arg, evidence, out) {
+                        if entry.blocks_use(
+                            impact,
+                            arg,
+                            None,
+                            evidence,
+                            out,
+                            &mut assessment.withdrawals,
+                        ) {
                             if impact == CorrectionImpact::Open {
                                 assessment.coverage_reasons.include_premises(&walk);
                             }
@@ -1220,21 +1231,17 @@ fn assess_in(
                 let docs = &view.evidence.inventory.documents;
                 let measurement =
                     MeasurementUse::for_argument(a, |id| docs.get(&id)).unwrap_or_default();
-                let reports = (c.report_rule() && !view.evidence.inventory.notices.is_empty())
-                    .then(|| {
-                        MeasurementUse::reports(
-                            premises.visited.iter().filter_map(|id| docs.get(id)),
-                            |id| docs.get(&id),
-                        )
-                    });
+                let reports = std::cell::LazyCell::new(|| {
+                    MeasurementUse::reports(a, |id| {
+                        docs.get(&id).filter(|_| premises.visited.contains(&id))
+                    })
+                });
                 ensure!(
                     !view.challenged(
                         &c.scope,
                         &premises.visited,
-                        |target| reports
-                            .as_ref()
-                            .and_then(|lookup| lookup(q.target, target))
-                            .unwrap_or(measurement),
+                        |target| measurement
+                            .uses(reports.as_ref().and_then(|resolve| resolve(target))),
                         out,
                         &mut assessment.withdrawals
                     )?,
@@ -1289,12 +1296,11 @@ fn assess_in(
         };
         let mut requirements_met = true;
         for &notice in &q.required_notices {
-            let endpoints = BTreeSet::from([notice]);
             let applies = out.applicable_notices.contains(&notice);
-            let excluded = out.frontier.is_empty() && withdrawals.excludes_notice(&endpoints);
-            let input_excluded =
-                out.frontier.is_empty() && correction_exclusions.contains_key(&notice);
-            if !(applies || excluded || input_excluded) {
+            let excluded = out.frontier.is_empty()
+                && (withdrawals.excludes_notice(notice)
+                    || correction_exclusions.contains_key(&notice));
+            if !(applies || excluded) {
                 assessment.coverage_reasons.unresolved_notice.insert(notice);
                 requirements_met = false;
             }

@@ -11,9 +11,10 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
+    rc::Rc,
 };
 
 use super::{
@@ -144,7 +145,7 @@ pub struct InventoryBudgetExceeded;
 /// Logical byte allowance and the policies and profiles already charged in this view.
 /// Only the remaining byte count may cross a horizon boundary.
 pub(crate) struct ReadBudget {
-    remaining: usize,
+    remaining: Rc<Cell<usize>>,
     read_policies: BTreeMap<Id, bool>,
     profiles: BTreeMap<Id, Vec<u8>>,
 }
@@ -152,21 +153,31 @@ pub(crate) struct ReadBudget {
 impl ReadBudget {
     pub(crate) fn new(remaining: usize) -> Self {
         Self {
-            remaining,
+            remaining: Rc::new(Cell::new(remaining)),
+            read_policies: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+        }
+    }
+
+    /// Independent verifications share the allowance, never cached authority.
+    pub(crate) fn shared_allowance(&self) -> Self {
+        Self {
+            remaining: self.remaining.clone(),
             read_policies: BTreeMap::new(),
             profiles: BTreeMap::new(),
         }
     }
 
     pub(crate) fn remaining(&self) -> usize {
-        self.remaining
+        self.remaining.get()
     }
 
     pub(crate) fn charge(&mut self, size: usize) -> Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(size)
-            .context(InventoryBudgetExceeded)?;
+        self.remaining.set(
+            self.remaining()
+                .checked_sub(size)
+                .context(InventoryBudgetExceeded)?,
+        );
         Ok(())
     }
 }
@@ -484,7 +495,7 @@ impl<'a> InventoryReader<'a> {
         Ok(access)
     }
 
-    pub(super) fn read_access(&self, id: Id, point_read: bool) -> Result<Id> {
+    pub(crate) fn read_access(&self, id: Id, point_read: bool) -> Result<Id> {
         self.archive.read_access_with(
             id,
             |key| self.contains(key),

@@ -155,7 +155,8 @@ pub enum ArchiveCommand {
     Publish { head: Id },
     /// List the complete inventories available for replication.
     Heads,
-    /// Capture a complete file atomically as a digest-checked descriptor for recover.
+    /// Capture a complete file atomically. Use its descriptor for recover or as
+    /// source-input with an optional byte_range on a scientific occurrence.
     Capture(DeferredArgs<research::CaptureArguments>),
     /// Verify and recover a complete chunked payload into a new file.
     ///

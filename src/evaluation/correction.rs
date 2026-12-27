@@ -25,6 +25,27 @@ pub(crate) struct MeasurementUse<'a> {
     event: Option<i64>,
 }
 
+pub(crate) struct ReportUse<'a> {
+    pub(super) coordinates: MeasurementUse<'a>,
+    pub(super) also_source: bool,
+}
+
+/// Search only the active links of an already bounded, in-memory inventory.
+pub(super) fn active_inputs<'a>(
+    mut pending: Vec<Id>,
+    lookup: impl Fn(Id) -> Option<&'a Document>,
+) -> BTreeSet<Id> {
+    let mut visited = BTreeSet::new();
+    while let Some(input) = pending.pop() {
+        if visited.insert(input)
+            && let Some(doc) = lookup(input)
+        {
+            pending.extend(doc.active_links().map(|edge| edge.target));
+        }
+    }
+    visited
+}
+
 impl<'a> MeasurementUse<'a> {
     pub(crate) fn from_reading(reading: &'a Document) -> Self {
         let mode = reading.text_field("mode");
@@ -118,41 +139,78 @@ impl<'a> MeasurementUse<'a> {
         })
     }
 
-    /// Only outcomes explicitly bound to a reporting claim have their own
-    /// coordinates. The report and its signature denote the same event.
+    /// A report can be an outcome of one argument and only a source of
+    /// another. Follow the signed arguments of this use, never its siblings
+    /// elsewhere in the archive or records reached only through provenance.
     pub(crate) fn reports(
-        records: impl Iterator<Item = &'a Document>,
+        owner: &'a Document,
         lookup: impl Fn(Id) -> Option<&'a Document>,
-    ) -> impl Fn(Id, Id) -> Option<Self> {
-        let mut reports = BTreeMap::new();
-        for argument in records {
-            if argument.argument_method() != Some(Method::DefinedRule) {
+    ) -> Option<impl Fn(Id) -> Option<ReportUse<'a>>> {
+        let claim = owner.one("claim").ok()?;
+        let statement = lookup(claim).filter(|c| c.report_rule())?;
+        let mut outcomes = BTreeSet::new();
+        let mut pending = vec![owner];
+        let mut seen = BTreeSet::new();
+        while let Some(arg) = pending.pop() {
+            if arg.one("claim").ok() != Some(claim) {
                 continue;
             }
-            let Ok(claim) = argument.one("claim") else {
-                continue;
-            };
-            let Some(statement) = lookup(claim).filter(|c| c.report_rule()) else {
-                continue;
-            };
-            for id in argument.roles("outcome") {
-                if let Some(report) = lookup(id)
-                    && report.kind == Kind::Occurrence
-                    && report.same_context(statement)
-                {
-                    reports.insert((claim, id), Self::from_reading(report));
-                }
+            if arg.kind == Kind::Assessment {
+                pending.extend(
+                    arg.roles("argument")
+                        .filter(|id| seen.insert(*id))
+                        .filter_map(&lookup)
+                        .filter(|doc| doc.kind == Kind::Argument),
+                );
+            } else if arg.argument_method() == Some(Method::DefinedRule) {
+                outcomes.extend(arg.roles("outcome"));
+            } else if arg.argument_method() == Some(Method::Delegated)
+                && let Ok(id) = arg.one("receipt")
+                && seen.insert(id)
+                && let Some(receipt) = lookup(id)
+                && receipt.kind == Kind::Assessment
+            {
+                pending.push(receipt);
             }
         }
-        move |claim, target| {
+        let sources = std::cell::OnceCell::new();
+        Some(move |target| {
             let doc = lookup(target)?;
-            let id = if doc.kind == Kind::Attestation && doc.text_field("role") == Some("outcome") {
-                doc.one("signed-original").ok()?
-            } else {
-                target
-            };
-            reports.get(&(claim, id)).copied()
-        }
+            let (id, report) =
+                if doc.kind == Kind::Attestation && doc.text_field("role") == Some("outcome") {
+                    let id = doc.one("signed-original").ok()?;
+                    (id, lookup(id)?)
+                } else {
+                    (target, doc)
+                };
+            (outcomes.contains(&id)
+                && report.kind == Kind::Occurrence
+                && report.same_context(statement))
+            .then(|| ReportUse {
+                coordinates: Self::from_reading(report),
+                also_source: sources
+                    .get_or_init(|| {
+                        let roots = outcomes
+                            .iter()
+                            .filter_map(|&id| lookup(id))
+                            .chain([statement])
+                            .flat_map(|doc| doc.roles("source-input"))
+                            .collect();
+                        active_inputs(roots, &lookup)
+                    })
+                    .contains(&target),
+            })
+        })
+    }
+
+    /// A signed outcome and a citation of the same original are independent
+    /// uses. Neither one can exclude a withdrawal for the other.
+    pub(crate) fn uses(self, report: Option<ReportUse<'a>>) -> impl Iterator<Item = Self> {
+        let common = report.as_ref().is_none_or(|r| r.also_source);
+        report
+            .map(|r| r.coordinates)
+            .into_iter()
+            .chain(common.then_some(self))
     }
 
     /// Notices can exclude a use on either known coordinate. A measured
@@ -519,52 +577,42 @@ impl WithdrawalChecks {
     pub(super) fn merge(&mut self, other: Self) {
         self.unresolved_notices.extend(other.unresolved_notices);
         for (notice, premises) in other.withdrawals {
-            let checked = self.withdrawals.entry(notice).or_default();
             for (target, excluded) in premises {
-                checked
-                    .entry(target)
-                    .and_modify(|previous| *previous &= excluded)
-                    .or_insert(excluded);
+                self.record_exclusion(notice, target, excluded);
             }
         }
         self.other_corrections.extend(other.other_corrections);
     }
 
-    pub(super) fn record_calibration(&mut self, notice: Id, calibration: Id, applies: bool) {
-        let applicability = if applies {
-            WithdrawalApplicability::Applies
-        } else {
-            WithdrawalApplicability::Excluded
-        };
-        self.record(notice, &[calibration], &applicability);
+    pub(super) fn record_exclusion(&mut self, notice: Id, target: Id, excluded: bool) {
+        self.withdrawals
+            .entry(notice)
+            .or_default()
+            .entry(target)
+            .and_modify(|previous| *previous &= excluded)
+            .or_insert(excluded);
     }
 
     pub(super) fn record(
         &mut self,
         notice: Id,
-        targets: &[Id],
+        target: Id,
         applicability: &WithdrawalApplicability,
     ) {
         if matches!(applicability, WithdrawalApplicability::Unknown(_)) {
             self.unresolved_notices.insert(notice);
         }
-        let excluded = matches!(applicability, WithdrawalApplicability::Excluded);
-        let premises = self.withdrawals.entry(notice).or_default();
-        for &target in targets {
-            premises
-                .entry(target)
-                .and_modify(|previous| *previous &= excluded)
-                .or_insert(excluded);
-        }
+        self.record_exclusion(
+            notice,
+            target,
+            matches!(applicability, WithdrawalApplicability::Excluded),
+        );
     }
 
-    pub(super) fn excludes_notice(&self, notices: &BTreeSet<Id>) -> bool {
-        let mut premises = notices
-            .iter()
-            .filter_map(|id| self.withdrawals.get(id))
-            .flat_map(BTreeMap::values)
-            .peekable();
-        premises.peek().is_some() && premises.all(|&excluded| excluded)
+    pub(super) fn excludes_notice(&self, notice: Id) -> bool {
+        self.withdrawals.get(&notice).is_some_and(|targets| {
+            !targets.is_empty() && targets.values().all(|&excluded| excluded)
+        })
     }
 
     pub(crate) fn excludes_target(&self, notice: Id, target: Id) -> bool {

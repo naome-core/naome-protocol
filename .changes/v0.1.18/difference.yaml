@@ -1,5 +1,5 @@
 kind: upgrade
-body: An admitted rule can compare changes in several named series with thresholds or inclusive intervals. A projection selects endpoints, extrema or indexed values. Receipts include the exact difference, the rule ID and the citing records.
+body: An admitted rule can compare changes in several named series with thresholds or inclusive intervals. A claim can bind a single reading to an evidence rule. A projection selects endpoints, extrema or indexed values. Receipts include the exact difference, the rule ID and the citing records.
 custom:
   area: Assessment
   action: Replace recorded-difference with a defined rule using the difference test. Read difference as an exact interval endpoint.

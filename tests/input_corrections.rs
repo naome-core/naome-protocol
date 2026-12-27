@@ -124,6 +124,86 @@ impl Study<'_> {
 }
 
 #[test]
+fn a_rule_cannot_read_a_corrected_observation_through_an_audit_role() -> Result<()> {
+    let db = Archive::memory()?;
+    let study = Study { archive: &db };
+    let source = db.blob(b"original", Id::blob(PUBLIC))?.id;
+    let proof = db.blob(b"correction", Id::blob(PUBLIC))?.id;
+    let cells = Cells::new(&db)?;
+    let row = cells.row(1);
+    let observed = study.record(
+        Kind::Occurrence,
+        json!({"accepted":true}),
+        vec![study.use_source(source, &row), cells.pin()],
+    )?;
+    let base = study.correction_policy(source)?;
+    let mut policy = db.read_head(
+        db.snapshot_id("before rules", Default::default())?,
+        base,
+        "read",
+    )?;
+    let mut cases = Vec::new();
+    for role in [
+        "observation",
+        "previous-result",
+        "previous-version",
+        "correction",
+    ] {
+        let rule = fixture::evidence_rule(
+            &db,
+            "verified",
+            json!([
+                {"op":"observe","test":"all","role":role,"field":"accepted","value":true}
+            ]),
+        )?;
+        policy.inputs.push(link("admit-definition", rule));
+        let claim = study.record(
+            Kind::Claim,
+            json!({"predicate":"verified"}),
+            vec![link("science-rule", rule)],
+        )?;
+        let arg = study.record(
+            Kind::Argument,
+            json!({"method":"defined-rule"}),
+            vec![
+                link("claim", claim),
+                link("science-rule", rule),
+                link(role, observed),
+            ],
+        )?;
+        cases.push((role, claim, arg));
+    }
+    let policy = db.document(&policy, Id::blob(PUBLIC))?;
+    let before = db.snapshot_id("before correction", Default::default())?;
+    let (notice, _) = study.notice(source, &row, proof, ISSUER)?;
+    let after = db.snapshot_id("corrected", [before].into())?;
+    for (role, claim, arg) in cases {
+        let q = fixture::query(claim, policy, &[arg])?;
+        let (old_id, old) = db.assess_and_deposit(before, &q)?;
+        let (id, current) = db.assess_and_deposit(after, &q)?;
+        assert_eq!(current.result, Some(Standing::Unresolved), "{role}");
+        if role == "observation" {
+            assert_eq!(old.result, Some(Standing::Supported));
+            assert_eq!(current.applicable_notices, [notice].into());
+        } else {
+            for result in [old, current] {
+                assert!(
+                    result
+                        .open_tasks
+                        .keys()
+                        .any(|k| k.code == "invalid_science_record")
+                );
+                assert!(result.branches.is_empty());
+            }
+        }
+        for receipt in [old_id, id] {
+            assert!(db.replay_local_assessment(receipt)?.matches);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn custody_routes_known_corrections_only_to_uses_of_their_declared_targets() -> Result<()> {
     use naome_protocol::store::custody::{Federation, ReviewOutcome};
     let archive = Archive::memory()?;
@@ -588,6 +668,11 @@ fn run_profile(archive: &Archive, mut grants: Vec<Link>, cases: [Value; 4]) -> R
         (&coarse_query, Status::Unknown, Standing::Unresolved),
         (&unknown_query, Status::Unknown, Standing::Unresolved),
     ] {
+        let (_, gaps) = assess_with_coverage(archive, &amended_head, query)?;
+        assert_eq!(
+            gaps.unresolved_notice.contains(&admitted),
+            status == Status::Unknown
+        );
         let mut query = query.clone();
         query.required_notices = vec![admitted];
         let receipt = assess(archive, &amended_head, &query)?;

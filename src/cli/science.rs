@@ -23,6 +23,12 @@ enum Command {
     },
     /// Recompute a reported value or an evaluator's conclusion without issuing a verdict.
     /// Use assess with a defined-rule argument to check notices and a claim.
+    ///
+    /// An occurrence can cite a blob or a capture descriptor as source-input.
+    /// byte_range selects [start,end) in bytes from zero. Omit it for the whole
+    /// source. chunk_bytes partitions the selected input for an interpreter.
+    /// For files, all blocks must be readable. Overlapping blocks are verified
+    /// and charged in full. Only a whole read verifies the file SHA-256.
     Compute {
         head: Id,
         policy: Id,
@@ -79,6 +85,9 @@ pub(super) fn capabilities() -> serde_json::Value {
         "relation_operands":["from_field","to_field","qualifier"],
         "source_interpretation":{
             "role":"interpret","window":"byte_range","end_exclusive":true,
+            "source_role":"source-input","blob":true,
+            "descriptor_scope":crate::payload::ORDERED_CHUNKS_SCOPE,
+            "offset_unit":"byte","first_offset":0,
             "max_bytes":crate::science::ScienceLimits::CEILINGS.source_bytes,
             "chunk_field":"chunk_bytes","max_chunks":crate::science::MAX_ITEMS,
             "max_chunk_bytes":crate::science::MAX_VALUE_BYTES,"policy_field":"require_source_bytes"

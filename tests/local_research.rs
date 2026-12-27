@@ -2956,3 +2956,108 @@ fn removed_commands_and_record_kinds_are_unavailable() -> Result<()> {
     assert!(!path.exists());
     Ok(())
 }
+
+#[test]
+fn compute_reads_captured_bytes_without_the_original_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("evidence.sqlite");
+    let cli = Cli(&path, root);
+    let insert = cli.records("trace", "run");
+    let data = b"\x00ABCDEFGHIJK\xff";
+    fs::write(root.join("input.bin"), data)?;
+    let mut files = vec![];
+    for width in ["2", "5"] {
+        files.push(cli.run(&[
+            "capture",
+            "input.bin",
+            "application/octet-stream",
+            "--chunk-size",
+            width,
+        ])?);
+    }
+    fs::remove_file(root.join("input.bin"))?;
+    let schema = support::definition(
+        &Archive::open(&path)?,
+        "native",
+        json!({"type":"bytes"}),
+        vec![],
+    )?;
+    fs::write(root.join("admit.json"), serde_json::to_vec(&[schema])?)?;
+    let policy = cli.run(&[
+        "science",
+        "admit",
+        "reader",
+        "admit.json",
+        "--require-source-bytes",
+    ])?;
+    let mut inputs = vec![];
+    for file in files {
+        let read = |end: u64| {
+            insert(
+                "occurrence",
+                json!({"byte_range":[1,end]}),
+                json!([
+                    {"role":"type","target":schema},{"role":"source-input","target":file}
+                ]),
+            )
+        };
+        inputs.push((read(12)?, read(u64::MAX)?, file));
+    }
+    let first = insert(
+        "occurrence",
+        json!({"byte_range":[0,1]}),
+        json!([
+            {"role":"type","target":schema},{"role":"source-input","target":inputs[0].2}
+        ]),
+    )?;
+    let head = cli.run(&["snapshot", "run"])?;
+    let crossing = inputs[0].0.clone();
+    for (input, invalid, file) in inputs {
+        let args = [
+            "science",
+            "compute",
+            identifier(&head),
+            identifier(&policy),
+            identifier(&input),
+        ];
+        let output = cli.run(&args)?;
+        assert_eq!(output["value"]["hex"], hex::encode(&data[1..12]));
+        assert_eq!(output["sources"], json!([[input, file]]));
+        assert_eq!(
+            output["source_reads"][identifier(&input)],
+            json!({"byte_range":[1,12],"total_bytes":13,"payload_sha256_verified":false})
+        );
+        let mut bad = args;
+        bad[4] = identifier(&invalid);
+        let failure = cli.reject(&bad, "invalid_source_range")?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&failure.stderr)?["input"],
+            invalid
+        );
+    }
+    // Damage an unselected block in this disposable database without
+    // changing its recorded length. Only the crossing read needs its bytes.
+    let broken = Id::blob(&data[4..6]);
+    assert_eq!(
+        rusqlite::Connection::open(&path)?
+            .execute("UPDATE objects SET data=x'0000' WHERE id=?", [broken])?,
+        1
+    );
+    let args = [
+        "science",
+        "compute",
+        identifier(&head),
+        identifier(&policy),
+        identifier(&first),
+    ];
+    assert_eq!(cli.run(&args)?["value"]["hex"], "00");
+    let mut bad = args;
+    bad[4] = identifier(&crossing);
+    let failure = cli.reject(&bad, "science_input_unavailable")?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&failure.stderr)?["input"],
+        json!(broken)
+    );
+    Ok(())
+}

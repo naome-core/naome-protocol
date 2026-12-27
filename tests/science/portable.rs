@@ -293,8 +293,12 @@ fn decoding_and_audit_follow_one_partition_of_the_exact_source_window() -> Resul
          local.get $ptr i64.load offset=25 i64.const 432 i64.eq i32.and
          i32.store8 i64.const 1",
     )?;
-    let source = study.db.blob(&[9, 4, 0, 3, 7, 2, 8], study.access)?.id;
-    let read = |size| {
+    let data = [9, 4, 0, 3, 7, 2, 8];
+    let blob = study.db.blob(&data, study.access)?.id;
+    let file = study
+        .db
+        .capture(&data[..], "application/octet-stream", 2, study.access)?;
+    let read = |source, size| {
         study.put(
             Kind::Occurrence,
             json!({"byte_range":[1,6],"chunk_bytes":size}),
@@ -308,11 +312,13 @@ fn decoding_and_audit_follow_one_partition_of_the_exact_source_window() -> Resul
             vec![link("audit-source", checker), link("observation", id)],
         )
     };
-    let observed = read(2)?;
+    let observed = read(blob, 2)?;
     let checked_read = audited(observed)?;
-    let different = read(3)?;
+    let from_file = read(file, 2)?;
+    let file_audit = audited(from_file)?;
+    let different = read(blob, 3)?;
     let failed = audited(different)?;
-    let empty = read(0)?;
+    let empty = read(blob, 0)?;
     let narrow = study.grants(Permissions {
         limits: ScienceLimits {
             source_bytes: 4,
@@ -337,6 +343,7 @@ fn decoding_and_audit_follow_one_partition_of_the_exact_source_window() -> Resul
             ..Default::default()
         })?,
     )?;
+    let file_query = study.query(rule, file_audit, q.policy)?;
     let view = study.db.snapshot("blocked inputs", Default::default())?;
     let mut recipient = Archive::memory()?;
     let head = recipient.import_trusted_bundle(&study.db.export(&view, "read")?)?;
@@ -345,6 +352,16 @@ fn decoding_and_audit_follow_one_partition_of_the_exact_source_window() -> Resul
         let ok = run(policy, checked_read)?;
         assert_eq!(json!(ok.value)["value"], json!([432, 1]));
         assert_eq!(ok.source_reads[&observed].chunk_bytes, Some(2));
+        let captured = run(policy, file_audit)?;
+        assert_eq!(captured.value, ok.value);
+        assert_eq!(captured.audits[&from_file], [checker].into());
+        let read = &captured.source_reads[&from_file];
+        assert_eq!(read.byte_range, [1, 6]);
+        assert_eq!(read.chunk_bytes, Some(2));
+        assert_eq!(read.interpreter, Some(decoder));
+        assert_eq!(read.payload_sha256_verified, Some(false));
+        rejects(run(narrow, from_file), Problem::Limit)?;
+        checked(db, head, &file_query, Standing::Supported)?;
         assert_eq!(ok.wasm[&append].calls, 3);
         assert_eq!(ok.wasm[&checker].calls, 1);
         assert_eq!(

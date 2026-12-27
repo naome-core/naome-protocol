@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub struct CaptureArguments {
     pub(super) file: PathBuf,
     pub(super) media: String,
+    /// Storage block size in bytes. An interpreter partitions its input independently.
     #[arg(long, default_value_t = 1048576)]
     pub(super) chunk_size: usize,
     #[arg(long)]

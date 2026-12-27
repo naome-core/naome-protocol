@@ -13,7 +13,7 @@ use std::{
     io::{Read, Write},
 };
 
-const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";
+pub(crate) const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";
 pub(crate) const CAPTURED_EVIDENCE_SCOPE: &str = "captured-evidence";
 
 /// Compare the media type independently of spelling and parameters. The exact
@@ -293,13 +293,8 @@ impl Document {
         self.kind == Kind::Descriptor && self.scope == ORDERED_CHUNKS_SCOPE
     }
 
-    pub(crate) fn materialize(
-        &self,
-        budget: u64,
-        mut output: impl Write,
-        mut resolve: impl FnMut(Id, u64) -> Result<Vec<u8>>,
-    ) -> Result<u64> {
-        use PayloadCheckOutcome::{BudgetExhausted, IntegrityMismatch, InvalidDescriptor};
+    pub(crate) fn payload_header(&self) -> Result<(u64, &str)> {
+        use PayloadCheckOutcome::InvalidDescriptor;
         ensure!(
             self.is_chunk_descriptor()
                 && self.text_field("algorithm") == Some("SHA-256")
@@ -315,15 +310,33 @@ impl Document {
                     .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
             InvalidDescriptor
         );
+        Ok((length, expected))
+    }
+
+    /// The same canonical offsets govern full reconstruction and source windows.
+    pub(crate) fn chunk_at(edge: &crate::profile::Link, offset: u64) -> Result<Id> {
+        ensure!(
+            edge.role == "chunk"
+                && edge.qualifier == offset.to_string()
+                && !edge.target.is_record(),
+            PayloadCheckOutcome::InvalidDescriptor
+        );
+        Ok(edge.target)
+    }
+
+    pub(crate) fn materialize(
+        &self,
+        budget: u64,
+        mut output: impl Write,
+        mut resolve: impl FnMut(Id, u64) -> Result<Vec<u8>>,
+    ) -> Result<u64> {
+        use PayloadCheckOutcome::{BudgetExhausted, IntegrityMismatch, InvalidDescriptor};
+        let (length, expected) = self.payload_header()?;
         ensure!(length <= budget, BudgetExhausted);
         let mut digest = Sha256::new();
         let mut offset = 0u64;
         for e in &self.inputs {
-            ensure!(
-                e.role == "chunk" && e.qualifier == offset.to_string() && !e.target.is_record(),
-                InvalidDescriptor
-            );
-            let b = resolve(e.target, length - offset)?;
+            let b = resolve(Self::chunk_at(e, offset)?, length - offset)?;
             ensure!(!b.is_empty(), InvalidDescriptor);
             offset = offset
                 .checked_add(b.len() as u64)

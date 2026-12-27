@@ -901,6 +901,9 @@ mod evidence;
 #[path = "science/sources.rs"]
 mod sources;
 
+#[path = "science/files.rs"]
+mod files;
+
 #[path = "science/execution.rs"]
 mod execution;
 

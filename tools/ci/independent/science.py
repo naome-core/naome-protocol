@@ -711,6 +711,7 @@ class Calculation:
         operands = {}
         ids = set()
         for name in step.get("roles", [role]):
+            check(name not in {"correction", "previous-result", "previous-version"})
             chosen = {(e["target"], e["qualifier"]) for e in original["inputs"] if e["role"] == name}
             fixed = {(e["target"], e["qualifier"]) for e in claim["inputs"] if e["role"] == name}
             check(not fixed or chosen == fixed)

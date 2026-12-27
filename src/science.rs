@@ -19,6 +19,7 @@ mod comparison;
 mod definition;
 mod evaluator;
 mod evidence;
+mod inputs;
 mod number;
 mod policy;
 mod portable;
@@ -35,7 +36,7 @@ use crate::evaluation::{Receipt, Standing};
 use crate::{
     profile::{Document, Kind, RESEARCH_POLICY},
     store::{Archive, InventoryBudgetExceeded, ReadBudget},
-    wire::{Id, Record},
+    wire::Id,
 };
 use Problem::*;
 use anyhow::{Context, Result, bail, ensure};
@@ -47,6 +48,7 @@ use definition::{Bindings, Type};
 #[cfg(feature = "cli")]
 pub(crate) use evidence::OBSERVATIONS;
 pub(crate) use evidence::{Comparison, IntervalTest};
+pub(crate) use inputs::{Read, walk_sources};
 pub use number::Fraction;
 pub use policy::{MachineUse, Permissions, ScienceLimits, WasmGrant, WasmUse};
 #[cfg(feature = "cli")]
@@ -183,6 +185,7 @@ problems! {
     UnverifiedExecution => "execution_proof_required",
     InvalidExecution => "invalid_execution_proof",
     InvalidRange => "invalid_source_range",
+    InvalidPayload => "invalid_source_payload",
 
     InvalidProposals => "invalid_generated_plans",
 
@@ -307,7 +310,7 @@ pub struct Calculation {
     pub derivations: BTreeMap<Id, Value>,
     /// Each pair identifies the citing occurrence and its original source.
     pub sources: BTreeSet<(Id, Id)>,
-    /// Occurrences whose token expansion matched the complete cited blob.
+    /// Occurrences whose bytes matched the complete source.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub matched_source_bytes: BTreeSet<Id>,
     /// Checked excerpts and source programs, keyed by occurrence.
@@ -371,7 +374,7 @@ type Documents = BTreeMap<Id, Document>;
 /// Every byte read passes through the caller's pinned, budgeted view.
 pub(crate) struct Inputs<'a> {
     pub docs: &'a Documents,
-    pub read_blob: Option<&'a mut dyn FnMut(Id) -> Result<Vec<u8>>>,
+    pub reader: Option<&'a mut dyn source::SourceReader>,
 }
 
 // A projected series can supply different declared types to several parameters.
@@ -384,7 +387,7 @@ enum Members<'a> {
 /// of policy, horizon, subject or scope.
 struct Engine<'a> {
     docs: &'a Documents,
-    read_blob: Option<&'a mut dyn FnMut(Id) -> Result<Vec<u8>>>,
+    reader: Option<&'a mut dyn source::SourceReader>,
     target: &'a Document,
     grants: policy::Grants,
     types: BTreeMap<Id, Rc<Type>>,
@@ -412,7 +415,7 @@ impl<'a> Engine<'a> {
     ) -> Result<Self> {
         Ok(Self {
             docs: inputs.docs,
-            read_blob: inputs.read_blob,
+            reader: inputs.reader,
             target,
             grants: policy::Grants::read(policy)?,
             types: BTreeMap::new(),
@@ -767,15 +770,23 @@ pub(crate) fn load_inputs(
 ) -> Result<Documents> {
     ensure!(budget <= crate::evaluation::MAX_EVALUATION_STEPS, Limit);
     let mut docs = Documents::new();
-    let walk = Archive::walk_inputs(roots, budget, crate::store::EVIDENCE_DEPTH, |id| {
-        let raw = horizon.resolve_bounded(id, bytes)?;
-        if !id.is_record() {
-            return Ok(vec![]);
-        }
-        let record = Record::decode(&raw)?;
-        docs.insert(id, Document::decode(&record)?);
-        Ok(record.inputs().collect())
-    })
+    let walk = walk_sources(
+        roots,
+        budget,
+        |_| true,
+        |id, mode| {
+            if mode == Read::ChunkAccess {
+                horizon.readable_bounded(id, bytes)?;
+                Ok(vec![])
+            } else {
+                horizon.resolve_bounded(id, bytes)
+            }
+        },
+        |id, _, doc| {
+            docs.insert(id, doc?);
+            Ok(())
+        },
+    )
     .context(Limit)?;
     ensure!(walk.step_budget.is_empty(), Budget);
     ensure!(walk.depth_limit.is_empty(), Depth);
@@ -821,11 +832,11 @@ impl Archive {
             roots.extend(unit);
             let docs = load_inputs(&horizon, &roots, budget, &mut bytes)?;
             let target = docs.get(&input).context(Invalid)?;
-            let mut read = |id| horizon.resolve_bounded(id, &mut bytes);
+            let mut read = (&horizon, &mut bytes);
             let mut engine = Engine::new(
                 Inputs {
                     docs: &docs,
-                    read_blob: Some(&mut read),
+                    reader: Some(&mut read),
                 },
                 &policy,
                 target,

@@ -156,7 +156,7 @@ impl Engine<'_> {
             self.spend(1 + token.len())?;
             pending.extend(args.iter().rev());
         }
-        if doc.fields.contains_key("byte_range") {
+        if source.is_record() || doc.fields.contains_key("byte_range") {
             ensure!(
                 self.read_source(id, doc, source, None)? == bytes,
                 SourceMismatch(id)

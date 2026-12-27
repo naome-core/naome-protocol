@@ -106,7 +106,7 @@ impl EvaluationContext<'_, '_> {
                 for coordinates in uses.get(&calibration).into_iter().flatten() {
                     let applies = notice.calibration_applies(&claim.scope, *coordinates)?;
                     if current.is_some() {
-                        withdrawals.record_calibration(id, calibration, applies);
+                        withdrawals.record_exclusion(id, calibration, !applies);
                     }
                     if applies {
                         applicable_uses.push((calibration, *coordinates));
@@ -224,7 +224,7 @@ impl EvaluationContext<'_, '_> {
         let report_challenged = self.challenged(
             &self.evidence.inventory.documents[&id].scope,
             &premises.visited,
-            |_| measurement,
+            |_| [measurement],
             out,
             withdrawals,
         )?;
@@ -310,7 +310,7 @@ impl EvaluationContext<'_, '_> {
                 }
                 let applies = notice.calibration_applies(scope, measurement)?;
                 if first.is_some() {
-                    withdrawals.record_calibration(id, target, applies);
+                    withdrawals.record_exclusion(id, target, !applies);
                 }
                 if !applies {
                     out.check(
@@ -382,7 +382,7 @@ impl EvaluationContext<'_, '_> {
                     "admitted direct identity evidence under the recipient policy",
                     &inputs,
                 );
-                withdrawals.record(id, &[target], &applicability);
+                withdrawals.record(id, target, &applicability);
                 match applicability {
                     WithdrawalApplicability::Excluded => {
                         out.check(

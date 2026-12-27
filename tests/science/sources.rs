@@ -474,6 +474,12 @@ fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -
 #[cfg(feature = "cli")]
 #[test]
 fn a_declared_region_cannot_narrow_a_whole_source_read() -> Result<()> {
+    check_whole_source(false)?;
+    check_whole_source(true)
+}
+
+#[cfg(feature = "cli")]
+fn check_whole_source(file: bool) -> Result<()> {
     use naome_protocol::fixture;
     let mut study = Study::new()?;
     let count = study.count()?;
@@ -493,7 +499,13 @@ fn a_declared_region_cannot_narrow_a_whole_source_read() -> Result<()> {
     let loc = study.define(json!({"type":"rule","parameters":["change","use"],"steps":[
         {"op":"input","name":"change"},{"op":"input","name":"use"},{"op":"equal","left":0,"right":1}
     ]}), vec![named("parameter","change",count),named("parameter","use",count)])?;
-    let source = study.db.blob(b"49", study.access)?.id;
+    let source = if file {
+        study
+            .db
+            .capture(&b"49"[..], "text/plain", 1, study.access)?
+    } else {
+        study.db.blob(b"49", study.access)?.id
+    };
     let point = |index| json!({"profile":loc,"selector":[index,1]});
     let cite = |fields, link_type| {
         study.put(

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, RESEARCH_POLICY},
-    store::{Archive, InventoryReader, Snapshot},
+    store::{Archive, InventoryReader, ReadBudget, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -86,7 +86,10 @@ impl Archive {
                     return Ok(None);
                 };
                 extra.extend(&inputs);
-                // Only an explicit range may narrow a whole-blob read. A
+                if source.is_record() {
+                    extra.insert(source);
+                }
+                // Only an explicit range may narrow a whole-source read. A
                 // scalar citation needs its type to distinguish the two.
                 extra.extend(
                     inventory
@@ -117,6 +120,7 @@ impl Archive {
                     &policy,
                     budget,
                     &inputs,
+                    &ReadBudget::new(super::default_byte_limit()),
                 );
             }
             correction_signature(
@@ -174,16 +178,17 @@ impl Archive {
         let n = horizon.read(notice)?;
         ensure!(n.kind == Kind::Notice, "expected notice");
         let correction_notice = Notice(&n);
-        let mut input_correction = DependencyCorrection::is_correction(&n)
-            .then(|| DependencyCorrection::parse(&n, horizon))
-            .transpose()?;
-        let has_calibration = input_correction.is_none() && n.roles("calibration").next().is_some();
+        let is_input = DependencyCorrection::is_correction(&n);
+        let has_calibration = !is_input && n.roles("calibration").next().is_some();
         let targets = correction_notice.target_endpoints();
         ensure!(
-            input_correction.is_some() || has_calibration || !targets.is_empty(),
+            is_input || has_calibration || !targets.is_empty(),
             "missing notice target"
         );
         let (inventory, mut frontier, unscanned) = ReadInventory::bounded(horizon, budget)?;
+        let mut input_correction = is_input
+            .then(|| DependencyCorrection::parse(&n, horizon))
+            .transpose()?;
         let docs = &inventory.documents;
         let evidence = EvidenceView {
             horizon,
@@ -203,7 +208,13 @@ impl Archive {
             );
             if let Some(correction) = &mut input_correction {
                 if frontier.is_empty() {
-                    correction.bind(&n, evidence, &policy, budget);
+                    correction.bind(
+                        &n,
+                        evidence,
+                        &policy,
+                        budget,
+                        &ReadBudget::new(super::default_byte_limit()),
+                    );
                 }
                 correction_authority = correction_signature(
                     horizon,
@@ -414,9 +425,19 @@ fn trace_notice_impact(
     mut warrant_users: impl FnMut(Id) -> Result<BTreeSet<Id>>,
 ) -> Result<BTreeSet<Id>> {
     let withdrawal = calibration.is_none() && notice.action() == Some("withdraw");
-    let reports = withdrawal.then(|| MeasurementUse::reports(docs.values(), |id| docs.get(&id)));
+    let lookup = |id| docs.get(&id);
+    let report_exclusions = |id| {
+        let owner = lookup(id)?;
+        let report = MeasurementUse::reports(owner, lookup)?;
+        Some(move |target| {
+            report(target).is_some_and(|binding| {
+                !binding.also_source
+                    && notice.excludes_current_withdrawal(&owner.scope, binding.coordinates)
+            })
+        })
+    };
     let argument_excluded = |id: Id, argument: &Document| {
-        if linked_uses.contains(&id) || argument.kind != Kind::Argument {
+        if argument.kind != Kind::Argument || linked_uses.contains(&id) {
             return false;
         }
         if let Some(limits) = calibration {
@@ -424,51 +445,62 @@ fn trace_notice_impact(
                 .roles("calibration")
                 .any(|cal| initial.contains(&cal) && limits.excludes(argument, docs.get(&cal)));
         }
-        let Some(reports) = &reports else {
+        if !withdrawal {
             return false;
-        };
+        }
         let common = MeasurementUse::for_argument(argument, |id| docs.get(&id)).unwrap_or_default();
         if notice.excludes_current_withdrawal(&argument.scope, common) {
             return true;
         }
-        let Ok(claim) = argument.one("claim") else {
+        let Some(excludes) = report_exclusions(id) else {
             return false;
         };
-        initial.iter().all(|&target| {
-            reports(claim, target).is_some_and(|measured| {
-                notice.excludes_current_withdrawal(&argument.scope, measured)
-            })
-        })
+        let mut exclusions = initial.iter().copied().map(&excludes);
+        let Some(first) = exclusions.next() else {
+            return false;
+        };
+        if exclusions.all(|excluded| excluded == first) {
+            return first;
+        }
+        // Only a mixed withdrawal needs to distinguish which other targets
+        // are reachable. Search the already bounded inventory without I/O.
+        let inputs = super::correction::active_inputs(vec![id], lookup);
+        initial.intersection(&inputs).copied().all(excludes)
     };
     let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
     let mut excluded_uses = BTreeSet::new();
+    if withdrawal || calibration.is_some() {
+        excluded_uses.extend(
+            docs.iter()
+                .filter_map(|(&id, doc)| argument_excluded(id, doc).then_some(id)),
+        );
+    }
     let mut direct = BTreeSet::new();
     for (&id, d) in docs {
         if matches!(d.kind, Kind::Notice | Kind::Attestation | Kind::Policy) {
             continue;
         }
         if withdrawal || calibration.is_some() {
-            let excluded = match d.kind {
-                Kind::Argument => argument_excluded(id, d),
-                Kind::Occurrence if calibration.is_some() => {
-                    d.roles("calibration").any(|id| initial.contains(&id))
-                        && calibration.is_some_and(|limits| limits.excludes(d, None))
-                }
-                Kind::Occurrence if d.fields.contains_key("gauge") => {
-                    notice.excludes_current_withdrawal(&d.scope, MeasurementUse::from_reading(d))
-                }
-                Kind::Assessment => {
-                    let mut arguments = d.roles("argument").peekable();
-                    arguments.peek().is_some()
-                        && arguments
-                            .all(|id| docs.get(&id).is_some_and(|doc| argument_excluded(id, doc)))
-                        && !d
-                            .inputs
-                            .iter()
-                            .any(|edge| edge.role != "dependency" && initial.contains(&edge.target))
-                }
-                _ => false,
-            };
+            let excluded =
+                match d.kind {
+                    Kind::Occurrence if calibration.is_some() => {
+                        d.roles("calibration").any(|id| initial.contains(&id))
+                            && calibration.is_some_and(|limits| limits.excludes(d, None))
+                    }
+                    Kind::Occurrence if d.fields.contains_key("gauge") => notice
+                        .excludes_current_withdrawal(&d.scope, MeasurementUse::from_reading(d)),
+                    Kind::Assessment => {
+                        let mut arguments = d.roles("argument").peekable();
+                        arguments.peek().is_some()
+                            && arguments.all(|id| {
+                                excluded_uses.contains(&id) && docs[&id].kind == Kind::Argument
+                            })
+                            && !d.inputs.iter().any(|edge| {
+                                edge.role != "dependency" && initial.contains(&edge.target)
+                            })
+                    }
+                    _ => false,
+                };
             if excluded {
                 excluded_uses.insert(id);
             }
@@ -483,7 +515,21 @@ fn trace_notice_impact(
         {
             direct.insert(id);
         }
+        let reports = std::cell::LazyCell::new(|| report_exclusions(id));
         for edge in d.active_links() {
+            // A receipt also lists the report as a flat dependency. Route a
+            // disjoint observation through its actual uses, never this shortcut.
+            if withdrawal
+                && d.kind == Kind::Assessment
+                && edge.role == "dependency"
+                && initial.contains(&edge.target)
+                && d.dependency_role(edge) == crate::profile::DependencyRole::ReceiptContext
+                && reports
+                    .as_ref()
+                    .is_some_and(|excludes| excludes(edge.target))
+            {
+                continue;
+            }
             if matches!(
                 edge.role.as_str(),
                 "source-calibration" | "recipient-calibration"

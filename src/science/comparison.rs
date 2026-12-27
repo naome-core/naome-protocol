@@ -25,7 +25,7 @@ pub(crate) fn compare_study(
     let mut engine = Engine::new(
         Inputs {
             docs: &docs,
-            read_blob: None,
+            reader: None,
         },
         policy,
         plan,

@@ -123,7 +123,7 @@ impl super::EvaluationContext<'_, '_> {
         let (calculation, verdict) = science::evaluate(
             science::Inputs {
                 docs: &self.evidence.inventory.documents,
-                read_blob: Some(&mut |id| self.evidence.horizon.resolve_bounded(id, bytes)),
+                reader: Some(&mut (self.evidence.horizon, bytes)),
             },
             &self.policy,
             claim,
@@ -210,7 +210,7 @@ impl super::EvaluationContext<'_, '_> {
             blocked |= self.challenged(
                 &claim.scope,
                 &walk.closure.visited,
-                |_| Default::default(),
+                |_| [Default::default()],
                 out,
                 &mut assessment.withdrawals,
             )?;
@@ -237,11 +237,7 @@ impl super::EvaluationContext<'_, '_> {
             let interpretation = science::synthesize(
                 science::Inputs {
                     docs: &self.evidence.inventory.documents,
-                    read_blob: Some(&mut |id| {
-                        self.evidence
-                            .horizon
-                            .resolve_bounded(id, &mut assessment.read_budget)
-                    }),
+                    reader: Some(&mut (self.evidence.horizon, &mut assessment.read_budget)),
                 },
                 &self.policy,
                 claim,

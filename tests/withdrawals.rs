@@ -1491,6 +1491,15 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
     )?;
     fixture::sign(&archive, disjoint, SCOPE, "input-correction", 9)?;
     let before = archive.snapshot("report with disjoint erratum", [case.s0].into())?;
+    policy.inputs.retain(|e| e.role != "compare-selector");
+    let unverified = Query {
+        policy: archive.document(&policy, public)?,
+        ..query.clone()
+    };
+    let cut = archive.snapshot("unadmitted selector", [before.id()?].into())?;
+    let (blocked, gaps) = assess_with_coverage(&archive, &cut, &unverified)?;
+    assert_eq!(blocked.result, Some(Standing::Unresolved));
+    assert_eq!(gaps.unresolved_notice, [disjoint].into());
     query.required_notices = vec![disjoint];
     let original = assess(&archive, &before, &query)?;
     assert_eq!(original.result, Some(Standing::Refuted));

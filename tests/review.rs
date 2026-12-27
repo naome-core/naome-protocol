@@ -2506,7 +2506,7 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
     let record = |kind, subject, fields, links| put(&db, kind, subject, scope, fields, links);
     let feature = record(Kind::Occurrence, "baseline", json!({}), vec![])?;
     let cutoff = db.snapshot_id("features", Default::default())?;
-    let measure = |subject, specimen_name, final_position| -> Result<_> {
+    let measure = |subject, specimen_name, final_position, binding: &str| -> Result<_> {
         let specimen = record(Kind::Occurrence, specimen_name, json!({}), vec![])?;
         let reading = record(
             Kind::Occurrence,
@@ -2518,7 +2518,7 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
             Kind::Claim,
             subject,
             json!({"predicate":"raw-change-above","unit":"um","threshold":0}),
-            vec![link("evidence-rule", fixture::difference(&db)?)],
+            vec![link(binding, fixture::difference(&db)?)],
         )?;
         let arg = record(
             Kind::Argument,
@@ -2534,9 +2534,9 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
         let query: Query = fixture::query(claim, policy, &[arg])?;
         Ok((query, reading))
     };
-    let (old, superseded) = measure("beam A", "discarded specimen", 2)?;
-    let (mut current, replacement) = measure("beam A", "replacement specimen", 3)?;
-    let (other, _) = measure("beam B", "separate specimen", 4)?;
+    let (old, superseded) = measure("beam A", "discarded specimen", 2, "evidence-rule")?;
+    let (mut current, replacement) = measure("beam A", "replacement specimen", 3, "evidence-rule")?;
+    let (other, _) = measure("beam B", "separate specimen", 4, "science-rule")?;
     let before = db.snapshot_id("before correction", Default::default())?;
     let (prior, _) = db.assess_and_deposit(before, &old)?;
     current.previous_receipts = vec![prior];
@@ -2551,7 +2551,12 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
     let mut ids = Vec::new();
     for query in [&current, &other] {
         let (receipt, result) = db.assess_and_deposit(after, query)?;
-        assert_eq!(result.result, Some(Standing::Supported));
+        assert_eq!(
+            result.result,
+            Some(Standing::Supported),
+            "{:?}",
+            result.obligations()
+        );
         assert!(result.visible_notices.contains(&notice));
         assert!(result.applicable_notices.is_empty());
         ids.push(receipt);
@@ -2584,23 +2589,47 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
     assert_verified(&peer, &request, &expected)?;
     // The signed comparison still records its earlier horizon. A delegate
     // relies on the replacement measurement, as does a direct reviewer.
-    fixture::sign(&db, expected[0], scope, "assessor", 9)?;
-    let delegate = record(
-        Kind::Argument,
-        "beam A",
-        json!({"method":"delegated"}),
-        vec![link("claim", current.target), link("receipt", expected[0])],
-    )?;
-    let forwarded = fixture::query(current.target, policy, &[delegate])?;
+    let delegate = |subject, claim, receipt, additional: Option<Id>| {
+        fixture::sign(&db, receipt, scope, "assessor", 9)?;
+        let mut links = vec![link("claim", claim), link("receipt", receipt)];
+        links.extend(additional.map(|id| link("material", id)));
+        let arg = record(
+            Kind::Argument,
+            subject,
+            json!({"method":"delegated"}),
+            links,
+        )?;
+        fixture::query(claim, policy, &[arg])
+    };
+    let forwarded = delegate("beam A", current.target, expected[0], None)?;
+    let reused = delegate("beam A", current.target, expected[0], Some(superseded))?;
+    let pinned = delegate("beam B", other.target, expected[1], None)?;
     let signed = db.snapshot("delegation", [horizon.id()?].into())?;
     let (id, result) = db.assess_and_deposit(signed.id()?, &forwarded)?;
-    assert_eq!(result.result, Some(Standing::Supported), "{:?}", result.obligations());
+    assert_eq!(
+        result.result,
+        Some(Standing::Supported),
+        "{:?}",
+        result.obligations()
+    );
     assert!(result.applicable_notices.is_empty());
     assert!(result.dependencies.contains(&replacement));
     assert!(!result.dependencies.contains(&superseded));
     let impact = db.impact_with_policy(&signed, notice, 10_000, Some(policy))?;
-    assert!(!impact.by_kind["argument"].contains(&delegate));
+    assert!(!impact.by_kind["argument"].contains(&forwarded.arguments[0]));
+    assert!(impact.by_kind["argument"].contains(&reused.arguments[0]));
     assert!(!impact.by_kind["assessment"].contains(&expected[0]));
+    let direct = evaluation::assess(&db, &signed, &reused)?;
+    assert_eq!(direct.result, Some(Standing::Unresolved));
+    assert_eq!(direct.applicable_notices, [notice].into());
+    let fixed = evaluation::assess(&db, &signed, &pinned)?;
+    assert_eq!(fixed.result, Some(Standing::Unresolved));
+    assert!(fixed.applicable_notices.is_empty());
+    assert!(
+        fixed
+            .obligations()
+            .contains("a pinned rule or formal goal requires a checked computation")
+    );
     let active = record(
         Kind::Notice,
         "beam A",
@@ -2909,14 +2938,9 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
         fixture::sign(&db, arg, "case", "data-origin", 7)?;
         Ok(arg)
     };
-    let direct = fixture::query(
-        claim,
-        policy,
-        &[
-            application(&[censored, missing])?,
-            application(&[missing, event])?,
-        ],
-    )?;
+    let first = application(&[censored, missing])?;
+    let second = application(&[missing, event])?;
+    let direct = fixture::query(claim, policy, &[first, second])?;
     let mut invalid = vec![application(&[event])?, application(&[event, censored])?];
     for wrong in [json!(-1), json!(0.5), json!(18446744073709551616u128)] {
         invalid.push(application(&[
@@ -2994,7 +3018,7 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
             .iter()
             .any(|e| e.to_string().contains("unadmitted_definition"))
     );
-    let peer = Archive::open(&path)?;
+    let mut peer = Archive::open(&path)?;
     let enclosed = peer.snapshot("independent result", [head].into())?;
     for receipt in [id, next, checked] {
         assert!(peer.replay_assessment(&enclosed, receipt)?.matches);
@@ -3035,32 +3059,141 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
     local.fields.get_mut("keys").unwrap()["notice"] = json!([fixture::public_key(9)]);
     let admitted = db.document(&local, Id::blob(PUBLIC))?;
     let signature = fixture::sign(&db, missing, "case", "outcome", 8)?;
-    for (target, at) in [(missing, 1), (signature, 1), (missing, 2)] {
+    let single = |arg| -> Result<_> {
+        let (receipt, _) = db.assess_and_deposit(cut.id()?, &with_argument(&direct, arg))?;
+        Ok((arg, receipt, build(receipt)?))
+    };
+    let arms = [single(first)?, single(second)?];
+    // The same record can also be a source instead of an outcome. Its
+    // event cannot establish the date of the use in this third arm.
+    let other_end = observe(conditions[1], json!(["observed", 40]))?;
+    let derive = |source| -> Result<_> {
+        let derived = put(
+            Kind::Occurrence,
+            json!({"values":{"end":["observed",29]},"event":1}),
+            vec![
+                time.kind(),
+                link("condition", conditions[0]),
+                link("source-input", source),
+            ],
+        )?;
+        fixture::sign(&db, derived, "case", "outcome", 8)?;
+        Ok(derived)
+    };
+    let copy = derive(missing)?;
+    let third = application(&[copy, other_end])?;
+    let indirect = application(&[derive(copy)?, other_end])?;
+    let unrelated = application(&[censored, other_end])?;
+    let separate = db.snapshot("individually signed arms", [head].into())?;
+    assert_eq!(
+        evaluation::assess(&db, &separate, &with_argument(&direct, third))?.result,
+        Some(Standing::Supported)
+    );
+    let required = |query: &Query, notice| Query {
+        policy: admitted,
+        required_notices: vec![notice],
+        ..query.clone()
+    };
+    let (label, _) = db.assess_and_deposit(
+        separate.id()?,
+        &Query {
+            policy: admitted,
+            ..with_argument(&direct, first)
+        },
+    )?;
+    let combined = |other| -> Result<_> {
+        let q = fixture::query(claim, admitted, &[first, other])?;
+        let (receipt, result) = db.assess_and_deposit(separate.id()?, &q)?;
+        assert_eq!(result.result, Some(Standing::Supported));
+        let forwarded = build(receipt)?;
+        Ok((q, receipt, forwarded))
+    };
+    let pairs = [combined(unrelated)?, combined(third)?, combined(indirect)?];
+    let signed_pairs = db.snapshot("signed pairs", [separate.id()?].into())?;
+    let withdraw = |targets: &[Id], at: i64| -> Result<_> {
         let notice = put(
             Kind::Notice,
             json!({"action":"withdraw","interval":[at,at],"reason":"Restricted observation"}),
-            vec![link("target", target)],
+            targets.iter().map(|&id| link("target", id)).collect(),
         )?;
-        fixture::sign(&db, notice, "case", "notice", 9)?;
-        let horizon = db.snapshot("withdrawal at one event", [head].into())?;
+        let authority = fixture::sign(&db, notice, "case", "notice", 9)?;
+        let horizon = db.selected_snapshot(
+            "withdrawal at one event",
+            [signed_pairs.id()?].into(),
+            signed_pairs
+                .objects
+                .iter()
+                .copied()
+                .chain([authority])
+                .collect(),
+        )?;
         let impact = db.impact_with_policy(&horizon, notice, 10_000, Some(admitted))?;
-        for arg in direct.arguments.iter().chain(query.arguments.iter()) {
+        assert!(impact.frontier.is_empty());
+        Ok((notice, horizon, impact))
+    };
+    for (target, at) in [(missing, 1), (signature, 1), (missing, 2)] {
+        let (notice, horizon, impact) = withdraw(&[target], at)?;
+        let routed = |arg| {
+            impact
+                .by_kind
+                .get("argument")
+                .is_some_and(|ids| ids.contains(arg))
+        };
+        // A flattened dependency cannot make an unrelated arm relevant.
+        // Conversely, delegation must retain a second use as a source.
+        for (pair, receipt, forwarded) in &pairs {
+            let raw = target == missing && !pair.arguments.contains(&unrelated);
+            let open = at == 1 && raw;
+            let affected = at == 2;
+            let delegate = with_argument(pair, *forwarded);
+            assert_eq!(
+                evaluation::assess(&db, &signed_pairs, &delegate)?.result,
+                Some(Standing::Supported)
+            );
+            for q in [pair, &delegate] {
+                let result = evaluation::assess(&db, &horizon, &required(q, notice))?;
+                assert_eq!(result.horizon_complete, !open);
+                assert_eq!(result.applicable_notices.contains(&notice), affected);
+            }
+            assert_eq!(routed(forwarded), open || affected);
             assert_eq!(
                 impact
                     .by_kind
-                    .get("argument")
-                    .is_some_and(|ids| ids.contains(arg)),
-                at == 2,
-                "report withdrawal at {at} against {target}"
+                    .get("assessment")
+                    .is_some_and(|ids| ids.contains(receipt)),
+                open || affected
             );
+            assert!(db.replay_assessment(&horizon, *receipt)?.matches);
+        }
+        if target == missing && at == 1 {
+            let third_use = required(&with_argument(&direct, third), notice);
+            assert!(!evaluation::assess(&db, &horizon, &third_use)?.horizon_complete);
+            assert!(routed(&third));
+            let mut request = review_request(
+                separate.id()?,
+                horizon.id()?,
+                admitted,
+                vec![review_case(first, label, "train")],
+            );
+            assert_verified(&db, &request, &[label])?;
+            for inputs in [[first, third], [third, first]] {
+                request.cases[0].features = inputs.into();
+                assert_rejected(
+                    &db.review_evidence(&request)?.rows[0],
+                    RejectionCode::ReassessmentRequired,
+                );
+            }
         }
         for request in [&direct, &query] {
-            let q = Query {
-                required_notices: vec![notice],
-                policy: admitted,
-                ..request.clone()
-            };
-            let (logged, receipt) = db.assess_and_deposit(horizon.id()?, &q)?;
+            for arg in request.arguments.iter() {
+                assert_eq!(
+                    routed(arg),
+                    at == 2,
+                    "report withdrawal at {at} against {target}"
+                );
+            }
+            let (logged, receipt) =
+                db.assess_and_deposit(horizon.id()?, &required(request, notice))?;
             assert!(receipt.horizon_complete, "{:?}", receipt.obligations());
             if at == 1 {
                 assert_eq!(receipt.outcomes(None)?, repeated.outcomes(None)?);
@@ -3073,22 +3206,48 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
             assert!(db.replay_local_assessment(logged)?.matches);
         }
     }
-    let mixed = put(
-        Kind::Notice,
-        json!({"action":"withdraw","interval":[1,1],"reason":"First event"}),
-        vec![link("target", missing), link("target", event)],
-    )?;
-    fixture::sign(&db, mixed, "case", "notice", 9)?;
-    let horizon = db.snapshot("one applicable target", [head].into())?;
-    let checked = evaluation::assess(
-        &db,
-        &horizon,
-        &Query {
-            policy: admitted,
-            required_notices: vec![mixed],
-            ..direct
-        },
-    )?;
-    assert!(checked.horizon_complete && checked.applicable_notices.contains(&mixed));
+
+    // Both arms cite the same second event. Only one also cites the
+    // withdrawn first event. A target on its sibling is not a premise.
+    for targets in [[missing, event], [event, missing], [signature, event]] {
+        let (notice, horizon, impact) = withdraw(&targets, 1)?;
+        let imported = peer.import_trusted_bundle(&db.export(&horizon, "read")?)?;
+        assert_eq!(
+            support::run_json(
+                tmp.path(),
+                &path,
+                &[
+                    "impact",
+                    &imported.to_string(),
+                    &notice.to_string(),
+                    "--policy",
+                    &admitted.to_string()
+                ],
+            )?,
+            json!(impact),
+        );
+        for (arm, receipt, forwarded) in arms {
+            let affected = arm == second;
+            for arg in [arm, forwarded] {
+                let request = required(&with_argument(&direct, arg), notice);
+                let current = evaluation::assess(&db, &horizon, &request)?;
+                assert!(current.horizon_complete, "{:?}", current.obligations());
+                assert_eq!(current.applicable_notices.contains(&notice), affected);
+                assert_eq!(
+                    current.result,
+                    Some(if affected {
+                        Standing::Unresolved
+                    } else {
+                        Standing::Supported
+                    })
+                );
+                assert_eq!(impact.by_kind["argument"].contains(&arg), affected);
+            }
+            assert_eq!(impact.by_kind["assessment"].contains(&receipt), affected);
+            assert!(peer.replay_assessment(&horizon, receipt)?.matches);
+        }
+        let checked = evaluation::assess(&db, &horizon, &required(&direct, notice))?;
+        assert!(checked.horizon_complete && checked.applicable_notices.contains(&notice));
+    }
     Ok(())
 }

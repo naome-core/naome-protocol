@@ -4,15 +4,53 @@ use super::{
     Bindings, Document, Documents, Engine, Fraction, Id, Kind, MAX_ITEMS, MAX_VALUE_BYTES, Members,
     Problem::*, Type, Value, definition::Dimension,
 };
-use crate::store::InventoryBudgetExceeded;
+use crate::store::{InventoryBudgetExceeded, InventoryReader, ReadBudget};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// A source has no path to a different archive view or an unmetered content read.
+pub(crate) trait SourceReader {
+    fn blob(&mut self, id: Id) -> Result<Vec<u8>>;
+    fn length(&mut self, id: Id) -> Result<usize>;
+}
+
+impl SourceReader for (&InventoryReader<'_>, &mut ReadBudget) {
+    fn blob(&mut self, id: Id) -> Result<Vec<u8>> {
+        self.0.resolve_bounded(id, self.1)
+    }
+
+    fn length(&mut self, id: Id) -> Result<usize> {
+        self.0.readable_bounded(id, self.1)?;
+        self.0.archive.size(id)
+    }
+}
+
+fn read_error(id: Id, error: anyhow::Error) -> super::Problem {
+    if error.is::<InventoryBudgetExceeded>() {
+        ByteBudget(id)
+    } else {
+        Unavailable(id)
+    }
+}
+
+fn window(doc: &Document, id: Id, total: usize) -> Result<[usize; 2]> {
+    if !doc.fields.contains_key("byte_range") {
+        return Ok([0, total]);
+    }
+    let [start, end] = doc.field("byte_range").context(InvalidRange(id))?;
+    ensure!(start < end && end <= total, InvalidRange(id));
+    Ok([start, end])
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRead {
     pub byte_range: [usize; 2],
     pub total_bytes: usize,
+    /// Present only for ordered chunks. False leaves the full digest unverified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_sha256_verified: Option<bool>,
     /// Deterministic partition of this range, starting at its first byte.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_bytes: Option<usize>,
@@ -21,38 +59,43 @@ pub struct SourceRead {
 }
 
 impl Document {
-    /// Neither an exact copy nor a whole-blob read can be narrowed by
+    pub(super) fn source_byte_type(&self) -> bool {
+        self.kind == Kind::Profile
+            && self.scope == super::SCOPE
+            && self.fields.get("definition").is_some_and(|body| {
+                body.get("tokens").is_some()
+                    || matches!(
+                        body.get("type").and_then(|kind| kind.as_str()),
+                        Some("bytes" | "format" | "json" | "text")
+                    )
+            })
+    }
+
+    /// Neither an exact copy nor a whole-source read can be narrowed by
     /// a locator. A partial index may lack the original or its type.
     pub(crate) fn reads_whole_source(&self, source: Id, docs: &Documents) -> bool {
         if self.kind != Kind::Occurrence || self.fields.contains_key("byte_range") {
             return false;
         }
-        if source.is_record() {
-            return self.fields.contains_key("value")
-                && self
-                    .inputs
-                    .iter()
-                    .any(|e| matches!(e.role.as_str(), "unit" | "type"))
-                && docs.get(&source).is_none_or(|doc| {
-                    matches!(
-                        doc.kind,
-                        Kind::Occurrence | Kind::Derivation | Kind::Mapping
-                    )
-                });
+        if source.is_record()
+            && self.fields.contains_key("value")
+            && self
+                .inputs
+                .iter()
+                .any(|e| matches!(e.role.as_str(), "unit" | "type"))
+            && docs.get(&source).is_none_or(|doc| {
+                matches!(
+                    doc.kind,
+                    Kind::Occurrence | Kind::Derivation | Kind::Mapping
+                )
+            })
+        {
+            return true;
         }
         self.roles("interpret").next().is_some()
-            || self.roles("type").any(|id| {
-                docs.get(&id).is_none_or(|schema| {
-                    schema.scope == super::SCOPE
-                        && schema.fields.get("definition").is_some_and(|body| {
-                            body.get("tokens").is_some()
-                                || matches!(
-                                    body.get("type").and_then(|kind| kind.as_str()),
-                                    Some("bytes" | "format" | "json" | "text")
-                                )
-                        })
-                })
-            })
+            || self
+                .roles("type")
+                .any(|id| docs.get(&id).is_none_or(Document::source_byte_type))
     }
 }
 
@@ -134,14 +177,56 @@ impl<'a> Engine<'a> {
 
     fn source_blob(&mut self, source: Id) -> Result<Vec<u8>> {
         ensure!(!source.is_record(), Invalid);
-        let read = self.read_blob.as_mut().context(Invalid)?;
-        Ok(read(source).map_err(|error| {
-            if error.is::<InventoryBudgetExceeded>() {
-                ByteBudget(source)
-            } else {
-                Unavailable(source)
+        Ok(self
+            .reader
+            .as_mut()
+            .context(Invalid)?
+            .blob(source)
+            .map_err(|error| read_error(source, error))?)
+    }
+
+    /// Require the entire layout to be present and readable. Stored lengths
+    /// establish offsets. Only intersecting chunks need their bytes verified.
+    fn file_window(
+        &mut self,
+        source: Id,
+        doc: &Document,
+        id: Id,
+    ) -> Result<(Vec<u8>, usize, [usize; 2])> {
+        let file = self.document(source)?;
+        let invalid = InvalidPayload(source);
+        let (length, expected) = file.payload_header().context(invalid)?;
+        let total = usize::try_from(length).context(invalid)?;
+        let [start, end] = window(doc, id, total)?;
+        ensure!(end - start <= self.grants.limits.source_bytes, Limit);
+        self.spend(file.inputs.len())?;
+        let mut bytes = Vec::new();
+        let mut offset = 0usize;
+        for edge in &file.inputs {
+            let chunk = Document::chunk_at(edge, offset as u64).context(invalid)?;
+            let size = self
+                .reader
+                .as_mut()
+                .context(Invalid)?
+                .length(chunk)
+                .map_err(|error| read_error(chunk, error))?;
+            ensure!((1..=crate::wire::MAX_BYTES).contains(&size), invalid);
+            let next = offset.checked_add(size).context(invalid)?;
+            ensure!(next <= total, invalid);
+            if offset < end && start < next {
+                let block = self.source_blob(chunk)?;
+                ensure!(block.len() == size, invalid);
+                bytes.extend_from_slice(
+                    &block[start.saturating_sub(offset)..end.min(next) - offset],
+                );
             }
-        })?)
+            offset = next;
+        }
+        ensure!(offset == total && bytes.len() == end - start, invalid);
+        if bytes.len() == total {
+            ensure!(hex::encode(Sha256::digest(&bytes)) == expected, invalid);
+        }
+        Ok((bytes, total, [start, end]))
     }
 
     pub(super) fn read_source(
@@ -151,19 +236,15 @@ impl<'a> Engine<'a> {
         source: Id,
         interpreter: Option<Id>,
     ) -> Result<Vec<u8>> {
-        let mut bytes = self.source_blob(source)?;
-        let total_bytes = bytes.len();
-        let [start, end] = if doc.fields.contains_key("byte_range") {
-            let range = doc
-                .field::<[usize; 2]>("byte_range")
-                .context(InvalidRange(id))?;
-            ensure!(
-                range[0] < range[1] && range[1] <= total_bytes,
-                InvalidRange(id)
-            );
-            range
+        let (bytes, total_bytes, byte_range) = if source.is_record() {
+            self.file_window(source, doc, id)?
         } else {
-            [0, total_bytes]
+            let mut bytes = self.source_blob(source)?;
+            let total = bytes.len();
+            let [start, end] = window(doc, id, total)?;
+            bytes.copy_within(start..end, 0);
+            bytes.truncate(end - start);
+            (bytes, total, [start, end])
         };
         let chunk_bytes = if doc.fields.contains_key("chunk_bytes") {
             let size = doc.field::<usize>("chunk_bytes").context(Invalid)?;
@@ -175,14 +256,13 @@ impl<'a> Engine<'a> {
         self.source_reads.insert(
             id,
             SourceRead {
-                byte_range: [start, end],
+                byte_range,
+                payload_sha256_verified: source.is_record().then_some(bytes.len() == total_bytes),
                 total_bytes,
                 chunk_bytes,
                 interpreter,
             },
         );
-        bytes.copy_within(start..end, 0);
-        bytes.truncate(end - start);
         Ok(bytes)
     }
 

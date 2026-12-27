@@ -1,10 +1,11 @@
 //! A correction can exclude evidence only under a separately authorized,
 //! well-typed comparison. The first operand is always the correction.
-use super::{Document, Documents, Engine, Id, Inputs, Problem::*, Value};
+use super::{Document, Engine, Id, Inputs, Problem::*, Value};
+use crate::{evaluation::EvidenceView, store::ReadBudget};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value as Json;
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeMap};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,29 +32,34 @@ pub(super) fn cites_profile(qualifier: &str, profile: Id) -> bool {
 pub(crate) struct SelectorRule<'a> {
     engine: RefCell<Engine<'a>>,
     method: Id,
-    usage: Usage,
+    usage: Usage<'a>,
     correction: Value,
 }
 
-enum Usage {
+type Replay<'a> = dyn FnMut(Id) -> Result<[usize; 2]> + 'a;
+
+enum Usage<'a> {
     Declared(Id),
-    Bytes { index: Id, length: usize },
+    Bytes {
+        index: Id,
+        verify: RefCell<Box<Replay<'a>>>,
+    },
 }
 
 impl<'a> SelectorRule<'a> {
     pub fn bind(
-        docs: &'a Documents,
+        view: EvidenceView<'a, '_>,
         policy: &Document,
         notice: &'a Document,
         method: Id,
         correction: &Json,
-        source_bytes: Option<usize>,
+        mut bytes: ReadBudget,
         budget: usize,
     ) -> Result<Self> {
         let mut engine = Engine::new(
             Inputs {
-                docs,
-                read_blob: None,
+                docs: &view.inventory.documents,
+                reader: None,
             },
             policy,
             notice,
@@ -70,11 +76,44 @@ impl<'a> SelectorRule<'a> {
             [(_, kind), (_, other)] if kind == other => (*kind, Usage::Declared(*kind)),
             [(_, kind), (_, start), (_, end)] if start == end => {
                 engine.dimensionless(*start)?;
+                let source = notice.one("source-version")?;
+                if source.is_record() {
+                    engine.document(source)?.payload_header()?;
+                }
+                // A field on an arbitrary record cannot attest to a read.
+                // Recheck the occurrence at this exact cut, including on an
+                // indexed impact query whose backlinks omit its operands.
+                let policy = policy.clone();
+                let mut checked = BTreeMap::new();
+                let verify = move |id| {
+                    let result = checked.entry(id).or_insert_with(|| {
+                        let docs =
+                            super::load_inputs(view.horizon, &[id], budget, &mut bytes).ok()?;
+                        let target = docs.get(&id)?;
+                        let mut reader = (view.horizon, &mut bytes);
+                        let mut check = Engine::new(
+                            Inputs {
+                                docs: &docs,
+                                reader: Some(&mut reader),
+                            },
+                            &policy,
+                            target,
+                            budget,
+                        )
+                        .ok()?;
+                        check.data(id, 0).ok()?;
+                        check
+                            .sources
+                            .contains(&(id, source))
+                            .then_some(check.source_reads.get(&id)?.byte_range)
+                    });
+                    result.context(Invalid)
+                };
                 (
                     *kind,
                     Usage::Bytes {
                         index: *start,
-                        length: source_bytes.context(Invalid)?,
+                        verify: RefCell::new(Box::new(verify)),
                     },
                 )
             }
@@ -89,23 +128,26 @@ impl<'a> SelectorRule<'a> {
         })
     }
 
-    pub fn overlaps(&self, usage: &Json, range: Option<&Json>) -> Result<bool> {
+    pub fn overlaps(&self, id: Id, usage: &Json, doc: &Document) -> Result<bool> {
         let mut engine = self.engine.borrow_mut();
         let mut args = vec![self.correction.clone()];
-        match self.usage {
+        match &self.usage {
             Usage::Declared(kind) => {
                 // A second, independently declared region cannot establish
                 // that a correction misses the bytes the decoder actually read.
-                ensure!(range.is_none(), Invalid);
-                args.push(engine.reported(kind, usage, 0)?);
+                ensure!(!doc.fields.contains_key("byte_range"), Invalid);
+                args.push(engine.reported(*kind, usage, 0)?);
             }
-            Usage::Bytes { index, length } => {
-                ensure!(usage.is_null(), Invalid);
-                let [start, end] =
-                    <[usize; 2]>::deserialize(range.context(Invalid)?).context(Invalid)?;
-                ensure!(start < end && end <= length, Invalid);
+            Usage::Bytes { index, verify } => {
+                ensure!(
+                    doc.kind == super::Kind::Occurrence
+                        && usage.is_null()
+                        && doc.fields.contains_key("byte_range"),
+                    Invalid
+                );
+                let [start, end] = verify.borrow_mut()(id)?;
                 for offset in [start, end] {
-                    args.push(engine.reported(index, &serde_json::json!([offset, 1]), 0)?);
+                    args.push(engine.reported(*index, &serde_json::json!([offset, 1]), 0)?);
                 }
             }
         }
