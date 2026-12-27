@@ -5,7 +5,7 @@ impl Study {
     fn term(&self, schema: Id, term: Value) -> Result<Id> {
         let source = self
             .db
-            .blob(&serde_json::to_vec(&term)?, Id::blob(READ_ONLY))?
+            .blob(&serde_json::to_vec(&term)?, Id::blob(PUBLIC))?
             .id;
         self.put(
             Kind::Occurrence,
@@ -89,9 +89,14 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
     let premise = s.db.compute(head, policy, short, None, 1000)?;
     assert_eq!(premise.assumptions, [p].into());
     assert_eq!(premise.definitions, calculation.definitions);
-    // The full implementation requires review even for a shorter proof.
+    let partial = s.db.compute(head, withheld, short, None, 1000)?;
+    assert_eq!(partial.assumptions, [p].into());
+    assert_eq!(partial.unadmitted_imports, [qr].into());
+    assert!(premise.unadmitted_imports.is_empty());
+    assert_eq!(partial.definitions, calculation.definitions);
+    assert_eq!(partial.value, premise.value);
     rejects(
-        s.db.compute(head, withheld, short, None, 1000),
+        s.db.compute(head, withheld, derivation, None, 1000),
         Problem::Unadmitted(qr),
     )?;
     assert_eq!(
@@ -108,7 +113,7 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
     for omitted in [Some(pq), Some(detach), Some(check), None] {
         let selected = s.selected(omitted);
         let mut local = q.clone();
-        local.policy = peer.science_policy("second lab", &selected, Id::blob(READ_ONLY))?;
+        local.policy = peer.science_policy("second lab", &selected, Id::blob(PUBLIC))?;
         let h = peer.snapshot_id("review", [head].into())?;
         if let Some(id) = omitted {
             unresolved(&peer, h, &local, Problem::Unadmitted(id))?;
@@ -232,7 +237,7 @@ fn an_interpretation_checks_the_exact_source_and_can_abstain() -> Result<()> {
         vec![named("parameter", "x", marks)],
     )?;
     let read = |source: &[u8], left: &str, right: &str| {
-        let source = s.db.blob(source, Id::blob(READ_ONLY))?.id;
+        let source = s.db.blob(source, Id::blob(PUBLIC))?.id;
         s.put(
             Kind::Occurrence,
             json!({"value":["pair",[left],[right]]}),
@@ -636,7 +641,7 @@ fn an_empty_or_malformed_encoding_never_disables_a_requested_source_check() -> R
 }
 
 #[test]
-fn a_boolean_or_an_extra_sentence_cannot_establish_a_formal_goal() -> Result<()> {
+fn a_boolean_cannot_establish_a_goal_and_a_gloss_cannot_change_it() -> Result<()> {
     let mut s = Study::new()?;
     let formula = s.datatype(json!({"P":[]}))?;
     let proof = s.term(formula, json!(["P"]))?;
@@ -654,6 +659,23 @@ fn a_boolean_or_an_extra_sentence_cannot_establish_a_formal_goal() -> Result<()>
         ],
     )?;
     let policy = s.policy(None)?;
+    let annotated = s.submission(
+        boolean,
+        json!({"predicate":"is-P","annotations":{"order":[1,2],"uncertainty":null}}),
+        "proof",
+        proof,
+        policy,
+    )?;
+    let unbound = s.submission(
+        boolean,
+        json!({"predicate":"is-P","threshold":2}),
+        "proof",
+        proof,
+        policy,
+    )?;
+    let head = s.db.snapshot_id("ordinary claims", Default::default())?;
+    checked(&s.db, head, &annotated, Standing::Supported)?;
+    unresolved(&s.db, head, &unbound, Problem::Invalid)?;
     for (program, fields, expected) in [
         (
             boolean,
@@ -667,13 +689,13 @@ fn a_boolean_or_an_extra_sentence_cannot_establish_a_formal_goal() -> Result<()>
         ),
         (
             checker,
-            json!({"predicate":"derivable","goal":["P"],"statement":"P caused Q."}),
-            "invalid_science_record",
+            json!({"predicate":"causal","goal":["P"],"statement":"P caused Q."}),
+            "supported",
         ),
         (
             checker,
-            json!({"predicate":"causal","goal":["P"]}),
-            "invalid_science_record",
+            json!({"predicate":"causal","goal":["Q"],"statement":"P"}),
+            "incompatible_science_types",
         ),
         (
             checker,
@@ -683,8 +705,15 @@ fn a_boolean_or_an_extra_sentence_cannot_establish_a_formal_goal() -> Result<()>
     ] {
         let q = s.submission(program, fields, "proof", proof, policy)?;
         let h = s.db.snapshot_id("binding", Default::default())?;
-        let result = checked(&s.db, h, &q, Standing::Unresolved)?;
-        assert!(result.open_tasks.keys().any(|k| k.code == expected));
+        if expected == "supported" {
+            checked(&s.db, h, &q, Standing::Supported)?;
+        } else {
+            let result = checked(&s.db, h, &q, Standing::Unresolved)?;
+            assert!(
+                result.open_tasks.keys().any(|k| k.code == expected),
+                "{result:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -933,5 +962,425 @@ fn a_point_estimate_and_its_error_bound_do_not_substitute_for_an_exact_number() 
         let original = checked(&s.db, h, &query, expected)?;
         assert_eq!(checked(&peer, h, &query, expected)?, original);
     }
+    Ok(())
+}
+
+#[test]
+fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Result<()> {
+    let mut study = Study::new()?;
+    let schema = study.define(json!({"type":"json"}), vec![])?;
+    let other = study.define(json!({"type":"text","allow_empty":false}), vec![])?;
+    let proof = json!({"graph":[{"in":[],"rule":"seed"},{"in":[0,0],"rule":"pair"}]});
+    let body = study
+        .db
+        .blob(&serde_json::to_vec(&proof)?, study.access)?
+        .id;
+    let input = study.put(
+        Kind::Occurrence,
+        json!({"value":proof}),
+        vec![link("type", schema), link("source-input", body)],
+    )?;
+    let rule = study.define(
+        json!({"type":"method","parameters":["certificate"],
+        "steps":[{"op":"input","name":"certificate"}]}),
+        vec![
+            named("parameter", "certificate", schema),
+            link("result-type", schema),
+        ],
+    )?;
+    let question = study.put(
+        Kind::Question,
+        json!({"title":"Does the supplied graph match?"}),
+        vec![],
+    )?;
+    let application = |key: &str, goal: Value, kind: Id, second: bool| -> Result<_> {
+        let mut fields = json!({"predicate":"graph equality","statement":"External interpretation","notes":{"confidence":null}});
+        fields[key] = goal.clone();
+        if second {
+            fields["goal"] = goal;
+        }
+        let claim = study.put(
+            Kind::Claim,
+            fields,
+            vec![link("question", question), named("goal-type", key, kind)],
+        )?;
+        let argument = study.put(
+            Kind::Argument,
+            json!({"method":"defined-rule","rationale":{"order":[0,1]}}),
+            vec![
+                link("claim", claim),
+                link("science-rule", rule),
+                named("input", "certificate", input),
+            ],
+        )?;
+        let policy = study.grants(naome_protocol::science::Permissions {
+            arguments: vec![argument],
+            ..Default::default()
+        })?;
+        assessment(claim, policy, &[argument])
+    };
+    let correct = application("conclusion", proof.clone(), schema, false)?;
+    let explicit_default = application("goal", proof.clone(), schema, false)?;
+    let reserved = application("statement", proof.clone(), schema, false)?;
+    let wrong = application("conclusion", json!({"graph":[]}), schema, false)?;
+    let swapped = application("conclusion", proof.clone(), other, false)?;
+    let ambiguous = application("conclusion", proof.clone(), schema, true)?;
+    let withheld = Query {
+        policy: study.policy(None)?,
+        ..correct.clone()
+    };
+    let head = study.db.snapshot_id("graphs", Default::default())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, head)?;
+    for db in [&study.db, &peer] {
+        let view = db.question_at(Some(head), question, 1000)?;
+        let row = view
+            .records
+            .iter()
+            .find(|row| row.id == correct.target)
+            .unwrap();
+        assert_eq!(row.text.as_deref(), Some(proof.to_string().as_str()));
+        assert_eq!(
+            row.authored_text.as_deref(),
+            Some("External interpretation")
+        );
+        let r = checked(db, head, &correct, Standing::Supported)?;
+        assert!(r.open_tasks.is_empty());
+        checked(db, head, &explicit_default, Standing::Supported)?;
+        unresolved(db, head, &reserved, Problem::Invalid)?;
+        unresolved(db, head, &wrong, Problem::ConclusionMismatch)?;
+        unresolved(db, head, &swapped, Problem::Incompatible)?;
+        unresolved(db, head, &ambiguous, Problem::Invalid)?;
+        let open = checked(db, head, &withheld, Standing::Unresolved)?;
+        assert!(
+            open.open_tasks.keys().any(
+                |k| k.code == "unadmitted_argument" && k.argument == Some(correct.arguments[0])
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_import_can_be_inspected_without_being_admitted_or_executed() -> Result<()> {
+    use naome_protocol::science::Permissions;
+    let mut s = Study::new()?;
+    let t = s.datatype(json!({"active":[],"unused":[]}))?;
+    let premise = s.define(
+        json!({"type":"assumption","value":["active"]}),
+        vec![link("type", t)],
+    )?;
+    let dormant = s.define(
+        json!({"type":"assumption","value":["unused"]}),
+        vec![link("type", t)],
+    )?;
+    let trap = s.wasm(&[("in", t)], Some(t), "unreachable")?;
+    let mut checker = |unreferenced| {
+        s.define(
+            json!({"type":"evaluator","parameters":["proof"],"cases":[
+                {"when":[["active"]],"then":{"assume":"a"}},
+                {"when":["x"],"then":{"call":"other","args":["x"]}}
+            ]}),
+            vec![
+                named("parameter", "proof", t),
+                link("result-type", t),
+                named("assumption", "a", premise),
+                named("assumption", "b", unreferenced),
+                named("function", "other", trap),
+            ],
+        )
+    };
+    let rule = checker(dormant)?;
+    let bad = checker(t)?;
+    let active = s.term(t, json!(["active"]))?;
+    let alternate = s.term(t, json!(["unused"]))?;
+    let actual = s.derive(rule, &[("proof", active)])?;
+    let call = s.derive(rule, &[("proof", alternate)])?;
+    let malformed = s.derive(bad, &[("proof", active)])?;
+    let selected = s.selected(Some(dormant));
+    let restricted: Vec<_> = selected.iter().copied().filter(|id| *id != trap).collect();
+    let policy = |defs: &[Id], strict| {
+        let doc = Permissions {
+            require_all_imports: strict,
+            ..Default::default()
+        }
+        .document("selective", defs)?;
+        s.db.document(&doc, s.access)
+    };
+    let local = policy(&restricted, false)?;
+    let strict = policy(&restricted, true)?;
+    let no_execution = policy(&selected, false)?;
+    let query = s.prove(rule, active, json!(["active"]), local)?;
+    let head = s.db.snapshot_id("imports", Default::default())?;
+    let run = |id, policy| s.db.compute(head, policy, id, None, 1000);
+    let result = run(actual, local)?;
+    assert_eq!(result.assumptions, [premise].into());
+    assert_eq!(result.unadmitted_imports, [dormant, trap].into());
+    assert!(result.wasm.is_empty());
+    rejects(run(actual, strict), Problem::Unadmitted(trap))?;
+    rejects(run(call, local), Problem::Unadmitted(trap))?;
+    rejects(run(call, no_execution), Problem::UnapprovedModule(trap))?;
+    rejects(run(malformed, local), Problem::Incompatible)?;
+    checked(&s.db, head, &query, Standing::Supported)?;
+    Ok(())
+}
+
+#[test]
+fn premises_consulted_by_a_false_guard_are_still_used() -> Result<()> {
+    let (mut s, count, unit) = Study::with_unit([1, 1])?;
+    let low = s.define(
+        json!({"type":"assumption","value":-1}),
+        vec![link("type", count)],
+    )?;
+    let fallback = s.define(
+        json!({"type":"assumption","value":[3,2]}),
+        vec![link("type", count)],
+    )?;
+    let above = s.above(count, unit, 0)?;
+    let rule = s.define(
+        json!({"type":"evaluator","parameters":["proof"],"cases":[
+            {"when":["x"],"guard":{"call":"positive","args":[{"assume":"low"}]},"then":"x"},
+            {"when":["_"],"then":{"assume":"other"}}
+        ]}),
+        vec![
+            named("parameter", "proof", count),
+            link("result-type", count),
+            named("function", "positive", above),
+            named("assumption", "low", low),
+            named("assumption", "other", fallback),
+        ],
+    )?;
+    let witness = s.number(unit, 100)?;
+    let policy = s.policy(None)?;
+    let withheld = s.policy(Some(low))?;
+    let q = s.submission(
+        rule,
+        json!({"predicate":"bound","goal":1.5}),
+        "proof",
+        witness,
+        policy,
+    )?;
+    let wrong = s.submission(
+        rule,
+        json!({"predicate":"bound","goal":100}),
+        "proof",
+        witness,
+        policy,
+    )?;
+    let head = s.db.snapshot_id("guard", Default::default())?;
+    let report = checked(&s.db, head, &q, Standing::Supported)?;
+    let [naome_protocol::evaluation::ReceiptBranch::Calculation { calculation }] =
+        &report.branches[..]
+    else {
+        panic!("missing proof")
+    };
+    assert_eq!(calculation.assumptions, [low, fallback].into());
+    unresolved(
+        &s.db,
+        head,
+        &Query {
+            policy: withheld,
+            ..q
+        },
+        Problem::Unadmitted(low),
+    )?;
+    unresolved(&s.db, head, &wrong, Problem::ConclusionMismatch)?;
+    Ok(())
+}
+
+#[test]
+fn only_the_formal_fields_reach_the_proof_checker() -> Result<()> {
+    let mut study = Study::new()?;
+    let fields = study.define(json!({"type":"json"}), vec![])?;
+    let proposition = study.datatype(json!({"true":[], "false":[]}))?;
+    let rule = study.define(
+        json!({"type":"evaluator","parameters":["claim","sample"],
+               "cases":[{"when":["x","x"],"then":["true"]}]}),
+        vec![
+            named("parameter", "claim", fields),
+            named("parameter", "sample", fields),
+            link("result-type", proposition),
+        ],
+    )?;
+    let formal = json!({"predicate":"matches","target":["true"]});
+    let source = study
+        .db
+        .blob(&serde_json::to_vec(&formal)?, study.access)?
+        .id;
+    let sample = study.put(
+        Kind::Occurrence,
+        json!({"value":formal}),
+        vec![link("type", fields), link("source-input", source)],
+    )?;
+    let policy = study.policy(None)?;
+    let submit = |gloss, target| {
+        let claim = study.put(
+            Kind::Claim,
+            json!({"predicate":"matches","target":[target],"statement":gloss}),
+            vec![
+                named("goal-type", "target", proposition),
+                link("science-rule", rule),
+            ],
+        )?;
+        let arg = study.put(
+            Kind::Argument,
+            json!({"method":"defined-rule","rationale":[gloss]}),
+            vec![
+                link("claim", claim),
+                link("science-rule", rule),
+                named("claim-input", "claim", claim),
+                named("input", "sample", sample),
+            ],
+        )?;
+        assessment(claim, policy, &[arg])
+    };
+    let a = submit("affirmed", "true")?;
+    let b = submit("denied", "true")?;
+    let changed = submit("affirmed", "false")?;
+    let head = study
+        .db
+        .snapshot_id("formal projection", Default::default())?;
+    assert_ne!(a.target, b.target);
+    let first = checked(&study.db, head, &a, Standing::Supported)?;
+    let second = checked(&study.db, head, &b, Standing::Supported)?;
+    assert_eq!(first.branches, second.branches);
+    unresolved(&study.db, head, &changed, Problem::NoCase(rule))?;
+    Ok(())
+}
+
+#[test]
+fn forwarded_calculations_bind_unused_imports_to_the_issuing_policy() -> Result<()> {
+    use crate::support::fixture::{fixture_key, sign};
+    use naome_protocol::science::Permissions;
+    let mut s = Study::new()?;
+    let t = s.datatype(json!({"a":[],"b":[]}))?;
+    let dormant = s.define(
+        json!({"type":"assumption","value":["b"]}),
+        vec![link("type", t)],
+    )?;
+    let helper = s.define(
+        json!({"type":"evaluator","parameters":["x"],"cases":[{"when":[["a"]],"then":true}]}),
+        vec![named("parameter", "x", t)],
+    )?;
+    let rule = s.define(
+        json!({"type":"evaluator","parameters":["x"],"cases":[
+            {"when":["x"],"then":{"call":"check","args":["x"]}}
+        ]}),
+        vec![
+            named("parameter", "x", t),
+            named("function", "check", helper),
+            named("assumption", "dormant", dormant),
+        ],
+    )?;
+    let claim = s.put(Kind::Claim, json!({"predicate":"is-a"}), vec![])?;
+    let argument = s.application(claim, rule, s.term(t, json!(["a"]))?)?;
+    let policy = |name, omit: Option<Id>| -> Result<_> {
+        let mut policy = Permissions {
+            arguments: vec![argument],
+            require_all_imports: omit.is_none(),
+            ..Default::default()
+        }
+        .document(name, &s.selected(omit))?;
+        let key = hex::encode(fixture_key(11).verifying_key().to_bytes());
+        policy
+            .fields
+            .insert("keys".into(), json!({"assessor":[key]}));
+        s.db.document(&policy, s.access)
+    };
+    let issuer = policy("issuer", Some(dormant))?;
+    let without_helper = policy("issuer", Some(helper))?;
+    let without_type = policy("issuer", Some(t))?;
+    let peer = policy("peer", None)?;
+    let head = s.db.snapshot_id("inputs", Default::default())?;
+    let (original, receipt) =
+        s.db.assess_and_deposit(head, &assessment(claim, issuer, &[argument])?)?;
+    assert_eq!(receipt.result, Some(Standing::Supported));
+    let before = s.db.snapshot("signed report", [head].into())?;
+    let mut changed = s.db.read(&before, original, "read")?;
+    changed.fields.get_mut("original_transcript").unwrap()["branches"][0]["calculation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("unadmitted_imports")
+        .unwrap();
+    let altered = s.db.document(&changed, s.access)?;
+    let forward = |id| {
+        sign(&s.db, id, SCOPE, "assessor", 11)?;
+        let a = s.put(
+            Kind::Argument,
+            json!({"method":"delegated"}),
+            vec![link("claim", claim), link("receipt", id)],
+        )?;
+        assessment(claim, peer, &[a])
+    };
+    let accepted = forward(original)?;
+    let rejected = forward(altered)?;
+    // Even an accurate list of omissions cannot authorize a call or type at the issuer.
+    let mut invalid = Vec::new();
+    for (policy, missing) in [(without_helper, helper), (without_type, t)] {
+        let mut report = changed.clone();
+        report
+            .inputs
+            .iter_mut()
+            .find(|e| e.role == "policy")
+            .unwrap()
+            .target = policy;
+        report.fields.get_mut("original_query").unwrap()["policy"] = json!(policy);
+        report.fields.get_mut("original_transcript").unwrap()["branches"][0]["calculation"]["unadmitted_imports"] =
+            json!([missing]);
+        invalid.push(forward(s.db.document(&report, s.access)?)?);
+    }
+    let next = s.db.snapshot_id("review", [before.id()?].into())?;
+    checked(&s.db, next, &accepted, Standing::Supported)?;
+    checked(&s.db, next, &rejected, Standing::Unresolved)?;
+    for query in invalid {
+        checked(&s.db, next, &query, Standing::Unresolved)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_closed_proof_can_start_at_an_admitted_premise_without_a_dummy_observation() -> Result<()> {
+    let mut study = Study::new()?;
+    let t = study.datatype(json!({"A":[],"B":[]}))?;
+    let axiom = study.define(
+        json!({"type":"assumption","value":["A"]}),
+        vec![link("type", t)],
+    )?;
+    let root = study.define(
+        json!({"type":"evaluator","parameters":[],"cases":[{"when":[],"then":{"assume":"a"}}]}),
+        vec![named("assumption", "a", axiom), link("result-type", t)],
+    )?;
+    let rule = study.define(json!({"type":"evaluator","parameters":[],"cases":[{"when":[],"then":{"call":"base","args":[]}}]}),
+        vec![named("function","base",root),link("result-type",t)])?;
+    let policy = study.policy(None)?;
+    let c = |goal, policy| {
+        let claim = study.put(
+            Kind::Claim,
+            json!({"predicate":"consequence","goal":[goal]}),
+            vec![link("science-rule", rule)],
+        )?;
+        let argument = study.put(
+            Kind::Argument,
+            json!({"method":"defined-rule"}),
+            vec![link("claim", claim), link("science-rule", rule)],
+        )?;
+        assessment(claim, policy, &[argument])
+    };
+    let correct = c("A", policy)?;
+    let wrong = c("B", policy)?;
+    let withheld = c("A", study.policy(Some(axiom))?)?;
+    let unapproved = c("A", study.policy(Some(root))?)?;
+    let head = study.db.snapshot_id("empty context", Default::default())?;
+    let accepted = checked(&study.db, head, &correct, Standing::Supported)?;
+    let [naome_protocol::evaluation::ReceiptBranch::Calculation { calculation }] =
+        &accepted.branches[..]
+    else {
+        panic!("no calculation")
+    };
+    assert!(calculation.sources.is_empty());
+    assert_eq!(calculation.assumptions, [axiom].into());
+    unresolved(&study.db, head, &wrong, Problem::ConclusionMismatch)?;
+    unresolved(&study.db, head, &withheld, Problem::Unadmitted(axiom))?;
+    unresolved(&study.db, head, &unapproved, Problem::Unadmitted(root))?;
     Ok(())
 }

@@ -1,9 +1,9 @@
-use super::{Rejection, RejectionCode, ReviewStanding, Reviewer};
+use super::{Rejection, RejectionCode::*, ReviewStanding, ReviewView, Reviewer};
 use crate::evaluation::correction::{MeasurementUse, Notice};
 use crate::{
     payload::PayloadCheckOutcome,
-    profile::{Document, Kind, ReviewAccess},
-    store::{AccessUse, Archive, InventoryReader, Snapshot},
+    profile::{Document, Kind},
+    store::AccessUse,
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
@@ -70,31 +70,26 @@ fn json_comparison_id(mut bytes: Vec<u8>) -> Option<Id> {
     Some(Id::blob(&bytes))
 }
 
-// Either grant can establish prior exposure. This lookup only disqualifies cases.
-fn visible_at_cutoff(
-    store: &Archive,
-    before: &Snapshot,
-    id: Id,
-    access: &ReviewAccess<'_>,
-) -> Result<Vec<u8>> {
-    store
-        .resolve(before, id, "read")
-        .or_else(|_| store.resolve_for_review(before, id, access))
+// A point disclosure can establish prior exposure. It cannot alone authorize
+// a review. Use the ordinary read here only to disqualify an earlier copy.
+impl ReviewView<'_> {
+    fn visible_at_cutoff(&self, id: Id) -> Result<Vec<u8>> {
+        Ok(self.reader.resolve(id)?.0)
+    }
 }
 
 fn outcome_exposed() -> Rejection {
-    Rejection::new(
-        RejectionCode::OutcomeExposed,
-        "outcome evidence visible at the feature cutoff",
-    )
+    OutcomeExposed.reason("outcome evidence visible at the feature cutoff")
 }
 
 impl CutoffPayloads {
-    pub(super) fn load(store: &Archive, before: &Snapshot, access: &ReviewAccess<'_>) -> Self {
+    pub(super) fn load(before: &ReviewView<'_>) -> Self {
         let mut index = Self::default();
-        for id in before.records() {
-            if let Ok(doc) =
-                store.read_with(id, |key| visible_at_cutoff(store, before, key, access))
+        for id in before.snapshot.records() {
+            if let Ok(doc) = before
+                .reader
+                .archive
+                .read_with(id, |key| before.visible_at_cutoff(key))
                 && doc.is_chunk_descriptor()
                 && let Ok(digest) = doc.field::<String>("sha256")
             {
@@ -111,47 +106,30 @@ impl CutoffPayloads {
         index
     }
 
-    fn check_digest(
-        &self,
-        store: &Archive,
-        before: &Snapshot,
-        access: &ReviewAccess<'_>,
-        digest: &str,
-    ) -> Result<()> {
+    fn check_digest(&self, before: &ReviewView<'_>, digest: &str) -> Result<()> {
         let Some(candidates) = self.descriptors.get(digest) else {
             return Ok(());
         };
         for &id in candidates {
-            let inventory = InventoryReader::materialized(store, before);
-            let verified = store.read_for_review(before, id, access).and_then(|doc| {
-                doc.materialize(u64::MAX, std::io::sink(), |chunk, remaining| {
-                    Ok(inventory
-                        .resolve_chunk(chunk, remaining, AccessUse::Review(access))?
-                        .0)
-                })
+            let verified = before.read(id).and_then(|doc| {
+                doc.materialize(u64::MAX, std::io::sink(), |id, n| before.chunk(id, n))
             });
             if verified.is_ok() {
                 anyhow::bail!(outcome_exposed());
             }
         }
-        anyhow::bail!(Rejection::new(
-            RejectionCode::InputUnavailable,
-            "equivalent outcome payload unavailable at the feature cutoff"
-        ))
+        anyhow::bail!(
+            InputUnavailable.reason("equivalent outcome payload unavailable at the feature cutoff")
+        )
     }
 
     /// Compact JSON already has its blob ID in the inventory. Only formatted
     /// representations need an additional lookup key for this cutoff.
-    fn formatted_json_blobs(
-        &self,
-        store: &Archive,
-        before: &Snapshot,
-        access: &ReviewAccess<'_>,
-    ) -> &JsonComparisons {
+    fn formatted_json_blobs(&self, before: &ReviewView<'_>) -> &JsonComparisons {
         self.formatted_json_blobs.get_or_init(|| {
-            let blobs = before.objects.iter().filter(|id| !id.is_record());
+            let blobs = before.snapshot.objects.iter().filter(|id| !id.is_record());
             JsonComparisons::scan(blobs.map(|&id| {
-                let bytes = visible_at_cutoff(store, before, id, access)?;
+                let bytes = before.visible_at_cutoff(id)?;
                 if !bytes.iter().any(u8::is_ascii_whitespace) {
                     return Ok(None);
                 }
@@ -160,27 +138,19 @@ impl CutoffPayloads {
         })
     }
 
-    fn json_files(
-        &self,
-        store: &Archive,
-        before: &Snapshot,
-        access: &ReviewAccess<'_>,
-    ) -> &JsonComparisons {
+    fn json_files(&self, before: &ReviewView<'_>) -> &JsonComparisons {
         self.json_files.get_or_init(|| {
-            let inventory = InventoryReader::materialized(store, before);
             JsonComparisons::scan(self.json_descriptors.iter().map(|&id| {
                 let mut bytes = Vec::new();
-                let resolve = |key| visible_at_cutoff(store, before, key, access);
-                store.read_with(id, resolve)?.materialize(
+                let resolve = |key| before.visible_at_cutoff(key);
+                before.reader.archive.read_with(id, resolve)?.materialize(
                     MAX_BYTES as u64,
                     &mut bytes,
                     |chunk, remaining| {
-                        Ok(inventory
+                        before
+                            .reader
                             .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))
-                            .or_else(|_| {
-                                inventory.resolve_chunk(chunk, remaining, AccessUse::Review(access))
-                            })?
-                            .0)
+                            .map(|p| p.0)
                     },
                 )?;
                 Ok(json_comparison_id(bytes))
@@ -188,88 +158,47 @@ impl CutoffPayloads {
         })
     }
 
-    fn check_json(
-        &self,
-        store: &Archive,
-        before: &Snapshot,
-        access: &ReviewAccess<'_>,
-        bytes: Vec<u8>,
-    ) -> Result<()> {
+    fn check_json(&self, before: &ReviewView<'_>, bytes: Vec<u8>) -> Result<()> {
         let Some(value) = json_comparison_id(bytes) else {
             return Ok(());
         };
         // A known match takes precedence over gaps elsewhere in the inventory.
-        ensure!(!before.objects.contains(&value), outcome_exposed());
-        let blobs = self.formatted_json_blobs(store, before, access);
+        ensure!(!before.snapshot.objects.contains(&value), outcome_exposed());
+        let blobs = self.formatted_json_blobs(before);
         ensure!(!blobs.values.contains(&value), outcome_exposed());
-        let files = self.json_files(store, before, access);
+        let files = self.json_files(before);
         ensure!(!files.values.contains(&value), outcome_exposed());
         ensure!(
             !blobs.incomplete && !files.incomplete,
-            Rejection::new(
-                RejectionCode::InputUnavailable,
-                "incomplete JSON comparison at the feature cutoff"
-            )
+            InputUnavailable.reason("incomplete JSON comparison at the feature cutoff")
         );
         Ok(())
     }
 
     fn check_descriptor(
         &self,
-        store: &Archive,
-        before: &Snapshot,
-        historical: &Snapshot,
-        access: &ReviewAccess<'_>,
+        before: &ReviewView<'_>,
+        historical: &ReviewView<'_>,
         descriptor: &Document,
     ) -> Result<()> {
         let length: u64 = descriptor.field("length")?;
-        let inventory = InventoryReader::materialized(store, historical);
-        let resolve = |chunk, remaining| {
-            Ok(inventory
-                .resolve_chunk(chunk, remaining, AccessUse::Review(access))?
-                .0)
-        };
+        let resolve = |chunk, remaining| historical.chunk(chunk, remaining);
         if length <= MAX_BYTES as u64 {
             // A payload that fits in a single archive object may also have been deposited raw.
             let mut bytes = Vec::new();
             descriptor.materialize(length, &mut bytes, resolve)?;
             ensure!(
-                !before.objects.contains(&Id::blob(&bytes)),
+                !before.snapshot.objects.contains(&Id::blob(&bytes)),
                 outcome_exposed()
             );
             if descriptor.declares_json() {
-                self.check_json(store, before, access, bytes)?;
+                self.check_json(before, bytes)?;
             }
         } else {
             descriptor.materialize(length, std::io::sink(), resolve)?;
         }
-        self.check_digest(
-            store,
-            before,
-            access,
-            &descriptor.field::<String>("sha256")?,
-        )
+        self.check_digest(before, &descriptor.field::<String>("sha256")?)
     }
-}
-
-fn release_warrant_blocked(
-    trust: &super::ReviewTrust,
-    inventory: &crate::evaluation::ReadInventory,
-    endpoints: &[Id; 2],
-    scope: &str,
-    measurement: MeasurementUse<'_>,
-) -> bool {
-    inventory.notices.iter().any(|&id| {
-        let notice = Notice(&inventory.documents[&id]);
-        notice.blocks_use(scope, measurement)
-            && notice
-                .0
-                .roles("target")
-                .any(|target| endpoints.contains(&target))
-            && !trust
-                .signatures_in(inventory, id, scope, "notice")
-                .is_empty()
-    })
 }
 
 pub(super) fn witnesses(
@@ -278,12 +207,10 @@ pub(super) fn witnesses(
     arguments: &[Id],
 ) -> Result<BTreeSet<Id>> {
     let Reviewer {
-        store,
         before,
         request,
         trust,
         historical,
-        access,
         cutoff_payloads,
         ..
     } = review;
@@ -292,25 +219,43 @@ pub(super) fn witnesses(
     };
     let (_, historical, historical_inventory) =
         historical.as_ref().context("missing receipt inventory")?;
+    let historical = ReviewView::new(before.reader.archive, historical);
     let mut witnesses = BTreeSet::new();
 
-    ensure!(
-        store
-            .read_for_review(before, plan, access)
-            .is_ok_and(|d| d.kind == Kind::Plan),
-        Rejection::new(
-            RejectionCode::InputUnavailable,
-            "registered forecast plan unavailable at feature cutoff"
-        )
-    );
+    let registered = before
+        .read(plan)
+        .ok()
+        .filter(|d| d.kind == Kind::Plan)
+        .context(
+            InputUnavailable.reason("registered forecast plan unavailable at feature cutoff"),
+        )?;
+    // Only the precommitted plan can identify common inputs. An annotation
+    // added to an outcome after the cutoff cannot exempt its payload.
+    let baselines = registered
+        .inputs
+        .iter()
+        .filter(|edge| edge.role == "baseline")
+        .map(|edge| (edge.target, edge.qualifier.as_str()))
+        .collect::<BTreeSet<_>>();
+    for &(id, _) in &baselines {
+        before.resolve(id).map_err(|e| InputUnavailable.reason(e))?;
+    }
     let mut checked_outcomes = BTreeSet::new();
     for &id in arguments {
-        let argument = store.read_for_review(historical, id, access)?;
+        let argument = historical.read(id)?;
         let witness_id = argument.one("release")?;
-        let witness = store.read_for_review(historical, witness_id, access)?;
+        let witness = historical.read(witness_id)?;
         let inputs = &historical_inventory.documents;
+        let lookup = |id| inputs.get(&id);
+        let observations = MeasurementUse::coordinate_inputs(&argument, lookup);
+        let mut outcomes: Vec<_> = argument.outcome_inputs().collect();
+        outcomes.extend(
+            observations
+                .iter()
+                .filter_map(|&(id, kind)| (kind == Kind::Occurrence).then_some(id)),
+        );
         let mut measurements: Vec<_> =
-            MeasurementUse::measurements(&argument, |id| inputs.get(&id)).collect();
+            MeasurementUse::measurements(&argument, observations, lookup).collect();
         if measurements.is_empty() {
             measurements.push(MeasurementUse::default());
         }
@@ -326,27 +271,26 @@ pub(super) fn witnesses(
                 && witness.one("feature-cutoff")? == request.feature_cutoff
                 && witness.field::<bool>("concealed")?
                 && witness.field::<u64>("sealed")? < witness.field::<u64>("released")?,
-            Rejection::new(
-                RejectionCode::ReleaseUnverified,
-                "missing controlled pre-outcome cutoff"
-            )
+            ReleaseUnverified.reason("missing controlled pre-outcome cutoff")
         );
         let mut blocked = false;
         let signature = trust
-            .signatures(witness_id, &witness.scope, "release")
-            .into_iter()
-            .filter(|id| store.resolve_for_review(historical, *id, access).is_ok())
+            .signatures(&trust.inventory, witness_id, &witness.scope, "release")
+            .filter(|id| historical.resolve(*id).is_ok())
             .find(|&signature| {
-                let inactive = |inventory| {
-                    measurements.iter().any(|&measurement| {
-                        release_warrant_blocked(
-                            trust,
-                            inventory,
-                            &[witness_id, signature],
-                            &witness.scope,
-                            measurement,
-                        )
-                    })
+                let inactive = |inventory: &crate::evaluation::ReadInventory| {
+                    inventory
+                        .matching_notices(&[witness_id, signature])
+                        .any(|(id, _)| {
+                            let notice = Notice(&inventory.documents[&id]);
+                            measurements
+                                .iter()
+                                .any(|&m| notice.blocks_use(&witness.scope, m))
+                                && trust
+                                    .signatures(inventory, id, &witness.scope, "notice")
+                                    .next()
+                                    .is_some()
+                        })
                 };
                 if inactive(historical_inventory) {
                     return false;
@@ -359,18 +303,13 @@ pub(super) fn witnesses(
             })
             .ok_or_else(|| {
                 if blocked {
-                    Rejection::new(
-                        RejectionCode::ReassessmentRequired,
+                    ReassessmentRequired.reason(
                         "controlled release warrant no longer applies at the review horizon",
                     )
                 } else {
-                    Rejection::new(
-                        RejectionCode::ReleaseUnverified,
-                        "no admitted release signature at the receipt horizon",
-                    )
+                    ReleaseUnverified.reason("no admitted release signature at the receipt horizon")
                 }
             })?;
-        let mut outcomes: Vec<_> = argument.outcome_inputs().collect();
         ensure!(
             !outcomes.is_empty(),
             "argument has no declared outcome evidence"
@@ -379,33 +318,33 @@ pub(super) fn witnesses(
             if !checked_outcomes.insert(outcome) {
                 continue;
             }
-            ensure!(!before.objects.contains(&outcome), outcome_exposed());
             ensure!(
-                historical.objects.contains(&outcome),
-                Rejection::new(
-                    RejectionCode::InputUnavailable,
-                    "declared outcome evidence unavailable at the receipt horizon"
-                )
+                !before.snapshot.objects.contains(&outcome),
+                outcome_exposed()
+            );
+            ensure!(
+                historical.snapshot.objects.contains(&outcome),
+                InputUnavailable
+                    .reason("declared outcome evidence unavailable at the receipt horizon")
             );
             if outcome.is_record() {
-                let evidence = store.read_for_review(historical, outcome, access)?;
+                let evidence = historical.read(outcome)?;
                 if evidence.is_chunk_descriptor() {
-                    cutoff_payloads
-                        .check_descriptor(store, before, historical, access, &evidence)?;
+                    cutoff_payloads.check_descriptor(before, &historical, &evidence)?;
                 } else {
-                    outcomes.extend(evidence.outcome_inputs());
+                    outcomes.extend(evidence.inputs.iter().filter_map(|edge| {
+                        // Exempt only this registered use, never all paths to its ID.
+                        let common = edge.role == "baseline"
+                            && baselines.contains(&(edge.target, edge.qualifier.as_str()));
+                        (!common).then_some(edge.target)
+                    }));
                 }
             } else {
-                let bytes = store.resolve_for_review(historical, outcome, access)?;
+                let bytes = historical.resolve(outcome)?;
                 if !cutoff_payloads.descriptors.is_empty() {
-                    cutoff_payloads.check_digest(
-                        store,
-                        before,
-                        access,
-                        &hex::encode(Sha256::digest(&bytes)),
-                    )?;
+                    cutoff_payloads.check_digest(before, &hex::encode(Sha256::digest(&bytes)))?;
                 }
-                cutoff_payloads.check_json(store, before, access, bytes)?;
+                cutoff_payloads.check_json(before, bytes)?;
             }
         }
         witnesses.insert(signature);

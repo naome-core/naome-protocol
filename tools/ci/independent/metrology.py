@@ -82,6 +82,7 @@ def calibrated_cases(ev, argument):
 
 def corrections(ev, calibration, mode, event):
     result = []
+    applicable = False
     for key in sorted(ev.visible):
         doc = ev.h.docs[key]
         if calibration not in targets(doc, "calibration"):
@@ -103,9 +104,7 @@ def corrections(ev, calibration, mode, event):
             continue
         report_id = only(doc, "evidence")
         report = ev.h.docs.get(report_id)
-        if not report:
-            ev.unknown("calibration correction", "correction has missing or restricted inputs", [key, report_id])
-            raise ValueError("no applicable calibration correction retains its warrant")
+        require(report, "missing, opaque or restricted record")
         values = report["fields"]
         replacements = fields.keys() - {"mode", "unit", "action", "reason", "interval"}
         require(report["scope"] == doc["scope"] and report["kind"] == "occurrence"
@@ -117,7 +116,14 @@ def corrections(ev, calibration, mode, event):
         require(not targets(report, "calibration") or calibration in targets(report, "calibration"),
                 "unrelated calibration")
         ev.applicable.add(key)
+        applicable = True
         ev.check("notice authority", "pass", "verified Ed25519 signature and matching laboratory evidence",
                  [key, signature, report_id])
-        result.append(key)
+        premises, missing = ev.walk([key, signature], ev.limits["max_steps"])
+        if missing:
+            ev.frontier.update(missing)
+            ev.unknown("calibration correction", "correction has missing or restricted inputs", [key, report_id])
+        elif not ev.notices(premises):
+            result.append(key)
+    require(not applicable or result, "no applicable calibration correction retains its warrant")
     return result

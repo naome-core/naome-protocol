@@ -397,7 +397,7 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
             trial.before.id()?,
             after.id()?,
             query.policy,
-            vec![review_case(query.target, receipt_id, "train")],
+            vec![review_case(query.target, receipt_id, "first")],
         )
     };
     let historical = a.review_evidence(&request)?;

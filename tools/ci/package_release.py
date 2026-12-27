@@ -18,7 +18,7 @@ from study_inputs import blind_inputs, check_transcripts, generate
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLISHED_PROFILES = {
-    "profile": "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851",
+    "profile": "1:1:48cbf2fa3d839164400f6baf3618033b5ab740a5a0d7a868a7ff347207b29546",
 }
 
 

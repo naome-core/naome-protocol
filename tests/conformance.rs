@@ -11,7 +11,7 @@ use anyhow::Result;
 use naome_protocol::{
     conformance::{Cases, Submissions, SuiteKey, grade, run},
     evaluation::{self, Query, Standing, Status},
-    profile::{self, Document, Kind, PUBLIC, READ_ONLY, link},
+    profile::{self, Document, Kind, PUBLIC, link},
     store::Archive,
     wire::Id,
 };
@@ -207,8 +207,14 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
     use naome_protocol::wire::Record;
     let (sender, trial) = support::seeded()?;
     let public = Id::blob(PUBLIC);
-    let readonly = Id::blob(READ_ONLY);
-    let scoped = sender.blob(br#"{"purposes":["read","train"],"training":{"project":"optics","not_before":0,"expires":4102444800},"version":1}"#, public)?.id;
+    let readonly = sender
+        .blob(br#"{"version":1,"purposes":["read"]}"#, public)?
+        .id;
+    let alternate = sender
+        .blob(br#"{ "version":1, "purposes":["read"] }"#, public)?
+        .id;
+    let broader = support::audit_grant(&sender)?;
+    let obsolete = sender.blob(br#"{"purposes":["read","train"],"training":{"project":"optics","not_before":0,"expires":4102444800},"version":1}"#, public)?.id;
     let key = fixture::fixture_key(3);
     let signers = [naome_protocol::profile::PublicKey::from(
         key.verifying_key(),
@@ -229,7 +235,11 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
         let view = peer.head(source.id()?)?;
         peer.project_hull(&view, restricted_receipt, &key)?;
         assert!(
-            peer.project_hull_with_access(&view, restricted_receipt, &key, public)
+            peer.project_hull_with_access(&view, restricted_receipt, &key, obsolete)
+                .is_err()
+        );
+        assert!(
+            peer.project_hull_with_access(&view, restricted_receipt, &key, broader)
                 .err()
                 .expect("broader grant must be rejected")
                 .to_string()
@@ -238,11 +248,11 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
     }
     let mut signatures = Vec::new();
     let mut projections = Vec::new();
-    for grant in [readonly, public, scoped] {
+    for grant in [readonly, public, alternate] {
         let mut expected = None;
         for peer in [&sender, &receiver] {
             let source = peer.head(source.id()?)?;
-            let disclosure = if grant == readonly {
+            let disclosure = if grant == public {
                 peer.project_hull(&source, trial.receipts[0], &key)?
             } else {
                 peer.project_hull_with_access(&source, trial.receipts[0], &key, grant)?
@@ -278,10 +288,8 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
                     Record::decode(&isolated.resolve(&view, record, "read")?)?.access,
                     grant
                 );
-                assert_eq!(
-                    isolated.resolve_head(head, record, "train").is_ok(),
-                    grant == public
-                );
+                assert!(isolated.resolve_head(head, record, "audit").is_err());
+                assert!(isolated.resolve_head(head, record, "train").is_err());
             }
             assert!(evaluation::assess(&isolated, &view, q)?.horizon_complete);
             if let Some(pair) = expected {
@@ -1148,16 +1156,12 @@ fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Res
     let wrong = json!(["least-intro", ["member-zero"], ["lower-bound", ["one"]]]);
     for (goal, step, statement, error) in [
         (zero.clone(), valid.clone(), None, None),
-        (
-            zero.clone(),
-            valid.clone(),
-            Some("One is least."),
-            Some("invalid_science_record"),
-        ),
+        // The author's gloss cannot replace, prove or invalidate the formal target.
+        (zero.clone(), valid.clone(), Some("One is least."), None),
         (
             one.clone(),
             valid.clone(),
-            None,
+            Some("Zero is least."),
             Some("conclusion_mismatch"),
         ),
         (one, wrong.clone(), None, Some("no_matching_case")),
@@ -1208,8 +1212,9 @@ fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Res
             );
         }
         let view = db.question_view(&cut, question, 1000)?;
-        let text = &view.records.iter().find(|r| r.id == q.target).unwrap().text;
-        assert_eq!(text.as_ref(), Some(&goal.to_string()));
+        let record = view.records.iter().find(|r| r.id == q.target).unwrap();
+        assert_eq!(record.text.as_ref(), Some(&goal.to_string()));
+        assert_eq!(record.authored_text.as_deref(), statement);
     }
     Ok(())
 }
@@ -1593,7 +1598,8 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
         json!({"rule":"attribution","method":"signed-tests"}),
         links,
     )?;
-    let secret = a.blob(b"confidential testimony", Id::blob(READ_ONLY))?.id;
+    let denied = a.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
+    let secret = a.blob(b"confidential testimony", denied)?.id;
     let d = Document::new(
         Kind::Derivation,
         "testimony",
@@ -1608,7 +1614,10 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
     assert_standing(&a, &s, &q, Standing::Unresolved)?;
     q.arguments.push(complete)?;
     assert_standing(&a, &s, &q, Standing::Supported)?;
-    assert!(support::training_omits(&a, &s, transcript)?);
+    assert!(
+        a.selected_snapshot("dependent", Default::default(), [transcript].into())
+            .is_err()
+    );
     q.byte_limit = 8;
     assert!(!evaluation::assess(&a, &s, &q)?.frontier.is_empty());
     Ok(())
@@ -1951,7 +1960,7 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
     // Independent builds must export the same adjudicated key and archive bytes.
     assert_eq!(
         suite_id,
-        "1:1:ee6821a897090f8b186f205a20e8dd9e50f9b032c41a53822bda382e7f2a4ec9"
+        "1:1:1b9e5e0b49a218ab6a1cc3b204b7c5fdc6511724f8a9ddfd81590e7a1f8e3caa"
     );
     let pinned_grade = || {
         grade_command(&cases, &submission)

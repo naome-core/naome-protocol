@@ -2,11 +2,7 @@
 pub mod support;
 
 use anyhow::Result;
-use naome_protocol::{
-    profile::{PUBLIC, READ_ONLY},
-    store::Archive,
-    wire::Id,
-};
+use naome_protocol::{profile::PUBLIC, store::Archive, wire::Id};
 use rusqlite::Connection;
 use std::fs;
 
@@ -115,7 +111,7 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
             "--file",
             "stream",
             "--access",
-            &Id::blob(READ_ONLY).to_string(),
+            &Id::blob(PUBLIC).to_string(),
             "--expected",
             &stream.to_string(),
         ],
@@ -142,7 +138,7 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
     let h = db.custody_head(head.parse()?)?;
     assert_eq!(h.parent, Some(parent.parse()?));
     assert_eq!(h.delta.len(), 16);
-    assert!(h.delta.iter().all(|m| m.access == Id::blob(READ_ONLY)));
+    assert!(h.delta.iter().all(|m| m.access == Id::blob(PUBLIC)));
     assert!(
         db.custody_resolve(head.parse()?, h.delta[0].id, "train")
             .is_err()

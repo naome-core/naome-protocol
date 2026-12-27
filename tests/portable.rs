@@ -2,7 +2,7 @@ pub mod support;
 use anyhow::Result;
 use naome_protocol::{
     kit,
-    profile::{self, PUBLIC, READ_ONLY},
+    profile::{self, PUBLIC},
     store::{Archive, ArchiveLimits, Selection},
     wire::{Id, Record, Term},
 };
@@ -154,7 +154,7 @@ fn readings_use_the_research_envelope_and_reject_the_retired_layout() -> Result<
     assert_eq!(Document::decode(&Record::decode(&bytes)?)?, doc);
     assert_eq!(
         Id::record(&bytes).to_string(),
-        "1:0:886b964991dc631e3a4552b22b52485394e54025b4bc800157df82ed3525ffee"
+        "1:0:ba9504674379073737adfb725ada18ae38dd43ac66dd52f703aba519162d732c"
     );
     // The superseded profile encoded these same fields positionally.
     let old = hex::decode(
@@ -165,6 +165,14 @@ fn readings_use_the_research_envelope_and_reject_the_retired_layout() -> Result<
     assert!(Document::decode(&retired).is_err());
     let db = Archive::memory()?;
     assert!(db.record(&retired).is_err());
+    let mut previous = measurement.clone();
+    previous.profile =
+        "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851".parse()?;
+    for kind in [4, 13, 15] {
+        previous.kind = kind;
+        assert!(Document::decode(&previous).is_err());
+        assert!(db.record(&previous).is_err());
+    }
     assert!(
         db.selected_snapshot("rejected", Default::default(), [Id::record(&old)].into())
             .is_err()
@@ -253,6 +261,28 @@ fn selected_archives_support_large_individual_payloads() -> Result<()> {
 }
 
 #[test]
+fn research_json_depth_counts_the_body_and_fields_before_deposit() -> Result<()> {
+    use naome_protocol::profile::{Document, Kind, MAX_JSON_DEPTH};
+    use serde_json::Value;
+    let sender = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let mut document = Document::new(Kind::Occurrence, "s", "p", json!({}), vec![])?;
+    let mut value = json!("[]");
+    for _ in 2..MAX_JSON_DEPTH {
+        value = Value::Array(vec![value]);
+    }
+    document.fields.insert("custom".into(), value.clone());
+    let id = sender.document(&document, public)?;
+    let head = sender.snapshot("nested fields", Default::default())?;
+    assert_eq!(sender.read(&head, id, "read")?.fields, document.fields);
+    document
+        .fields
+        .insert("custom".into(), Value::Array(vec![value]));
+    assert!(sender.document(&document, public).is_err());
+    Ok(())
+}
+
+#[test]
 fn research_numbers_round_trip_through_canonical_bytes_and_offline_exchange() -> Result<()> {
     use naome_protocol::profile::{Document, Kind};
     let fields = json!({
@@ -326,7 +356,7 @@ fn admission_verifies_an_archived_ed25519_attestation() -> Result<()> {
     let attestation = source.document(&document, access)?;
     assert_eq!(
         attestation.to_string(),
-        "1:0:a4e892c857df54e495a12583d4fc3718a6d2ec97c04e2cf840384e882427e63f"
+        "1:0:4c547cc1b2a920ff1ab0459567ed34467524964a0246f850e848c726f145593a"
     );
     let snapshot = source.snapshot("signed", Default::default())?;
     let peer = Archive::memory()?;
@@ -348,11 +378,11 @@ fn access_conflicts_and_bad_signatures_roll_back_the_whole_archive() -> Result<(
     let public = Id::blob(PUBLIC);
     let id = source.blob(b"prior protected sample", public)?.id;
     let new = source.blob(b"another sample", public)?.id;
-    dest.blob(b"prior protected sample", Id::blob(READ_ONLY))?;
+    dest.blob(b"prior protected sample", support::audit_grant(&dest)?)?;
     let s = source.snapshot("first", Default::default())?;
     assert!(dest.merge_head(&source, s.id()?).is_err());
     assert!(dest.resolve(&s, new, "read").is_err());
-    assert!(dest.resolve(&s, id, "train").is_err());
+    assert!(dest.resolve(&s, id, "audit").is_err());
 
     let mut attestation = profile::attest(
         id,
@@ -428,13 +458,13 @@ fn selected_records_can_be_transferred_before_their_access_descriptor() -> Resul
 }
 
 #[test]
-fn points_never_grant_training_relay_or_a_different_horizon() -> Result<()> {
+fn points_never_grant_custom_access_relay_or_a_different_horizon() -> Result<()> {
     use profile::{Document, Kind, link};
     let dir = tempfile::tempdir()?;
     let origin = Archive::memory()?;
     let data = b"point scope only";
     let public = Id::blob(PUBLIC);
-    let sample = origin.blob(data, public)?.id;
+    let sample = origin.blob(data, support::audit_grant(&origin)?)?.id;
     let record = origin.document(
         &Document::new(
             Kind::Occurrence,
@@ -455,7 +485,7 @@ fn points_never_grant_training_relay_or_a_different_horizon() -> Result<()> {
     let dest = Archive::open(&path)?;
     let source = Archive::open_for_read(&file)?;
     assert!(source.head(head).is_err());
-    assert!(source.resolve_head(head, sample, "train").is_err());
+    assert!(source.resolve_head(head, sample, "audit").is_err());
     assert!(
         source
             .extract(
@@ -492,7 +522,7 @@ fn points_never_grant_training_relay_or_a_different_horizon() -> Result<()> {
     assert_eq!(dest.read_head(head, record, "read")?.one("sample")?, sample);
     assert_eq!(dest.resolve_head(head, sample, "read")?, data);
     for id in &requested {
-        assert!(dest.resolve_head(head, *id, "train").is_err());
+        assert!(dest.resolve_head(head, *id, "audit").is_err());
         assert!(dest.resolve_head(other, *id, "read").is_err());
         assert!(
             !dest
@@ -517,7 +547,7 @@ fn points_never_grant_training_relay_or_a_different_horizon() -> Result<()> {
     assert!(requested.is_subset(&dest.head(after)?.objects));
     assert!(requested.is_disjoint(&dest.head(before)?.objects));
     assert_eq!(dest.status()?.pending_objects, 0);
-    assert_eq!(dest.resolve_head(head, sample, "train")?, data);
+    assert_eq!(dest.resolve_head(head, sample, "audit")?, data);
     assert!(dest.resolve_head(other, sample, "read").is_err());
     dest.withdraw(sample)?;
     assert!(
@@ -632,48 +662,73 @@ fn roots_include_signed_corrections_and_later_withdrawals_without_stray_bytes() 
 }
 
 #[test]
-fn training_extract_checks_each_input_and_keeps_independent_public_results() -> Result<()> {
+fn agent_defined_learning_content_is_ordinary_evidence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = Archive::open(dir.path().join("source.nao"))?;
+    let public = Id::blob(PUBLIC);
+    let fields = json!({"model":"field model", "training_target":"wind speed",
+                        "training":{"project":"weather"}, "decision":"adopt"});
+    let document = profile::Document::new(
+        profile::Kind::Occurrence,
+        "learning report",
+        "weather",
+        fields,
+        vec![],
+    )?;
+    let record = source.document(&document, public)?;
+    let head = source.snapshot_id("field observations", Default::default())?;
+    let peer = Archive::open(dir.path().join("recipient.nao"))?;
+    peer.merge_head(&source, head)?;
+    for db in [&source, &peer] {
+        assert_eq!(db.read_head(head, record, "read")?, document);
+        assert!(db.read_head(head, record, "train").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn obsolete_grants_are_inert_across_extraction_and_admission() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let origin = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let secret = b"read-only observation withheld from training";
-    let restricted = origin.blob(secret, Id::blob(READ_ONLY))?.id;
     let sample = origin.blob(b"open observation", public)?.id;
-    let derived = |id| {
-        origin.document(
-            &profile::Document::new(
-                profile::Kind::Occurrence,
-                "measured",
-                "lab",
-                json!({}),
-                vec![profile::link("input", id)],
-            )?,
-            public,
-        )
-    };
-    let allowed = derived(sample)?;
-    let denied = derived(restricted)?;
-    let indirect = derived(denied)?;
-    let head = origin.snapshot_id("training", Default::default())?;
-    let file = dir.path().join("training.nao");
-    let report = origin.extract(head, &file, &Selection::Training, Default::default())?;
-    assert!(
-        !std::fs::read(&file)?
-            .windows(secret.len())
-            .any(|b| b == secret)
-    );
-    let (other, checked) = Archive::open_verified(file, head, Default::default())?;
-    assert_eq!(report.omitted, 3);
-    assert_eq!(checked.omitted, report.omitted);
-    for id in [restricted, denied, indirect] {
-        assert_eq!(report.gaps[&id], "training_withheld");
-        assert!(other.resolve_head(head, id, "read").is_err());
+    let mut hidden = Vec::new();
+    for (i, policy) in [
+        r#"{"purposes":["read","train"],"version":1}"#,
+        r#"{"purposes":["train"],"version":1}"#,
+        r#"{"purposes":["read","audit","train"],"version":1}"#,
+        r#"{"purposes":["read"],"version":1,"training":{"project":"optics","not_before":0,"expires":20}}"#,
+        r#"{"purposes":["read","train"],"version":1,"training":null}"#,
+        r#"{"purposes":["read"],"version":1,"training":null}"#,
+        r#"{"purposes":[],"version":1}"#,
+    ].iter().enumerate() {
+        let grant = origin.blob(policy.as_bytes(), public)?.id;
+        let secret = format!("withheld observation {i}");
+        let id = origin.blob(secret.as_bytes(), grant)?.id;
+        for purpose in ["read", "audit", "train"] {
+            assert!(!profile::allows(policy.as_bytes(), purpose));
+        }
+        hidden.push((id, secret));
     }
-    for id in [allowed, sample] {
-        assert_eq!(
-            other.resolve_head(head, id, "train")?,
-            origin.resolve_head(head, id, "train")?
-        );
+    let head = origin.snapshot_id("access", Default::default())?;
+    let file = dir.path().join("evidence.nao");
+    let report = origin.extract(head, &file, &Selection::All, Default::default())?;
+    let bytes = std::fs::read(&file)?;
+    let (other, checked) = Archive::open_verified(file, head, Default::default())?;
+    assert_eq!(report.omitted as usize, hidden.len());
+    assert_eq!(checked.omitted, report.omitted);
+    for (id, secret) in hidden {
+        assert_eq!(report.gaps[&id], "withheld");
+        assert!(!bytes.windows(secret.len()).any(|b| b == secret.as_bytes()));
+        for db in [&origin, &other] {
+            for purpose in ["read", "audit", "train"] {
+                assert!(db.resolve_head(head, id, purpose).is_err());
+            }
+        }
+    }
+    for db in [&origin, &other] {
+        assert_eq!(db.resolve_head(head, sample, "read")?, b"open observation");
+        assert!(db.resolve_head(head, sample, "train").is_err());
     }
     Ok(())
 }
@@ -738,7 +793,7 @@ fn substituted_policy_missing_bytes_and_damaged_inventory_are_rejected() -> Resu
     let original = dir.path().join("origin.nao");
     let a = Archive::open(&original)?;
     let marker = b"policy-bound evidence";
-    let id = a.blob(marker, Id::blob(READ_ONLY))?.id;
+    let id = a.blob(marker, support::audit_grant(&a)?)?.id;
     let head = a.snapshot_id("laboratory", Default::default())?;
     let root = a.custody_head(head)?.inventory;
     drop(a);
@@ -872,8 +927,7 @@ fn explicit_absence_survives_later_equal_bytes_and_a_new_archive() -> Result<()>
     local.merge_head(&lab, later)?;
     local.merge_head(&Archive::open_for_read(&path)?, pin)?;
     assert!(local.resolve_head(pin, missing, "read").is_err());
-    assert!(local.resolve_head(pin, missing, "train").is_err());
-    assert_eq!(local.resolve_head(later, missing, "train")?, bytes);
+    assert_eq!(local.resolve_head(later, missing, "read")?, bytes);
     Ok(())
 }
 
@@ -882,8 +936,9 @@ fn complementary_selections_restore_a_multi_page_study_without_a_source_catalog(
     let dir = tempfile::tempdir()?;
     let origin = Archive::memory()?;
     let mut ids = Vec::new();
+    let audit = support::audit_grant(&origin)?;
     for i in 0..154u32 {
-        ids.push(origin.blob(&i.to_be_bytes(), Id::blob(PUBLIC))?.id);
+        ids.push(origin.blob(&i.to_be_bytes(), audit)?.id);
     }
     let base = origin.snapshot_id("observe", Default::default())?;
     let last = origin.blob(b"one more reading", Id::blob(PUBLIC))?.id;
@@ -903,7 +958,7 @@ fn complementary_selections_restore_a_multi_page_study_without_a_source_catalog(
     restricted.merge_points(&origin, head, [ids[0]].into(), Default::default())?;
     restricted.merge_head(&one, head)?;
     assert!(restricted.custody_head(head).is_err());
-    assert!(restricted.resolve_head(head, ids[0], "train").is_err());
+    assert!(restricted.resolve_head(head, ids[0], "audit").is_err());
     restricted.withdraw(ids[1])?;
     restricted.merge_head(&two, head)?;
     assert!(restricted.custody_head(head).is_err());
@@ -972,7 +1027,7 @@ fn point_read_with_a_private_policy_is_local_even_when_another_lab_has_identical
     let dir = tempfile::tempdir()?;
     let origin = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let policy = br#"{"purposes":["read","train","audit"],"version":1}"#;
+    let policy = br#"{"purposes":["read","inspect","audit"],"version":1}"#;
     let acl = origin.blob(policy, public)?.id;
     let bytes = b"scoped observation";
     let item = origin.blob(bytes, acl)?.id;
@@ -991,11 +1046,11 @@ fn point_read_with_a_private_policy_is_local_even_when_another_lab_has_identical
             receiver.blob(policy, public)?;
             receiver.blob(bytes, acl)?;
             let cut = receiver.snapshot_id("independent", Default::default())?;
-            assert_eq!(receiver.resolve_head(cut, item, "train")?, bytes);
+            assert_eq!(receiver.resolve_head(cut, item, "inspect")?, bytes);
         }
         receiver.merge_points(&source, head, [item].into(), Default::default())?;
         assert_eq!(receiver.resolve_head(head, item, "read")?, bytes);
-        for purpose in ["train", "audit"] {
+        for purpose in ["inspect", "audit"] {
             assert!(receiver.resolve_head(head, item, purpose).is_err());
         }
         let relay = Archive::memory()?;

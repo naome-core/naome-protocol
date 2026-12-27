@@ -158,6 +158,11 @@ def write(path, archive, *, omit=(), members=()):
         else:
             db.execute("INSERT INTO heads VALUES(?, ?, 0)", (head, canonical(p, "Manifest", manifest(p, archive.tip))))
             db.executemany("INSERT INTO archive_omissions VALUES(?, ?)", ((head, key) for key in omit))
+        # These two local bootstrap objects exist even in a point disclosure.
+        for value in [p.grants[p.public], p.resources["kits/research-profile.txt"]]:
+            key = identifier(value)
+            if key not in entries:
+                db.execute("INSERT INTO objects(id,data,access) VALUES(?,?,?)", (key, value, p.public))
         db.executemany("INSERT INTO objects(id,data,access,point_only) VALUES(?,?,?,?)", (
             (k, item["data"], item["access"], bool(members) and k not in p.grants and k != p.profile)
             for k, item in entries.items()
@@ -191,6 +196,10 @@ def inspect(p, path, head, members=()):
             row = db.execute(query, args).fetchone()
             require(row is not None, "missing archive evidence")
             return row[0]
+
+        for value in [p.grants[p.public], p.resources["kits/research-profile.txt"]]:
+            require(fetch("SELECT data FROM objects WHERE id=? AND access=? AND point_only=0",
+                          identifier(value), p.public) == value, "unsupported archive bootstrap")
 
         def descriptor(key):
             raw = fetch("SELECT data FROM custody_heads WHERE id=? AND length(data)<=?",

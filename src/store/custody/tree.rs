@@ -32,6 +32,25 @@ impl Page {
         }
     }
 
+    /// Store a new or imported page under its canonical identity. Admission
+    /// checks the expected ID and charges logical bytes even on a duplicate.
+    pub(in crate::store) fn store(
+        &self,
+        db: &Connection,
+        check: impl FnOnce(Id, usize) -> Result<()>,
+    ) -> Result<(Id, usize, usize)> {
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(bytes.len() <= MAX_PAGE, "oversized inventory page");
+        let id = Id::blob(&bytes);
+        let size = bytes.len();
+        check(id, size)?;
+        let stored = encode_page(self, bytes);
+        let added = db
+            .prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
+            .execute(params![id, stored])?;
+        Ok((id, size, added * stored.len()))
+    }
+
     /// The lower key names this subtree. The next sibling's key is exclusive.
     pub(in crate::store) fn keys_in_interval(
         &self,
@@ -59,7 +78,7 @@ pub struct PageIo {
 const COMPRESSED: u8 = 3;
 
 /// Physical encoding only. Inventory identity always commits the canonical JSON.
-pub(in crate::store) fn encode_page(page: &Page, bytes: Vec<u8>) -> Vec<u8> {
+fn encode_page(page: &Page, bytes: Vec<u8>) -> Vec<u8> {
     let bytes = packing::encode(page).unwrap_or(bytes);
     if bytes.len() >= 64 {
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1);
@@ -146,20 +165,11 @@ impl<'a> Tree<'a> {
             } else {
                 Page::Leaf(chunk)
             };
-            let bytes = serde_json::to_vec(&page)?;
-            ensure!(bytes.len() <= MAX_PAGE, "oversized inventory page");
-            let id = Id::blob(&bytes);
-            let logical_size = bytes.len();
-            let stored = encode_page(&page, bytes);
-            if self
-                .db
-                .prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
-                .execute(params![id, stored])?
-                != 0
-            {
+            let (id, logical, written) = page.store(self.db, |_, _| Ok(()))?;
+            if written != 0 {
                 self.io.writes += 1;
-                self.io.backing_written_bytes += stored.len() as u64;
-                self.io.written_bytes += logical_size as u64;
+                self.io.backing_written_bytes += written as u64;
+                self.io.written_bytes += logical as u64;
             }
             result.push((first, id));
         }
@@ -180,12 +190,7 @@ impl<'a> Tree<'a> {
             if let Some(id) = root {
                 return Ok(id);
             }
-            let bytes = serde_json::to_vec(&Page::Leaf(Vec::new()))?;
-            let id = Id::blob(&bytes);
-            self.db.execute(
-                "INSERT OR IGNORE INTO custody_pages VALUES(?,?)",
-                params![id, bytes],
-            )?;
+            let (id, _, _) = Page::Leaf(Vec::new()).store(self.db, |_, _| Ok(()))?;
             return Ok(id);
         }
         let keys: Vec<_> = changes.into_iter().collect();
@@ -307,18 +312,40 @@ impl<'a> Tree<'a> {
         anyhow::bail!("tree depth limit")
     }
 
-    pub fn prefix(
+    /// Forward, reverse and correction indexes all store IDs in ascending order.
+    pub(in crate::store) fn links(
         &mut self,
         root: Id,
-        prefix: &str,
+        direction: &str,
+        target: Id,
+        after: Option<Id>,
         limit: usize,
-        found: &mut Vec<Id>,
-    ) -> Result<()> {
-        self.prefix_after(root, prefix, None, limit, found)
+    ) -> Result<Vec<Id>> {
+        let prefix = format!("{direction}/{target}/");
+        let after = after.map(|id| format!("{prefix}{id}"));
+        let mut found = Vec::new();
+        self.prefix_after(root, &prefix, after.as_deref(), limit, &mut found)?;
+        Ok(found)
+    }
+
+    /// Charge every hit before deduplication. Never use a partial list as a proof.
+    pub(in crate::store) fn complete_links(
+        &mut self,
+        root: Id,
+        direction: &str,
+        target: Id,
+        remaining: &mut usize,
+    ) -> Result<Option<Vec<Id>>> {
+        let hits = self.links(root, direction, target, None, remaining.saturating_add(1))?;
+        let Some(left) = remaining.checked_sub(hits.len()) else {
+            return Ok(None);
+        };
+        *remaining = left;
+        Ok(Some(hits))
     }
 
     /// Scan a prefix in key order, resuming after an optional full key.
-    pub(in crate::store) fn prefix_after(
+    fn prefix_after(
         &mut self,
         root: Id,
         prefix: &str,

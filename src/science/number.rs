@@ -12,13 +12,17 @@ use std::cmp::Ordering;
 pub struct Fraction(i128, i128);
 
 impl Fraction {
-    pub const ZERO: Self = Self(0, 1);
+    pub const ZERO: Self = Self::integer(0);
+
+    pub(super) const fn integer(n: i128) -> Self {
+        Self(n, 1)
+    }
 
     pub fn new(numerator: impl Into<i128>, denominator: impl Into<i128>) -> Result<Self> {
         let (n, d) = (numerator.into(), denominator.into());
         ensure!(d != 0, Arithmetic);
         if d == 1 {
-            return Ok(Self(n, 1));
+            return Ok(Self::integer(n));
         }
         Self::reduce(BigRational::new(n.into(), d.into()))
     }
@@ -36,7 +40,7 @@ impl Fraction {
 
     fn decimal(n: &Number) -> Result<Self> {
         if let Some(i) = n.as_i128() {
-            return Ok(Self(i, 1));
+            return Ok(Self::integer(i));
         }
         let (digits, power) = crate::profile::unique_json::decimal_parts(n)?;
         if digits.is_empty() {

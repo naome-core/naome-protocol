@@ -67,7 +67,7 @@ impl Engine<'_> {
     /// Canonical field data, with no implicit access to the rest of the archive.
     pub(super) fn json_input(&mut self, schema: Id, value: impl serde::Serialize) -> Result<Value> {
         let data = crate::profile::unique_json::canonical_bytes(serde_json::to_value(value)?)?;
-        if matches!(*self.types[&schema], Type::Json) {
+        if matches!(self.types[&schema], Type::Json) {
             ensure!(data.len() <= MAX_VALUE_BYTES, Limit);
             self.spend(data.len().div_ceil(BLOCK))?;
             return Ok(Value::Json {
@@ -88,11 +88,11 @@ impl Engine<'_> {
     ) -> Result<Value> {
         ensure!(data.len() <= MAX_VALUE_BYTES, Limit);
         self.spend(data.len().div_ceil(BLOCK))?;
-        match *self.types[&schema] {
+        match self.types[&schema] {
             Type::Bytes => {}
             Type::Json | Type::Text { .. } => {
                 let value = json_data::parse(&data).context(InvalidEncoding(schema))?;
-                if let Type::Text { allow_empty } = *self.types[&schema] {
+                if let Type::Text { allow_empty } = self.types[&schema] {
                     ensure!(
                         value
                             .as_str()
@@ -140,7 +140,6 @@ pub(super) struct Module {
 
 impl Module {
     pub fn bind(id: Id, hex: &str, engine: &mut Engine<'_>) -> Result<Self> {
-        ensure!(engine.grants.wasm.contains_key(&id), UnapprovedModule(id));
         ensure!(hex.len() <= 2 * MAX_MODULE_BYTES, Limit);
         engine.spend(hex.len().div_ceil(64))?;
         let binary = decode_hex(hex, MAX_MODULE_BYTES).context(InvalidModule(id))?;
@@ -171,25 +170,25 @@ impl Module {
     ) -> Result<Value> {
         let id = self.id;
         engine.charge(depth)?;
-        let grant = engine.grants.wasm[&id];
+        let grant = *engine.grants.wasm.get(&id).context(UnapprovedModule(id))?;
         let mut input = Frames {
             module: id,
             data: Vec::new(),
             space: grant.pages * PAGE,
-            steps: engine.budget - engine.operations,
+            steps: engine.budget - engine.trace.operations,
         };
         for arg in args {
             input.frame(engine, arg, engine.grants.limits.depth)?;
         }
-        engine.spend(engine.budget - engine.operations - input.steps)?;
-        let usage = engine.wasm.entry(id).or_insert(super::WasmUse {
+        engine.spend(engine.budget - engine.trace.operations - input.steps)?;
+        let usage = engine.trace.wasm.entry(id).or_insert(super::WasmUse {
             limit: grant,
             calls: 0,
             fuel: 0,
             peak_pages: 0,
         });
         let remaining = grant.fuel - usage.fuel;
-        let fuel = remaining.min((engine.budget - engine.operations) as u64 * FUEL_PER_STEP);
+        let fuel = remaining.min((engine.budget - engine.trace.operations) as u64 * FUEL_PER_STEP);
         let trap = |error: wasmi::Error| match error.as_trap_code() {
             Some(TrapCode::OutOfFuel) if fuel < remaining => Budget,
             Some(TrapCode::OutOfFuel) => ModuleLimit(id),
@@ -260,7 +259,7 @@ impl Module {
                 _ => bail!(bad),
             });
         };
-        match &*engine.types[&schema].clone() {
+        match &engine.types[&schema].clone() {
             kind if kind.accepts_bytes() => engine.typed_bytes(schema, data.into(), depth),
             Type::Vocabulary(_) => engine
                 .symbol(schema, std::str::from_utf8(data).context(bad)?)
@@ -269,17 +268,16 @@ impl Module {
                 ensure!(data.len() == 16, bad);
                 let n = i64::from_le_bytes(data[..8].try_into()?);
                 let d = i64::from_le_bytes(data[8..].try_into()?);
-                Ok(Value::Number {
-                    quantity: schema,
-                    value: Fraction::try_from([n, d]).context(bad)?,
-                    unit: None,
-                })
+                Ok(Value::normalized(
+                    schema,
+                    Fraction::try_from([n, d]).context(bad)?,
+                ))
             }
             Type::Datatype(datatype) => {
                 let tag = std::str::from_utf8(take(&mut data).context(bad)?).context(bad)?;
                 let slots = datatype.slots(tag).context(bad)?;
                 let mut args = Vec::new();
-                for &slot in slots {
+                for &slot in slots.iter() {
                     args.push(self.decode(
                         engine,
                         Some(slot),
@@ -350,12 +348,8 @@ impl Frames {
             }
             Value::Group { .. } => match engine.group(value)? {
                 Members::Fields(fields) => {
-                    for id in fields.values() {
-                        self.frame(
-                            engine,
-                            &engine.values[id],
-                            depth.checked_sub(1).context(Depth)?,
-                        )?;
+                    for item in fields.values() {
+                        self.frame(engine, item, depth.checked_sub(1).context(Depth)?)?;
                     }
                 }
                 Members::Items(items) => {

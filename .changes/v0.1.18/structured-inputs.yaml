@@ -1,0 +1,4 @@
+kind: change
+body: Structures accept typed fields alongside linked measurements. Sequences accept a cited array, including an explicit empty sample. Additional descriptive fields travel with the record. Only declared operands enter a calculation.
+custom:
+  area: Scientific data

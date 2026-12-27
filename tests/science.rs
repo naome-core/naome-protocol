@@ -3,7 +3,7 @@ pub mod support;
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Query, Receipt, Standing, WarrantBasis},
-    profile::{Document, Kind, Link, READ_ONLY, link},
+    profile::{Document, Kind, Link, PUBLIC, link},
     science::{Calculation, Problem},
     store::Archive,
     wire::Id,
@@ -47,7 +47,7 @@ struct Study {
 
 impl Study {
     fn new() -> Result<Self> {
-        Self::with_access(Id::blob(READ_ONLY))
+        Self::with_access(Id::blob(PUBLIC))
     }
 
     fn with_unit(factor: [i64; 2]) -> Result<(Self, Id, Id)> {
@@ -236,7 +236,7 @@ impl Study {
                 json!({"keys":{(role):[key]}}),
                 links,
             )?,
-            Id::blob(READ_ONLY),
+            Id::blob(PUBLIC),
         )
     }
 }
@@ -696,7 +696,7 @@ fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Resu
             json!({"value":[1,1]}),
             vec![link("unit", unit), link("source-input", study.source)],
         )?,
-        Id::blob(READ_ONLY),
+        Id::blob(PUBLIC),
     )?;
     let policy = study.policy(None)?;
     let bindings = |rule, a, b| {
@@ -758,11 +758,11 @@ fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Resu
 
 #[test]
 fn nested_calls_stop_at_the_limit_without_changing_the_archive() -> Result<()> {
-    use naome_protocol::science::MAX_DEPTH;
+    use naome_protocol::science::{Permissions, ScienceLimits};
     let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let raw = study.number(unit, 1)?;
     let mut functions = Vec::new();
-    for _ in 0..=MAX_DEPTH {
+    for _ in 0..=ScienceLimits::CEILINGS.depth {
         let mut steps = vec![json!({"op":"input","name":"x"})];
         let mut links = vec![named("parameter", "x", qty), link("result-type", qty)];
         if let Some(&previous) = functions.last() {
@@ -774,14 +774,19 @@ fn nested_calls_stop_at_the_limit_without_changing_the_archive() -> Result<()> {
             links,
         )?);
     }
-    let inside = study.derive(functions[MAX_DEPTH - 2], &[("x", raw)])?;
-    let outside = study.derive(functions[MAX_DEPTH - 1], &[("x", raw)])?;
-    let policy = study.policy(None)?;
-    let head = study.db.snapshot_id("nested", Default::default())?;
-    let compute = |id| study.db.compute(head, policy, id, None, 1000);
-    assert_eq!(compute(inside)?.value, compute(raw)?.value);
-    rejects(compute(outside), Problem::Depth)?;
-    assert_eq!(study.db.snapshot_id("nested", Default::default())?, head);
+    for limits in [ScienceLimits::default(), ScienceLimits::CEILINGS] {
+        let inside = study.derive(functions[limits.depth - 2], &[("x", raw)])?;
+        let outside = study.derive(functions[limits.depth - 1], &[("x", raw)])?;
+        let policy = study.grants(Permissions {
+            limits,
+            ..Default::default()
+        })?;
+        let head = study.db.snapshot_id("nested", Default::default())?;
+        let compute = |id| study.db.compute(head, policy, id, None, 1000);
+        assert_eq!(compute(inside)?.value, compute(raw)?.value);
+        rejects(compute(outside), Problem::Depth)?;
+        assert_eq!(study.db.snapshot_id("nested", Default::default())?, head);
+    }
     Ok(())
 }
 
@@ -799,7 +804,7 @@ fn admission_cannot_reveal_withheld_or_later_sources() -> Result<()> {
     )?;
     let policy = study
         .db
-        .science_policy("reader", &study.definitions, Id::blob(READ_ONLY))?;
+        .science_policy("reader", &study.definitions, Id::blob(PUBLIC))?;
     let denied = study
         .db
         .blob(br#"{"purposes":[],"version":1}"#, Id::blob(PUBLIC))?
@@ -819,7 +824,7 @@ fn admission_cannot_reveal_withheld_or_later_sources() -> Result<()> {
     let b = study.query(rule, pending, policy)?;
     let before = study.db.snapshot("before", Default::default())?;
     assert_eq!(
-        study.db.blob(b"available later", Id::blob(READ_ONLY))?.id,
+        study.db.blob(b"available later", Id::blob(PUBLIC))?.id,
         later
     );
     let after = study.db.snapshot("after", [before.id()?].into())?;
@@ -846,7 +851,7 @@ fn admission_cannot_reveal_withheld_or_later_sources() -> Result<()> {
 fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
     let mut study = Study::new()?;
     let rule=study.define(json!({"type":"rule","parameters":[],"predicate":"raw-change-above","steps":[
-        {"op":"observe","test":"difference","field":"positions","unit":"unit","matching":[],"compare":{"above":"threshold"}}
+        {"op":"observe","test":"difference","role":"reading","field":"positions","unit":"unit","matching":[],"compare":{"above":"threshold"}}
     ]}),vec![])?;
     let reading = study.put(
         Kind::Occurrence,
@@ -874,7 +879,7 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
         };
         let policy = study
             .db
-            .document(&grant.document("reader", &[rule])?, Id::blob(READ_ONLY))?;
+            .document(&grant.document("reader", &[rule])?, Id::blob(PUBLIC))?;
         let q = assessment(c, policy, &[a])?;
         let head = study.db.snapshot_id("binding", Default::default())?;
         let (id, report) = study.db.assess_and_deposit(head, &q)?;
@@ -885,6 +890,9 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
     assert_eq!(assess("science-rule")?, Some(Standing::Unresolved));
     Ok(())
 }
+
+#[path = "science/data.rs"]
+mod data;
 
 #[path = "science/foundations.rs"]
 mod foundations;
@@ -918,6 +926,9 @@ mod synthesis;
 
 #[path = "science/portable.rs"]
 mod portable;
+
+#[path = "science/interpretations.rs"]
+mod interpretations;
 
 #[path = "science/judgments.rs"]
 mod judgments;

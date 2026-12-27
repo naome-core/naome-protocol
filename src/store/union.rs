@@ -137,10 +137,7 @@ mod tests {
 
     #[test]
     fn review_preserves_the_native_grant_of_a_later_deposited_member() -> Result<()> {
-        use crate::{
-            profile::READ_ONLY,
-            store::custody::{Item, Member},
-        };
+        use crate::store::custody::{Item, Member};
         let archive = Archive::memory()?;
         let bytes = b"later deposit under a separate grant";
         let member = Id::blob(bytes);
@@ -167,7 +164,7 @@ mod tests {
         let absent = Item {
             member: Member {
                 id: member,
-                access: Id::blob(READ_ONLY),
+                access: public,
                 position: None,
                 absent: true,
             },
@@ -177,8 +174,8 @@ mod tests {
             .custody_append("native source", None, &[absent, question_item])?
             .head;
         archive.blob(bytes, public)?;
-        assert!(archive.custody_resolve(source, member, "train").is_err());
-        assert!(archive.resolve_head(source, member, "train").is_err());
+        assert!(archive.custody_resolve(source, member, "read").is_err());
+        assert!(archive.resolve_head(source, member, "read").is_err());
         assert!(archive.inventory_reader(source)?.readable(member).is_err());
         assert_eq!(
             archive
@@ -188,11 +185,11 @@ mod tests {
         );
         let review = archive.joint_snapshot([source].into())?;
         assert!(archive.head(review)?.objects.contains(&member));
-        assert!(archive.resolve_head(review, member, "train").is_err());
+        assert!(archive.resolve_head(review, member, "read").is_err());
         assert!(archive.custody_resolve(review, member, "read").is_err());
         let local = archive.snapshot_id("separate local cut", Default::default())?;
         let combined = archive.joint_snapshot([source, local].into())?;
-        assert_eq!(archive.resolve_head(combined, member, "train")?, bytes);
+        assert_eq!(archive.resolve_head(combined, member, "read")?, bytes);
         Ok(())
     }
 }

@@ -34,15 +34,6 @@ fn read_error(id: Id, error: anyhow::Error) -> super::Problem {
     }
 }
 
-fn window(doc: &Document, id: Id, total: usize) -> Result<[usize; 2]> {
-    if !doc.fields.contains_key("byte_range") {
-        return Ok([0, total]);
-    }
-    let [start, end] = doc.field("byte_range").context(InvalidRange(id))?;
-    ensure!(start < end && end <= total, InvalidRange(id));
-    Ok([start, end])
-}
-
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRead {
@@ -111,9 +102,9 @@ impl<'a> Engine<'a> {
         ensure!(doc.kind == Kind::Occurrence, Invalid);
         let value = self.data(id, depth)?;
         let source = doc.one("source-input").context(Invalid)?;
-        ensure!(self.sources.contains(&(id, source)), Invalid);
-        let definition = self.definition(checker, depth)?;
-        let kinds = definition.function()?.signature.parameters_for(None)?;
+        ensure!(self.trace.sources.contains(&(id, source)), Invalid);
+        let definition = self.function(checker, depth)?;
+        let kinds = definition.signature.parameters_for(None)?;
         let [(_, raw), (_, result), extra @ ..] = kinds else {
             return Err(Incompatible.into());
         };
@@ -121,31 +112,33 @@ impl<'a> Engine<'a> {
             value.kind() == Some(*result) && matches!(extra.len(), 0 | 2),
             Incompatible
         );
-        let interpreter = self.source_reads.get(&id).and_then(|r| r.interpreter);
+        let interpreter = self.trace.source_reads.get(&id).and_then(|r| r.interpreter);
         let bytes = self.read_source(id, doc, source, interpreter)?;
         let mut args = vec![self.source_argument(id, *raw, bytes, depth)?, value.clone()];
         if let [(_, metadata), (_, sequence)] = extra {
-            let signature = *self.executions.get(&id).context(UnverifiedExecution(id))?;
+            let signature = *self
+                .trace
+                .executions
+                .get(&id)
+                .context(UnverifiedExecution(id))?;
             let proof = self
                 .grants
                 .execution
                 .check(self.docs, signature)
                 .map_err(|_| InvalidExecution(signature))?;
             args.push(self.json_input(*metadata, &proof)?);
-            let Type::Sequence(schema) = *self.types[sequence] else {
-                return Err(Incompatible.into());
-            };
+            let schema = self.types[sequence].item()?;
             ensure!(self.types[&schema].accepts_bytes(), Incompatible);
             let mut values = Vec::new();
             for &blob in proof.inputs.values() {
                 let bytes = self.source_blob(blob)?;
-                ensure!(bytes.len() <= self.grants.limits.source_bytes, Limit);
+                self.check_source_bytes(bytes.len())?;
                 values.push(self.typed_bytes(schema, bytes.into(), depth)?);
             }
             args.push(self.group_value(*sequence, signature, Members::Items(values.into())));
         }
         ensure!(self.call(checker, &args, depth)?.truth()?, AuditFailed(id));
-        self.audits.entry(id).or_default().insert(checker);
+        self.trace.audits.entry(id).or_default().insert(checker);
         Ok(value)
     }
 
@@ -171,7 +164,7 @@ impl<'a> Engine<'a> {
         {
             self.source_blob(blob)?;
         }
-        self.executions.insert(id, signature);
+        self.trace.executions.insert(id, signature);
         Ok(())
     }
 
@@ -183,6 +176,34 @@ impl<'a> Engine<'a> {
             .context(Invalid)?
             .blob(source)
             .map_err(|error| read_error(source, error))?)
+    }
+
+    fn source_length(&mut self, source: Id) -> Result<usize> {
+        Ok(self
+            .reader
+            .as_mut()
+            .context(Invalid)?
+            .length(source)
+            .map_err(|error| read_error(source, error))?)
+    }
+
+    /// Limit what the method sees. The reader separately charges each
+    /// complete blob it fetches, including intersecting file blocks.
+    pub(super) fn check_source_bytes(&self, bytes: usize) -> Result<()> {
+        ensure!(bytes <= self.grants.limits.source_bytes, Limit);
+        Ok(())
+    }
+
+    fn source_window(&self, doc: &Document, id: Id, total: usize) -> Result<[usize; 2]> {
+        let [start, end] = if doc.fields.contains_key("byte_range") {
+            let [start, end] = doc.field("byte_range").context(InvalidRange(id))?;
+            ensure!(start < end && end <= total, InvalidRange(id));
+            [start, end]
+        } else {
+            [0, total]
+        };
+        self.check_source_bytes(end - start)?;
+        Ok([start, end])
     }
 
     /// Require the entire layout to be present and readable. Stored lengths
@@ -197,19 +218,13 @@ impl<'a> Engine<'a> {
         let invalid = InvalidPayload(source);
         let (length, expected) = file.payload_header().context(invalid)?;
         let total = usize::try_from(length).context(invalid)?;
-        let [start, end] = window(doc, id, total)?;
-        ensure!(end - start <= self.grants.limits.source_bytes, Limit);
+        let [start, end] = self.source_window(doc, id, total)?;
         self.spend(file.inputs.len())?;
         let mut bytes = Vec::new();
         let mut offset = 0usize;
         for edge in &file.inputs {
             let chunk = Document::chunk_at(edge, offset as u64).context(invalid)?;
-            let size = self
-                .reader
-                .as_mut()
-                .context(Invalid)?
-                .length(chunk)
-                .map_err(|error| read_error(chunk, error))?;
+            let size = self.source_length(chunk)?;
             ensure!((1..=crate::wire::MAX_BYTES).contains(&size), invalid);
             let next = offset.checked_add(size).context(invalid)?;
             ensure!(next <= total, invalid);
@@ -239,9 +254,10 @@ impl<'a> Engine<'a> {
         let (bytes, total_bytes, byte_range) = if source.is_record() {
             self.file_window(source, doc, id)?
         } else {
+            let total = self.source_length(source)?;
+            let [start, end] = self.source_window(doc, id, total)?;
             let mut bytes = self.source_blob(source)?;
-            let total = bytes.len();
-            let [start, end] = window(doc, id, total)?;
+            ensure!(bytes.len() == total, InvalidPayload(source));
             bytes.copy_within(start..end, 0);
             bytes.truncate(end - start);
             (bytes, total, [start, end])
@@ -253,7 +269,7 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
-        self.source_reads.insert(
+        self.trace.source_reads.insert(
             id,
             SourceRead {
                 byte_range,
@@ -273,23 +289,17 @@ impl<'a> Engine<'a> {
         links: &mut Bindings<'_>,
         depth: usize,
     ) -> Result<Value> {
-        ensure!(
-            doc.fields
-                .keys()
-                .all(|k| matches!(k.as_str(), "byte_range" | "chunk_bytes" | "value")),
-            Invalid
-        );
+        self.data_fields(doc, &["byte_range", "chunk_bytes", "value"])?;
         let source = self.cite(id, links)?;
         let method = links.one("interpret")?;
-        let definition = self.definition(method, depth)?;
-        let program = definition.function()?;
+        let program = self.function(method, depth)?;
         let [(_, schema)] = program.signature.parameters.as_slice() else {
             return Err(Incompatible.into());
         };
         let result = program.signature.output.context(Incompatible)?;
         let bytes = self.read_source(id, doc, source, Some(method))?;
         let input = self.source_argument(id, *schema, bytes, depth)?;
-        let value = self.run(program, &[input], depth, None)?;
+        let value = self.run(&program, &[input], depth, None)?;
         if let Some(expected) = doc.fields.get("value") {
             let expected = self.reported(result, expected, 0)?;
             ensure!(self.same(&value, &expected)?, SourceMismatch(id));
@@ -306,10 +316,9 @@ impl<'a> Engine<'a> {
         bytes: Vec<u8>,
         depth: usize,
     ) -> Result<Value> {
-        ensure!(bytes.len() <= self.grants.limits.source_bytes, Limit);
         let values = match (
-            &*self.types[&schema].clone(),
-            self.source_reads[&id].chunk_bytes,
+            &self.types[&schema].clone(),
+            self.trace.source_reads[&id].chunk_bytes,
         ) {
             (&Type::Sequence(item), Some(width)) => {
                 let count = bytes.len().div_ceil(width);
@@ -326,14 +335,8 @@ impl<'a> Engine<'a> {
                 self.spend(bytes.len())?;
                 bytes
                     .into_iter()
-                    .map(|b| {
-                        Ok(Value::Number {
-                            quantity,
-                            value: Fraction::new(b, 1)?,
-                            unit: None,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?
+                    .map(|b| Value::normalized(quantity, Fraction::integer(b.into())))
+                    .collect()
             }
             (kind, None) if kind.accepts_bytes() => {
                 return self.typed_bytes(schema, bytes.into(), depth);
@@ -346,7 +349,7 @@ impl<'a> Engine<'a> {
     pub(super) fn dimensionless(&self, quantity: Id) -> Result<()> {
         let (dim, point) = self.types[&quantity].scalar()?;
         ensure!(
-            point.is_none() && *dim == Dimension::default(),
+            point.is_none() && **dim == Dimension::default(),
             Incompatible
         );
         Ok(())
@@ -362,11 +365,10 @@ impl<'a> Engine<'a> {
         ensure!(self.grants.mappings.contains(&id), UnadmittedMapping(id));
         let source = links.one("source-value")?;
         let original = self.document(source)?;
+        self.data_fields(doc, &["source_subject", "source_scope", "basis"])?;
         ensure!(
-            doc.fields.len() == 3
-                && doc
-                    .text_field("basis")
-                    .is_some_and(|s| !s.trim().is_empty()),
+            doc.text_field("basis")
+                .is_some_and(|s| !s.trim().is_empty()),
             Invalid
         );
         ensure!(
@@ -381,14 +383,13 @@ impl<'a> Engine<'a> {
         let imported = self.data(source, depth)?;
         self.target = destination;
         self.types = destination_types;
-        let method = self.definition(links.one("method")?, depth)?;
-        let program = method.function()?;
+        let program = self.function(links.one("method")?, depth)?;
         ensure!(program.signature.output.is_some(), Incompatible);
         let mut args = vec![imported];
         for (name, _) in program.signature.parameters.iter().skip(1) {
             args.push(self.data(links.named("input", name)?, depth)?);
         }
-        self.mappings.insert(id, source);
-        self.run(program, &args, depth, None)
+        self.trace.mappings.insert(id, source);
+        self.run(&program, &args, depth, None)
     }
 }

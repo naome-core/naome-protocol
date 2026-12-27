@@ -2,13 +2,14 @@
   "generated": {
     "capabilities": {
       "kits": {
-        "A": "f87ef8993aa75c1a1a0f79590a6652409d01a523bf657a952d51c86f3811cacf"
+        "A": "e4594a9d91d660f202e20757be86fa755781d536c10df08aff62ff35b985aa07"
       },
-      "profile": "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851",
-      "public": "1:1:4f1d4ad15e92011997ed709942128761a50c9d4374a50421c279f8ce9b5abae0",
+      "profile": "1:1:48cbf2fa3d839164400f6baf3618033b5ab740a5a0d7a868a7ff347207b29546",
+      "public": "1:1:a0eb62c0b60fb5b427d71e7346b2892f92615ed41a7d676fe6f5585a82753367",
       "wire_limits": {
         "bytes": 16777216,
         "depth": 48,
+        "research_json_depth": 127,
         "terms": 500000
       }
     },
@@ -18,7 +19,6 @@
       "11": "attestation",
       "12": "mapping",
       "14": "manifest",
-      "15": "model",
       "16": "calibration",
       "17": "guarantee",
       "18": "projection",
@@ -37,9 +37,9 @@
   "rules": {
     "access": {
       "coverage": "To exclude a dependency path, account for every eligible input at the base and each admitted change. Preserve source heads. Route a completed custody search with candidates as review and without candidates as outside. For an open search bind the reason into the routing receipt. budget_exhausted calls for more work and target_outside_view for a different inventory. Assess authority and applicability separately.",
+      "derivatives": "Derive at most read permission for an assessment, scientific calculation, comparison, proposal or signed report. Check every source independently. A missing grant cannot supply a value. A projection must request exactly read permission and its sources must permit it. Use the same descriptor for its claim, signature and disclosed range. A point disclosure cannot authorize a review or a new disclosure.",
       "lookup": "Bind discovery and explanation to a head, access context, predicates and budget. Resolve each explanation in one read view, including availability and access checks. A later explanation checks current availability even at the same head. Return only permitted matches and preserve every disclosed edge label and qualifier. Distinguish a complete result, continuation and unresolved coverage. A record cursor is HEAD/RECORD and resumes after that record at the same head. Resolve by expected ID and purpose. A missing or withheld object cannot supply negative evidence.",
-      "purpose": "The custodian controls admission. Require version 1 Access with the requested purpose. Missing, invalid, unavailable or unknown access grants nothing. Verify the record, its profile and each dependency separately. A multi-source union permits an object for a purpose if some selected source permits that use. Availability can change without altering inventory membership. Withdrawal cannot recall copies already released.",
-      "training": "Read and train are separate. A training restriction requires a matching nonempty project and not_before <= checked_at < expires in Unix seconds. Intersect source permissions for derivatives. Intersect validity windows for the same project and remove train for mismatched projects or empty intersections. Refuse disclosure beyond source rights. A projection defaults to read and may further restrict training. Keep its claim, signature and disclosed range under the same grant."
+      "purpose": "The custodian controls admission. Require version 1 Access with the requested purpose. Reject the entire descriptor if it contains an unknown field or the retired purpose train. The public grant permits only read. Explicit custom purposes on original objects do not extend to their derivatives. Missing, invalid, unavailable or unknown access grants nothing. Verify the record, its profile and each dependency separately. A multi-source union permits an object for a purpose if some selected source permits that use. Availability can change without altering inventory membership. Withdrawal cannot recall copies already released."
     },
     "bootstrap": {
       "admission": "Pin the kit SHA-256 independently. Read one compact UTF-8 JSON array beginning with REP-kit and A. Decode the sorted unique ASCII resource names (letters, digits, dot and hyphen) and lowercase hex bytes. Resolve the three named resources for the exact CBOR grammar, shortest-form decoder and suite registry. Require the research profile and public descriptor among the supplied resources. Reject unknown rules, duplicate or empty case names, missing resources and unrecognised phases.",
@@ -75,10 +75,10 @@
       ]
     },
     "research": {
-      "json": "Emit compact UTF-8 without BOM, whitespace between tokens or trailing newline. Preserve array and edge order. Sort unique decoded object names recursively by UTF-8 bytes. Quote with ASCII double quotes. Escape double quote and backslash as \\\" and \\\\. Use \\b, \\t, \\n, \\f, \\r for the five short controls and \\u00hh with lowercase hex for all remaining U+0000 through U+001F. Emit every other scalar literally including slash, with no Unicode normalization.",
+      "json": "Bound the nesting of the complete research body by wire_limits.research_json_depth. Count each array or object as one level, including the body array and the fields object. Scalars and strings take zero levels. Emit compact UTF-8 without BOM, whitespace between tokens or trailing newline. Preserve array and edge order. Sort unique decoded object names recursively by UTF-8 bytes. Quote with ASCII double quotes. Escape double quote and backslash as \\\" and \\\\. Use \\b, \\t, \\n, \\f, \\r for the five short controls and \\u00hh with lowercase hex for all remaining U+0000 through U+001F. Emit every other scalar literally including slash, with no Unicode normalization.",
       "numbers": "Keep integer tokens exactly except -0. For -0, a decimal point or exponent, preserve sign, remove insignificant leading and trailing zeros, and adjust the power of ten exactly. Zero becomes 0.0 or -0.0. Require a signed 32-bit input exponent, including for zero. For nonzero decimals the normalized scientific exponent must also fit signed 32 bits. For exponent -5 through 15 inclusive use ordinary notation with .0 on integral decimals. Otherwise write one leading digit, optional fractional digits, e, explicit sign and unpadded exponent. Never round through a binary float. A decimal and an integer may denote the same quantity and identify different records.",
       "payload": "An ordered-chunks Descriptor has subject equal to media, algorithm SHA-256, unsigned length and sha256 equal to the lowercase raw digest of the concatenation. Require only chunk edges in byte order to nonempty blobs with the running unsigned byte offset as canonical decimal qualifier, starting at zero. Check each ID, total length and digest within budget before accepting the result. A zero-length payload has no chunks. An Occurrence in captured-evidence links its payload as an outcome input.",
-      "profile": "Use kits/research-profile.txt for the ordered body, edge tuple and signed-original convention. This is the only supported research profile. The optional profile in Document must equal its exact blob ID. Kinds 13, 20, 21 and 22 are reserved. Keep all other numbers. A record with an unsupported kind may travel as opaque bytes.",
+      "profile": "Use kits/research-profile.txt for the ordered body, edge tuple and signed-original convention. This is the only supported research profile. The optional profile in Document must equal its exact blob ID. Kinds 13, 15, 20, 21 and 22 are reserved. Keep all other numbers. A record with an unsupported kind may travel as opaque bytes.",
       "validation": "Require nonempty subject, scope and edge roles. Omitted inputs default to [], omitted qualifiers to the empty string. Reject identical (role,target,qualifier) triples, ambiguous singleton roles and any byte difference on re-encoding. An ID in fields is literal even if it looks like an edge. Preserve original_query and original_transcript in translations. Link originals explicitly, retain their signatures and record the mapping and its losses. A translated claim needs independent authority."
     }
   },
@@ -89,12 +89,12 @@
         "properties": {
           "purposes": {
             "items": {
+              "not": {
+                "const": "train"
+              },
               "type": "string"
             },
             "type": "array"
-          },
-          "training": {
-            "$ref": "#/$defs/TrainingGrant"
           },
           "version": {
             "const": 1
@@ -172,7 +172,6 @@
           "attestation",
           "mapping",
           "manifest",
-          "model",
           "calibration",
           "guarantee",
           "projection",
@@ -203,26 +202,6 @@
       "PublicKey": {
         "pattern": "^[0-9a-f]{64}$",
         "type": "string"
-      },
-      "TrainingGrant": {
-        "additionalProperties": false,
-        "properties": {
-          "expires": {
-            "$ref": "#/$defs/u64"
-          },
-          "not_before": {
-            "$ref": "#/$defs/u64"
-          },
-          "project": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "project",
-          "not_before",
-          "expires"
-        ],
-        "type": "object"
       },
       "i128": {
         "maximum": 170141183460469231731687303715884105727,
@@ -267,19 +246,19 @@
       {
         "access": "{\"purposes\":[\"read\"],\"version\":1}",
         "body_hex": "5b22c3a9222c222f222c7b2271223a225c225c6e227d5d",
-        "id": "1:0:15c17679b2e3f3dfc1e0fca85dc47cac53155e6e853d3c49e1b06e83a12c345f",
+        "id": "1:0:48f53585cdb5b0e76728263f0e03774b241128eedc7868ecea437d2a310cb2ad",
         "input": "{\"kind\":\"claim\",\"subject\":\"é\",\"scope\":\"/\",\"fields\":{\"q\":\"\\\"\\n\"}}"
       },
       {
-        "access": "{\"purposes\":[\"read\",\"train\"],\"version\":1}",
+        "access": "{\"purposes\":[\"read\"],\"version\":1}",
         "body_hex": "5b2273222c2270222c7b226e223a302e30303030317d5d",
-        "id": "1:0:1df9505b55f279bee5913b5b5ed0080e2f562b5f0c0c55388292365c7f55dc53",
+        "id": "1:0:f35fef6b638a53f9bad80ef9a008ae72853d5cec6472d5a8a727b9977f95f475",
         "input": "{\"kind\":\"occurrence\",\"subject\":\"s\",\"scope\":\"p\",\"fields\":{\"n\":1e-5}}"
       },
       {
-        "access": "{\"purposes\":[\"read\",\"train\"],\"version\":1}",
+        "access": "{\"purposes\":[\"read\"],\"version\":1}",
         "body_hex": "5b2273222c2270222c7b2261223a312e30303030303030303030303030303030312c2262223a31383434363734343037333730393535313631362c2263223a31652d367d5d",
-        "id": "1:0:29cd80d853e1c2783a28c6119193e7164c265a7916ca9321766aa8d3a1fc61de",
+        "id": "1:0:196cdff8955cf81983d4def2772f20307561c595d0aa2f8ff448e1269b723e94",
         "input": "{\"kind\":\"occurrence\",\"subject\":\"s\",\"scope\":\"p\",\"fields\":{\"c\":0.000001,\"b\":18446744073709551616,\"a\":1.000000000000000010}}"
       }
     ]

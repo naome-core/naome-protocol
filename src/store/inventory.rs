@@ -81,7 +81,7 @@ impl Manifest {
 pub use super::custody::tree::Page;
 use super::custody::tree::{self, Tree};
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 
 #[derive(thiserror::Error, Debug)]
 #[error("{0}")]
@@ -173,18 +173,22 @@ impl Manifest {
         )
     }
 
-    pub(super) fn walk(
+    /// Tree::read authenticates the canonical bytes before either visitor sees a page.
+    /// A complete traversal additionally enforces the committed member count.
+    pub(super) fn pages(
         &self,
-        mut page: impl FnMut(Id) -> Result<Page>,
+        db: &Connection,
+        mut emit: impl FnMut(Id, &Page) -> Result<()>,
         mut member: impl FnMut(Id) -> Result<()>,
     ) -> Result<()> {
+        let mut tree = Tree::new(db);
         let mut count = 0u64;
         self.scan_with(
             None,
             |id| {
-                let p = page(id)?;
-                id.verify(&serde_json::to_vec(&p)?)?;
-                Ok(p)
+                let page = tree.read(id)?;
+                emit(id, &page)?;
+                Ok(page)
             },
             |id| {
                 ensure!(
@@ -202,38 +206,6 @@ impl Manifest {
         );
         Ok(())
     }
-    /// Emit the authenticated pages and members in the same order as a verified import.
-    pub(super) fn pages(
-        &self,
-        db: &Connection,
-        mut emit: impl FnMut(Id, &Page) -> Result<()>,
-        member: impl FnMut(Id) -> Result<()>,
-    ) -> Result<()> {
-        let mut tree = Tree::new(db);
-        self.walk(
-            |id| {
-                let page = tree.read(id)?;
-                emit(id, &page)?;
-                Ok(page)
-            },
-            member,
-        )
-    }
-}
-pub(super) fn install_page(db: &Connection, id: Id, page: &Page) -> Result<()> {
-    db.prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
-        .execute(params![id, stored_page(id, page)?])?;
-    Ok(())
-}
-
-pub(super) fn stored_page(id: Id, page: &Page) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(page)?;
-    ensure!(
-        bytes.len() <= tree::MAX_PAGE && id.blob_digest().is_some(),
-        "invalid witness page"
-    );
-    id.verify(&bytes)?;
-    Ok(tree::encode_page(page, bytes))
 }
 
 #[test]

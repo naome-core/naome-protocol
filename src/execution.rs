@@ -1,7 +1,7 @@
 //! Check signed descriptions of procedures and observations, including after exchange.
 //! The signatures attest claims about a run. They cannot establish physical execution.
 use crate::{
-    profile::{Document, Kind, PublicKey, RESEARCH_POLICY, verify_attestation},
+    profile::{Document, Kind, PublicKey, RESEARCH_POLICY},
     science::{self, Problem},
     store::{Archive, ReadBudget},
     wire::Id,
@@ -27,16 +27,7 @@ impl ReadbackAttestation {
         scope: &str,
         required_keys: Option<&BTreeSet<PublicKey>>,
     ) -> Result<Self> {
-        let signer: PublicKey = document.subject.parse()?;
-        let declared;
-        let keys = match required_keys {
-            Some(keys) => keys,
-            None => {
-                declared = BTreeSet::from([signer]);
-                &declared
-            }
-        };
-        verify_attestation(document, target, scope, "readback", RESEARCH_POLICY, keys)?;
+        let signer = document.attested_by(target, scope, "readback", required_keys)?;
         Ok(Self {
             id,
             signer,
@@ -152,15 +143,14 @@ impl ExecutionTrust {
                 && procedure.inputs.len() <= science::MAX_LINKS,
             UnverifiedProcedure
         );
-        verify_attestation(
-            read(procedure_signature)?,
-            plan,
-            &procedure.scope,
-            "procedure",
-            RESEARCH_POLICY,
-            &self.investigators,
-        )
-        .context(UnverifiedProcedure)?;
+        read(procedure_signature)?
+            .attested_by(
+                plan,
+                &procedure.scope,
+                "procedure",
+                Some(&self.investigators),
+            )
+            .context(UnverifiedProcedure)?;
         let worker: PublicKey = procedure.field("worker")?;
         let signer = ReadbackAttestation::verify(
             signature,

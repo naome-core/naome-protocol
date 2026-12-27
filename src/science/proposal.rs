@@ -25,8 +25,7 @@ pub(crate) fn generate_plans<'a>(
         question,
         request.budget,
     );
-    let definition = engine.definition(request.generator, 0)?;
-    let program = definition.function()?;
+    let program = engine.function(request.generator, 0)?;
     let [(first, schema), params @ ..] = program.signature.parameters.as_slice() else {
         bail!(Incompatible)
     };
@@ -41,7 +40,7 @@ pub(crate) fn generate_plans<'a>(
     for (name, _) in params {
         args.push(engine.data(*request.inputs.get(name).context(Invalid)?, 0)?);
     }
-    let value = engine.run(program, &args, 0, None)?;
+    let value = engine.run(&program, &args, 0, None)?;
     let bad = InvalidProposals(request.generator);
     let serde_json::Value::Array(mut plans) = value.json_output().context(bad)? else {
         bail!(bad)

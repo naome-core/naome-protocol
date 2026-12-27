@@ -1,0 +1,4 @@
+kind: change
+body: An interpretation can reuse a checked intermediate value, combine a series with individual facts and receive labels as vocabulary, text or JSON values. A typed contribution without an ordinary standing has the explicit label no_standing.
+custom:
+  area: Scientific inputs

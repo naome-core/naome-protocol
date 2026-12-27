@@ -62,7 +62,16 @@ pub fn budgeted_query(claim: Id, policy: Id, arguments: &[Id], budget: usize) ->
 }
 
 /// A reusable, independently admitted rule over evidence in an assessment.
-pub fn evidence_rule(db: &Archive, predicate: &str, steps: Value) -> Result<Id> {
+pub fn predicate_rule(
+    db: &Archive,
+    predicate: &str,
+    steps: Value,
+    recorded: &[&str],
+) -> Result<Id> {
+    let mut definition = json!({"type":"rule","parameters":[],"predicate":predicate,"steps":steps});
+    if !recorded.is_empty() {
+        definition["recorded"] = json!(recorded);
+    }
     let mut canonical = steps.clone();
     canonical.sort_all_objects();
     let bytes = serde_json::to_vec(&canonical)?;
@@ -73,19 +82,20 @@ pub fn evidence_rule(db: &Archive, predicate: &str, steps: Value) -> Result<Id> 
         Kind::Profile,
         predicate,
         naome_protocol::science::SCOPE,
-        json!({"domain":"*","version":"1","definition":{"type":"rule","parameters":[],"predicate":predicate,"steps":steps}}),
+        json!({"domain":"*","version":"1","definition":definition}),
         vec![link("source-input", source), link("responsible", author)],
     )
 }
 
 pub fn difference(db: &Archive) -> Result<Id> {
-    evidence_rule(
+    predicate_rule(
         db,
         "raw-change-above",
         json!([
-            {"op":"observe","test":"difference","field":"positions","unit":"unit",
+            {"op":"observe","test":"difference","role":"reading","field":"positions","unit":"unit",
              "matching":["gauge","event","mode"],"compare":{"above":"threshold"}}
         ]),
+        &["reading"],
     )
 }
 

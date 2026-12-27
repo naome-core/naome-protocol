@@ -7,7 +7,7 @@ pub use tree::PageIo;
 
 use super::{Archive, ObjectAvailability, insert, validate};
 use crate::{
-    profile::{Document, PROFILE, PUBLIC, READ_ONLY, allows},
+    profile::{Document, PROFILE, PUBLIC, allows},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -50,14 +50,19 @@ pub struct Item {
 }
 impl Item {
     pub fn blob(bytes: Vec<u8>, access: Id) -> Self {
+        Self::new(Id::blob(&bytes), access, Some(bytes))
+    }
+
+    /// Missing bytes and a present empty value have different commitments.
+    pub(crate) fn new(id: Id, access: Id, bytes: Option<Vec<u8>>) -> Self {
         Self {
             member: Member {
-                id: Id::blob(&bytes),
+                id,
                 access,
                 position: None,
-                absent: false,
+                absent: bytes.is_none(),
             },
-            bytes,
+            bytes: bytes.unwrap_or_default(),
         }
     }
 }
@@ -81,14 +86,20 @@ pub struct Head {
 }
 impl Head {
     pub fn manifest(&self) -> Result<super::Manifest> {
+        Ok(self.commitment()?.0)
+    }
+
+    pub(super) fn commitment(&self) -> Result<(super::Manifest, Vec<u8>)> {
         super::inventory::validate_parents(&self.origins)?;
-        Ok(super::Manifest {
+        let bytes = serde_json::to_vec(self)?;
+        let manifest = super::Manifest {
             source: self.source.clone(),
             parents: self.origins.clone(),
             inventory: self.inventory,
             count: self.count,
-            custody: Id::blob(&serde_json::to_vec(self)?),
-        })
+            custody: Id::blob(&bytes),
+        };
+        Ok((manifest, bytes))
     }
 }
 
@@ -140,7 +151,8 @@ impl Archive {
         .optional()?
         .map(|data| {
             let h: Head = serde_json::from_slice(&data)?;
-            h.manifest()?.verify(id)?;
+            let (manifest, canonical) = h.commitment()?;
+            manifest.verify(id)?;
             ensure!(
                 h.sequence > 0
                     && (!h.bootstrap || !h.delta.is_empty())
@@ -155,7 +167,7 @@ impl Archive {
                     && h.parent == h.ancestors.first().copied()
                     && h.tree.blob_digest().is_some()
                     && h.ancestors.iter().all(|i| i.blob_digest().is_some())
-                    && serde_json::to_vec(&h)? == data,
+                    && canonical == data,
                 "invalid custody descriptor"
             );
             Ok(h)
@@ -257,9 +269,8 @@ impl Archive {
         ensure!(items.len() == 1 || total <= BATCH_BYTES, "paged byte limit");
         let mut edges = 0_usize;
         let public = Id::blob(PUBLIC);
-        let read_only = Id::blob(READ_ONLY);
         let bootstrap = if bootstrap_members {
-            [PUBLIC, READ_ONLY, PROFILE]
+            [PUBLIC, PROFILE]
                 .into_iter()
                 .map(|b| Item::blob(b.to_vec(), public))
                 .collect()
@@ -284,27 +295,15 @@ impl Archive {
                 position: slot,
                 absent,
             } = item.member;
-            if absent {
+            let (access, record) = if absent {
                 ensure!(
                     item.bytes.is_empty() && slot.is_none(),
                     "absent member carries data"
                 );
-                let key = object(id);
-                let access = absent_policy();
-                if let Some(&old) = known.get(&key) {
-                    ensure!(old == access, "conflicting access");
-                    continue;
-                }
-                if let Some(old) = changes.insert(key, access) {
-                    ensure!(old == access, "conflicting access");
-                } else {
-                    added.insert(id);
-                    opaque += 1;
-                    restricted = true;
-                }
-                continue;
-            }
-            let record = validate(id, &item.bytes, access)?;
+                (absent_policy(), None)
+            } else {
+                (access, validate(id, &item.bytes, access)?)
+            };
             if let Some(ref slot) = slot {
                 ensure!(
                     !id.is_record() && !item.bytes.is_empty() && item.bytes.len() <= BLOCK,
@@ -337,16 +336,22 @@ impl Archive {
                 }
             }
             let key = object(id);
-            if let Some(old) = changes.insert(key.clone(), access) {
-                ensure!(old == access, "conflicting access");
-                continue;
+            let mut prior = known.get(&key).copied();
+            // Repeated absences leave even the existing page path untouched.
+            if !absent || prior.is_none() {
+                prior = changes.insert(key, access).or(prior);
             }
-            if let Some(&old) = known.get(&key) {
+            if let Some(old) = prior {
                 ensure!(old == access, "conflicting access");
                 continue;
             }
             added.insert(id);
-            restricted |= access != public && access != read_only;
+            if absent {
+                opaque += 1;
+                restricted = true;
+                continue;
+            }
+            restricted |= access != public;
             references.insert(access);
             if access != id {
                 changes.insert(format!("r/{access}/{id}"), id);
@@ -354,9 +359,9 @@ impl Archive {
             }
             if let Some(record) = record {
                 // A proof page or an unresolved dependency can expose a relationship
-                // even without the record bytes. Only the two built-in grants guarantee
+                // even without the record bytes. Only the public grant guarantees
                 // universal reading before the policy itself has been admitted.
-                let index_edges = (access == public || access == read_only)
+                let index_edges = access == public
                     && edges.saturating_add(record.edges.len()) <= MAX_INDEXED_EDGES;
                 if index_edges {
                     edges += record.edges.len();
@@ -435,12 +440,11 @@ impl Archive {
             opaque,
             restricted,
         };
-        let bytes = serde_json::to_vec(&head)?;
+        let (manifest, bytes) = head.commitment()?;
         ensure!(
             bytes.len() <= MAX_DESCRIPTOR_BYTES,
             "oversized custody descriptor"
         );
-        let manifest = head.manifest()?;
         let id = manifest.id()?;
         if self.db.execute(
             "INSERT INTO custody_heads VALUES(?,?,1)
@@ -461,9 +465,6 @@ impl Archive {
         })
     }
 
-    fn custody_raw(&self, id: Id) -> Result<(Vec<u8>, Id)> {
-        self.raw(id)?.context("unavailable archive member")
-    }
     fn read_member(
         &self,
         tree: &mut Tree<'_>,
@@ -471,37 +472,24 @@ impl Archive {
         id: Id,
         purpose: &str,
     ) -> Result<(Vec<u8>, Id)> {
-        let (bytes, access) = self.read_member_under(tree, h, h.tree, id, purpose)?;
-        super::AccessUse::Purpose(purpose).check_sources(id, &bytes, |sources, budget| {
-            super::InventoryReader::paged(self, h.manifest()?).derived_access(sources, budget, None)
-        })?;
-        Ok((bytes, access))
-    }
-
-    fn read_member_under(
-        &self,
-        tree: &mut Tree<'_>,
-        inventory: &Head,
-        policy_root: Id,
-        id: Id,
-        purpose: &str,
-    ) -> Result<(Vec<u8>, Id)> {
         let access = tree
-            .get(inventory.tree, &object(id))?
+            .get(h.tree, &object(id))?
             .context("outside inventory")?;
         ensure!(
-            tree.get(policy_root, &object(access))? == Some(Id::blob(PUBLIC)),
+            tree.get(h.tree, &object(access))? == Some(Id::blob(PUBLIC)),
             "missing access descriptor"
         );
-        let pin = inventory.manifest()?.id()?;
+        let manifest = h.manifest()?;
+        let pin = manifest.id()?;
         ensure!(
             !self.omitted(pin, id)? && !self.omitted(pin, access)?,
             "withheld member"
         );
         self.check_access(access, |p| allows(p, purpose))?;
-        let (data, actual) = self.custody_raw(id)?;
+        let (bytes, actual) = self.raw(id)?.context("unavailable archive member")?;
         ensure!(actual == access, "inconsistent custody descriptor");
-        Ok((data, access))
+        super::AccessUse::Purpose(purpose).check_derivative(id, &bytes)?;
+        Ok((bytes, access))
     }
     /// Read permission and policy of the stream descriptor used for new measurement blocks.
     pub fn custody_stream_access(&self, head: Id, stream: Id) -> Result<Id> {

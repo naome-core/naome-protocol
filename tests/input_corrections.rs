@@ -141,18 +141,20 @@ fn a_rule_cannot_read_a_corrected_observation_through_an_audit_role() -> Result<
         "read",
     )?;
     let mut cases = Vec::new();
-    for role in [
-        "observation",
-        "previous-result",
-        "previous-version",
-        "correction",
+    for (role, recorded) in [
+        ("observation", &[][..]),
+        ("entry", &["entry"][..]),
+        ("previous-result", &[][..]),
+        ("previous-version", &[][..]),
+        ("correction", &[][..]),
     ] {
-        let rule = fixture::evidence_rule(
+        let rule = fixture::predicate_rule(
             &db,
             "verified",
             json!([
                 {"op":"observe","test":"all","role":role,"field":"accepted","value":true}
             ]),
+            recorded,
         )?;
         policy.inputs.push(link("admit-definition", rule));
         let claim = study.record(
@@ -180,9 +182,12 @@ fn a_rule_cannot_read_a_corrected_observation_through_an_audit_role() -> Result<
         let (old_id, old) = db.assess_and_deposit(before, &q)?;
         let (id, current) = db.assess_and_deposit(after, &q)?;
         assert_eq!(current.result, Some(Standing::Unresolved), "{role}");
-        if role == "observation" {
+        if matches!(role, "observation" | "entry") {
             assert_eq!(old.result, Some(Standing::Supported));
             assert_eq!(current.applicable_notices, [notice].into());
+            assert!(old.dependencies.contains(&source));
+            let impact = db.impact_head(after, notice, 1000, Some(policy))?;
+            assert!(impact.by_kind["argument"].contains(&arg));
         } else {
             for result in [old, current] {
                 assert!(
@@ -701,7 +706,7 @@ fn run_profile(archive: &Archive, mut grants: Vec<Link>, cases: [Value; 4]) -> R
         original_id,
         amended_head.id()?,
         policy,
-        vec![review_case(procedure, historical, "train")],
+        vec![review_case(procedure, historical, "first")],
     );
     let current = archive.review_evidence(&review)?;
     assert_rejected(&current.rows[0], RejectionCode::ReassessmentRequired);
@@ -894,6 +899,12 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
         2,
         Id::blob(PUBLIC),
     )?;
+    let omitted = archive
+        .blob(
+            b"unrelated attachment",
+            Id::blob(naome_protocol::profile::PUBLIC),
+        )?
+        .id;
     let larger = archive.snapshot("with separate dataset", [original.id()?].into())?;
     query.budget += 1; // The payload descriptor is itself a record.
     verify(&larger, &query)?;
@@ -918,11 +929,7 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
     );
     // An incomplete disclosure cannot assume complete reverse links. Exercise every
     // prefix of its unindexed scan without removing any scientific record.
-    let peer = support::without(
-        &archive,
-        &larger,
-        &[Id::blob(naome_protocol::profile::READ_ONLY)],
-    )?;
+    let peer = support::without(&archive, &larger, &[omitted])?;
     let impact = peer.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?;
     assert_eq!(impact.snapshot, larger.id()?);
     assert_eq!(impact.unscanned.unwrap().next, next);
@@ -986,8 +993,14 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     for n in 0..1100 {
         study.record(Kind::Claim, json!({"independent":n}), vec![])?;
     }
+    let omitted = a
+        .blob(
+            b"unrelated attachment",
+            Id::blob(naome_protocol::profile::PUBLIC),
+        )?
+        .id;
     let s = a.snapshot("bounded routing", Default::default())?;
-    let offline = support::without(&a, &s, &[Id::blob(naome_protocol::profile::READ_ONLY)])?;
+    let offline = support::without(&a, &s, &[omitted])?;
     let rebuilt = Archive::memory()?;
     rebuilt.merge_head(&a, s.id()?)?;
     assert!(offline.custody_head(s.id()?).is_err());
@@ -1240,9 +1253,9 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     let envelope = receiver.resolve(&publication, receipt_id, "read")?;
     assert_eq!(
         naome_protocol::wire::Record::decode(&envelope)?.access,
-        Id::blob(naome_protocol::profile::READ_ONLY)
+        Id::blob(naome_protocol::profile::PUBLIC)
     );
-    assert!(receiver.resolve(&publication, receipt_id, "train").is_err());
+    assert!(receiver.resolve(&publication, receipt_id, "audit").is_err());
 
     let mut untrusted = outside_query.clone();
     untrusted.policy = original_policy;

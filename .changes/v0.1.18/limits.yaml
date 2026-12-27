@@ -1,4 +1,4 @@
 kind: change
-body: Set separate limits for program length, parameter count, nesting and source bytes in science admit. A decoder can process a large observation as a sequence of blocks with up to 4 MiB per block.
+body: Set separate limits for program length, parameter count, nesting and source bytes in science admit. The source limit applies to the selected bytes of both blobs and files, including encoded terms. A decoder can process a large observation as a sequence of blocks with up to 4 MiB per block.
 custom:
   area: Calculation

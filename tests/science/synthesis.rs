@@ -157,7 +157,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         access,
     )?;
     let review = study.db.snapshot("review", [horizon.id()?].into())?;
-    let row = |receipt| support::review_case(feature, receipt, "train");
+    let row = |receipt| support::review_case(feature, receipt, "first");
     let request = support::review_request(
         cutoff,
         review.id()?,

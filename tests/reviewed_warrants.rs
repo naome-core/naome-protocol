@@ -977,10 +977,7 @@ fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_r
     let db = Archive::open(root.path().join("trial.nao"))?;
     let public = Id::blob(PUBLIC);
     let ledger = db
-        .blob(
-            b"register entry",
-            Id::blob(naome_protocol::profile::READ_ONLY),
-        )?
+        .blob(b"register entry", Id::blob(naome_protocol::profile::PUBLIC))?
         .id;
     let first = db.blob(b"calendar A", public)?.id;
     let second = db.blob(b"calendar B", public)?.id;
@@ -1024,8 +1021,8 @@ fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_r
     );
     let view = db.snapshot("written assessment", [original].into())?;
     let mut previous = db.read(&view, current, "read")?;
-    let public_copy = db.document(&previous, public)?;
-    assert_ne!(public_copy, current);
+    let alternate_copy = db.document(&previous, support::audit_grant(&db)?)?;
+    assert_ne!(alternate_copy, current);
     previous
         .fields
         .get_mut("original_transcript")
@@ -1047,7 +1044,7 @@ fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_r
     );
     let status = cli(
         root.path(),
-        &["replay", &public_copy.to_string(), "--head", &after],
+        &["replay", &alternate_copy.to_string(), "--head", &after],
     )?;
     assert_eq!(status["matches"], false);
     assert!(
@@ -1055,7 +1052,7 @@ fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_r
             root.path(),
             &[
                 "replay",
-                &public_copy.to_string(),
+                &alternate_copy.to_string(),
                 "--head",
                 &after,
                 "--require-match"

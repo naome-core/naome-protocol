@@ -4,9 +4,7 @@ use super::{
     EvidenceView, Method, ReadInventory,
     calibration_identity::CalibrationIdentities,
     correction::{CalibrationLimits, MeasurementUse, Notice},
-    dependency_correction::{
-        CorrectionImpact, DependencyCorrection, correction_keys, correction_signature,
-    },
+    dependency_correction::{CorrectionImpact, DependencyCorrection, correction_keys},
     inventory::UnscannedRecords,
 };
 use crate::{
@@ -98,7 +96,7 @@ impl InventoryReader<'_> {
         }
         let mut inventory = ReadInventory::default();
         for id in route.dependents.iter().copied().filter(|id| id.is_record()) {
-            if !inventory.read(self, id, true) {
+            if !inventory.read(self, id) {
                 return Ok(None);
             }
         }
@@ -133,8 +131,7 @@ impl InventoryReader<'_> {
                 return Ok(None);
             }
             for target in extra.into_iter().filter(|id| id.is_record()) {
-                if !inventory.documents.contains_key(&target) && !inventory.read(self, target, true)
-                {
+                if !inventory.documents.contains_key(&target) && !inventory.read(self, target) {
                     return Ok(None);
                 }
             }
@@ -157,7 +154,7 @@ impl InventoryReader<'_> {
             is_input || has_calibration || !targets.is_empty(),
             "missing notice target"
         );
-        let (inventory, mut frontier, unscanned);
+        let (inventory, frontier, unscanned);
         let input = is_input
             .then(|| DependencyCorrection::parse(&n, self))
             .transpose()?;
@@ -188,11 +185,26 @@ impl InventoryReader<'_> {
             horizon: self,
             inventory: &inventory,
         };
+        let mut result = Impact {
+            snapshot: self.id()?,
+            unscanned,
+            notice,
+            frontier,
+            by_kind: BTreeMap::new(),
+            needs_reassessment: BTreeMap::new(),
+            outside_scope: BTreeMap::new(),
+            correction_authority: None,
+        };
         if let Some(mut correction) = input {
-            let authority = if let Some(policy) = &selected_policy {
-                if let Some(inputs) = selector {
-                    correction.bind_checked(
-                        &n,
+            if let Some(policy) = &selected_policy {
+                let keys = correction_keys(policy)?;
+                if let Some(inputs) = selector
+                    && evidence
+                        .signed_corrections(&keys, Some(&inputs))
+                        .next()
+                        .is_none()
+                {
+                    correction.bind(
                         evidence,
                         policy,
                         budget,
@@ -200,30 +212,20 @@ impl InventoryReader<'_> {
                         &ReadBudget::new(super::default_byte_limit()),
                     );
                 }
-                correction_signature(
-                    self,
-                    &correction_keys(policy)?,
-                    notice,
-                    &n,
-                    inventory.attestations(notice),
-                )
-            } else {
-                None
-            };
-            let impacts = if indexed {
-                correction.trace_documents(docs, &mut frontier, |_| true)
-            } else {
-                correction.downstream(self, &inventory, &mut frontier)
-            };
-            return input_report(
-                self.id()?,
-                notice,
-                docs,
-                impacts,
-                frontier,
-                unscanned,
-                authority,
-            );
+                result.correction_authority = evidence.correction_signature(&keys, notice, &n);
+            }
+            let impacts = correction.trace_documents(docs, &mut result.frontier, |id| {
+                indexed
+                    || if id.is_record() {
+                        docs.contains_key(&id)
+                    } else {
+                        self.readable(id).is_ok()
+                    }
+            });
+            for (id, impact) in impacts {
+                result.record(docs, id, impact)?;
+            }
+            return Ok(result);
         }
         let identities = match &selected_policy {
             Some(policy) => CalibrationIdentities::admit(&evidence, policy, budget)?,
@@ -232,6 +234,13 @@ impl InventoryReader<'_> {
         // A mixed notice has two independent routes. Limits on a calibration use
         // do not narrow an explicit challenge, and a target cannot widen the calibration.
         let mut affected = BTreeSet::new();
+        let recorded = selected_policy
+            .as_ref()
+            .and_then(|p| crate::science::Grants::read(p).ok())
+            .map(|grants| {
+                super::correction::RecordedUses::resolve(docs, docs.keys().copied(), grants, budget)
+            })
+            .unwrap_or_default();
         let linked_uses =
             || identities.affected_uses(&evidence, notice, &n, docs.keys().copied(), budget);
         if has_calibration {
@@ -239,15 +248,16 @@ impl InventoryReader<'_> {
                 (Ok(source), Ok(limits)) => {
                     affected = trace_notice_impact(
                         docs,
+                        &recorded,
                         correction_notice,
                         &[source].into(),
                         Some(&limits),
-                        linked_uses()?.collect_into(&mut frontier),
+                        linked_uses()?.collect_into(&mut result.frontier),
                         |_| Ok(BTreeSet::new()),
                     )?;
                 }
                 _ => {
-                    frontier.insert(notice);
+                    result.frontier.insert(notice);
                 }
             }
         }
@@ -256,7 +266,7 @@ impl InventoryReader<'_> {
             let mut linked_targets = if has_calibration {
                 BTreeSet::new()
             } else {
-                linked_uses()?.collect_into(&mut frontier)
+                linked_uses()?.collect_into(&mut result.frontier)
             };
             linked_targets.extend(attestation_uses(
                 docs,
@@ -266,6 +276,7 @@ impl InventoryReader<'_> {
             )?);
             affected.extend(trace_notice_impact(
                 docs,
+                &recorded,
                 correction_notice,
                 &targets,
                 None,
@@ -277,21 +288,15 @@ impl InventoryReader<'_> {
                         &evidence,
                         &identities,
                         budget,
-                        &mut frontier,
+                        &mut result.frontier,
                     )
                 },
             )?);
         }
-        Ok(Impact {
-            snapshot: self.id()?,
-            unscanned,
-            notice,
-            by_kind: group_impact(docs, affected.iter())?,
-            needs_reassessment: BTreeMap::new(),
-            outside_scope: BTreeMap::new(),
-            correction_authority: None,
-            frontier,
-        })
+        for id in affected {
+            result.record(docs, id, CorrectionImpact::Affected)?;
+        }
+        Ok(result)
     }
 }
 
@@ -323,9 +328,7 @@ fn attestation_uses(
         ) {
             continue;
         }
-        let Some(key) =
-            super::correction::signer_for_role(signature, original, &source.scope, role)
-        else {
+        let Ok(key) = signature.attested_by(original, &source.scope, role, None) else {
             continue;
         };
         if let Some(policy) = policy {
@@ -410,6 +413,7 @@ fn attestation_uses(
 
 fn trace_notice_impact(
     docs: &BTreeMap<Id, Document>,
+    recorded: &super::correction::RecordedUses,
     notice: Notice<'_>,
     initial: &BTreeSet<Id>,
     calibration: Option<&CalibrationLimits<'_>>,
@@ -509,6 +513,11 @@ fn trace_notice_impact(
         }
         let reports = std::cell::LazyCell::new(|| report_exclusions(id));
         for edge in d.active_links() {
+            if recorded.repeated(id, edge)
+                || (recorded.fields(id, edge) && !initial.contains(&edge.target))
+            {
+                continue;
+            }
             // A receipt also lists the report as a flat dependency. Route a
             // disjoint observation through its actual uses, never this shortcut.
             if withdrawal
@@ -573,55 +582,30 @@ fn trace_notice_impact(
     Ok(affected)
 }
 
-fn input_report(
-    snapshot: Id,
-    notice: Id,
-    docs: &BTreeMap<Id, Document>,
-    impacts: BTreeMap<Id, CorrectionImpact>,
-    frontier: BTreeSet<Id>,
-    unscanned: Option<UnscannedRecords>,
-    correction_authority: Option<Id>,
-) -> Result<Impact> {
-    let matching = |status| {
-        impacts
-            .iter()
-            .filter_map(move |(id, &impact)| (impact == status).then_some(id))
-    };
-    Ok(Impact {
-        snapshot,
-        unscanned,
-        notice,
-        by_kind: group_impact(docs, matching(CorrectionImpact::Affected))?,
-        needs_reassessment: group_impact(docs, matching(CorrectionImpact::Open))?,
-        outside_scope: if unscanned.is_none() && frontier.is_empty() {
-            group_impact(docs, matching(CorrectionImpact::Outside))?
-        } else {
-            BTreeMap::new()
-        },
-        correction_authority,
-        frontier,
-    })
-}
-
-fn group_impact<'a>(
-    docs: &BTreeMap<Id, Document>,
-    records: impl Iterator<Item = &'a Id>,
-) -> Result<BTreeMap<String, BTreeSet<Id>>> {
-    let mut groups: BTreeMap<String, BTreeSet<Id>> = BTreeMap::new();
-    for id in records {
-        if let Some(d) = docs.get(id) {
+impl Impact {
+    fn record(
+        &mut self,
+        docs: &BTreeMap<Id, Document>,
+        id: Id,
+        impact: CorrectionImpact,
+    ) -> Result<()> {
+        let groups = match impact {
+            CorrectionImpact::Affected => &mut self.by_kind,
+            CorrectionImpact::Open => &mut self.needs_reassessment,
+            CorrectionImpact::Outside if self.unscanned.is_none() && self.frontier.is_empty() => {
+                &mut self.outside_scope
+            }
+            CorrectionImpact::Outside => return Ok(()),
+        };
+        if let Some(document) = docs.get(&id) {
+            let kind = serde_json::to_value(document.kind)?;
             groups
-                .entry(
-                    serde_json::to_value(d.kind)?
-                        .as_str()
-                        .context("kind")?
-                        .into(),
-                )
+                .entry(kind.as_str().context("kind")?.into())
                 .or_default()
-                .insert(*id);
+                .insert(id);
         }
+        Ok(())
     }
-    Ok(groups)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]

@@ -109,7 +109,7 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
                     let r = Record::decode(b)?;
                     ensure!(ctx == b"[]", "unsupported interpretation context");
                     if supplied.contains(&r.profile)
-                        && crate::profile::supported_profile(r.profile).is_some()
+                        && r.profile == *crate::profile::PROFILE_ID
                         && r.critical.is_empty()
                     {
                         ("pass", b"known-profile".to_vec())

@@ -86,8 +86,7 @@ impl Relation {
         );
         if !self.arguments.is_empty() {
             let id = links.one("when")?;
-            let definition = engine.definition(id, depth)?;
-            let p = definition.function()?;
+            let p = engine.function(id, depth)?;
             ensure!(
                 p.signature.parameters_for(None)?.len() == self.arguments.len(),
                 Incompatible
@@ -126,8 +125,7 @@ impl Relation {
         let Some(id) = self.condition else {
             return Ok(true);
         };
-        let function = engine.definition(id, 0)?;
-        let program = function.function()?;
+        let program = engine.function(id, 0)?;
         let mut args = Vec::new();
         for (operand, (_, kind)) in self.arguments.iter().zip(&program.signature.parameters) {
             let literal;
@@ -162,12 +160,12 @@ impl Relation {
             };
             args.push(engine.reported(*kind, field, 0)?);
         }
-        engine.run(program, &args, 0, None)?.truth()
+        engine.run(&program, &args, 0, None)?.truth()
     }
 }
 
 impl Type {
-    fn relation(&self) -> Result<&Relation> {
+    fn relation(self) -> Result<Rc<Relation>> {
         let Type::Relation(relation) = self else {
             bail!(Incompatible)
         };
@@ -213,8 +211,7 @@ impl Engine<'_> {
                     .all(|e| doc.is_premise(e)),
                 Invalid
             );
-            let definition = self.definition(id, 0)?;
-            let relation = definition.relation()?;
+            let relation = self.definition(id, 0)?.relation()?;
             let edges = links.take(role);
             ensure!(!edges.is_empty(), Invalid);
             for (qualifier, target) in edges {
@@ -235,8 +232,7 @@ impl Engine<'_> {
         to: &Document,
         target: Id,
     ) -> Result<bool> {
-        let definition = self.definition(id, 0)?;
-        let relation = definition.relation()?;
+        let relation = self.definition(id, 0)?.relation()?;
         ensure!(
             from.kind == relation.from && to.kind == relation.to,
             Incompatible
@@ -272,7 +268,7 @@ pub struct RelationMatch {
 
 pub(crate) struct Relations<'a> {
     engine: Engine<'a>,
-    by_role: BTreeMap<String, Vec<(Id, Rc<Type>)>>,
+    by_role: BTreeMap<String, Vec<(Id, Rc<Relation>)>>,
 }
 
 impl<'a> Relations<'a> {
@@ -291,9 +287,11 @@ impl<'a> Relations<'a> {
         );
         let mut by_role = BTreeMap::<_, Vec<_>>::new();
         for &id in &grants.relations {
-            let definition = engine.definition(id, 0)?;
-            let role = definition.relation()?.role.clone();
-            by_role.entry(role).or_default().push((id, definition));
+            let relation = engine.definition(id, 0)?.relation()?;
+            by_role
+                .entry(relation.role.clone())
+                .or_default()
+                .push((id, relation));
         }
         Ok(Self { engine, by_role })
     }
@@ -317,7 +315,7 @@ impl<'a> Relations<'a> {
         let mut unit = |engine: &mut Engine<'_>, id: Id| {
             engine.spend(1)?;
             ensure!(engine.grants.definitions.contains(&id), Unadmitted(id));
-            let remaining = engine.budget - engine.operations;
+            let remaining = engine.budget - engine.trace.operations;
             let docs = load(id, remaining)?;
             let mut reader = Engine::new(
                 Inputs {
@@ -329,21 +327,19 @@ impl<'a> Relations<'a> {
                 remaining,
             );
             let result = reader.definition(id, 0);
-            engine.spend(reader.operations)?;
+            engine.spend(reader.trace.operations)?;
             result?.unit()?;
+            let seen = &mut engine.trace.definitions;
             ensure!(
-                engine.definitions.len()
-                    + reader.definitions.difference(&engine.definitions).count()
-                    <= super::MAX_ITEMS,
+                seen.len() + reader.trace.definitions.difference(seen).count() <= super::MAX_ITEMS,
                 Limit
             );
-            engine.definitions.extend(reader.definitions);
+            seen.extend(reader.trace.definitions);
             engine.types.extend(reader.types);
             Ok(())
         };
         let mut unknown = None;
-        for (definition, spec) in self.by_role.get(&edge.role).into_iter().flatten() {
-            let relation = spec.relation()?;
+        for (definition, relation) in self.by_role.get(&edge.role).into_iter().flatten() {
             let matched = relation.matches_with_units(
                 &mut self.engine,
                 from,
@@ -354,7 +350,7 @@ impl<'a> Relations<'a> {
             );
             match matched {
                 Err(error) => {
-                    if self.engine.operations == self.engine.budget {
+                    if self.engine.trace.operations == self.engine.budget {
                         return Err(error);
                     }
                     // One interpretation can lack data another does not need.

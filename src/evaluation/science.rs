@@ -1,7 +1,8 @@
+use super::argument_evidence::CaseWarrant;
 use crate::{
-    evaluation::{ArgumentEvidence, Receipt, Standing, Status},
+    evaluation::{ArgumentEvidence, Receipt, Status},
     profile::Document,
-    science::{self, Problem},
+    science::{self, Interpretation, Judgment, Problem},
     store::ReadBudget,
     wire::Id,
 };
@@ -62,11 +63,16 @@ impl super::EvaluationContext<'_, '_> {
         Ok(walk.closure.visited)
     }
 
-    fn check_calculation_sources(
+    fn check_calculation(
         &self,
         claim: Id,
         calculation: &science::Calculation,
+        enclosing: usize,
     ) -> Result<()> {
+        calculation.value.check_json_depth(enclosing)?;
+        for value in calculation.derivations.values() {
+            value.check_json_depth(enclosing + 1)?;
+        }
         ensure!(
             calculation
                 .sources
@@ -77,15 +83,32 @@ impl super::EvaluationContext<'_, '_> {
         Ok(())
     }
 
+    pub(super) fn bind_rule<'a>(
+        &'a self,
+        claim: &'a Document,
+        argument: &'a Document,
+        id: Id,
+        budget: usize,
+    ) -> Result<science::BoundRule<'a>> {
+        science::bind_rule(
+            &self.evidence.inventory.documents,
+            self.policy_part(&self.grants, science::Grants::read)?
+                .clone(),
+            claim,
+            (argument, id),
+            budget,
+        )
+    }
+
     pub(super) fn defined_rule(
         &self,
-        (claim, argument): (&Document, &Document),
+        (claim, argument, binding): (&Document, &Document, Result<science::BoundRule<'_>>),
         proof: &mut ArgumentEvidence,
         out: &mut Receipt,
         (withdrawals, coverage): (&mut super::WithdrawalChecks, &mut super::AssessmentCoverage),
         bytes: &mut ReadBudget,
         forwarded: Option<&mut usize>,
-    ) -> Result<Vec<Standing>> {
+    ) -> Result<(CaseWarrant, BTreeSet<Id>)> {
         // Equating two calibration events requires its own authority.
         ensure!(
             claim.builtin_predicate() != Some(crate::profile::CALIBRATION_EVENT_IDENTITY),
@@ -120,32 +143,30 @@ impl super::EvaluationContext<'_, '_> {
             }
         }
         let corrections = self.calibration_cases(claim, argument, out, withdrawals, coverage)?;
-        let (calculation, verdict) = science::evaluate(
-            science::Inputs {
-                docs: &self.evidence.inventory.documents,
-                reader: Some(&mut (self.evidence.horizon, bytes)),
-            },
-            self.policy_part(&self.grants, science::Grants::read)?
-                .clone(),
-            claim,
-            (argument, proof.argument),
+        let (calculation, verdict, inspected_only) = science::evaluate(
+            binding?,
+            &mut (self.evidence.horizon, bytes),
             &corrections,
             out,
-            forwarded
-                .as_deref()
-                .copied()
-                .unwrap_or(self.argument_budget),
         )?;
-        self.check_calculation_sources(argument.one("claim")?, &calculation)?;
+        // Body, fields, transcript, branches, branch, calculation.
+        self.check_calculation(argument.one("claim")?, &calculation, 6)?;
         for &(record, source) in &calculation.sources {
             proof.cite(record, source);
         }
         if let Some(remaining) = forwarded {
             *remaining -= calculation.operations;
+            ensure!(
+                !verdict.is_empty(),
+                "typed judgments require their own evaluation"
+            );
         } else {
+            if verdict.is_empty() {
+                proof.result = None;
+            }
             out.check(
                 science::METHOD,
-                if verdict.contains(&Standing::Unresolved) {
+                if verdict.has_open() {
                     Status::Unknown
                 } else {
                     Status::Pass
@@ -157,36 +178,21 @@ impl super::EvaluationContext<'_, '_> {
         out.branches.push(super::ReceiptBranch::Calculation {
             calculation: Box::new(calculation),
         });
-        Ok(verdict)
+        Ok((verdict.alternatives(), inspected_only))
     }
 
     /// Interpretations can introduce their own premises. Resolve their notices
     /// before deciding whether the query covers every required correction.
     pub(super) fn check_interpretation(
         &self,
+        slot: &Interpretation,
+        id: Id,
         claim: &Document,
         assessment: &mut super::Assessment,
-    ) -> Option<(&'static str, Id)> {
-        let primary = assessment.receipt.judgment.is_some();
-        let role = if primary {
-            science::JUDGMENT_ROLE
-        } else {
-            science::SYNTHESIS_ROLE
-        };
-        let mut choices = self.policy.inputs.iter().filter(|e| e.role == role);
-        let edge = choices.next()?;
-        let id = edge.target;
+    ) -> bool {
         let out = &mut assessment.receipt;
         let run = (|| -> Result<_> {
-            ensure!(
-                id.is_record()
-                    && edge.qualifier.is_empty()
-                    && choices.next().is_none()
-                    && (out.result.is_some()
-                        || primary && self.policy.roles(science::SYNTHESIS_ROLE).next().is_none()),
-                Problem::Invalid
-            );
-            if primary {
+            if *slot == Interpretation::Judgment {
                 ensure!(
                     out.notice_scan_complete()
                         && out.frontier.is_empty()
@@ -194,10 +200,15 @@ impl super::EvaluationContext<'_, '_> {
                     Problem::JudgmentIncomplete
                 );
             }
-            let (walk, _) = self.premise_walk(id, self.evidence.inventory.documents.get(&id))?;
+            let (walk, _) =
+                self.premise_walk(id, self.evidence.inventory.documents.get(&id), None)?;
             out.dependencies.extend(&walk.closure.visited);
             if let Some(&missing) = walk.closure.frontier.keys().next() {
                 assessment.coverage_reasons.include_premises(&walk);
+                if out.judgment.is_some() && *slot != Interpretation::Judgment {
+                    out.synthesis_frontier
+                        .insert(id, walk.closure.frontier.keys().copied().collect());
+                }
                 out.frontier.extend(walk.closure.frontier.keys());
                 bail!(Problem::Unavailable(missing));
             }
@@ -219,21 +230,23 @@ impl super::EvaluationContext<'_, '_> {
             Ok(())
         })();
         if let Err(error) = run {
-            assessment.interpretation_error(role, id, error);
-            return None;
+            assessment.interpretation_error(slot.role(), id, error);
+            return false;
         }
-        Some((role, id))
+        true
     }
 
     pub(super) fn interpret_arguments(
         &self,
-        (role, id): (&str, Id),
+        (slot, id): (Interpretation, Id),
         target: Id,
         claim: &Document,
         assessment: &mut super::Assessment,
+        remaining: &mut usize,
     ) {
         let out = &mut assessment.receipt;
-        let primary = out.judgment.is_some();
+        let role = slot.role();
+        let mut available = *remaining;
         let run = (|| -> Result<_> {
             let interpretation = science::synthesize(
                 science::Inputs {
@@ -246,11 +259,13 @@ impl super::EvaluationContext<'_, '_> {
                 id,
                 out,
                 &assessment.checked_arguments,
-                self.argument_budget,
+                (self.argument_budget, &mut available),
             )?;
-            self.check_calculation_sources(target, &interpretation.calculation)?;
+            // Named judgments are nested one level deeper in the interpretations map.
+            let enclosing = 5 + usize::from(matches!(slot, Interpretation::Named(_)));
+            self.check_calculation(target, &interpretation.calculation, enclosing)?;
             ensure!(
-                !primary || interpretation.calculation.value.closed(),
+                slot == Interpretation::Synthesis || interpretation.calculation.value.closed(),
                 Problem::JudgmentIncomplete
             );
             Ok(interpretation)
@@ -263,10 +278,16 @@ impl super::EvaluationContext<'_, '_> {
                     "interpreted the selected arguments",
                     &[id],
                 );
-                if primary {
-                    out.judgment = Some(science::Judgment::Issued(Box::new(value)));
-                } else {
-                    out.synthesis = Some(value);
+                *remaining = available;
+                match slot {
+                    Interpretation::Judgment => {
+                        out.judgment = Some(Judgment::Issued(Box::new(value)))
+                    }
+                    Interpretation::Synthesis => out.synthesis = Some(value),
+                    Interpretation::Named(name) => {
+                        out.interpretations
+                            .insert(name, Judgment::Issued(Box::new(value)));
+                    }
                 }
             }
             Err(error) => assessment.interpretation_error(role, id, error),
@@ -310,6 +331,84 @@ impl super::AssessmentCoverage {
 }
 
 impl Receipt {
+    /// Validate the shape of an issuer's report. Only historical replay verifies
+    /// the selections, the actual frontier and every calculation against the archive.
+    pub(crate) fn validate_interpretations(&self) -> Result<()> {
+        let complete = |value: &science::Synthesis| {
+            self.horizon_complete && self.dependencies.contains(&value.derivation)
+        };
+        ensure!(
+            self.interpretations.len()
+                + usize::from(self.judgment.is_some())
+                + usize::from(self.synthesis.is_some())
+                <= science::MAX_ITEMS
+                && self.interpretations.keys().all(|name| science::label(name))
+                && self.synthesis.as_ref().is_none_or(complete)
+                && self
+                    .interpretations
+                    .values()
+                    .chain(&self.judgment)
+                    .filter_map(Judgment::issued)
+                    .all(|value| complete(value) && value.calculation.value.closed()),
+            "inconsistent scientific interpretation"
+        );
+        let mut secondary = BTreeSet::new();
+        for (id, gaps) in &self.synthesis_frontier {
+            ensure!(
+                self.judgment.is_some()
+                    && !gaps.is_empty()
+                    && gaps.is_subset(&self.frontier)
+                    && self
+                        .checks
+                        .iter()
+                        .any(|check| check.test == science::SYNTHESIS_ROLE
+                            && check.status == Status::Unknown
+                            && check.inputs.first() == Some(id)),
+                "inconsistent secondary frontier"
+            );
+            secondary.extend(gaps);
+        }
+        ensure!(
+            self.judgment.as_ref().and_then(Judgment::issued).is_none()
+                || self.frontier == secondary,
+            "inconsistent primary judgment"
+        );
+        Ok(())
+    }
+
+    /// Compare only closed results of the exact same type. Differences invite
+    /// inspection. Equality confers no additional standing or endorsement.
+    pub(super) fn compare_interpretations(&mut self) {
+        let mut groups = BTreeMap::new();
+        let issued = self
+            .judgment
+            .iter()
+            .chain(self.interpretations.values())
+            .filter_map(Judgment::issued);
+        for result in issued.chain(&self.synthesis) {
+            let value = &result.calculation.value;
+            if value.closed() {
+                let (first, ids, different) =
+                    groups
+                        .entry(value.kind())
+                        .or_insert((value, Vec::new(), false));
+                ids.push(result.derivation);
+                *different |= *first != value;
+            }
+        }
+        let differences: Vec<_> = groups
+            .into_values()
+            .filter_map(|(_, ids, different)| different.then_some(ids))
+            .collect();
+        for ids in differences {
+            self.open_named(
+                "compare-interpretations",
+                &ids,
+                "different results for the same output type",
+            );
+        }
+    }
+
     pub(super) fn warrant_error(
         &mut self,
         argument: Id,

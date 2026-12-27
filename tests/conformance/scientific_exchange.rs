@@ -168,7 +168,7 @@ fn phonetic_pitch_claims_display_and_verify_the_checked_direction() -> Result<()
         &db,
         "raw-change-above",
         json!([{
-            "op":"observe", "test":"difference", "field":"positions", "unit":"unit",
+            "op":"observe", "test":"difference", "role":"reading", "field":"positions", "unit":"unit",
             "matching":["gauge","event","mode","statement","threshold"],"compare":{"above":"threshold"}
         }]),
     )?;

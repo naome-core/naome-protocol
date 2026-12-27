@@ -326,6 +326,33 @@ def computed(p, root, index, export):
     s.case("repeated-member-of-series", [distinct], "supported")
     export(s.archive, "repeated-ranges", [increase], s.cases, root, index)
 
+    tag = definition("tag", dict(type="datatype", constructors=dict(tag=[]), tokens=dict(tag="4142")))
+    same = definition("comparison", dict(type="rule", parameters=["t"], steps=[
+        dict(op="input", name="t"), dict(op="equal", left=0, right=0)]), link("parameter", tag, "t"))
+    s.claim = s.document("claim", dict(predicate="consistent"), [link("science-rule", same)])
+    parts = [s.add(b"xA"), s.add(b"By")]
+    media = "application/octet-stream"
+    payload = s.document("descriptor", dict(media=media, algorithm="SHA-256", length=4,
+                                          sha256=sha256(b"xABy").hexdigest()),
+                         [link("chunk", key, str(2 * i)) for i, key in enumerate(parts)],
+                         scope="ordered-chunks", subject=media)
+    queries = {}
+    for label, src in [("blob", s.add(b"xABy")), ("file", payload), ("whole", s.add(b"AB"))]:
+        fields = dict(value=["tag"])
+        if label != "whole":
+            fields["byte_range"] = [1, 3]
+        item = s.document("occurrence", fields, [link("type", tag), link("source-input", src)])
+        queries[label] = s.document("argument", dict(method="defined-rule"),
+                                    [link("claim", s.claim), link("science-rule", same), link("input", item, "t")])
+    policies = [s.document("policy", dict(science_limits=dict(source_bytes=n)),
+                           [link("admit-definition", key) for key in (same, tag)], scope="research-policy")
+                for n in (1, 2, 3)]
+    s.commit()
+    for n, s.policy in enumerate(policies, 1):
+        for label, argument in queries.items():
+            s.case(f"{label}-{n}", [argument], "unresolved" if n < 2 else "supported")
+    export(s.archive, "token-windows", [tag, payload], s.cases, root, index)
+
 
 def reviewed(p, root, index, export):
     s = Study(p, "reviewed-series")
@@ -497,11 +524,28 @@ def proof_trees(p, root, index, export):
                           scope="research-policy")
     invalid_claim = goal(invalid)
     hidden = candidate(["p"], invalid_claim, invalid)
+    local_goal = s.document("claim", dict(predicate="transport", conclusion=["P"], statement="Commentary"),
+                            [link("science-rule", checker), link("goal-type", formula, "conclusion")])
+    short = candidate(["p"], local_goal)
+    closed = define("closed proof", dict(type="evaluator", parameters=[], cases=[
+        {"when": [], "then": {"assume": "p"}},
+    ]), link("assumption", premise, "p"), link("result-type", formula))
+    closed_claim = s.document("claim", dict(predicate="formal", goal=["P"]), [link("science-rule", closed)])
+    witness = s.document("argument", dict(method="defined-rule", explanation=["admitted"]),
+                         [link("claim", closed_claim), link("science-rule", closed)])
+    limited = [link("admit-definition", k) for k in definitions if k not in (conditional, detach)]
+    selective = s.document("policy", {}, limited, scope="research-policy")
+    strict = s.document("policy", dict(require_all_imports=True), limited, scope="research-policy")
     s.commit()
     s.case("detachment", [accepted], "supported")
     s.case("reversed", [reversed_order], "unresolved")
     s.case("different-goal", [wrong_goal], "unresolved")
     s.case("unadmitted-premise", [accepted], "unresolved", policy=restricted)
+    s.claim = local_goal
+    s.case("named-goal-with-dormant-imports", [short], "supported", policy=selective)
+    s.case("all-imports-required", [short], "unresolved", policy=strict)
+    s.claim = closed_claim
+    s.case("no-placeholder-input", [witness], "supported", policy=selective)
     s.claim = invalid_claim
     s.case("predicate-in-unselected-guard", [hidden], "unresolved", policy=extended)
     export(s.archive, "proof-trees", [checker, accepted], s.cases, root, index)
@@ -537,8 +581,9 @@ def observations(p, root, index, export):
     owner, source = s.add(b"Archive group"), s.add(b"Source of the study instructions.")
     grants, queries = [], []
 
-    def rule(name, steps):
+    def rule(name, steps, **options):
         body = dict(type="rule", predicate=name, steps=steps, parameters=[])
+        body.update(options)
         links = [link("source-input", source), link("responsible", owner)]
         item = s.document("profile", dict(domain=s.scope, version="1", definition=body), links,
                           subject=name, scope="science-definition/1")
@@ -550,7 +595,7 @@ def observations(p, root, index, export):
                               [link("claim", claim), link("science-rule", program), *links])
         queries.append((name, claim, argument, result))
 
-    delta = rule("rise", [dict(op="observe", test="difference", field="positions", unit="unit",
+    delta = rule("rise", [dict(op="observe", test="difference", role="reading", field="positions", unit="unit",
                                matching=["mode"], compare=dict(above="threshold"))])
     rise = s.document("claim", dict(predicate="rise", unit="m", mode="steady", threshold=2),
                       [link("science-rule", delta)])
@@ -565,6 +610,9 @@ def observations(p, root, index, export):
     complete = s.document("claim", dict(predicate="audit"), [link("science-rule", audit)])
     sample = s.document("occurrence", dict(complete=True))
     assess("complete", complete, audit, [link("record", sample), link("comparison", reading)], "supported")
+    guarded = s.document("claim", dict(predicate="audit"), [link("evidence-rule", audit)])
+    assess("presence-is-not-a-read", guarded, audit,
+           [link("record", sample), link("comparison", sample)], "unresolved")
     assess("no-comparison", complete, audit, [link("record", sample)], "refuted")
     past = rule("past", [dict(op="observe", test="all", role="previous-result", field="complete", value=True)])
     historical = s.document("claim", dict(predicate="past"), [link("science-rule", past)])
@@ -596,10 +644,50 @@ def observations(p, root, index, export):
     assess("score-fail", score_claim, scoring, [link("record", incomplete)], None)
     ordinary = s.document("claim", dict(predicate="record-score"), [link("evidence-rule", scoring)])
     assess("score-without-verdict", ordinary, scoring, [link("record", incomplete)], "unresolved")
-    s.policy = s.document("policy", {}, grants, scope="research-policy")
+    editor = fixture_key("calibration custodian")
+    calibration = s.document("calibration", dict(mode="steady", unit="m", interval=[0, 5]))
+    log = s.document("occurrence", dict(complete=True, positions=[10, 15], mode="steady", unit="m"),
+                     [link("calibration", calibration)])
+    for operand, name, test, fields in [
+        ("trace", "reported-change", dict(test="difference", field="positions", unit="unit",
+                                         matching=[], compare=dict(above="threshold")), dict(unit="m", threshold=4)),
+        ("entry", "reported-flag", dict(test="all", field="complete", value=True), {}),
+    ]:
+        program = rule(name, [dict(op="observe", role=operand, **test)], recorded=[operand])
+        claim = s.document("claim", dict(predicate=name, **fields),
+                           [link("science-rule", program), link(operand, log)])
+        assess(name, claim, program, [link(operand, log)], "supported")
+        assess(name + "-with-premise", claim, program, [link(operand, log), link("basis", log)], "unresolved")
+    withdraw = s.document("notice", dict(action="withdraw", reason="certificate was revoked"),
+                          [link("target", calibration)])
+    s.sign(editor, withdraw, "notice")
+    objection = s.document("notice", dict(action="challenge", reason="disputed certificate"),
+                           [link("target", calibration)])
+    s.sign(editor, objection, "notice")
+    s.commit()
+    underlying = s.add(b"Original measurement log")
+    control = s.document("occurrence", dict(event=1, valid=True))
+    samples = [s.document("occurrence", dict(event=event, valid=True), [link("source-input", underlying)])
+               for event in (1, 2)]
+    for role in ("reading", "reference"):
+        comparison = rule("paired", [
+            dict(op="observe", test="all", field="valid", value=True, role=operand)
+            for operand in ["sample", role]
+        ] + [dict(op="and", left=0, right=1)])
+        claim = s.document("claim", dict(predicate="paired"), [link("science-rule", comparison)])
+        for event, (sample, result) in enumerate(zip(samples, ["supported", "unresolved"]), 1):
+            assess(f"pair-{role}-{event}", claim, comparison,
+                   [link("sample", sample), link(role, control)], result)
+    scoped = s.document("notice", dict(action="withdraw", reason="misread", interval=[2, 2]),
+                        [link("target", underlying)])
+    s.sign(editor, scoped, "notice")
+    s.policy = s.document("policy", dict(keys=dict(notice=[signer(editor)])), grants, scope="research-policy")
     s.commit()
     for name, s.claim, argument, result in queries:
         s.case(name, [argument], result)
+        if name == "reported-flag":
+            s.case("documentary-withdrawal", [argument], "supported", required_notices=[withdraw])
+            s.case("unanswered-challenge", [argument], "unresolved", required_notices=[objection])
     export(s.archive, "observations", [delta, ancestry], s.cases, root, index)
 
 
@@ -674,7 +762,8 @@ def calibrated(p, root, index, export):
     rule = define("registered comparison", body, *[link("result-kind", unit, str(i)) for i in (1, 2, 3)],
                   link("lower", lower), link("upper", upper), link("range-unit", unit),
                   link("result-kind", sequence, "4"))
-    keys = dict(calibration=[signer(laboratory)])
+    editor = fixture_key("report editor")
+    keys = dict(calibration=[signer(laboratory)], notice=[signer(editor)])
     s.policy = s.document("policy", dict(acquisition_basis="admitted-custody", keys=keys), grants,
                           scope="research-policy")
     s.commit()
@@ -717,19 +806,27 @@ def calibrated(p, root, index, export):
         report = s.document("occurrence", fields, calibrated_links)
         notice = s.document("notice", fields, [*calibrated_links, link("evidence", report)])
         s.sign(laboratory, notice, "calibration")
-        return notice
+        return notice, report
 
-    admitted = correction(5, [10, 10])
+    admitted, first = correction(5, [10, 10])
     correction(12, [12, 14])
     s.commit()
     s.claim = claim
     s.case("corrected", [gauge], "refuted")
     s.case("required", [gauge], "refuted", required_notices=[admitted])
     export(s.archive, "calibration", [admitted], s.cases, root, index)
-    other = correction(0, [0, 20])
+    other, second = correction(0, [0, 20])
     s.commit()
     s.case("rival-calibrations", [gauge], "contested")
     export(s.archive, "calibration-rivals", [admitted, other], s.cases, root, index)
+    for report, name, expected in [(first, "one-report-left", "supported"),
+                                   (second, "no-reports-left", "unresolved")]:
+        withdrawal = s.document("notice", dict(action="withdraw", reason="withdraw laboratory evidence"),
+                                [link("target", report)])
+        s.sign(editor, withdrawal, "notice")
+        s.commit()
+        s.case(name, [gauge], expected)
+        export(s.archive, name, [withdrawal], s.cases, root, index)
 
 
 def selected_rows(p, root, index, export):

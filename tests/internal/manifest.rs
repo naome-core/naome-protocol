@@ -46,7 +46,7 @@ fn nested_delegation_checks_each_calibration_condition_against_its_source() -> R
     assert_eq!(forwarded.claim_standing(Some(pro))?, Standing::Supported);
     assert_eq!(forwarded.claim_standing(Some(con))?, Standing::Refuted);
 
-    let inventory = ReadInventory::load(&archive, &issued, true)?;
+    let inventory = ReadInventory::load(&archive, &issued, true, |_, _| {})?;
     let policy = archive.read(&issued, query.policy, "read")?;
     let context = EvaluationContext {
         evidence: super::EvidenceView {
@@ -64,7 +64,7 @@ fn nested_delegation_checks_each_calibration_condition_against_its_source() -> R
     };
     let claim = archive.read(&issued, query.target, "read")?;
     let mut budget = crate::store::ReadBudget::new(query.byte_limit);
-    context.check_forwarded_bindings(query.target, &claim, &report, &mut budget)?;
+    context.check_forwarded_bindings(query.target, &claim, (&report, query.policy), &mut budget)?;
     // Transposing the two case labels preserves the aggregate judgement.
     for branch in &mut report.branches {
         if let ReceiptBranch::Delegated { condition, .. } = branch {
@@ -73,7 +73,7 @@ fn nested_delegation_checks_each_calibration_condition_against_its_source() -> R
     }
     assert_eq!(report.claim_standing(None)?, Standing::Contested);
     let error = context
-        .check_forwarded_bindings(query.target, &claim, &report, &mut budget)
+        .check_forwarded_bindings(query.target, &claim, (&report, query.policy), &mut budget)
         .unwrap_err();
     assert!(
         error
@@ -321,15 +321,13 @@ fn targeted_notice_lookup_keeps_declared_edge_order() -> Result<()> {
         ],
     )?;
     let head = archive.snapshot("notice index", Default::default())?;
-    let index = super::ReadInventory::load(&archive, &head, false)?;
+    let index = super::ReadInventory::load(&archive, &head, false, |_, _| {})?;
     assert_eq!(
-        index.matching_notices(&relevant.into()).collect::<Vec<_>>(),
+        index.matching_notices(&relevant).collect::<Vec<_>>(),
         [(notice, vec![relevant[1], relevant[0], relevant[1]])]
     );
     assert_eq!(
-        index
-            .matching_notices(&[relevant[1]].into())
-            .collect::<Vec<_>>(),
+        index.matching_notices(&[relevant[1]]).collect::<Vec<_>>(),
         [(notice, vec![relevant[1], relevant[1]])]
     );
     assert_eq!(index.notices.len(), 33);

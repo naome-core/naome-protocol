@@ -1,6 +1,6 @@
 //! Bounded custody commands for independently pinned lab lineages.
 use super::*;
-use crate::store::custody::{BATCH_BYTES, BLOCK, Federation, Item, MEMBERS, Member, Position};
+use crate::store::custody::{BATCH_BYTES, BLOCK, Federation, Item, MEMBERS, Position};
 use anyhow::Context;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,69 +184,61 @@ fn capture(
     }
 }
 pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
-    if let Command::Review {
-        sources,
-        corrections,
-        receipt,
-        target,
-        budget,
-    } = command
-    {
-        let locators: Vec<Locator> = serde_json::from_slice(&load_json(&sources, 64 * 1024)?)?;
-        ensure!(
-            (1..=64).contains(&locators.len()),
-            "invalid federation size"
-        );
-        let heads: BTreeSet<_> = locators.iter().map(|l| l.head).collect();
-        ensure!(heads.len() == locators.len(), "duplicate federation head");
-        let federation = Federation::new(heads)?;
-        let mut stores = Vec::new();
-        let mut source_errors = BTreeMap::new();
-        for loc in locators {
-            match Archive::open_verified(&loc.db, loc.head, Default::default()) {
-                Ok((db, _)) => stores.push((db, loc.head)),
-                Err(error) => {
-                    let code = if let Some(condition) =
-                        error.downcast_ref::<crate::store::ArchiveError>()
-                    {
-                        json!(condition)
-                    } else if let Some(reason) =
-                        error.downcast_ref::<crate::store::ArchiveFailure>()
-                    {
-                        json!(reason)
-                    } else {
-                        json!("archive_open_failed")
-                    };
-                    source_errors.insert(loc.head, code);
+    let reader = || Archive::open_for_read(db_path);
+    match command {
+        Command::Review {
+            sources,
+            corrections,
+            receipt,
+            target,
+            budget,
+        } => {
+            let locators: Vec<Locator> = serde_json::from_slice(&load_json(&sources, 64 * 1024)?)?;
+            ensure!(
+                (1..=64).contains(&locators.len()),
+                "invalid federation size"
+            );
+            let heads: BTreeSet<_> = locators.iter().map(|l| l.head).collect();
+            ensure!(heads.len() == locators.len(), "duplicate federation head");
+            let federation = Federation::new(heads)?;
+            let mut stores = Vec::new();
+            let mut source_errors = BTreeMap::new();
+            for loc in locators {
+                match Archive::open_verified(&loc.db, loc.head, Default::default()) {
+                    Ok((db, _)) => stores.push((db, loc.head)),
+                    Err(error) => {
+                        let code = if let Some(condition) =
+                            error.downcast_ref::<crate::store::ArchiveError>()
+                        {
+                            json!(condition)
+                        } else if let Some(reason) =
+                            error.downcast_ref::<crate::store::ArchiveFailure>()
+                        {
+                            json!(reason)
+                        } else {
+                            json!("archive_open_failed")
+                        };
+                        source_errors.insert(loc.head, code);
+                    }
                 }
             }
+            let pins: Vec<_> = stores.iter().map(|(a, id)| (a, *id)).collect();
+            let report = if corrections {
+                federation.corrections(&pins, target, budget)?
+            } else {
+                federation.review(&pins, target, budget)?
+            };
+            let response = ReviewResponse {
+                report: &report,
+                source_errors,
+            };
+            if receipt {
+                let db = Archive::open(db_path)?;
+                let receipt = db.custody_save_receipt(&report)?;
+                return print(json!({"receipt":receipt,"report":response}));
+            }
+            print(response)
         }
-        let pins: Vec<_> = stores.iter().map(|(a, id)| (a, *id)).collect();
-        let report = if corrections {
-            federation.corrections(&pins, target, budget)?
-        } else {
-            federation.review(&pins, target, budget)?
-        };
-        let response = ReviewResponse {
-            report: &report,
-            source_errors,
-        };
-        if receipt {
-            let db = Archive::open(db_path)?;
-            let receipt = db.custody_save_receipt(&report)?;
-            return print(json!({"receipt":receipt,"report":response}));
-        }
-        return print(response);
-    }
-    let db = match &command {
-        Command::Head { .. }
-        | Command::Receipt { .. }
-        | Command::Tips { .. }
-        | Command::Range { .. } => Archive::open_for_read(db_path)?,
-        _ => Archive::open(db_path)?,
-    };
-    match command {
-        Command::Review { .. } => unreachable!(),
         Command::Append {
             source,
             parent,
@@ -256,6 +248,7 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             expected,
             access,
         } => {
+            let db = Archive::open(db_path)?;
             if let Some(path) = file {
                 let bytes = load(&path, MAX_BYTES)?;
                 let item = if record || expected.is_some_and(Id::is_record) {
@@ -264,15 +257,7 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
                         access.is_none_or(|a| a == record.access),
                         "record access mismatch"
                     );
-                    Item {
-                        member: Member {
-                            id: Id::record(&bytes),
-                            access: record.access,
-                            position: None,
-                            absent: false,
-                        },
-                        bytes,
-                    }
+                    Item::new(Id::record(&bytes), record.access, Some(bytes))
                 } else {
                     Item::blob(bytes, access.unwrap_or_else(|| Id::blob(PUBLIC)))
                 };
@@ -295,15 +280,9 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             for spec in specs {
                 let bytes = load(&directory.join(spec.file), remaining)?;
                 remaining -= bytes.len();
-                items.push(Item {
-                    member: Member {
-                        id: spec.id,
-                        access: spec.access,
-                        position: spec.position,
-                        absent: false,
-                    },
-                    bytes,
-                });
+                let mut item = Item::new(spec.id, spec.access, Some(bytes));
+                item.member.position = spec.position;
+                items.push(item);
             }
             print(db.custody_append(&source, parent, &items)?)
         }
@@ -314,20 +293,28 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             file,
             access,
             append_at,
-        } => capture(&db, &source, parent, stream, &file, access, append_at),
+        } => capture(
+            &Archive::open(db_path)?,
+            &source,
+            parent,
+            stream,
+            &file,
+            access,
+            append_at,
+        ),
         Command::Tips {
             source,
             after,
             limit,
-        } => print(db.custody_tips(&source, after, limit)?),
+        } => print(reader()?.custody_tips(&source, after, limit)?),
         Command::Receipt { id } => print(serde_json::from_slice::<serde_json::Value>(
-            &db.custody_receipt(id)?,
+            &reader()?.custody_receipt(id)?,
         )?),
         Command::Head { head, manifest } => {
             if manifest {
-                print(db.snapshot_manifest(head)?)
+                print(reader()?.snapshot_manifest(head)?)
             } else {
-                print(db.custody_head(head)?)
+                print(reader()?.custody_head(head)?)
             }
         }
         Command::Range {
@@ -336,6 +323,9 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             offset,
             length,
             output: path,
-        } => output(&path, &db.custody_range(head, stream, offset, length)?),
+        } => output(
+            &path,
+            &reader()?.custody_range(head, stream, offset, length)?,
+        ),
     }
 }

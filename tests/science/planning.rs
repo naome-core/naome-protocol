@@ -81,19 +81,26 @@ fn generate_experiments_from_observations_across_archives() -> Result<()> {
         );
         assert_eq!(plan.one("question")?, question);
         assert_eq!(plan.one("generated-by")?, generated.generation);
-        assert!(db.read(&plans, generated.proposals[0], "train").is_err());
-        // A reauthor cannot turn a read-only generation into training material
+        assert!(db.read(&plans, generated.proposals[0], "audit").is_err());
+        // A reauthor cannot turn a read-only generation into a grant for another purpose
         // by granting a new envelope broader rights than its cited inputs.
         let mut widened = plan.clone();
         widened.fields.insert("priority".into(), json!(5));
-        let id = db.document(&widened, Id::blob(naome_protocol::profile::PUBLIC))?;
+        let audit = support::audit_grant(db)?;
+        let id = db.document(&widened, audit)?;
+        let original = db.document(&read(question)?, audit)?;
         let revised = db.snapshot("derived plans", [plans.id()?].into())?;
+        assert_eq!(db.read(&revised, original, "audit")?, read(question)?);
         assert_eq!(db.read(&revised, id, "read")?, widened);
-        assert!(db.read(&revised, id, "train").is_err());
+        assert!(db.read(&revised, id, "audit").is_err());
         let recipient = Archive::memory()?;
         let imported = recipient.merge_head(db, revised.id()?)?;
+        assert_eq!(
+            recipient.read_head(imported, original, "audit")?,
+            read(question)?
+        );
         assert_eq!(recipient.read_head(imported, id, "read")?, widened);
-        assert!(recipient.read_head(imported, id, "train").is_err());
+        assert!(recipient.read_head(imported, id, "audit").is_err());
         ids.push((generated, trace.fields));
     }
     assert_eq!(ids[0], ids[1]);

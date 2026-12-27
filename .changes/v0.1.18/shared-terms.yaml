@@ -1,0 +1,4 @@
+kind: change
+body: A term can use a named input more than once. Each use must match its slot type and counts toward the expanded size. Recipients can raise the nesting limit to 48 with science admit --max-depth.
+custom:
+  area: Scientific data

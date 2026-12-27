@@ -147,7 +147,7 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
         let optional = ty.get("anyOf").is_some();
         let decode = attrs.get("deserialize_with").map(String::as_str);
         match decode {
-            Some("identity_field" | "decode_training_grant") => ty = ty["anyOf"][0].take(),
+            Some("identity_field") => ty = ty["anyOf"][0].take(),
             Some("tokens") => {
                 ty = json!({"type":"object","minProperties":1,"additionalProperties":reference("Hex")})
             }
@@ -300,6 +300,7 @@ fn policies(defs: &mut Value) {
         "rules":{"type":"object","additionalProperties":reference("SignedTestRule")},
         "source_required_for":{"type":"array","uniqueItems":true,"items":{"type":"string","pattern":"\\S"}},
         "science_limits":reference("ScienceLimits"),
+        "require_all_imports":{"type":"boolean","default":false},
         "require_source_bytes":{"type":"boolean","default":false},
         "require_audit":{"type":"boolean","default":false},
         "require_execution":{"type":"boolean","default":false},
@@ -363,7 +364,7 @@ pub fn generate(
     let mut order = json!({});
     // Each exported declaration has one source file and one public module.
     for (owner, file, selected) in [
-        ("encoding", "profile", "Link Document TrainingGrant Access"),
+        ("encoding", "profile", "Link Document Access"),
         ("archive", "store", "Closure ArchiveError"),
         ("evidence", "store", "UnscannedRecords"),
         ("assessment", "cli/projection", "ProjectionError"),
@@ -458,12 +459,12 @@ pub fn generate(
         (
             "conformance",
             "conformance",
-            "Case RequiredCheck ExpectedArgument ExpectedEvidence CaseReceipt FamilyScore Grade",
+            "Case RequiredCheck ExpectedArgument ExpectedEvidence CaseReceipt FamilyScore Grade Verdict",
         ),
         (
             "science",
             "review",
-            "ReviewRequest Case Purpose ReviewStanding Review ReviewRow Rejection RejectionCode",
+            "ReviewRequest Case ReviewStanding Review ReviewRow Rejection RejectionCode",
         ),
     ] {
         let src = std::fs::read_to_string(format!("src/{file}.rs")).unwrap();
@@ -542,6 +543,10 @@ pub fn generate(
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("missing {file}::{ident}"));
+            if name == "Access" {
+                body["properties"]["version"] = json!({"const":1});
+                body["properties"]["purposes"]["items"]["not"] = json!({"const":"train"});
+            }
             if name == "AssessmentQuery" {
                 for key in ["previous_receipts", "required_notices"] {
                     body["properties"][key]["uniqueItems"] = json!(true);
@@ -555,6 +560,8 @@ pub fn generate(
             defs[name] = body;
         }
     }
+    // Grading validates verdict labels after checking the suite inventory.
+    defs["ExpectedEvidence"]["properties"]["verdict"] = reference("Verdict");
     for (name, entry) in [
         ("Cases", "SuiteCase"),
         ("SuiteKey", "ExpectedEvidence"),

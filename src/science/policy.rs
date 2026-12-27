@@ -79,7 +79,7 @@ pub struct ScienceLimits {
     /// Maximum parameters, operands per call or constructor slots, up to 1024.
     #[cfg_attr(feature = "cli", arg(long = "max-arity", default_value_t = super::MAX_ARITY))]
     pub arity: usize,
-    /// Maximum native call and term nesting depth, up to 32. Portable modules have their own stack.
+    /// Maximum native call and term nesting depth, up to 48. Portable modules have their own stack.
     #[cfg_attr(feature = "cli", arg(long = "max-depth", default_value_t = super::MAX_DEPTH))]
     pub depth: usize,
     /// Limit the whole source window, including all chunks (0..134217728 bytes).
@@ -103,7 +103,7 @@ impl ScienceLimits {
     pub const CEILINGS: Self = Self {
         program_steps: MAX_EVALUATION_STEPS,
         arity: super::MAX_ITEMS,
-        depth: 32,
+        depth: 48,
         source_bytes: crate::evaluation::MAX_EVALUATION_BYTE_LIMIT,
     };
 
@@ -139,6 +139,9 @@ pub struct Permissions {
     /// Follow this admitted relation definition in a question view. Repeatable.
     #[cfg_attr(feature = "cli", arg(long = "relation"))]
     pub relations: Vec<Id>,
+    /// Require admission of every function and premise, even in an unused case.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub require_all_imports: bool,
     /// Require a whole-source byte match or a recorded read for every citation.
     /// A read may cover an excerpt. Use --require-audit to also check each value.
     #[cfg_attr(feature = "cli", arg(long))]
@@ -169,12 +172,69 @@ pub struct Permissions {
     /// and 1..256 pages of 64 KiB per invocation. Repeatable.
     #[cfg_attr(feature = "cli", arg(long = "wasm", value_name = "ID=FUEL,PAGES", value_parser = wasm_grant))]
     pub wasm: Vec<(Id, WasmGrant)>,
-    /// Derivation that interprets the selected arguments after their assessment.
+    /// Interpret the checked arguments separately from the primary result.
     #[cfg_attr(feature = "cli", arg(long))]
     pub synthesis: Option<Id>,
-    /// Use a typed derivation as the primary judgment. Excludes --synthesis.
-    #[cfg_attr(feature = "cli", arg(long, conflicts_with = "synthesis"))]
+    /// Use a typed derivation as the primary judgment. A synthesis cannot replace it.
+    #[cfg_attr(feature = "cli", arg(long))]
     pub judgment: Option<Id>,
+    /// Add a named interpretation over the same arguments. Repeat for independent
+    /// methods. Each needs its own grants and receives a separate operation budget.
+    #[cfg_attr(feature = "cli", arg(long = "interpretation", value_name = "NAME=ID", value_parser = interpretation))]
+    pub interpretations: Vec<(String, Id)>,
+}
+
+#[cfg(feature = "cli")]
+fn interpretation(value: &str) -> Result<(String, Id), String> {
+    let (name, id) = value.rsplit_once('=').ok_or("expected NAME=ID")?;
+    Ok((
+        name.into(),
+        id.parse().map_err(|_| "invalid derivation ID")?,
+    ))
+}
+
+/// Selection order is independent of the order of the links in the policy.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Interpretation {
+    Judgment,
+    Synthesis,
+    Named(String),
+}
+
+impl Interpretation {
+    pub(crate) fn role(&self) -> &'static str {
+        match self {
+            Self::Judgment => super::JUDGMENT_ROLE,
+            Self::Synthesis | Self::Named(_) => SYNTHESIS_ROLE,
+        }
+    }
+}
+
+impl Document {
+    pub(crate) fn interpretations(&self) -> Result<BTreeMap<Interpretation, Id>> {
+        let mut selected = BTreeMap::new();
+        for edge in &self.inputs {
+            let name = edge.qualifier.as_str();
+            let slot = match edge.role.as_str() {
+                super::JUDGMENT_ROLE => {
+                    ensure!(name.is_empty(), Invalid);
+                    Interpretation::Judgment
+                }
+                SYNTHESIS_ROLE if name.is_empty() => Interpretation::Synthesis,
+                SYNTHESIS_ROLE => {
+                    ensure!(label(name), Invalid);
+                    Interpretation::Named(name.to_owned())
+                }
+                _ => continue,
+            };
+            ensure!(
+                edge.target.is_record() && selected.insert(slot, edge.target).is_none(),
+                Invalid
+            );
+            ensure!(selected.len() <= super::MAX_ITEMS, super::Problem::Limit);
+        }
+        Ok(selected)
+    }
 }
 
 #[cfg(feature = "cli")]
@@ -222,15 +282,19 @@ impl Permissions {
             grant.qualifier = limit.qualifier();
             links.push(grant);
         }
-        ensure!(self.judgment.is_none() || self.synthesis.is_none(), Invalid);
         for (role, selection) in [
             (super::JUDGMENT_ROLE, self.judgment),
             (SYNTHESIS_ROLE, self.synthesis),
         ] {
             if let Some(id) = selection {
-                ensure!(id.is_record(), Invalid);
                 links.push(link(role, id));
             }
+        }
+        for (name, id) in &self.interpretations {
+            ensure!(label(name), Invalid);
+            let mut selected = link(SYNTHESIS_ROLE, *id);
+            selected.qualifier.clone_from(name);
+            links.push(selected);
         }
         links.sort_by(|a, b| {
             (&a.role, a.target, &a.qualifier).cmp(&(&b.role, b.target, &b.qualifier))
@@ -240,6 +304,7 @@ impl Permissions {
             fields["science_limits"] = serde_json::json!(self.limits);
         }
         for (key, required) in [
+            ("require_all_imports", self.require_all_imports),
             ("require_source_bytes", self.require_source_bytes),
             ("require_audit", self.require_audit),
             ("require_execution", self.require_execution),
@@ -257,6 +322,7 @@ impl Permissions {
             }
         }
         let doc = Document::new(Kind::Policy, receiver, RESEARCH_POLICY, fields, links)?;
+        doc.interpretations()?;
         Grants::read(&doc)?;
         Ok(doc)
     }
@@ -273,6 +339,7 @@ pub(crate) struct Grants {
     pub(super) mappings: BTreeSet<Id>,
     pub(super) selectors: BTreeSet<Id>,
     pub(super) relations: BTreeSet<Id>,
+    pub(super) require_all_imports: bool,
     pub(super) require_source_bytes: bool,
     pub(super) auditors: BTreeSet<Id>,
     pub(super) require_audit: bool,
@@ -291,6 +358,9 @@ impl Grants {
             custody: policy.text_field("acquisition_basis") == Some("admitted-custody"),
             execution,
             limits,
+            require_all_imports: policy
+                .field_or_default("require_all_imports")
+                .context(Invalid)?,
             require_source_bytes: policy
                 .field_or_default("require_source_bytes")
                 .context(Invalid)?,

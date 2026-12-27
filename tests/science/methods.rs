@@ -17,7 +17,7 @@ impl Study {
     pub(super) fn grants(&self, permissions: Permissions) -> Result<Id> {
         self.db.document(
             &permissions.document("recipient", &self.definitions)?,
-            Id::blob(READ_ONLY),
+            Id::blob(PUBLIC),
         )
     }
 
@@ -252,7 +252,7 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
     let text =
         s.db.blob(
             b"Keep a promise unless it would cause harm.",
-            Id::blob(READ_ONLY),
+            Id::blob(PUBLIC),
         )?
         .id;
     let q = s.put(
@@ -287,7 +287,7 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
                "criteria":{"exception":"Is an exception explicitly stated?"}}),
             vec![],
         )?,
-        Id::blob(READ_ONLY),
+        Id::blob(PUBLIC),
     )?;
     let review = s.put(
         Kind::Assessment,
@@ -346,7 +346,7 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
         .fields
         .insert("keys".into(), json!({"reader":[key],"notice":[key]}));
     grants.inputs.push(link("warrant-profile", profile));
-    let policy = s.db.document(&grants, Id::blob(READ_ONLY))?;
+    let policy = s.db.document(&grants, Id::blob(PUBLIC))?;
     let before = s.db.snapshot_id("prior", Default::default())?;
     let (id, r) =
         s.db.assess_and_deposit(before, &query(claim, &[pro, con], policy)?)?;
@@ -410,7 +410,7 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
         doc.fields.insert("keys".into(), json!({"assessor":[key]}));
         doc.fields
             .insert("source_required_for".into(), json!(["terminates-above"]));
-        study.db.document(&doc, Id::blob(READ_ONLY))
+        study.db.document(&doc, Id::blob(PUBLIC))
     };
     let issuer = policy("issuer", vec![a, b], 100)?;
     let head = study.db.snapshot_id("first", Default::default())?;
@@ -562,7 +562,7 @@ fn an_interpretation_cannot_borrow_future_data_or_change_the_evidence_standing()
         && key.criterion.as_deref() == Some("science_input_unavailable")
         && key.inputs.contains(&source)));
     assert_eq!(
-        study.db.blob(b"available later", Id::blob(READ_ONLY))?.id,
+        study.db.blob(b"available later", Id::blob(PUBLIC))?.id,
         source
     );
     let after = study.db.snapshot("after", [before.id()?].into())?;

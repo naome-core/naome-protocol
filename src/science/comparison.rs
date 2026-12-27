@@ -1,10 +1,10 @@
 //! Interpret the signed log under the programs committed before observation.
-use super::{Calculation, Document, Engine, Inputs, Members, Problem::*, Type};
+use super::{Calculation, Document, Engine, Inputs, Members, Problem::*};
 use crate::{
     comparison::TrialRejection::{IncompleteStudy, InvalidStudySelection},
     store::{InventoryReader, ReadBudget},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value as Json;
 
 pub(crate) fn compare_study(
@@ -14,10 +14,13 @@ pub(crate) fn compare_study(
     data: crate::comparison::Study<'_>,
     bytes: &mut ReadBudget,
 ) -> Result<(Calculation, Json)> {
-    let budget = plan.field("comparison_budget").context(Invalid)?;
-    let method = plan.one("comparison").context(Invalid)?;
-    let check = plan.optional("study-check").context(Invalid)?;
-    let criterion = plan.optional("criterion").context(Invalid)?;
+    let crate::comparison::Study {
+        budget,
+        comparison: method,
+        check,
+        criterion,
+        ..
+    } = data;
     let mut roots = vec![method];
     roots.extend(check);
     roots.extend(criterion);
@@ -31,12 +34,11 @@ pub(crate) fn compare_study(
         plan,
         budget,
     );
-    let entry = engine.definition(check.unwrap_or(method), 0)?;
-    let program = entry.function()?;
+    let mut program = engine.function(check.unwrap_or(method), 0)?;
     // Irregular studies supply the complete canonical log to both programs.
     // A regular schedule can instead bind a typed sequence per named arm.
     let params = &program.signature.parameters;
-    let args = if let [(_, schema)] = params.as_slice()
+    let mut args = if let [(_, schema)] = params.as_slice()
         && engine.types[schema].accepts_document()
     {
         ensure!(check.is_some(), IncompleteStudy);
@@ -47,14 +49,9 @@ pub(crate) fn compare_study(
         let rows = data.observations;
         let mut args = Vec::new();
         for (arm, schema) in params {
-            let index = order
-                .iter()
-                .position(|&label| label == arm)
-                .context(Incompatible)?;
+            let &index = order.get(arm.as_str()).context(Incompatible)?;
             let record = data.arms[arm.as_str()];
-            let Type::Sequence(kind) = *engine.types[schema] else {
-                bail!(Incompatible)
-            };
+            let kind = engine.types[schema].item()?;
             let values = rows
                 .iter()
                 .skip(index)
@@ -65,35 +62,28 @@ pub(crate) fn compare_study(
         }
         args
     };
-    let metric = if let Some(check) = check {
+    if let Some(check) = check {
         ensure!(engine.call(check, &args, 0)?.truth()?, IncompleteStudy);
-        let definition = engine.definition(method, 0)?;
-        let metric = definition.function()?;
+        let metric = engine.function(method, 0)?;
         // A schedule names arms. The validator's parameter order cannot
         // determine which sequence the metric sees under a different name.
-        let inputs = if matches!(args.first(), Some(super::Value::Group { .. })) {
+        if matches!(args.first(), Some(super::Value::Group { .. })) {
             let mut arms = params
                 .iter()
                 .map(|(name, _)| name)
                 .zip(args)
                 .collect::<std::collections::BTreeMap<_, _>>();
-            ensure!(
-                arms.len() == metric.signature.parameters.len(),
-                Incompatible
-            );
-            metric
+            args = metric
                 .signature
                 .parameters
                 .iter()
                 .map(|(name, _)| arms.remove(name).context(Incompatible))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            args
-        };
-        engine.run(metric, &inputs, 0, None)?
-    } else {
-        engine.run(program, &args, 0, None)?
-    };
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(arms.is_empty(), Incompatible);
+        }
+        program = metric;
+    }
+    let metric = engine.run(&program, &args, 0, None)?;
     let result = if let Some(rule) = criterion {
         ensure!(metric.kind().is_some() && metric.closed(), Incompatible);
         Json::Bool(

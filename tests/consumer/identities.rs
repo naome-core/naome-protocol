@@ -49,7 +49,7 @@ fn typed_and_constructed_documents_share_the_reference_bytes() -> Result<()> {
             if doc.fields.contains_key("n") {
                 assert_eq!(
                     id.to_string(),
-                    "1:0:1df9505b55f279bee5913b5b5ed0080e2f562b5f0c0c55388292365c7f55dc53"
+                    "1:0:f35fef6b638a53f9bad80ef9a008ae72853d5cec6472d5a8a727b9977f95f475"
                 );
             }
         }
@@ -194,7 +194,7 @@ fn public_grant_and_receipt_replay_match_the_reference() -> Result<()> {
     );
     assert_eq!(
         receipt.to_string(),
-        "1:0:246138941e3a7f1822c50af70942c42281c96317e19703bbab5d8106bfdbaa0d"
+        "1:0:7a27feee7a37763b4eede6625694ea8edf42c77a2104f9e575cf726b00c38848"
     );
     assert!(a.replay_local_assessment(receipt)?.matches);
     Ok(())
@@ -210,7 +210,7 @@ fn custody_review_matches_the_reference() -> Result<()> {
     let id = a.custody_save_receipt(&review)?;
     assert_eq!(
         id.to_string(),
-        "1:1:5746904f1d05bc73a11453fe0b03dff38aa478401904baab545a76156a365bc4"
+        "1:1:aa948d9e1dc5d1c5641f4c3a5f365a52715c250a7c9eef2a586e1fce6183bc02"
     );
     Ok(())
 }

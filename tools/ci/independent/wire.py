@@ -344,7 +344,14 @@ class Protocol:
         require(doc.get("profile") in (None, self.profile), "unsupported profile")
         links = [[1, ref(e["target"]), [e["role"], e.get("qualifier", "")]] for e in doc.get("inputs", [])]
         require(len(set(map(cbor, links))) == len(links), "duplicate edge")
-        body = compact([doc["subject"], doc["scope"], doc["fields"]])
+        contents = [doc["subject"], doc["scope"], doc["fields"]]
+        pending = [(contents, 0)]
+        while pending:
+            item, depth = pending.pop()
+            if isinstance(item, (list, dict)):
+                require(depth < self.limits["research_json_depth"], "research JSON depth")
+                pending.extend((child, depth + 1) for child in (item.values() if isinstance(item, dict) else item))
+        body = compact(contents)
         data = cbor([self.kinds[doc["kind"]], ref(self.profile), body, links, ref(grant or self.public), []])
         decode(data, self.limits)
         return data

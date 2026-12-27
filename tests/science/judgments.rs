@@ -81,11 +81,89 @@ fn primary_evidence_is_framed_per_argument_independently_of_query_order() -> Res
             }
         }
         assert!(bytes.is_empty());
+        #[cfg(feature = "cli")]
+        if previous.is_none() {
+            grade_primary(&study.db, head, &query, &receipt, test)?;
+        }
         if let Some(first) = previous {
             assert_eq!(receipt.judgment, first);
         }
         previous = Some(receipt.judgment);
     }
+    Ok(())
+}
+
+// Compare a fresh suite run against the independently inspected assessment above.
+// A matching label alone cannot establish that the submitted judgment is the same.
+#[cfg(feature = "cli")]
+fn grade_primary(db: &Archive, head: Id, q: &Query, checked: &Receipt, rule: Id) -> Result<()> {
+    use naome_protocol::conformance::{Case, Cases, SuiteKey, grade, run};
+    let dir = tempfile::tempdir()?;
+    let file = "primary.nao";
+    db.extract(
+        head,
+        dir.path().join(file),
+        &Default::default(),
+        Default::default(),
+    )?;
+    let cases = Cases::try_from([(
+        "primary".into(),
+        Case {
+            family: "typed".into(),
+            archive: file.into(),
+            head,
+            query: q.clone(),
+        },
+    )])?;
+    let mut reports = run(dir.path(), &cases)?;
+    let argument = |i: usize, result: Standing| {
+        json!({
+            "id": q.arguments[i], "method":"defined-rule", "basis":"computed", "result":result,
+            "source_required":false, "sources":checked.argument_evidence[i].sources,
+            "uncited_required_tests":[], "applicable_notices":[], "reviews":[]
+        })
+    };
+    let check = |i: usize| {
+        json!({
+            "argument":q.arguments[i], "test":"defined-rule", "status":"pass",
+            "inputs":[q.arguments[i],rule], "branches":[checked.branches[i]]
+        })
+    };
+    let mut key = json!({"primary":{
+        "verdict":"judgment", "head":head, "judgment":checked.judgment,
+        "checks":[check(0),check(1)], "tasks":[], "visible_notices":[], "notice_classifications":{},
+        "arguments":[argument(1,Standing::Supported),argument(0,Standing::Refuted)]
+    }});
+    let parse = |value: &Value| serde_json::from_slice::<SuiteKey>(&serde_json::to_vec(value)?);
+    let issued = parse(&key)?;
+    assert_eq!(grade(&cases, &issued, &reports)?.correct, 1);
+    let original = checked.judgment.as_ref().unwrap().derivation();
+    key["primary"]["judgment"]["derivation"] = json!(rule);
+    let wrong = grade(&cases, &parse(&key)?, &reports)?;
+    assert_eq!(wrong.correct, 0);
+    assert!(wrong.differences.is_empty());
+    assert!(wrong.evidence_failures.contains_key("primary"));
+    key["primary"]["judgment"] = json!({"status":"open", "derivation":original});
+    key["primary"]["verdict"] = json!("unknown");
+    let open = parse(&key)?;
+    assert!(
+        grade(&cases, &open, &reports)?
+            .other_disagreements
+            .contains("primary")
+    );
+    reports.get_mut("primary").unwrap().receipt.judgment = Some(Judgment::Open {
+        derivation: original,
+    });
+    assert_eq!(grade(&cases, &issued, &reports)?.incorrect_abstention, 1);
+    assert_eq!(grade(&cases, &open, &reports)?.correct, 1);
+    key["primary"]["verdict"] = json!("invented");
+    assert_eq!(
+        grade(&cases, &parse(&key)?, &reports)
+            .err()
+            .unwrap()
+            .to_string(),
+        "unknown outcome"
+    );
     Ok(())
 }
 
@@ -257,10 +335,24 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
             named("series", "readings", series),
         ],
     )?;
+    let extra = study.put(
+        Kind::Derivation,
+        json!({"all_arguments":true,"description":"Repeat the calculation."}),
+        vec![
+            link("method", judgment),
+            named("series", "readings", series),
+        ],
+    )?;
     let trusted = PublicKey::from(key.verifying_key());
-    let register = |programs: Vec<Id>| -> Result<Id> {
+    let register = |programs: Vec<Id>, combined: bool| -> Result<Id> {
         let mut policy = Permissions {
             judgment: Some(aggregate),
+            synthesis: combined.then_some(aggregate),
+            interpretations: if combined {
+                vec![("replicate".into(), extra)]
+            } else {
+                vec![]
+            },
             wasm: programs.into_iter().map(|id| (id, GRANT)).collect(),
             ..Default::default()
         }
@@ -271,15 +363,10 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
         );
         study.db.document(&policy, access)
     };
-    let grant = register(vec![rule, judgment])?;
-    let denied = register(vec![rule])?;
+    let grant = register(vec![rule, judgment], false)?;
+    let denied = register(vec![rule], false)?;
     let ordinary = study.permit(&[rule, judgment])?;
-    let mixed = Permissions {
-        judgment: Some(aggregate),
-        synthesis: Some(aggregate),
-        ..Default::default()
-    };
-    assert!(mixed.document("reader", &study.definitions).is_err());
+    let mixed = register(vec![rule, judgment], true)?;
     let query = |target, arguments: &[Id], policy| budgeted_query(target, policy, arguments, 5_000);
     let base = study.db.snapshot("interpretations", [cutoff].into())?;
     let head = base.id()?;
@@ -330,6 +417,18 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
             "01000000650100000061"
         }
     );
+    let (both, combined) = study
+        .db
+        .assess_and_deposit(head, &query(target, &[a, b], mixed)?)?;
+    assert_eq!(combined.judgment, receipt.judgment);
+    assert_eq!(
+        combined.synthesis.as_ref(),
+        combined.judgment.as_ref().unwrap().issued()
+    );
+    assert_eq!(combined.result, None);
+    assert!(combined.claim_standing(None).is_err());
+    assert!(combined.open_tasks.is_empty());
+    assert!(study.db.replay_local_assessment(both)?.matches);
     let (_, one) = study
         .db
         .assess_and_deposit(head, &query(target, &[b], grant)?)?;
@@ -366,6 +465,47 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     )?;
     let issued = study.db.snapshot("issued", [head].into())?;
     study.db.verify_origin(&issued, id, "synthetic")?;
+    let mixed_request = support::review_request(
+        cutoff,
+        issued.id()?,
+        mixed,
+        vec![support::review_case(feature, both, "first")],
+    );
+    let original = study.db.review_evidence(&mixed_request)?;
+    assert!(original.rows[0].rejection.is_none(), "{:?}", original.rows);
+    let secondary = study.put(
+        Kind::Notice,
+        json!({"action":"withdraw","reason":"Recheck the extra interpretation."}),
+        vec![link("target", extra)],
+    )?;
+    sign(secondary, "notice")?;
+    let changed = study
+        .db
+        .snapshot_id("new interpretation evidence", [issued.id()?].into())?;
+    let revision = study.db.reassess(changed, both, &[], None)?;
+    assert_eq!(revision.receipt.judgment, combined.judgment);
+    assert_eq!(revision.receipt.synthesis, combined.synthesis);
+    assert!(
+        revision.receipt.interpretations["replicate"]
+            .issued()
+            .is_none()
+    );
+    assert!(study.db.replay_local_assessment(both)?.matches);
+    assert!(study.db.replay_local_assessment(revision.id)?.matches);
+    let latest = study.db.review_evidence(&ReviewRequest {
+        horizon: changed,
+        ..mixed_request.clone()
+    })?;
+    assert_eq!(
+        latest.rows[0].rejection.as_ref().unwrap().code,
+        RejectionCode::ReassessmentRequired
+    );
+    let historical = study.db.review_evidence(&ReviewRequest {
+        horizon: changed,
+        standing: ReviewStanding::Historical,
+        ..mixed_request
+    })?;
+    assert!(historical.rows[0].rejection.is_none());
     let mut altered = study.db.read(&issued, id, "read")?;
     altered.fields.get_mut("original_transcript").unwrap()["judgment"] = json!(null);
     let forged_id = study.db.document(&altered, access)?;
@@ -385,7 +525,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     assert_eq!(challenged.applicable_notices, [notice].into());
     assert_eq!(challenged, current);
     assert!(study.db.replay_local_assessment(reviewed)?.matches);
-    let row = |receipt| support::review_case(feature, receipt, "train");
+    let row = |receipt| support::review_case(feature, receipt, "first");
     let request = ReviewRequest {
         standing: ReviewStanding::Historical,
         ..support::review_request(cutoff, after.id()?, grant, vec![row(id), row(forged_id)])

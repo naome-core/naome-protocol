@@ -64,6 +64,8 @@ impl Engine<'_> {
                 ensure!(label(key), Invalid);
                 let value = self.reported(schema, value, 0)?;
                 value.count_nodes(self.grants.limits.depth, remaining)?;
+                // Include the enclosing list when an assessment forwards this report.
+                value.check_json_depth(8)?;
                 Ok((key.clone(), value))
             })
             .collect()
@@ -89,14 +91,10 @@ impl Engine<'_> {
                 .filter(|e| e.role != "source-input")
                 .all(|e| e.qualifier.is_empty())
                 && argument.inputs.iter().all(|e| e.qualifier.is_empty()
-                    && matches!(e.role.as_str(), "outcome" | "claim" | super::RULE_ROLE))
-                && argument
-                    .fields
-                    .iter()
-                    .all(|(k, v)| matches!(k.as_str(), "method" | "origin")
-                        && v.as_str().is_some_and(label)),
+                    && matches!(e.role.as_str(), "outcome" | "claim" | super::RULE_ROLE)),
             Invalid
         );
+        self.argument_fields(argument)?;
         let mut remaining = MAX_RESULT_NODES;
         let expected = claim
             .fields
@@ -164,10 +162,10 @@ impl Engine<'_> {
                     Prerequisite
                 );
             }
-            self.sources.insert((id, record));
+            self.trace.sources.insert((id, record));
             for &source in sources.values().flatten() {
                 self.spend(1)?;
-                self.sources.insert((record, source));
+                self.trace.sources.insert((record, source));
             }
             reports.push(ReceiptBranch::Report {
                 report: Report {

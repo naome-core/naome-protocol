@@ -12,9 +12,10 @@ use crate::{
         rebuild_receipt,
     },
     profile::{Document, Kind, RESEARCH_POLICY},
-    store::{Archive, Snapshot},
+    store::{AccessUse, Archive, InventoryReader, Snapshot},
     wire::Id,
 };
+use RejectionCode::*;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,13 +45,9 @@ pub struct ReviewRequest {
     pub policy: Id,
     #[serde(default)]
     pub standing: ReviewStanding,
-    #[serde(default)]
-    pub project: Option<String>,
     pub cases: Vec<Case>,
     #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub independent_roles: BTreeSet<String>,
-    #[serde(default)]
-    pub purpose: Purpose,
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,14 +55,6 @@ pub enum ReviewStanding {
     #[default]
     Current,
     Historical,
-}
-
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Purpose {
-    #[default]
-    Read,
-    Train,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,18 +88,20 @@ pub struct Rejection {
     pub detail: String,
 }
 
-impl Rejection {
-    fn new(code: RejectionCode, detail: impl std::fmt::Display) -> Self {
-        Self {
-            code,
+impl RejectionCode {
+    fn reason(self, detail: impl std::fmt::Display) -> Rejection {
+        Rejection {
+            code: self,
             detail: detail.to_string(),
         }
     }
+}
 
+impl Rejection {
     fn from_error(error: anyhow::Error) -> Self {
         error
             .downcast()
-            .unwrap_or_else(|error| Self::new(RejectionCode::InvalidEvidence, error))
+            .unwrap_or_else(|error| InvalidEvidence.reason(error))
     }
 }
 
@@ -147,194 +138,213 @@ fn policy_keys(policy: &Document) -> Result<crate::profile::RoleKeys> {
 }
 
 impl ReviewTrust {
-    fn load(store: &Archive, head: &Snapshot, policy: Id, retain_for_replay: bool) -> Result<Self> {
-        let policy = store.read(head, policy, "read")?;
-        Ok(Self {
-            keys: policy_keys(&policy)?,
-            correction_keys: correction_keys(&policy)?,
-            policy,
-            inventory: ReadInventory::load(store, head, retain_for_replay)?,
-        })
-    }
-
-    fn signatures(&self, target: Id, scope: &str, role: &str) -> BTreeSet<Id> {
-        self.signatures_in(&self.inventory, target, scope, role)
-    }
-
-    fn signatures_in(
-        &self,
-        inventory: &ReadInventory,
+    fn signatures<'a>(
+        &'a self,
+        inventory: &'a ReadInventory,
         target: Id,
-        scope: &str,
-        role: &str,
-    ) -> BTreeSet<Id> {
-        let Some(keys) = self.keys.get(role) else {
-            return BTreeSet::new();
-        };
-        inventory
-            .verified_signatures(target, scope, role, keys)
-            .collect()
+        scope: &'a str,
+        role: &'a str,
+    ) -> impl Iterator<Item = Id> + 'a {
+        self.keys
+            .get(role)
+            .into_iter()
+            .flat_map(move |keys| inventory.verified_signatures(target, scope, role, keys))
     }
 }
 
-fn evidence_inputs(
-    store: &Archive,
-    head: &Snapshot,
-    roots: &[Id],
-    access: &crate::profile::ReviewAccess<'_>,
-    independent_roles: &BTreeSet<String>,
-    axes: &mut BTreeSet<(String, Id)>,
-) -> Result<BTreeSet<Id>> {
-    let mut inputs = BTreeSet::new();
-    let mut pending = roots.to_vec();
-    while let Some(id) = pending.pop() {
-        if inputs.insert(id) && id.is_record() {
-            let bytes = store.resolve_for_review(head, id, access)?;
-            let record = crate::wire::Record::decode(&bytes)?;
-            let doc = Document::decode(&record)?;
-            pending.extend([record.profile, record.access]);
-            for edge in doc.active_links() {
-                if independent_roles.contains(&edge.role) {
-                    axes.insert((edge.role.clone(), edge.target));
+// All reads at one review cut share its membership proofs. A review always
+// requires its own read grant. A point disclosure is insufficient.
+struct ReviewView<'a> {
+    snapshot: &'a Snapshot,
+    reader: InventoryReader<'a>,
+}
+
+impl<'a> ReviewView<'a> {
+    fn new(store: &'a Archive, snapshot: &'a Snapshot) -> Self {
+        Self {
+            snapshot,
+            reader: InventoryReader::materialized(store, snapshot),
+        }
+    }
+
+    fn resolve(&self, id: Id) -> Result<Vec<u8>> {
+        Ok(self.reader.resolve_with(id, AccessUse::ReviewRead)?.0)
+    }
+
+    fn read(&self, id: Id) -> Result<Document> {
+        self.reader.archive.read_with(id, |key| self.resolve(key))
+    }
+
+    fn chunk(&self, id: Id, remaining: u64) -> Result<Vec<u8>> {
+        Ok(self
+            .reader
+            .resolve_chunk(id, remaining, AccessUse::ReviewRead)?
+            .0)
+    }
+
+    fn feature_notice_blocks(
+        &self,
+        roots: &[Id],
+        members: &BTreeSet<Id>,
+        notices: &BTreeMap<Id, Vec<Notice<'_>>>,
+    ) -> Result<bool> {
+        let records = members
+            .iter()
+            .copied()
+            .filter(|id| id.is_record())
+            .map(|id| {
+                let bytes = self.resolve(id)?;
+                let record = crate::wire::Record::decode(&bytes)?;
+                let doc = Document::decode(&record).ok();
+                let inputs = match &doc {
+                    Some(doc) => [record.profile, record.access]
+                        .into_iter()
+                        .chain(doc.active_links().map(|edge| edge.target))
+                        .collect::<Vec<_>>(),
+                    None => record.inputs().collect(),
+                };
+                Ok((id, (doc, inputs)))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let document = |id| records.get(&id).and_then(|(doc, _)| doc.as_ref());
+        let mut reports = BTreeMap::new();
+        let mut pending: Vec<_> = roots.iter().map(|&id| (id, None)).collect();
+        let mut visited = BTreeSet::new();
+        while let Some((id, enclosing)) = pending.pop() {
+            // A collection cannot impose its own scope or measurement on a member.
+            // A scientific use can supply coordinates for its same-scope premises.
+            let context = match document(id) {
+                Some(doc)
+                    if doc.kind != Kind::Argument
+                        && enclosing.and_then(document).is_some_and(|parent| {
+                            parent.scope == doc.scope
+                                && (parent.kind == Kind::Argument
+                                    || (matches!(parent.kind, Kind::Occurrence | Kind::Projection)
+                                        && !matches!(
+                                            doc.kind,
+                                            Kind::Occurrence | Kind::Projection
+                                        )))
+                        }) =>
+                {
+                    enclosing
                 }
-                pending.push(edge.target);
-            }
-        }
-    }
-    Ok(inputs)
-}
-
-fn feature_notice_blocks(
-    store: &Archive,
-    cutoff: &Snapshot,
-    access: &crate::profile::ReviewAccess<'_>,
-    roots: &[Id],
-    members: &BTreeSet<Id>,
-    notices: &BTreeMap<Id, Vec<Notice<'_>>>,
-) -> Result<bool> {
-    let records = members
-        .iter()
-        .copied()
-        .filter(|id| id.is_record())
-        .map(|id| {
-            let bytes = store.resolve_for_review(cutoff, id, access)?;
-            let record = crate::wire::Record::decode(&bytes)?;
-            let doc = Document::decode(&record).ok();
-            let inputs = match &doc {
-                Some(doc) => [record.profile, record.access]
-                    .into_iter()
-                    .chain(doc.active_links().map(|edge| edge.target))
-                    .collect::<Vec<_>>(),
-                None => record.inputs().collect(),
+                Some(_) => Some(id),
+                None if id.is_record() => None,
+                None => enclosing,
             };
-            Ok((id, (doc, inputs)))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let document = |id| records.get(&id).and_then(|(doc, _)| doc.as_ref());
-    let mut reports = BTreeMap::new();
-    let mut pending: Vec<_> = roots.iter().map(|&id| (id, None)).collect();
-    let mut visited = BTreeSet::new();
-    while let Some((id, enclosing)) = pending.pop() {
-        // A collection cannot impose its own scope or measurement on a member.
-        // A scientific use can supply coordinates for its same-scope premises.
-        let context = match document(id) {
-            Some(doc)
-                if doc.kind != Kind::Argument
-                    && enclosing.and_then(document).is_some_and(|parent| {
-                        parent.scope == doc.scope
-                            && (parent.kind == Kind::Argument
-                                || (matches!(parent.kind, Kind::Occurrence | Kind::Projection)
-                                    && !matches!(doc.kind, Kind::Occurrence | Kind::Projection)))
-                    }) =>
-            {
-                enclosing
+            if !visited.insert((id, context)) {
+                continue;
             }
-            Some(_) => Some(id),
-            None if id.is_record() => None,
-            None => enclosing,
-        };
-        if !visited.insert((id, context)) {
-            continue;
-        }
-        if let Some(notices) = notices.get(&id) {
-            let owner = context.and_then(document);
-            let (common, report) = match owner {
-                Some(doc) if doc.kind == Kind::Argument => (
-                    MeasurementUse::for_argument(doc, document).unwrap_or_default(),
-                    reports
-                        .entry(context)
-                        .or_insert_with(|| MeasurementUse::reports(doc, document))
-                        .as_ref()
-                        .and_then(|resolve| resolve(id)),
-                ),
-                _ => (
-                    owner.map(MeasurementUse::from_reading).unwrap_or_default(),
-                    None,
-                ),
-            };
-            if common.uses(report).any(|measurement| {
-                notices.iter().any(|notice| {
-                    let scope = owner.map_or(notice.0.scope.as_str(), |doc| doc.scope.as_str());
-                    notice.blocks_use(scope, measurement)
-                })
-            }) {
-                return Ok(true);
+            if let Some(notices) = notices.get(&id) {
+                let owner = context.and_then(document);
+                let (common, report) = match owner {
+                    Some(doc) if doc.kind == Kind::Argument => (
+                        MeasurementUse::for_argument(doc, document).unwrap_or_default(),
+                        reports
+                            .entry(context)
+                            .or_insert_with(|| MeasurementUse::reports(doc, document))
+                            .as_ref()
+                            .and_then(|resolve| resolve(id)),
+                    ),
+                    _ => (
+                        owner.map(MeasurementUse::from_reading).unwrap_or_default(),
+                        None,
+                    ),
+                };
+                if common.uses(report).any(|measurement| {
+                    notices.iter().any(|notice| {
+                        let scope = owner.map_or(notice.0.scope.as_str(), |doc| doc.scope.as_str());
+                        notice.blocks_use(scope, measurement)
+                    })
+                }) {
+                    return Ok(true);
+                }
+            }
+            if let Some((_, inputs)) = records.get(&id) {
+                pending.extend(inputs.iter().map(|&input| (input, context)));
             }
         }
-        if let Some((_, inputs)) = records.get(&id) {
-            pending.extend(inputs.iter().map(|&input| (input, context)));
-        }
+        Ok(false)
     }
-    Ok(false)
 }
-
-mod replay_cache;
 
 struct Reviewer<'a> {
-    store: &'a Archive,
-    before: &'a Snapshot,
-    after: &'a Snapshot,
+    before: ReviewView<'a>,
+    after: ReviewView<'a>,
     request: &'a ReviewRequest,
     trust: ReviewTrust,
+    checked_at: u64,
     // A bounded working set for the most recently replayed historical inventory.
     historical: Option<(Id, Snapshot, ReadInventory)>,
-    previous_horizons: replay_cache::Cache,
-    access: &'a crate::profile::ReviewAccess<'a>,
     cutoff_payloads: prospective::CutoffPayloads,
 }
 
 impl Reviewer<'_> {
+    fn origins(
+        &self,
+        case: &Case,
+        receipt: &Document,
+        bytes: usize,
+        steps: usize,
+    ) -> Result<BTreeSet<Id>> {
+        let bound = &case.origin_attestations;
+        if bound.is_empty() {
+            return origin::attestations(
+                self.after.reader.archive,
+                self.after.snapshot,
+                receipt,
+                &case.origin,
+                &mut crate::store::ReadBudget::new(bytes),
+                steps,
+            );
+        }
+        let arguments =
+            origin::declared_arguments(|id| self.after.reader.read(id), receipt, &case.origin)?;
+        let mut origins = BTreeSet::new();
+        for argument in arguments {
+            let signature = self
+                .trust
+                .signatures(
+                    &self.trust.inventory,
+                    argument,
+                    &receipt.scope,
+                    "data-origin",
+                )
+                .find(|id| bound.contains(id))
+                .context("missing bound, admitted data-origin attestation")?;
+            origins.insert(signature);
+        }
+        ensure!(
+            bound.len() == origins.len(),
+            "ambiguous origin attestations"
+        );
+        Ok(origins)
+    }
+
     fn validate(&mut self, ex: &Case) -> Result<ValidatedCase> {
-        let Self {
-            store,
-            before,
-            after,
-            request,
-            access,
-            ..
-        } = *self;
+        let request = self.request;
+        let store = self.after.reader.archive;
+        let after = self.after.snapshot;
 
         let receipt_id = ex.receipt;
         let condition = ex.condition;
         ensure!(
             !ex.features.is_empty() && !ex.partition.trim().is_empty(),
-            Rejection::new(RejectionCode::InvalidCase, "empty inputs or partition")
+            InvalidCase.reason("empty inputs or partition")
         );
-        let receipt = store
-            .read_for_review(after, receipt_id, access)
-            .map_err(|e| Rejection::new(RejectionCode::InputUnavailable, e))?;
+        let receipt = self
+            .after
+            .read(receipt_id)
+            .map_err(|e| InputUnavailable.reason(e))?;
         ensure!(
             receipt.kind == Kind::Assessment,
-            Rejection::new(RejectionCode::InvalidCase, "expected assessment")
+            InvalidCase.reason("expected assessment")
         );
         let claim = receipt.one("claim")?;
         let original = crate::evaluation::native_assessment_query(&receipt)?;
         ensure!(
             original.policy == request.policy,
-            Rejection::new(
-                RejectionCode::PolicyMismatch,
-                "receipt policy differs from admitted review policy"
-            )
+            PolicyMismatch.reason("receipt policy differs from admitted review policy")
         );
         let receipt_head = receipt.one("snapshot")?;
         if self
@@ -342,23 +352,14 @@ impl Reviewer<'_> {
             .as_ref()
             .is_none_or(|(head, _, _)| *head != receipt_head)
         {
-            let saved = self.previous_horizons.take(receipt_head)?;
-            if let Some((id, snapshot, inventory)) = self.historical.take() {
-                self.previous_horizons.remember(id, &snapshot, &inventory)?;
-            }
-            let (snapshot, inventory) = match saved {
-                Some(pair) => pair,
-                None => (
-                    store.receipt_horizon(after, receipt_head)?,
-                    ReadInventory::for_replay(),
-                ),
-            };
-            self.historical = Some((receipt_head, snapshot, inventory));
+            self.historical = Some((
+                receipt_head,
+                store.receipt_horizon(after, receipt_head)?,
+                ReadInventory::for_replay(),
+            ));
         }
-        let (historical_head, historical, inventory) = self
-            .historical
-            .as_mut()
-            .context("missing receipt inventory")?;
+        let (historical_head, historical, inventory) =
+            self.historical.as_mut().expect("selected horizon");
         let rebuilt = rebuild_receipt(
             store,
             historical,
@@ -369,84 +370,68 @@ impl Reviewer<'_> {
         )?;
         ensure!(
             rebuilt.identity == receipt_id,
-            Rejection::new(
-                RejectionCode::ReplayMismatch,
-                "receipt fields or dependencies do not replay"
-            )
+            ReplayMismatch.reason("receipt fields or dependencies do not replay")
         );
         let mut original = rebuilt.query;
         let replay = rebuilt.receipt;
 
-        if condition.is_some() {
-            ensure!(
-                replay.judgment.is_none(),
-                Rejection::new(
-                    RejectionCode::InvalidCase,
-                    "a primary judgment covers the complete submitted evidence"
-                )
-            );
-            replay.claim_standing(condition)?;
-        }
-        let origins = if ex.origin_attestations.is_empty() {
-            origin::attestations(
-                store,
-                after,
-                &receipt,
-                &ex.origin,
-                &mut crate::store::ReadBudget::new(rebuilt.bytes_left),
-                original.budget,
-            )
-            .map_err(|e| Rejection::new(RejectionCode::OriginUnverified, e))?
-        } else {
-            let bound_signatures = &ex.origin_attestations;
-            let arguments = origin::declared_arguments(
-                |id| store.read(after, id, "read"),
-                &receipt,
-                &ex.origin,
-            )
-            .map_err(|e| Rejection::new(RejectionCode::OriginUnverified, e))?;
-            let origins = arguments
-                .into_iter()
-                .map(|argument| {
-                    self.trust
-                        .signatures(argument, &receipt.scope, "data-origin")
-                        .intersection(bound_signatures)
-                        .next()
-                        .copied()
-                        .ok_or_else(|| {
-                            Rejection::new(
-                                RejectionCode::OriginUnverified,
-                                "missing bound, admitted data-origin attestation",
-                            )
-                            .into()
-                        })
-                })
-                .collect::<Result<BTreeSet<_>>>()?;
-            ensure!(
-                bound_signatures.len() == origins.len(),
-                Rejection::new(
-                    RejectionCode::OriginUnverified,
-                    "ambiguous origin attestations"
-                )
-            );
-
-            origins
-        };
+        ensure!(
+            condition.is_none() || replay.judgment.is_none(),
+            InvalidCase.reason("a primary judgment covers the complete submitted evidence")
+        );
+        let selected = (condition.is_some()
+            || request.standing == ReviewStanding::Current && replay.judgment.is_none())
+        .then(|| replay.claim_standing(condition))
+        .transpose()?;
+        let origins = self
+            .origins(ex, &receipt, rebuilt.bytes_left, original.budget)
+            .map_err(|error| OriginUnverified.reason(error))?;
         let roots: Vec<_> = std::iter::once(receipt_id)
             .chain(origins.iter().copied())
             .collect();
         let witnesses = prospective::witnesses(self, &receipt, &original.arguments)?;
         let mut axes = BTreeSet::from([("claim".to_owned(), claim)]);
-        let features = store.explain_for_review(before, &ex.features, access);
+        let roles = &request.independent_roles;
+        let check_notices =
+            request.standing == ReviewStanding::Current && !self.trust.inventory.notices.is_empty();
+        // Reuse the records checked for access below. Keep only the active
+        // edges, and require a readable profile only on a reached active path.
+        let mut active = BTreeMap::new();
+        let mut include = |id, record: &crate::wire::Record, doc: Result<Document>| {
+            let links = doc.map(|doc| {
+                [(record.profile, None), (record.access, None)]
+                    .into_iter()
+                    .chain(
+                        doc.active_links()
+                            .map(|edge| (edge.target, roles.get(&edge.role))),
+                    )
+                    .collect::<Vec<_>>()
+            });
+            active.insert(id, links);
+        };
+        let features = store
+            .dependency_walk(
+                &ex.features,
+                self.before.snapshot.objects.len(),
+                crate::store::EVIDENCE_DEPTH,
+                |id, record| {
+                    if !roles.is_empty() {
+                        include(id, record, Document::decode(record));
+                    }
+                    false
+                },
+                |id| self.before.resolve(id),
+            )
+            .closure;
         // The replay just reverified these exact reads. The review still needs
-        // fresh permission for every block, including for training.
+        // fresh read permission for every block.
         let mut reads = BTreeSet::new();
         for branch in &replay.branches {
             if let crate::evaluation::ReceiptBranch::Calculation { calculation } = branch {
                 reads.extend(calculation.source_reads.keys().copied());
             }
         }
-        let horizon = crate::store::InventoryReader::materialized(store, after);
+        let horizon = &self.after.reader;
         let closure = crate::science::walk_sources(
             &roots,
             after.objects.len(),
@@ -454,30 +439,45 @@ impl Reviewer<'_> {
             |id, mode| {
                 if mode == crate::science::Read::ChunkAccess {
                     let acl = horizon.read_access(id, false)?;
-                    store.check_access(acl, |policy| access.allows(policy))?;
+                    store.check_access(acl, |policy| AccessUse::ReviewRead.permits(policy))?;
                     Ok(vec![])
                 } else {
-                    store.resolve_for_review(after, id, access)
+                    self.after.resolve(id)
                 }
             },
-            |_, _, _| Ok(()),
+            |id, record, doc| {
+                if check_notices || !roles.is_empty() {
+                    include(id, record, doc);
+                }
+                Ok(())
+            },
         )?
         .closure;
         ensure!(
             features.frontier.is_empty() && closure.frontier.is_empty(),
-            Rejection::new(
-                RejectionCode::InputUnavailable,
-                "unavailable, late, or prohibited review input"
-            )
+            InputUnavailable.reason("unavailable, late, or prohibited review input")
         );
-        let roles = &request.independent_roles;
+        let mut evidence_inputs = |roots: &[Id]| {
+            crate::store::reachable(roots.iter().copied(), |id, pending| {
+                if id.is_record() {
+                    for &(target, role) in active[&id]
+                        .as_ref()
+                        .map_err(|error| InvalidEvidence.reason(error))?
+                    {
+                        if let Some(role) = role {
+                            axes.insert((role.clone(), target));
+                        }
+                        pending.push(target);
+                    }
+                }
+                Ok(())
+            })
+        };
         if !roles.is_empty() {
-            evidence_inputs(store, before, &ex.features, access, roles, &mut axes)?;
+            evidence_inputs(&ex.features)?;
         }
-        let check_notices =
-            request.standing == ReviewStanding::Current && !self.trust.inventory.notices.is_empty();
         let dependencies = if check_notices || !roles.is_empty() {
-            evidence_inputs(store, after, &roots, access, roles, &mut axes)?
+            evidence_inputs(&roots)?
         } else {
             BTreeSet::new()
         };
@@ -485,13 +485,12 @@ impl Reviewer<'_> {
             let trust = &mut self.trust;
             ensure!(
                 trust.inventory.notice_search_complete(),
-                Rejection::new(
-                    RejectionCode::InputUnavailable,
+                InputUnavailable.reason(
                     "requested notice horizon has unreadable notices or records of unknown kind"
                 )
             );
             if original.current_at.is_some() {
-                original.current_at = Some(access.checked_at);
+                original.current_at = Some(self.checked_at);
             }
             let Assessment {
                 receipt: current,
@@ -502,30 +501,17 @@ impl Reviewer<'_> {
                 current.horizon_complete
                     && current.frontier.is_empty()
                     && current.judgment == replay.judgment
-                    && (current.judgment.is_some()
-                        || current.claim_standing(condition)?
-                            == replay.claim_standing(condition)?)
+                    && (selected.is_none() || Some(current.claim_standing(condition)?) == selected)
                     && current.result.is_some() == replay.result.is_some()
                     && current.synthesis == replay.synthesis
-                    && current.outcomes(condition)? == replay.outcomes(condition)?
-                    && current
-                        .branches
-                        .iter()
-                        .filter(|b| condition.is_none() || b.condition() == condition)
-                        .map(|b| b.score())
-                        .eq(replay
-                            .branches
-                            .iter()
-                            .filter(|b| condition.is_none() || b.condition() == condition)
-                            .map(|b| b.score()))
+                    && current.interpretations == replay.interpretations
+                    && current.same_observations(&replay, condition)?
                     && current.applicable_notices == replay.applicable_notices,
-                Rejection::new(
-                    RejectionCode::ReassessmentRequired,
-                    "evidence requires reassessment at the requested notice horizon"
-                )
+                ReassessmentRequired
+                    .reason("evidence requires reassessment at the requested notice horizon")
             );
             let evidence = EvidenceView {
-                horizon: &crate::store::InventoryReader::materialized(store, after),
+                horizon,
                 inventory: &trust.inventory,
             };
             let corrections = admitted_corrections(
@@ -555,14 +541,14 @@ impl Reviewer<'_> {
                                 edge.target
                             ))
                         )? == CorrectionImpact::Outside,
-                    Rejection::new(
-                        RejectionCode::ReassessmentRequired,
+                    ReassessmentRequired.reason(
                         "an admitted input correction requires reassessment of a review dependency"
                     )
                 );
             }
             let mut feature_notices = BTreeMap::<Id, Vec<Notice<'_>>>::new();
-            for &id in &trust.inventory.notices {
+            let targets = features.visited.union(&dependencies);
+            for (id, hits) in trust.inventory.matching_notices(targets) {
                 let notice = &trust.inventory.documents[&id];
                 if DependencyCorrection::is_correction(notice) {
                     continue;
@@ -570,9 +556,6 @@ impl Reviewer<'_> {
                 // A warrant's exclusion applies to the evidence's use. An
                 // independent feature cannot reuse that exclusion.
                 let correction = Notice(notice);
-                let scoped = !correction.in_scope(&receipt.scope);
-                let feature_targets: Vec<_> =
-                    correction.matching_targets(&features.visited).collect();
                 // A provenance signature vouches for the origin of its own argument.
                 let origin_excluded = |target: Id| {
                     if correction.action() != Some("withdraw") || !origins.contains(&target) {
@@ -588,50 +571,42 @@ impl Reviewer<'_> {
                         .unwrap_or_default();
                     correction.excludes_current_withdrawal(&receipt.scope, measurement)
                 };
-                let affects_evidence = !scoped
-                    && !current.applicable_notices.contains(&id)
-                    && correction.matching_targets(&dependencies).any(|target| {
-                        !withdrawals.excludes_target(id, target) && !origin_excluded(target)
-                    });
-                if (feature_targets.is_empty() && !affects_evidence)
-                    || trust.signatures(id, &notice.scope, "notice").is_empty()
+                if trust
+                    .signatures(&trust.inventory, id, &notice.scope, "notice")
+                    .next()
+                    .is_none()
                 {
                     continue;
                 }
+                let affects_evidence = correction.in_scope(&receipt.scope)
+                    && !current.applicable_notices.contains(&id)
+                    && hits.iter().any(|&target| {
+                        dependencies.contains(&target)
+                            && !withdrawals.excludes_target(id, target)
+                            && !origin_excluded(target)
+                    });
                 ensure!(
                     !affects_evidence,
-                    Rejection::new(
-                        RejectionCode::ReassessmentRequired,
-                        "an admitted notice affects a review dependency"
-                    )
+                    ReassessmentRequired.reason("an admitted notice affects a review dependency")
                 );
-                for target in feature_targets {
+                for target in hits.into_iter().filter(|id| features.visited.contains(id)) {
                     feature_notices.entry(target).or_default().push(correction);
                 }
             }
             ensure!(
                 feature_notices.is_empty()
-                    || !feature_notice_blocks(
-                        store,
-                        before,
-                        access,
+                    || !self.before.feature_notice_blocks(
                         &ex.features,
                         &features.visited,
                         &feature_notices
                     )?,
-                Rejection::new(
-                    RejectionCode::ReassessmentRequired,
-                    "an admitted notice affects a review dependency"
-                )
+                ReassessmentRequired.reason("an admitted notice affects a review dependency")
             );
         }
         for axis in &request.independent_roles {
             ensure!(
                 axes.iter().any(|(role, _)| role == axis),
-                Rejection::new(
-                    RejectionCode::MissingIndependenceAxis,
-                    format!("unknown independence axis {axis}")
-                )
+                MissingIndependenceAxis.reason(format!("unknown independence axis {axis}"))
             );
         }
         Ok(ValidatedCase {
@@ -668,46 +643,66 @@ impl Archive {
                 before.objects.is_subset(&after.objects),
                 "feature cutoff outside outcome history"
             );
-            let trust = ReviewTrust::load(
-                self,
-                &after,
-                request.policy,
-                request.standing == ReviewStanding::Current,
-            )?;
-            let access =
-                crate::profile::ReviewAccess::new(request.purpose, request.project.as_deref())?;
+            // Group work by the reported horizon during the existing inventory scan.
+            // This is a scheduling hint only. Each row still reads its own receipt
+            // under the requested permissions and verifies the actual snapshot.
+            let mut heads: BTreeMap<_, _> = request
+                .cases
+                .iter()
+                .map(|c| (c.receipt, c.receipt))
+                .collect();
+            let policy = self.read(&after, request.policy, "read")?;
+            let trust = ReviewTrust {
+                keys: policy_keys(&policy)?,
+                correction_keys: correction_keys(&policy)?,
+                policy,
+                inventory: ReadInventory::load(
+                    self,
+                    &after,
+                    request.standing == ReviewStanding::Current,
+                    |id, doc| {
+                        if let Some(head) = heads.get_mut(&id)
+                            && let Ok(snapshot) = doc.one("snapshot")
+                        {
+                            *head = snapshot;
+                        }
+                    },
+                )?,
+            };
+            let checked_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let before = ReviewView::new(self, &before);
             let mut review = Reviewer {
-                store: self,
-                before: &before,
-                after: &after,
-                request,
-                trust,
-                historical: None,
-                previous_horizons: Default::default(),
-                access: &access,
                 cutoff_payloads: if request.forecast_plan.is_some() && !request.cases.is_empty() {
-                    prospective::CutoffPayloads::load(self, &before, &access)
+                    prospective::CutoffPayloads::load(&before)
                 } else {
                     Default::default()
                 },
+                before,
+                after: ReviewView::new(self, &after),
+                checked_at,
+                request,
+                trust,
+                historical: None,
             };
             // Only eligible rows establish partition assignments. Decide conflicts across
             // the whole request before admitting any member of a shared group.
             let mut partitions = BTreeMap::new();
-            let mut conflicts = BTreeSet::new();
             let mut validated = BTreeMap::new();
-            for ex in &request.cases {
+            let mut cases: Vec<_> = request.cases.iter().collect();
+            cases.sort_by_key(|ex| heads[&ex.receipt]);
+            for ex in cases {
                 let std::collections::btree_map::Entry::Vacant(slot) = validated.entry(ex) else {
                     continue;
                 };
                 let row = review.validate(ex).map_err(Rejection::from_error);
                 if let Ok(case) = &row {
                     for group in &case.groups {
-                        let assigned = partitions
-                            .entry(group.clone())
-                            .or_insert(ex.partition.as_str());
-                        if *assigned != ex.partition {
-                            conflicts.insert(group.clone());
+                        let partition = Some(ex.partition.as_str());
+                        let assigned = partitions.entry(group.clone()).or_insert(partition);
+                        if *assigned != partition {
+                            *assigned = None;
                         }
                     }
                 }
@@ -718,13 +713,12 @@ impl Archive {
             for ex in &request.cases {
                 let rejection = match &validated[ex] {
                     Err(error) => Some(error.clone()),
-                    Ok(case) if !case.groups.is_disjoint(&conflicts) => Some(Rejection::new(
-                        RejectionCode::PartitionConflict,
-                        "shared ancestor crosses declared partitions",
-                    )),
-                    Ok(_) if !exact_rows.insert((ex.receipt, ex.condition, &ex.features)) => Some(
-                        Rejection::new(RejectionCode::DuplicateCase, "duplicate review case"),
+                    Ok(case) if case.groups.iter().any(|g| partitions[g].is_none()) => Some(
+                        PartitionConflict.reason("shared ancestor crosses declared partitions"),
                     ),
+                    Ok(_) if !exact_rows.insert((ex.receipt, ex.condition, &ex.features)) => {
+                        Some(DuplicateCase.reason("duplicate review case"))
+                    }
 
                     Ok(_) => None,
                 };
@@ -740,7 +734,7 @@ impl Archive {
             }
             Ok(Review {
                 horizon: request.horizon,
-                checked_at: access.checked_at,
+                checked_at,
                 rows,
             })
         })

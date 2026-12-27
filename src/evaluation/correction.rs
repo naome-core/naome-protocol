@@ -5,12 +5,6 @@ impl Document {
         matches!(self.argument_method(), Some(Method::DefinedRule))
             && self.roles("calibration").next().is_some()
     }
-
-    pub(crate) fn recorded_only(&self) -> bool {
-        self.argument_method() == Some(Method::DefinedRule)
-            && !self.calibrated()
-            && self.one("reading").is_ok()
-    }
 }
 use crate::{
     profile::{Document, Kind},
@@ -18,6 +12,107 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// A selection is local to an argument and the matching pins on its claim.
+/// A native receipt lists dependencies again for audit and access. A copy
+/// of a reachable edge there must not change how a rule used that input.
+#[derive(Default)]
+pub(super) struct RecordedUses {
+    roles: BTreeMap<Id, BTreeSet<String>>,
+    repeated: BTreeMap<Id, BTreeSet<Id>>,
+}
+
+impl RecordedUses {
+    pub(super) fn include(
+        &mut self,
+        id: Id,
+        argument: &Document,
+        rule: &crate::science::BoundRule<'_>,
+    ) {
+        if let Some(roles) = rule.recorded()
+            && let Ok(claim) = argument.one("claim")
+        {
+            self.roles.insert(id, roles.clone());
+            self.roles
+                .entry(claim)
+                .or_default()
+                .extend(roles.iter().cloned());
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.roles.is_empty()
+    }
+
+    pub(super) fn fields(&self, id: Id, edge: &crate::profile::Link) -> bool {
+        self.roles
+            .get(&id)
+            .is_some_and(|roles| roles.contains(&edge.role))
+    }
+
+    pub(super) fn repeated(&self, id: Id, edge: &crate::profile::Link) -> bool {
+        edge.role == "dependency"
+            && self
+                .repeated
+                .get(&id)
+                .is_some_and(|ids| ids.contains(&edge.target))
+    }
+
+    /// Resolve forwarded or indexed arguments against the recipient's own
+    /// grants. Without a checked binding, retain all paths conservatively.
+    pub(super) fn resolve(
+        docs: &BTreeMap<Id, Document>,
+        members: impl Iterator<Item = Id> + Clone,
+        grants: std::rc::Rc<crate::science::Grants>,
+        mut budget: usize,
+    ) -> Self {
+        let lookup = |id| docs.get(&id);
+        let mut selected = Self::default();
+        for id in members.clone() {
+            let Some(argument) = lookup(id) else { continue };
+            if argument.argument_method() != Some(Method::DefinedRule)
+                || argument
+                    .one(crate::science::RULE_ROLE)
+                    .ok()
+                    .and_then(lookup)
+                    .and_then(|doc| doc.fields.get("definition")?.get("recorded"))
+                    .is_none()
+            {
+                continue;
+            }
+            let Some(claim) = argument.one("claim").ok().and_then(lookup) else {
+                continue;
+            };
+            if claim.kind != Kind::Claim || !claim.same_context(argument) {
+                continue;
+            }
+            let Ok(rule) =
+                crate::science::bind_rule(docs, grants.clone(), claim, (argument, id), budget)
+            else {
+                continue;
+            };
+            budget -= rule.binding_cost();
+            selected.include(id, argument, &rule);
+        }
+        if !selected.is_empty() {
+            for id in members {
+                let Some(doc) = lookup(id) else { continue };
+                if doc.kind == Kind::Assessment && doc.fields.contains_key("original_transcript") {
+                    let inputs = active_inputs(doc.roles("argument").collect(), lookup);
+                    if inputs.iter().any(|id| selected.roles.contains_key(id)) {
+                        selected.repeated.insert(
+                            id,
+                            doc.roles("dependency")
+                                .filter(|target| inputs.contains(target))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+        selected
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MeasurementUse<'a> {
@@ -55,21 +150,6 @@ impl<'a> MeasurementUse<'a> {
         }
     }
 
-    pub(super) fn from_claim(claim: &'a Document) -> Self {
-        if claim.report_rule()
-            || claim
-                .roles(crate::science::EVIDENCE_RULE_ROLE)
-                .next()
-                .is_some()
-            || claim.fields.contains_key("compare")
-            || claim.roles("reading").next().is_some()
-        {
-            Self::from_reading(claim)
-        } else {
-            Self::default()
-        }
-    }
-
     pub(crate) fn calibration_use(
         document: &'a Document,
         calibration: Option<&'a Document>,
@@ -82,31 +162,116 @@ impl<'a> MeasurementUse<'a> {
         coordinates
     }
 
-    pub(crate) fn coordinate_inputs(argument: &Document) -> impl Iterator<Item = (Id, Kind)> {
-        let binding = match argument.argument_method() {
-            Some(Method::DefinedRule) if argument.roles("reading").next().is_some() => {
-                Some(("reading", Kind::Occurrence))
-            }
-            Some(Method::DefinedRule) if argument.calibrated() => {
-                Some(("calibration", Kind::Calibration))
-            }
-            Some(Method::DefinedRule) => Some(("outcome", Kind::Occurrence)),
-            Some(Method::CertifiedHull) => Some(("projection", Kind::Projection)),
-            // Forwarding binds the same claim, not its original measurement.
-            Some(Method::Delegated) => Some(("claim", Kind::Claim)),
-            _ => None,
+    pub(crate) fn coordinate_inputs(
+        argument: &Document,
+        lookup: impl Fn(Id) -> Option<&'a Document>,
+    ) -> Vec<(Id, Kind)> {
+        Self::resolve_inputs(argument, |id| Ok(lookup(id))).unwrap_or_default()
+    }
+
+    /// A delegate may use a coordinate only if the claim states it and the
+    /// observations behind every forwarded argument agree. Missing bindings
+    /// cannot establish that a scoped withdrawal is irrelevant.
+    pub(crate) fn resolve_inputs<D: std::borrow::Borrow<Document>>(
+        argument: &Document,
+        mut read: impl FnMut(Id) -> Result<Option<D>>,
+    ) -> Result<Vec<(Id, Kind)>> {
+        let Ok(claim) = argument.one("claim") else {
+            return Ok(vec![]);
         };
-        binding
-            .filter(|&(role, kind)| kind == Kind::Occurrence || argument.one(role).is_ok())
-            .into_iter()
-            .flat_map(|(role, kind)| argument.roles(role).map(move |id| (id, kind)))
+        let mut pending = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut inputs = Vec::new();
+        let delegated = argument.argument_method() == Some(Method::Delegated);
+        if delegated {
+            let Some(statement) = read(claim)? else {
+                return Ok(vec![]);
+            };
+            if MeasurementUse::from_reading(statement.borrow()) == MeasurementUse::default() {
+                return Ok(vec![]);
+            }
+            inputs.push((claim, Kind::Claim));
+        }
+        let mut arguments = BTreeSet::new();
+        pending.push(None);
+        while let Some(next) = pending.pop() {
+            let stored;
+            let arg = if let Some(id) = next {
+                if !arguments.insert(id) {
+                    continue;
+                }
+                let Some(doc) = read(id)? else {
+                    return Ok(vec![]);
+                };
+                stored = doc;
+                stored.borrow()
+            } else {
+                argument
+            };
+            if arg.one("claim").ok() != Some(claim) || !arg.same_context(argument) {
+                return Ok(vec![]);
+            }
+            let selected = match arg.argument_method() {
+                Some(Method::Delegated) => {
+                    let Ok(id) = arg.one("receipt") else {
+                        return Ok(vec![]);
+                    };
+                    if seen.insert(id) {
+                        let Some(receipt) = read(id)? else {
+                            return Ok(vec![]);
+                        };
+                        let doc = receipt.borrow();
+                        if doc.kind != Kind::Assessment
+                            || doc.one("claim").ok() != Some(claim)
+                            || doc.roles("argument").next().is_none()
+                        {
+                            return Ok(vec![]);
+                        }
+                        pending.extend(doc.roles("argument").map(Some));
+                    }
+                    continue;
+                }
+                Some(Method::DefinedRule) => {
+                    if read(claim)?.is_some_and(|doc| doc.borrow().report_rule()) {
+                        arg.roles("outcome")
+                            .map(|id| (id, Kind::Occurrence))
+                            .collect()
+                    } else {
+                        let Ok(id) = arg.one(crate::science::RULE_ROLE) else {
+                            return Ok(vec![]);
+                        };
+                        read(id)?
+                            .and_then(|rule| rule.borrow().observation_inputs(arg))
+                            .unwrap_or_default()
+                    }
+                }
+                Some(Method::CertifiedHull) => arg
+                    .one("projection")
+                    .into_iter()
+                    .map(|id| (id, Kind::Projection))
+                    .collect(),
+                _ => return Ok(vec![]),
+            };
+            if selected.is_empty() {
+                return Ok(vec![]);
+            }
+            // The calibrated warrant already checks all declared claim
+            // coordinates against its certificate and argument event.
+            inputs.extend(
+                selected
+                    .into_iter()
+                    .filter(|&(_, kind)| !delegated || kind != Kind::Calibration),
+            );
+        }
+        Ok(inputs)
     }
 
     pub(crate) fn measurements(
         argument: &'a Document,
+        inputs: Vec<(Id, Kind)>,
         lookup: impl Fn(Id) -> Option<&'a Document>,
     ) -> impl Iterator<Item = Self> {
-        Self::coordinate_inputs(argument).map(move |(id, kind)| {
+        inputs.into_iter().map(move |(id, kind)| {
             let Some(input) = lookup(id).filter(|input| {
                 input.kind == kind
                     && input.scope == argument.scope
@@ -115,7 +280,6 @@ impl<'a> MeasurementUse<'a> {
                 return Self::default();
             };
             match kind {
-                Kind::Claim => Self::from_claim(input),
                 Kind::Calibration => Self::calibration_use(argument, Some(input)),
                 _ => Self::from_reading(input),
             }
@@ -126,9 +290,17 @@ impl<'a> MeasurementUse<'a> {
         argument: &'a Document,
         lookup: impl Fn(Id) -> Option<&'a Document>,
     ) -> Option<Self> {
+        Self::for_inputs(argument, Self::coordinate_inputs(argument, &lookup), lookup)
+    }
+
+    pub(crate) fn for_inputs(
+        argument: &'a Document,
+        inputs: Vec<(Id, Kind)>,
+        lookup: impl Fn(Id) -> Option<&'a Document>,
+    ) -> Option<Self> {
         // Only a coordinate shared by every input can exclude a restriction
         // on the whole use. The other coordinate may still be unknown.
-        Self::measurements(argument, lookup).reduce(|mut common, next| {
+        Self::measurements(argument, inputs, lookup).reduce(|mut common, next| {
             if common.mode != next.mode {
                 common.mode = None;
             }
@@ -282,13 +454,6 @@ impl<'a> Notice<'a> {
         self.targets().collect()
     }
 
-    pub(crate) fn matching_targets(
-        self,
-        premises: &'a BTreeSet<Id>,
-    ) -> impl Iterator<Item = Id> + 'a {
-        self.targets().filter(move |&id| premises.contains(&id))
-    }
-
     pub(crate) fn withdrawal(
         self,
         scope: &str,
@@ -431,7 +596,7 @@ impl<'a> Notice<'a> {
 
     pub(crate) fn calibration_limits(self) -> Result<CalibrationLimits<'a>> {
         let interval: [i64; 2] = self.0.field("interval")?;
-        let mode: String = self.0.field("mode")?;
+        let mode: &str = self.0.field("mode")?;
         ensure!(
             !mode.is_empty() && interval[0] <= interval[1],
             "invalid calibration correction scope"
@@ -444,35 +609,6 @@ impl<'a> Notice<'a> {
     }
 }
 
-/// A genuine attestation is a candidate dependency even before a recipient chooses its trusted keys.
-pub(crate) fn calibration_signer(
-    signature: &Document,
-    correction: Id,
-    scope: &str,
-) -> Option<crate::profile::PublicKey> {
-    signer_for_role(signature, correction, scope, "calibration")
-}
-
-pub(crate) fn signer_for_role(
-    signature: &Document,
-    original: Id,
-    scope: &str,
-    role: &str,
-) -> Option<crate::profile::PublicKey> {
-    use crate::profile::{RESEARCH_POLICY, verify_attestation};
-    let key = signature.subject.parse().ok()?;
-    verify_attestation(
-        signature,
-        original,
-        scope,
-        role,
-        RESEARCH_POLICY,
-        &[key].into(),
-    )
-    .ok()?;
-    Some(key)
-}
-
 /// A source notice whose target may be carried over a physical identity link.
 pub(crate) struct LinkedCalibrationNotice<'a> {
     notice: Notice<'a>,
@@ -483,20 +619,15 @@ pub(crate) struct LinkedCalibrationNotice<'a> {
 impl<'a> LinkedCalibrationNotice<'a> {
     pub(crate) fn parse(document: &'a Document) -> Option<Self> {
         let notice = Notice(document);
-        if document.roles("calibration").next().is_some() {
-            return Some(Self {
-                notice,
-                source: document.one("calibration").ok()?,
-                withdrawal: false,
-            });
-        }
-        if document.text_field("action") != Some("withdraw") {
-            return None;
-        }
+        let (source, withdrawal) = match document.optional("calibration").ok()? {
+            Some(id) => (id, false),
+            None if notice.action() == Some("withdraw") => (document.one("target").ok()?, true),
+            None => return None,
+        };
         Some(Self {
             notice,
-            source: document.one("target").ok()?,
-            withdrawal: true,
+            source,
+            withdrawal,
         })
     }
 
@@ -514,9 +645,9 @@ impl<'a> LinkedCalibrationNotice<'a> {
         if self.withdrawal {
             self.notice.withdrawal(scope, measurement)
         } else {
-            match self.notice.calibration_limits() {
-                Ok(limits) if limits.excludes_measurement(measurement) => Excluded,
-                Ok(_) => Applies,
+            match self.notice.calibration_applies(scope, measurement) {
+                Ok(false) => Excluded,
+                Ok(true) => Applies,
                 Err(error) => Unknown(error),
             }
         }
@@ -543,13 +674,13 @@ impl<'a> LinkedCalibrationNotice<'a> {
 
 pub(crate) struct CalibrationLimits<'a> {
     notice: Notice<'a>,
-    mode: String,
+    mode: &'a str,
     interval: [i64; 2],
 }
 
 impl CalibrationLimits<'_> {
     pub(crate) fn excludes_measurement(&self, measurement: MeasurementUse<'_>) -> bool {
-        measurement.outside_mode(&self.mode) || measurement.outside_interval(self.interval)
+        measurement.outside_mode(self.mode) || measurement.outside_interval(self.interval)
     }
 
     pub(crate) fn excludes(&self, document: &Document, calibration: Option<&Document>) -> bool {
@@ -562,11 +693,18 @@ impl CalibrationLimits<'_> {
     }
 }
 
-/// For each notice and premise, whether every checked use excluded the withdrawal.
-/// An absent entry or any unknown applicability leaves the dependency open.
+/// A separate active use takes precedence. A documentary challenge is
+/// irrelevant to this use, but does not settle a required notice.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NoticeUse {
+    Active,
+    Documentary,
+    Excluded,
+}
+
 #[derive(Default)]
 pub(crate) struct WithdrawalChecks {
-    withdrawals: BTreeMap<Id, BTreeMap<Id, bool>>,
+    withdrawals: BTreeMap<Id, BTreeMap<Id, NoticeUse>>,
     // Keep diagnostics with the checked witnesses until the evaluator selects them.
     pub(super) unresolved_notices: BTreeSet<Id>,
     // A report or interpretation can depend on a source outside every argument.
@@ -577,20 +715,40 @@ impl WithdrawalChecks {
     pub(super) fn merge(&mut self, other: Self) {
         self.unresolved_notices.extend(other.unresolved_notices);
         for (notice, premises) in other.withdrawals {
-            for (target, excluded) in premises {
-                self.record_exclusion(notice, target, excluded);
+            for (target, usage) in premises {
+                self.include(notice, target, usage);
             }
         }
         self.other_corrections.extend(other.other_corrections);
     }
 
-    pub(super) fn record_exclusion(&mut self, notice: Id, target: Id, excluded: bool) {
+    fn include(&mut self, notice: Id, target: Id, usage: NoticeUse) {
         self.withdrawals
             .entry(notice)
             .or_default()
             .entry(target)
-            .and_modify(|previous| *previous &= excluded)
-            .or_insert(excluded);
+            .and_modify(|previous| *previous = (*previous).min(usage))
+            .or_insert(usage);
+    }
+
+    pub(super) fn documentary(&mut self, id: Id, notice: Notice<'_>, targets: Vec<Id>) {
+        let usage = match notice.action() {
+            Some("withdraw") => NoticeUse::Excluded,
+            Some("challenge" | "replace") => NoticeUse::Documentary,
+            _ => return,
+        };
+        for target in targets {
+            self.include(id, target, usage);
+        }
+    }
+
+    pub(super) fn record_exclusion(&mut self, notice: Id, target: Id, excluded: bool) {
+        let usage = if excluded {
+            NoticeUse::Excluded
+        } else {
+            NoticeUse::Active
+        };
+        self.include(notice, target, usage);
     }
 
     pub(super) fn record(
@@ -611,7 +769,7 @@ impl WithdrawalChecks {
 
     pub(super) fn excludes_notice(&self, notice: Id) -> bool {
         self.withdrawals.get(&notice).is_some_and(|targets| {
-            !targets.is_empty() && targets.values().all(|&excluded| excluded)
+            !targets.is_empty() && targets.values().all(|&usage| usage == NoticeUse::Excluded)
         })
     }
 
@@ -619,7 +777,6 @@ impl WithdrawalChecks {
         self.withdrawals
             .get(&notice)
             .and_then(|premises| premises.get(&target))
-            .copied()
-            .unwrap_or(false)
+            .is_some_and(|&usage| usage != NoticeUse::Active)
     }
 }

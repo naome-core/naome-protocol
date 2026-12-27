@@ -8,26 +8,6 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_DEPTH: usize = 48;
 pub(crate) const MAX_TERMS: usize = 500_000;
 
-/// Stage serialized output without ever retaining a prefix beyond the caller's limit.
-pub(crate) struct LimitedBuffer {
-    pub bytes: Vec<u8>,
-    pub limit: usize,
-    pub message: &'static str,
-}
-
-impl std::io::Write for LimitedBuffer {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if data.len() > self.limit - self.bytes.len() {
-            return Err(std::io::Error::other(self.message));
-        }
-        self.bytes.extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Id {
     suite: u8,

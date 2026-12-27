@@ -5,9 +5,6 @@ from bisect import bisect_right
 from wire import address, compact, envelope, identifier, only, require
 
 
-RETIRED = "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df"
-
-
 def entry(raw, grant, kind=1):
     return dict(id=identifier(raw, kind), access=grant, data=raw)
 
@@ -20,7 +17,7 @@ def validate_entry(p, item):
     require(identifier(raw, int(key[2])) == key, "entry ID")
     if key.startswith("1:0:"):
         kind, profile, _, _, embedded, _ = envelope(raw, p.limits)
-        require(embedded == grant and profile != RETIRED, "entry envelope")
+        require(embedded == grant and profile not in p.caps["archive"]["retired_profiles"], "entry envelope")
         if profile == p.profile and kind == p.kinds["attestation"]:
             doc = p.document(raw)
             require(p.verify(doc, only(doc, "signed-original"), doc["scope"], doc["fields"]["role"],

@@ -150,9 +150,7 @@ pub fn review_request(
         cases,
         standing: Default::default(),
         forecast_plan: None,
-        project: None,
         independent_roles: Default::default(),
-        purpose: naome_protocol::review::Purpose::Train,
     }
 }
 
@@ -452,15 +450,30 @@ pub fn without(source: &Archive, view: &Snapshot, omissions: &[Id]) -> Result<Ar
     Ok(Archive::open_verified(file, view.id()?, Default::default())?.0)
 }
 
-pub fn training_omits(source: &Archive, view: &Snapshot, id: Id) -> Result<bool> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("training.nao");
-    source.extract(
-        view.id()?,
-        &path,
-        &naome_protocol::store::Selection::Training,
-        Default::default(),
-    )?;
-    let copy = Archive::open_for_read(path)?;
-    Ok(copy.resolve_head(view.id()?, id, "read").is_err())
+/// Custom permission on an original. Derived records may convey only read access.
+pub fn audit_grant(db: &Archive) -> Result<Id> {
+    Ok(db
+        .blob(
+            br#"{"purposes":["read","audit"],"version":1}"#,
+            Id::blob(naome_protocol::profile::PUBLIC),
+        )?
+        .id)
+}
+
+pub fn study_arm(db: &Archive, seed: u8, mut links: Vec<Link>) -> Result<Id> {
+    use naome_protocol::profile::{PUBLIC, link};
+    let author = db
+        .blob(fixture::public_key(seed).as_bytes(), Id::blob(PUBLIC))?
+        .id;
+    let method = serde_json::json!({"type":"bytes"});
+    let source = db.blob(&serde_json::to_vec(&method)?, Id::blob(PUBLIC))?.id;
+    links.extend([link("responsible", author), link("source-input", source)]);
+    fixture::put(
+        db,
+        Kind::Profile,
+        &format!("method {seed}"),
+        naome_protocol::science::SCOPE,
+        serde_json::json!({"domain":"*", "version":"1", "definition":method}),
+        links,
+    )
 }

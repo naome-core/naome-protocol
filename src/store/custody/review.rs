@@ -103,23 +103,16 @@ impl Archive {
     ) -> Result<Vec<Id>> {
         ensure!(*remaining > 0, ReviewOpenReason::BudgetExhausted);
         *remaining -= 1;
-        let mut candidates = Vec::new();
-        tree.prefix(
-            h.tree,
-            &format!("r/{correction}/"),
-            *remaining + 1,
-            &mut candidates,
-        )?;
-        ensure!(
-            candidates.len() <= *remaining,
-            ReviewOpenReason::BudgetExhausted
-        );
-        *remaining -= candidates.len();
+        let candidates = tree
+            .complete_links(h.tree, "r", correction, remaining)?
+            .context(ReviewOpenReason::BudgetExhausted)?;
         let mut signatures = Vec::new();
         for candidate in candidates.into_iter().filter(|id| id.is_record()) {
             let (bytes, _) = self.read_member(tree, h, candidate, "read")?;
             let doc = Document::decode(&crate::wire::Record::decode(&bytes)?)?;
-            if crate::evaluation::correction::calibration_signer(&doc, correction, scope).is_some()
+            if doc
+                .attested_by(correction, scope, "calibration", None)
+                .is_ok()
             {
                 signatures.push(candidate);
             }
@@ -222,7 +215,6 @@ impl Federation {
             let mut pending = VecDeque::from([target]);
             let mut visited = BTreeSet::from([target]);
             let mut routes = BTreeMap::new();
-            let mut checked_signers = BTreeSet::new();
             for id in unresolved {
                 let mut found = false;
                 for (_, h, tree) in &mut inventories {
@@ -236,16 +228,20 @@ impl Federation {
                 ensure!(found, ReviewOpenReason::UnresolvedDependency);
             }
             while let Some(parent) = pending.pop_front() {
+                let mut enqueue = |id| {
+                    if visited.insert(id) {
+                        pending.push_back(id);
+                    }
+                };
                 let mut corrections_to_check = Vec::new();
                 for (store, h, tree) in &mut inventories {
                     ensure!(remaining > 0, ReviewOpenReason::BudgetExhausted);
                     remaining -= 1;
-                    let mut ids = Vec::new();
                     if corrections {
-                        tree.prefix(h.tree, &format!("c/{parent}/"), remaining + 1, &mut ids)?;
-                        ensure!(ids.len() <= remaining, ReviewOpenReason::BudgetExhausted);
-                        remaining -= ids.len();
-                        for id in ids.drain(..) {
+                        let notices_here = tree
+                            .complete_links(h.tree, "c", parent, &mut remaining)?
+                            .context(ReviewOpenReason::BudgetExhausted)?;
+                        for id in notices_here {
                             let route = match routes.entry(id) {
                                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                                 std::collections::btree_map::Entry::Vacant(e) => {
@@ -265,48 +261,33 @@ impl Federation {
                             {
                                 notices.insert(id);
                             }
-                            if let Some((source, scope)) = &route.calibration
-                                && parent == *source
-                                && checked_signers.insert(id)
+                            if let Some((_, scope)) =
+                                route.calibration.take_if(|(source, _)| parent == *source)
                             {
-                                if visited.insert(id) {
-                                    pending.push_back(id);
-                                }
-                                corrections_to_check.push((id, scope.clone()));
+                                enqueue(id);
+                                corrections_to_check.push((id, scope));
                             }
                         }
                     }
                     let direction = if corrections { "f" } else { "r" };
-                    tree.prefix(
-                        h.tree,
-                        &format!("{direction}/{parent}/"),
-                        remaining + 1,
-                        &mut ids,
-                    )?;
-                    ensure!(ids.len() <= remaining, ReviewOpenReason::BudgetExhausted);
-                    remaining -= ids.len();
-                    for id in ids {
-                        if visited.insert(id) {
-                            if !corrections {
-                                dependents.insert(id);
-                            }
-                            pending.push_back(id);
-                        }
-                    }
+                    let ids = tree
+                        .complete_links(h.tree, direction, parent, &mut remaining)?
+                        .context(ReviewOpenReason::BudgetExhausted)?;
+                    ids.into_iter().for_each(&mut enqueue);
                 }
                 for (id, scope) in corrections_to_check {
                     for (store, h, tree) in &mut inventories {
-                        for signature in
-                            store.calibration_attestations(h, tree, id, &scope, &mut remaining)?
-                        {
-                            if visited.insert(signature) {
-                                pending.push_back(signature);
-                            }
-                        }
+                        store
+                            .calibration_attestations(h, tree, id, &scope, &mut remaining)?
+                            .into_iter()
+                            .for_each(&mut enqueue);
                     }
                 }
             }
-
+            if !corrections {
+                visited.remove(&target);
+                dependents = visited;
+            }
             Ok(())
         })();
         let mut io = PageIo::default();
@@ -317,7 +298,6 @@ impl Federation {
             Ok(()) if dependents.is_empty() && notices.is_empty() => ReviewOutcome::Outside,
             Ok(()) => ReviewOutcome::Review,
             Err(error) => {
-                dependents.clear();
                 notices.clear();
                 ReviewOutcome::Open {
                     reason: error

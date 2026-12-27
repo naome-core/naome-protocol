@@ -1,8 +1,6 @@
 use crate::{
     evaluation::{Query, ReceiptBranch, Status, default_byte_limit},
-    profile::{
-        Document, Kind, PROFILE, PUBLIC, PublicKey, READ_ONLY, RESEARCH_POLICY, attest, link,
-    },
+    profile::{Document, Kind, PROFILE_ID, PUBLIC, PublicKey, RESEARCH_POLICY, attest, link},
     science::Comparison,
     store::{Archive, ArchiveError, InventoryReader, ObjectAvailability, Snapshot},
     wire::Id,
@@ -53,7 +51,7 @@ impl Archive {
         receipt: Id,
         key: &ed25519_dalek::SigningKey,
     ) -> Result<Projection> {
-        self.project_hull_with_access(s, receipt, key, Id::blob(READ_ONLY))
+        self.project_hull_with_access(s, receipt, key, Id::blob(PUBLIC))
     }
 
     /// Sign a disclosure with the specified access descriptor on every scientific record.
@@ -129,14 +127,12 @@ impl Archive {
         ensure!(!unit.trim().is_empty(), "missing hull unit");
         let mut context = json!({"unit": unit, "mode": mode, "event": event});
         let mut rules = Vec::new();
-        let mut scores = Vec::new();
         for (name, compare) in permitted() {
             let field = compare.disclosed_field();
             if let Some(value) = c.fields.get(field) {
                 compare.resolve(&c)?;
                 context[field] = value.clone();
-                scores.push(format!("score-{name}"));
-                rules.push((name, compare));
+                rules.push((name, compare, format!("score-{name}")));
             }
         }
         ensure!(!rules.is_empty(), "no registered hull criterion");
@@ -174,7 +170,7 @@ impl Archive {
         )?;
         let mut queries = vec![];
         for score_only in [true, false] {
-            for ((name, compare), score) in rules.iter().zip(&scores) {
+            for (name, compare, score) in &rules {
                 let mut fields = context.clone();
                 fields["predicate"] = json!(if score_only { score.as_str() } else { name });
                 fields["compare"] = json!(compare);
@@ -214,9 +210,9 @@ impl Archive {
                 &c.scope,
                 json!({
                     "method": "certified-hull",
-                    "preserves": scores,
+                    "preserves": rules.into_iter().map(|(_, _, score)| score).collect::<Vec<_>>(),
                     "omits": ["joint bounds","physical standing"],
-                    "profile": Id::blob(PROFILE).to_string(),
+                    "profile": PROFILE_ID.to_string(),
                 }),
                 vec![
                     link("source-inventory", source_head),

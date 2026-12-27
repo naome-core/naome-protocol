@@ -22,13 +22,14 @@ pub(super) enum ProjectionError {
     PublicationPending,
 }
 
-struct Destination {
+struct Destination<'a> {
+    name: &'a std::ffi::OsStr,
     directory: Dir,
     _lock: File,
 }
 
-impl Destination {
-    fn lock(output: &Path) -> Result<Self> {
+impl<'a> Destination<'a> {
+    fn lock(output: &'a Path) -> Result<Self> {
         let name = output.file_name().context("missing projection filename")?;
         ensure!(
             !name
@@ -67,22 +68,22 @@ impl Destination {
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         Ok(Self {
+            name,
             directory,
             _lock: lock,
         })
     }
 
-    fn already_published(&self, output: &Path, bytes: &[u8]) -> Result<bool> {
-        let name = output.file_name().context("missing projection filename")?;
+    fn already_published(&self, bytes: &[u8]) -> Result<bool> {
         let conflict = ProjectionError::OutputExists;
-        match self.directory.symlink_metadata(name) {
+        match self.directory.symlink_metadata(self.name) {
             Ok(meta) => ensure!(meta.is_file() && meta.len() == bytes.len() as u64, conflict),
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
         }
         let mut options = OpenOptions::new();
         options.read(true).nonblock(true).follow(FollowSymlinks::No);
-        let mut file = self.directory.open_with(name, &options)?;
+        let mut file = self.directory.open_with(self.name, &options)?;
         ensure!(file.metadata()?.is_file(), conflict);
         let mut buffer = [0; 8192];
         for chunk in bytes.chunks(buffer.len()) {
@@ -93,13 +94,7 @@ impl Destination {
         Ok(true)
     }
 
-    fn publish(
-        &self,
-        output: &Path,
-        bytes: &[u8],
-        commit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        let name = output.file_name().context("missing projection filename")?;
+    fn publish(&self, bytes: &[u8], commit: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut random = [0; 16];
         getrandom::fill(&mut random)
             .map_err(|e| anyhow::anyhow!("creating projection staging name: {e}"))?;
@@ -120,9 +115,9 @@ impl Destination {
                 file.write_all(bytes)?;
                 file.sync_all()?;
                 #[cfg(windows)]
-                windows::install(&self.directory, &file, name)?;
+                windows::install(&self.directory, &file, self.name)?;
                 #[cfg(not(windows))]
-                install(&self.directory, &staged, name)?;
+                install(&self.directory, &staged, self.name)?;
                 Ok(())
             })()
             .context(ProjectionError::PublicationPending)
@@ -173,7 +168,7 @@ pub(super) fn project(
     let bytes = disclosure.archive.db.serialize(rusqlite::MAIN_DB)?;
     let destination = Destination::lock(output)?;
     Archive::check_destination(output)?;
-    if destination.already_published(output, &bytes)? {
+    if destination.already_published(&bytes)? {
         transaction.rollback()?;
         // Release the destination before reading SQLite again. Another writer can now own the DB.
         drop(destination);
@@ -182,7 +177,7 @@ pub(super) fn project(
             ProjectionError::OutputExists
         );
     } else {
-        destination.publish(output, &bytes, || Ok(transaction.commit()?))?;
+        destination.publish(&bytes, || Ok(transaction.commit()?))?;
     }
     drop(bytes);
     Ok(disclosure)

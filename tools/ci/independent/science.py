@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 from fractions import Fraction
+from hashlib import sha256
 from math import gcd
 from unicodedata import category
 
@@ -78,6 +79,10 @@ class Calculation:
         self.admitted = set(targets(evaluation.policy, self.cfg["admission_role"]))
         self.definitions, self.values, self.sources = {}, {}, set()
         self.originals = set()
+        self.recorded = set()
+        self.windows = {}
+        self.coordinates = {}
+        self.read_operands = set()
         self.operations = 0
         self.assumptions, self.read_premises, self.matched = {}, set(), set()
         self.permissions, self.modules = {}, {}
@@ -94,12 +99,13 @@ class Calculation:
         self.operations += n
         check(self.operations <= self.ev.query["budget"], "science_budget_exhausted")
 
-    def definition(self, key, depth=0):
+    def definition(self, key, depth=0, *, inspect_import=False):
         self.charge()
         check(depth <= self.limits["depth"], "science_depth_limit")
+        if not inspect_import or self.ev.rules.get("require_all_imports", False):
+            check(key in self.admitted, "unadmitted_definition", key)
         if key in self.definitions:
             return self.definitions[key]
-        check(key in self.admitted, "unadmitted_definition", key)
         doc = self.h.docs.get(key)
         check(doc and doc["kind"] == "profile" and doc["scope"] == self.cfg["scope"],
               "invalid_science_definition", key)
@@ -177,13 +183,14 @@ class Calculation:
         check(set(bound) <= named | set(imports) | lineage, "invalid_science_definition", key)
         for link in imports:
             check(link in bound, "invalid_science_definition", key)
-            self.definition(bound[link], depth + 1)
+            self.definition(bound[link], depth + 1, inspect_import=(link[0] == "function"))
         if kind == "assumption":
             self.assumptions[key] = self.term(bound["type", ""], body["value"])
         if kind == "evaluator":
             self.bind_cases(key, body, bound, depth)
         if kind == "wasm":
-            check(key in self.permissions, "wasm_not_authorized", key)
+            if not inspect_import or self.ev.rules.get("require_all_imports", False):
+                check(key in self.permissions, "wasm_not_authorized", key)
             module = from_hex(body["module"])
             check(len(module) <= self.cfg["wasm"]["max_module_bytes"], "invalid_wasm_module", key)
             self.charge((len(module) + 31) // 32)
@@ -231,6 +238,51 @@ class Calculation:
         self.charge(len(prefix) + 1)
         return prefix + b"".join(self.tokens(child) for child in value["args"])
 
+    def token_match(self, key, source, fields, value):
+        expansion = self.tokens(value)
+        file = self.h.docs.get(source)
+        total = file["fields"]["length"] if file else len(self.h.raw[source])
+        lo, hi = fields.get("byte_range", [0, total])
+        if "byte_range" in fields:
+            check(0 <= lo < hi <= total, "invalid_source_range", key)
+        if not file and "byte_range" not in fields:
+            check(expansion == self.h.raw[source], "source_bytes_mismatch", key)
+            check(total <= self.limits["source_bytes"], "science_limit")
+            self.matched.add(key)
+            return
+        check(hi - lo <= self.limits["source_bytes"], "science_limit")
+        window = dict(byte_range=[lo, hi], total_bytes=total)
+        if file:
+            check(file["kind"] == "descriptor" and file["scope"] == "ordered-chunks",
+                  "invalid_source_payload", source)
+            blocks = file["inputs"]
+            self.charge(len(blocks))
+            window["payload_sha256_verified"] = hi - lo == total
+        else:
+            blocks = [dict(role="chunk", qualifier="0", target=source)]
+        offset, selected = 0, bytearray()
+        for edge in blocks:
+            block = edge["target"]
+            raw = self.h.raw[block]
+            check(edge["role"] == "chunk" and edge["qualifier"] == str(offset)
+                  and (not file or raw), "invalid_source_payload", source)
+            access = self.h.entries[block]["access"]
+            if access not in self.ev.payload_grants:
+                self.ev.remaining -= len(self.h.raw[access])
+                self.ev.payload_grants.add(access)
+            if offset < hi and lo < offset + len(raw):
+                self.ev.remaining -= len(raw)
+                selected.extend(raw[max(0, lo - offset):hi - offset])
+            check(self.ev.remaining >= 0, "source_byte_budget_exhausted", block)
+            offset += len(raw)
+        check(offset == total, "invalid_source_payload", source)
+        if hi - lo == total:
+            if file:
+                check(sha256(selected).hexdigest() == file["fields"]["sha256"], "invalid_source_payload", source)
+            self.matched.add(key)
+        check(expansion == selected, "source_bytes_mismatch", key)
+        self.windows[key] = window
+
     def bind_cases(self, key, body, bound, depth):
         """Check clause types and imports before selecting any clause."""
         used = set()
@@ -256,7 +308,7 @@ class Calculation:
             elif "assume" in node:
                 entry = ("assumption", node["assume"])
                 used.add(entry)
-                _, links = self.definition(bound[entry], level)
+                _, links = self.definition(bound[entry], level, inspect_import=True)
                 check(links["type", ""] == expected, "incompatible_science_types")
             else:
                 check("call" in node)
@@ -265,8 +317,8 @@ class Calculation:
                 else:
                     entry = ("function", node["call"])
                     used.add(entry)
-                    callee, links = self.definition(bound[entry], level)
-                check(callee.get("parameters") and not callee.get("predicate"), "incompatible_science_types")
+                    callee, links = self.definition(bound[entry], level, inspect_import=True)
+                check("parameters" in callee and not callee.get("predicate"), "incompatible_science_types")
                 check(links.get(("result-type", ""), "truth") == expected, "incompatible_science_types")
                 check(len(node["args"]) == len(callee["parameters"]))
                 for arg, param in zip(node["args"], callee["parameters"]):
@@ -278,7 +330,11 @@ class Calculation:
                 visit(pattern, bound["parameter", param], depth + 1, True)
             visit(case.get("guard", True), "truth", depth + 1)
             visit(case["then"], bound.get(("result-type", ""), "truth"), depth + 1)
-        check(used == {x for x in bound if x[0] in ("function", "assumption")}, "invalid_science_definition", key)
+        for entry in sorted(set(bound) - used):
+            if entry[0] in ("assumption", "function"):
+                imported, _ = self.definition(bound[entry], depth + 1, inspect_import=True)
+                check(imported["type"] == "assumption" if entry[0] == "assumption" else
+                      "parameters" in imported and not imported.get("predicate"), "incompatible_science_types")
 
     def evaluate_cases(self, key, args, depth=0):
         body, bound = self.definitions[key]
@@ -313,6 +369,7 @@ class Calculation:
                 return self.construct(expected, node[0], parts)
             if "assume" in node:
                 assumption = bound["assumption", node["assume"]]
+                check(assumption in self.admitted, "unadmitted_definition", assumption)
                 self.read_premises.add(assumption)
                 return self.assumptions[assumption]
             callee = key if node["call"] == "self" else bound["function", node["call"]]
@@ -346,7 +403,8 @@ class Calculation:
         doc = self.h.docs[key]
         check(doc["kind"] == "occurrence" and doc["subject"] == self.ev.claim["subject"]
               and doc["scope"] == self.ev.claim["scope"], "outside_science_scope")
-        check(set(doc["fields"]) == {"value"})
+        check("value" in doc["fields"] and not {"values", "chunk_bytes"} & doc["fields"].keys())
+        self.charge(len(doc["fields"].keys() - {"value", "byte_range"}))
         links = bindings(doc)
         check(set(links) in ({("source-input", ""), ("unit", "")}, {("source-input", ""), ("type", "")}))
         source = links["source-input", ""]
@@ -357,9 +415,11 @@ class Calculation:
             body, _ = self.definition(schema)
             value = schema, self.term(schema, doc["fields"]["value"])
             if "tokens" in body:
-                check(self.tokens(value[1]) == self.h.raw[source], "source_bytes_mismatch", key)
-                self.matched.add(key)
+                self.token_match(key, source, doc["fields"], value[1])
+            else:
+                check("byte_range" not in doc["fields"])
         else:
+            check("byte_range" not in doc["fields"])
             value = self.scalar(links["unit", ""], doc["fields"]["value"])
         self.values[key] = value
         return value
@@ -409,6 +469,7 @@ class Calculation:
             check(kind == "claim")
             return self.ev.claim
         key = only(self.argument, role)
+        self.read_operands.add((role, key))
         check(not targets(self.ev.claim, role) or targets(self.ev.claim, role) == [key])
         self.charge()
         doc = self.h.docs[key]
@@ -448,7 +509,7 @@ class Calculation:
     def read_field(self, step, bound, index):
         schema = bound["result-kind", str(index)]
         source = self.read_operand(step["role"], step["kind"])
-        if step["kind"] not in ("claim", "calibration"):
+        if step["kind"] not in ("claim", "calibration") and step["role"] not in self.recorded:
             self.require_originals(source)
         fields = source["fields"]
         for name in step.get("links", []):
@@ -494,8 +555,6 @@ class Calculation:
             mode = self.h.docs[calibration]["fields"]["mode"]
             event = self.argument["fields"]["event"]
             check(mode and type(event) is int and -(2**63) <= event < 2**63)
-        else:
-            check(role != "reading")
         fixed = {(e["target"], e["qualifier"]) for e in self.ev.claim["inputs"] if e["role"] == role}
         check(not fixed or fixed == {(e["target"], e["qualifier"])
                                     for e in self.argument["inputs"] if e["role"] == role})
@@ -505,6 +564,7 @@ class Calculation:
         for key in ids:
             self.charge()
             doc = self.h.docs[key]
+            self.read_operands.add((role, key))
             self.require_originals(doc)
             fields = doc["fields"]
             check(doc["kind"] == "occurrence" and doc["subject"] == self.ev.claim["subject"]
@@ -550,6 +610,15 @@ class Calculation:
             answer = self.execute(body, bound, args)
             for key in sorted(self.originals):
                 check((self.ev.current, key) in self.sources, "unbound_scientific_evidence", key)
+            if self.first_run:
+                strict = calibrated or targets(self.ev.claim, "evidence-rule")
+                for edge in self.argument["inputs"]:
+                    role, key = edge["role"], edge["target"]
+                    if role in ("claim", "science-rule"):
+                        continue
+                    if strict or role in self.recorded or role in ("reading", "outcome", "outcome-input"):
+                        check((role, key) in self.read_operands and (not strict or not edge["qualifier"]),
+                              "unbound_scientific_evidence", key)
             outcomes.add(answer)
             physical = {True: "supported", False: "refuted", None: "unresolved"}[answer]
             if self.ev.score_only:
@@ -602,12 +671,14 @@ class Calculation:
 
         samples, witness = [], None
         for key in sorted(set(targets(self.argument, step["samples"]))):
+            self.read_operands.add((step["samples"], key))
             doc = self.h.docs[key]
             check(doc["kind"] == "occurrence" and doc["scope"] == self.ev.claim["scope"]
                   and doc["subject"] == self.ev.claim["subject"], "outside_science_scope")
             trace = doc["fields"][step["field"]]
             self.charge()
-            self.check_quotes(doc)
+            if step["samples"] not in self.recorded:
+                self.check_quotes(doc)
             self.charge(len(trace))
             self.sources.add((self.ev.current, key))
             x, y = [projection_delta(trace, selection) for selection in projections]
@@ -705,17 +776,22 @@ class Calculation:
 
     def observe(self, step):
         test = step["test"]
-        role = step.get("role") or "reading"
+        role = step.get("role")
         original, claim = self.argument, self.ev.claim
         multi = "roles" in step
         operands = {}
         ids = set()
-        for name in step.get("roles", [role]):
+        originals = set()
+        for name in step.get("roles", [role] if role else []):
             check(name not in {"correction", "previous-result", "previous-version"})
             chosen = {(e["target"], e["qualifier"]) for e in original["inputs"] if e["role"] == name}
             fixed = {(e["target"], e["qualifier"]) for e in claim["inputs"] if e["role"] == name}
             check(not fixed or chosen == fixed)
             members = {v[0] for v in chosen}
+            if test != "present":
+                self.read_operands.update((name, key) for key in members)
+            if name not in self.recorded:
+                originals.update(members)
             if multi:
                 check(len(members) == 1)
                 operands[name] = next(iter(members))
@@ -740,9 +816,9 @@ class Calculation:
             if test != "all":
                 subject = doc["fields"].get(step["subject"]) if step.get("subject") else doc["subject"]
                 check(subject == claim["subject"], "outside_science_scope")
-            if test == "all" or (test == "difference" and step.get("role")):
+            if key in originals and test in ("all", "difference"):
                 self.require_originals(doc)
-            elif test == "distinct":
+            elif key in originals and test == "distinct":
                 self.check_quotes(doc)
             self.sources.add((self.ev.current, key))
             records[key] = doc["fields"]
@@ -833,6 +909,8 @@ class Calculation:
                     value = "truth", None if None in (x, y) else (x and y if op == "and" else x or y)
                 elif op in ("greater", "equal"):
                     check(op != "greater" or kind != "truth", "incompatible_science_types")
+                    if op == "equal" and isinstance(x, dict) and x.get("type") == "term":
+                        self.charge(self.nodes(x))
                     value = "truth", None if None in (x, y) else (x == y if op == "equal" else x > y)
                 else:
                     check(kind != "truth" and self.definitions[kind][0]["type"] == "quantity",
@@ -867,7 +945,7 @@ class Calculation:
         check(inputs == args.keys() and len(used) == len(registers))
         return (schema, outcome) if body["type"] == "method" else outcome
 
-    def run(self, argument, evidence):
+    def bind(self, argument):
         self.argument = argument
         rule = only(argument, "science-rule")
         required = targets(self.ev.claim, "science-rule") + targets(self.ev.claim, "evidence-rule")
@@ -880,8 +958,79 @@ class Calculation:
         if body.get("predicate"):
             self.require_originals(argument)
         check(body["type"] in ("rule", "wasm", "evaluator"))
-        if not body["parameters"]:
+        if not body["parameters"] and ("result-type", "") not in bound:
             check(body.get("predicate") == self.ev.predicate)
+        names = body.get("recorded", [])
+        check(not names or body.get("predicate") and len(names) == len(set(names)) <= self.limits["arity"],
+              "invalid_science_definition", rule)
+        if body.get("predicate"):
+            reads, linked, occurrences, ranges = set(), set(), set(), set()
+            for step in body["steps"]:
+                op, test = step["op"], step.get("test")
+                if op == "ranges":
+                    ranges.add(step["role"])
+                if op == "read" and step["kind"] == "occurrence":
+                    occurrences.add(step["role"])
+                if op == "read" and step["kind"] == "occurrence" and step.get("field") and not step.get("links"):
+                    reads.add(step["role"])
+                elif op in ("ranges", "read") or test == "shared":
+                    linked.add(step["role"])
+                elif test in ("all", "difference", "distinct") and "role" in step:
+                    reads.add(step["role"])
+                elif test == "embedding":
+                    reads.add(step["samples"])
+                    linked.update([step["source"], step["target"]])
+                elif test == "related":
+                    linked.update([step["from"], step["to"]])
+                elif test == "registration":
+                    linked.update(["plan", "release"])
+            check(set(names) <= reads - linked, "invalid_science_definition", rule)
+            for role in names:
+                def edges(doc):
+                    return {(e["target"], e["qualifier"]) for e in doc["inputs"] if e["role"] == role}
+                selected_edges, fixed = edges(argument), edges(self.ev.claim)
+                check(selected_edges and (not fixed or fixed == selected_edges))
+                for key, _ in selected_edges:
+                    doc = self.h.docs.get(key)
+                    check(doc and doc["kind"] == "occurrence" and doc["scope"] == self.ev.claim["scope"],
+                          "outside_science_scope")
+            self.recorded = set(names)
+            calibration = targets(argument, "calibration")
+            if calibration and not ranges:
+                self.coordinates = dict(mode=self.h.docs[calibration[0]]["fields"].get("mode"),
+                                        event=argument["fields"].get("event"))
+            else:
+                roles = ranges if calibration else ranges | occurrences | reads
+                uses = [self.h.docs.get(key, {}) for role in roles for key in targets(argument, role)]
+                inputs = [doc["fields"] if doc.get("kind") == "occurrence"
+                          and all(doc[key] == argument[key] for key in ("subject", "scope")) else {}
+                          for doc in uses]
+                for field in ("mode", "event"):
+                    values = [fields.get(field) for fields in inputs]
+                    if values and all(value == values[0] for value in values):
+                        self.coordinates[field] = values[0]
+        goal_key = None
+        if body["type"] == "evaluator":
+            types = [e for e in self.ev.claim["inputs"] if e["role"] == "goal-type"]
+            check(len(types) <= 1)
+            fields = self.ev.claim["fields"]
+            if types or "goal" in fields or self.ev.predicate == "derivable":
+                goal_key = (types[0]["qualifier"] if types else "") or "goal"
+                check(goal_key in fields and (goal_key == "goal" or "goal" not in fields))
+                check(goal_key not in ("statement", "title", "proposition", "predicate", "score_only"))
+                check(types or targets(self.ev.claim, "science-rule"))
+                self.charge(len(fields) - 2)
+            elif not targets(argument, "claim-input"):
+                for key, value in fields.items():
+                    if not isinstance(value, str):
+                        check(key == "annotations" and isinstance(value, dict))
+                        self.charge()
+            self.charge(len(argument["fields"].keys() - {"method", "origin"}))
+        self.entry = rule, body, bound, goal_key
+
+    def run(self, evidence):
+        rule, body, bound, goal_key = self.entry
+        argument = self.argument
         supplied = selected(argument, "input")
         check(set(body["parameters"]) == supplied.keys())
         args = {}
@@ -891,10 +1040,10 @@ class Calculation:
         proof = outcomes = None
         if body["type"] == "evaluator":
             answer = self.evaluate_cases(rule, [v for _, v in args.values()])
-            if self.ev.predicate == "derivable":
+            if goal_key is not None:
                 schema = bound["result-type", ""]
                 check(targets(self.ev.claim, "goal-type") in ([], [schema]), "incompatible_science_types")
-                goal = self.term(schema, self.ev.claim["fields"]["goal"])
+                goal = self.term(schema, self.ev.claim["fields"][goal_key])
                 self.charge(self.nodes(answer))
                 check(answer == goal, "conclusion_mismatch")
                 proof, outcome = answer, True
@@ -936,10 +1085,14 @@ class Calculation:
                            sources=sources, operations=self.operations)
         if proof:
             calculation["value"] = proof
+        if withheld := self.definitions.keys() - self.admitted:
+            calculation["unadmitted_imports"] = sorted(withheld)
         if self.read_premises:
             calculation["assumptions"] = sorted(self.read_premises)
         if self.matched:
             calculation["matched_source_bytes"] = sorted(self.matched)
+        if self.windows:
+            calculation["source_reads"] = self.windows
         if body["type"] == "wasm":
             calculation["wasm"] = {rule: dict(limit=grant, calls=1, fuel=fuel, peak_pages=1)}
         self.h.p.validate("Calculation", calculation)

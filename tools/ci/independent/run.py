@@ -60,6 +60,10 @@ def export(archive, name, members, cases, root, index):
     if archive.tip["parent"]:
         reject("missing-predecessor", "DELETE FROM custody_heads WHERE id=?", archive.tip["parent"])
     if name == "mixed":
+        reject("wrong-bootstrap", "UPDATE objects SET data=? WHERE id=?",
+               b'{"purposes":["read","train"],"version":1}', p.public)
+        reject("missing-bootstrap", "DELETE FROM objects WHERE id=?", p.profile, selected=members)
+        reject("private-bootstrap", "UPDATE objects SET point_only=1 WHERE id=?", p.public)
         parent, = archive.tip["origins"]
         reject("wrong-group", "INSERT INTO archive_groups VALUES(?, ?)", parent, b"{}")
         reject("oversized-group", "INSERT INTO archive_groups VALUES(?, zeroblob(?))",
@@ -70,18 +74,18 @@ def export(archive, name, members, cases, root, index):
 
 def mixed(p, root, index):
     archive = Archive(p, "alpine-series")
-    read_only = next(key for key in p.grants if key != p.public)
+    custom = entry(b'{"purposes":["read","audit"],"version":1}', p.public)
     previous = None
     samples = []
     for i in range(6):
-        grant = p.public if i % 2 == 0 else read_only
+        grant = p.public if i % 2 == 0 else custom["id"]
         sources = [entry(f"{i},{j},{i * 13 + j}\n".encode(), grant) for j in range(6)]
         links = [link("source-input", s["id"], f"row-{j}") for j, s in enumerate(sources)]
         if previous:
             links.append(link("previous-result", previous))
         doc = dict(kind="occurrence", subject="alpine weather", scope="daily", fields=dict(day=i), inputs=links)
         record = entry(p.write(doc, grant), grant, 0)
-        archive.append([sources[0], record, *sources[1:]])
+        archive.append(([custom] if i == 0 else []) + [sources[0], record, *sources[1:]])
         previous = record["id"]
         samples.append(previous)
     export(archive, "mixed", [samples[0], samples[-1]], [], root, index)

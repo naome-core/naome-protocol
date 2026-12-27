@@ -270,6 +270,19 @@ fn a_rival_correction_survives_withdrawal_of_the_other_labs_report() -> Result<(
     ));
     assert_eq!(json!(receipt.branches[0])["notice"], json!(second));
     assert_eq!(json!(receipt.branches[0])["joint"], json!([220, 270]));
+    let prior = deposit_receipt(&archive, &current, &query, &receipt)?;
+    let other = archive.read(&rival, second, "read")?.one("evidence")?;
+    let last = withdraw(&archive, other)?;
+    let after = archive.snapshot("both reports withdrawn", [current.id()?].into())?;
+    let open = assess(&archive, &after, &query)?;
+    assert_eq!(open.result, Some(Standing::Unresolved));
+    assert!(open.horizon_complete && open.branches.is_empty());
+    assert_eq!(
+        open.applicable_notices,
+        [first, second, withdrawal, last].into()
+    );
+    assert!(archive.replay_local_assessment(prior)?.matches);
+    assert_standing(&archive, &rival, &query, Standing::Contested)?;
     Ok(())
 }
 
@@ -329,6 +342,209 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
         serde_json::to_value(assess(&archive, &before, &physical)?)?,
         serde_json::to_value(original)?
     );
+    Ok(())
+}
+
+#[test]
+fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Archive::open(dir.path().join("author.nao"))?;
+    let peer = Archive::open(dir.path().join("recipient.nao"))?;
+    let cal = fixture::bar(
+        &db,
+        Kind::Calibration,
+        json!({"unit":"um","mode":"axis","interval":[0,3],"shift":1}),
+        vec![],
+    )?;
+    let reading = fixture::bar(
+        &db,
+        Kind::Occurrence,
+        json!({"positions":[10,15],"unit":"um","mode":"axis","event":1}),
+        vec![link("calibration", cal)],
+    )?;
+    let feature = db.blob(b"independent feature", Id::blob(PUBLIC))?.id;
+    let claim = fixture::bar(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"raw-change-above","unit":"um","threshold":4}),
+        vec![],
+    )?;
+    let argument = fixture::bar(
+        &db,
+        Kind::Argument,
+        json!({"method":"defined-rule","origin":"synthetic"}),
+        vec![
+            link("claim", claim),
+            link("science-rule", fixture::difference(&db)?),
+            link("reading", reading),
+        ],
+    )?;
+    fixture::sign(&db, argument, SCOPE, "data-origin", 7)?;
+    let base = fixture::policy(&db)?;
+    let source = db.snapshot("original statements", Default::default())?;
+    let mut policy = db.read(&source, base, "read")?;
+    policy.fields.get_mut("keys").unwrap()["notice"] = json!([fixture::public_key(9)]);
+    policy.inputs.push(link("admit-argument", argument));
+    let admitted = db.document(&policy, Id::blob(PUBLIC))?;
+    policy.inputs.retain(|e| e.target != argument);
+    let declined = db.document(&policy, Id::blob(PUBLIC))?;
+    let direct = fixture::query(claim, admitted, &[argument])?;
+    let before = db.snapshot_id("checked inputs", [source.id()?].into())?;
+    let (delegated, receipt, standing) = delegate(&db, before, &direct)?;
+    assert_eq!(standing, Standing::Supported);
+    let notice = withdraw(&db, cal)?;
+    let challenge = fixture::bar(
+        &db,
+        Kind::Notice,
+        json!({"action":"challenge","reason":"disputed certificate"}),
+        vec![link("target", cal)],
+    )?;
+    fixture::sign(&db, challenge, SCOPE, "notice", 9)?;
+    let after = db.snapshot_id("withdrawn calibration", [before].into())?;
+    peer.merge_head(&db, after)?;
+    let view = peer.head(after)?;
+    let raw = assess(&peer, &view, &direct)?;
+    assert_eq!(raw.result, Some(Standing::Supported));
+    assert_eq!(json!(raw.branches[0]), json!({"difference":5}));
+    assert!(raw.dependencies.contains(&cal) && !raw.applicable_notices.contains(&notice));
+    let required = Query {
+        required_notices: vec![notice],
+        ..direct.clone()
+    };
+    assert_standing(&peer, &view, &required, Standing::Supported)?;
+    // A documentary edge can establish exclusion of a withdrawal. It
+    // cannot satisfy a demand to have addressed a separate challenge.
+    let (unmet, gaps) = assess_with_coverage(
+        &peer,
+        &view,
+        &Query {
+            required_notices: vec![challenge],
+            ..direct.clone()
+        },
+    )?;
+    assert!(!unmet.horizon_complete);
+    assert_eq!(gaps.unresolved_notice, [challenge].into());
+    assert!(peer.replay_assessment(&view, receipt)?.matches);
+    assert_standing(&peer, &view, &delegated, Standing::Supported)?;
+    assert_standing(
+        &peer,
+        &view,
+        &Query {
+            policy: declined,
+            ..delegated.clone()
+        },
+        Standing::Unresolved,
+    )?;
+    let impact = peer.impact_head(after, notice, 1000, Some(admitted))?;
+    assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
+    for id in [argument, receipt, delegated.arguments[0]] {
+        assert!(
+            impact.by_kind.values().all(|ids| !ids.contains(&id)),
+            "{id}"
+        );
+    }
+    // Without admission the recipient has no basis for pruning the graph.
+    let conservative = peer.impact_head(after, notice, 1000, Some(declined))?;
+    assert!(conservative.by_kind["argument"].contains(&argument));
+    let mut review = review_request(
+        before,
+        after,
+        admitted,
+        vec![review_case(feature, receipt, "first")],
+    );
+    review.standing = ReviewStanding::Current;
+    assert_verified(&peer, &review, &[receipt])?;
+    let as_feature = review_request(
+        before,
+        after,
+        admitted,
+        vec![review_case(cal, receipt, "first")],
+    );
+    assert_rejected(
+        &peer.review_evidence(&as_feature)?.rows[0],
+        RejectionCode::ReassessmentRequired,
+    );
+    let input_notice = withdraw(&db, reading)?;
+    let gone = db.snapshot_id("withdrawn input", [after].into())?;
+    peer.merge_head(&db, gone)?;
+    let affected = peer.impact_head(gone, input_notice, 1000, Some(admitted))?;
+    for id in [argument, receipt, delegated.arguments[0]] {
+        assert!(
+            affected.by_kind.values().any(|ids| ids.contains(&id)),
+            "{id}"
+        );
+    }
+    for q in [&direct, &delegated] {
+        assert_standing(&peer, &peer.head(gone)?, q, Standing::Unresolved)?;
+    }
+    review.horizon = gone;
+    assert_rejected(
+        &peer.review_evidence(&review)?.rows[0],
+        RejectionCode::ReassessmentRequired,
+    );
+    review.standing = ReviewStanding::Historical;
+    assert_verified(&peer, &review, &[receipt])?;
+    Ok(())
+}
+
+#[test]
+fn recorded_fields_preserve_access_to_the_input_and_rights_of_all_sources() -> Result<()> {
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let source = db
+        .blob(b"read only", Id::blob(naome_protocol::profile::PUBLIC))?
+        .id;
+    let feature = db.blob(b"baseline", public)?.id;
+    let claim = raw_claim(&db)?;
+    let policy = fixture::policy(&db)?;
+    let query = |access| {
+        let occurrence = db.document(
+            &naome_protocol::profile::Document::new(
+                Kind::Occurrence,
+                SUBJECT,
+                SCOPE,
+                json!({"unit":"um","positions":[10,215]}),
+                vec![link("source-input", source)],
+            )?,
+            access,
+        )?;
+        let argument = fixture::bar(
+            &db,
+            Kind::Argument,
+            json!({"method":"defined-rule","origin":"synthetic"}),
+            vec![
+                link("claim", claim),
+                link("science-rule", fixture::difference(&db)?),
+                link("reading", occurrence),
+            ],
+        )?;
+        fixture::sign(&db, argument, SCOPE, "data-origin", 7)?;
+        Ok::<_, anyhow::Error>((occurrence, fixture::query(claim, policy, &[argument])?))
+    };
+    let (_, readable) = query(public)?;
+    let before = db.snapshot_id("read only source", Default::default())?;
+    let (receipt, result) = db.assess_and_deposit(before, &readable)?;
+    assert_eq!(result.result, Some(Standing::Supported));
+    assert!(result.dependencies.contains(&source));
+    let after = db.snapshot_id("receipt", [before].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&db, after)?;
+    assert!(peer.replay_assessment(&peer.head(after)?, receipt)?.matches);
+    assert!(peer.resolve_head(after, receipt, "audit").is_err());
+    let review = review_request(
+        before,
+        after,
+        policy,
+        vec![review_case(feature, receipt, "first")],
+    );
+    assert_verified(&peer, &review, &[receipt])?;
+
+    let denied = db.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
+    let (hidden, restricted) = query(denied)?;
+    let cut = db.snapshot("unreadable input", [after].into())?;
+    let report = assess(&db, &cut, &restricted)?;
+    assert_eq!(report.result, Some(Standing::Unresolved));
+    assert!(report.frontier.contains(&hidden) && report.branches.is_empty());
     Ok(())
 }
 
@@ -551,7 +767,7 @@ fn scoped_origin_withdrawals_follow_all_readings_in_either_order() -> Result<()>
             case.feature_cutoff,
             after.id()?,
             query.policy,
-            vec![review_case(plan, receipt, "train")],
+            vec![review_case(plan, receipt, "first")],
         );
         for code in [
             RejectionCode::OriginUnverified,
@@ -722,7 +938,7 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
         radial.policy,
         [receipt, delegated_receipt]
             .into_iter()
-            .map(|result| review_case(plan, result, "train"))
+            .map(|result| review_case(plan, result, "first"))
             .collect(),
     );
     let current = archive.review_evidence(&request)?;
@@ -982,7 +1198,7 @@ fn scoped_withdrawal_rechecks_result_and_feature_uses_independently() -> Result<
         before.id()?,
         resulted.id()?,
         radial.policy,
-        vec![review_case(plan, radial_receipt, "train")],
+        vec![review_case(plan, radial_receipt, "first")],
     );
     assert_verified(&archive, &request, &[radial_receipt])?;
     restricted_withdrawal(
@@ -1088,7 +1304,7 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
             query.policy,
             features
                 .into_iter()
-                .map(|feature| review_case(feature, receipt, "train"))
+                .map(|feature| review_case(feature, receipt, "first"))
                 .collect(),
         )
     };
@@ -1146,7 +1362,7 @@ fn feature_groups_keep_their_own_withdrawal_scope() -> Result<()> {
             fields["event"] = json!(event);
         }
         let reading = put(&archive, Kind::Occurrence, name, scope, fields, vec![])?;
-        let grouped = group("training-catalog", &[reading])?;
+        let grouped = group("observation-catalog", &[reading])?;
         features.push((name, grouped, affected));
         notices.push(reading);
         if name == "withdrawn reading" {
@@ -1235,7 +1451,7 @@ fn check_feature_withdrawal_rows(
             policy,
             features
                 .iter()
-                .map(|&(_, feature, _)| review_case(feature, receipt, "train"))
+                .map(|&(_, feature, _)| review_case(feature, receipt, "first"))
                 .collect(),
         )
     };
@@ -1749,5 +1965,58 @@ fn the_two_gauge_warrant_needs_two_named_instruments() -> Result<()> {
     query.arguments = archive.document(&argument, Id::blob(PUBLIC))?.into();
     let head = archive.snapshot("unnamed instruments", Default::default())?;
     assert_standing(&archive, &head, &query, Standing::Unresolved)?;
+    Ok(())
+}
+
+#[test]
+fn a_delegated_claim_cannot_reclassify_an_input_by_name() -> Result<()> {
+    for (role, extra) in [("reading", false), ("sample", false), ("sample", true)] {
+        let db = Archive::memory()?;
+        let source = db.blob(b"observation log", Id::blob(PUBLIC))?.id;
+        let observation = fixture::bar(
+            &db,
+            Kind::Occurrence,
+            json!({"valid":true,"event":2}),
+            vec![link("source-input", source)],
+        )?;
+        let rule = fixture::evidence_rule(
+            &db,
+            "verified",
+            json!([{"op":"observe","test":"all","role":role,"field":"valid","value":true}]),
+        )?;
+        let mut fields = json!({"predicate":"verified","event":1});
+        if extra {
+            fields["compare"] = json!("annotation");
+        }
+        let target = fixture::bar(&db, Kind::Claim, fields, vec![link(role, observation)])?;
+        let argument = fixture::bar(
+            &db,
+            Kind::Argument,
+            json!({"method":"defined-rule"}),
+            vec![
+                link("claim", target),
+                link("science-rule", rule),
+                link(role, observation),
+            ],
+        )?;
+        let base = fixture::policy(&db)?;
+        let mut policy = db.read(&db.snapshot("fixture", Default::default())?, base, "read")?;
+        policy.fields.get_mut("keys").unwrap()["notice"] = json!([fixture::public_key(9)]);
+        policy.inputs.extend([
+            link("admit-definition", rule),
+            link("admit-argument", argument),
+        ]);
+        let direct = fixture::query(target, db.document(&policy, Id::blob(PUBLIC))?, &[argument])?;
+        let before = db.snapshot_id("checked inputs", Default::default())?;
+        let (delegated, receipt, standing) = delegate(&db, before, &direct)?;
+        assert_eq!(standing, Standing::Supported);
+        let signed = db.snapshot("signed", [before].into())?;
+        assert_standing(&db, &signed, &delegated, Standing::Supported)?;
+        restricted_withdrawal(&db, source, json!({"interval":[2,2]}))?;
+        let after = db.snapshot("scoped", [signed.id()?].into())?;
+        assert_standing(&db, &after, &direct, Standing::Unresolved)?;
+        assert_standing(&db, &after, &delegated, Standing::Unresolved)?;
+        assert!(db.replay_local_assessment(receipt)?.matches);
+    }
     Ok(())
 }

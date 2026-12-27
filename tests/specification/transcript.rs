@@ -103,6 +103,19 @@ impl<'ast> Visit<'ast> for Contract<'_> {
         {
             self.errors.insert(message);
         }
+        if call.method == "with_context"
+            && let Some(Expr::Closure(closure)) = call.args.first()
+            && let Expr::Macro(expr) = closure.body.as_ref()
+            && expr.mac.path.is_ident("format")
+        {
+            let args = expr
+                .mac
+                .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                .unwrap();
+            if let Some(message) = args.first().and_then(literal) {
+                self.errors.insert(message);
+            }
+        }
         syn::visit::visit_expr_method_call(self, call);
     }
 

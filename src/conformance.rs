@@ -133,6 +133,9 @@ pub struct ExpectedEvidence {
     synthesis: Option<crate::science::Synthesis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     judgment: Option<crate::science::Judgment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
+    interpretations: BTreeMap<String, crate::science::Judgment>,
 }
 
 impl ExpectedEvidence {
@@ -147,15 +150,16 @@ impl ExpectedEvidence {
             "case {id} lacks adjudicated evidence"
         );
         let receipt = &entry.receipt;
-        let arguments: BTreeSet<_> = case.query.arguments.iter().copied().collect();
+        // An answer key can list the contributions in any order. Resolve it
+        // once against the unique query arguments before examining the report.
+        let mut positions: BTreeMap<_, _> = case.query.arguments.iter().zip(0..).collect();
+        let order = self
+            .arguments
+            .iter()
+            .filter_map(|arg| positions.remove(&arg.id))
+            .collect::<Vec<_>>();
         ensure!(
-            self.arguments.len() == arguments.len()
-                && self
-                    .arguments
-                    .iter()
-                    .map(|arg| arg.id)
-                    .collect::<BTreeSet<_>>()
-                    == arguments,
+            order.len() == self.arguments.len() && positions.is_empty(),
             "case {id} lacks adjudicated argument contributions"
         );
         let examined = receipt.argument_evidence.iter().map(|arg| &arg.argument);
@@ -174,18 +178,22 @@ impl ExpectedEvidence {
                     .all(|id| receipt.dependencies.contains(id))
             {
                 Some("wrong snapshot or assessment query".into())
-            } else if let Err(error) = receipt.validate_argument_ranges() {
+            } else if let Err(error) = receipt
+                .validate_argument_ranges()
+                .and_then(|_| receipt.validate_interpretations())
+            {
                 Some(error.to_string())
             } else if receipt.judgment != self.judgment {
                 Some("primary scientific judgment differs from the key".into())
-            } else if receipt.synthesis != self.synthesis {
+            } else if receipt.synthesis != self.synthesis
+                || receipt.interpretations != self.interpretations
+            {
                 Some("scientific interpretation differs from the key".into())
             } else {
                 self.check_failure(receipt)
                     .or_else(|| self.branch_failure(receipt))
                     .or_else(|| self.obligation_failure(receipt))
-                    .or_else(|| self.argument_failure(receipt))
-                    .or_else(|| self.witness_failure(receipt))
+                    .or_else(|| self.argument_failure(receipt, &order))
             },
         )
     }
@@ -211,12 +219,12 @@ impl ExpectedEvidence {
             if !self.checks.iter().any(|required| required.concerns(check)) {
                 continue;
             }
-            let owner = receipt
-                .argument_evidence
-                .iter()
-                .find(|arg| arg.checks.contains(&index));
-            if !owner.is_some_and(|arg| {
-                self.assign_check(arg.argument, &receipt.checks, index, &mut assigned)
+            // validate_argument_ranges established disjoint, ordered check ranges.
+            let evidence = &receipt.argument_evidence;
+            let position = evidence.partition_point(|arg| arg.checks.end <= index);
+            if !evidence.get(position).is_some_and(|arg| {
+                arg.checks.start <= index
+                    && self.assign_check(arg.argument, &receipt.checks, index, &mut assigned)
             }) {
                 return Some(format!(
                     "unexpected or contradictory '{}' check",
@@ -276,27 +284,34 @@ impl ExpectedEvidence {
         if tasks.values().any(|message| message.trim().is_empty()) {
             return Some("a structured open task has no display message".into());
         }
-        let keys: BTreeSet<_> = tasks.keys().cloned().collect();
-        if keys == self.tasks {
-            None
-        } else {
-            let missing: Vec<_> = self.tasks.difference(&keys).collect();
-            let extra: Vec<_> = keys.difference(&self.tasks).collect();
-            Some(format!(
-                "open tasks differ: missing {missing:?}, unexpected {extra:?}"
-            ))
+        if tasks.keys().eq(self.tasks.iter()) {
+            return None;
         }
+        let missing: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|key| !tasks.contains_key(key))
+            .collect();
+        let extra: Vec<_> = tasks
+            .keys()
+            .filter(|key| !self.tasks.contains(key))
+            .collect();
+        Some(format!(
+            "open tasks differ: missing {missing:?}, unexpected {extra:?}"
+        ))
     }
 
-    fn argument_failure(&self, receipt: &Receipt) -> Option<String> {
-        for expected in &self.arguments {
-            let Some(arg) = receipt.argument_evidence.iter().find(|arg| {
-                arg.argument == expected.id
-                    && arg.method.as_deref() == Some(&expected.method)
-                    && arg.basis == Some(expected.basis)
-                    && arg.result == expected.result
-                    && arg.conditional_result == expected.conditional_result
-            }) else {
+    fn argument_failure(&self, receipt: &Receipt, order: &[usize]) -> Option<String> {
+        let pairs = self
+            .arguments
+            .iter()
+            .zip(order.iter().map(|&i| &receipt.argument_evidence[i]));
+        for (expected, arg) in pairs.clone() {
+            if arg.method.as_deref() != Some(&expected.method)
+                || arg.basis != Some(expected.basis)
+                || arg.result != expected.result
+                || arg.conditional_result != expected.conditional_result
+            {
                 return Some(format!(
                     "wrong method, basis or standing for argument {}",
                     expected.id
@@ -327,7 +342,7 @@ impl ExpectedEvidence {
         {
             return Some("claim standing differs from its argument contributions".into());
         }
-        None
+        self.witness_failure(receipt, pairs)
     }
 
     fn branch_failure(&self, receipt: &Receipt) -> Option<String> {
@@ -520,6 +535,27 @@ pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
     Ok(results)
 }
 
+/// Stage only complete submissions. The byte limit includes the final newline.
+struct ReportBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for ReportBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.limit - self.bytes.len() {
+            return Err(std::io::Error::other(
+                "conformance report exceeds --max-bytes",
+            ));
+        }
+        self.bytes.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.bytes.flush()
+    }
+}
+
 pub(crate) fn report(
     dir: &SuiteDirectory,
     cases: &Cases,
@@ -527,11 +563,9 @@ pub(crate) fn report(
     work: &SuiteWork,
     archive_budget: u64,
 ) -> Result<Vec<u8>> {
-    // Stage the report until the full suite and its size check have succeeded.
-    let mut buf = crate::wire::LimitedBuffer {
+    let mut buf = ReportBuffer {
         bytes: Vec::new(),
         limit,
-        message: "conformance report exceeds --max-bytes",
     };
     let mut serializer = serde_json::Serializer::pretty(&mut buf);
     let mut map = serializer.serialize_map(Some(cases.len()))?;
@@ -572,22 +606,22 @@ fn visit_cases(
         // Reserve any additional synthesis work before evaluating the case.
         let mut policies = BTreeMap::new();
         for (key, query) in queries {
-            let synthesis = policies.entry(query.policy).or_insert_with(|| {
+            let count = policies.entry(query.policy).or_insert_with(|| {
                 archive
                     .read(&view, query.policy, "read")
-                    .is_ok_and(|policy| {
+                    .map_or(0, |policy| {
                         policy
                             .roles(crate::science::SYNTHESIS_ROLE)
-                            .next()
-                            .is_some()
-                            || policy.roles(crate::science::JUDGMENT_ROLE).next().is_some()
+                            .chain(policy.roles(crate::science::JUDGMENT_ROLE))
+                            .count() as u64
                     })
             });
-            if *synthesis {
-                remaining = remaining
-                    .checked_sub(query.budget.max(1) as u64)
-                    .context("suite exceeds --max-total-steps")?;
-            }
+            let extra = count
+                .checked_mul(query.budget.max(1) as u64)
+                .context("suite step charge overflow")?;
+            remaining = remaining
+                .checked_sub(extra)
+                .context("suite exceeds --max-total-steps")?;
             let receipt = assess_with_inventory(&archive, &view, query, &mut inventory)?.receipt;
             visit(
                 key,
@@ -601,6 +635,31 @@ fn visit_cases(
     }
     Ok(())
 }
+// Retain the submitted names in Grade::differences. Decode the key and the
+// observed label here so both use the same schema and rejection boundary.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Verdict {
+    Pass,
+    Fail,
+    #[serde(rename = "fail+pass")]
+    Mixed,
+    Supported,
+    Refuted,
+    Contested,
+    Unresolved,
+    Unknown,
+    Judgment,
+}
+
+impl Verdict {
+    fn parse(name: &str) -> Result<Self> {
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
+            .ok()
+            .context("unknown outcome")
+    }
+}
+
 fn verdict(receipt: &Receipt) -> String {
     if !receipt.horizon_complete {
         return "unknown".into();
@@ -657,25 +716,13 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
         total: cases.len(),
         ..Grade::default()
     };
-    let vocabulary = [
-        "pass",
-        "fail",
-        "fail+pass",
-        "supported",
-        "refuted",
-        "contested",
-        "unresolved",
-        "unknown",
-    ];
     for (id, case) in cases.iter() {
         ensure!(!case.family.trim().is_empty(), "empty case family");
         let expected = &evidence[id];
         let entry = &submitted[id];
         let got = verdict(&entry.receipt);
-        ensure!(
-            vocabulary.contains(&expected.verdict.as_str()) && vocabulary.contains(&got.as_str()),
-            "unknown outcome"
-        );
+        Verdict::parse(&expected.verdict)?;
+        let observed = Verdict::parse(&got)?;
         let verdict_matches = got == expected.verdict;
         let failure = expected.evidence_failure(id, case, entry)?;
         let correct = usize::from(verdict_matches && failure.is_none());
@@ -688,11 +735,11 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
             grade.evidence_failures.insert(id.clone(), reason);
         }
         if !verdict_matches {
-            match got.as_str() {
-                "pass" | "supported" => grade.incorrect_acceptance += 1,
-                "fail" | "refuted" => grade.incorrect_rejection += 1,
-                "unknown" | "unresolved" => grade.incorrect_abstention += 1,
-                _ => {
+            match observed {
+                Verdict::Pass | Verdict::Supported => grade.incorrect_acceptance += 1,
+                Verdict::Fail | Verdict::Refuted => grade.incorrect_rejection += 1,
+                Verdict::Unknown | Verdict::Unresolved => grade.incorrect_abstention += 1,
+                Verdict::Mixed | Verdict::Contested | Verdict::Judgment => {
                     grade.other_disagreements.insert(id.clone());
                 }
             }

@@ -57,10 +57,14 @@ pub struct ReceiptReplay {
     pub carried_open_tasks: OpenTasks,
 }
 
-/// Limits for a successor only. Omitted values retain the predecessor's budget.
 #[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct ReassessmentLimits {
+    /// Override the saved step budget for the successor only (maximum 100000).
+    #[cfg_attr(feature = "cli", arg(long))]
     pub budget: Option<usize>,
+    /// Override the saved byte limit for the successor only (maximum 134217728 bytes, 128 MiB).
+    #[cfg_attr(feature = "cli", arg(long))]
     pub byte_limit: Option<usize>,
 }
 
@@ -259,19 +263,8 @@ impl ReportedAssessment {
             document.fields.get("score_only").is_none_or(|v| v == true),
             "invalid receipt score request"
         );
-        let expected = if let Some(judgment) = &transcript.judgment {
-            ensure!(
-                transcript.synthesis.is_none()
-                    && judgment
-                        .issued()
-                        .is_none_or(|value| transcript.horizon_complete
-                            && transcript.frontier.is_empty()
-                            && value.calculation.value.closed()
-                            && transcript.dependencies.contains(&value.derivation)),
-                "inconsistent primary judgment"
-            );
-            None
-        } else if document.score_only() {
+        transcript.validate_interpretations()?;
+        let expected = if transcript.judgment.is_some() || document.score_only() {
             None
         } else if transcript.horizon_complete {
             Some(transcript.claim_standing(None)?)

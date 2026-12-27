@@ -80,6 +80,105 @@ fn bytes_at(study: &Study, schema: Id, source: Id, fields: Value) -> Result<Id> 
 }
 
 #[test]
+fn token_matches_obey_the_window_limit_even_without_an_explicit_range() -> Result<()> {
+    let mut study = Study::new()?;
+    let tag = study.define(
+        json!({"type":"datatype","constructors":{"tag":[]},"tokens":{"tag":"4142"}}),
+        vec![],
+    )?;
+    let policy = study.grants(Permissions {
+        limits: ScienceLimits {
+            source_bytes: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
+    let source = study.db.blob(b"AB", study.access)?.id;
+    for fields in [
+        json!({"value":["tag"]}),
+        json!({"value":["tag"],"byte_range":[0,2]}),
+    ] {
+        let id = bytes_at(&study, tag, source, fields)?;
+        let head = study.db.snapshot_id("whole input", Default::default())?;
+        rejects(
+            study.db.compute(head, policy, id, None, 1000),
+            Problem::Limit,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -> Result<()> {
+    use naome_protocol::evaluation::{assess, assess_with_coverage};
+    let mut study = Study::new()?;
+    let tag = study.define(
+        json!({"type":"datatype","constructors":{"tag":[]},"tokens":{"tag":"4141"}}),
+        vec![],
+    )?;
+    let rule = study.define(
+        json!({"type":"rule","parameters":["x"],"steps":[
+            {"op":"input","name":"x"},{"op":"equal","left":0,"right":0}]}),
+        vec![named("parameter", "x", tag)],
+    )?;
+    let policy = study.grants(Permissions {
+        limits: ScienceLimits {
+            source_bytes: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
+    let data = [b'A'; 4096];
+    let full = study.db.blob(b"AA", study.access)?.id;
+    let blob = study.db.blob(&data, study.access)?.id;
+    let file = study.db.capture(&data[..], MEDIA, 512, study.access)?;
+    let chunk = Id::blob(&data[..512]);
+    let query = |source, range: Option<[usize; 2]>| {
+        let mut fields = json!({"value":["tag"]});
+        if let Some(window) = range {
+            fields["byte_range"] = json!(window);
+        }
+        let id = bytes_at(&study, tag, source, fields)?;
+        study.submission(rule, json!({"predicate":"consistent"}), "x", id, policy)
+    };
+    let mut baseline = query(full, None)?;
+    let cases = [
+        (query(full, Some([0, 2]))?, full, 2),
+        (query(blob, Some([511, 513]))?, blob, 4096),
+        (query(file, Some([512, 514]))?, chunk, 512),
+        (query(file, Some([511, 513]))?, chunk, 1024),
+    ];
+    let head = study.db.snapshot("same inventory", Default::default())?;
+    // The scan charges records. An identity match needs no extra fetch.
+    // Each reader additionally pays for its grant once and every block.
+    let mut scan = 0;
+    for &id in head.objects.iter().filter(|id| id.is_record()) {
+        scan += study.db.resolve(&head, id, "read")?.len();
+    }
+    baseline.byte_limit = scan;
+    assert_eq!(
+        assess(&study.db, &head, &baseline)?.result,
+        Some(Standing::Supported)
+    );
+    for (mut q, block, charge) in cases {
+        q.byte_limit = scan + PUBLIC.len() + charge - 1;
+        let (receipt, gaps) = assess_with_coverage(&study.db, &head, &q)?;
+        assert_eq!(receipt.result, Some(Standing::Unresolved), "{charge}");
+        assert!(gaps.byte_budget.contains(&block), "{charge}: {gaps:?}");
+        assert!(
+            receipt
+                .open_tasks
+                .keys()
+                .any(|key| key.code == "source_byte_budget_exhausted")
+        );
+        q.byte_limit += 1;
+        let actual = assess(&study.db, &head, &q)?;
+        assert_eq!(actual.result, Some(Standing::Supported), "{charge}");
+    }
+    Ok(())
+}
+
+#[test]
 fn no_invalid_or_unchecked_layout_can_certify_a_file() -> Result<()> {
     let mut study = Study::new()?;
     let raw = study.define(json!({"type":"bytes"}), vec![])?;
@@ -289,7 +388,7 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
     use crate::support::fixture;
     use naome_protocol::{
         profile::PUBLIC,
-        review::{Purpose, RejectionCode, ReviewRequest, ReviewStanding},
+        review::{RejectionCode, ReviewRequest, ReviewStanding},
     };
     let mut study = Study::with_access(Id::blob(PUBLIC))?;
     let count = study.count()?;
@@ -309,11 +408,12 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
         ]
     }), ["change","start","end"].map(|name| named("parameter",name,count)).into())?;
     let file = study.db.capture(&b"abcdefgh"[..], MEDIA, 2, study.access)?;
-    let restricted = study
-        .db
-        .capture(&b"ijklmnop"[..], MEDIA, 2, Id::blob(READ_ONLY))?;
+    let restricted =
+        study
+            .db
+            .capture(&b"ijklmnop"[..], MEDIA, 2, support::audit_grant(&study.db)?)?;
     let cut = study.db.snapshot("capture", Default::default())?;
-    // A public descriptor does not confer training rights on read-only blocks.
+    // The descriptor may be public while its blocks carry a custom grant.
     let limited = study
         .db
         .document(&study.db.read(&cut, restricted, "read")?, study.access)?;
@@ -419,9 +519,9 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
     for view in [&study.db.head(before)?, &after, &current] {
         assert_eq!(peer.merge_head(&study.db, view.id()?)?, view.id()?);
     }
-    let review = |db: &Archive, head, receipt, purpose, standing| -> Result<_> {
+    let review = |db: &Archive, head, receipt, standing| -> Result<_> {
         let request: ReviewRequest = serde_json::from_value(json!({
-            "horizon":head,"feature_cutoff":before,"policy":policy,"purpose":purpose,"standing":standing,
+            "horizon":head,"feature_cutoff":before,"policy":policy,"standing":standing,
             "independent_roles":[],"cases":[{"features":[study.source],"partition":"one",
                 "receipt":receipt,"origin":"observed"}]
         }))?;
@@ -469,23 +569,15 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
         assert!(hit.by_kind["assessment"].contains(&prior));
         checked(db, head, &q, Standing::Supported)?;
         checked(db, now, &q, Standing::Unresolved)?;
-        assert!(db.resolve_head(head, prior, "train").is_ok());
-        assert!(db.resolve_head(head, private, "train").is_err());
-        let current_review = |id, purpose| review(db, head, id, purpose, ReviewStanding::Current);
-        assert_eq!(current_review(prior, Purpose::Train)?, None);
-        assert_eq!(current_review(private, Purpose::Read)?, None);
+        for id in [prior, private] {
+            assert!(db.resolve_head(head, id, "audit").is_err());
+            assert_eq!(review(db, head, id, ReviewStanding::Current)?, None);
+        }
         assert_eq!(
-            current_review(private, Purpose::Train)?,
-            Some(RejectionCode::InputUnavailable)
-        );
-        assert_eq!(
-            review(db, now, prior, Purpose::Read, ReviewStanding::Current)?,
+            review(db, now, prior, ReviewStanding::Current)?,
             Some(RejectionCode::ReassessmentRequired)
         );
-        assert_eq!(
-            review(db, now, prior, Purpose::Read, ReviewStanding::Historical)?,
-            None
-        );
+        assert_eq!(review(db, now, prior, ReviewStanding::Historical)?, None);
     }
     // A once-proven exclusion cannot be reused when the recipient loses a
     // block needed to reproduce the range. The sender retains its own view.
@@ -499,24 +591,9 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
     let open = peer.impact_head(head, outside, 1000, Some(policy))?;
     assert!(open.needs_reassessment["occurrence"].contains(&input));
     assert!(open.needs_reassessment["assessment"].contains(&prior));
-    assert!(
-        review(
-            &peer,
-            head,
-            prior,
-            Purpose::Train,
-            ReviewStanding::Historical
-        )?
-        .is_some()
-    );
+    assert!(review(&peer, head, prior, ReviewStanding::Historical)?.is_some());
     assert_eq!(
-        review(
-            &study.db,
-            head,
-            prior,
-            Purpose::Train,
-            ReviewStanding::Current
-        )?,
+        review(&study.db, head, prior, ReviewStanding::Current)?,
         None
     );
     Ok(())

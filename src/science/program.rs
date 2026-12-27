@@ -6,11 +6,14 @@ use super::{
     Value,
     definition::{Bindings, Named, Type, label},
     evaluator::Clause,
-    evidence::{Evidence, Predicate, Ranges, RecordInput, Test},
+    evidence::{Evidence, ObservationRoles, Predicate, Ranges, RecordInput, Test},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +23,8 @@ pub(super) struct Body {
     steps: Vec<Op>,
     #[serde(default)]
     requires: Vec<usize>,
+    #[serde(default, deserialize_with = "crate::profile::unique_json::set")]
+    recorded: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -138,71 +143,60 @@ impl Register {
 
 pub(super) struct Program {
     pub signature: Signature,
-    pub predicate: Option<Box<Predicate>>,
     code: Code,
 }
 
-enum Code {
+pub(super) struct Instructions {
+    steps: Vec<(Op, Option<Id>)>,
+    requires: Vec<usize>,
+}
+
+pub(super) enum Code {
     Wasm(super::portable::Module),
-    Steps {
-        steps: Vec<(Op, Option<Id>)>,
-        requires: Vec<usize>,
-    },
-    Cases {
-        id: Id,
-        clauses: Vec<Clause>,
-    },
-    Machine {
-        id: Id,
-        operations: [Id; 4],
-    },
+    Steps(Instructions),
+    Cases { id: Id, clauses: Vec<Clause> },
+    Machine { id: Id, operations: [Id; 4] },
 }
 
 #[derive(Default)]
 pub(super) struct Signature {
     pub parameters: Vec<(String, Id)>,
     pub output: Option<Id>,
-}
-
-impl Program {
-    // A machine binds four ordinary programs, with the initial result fixing the state type.
-    pub fn machine(
-        id: Id,
-        parameters: Vec<String>,
-        links: &mut Bindings<'_>,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<Self> {
-        let signature = Signature::bind(parameters, links, engine, depth)?;
-        let [init, halt, step, output] = MACHINE_OPERATIONS.map(|role| links.one(role));
-        let [initialize, halt, step, output] = [init?, halt?, step?, output?];
-        let init = engine.definition(initialize, depth)?;
-        let init = &init.function()?.signature;
-        let state = init.output.context(Incompatible)?;
-        init.check_inputs(signature.kinds())?;
-        for (function, result) in [
-            (halt, None),
-            (step, Some(state)),
-            (output, signature.output),
-        ] {
-            let definition = engine.definition(function, depth)?;
-            let signature = &definition.function()?.signature;
-            ensure!(signature.output == result, Incompatible);
-            signature.check_inputs([Some(state)].into_iter())?;
-        }
-        Ok(Self {
-            signature,
-            predicate: None,
-            code: Code::Machine {
-                id,
-                operations: [initialize, halt, step, output],
-            },
-        })
-    }
+    pub predicate: Option<Box<Predicate>>,
 }
 
 impl Signature {
-    pub(super) fn kinds(&self) -> impl Iterator<Item = Option<Id>> {
+    // A machine binds four ordinary programs, with the initial result fixing the state type.
+    pub fn machine(
+        self,
+        id: Id,
+        links: &mut Bindings<'_>,
+        engine: &mut Engine<'_>,
+        depth: usize,
+    ) -> Result<Type> {
+        let [init, halt, step, output] = MACHINE_OPERATIONS.map(|role| links.one(role));
+        let [initialize, halt, step, output] = [init?, halt?, step?, output?];
+        let init = &engine
+            .inspect_import(initialize, depth)?
+            .function()?
+            .signature;
+        let state = init.output.context(Incompatible)?;
+        init.check_inputs(self.kinds())?;
+        for (function, result) in [(halt, None), (step, Some(state)), (output, self.output)] {
+            let signature = &engine
+                .inspect_import(function, depth)?
+                .function()?
+                .signature;
+            ensure!(signature.output == result, Incompatible);
+            signature.check_inputs([Some(state)].into_iter())?;
+        }
+        Ok(self.program(Code::Machine {
+            id,
+            operations: [initialize, halt, step, output],
+        }))
+    }
+
+    fn kinds(&self) -> impl Iterator<Item = Option<Id>> {
         self.parameters.iter().map(|(_, kind)| Some(*kind))
     }
 
@@ -218,10 +212,11 @@ impl Signature {
         depth: usize,
     ) -> Result<Self> {
         ensure!(
-            (1..=engine.grants.limits.arity).contains(&names.len()),
+            names.len() <= engine.grants.limits.arity
+                && (!names.is_empty() || links.contains("result-type")),
             Invalid
         );
-        let mut parameters = Vec::new();
+        let mut parameters = Vec::with_capacity(names.len());
         for name in names {
             ensure!(label(&name), Invalid);
             let kind = links.named("parameter", &name)?;
@@ -232,7 +227,11 @@ impl Signature {
         if let Some(kind) = output {
             engine.definition(kind, depth)?.data_type()?;
         }
-        Ok(Self { parameters, output })
+        Ok(Self {
+            parameters,
+            output,
+            predicate: None,
+        })
     }
 
     pub fn parameters_for(&self, expected: Option<Id>) -> Result<&[(String, Id)]> {
@@ -240,20 +239,11 @@ impl Signature {
         Ok(&self.parameters)
     }
 
-    pub fn with_cases(self, id: Id, clauses: Vec<Clause>) -> Program {
-        Program {
+    pub fn program(self, code: Code) -> Type {
+        Type::Program(Rc::new(Program {
             signature: self,
-            predicate: None,
-            code: Code::Cases { id, clauses },
-        }
-    }
-
-    pub fn with_module(self, module: super::portable::Module) -> Program {
-        Program {
-            signature: self,
-            predicate: None,
-            code: Code::Wasm(module),
-        }
+            code,
+        }))
     }
 }
 
@@ -274,13 +264,44 @@ impl Body {
             .flatten()
     }
 
+    /// Keep a single description of which instructions actually read records
+    /// for binding, scoped notices, impact and review of signed arguments.
+    pub(super) fn observation_roles(&self, arity: usize) -> Result<ObservationRoles> {
+        let mut fields = Test::validate(self.observations(), arity, &self.recorded)?;
+        fields.extend(self.steps.iter().filter_map(|step| match step {
+            Read(input) => input.field_operand(),
+            _ => None,
+        }));
+        ensure!(
+            self.recorded.len() <= arity
+                && self
+                    .recorded
+                    .iter()
+                    .all(|role| fields.contains(role.as_str())),
+            Invalid
+        );
+        let mut roles = ObservationRoles::default();
+        for step in &self.steps {
+            match step {
+                Read(input) => fields.extend(input.occurrence()),
+                Ranges(input) => {
+                    roles.ranges.insert(input.role.clone());
+                    fields.insert(&input.role);
+                }
+                _ => {}
+            }
+        }
+        roles.records.extend(fields.into_iter().map(str::to_owned));
+        Ok(roles)
+    }
+
     pub fn bind(
         self,
         links: &mut Bindings<'_>,
         method: bool,
         engine: &mut Engine<'_>,
         depth: usize,
-    ) -> Result<Program> {
+    ) -> Result<Type> {
         let limits = engine.grants.limits;
         ensure!(
             (1..=limits.program_steps).contains(&self.steps.len())
@@ -289,18 +310,22 @@ impl Body {
                 && method == links.contains("result-type"),
             Invalid
         );
-        if let Some(name) = &self.predicate {
+        let observations = if let Some(name) = &self.predicate {
             ensure!(
                 !method && label(name) && self.parameters.is_empty(),
                 Invalid
             );
-            Test::validate(self.observations(), limits.arity)?;
-        }
+            self.observation_roles(limits.arity)?
+        } else {
+            ensure!(self.recorded.is_empty(), Invalid);
+            ObservationRoles::default()
+        };
         let Self {
             predicate,
             parameters,
             mut steps,
             requires,
+            recorded,
         } = self;
         // A step can use only earlier results. Resolve all references, including
         // those in unselected arms, before executing the first instruction.
@@ -312,7 +337,7 @@ impl Body {
             .collect::<BTreeMap<_, _>>();
         ensure!(positions.len() == parameters.len(), Invalid);
         let mut score = None;
-        let mut predicate = predicate.map(Predicate::new);
+        let mut predicate = predicate.map(|name| Predicate::new(name, recorded, observations));
         for (index, op) in steps.iter_mut().enumerate() {
             let mut mark = |i: &usize| -> Result<()> {
                 ensure!(Some(*i) != score, Invalid);
@@ -397,7 +422,10 @@ impl Body {
             Invalid
         );
         let signature = if predicate.is_some() {
-            Signature::default()
+            Signature {
+                predicate,
+                ..Signature::default()
+            }
         } else {
             Signature::bind(parameters, links, engine, depth)?
         };
@@ -417,21 +445,21 @@ impl Body {
             };
             let reference = if let Some(role) = role {
                 let id = links.named(role, &index.to_string())?;
-                engine.definition(id, depth)?;
+                if role == "function" {
+                    engine.inspect_import(id, depth)?.function()?;
+                } else {
+                    engine.definition(id, depth)?;
+                }
                 Some(id)
             } else {
                 None
             };
             bound.push((op, reference));
         }
-        Ok(Program {
-            signature,
-            predicate,
-            code: Code::Steps {
-                steps: bound,
-                requires,
-            },
-        })
+        Ok(signature.program(Code::Steps(Instructions {
+            steps: bound,
+            requires,
+        })))
     }
 }
 
@@ -451,7 +479,17 @@ impl Engine<'_> {
                 && let Some(id) = fields.remove(name.as_str())
             {
                 ensure!(id == *target, Invalid);
-                args.push(self.json_input(*kind, &self.target.fields)?);
+                let value = match self.target.formal_goal()? {
+                    Some(goal) => self.json_input(
+                        *kind,
+                        BTreeMap::from([
+                            ("predicate", &self.target.fields["predicate"]),
+                            (goal.name, goal.value),
+                        ]),
+                    )?,
+                    None => self.json_input(*kind, &self.target.fields)?,
+                };
+                args.push(value);
             } else {
                 let id = inputs.remove(name.as_str()).context(Invalid)?;
                 args.push(self.data(id, depth + 1)?);
@@ -465,8 +503,8 @@ impl Engine<'_> {
     }
 
     pub(super) fn call(&mut self, id: Id, inputs: &[Value], depth: usize) -> Result<Value> {
-        let definition = self.definition(id, depth)?;
-        self.run(definition.function()?, inputs, depth, None)
+        let program = self.function(id, depth)?;
+        self.run(&program, inputs, depth, None)
     }
 
     pub(super) fn run(
@@ -477,7 +515,10 @@ impl Engine<'_> {
         mut evidence: Option<&mut Evidence<'_>>,
     ) -> Result<Value> {
         // Only the entry point has access to assessment evidence.
-        ensure!(p.predicate.is_some() == evidence.is_some(), Incompatible);
+        ensure!(
+            p.signature.predicate.is_some() == evidence.is_some(),
+            Incompatible
+        );
         p.signature.check_inputs(args.iter().map(Value::kind))?;
         let result = match &p.code {
             Code::Wasm(module) => module.evaluate(self, args, p.signature.output, depth)?,
@@ -489,7 +530,8 @@ impl Engine<'_> {
                     .machines
                     .get(id)
                     .context(UnapprovedMachine(*id))?;
-                self.machines
+                self.trace
+                    .machines
                     .entry(*id)
                     .or_insert(super::MachineUse {
                         limit,
@@ -504,13 +546,17 @@ impl Engine<'_> {
                         break self.call(output, input, depth + 1)?;
                     }
                     // Recursive invocations share the policy's transition allowance.
-                    let usage = self.machines.get_mut(id).context(UnapprovedMachine(*id))?;
+                    let usage = self
+                        .trace
+                        .machines
+                        .get_mut(id)
+                        .context(UnapprovedMachine(*id))?;
                     ensure!(usage.transitions < usage.limit, MachineLimit(*id));
                     usage.transitions += 1;
                     state = self.call(step, input, depth + 1)?;
                 }
             }
-            Code::Steps { steps, requires } => {
+            Code::Steps(Instructions { steps, requires }) => {
                 let mut registers = Vec::with_capacity(steps.len());
                 for (op, reference) in steps {
                     self.charge(depth)?;
@@ -630,7 +676,7 @@ impl Engine<'_> {
                 let record = &registers[*record];
                 let Known(value) = record else {
                     let Type::Structure(fields) =
-                        &*self.types[&record.kind().context(Incompatible)?]
+                        &self.types[&record.kind().context(Incompatible)?]
                     else {
                         bail!(Incompatible)
                     };
@@ -639,7 +685,7 @@ impl Engine<'_> {
                 let super::Members::Fields(fields) = self.group(value)? else {
                     bail!(Incompatible)
                 };
-                self.values[fields.get(name.as_str()).context(Invalid)?].clone()
+                fields.get(name.as_str()).context(Invalid)?.clone()
             }
             At { sequence, index } => {
                 let sequence = &registers[*sequence];
@@ -657,11 +703,10 @@ impl Engine<'_> {
                 let Known(value) = seq else {
                     return Ok(Pending(Some(quantity)));
                 };
-                Value::Number {
+                Value::normalized(
                     quantity,
-                    value: Fraction::new(self.sequence(value)?.len() as i64, 1)?,
-                    unit: None,
-                }
+                    Fraction::integer(self.sequence(value)?.len() as i128),
+                )
             }
             Add(b) | Subtract(b) | Multiply(b) | Divide(b) => {
                 let (l, r) = pair(b);
@@ -675,7 +720,7 @@ impl Engine<'_> {
                     self.types[&l.kind().context(Incompatible)?].scalar()?;
                 } else if let Some(kind) = l.kind() {
                     ensure!(
-                        !matches!(&*self.types[&kind], Type::Structure(_) | Type::Sequence(_)),
+                        !matches!(&self.types[&kind], Type::Structure(_) | Type::Sequence(_)),
                         Incompatible
                     );
                 }
@@ -754,7 +799,7 @@ impl Engine<'_> {
                     // Neither case executes the body. An empty fold needs only the
                     // already bound signature. A pending call requests it as usual.
                     let definition = if pending {
-                        self.definition(function, depth + 1)?
+                        self.inspect_import(function, depth + 1)?
                     } else {
                         self.types[&function].clone()
                     };
@@ -801,10 +846,7 @@ impl Engine<'_> {
     }
 
     fn item_kind(&self, sequence: &Register) -> Result<Id> {
-        let Type::Sequence(kind) = *self.types[&sequence.kind().context(Incompatible)?] else {
-            bail!(Incompatible)
-        };
-        Ok(kind)
+        self.types[&sequence.kind().context(Incompatible)?].item()
     }
 
     pub(super) fn group(&self, value: &Value) -> Result<&super::Members<'_>> {
@@ -851,9 +893,9 @@ impl Engine<'_> {
                     Incompatible
                 );
                 let divide = matches!(op, Divide(_));
-                let mut expected = dim_a.clone();
+                let mut expected = dim_a.as_ref().clone();
                 expected.add(dim_b, if divide { -1 } else { 1 })?;
-                ensure!(&expected == dim, Incompatible);
+                ensure!(&expected == dim.as_ref(), Incompatible);
                 kind
             }
             _ => bail!(Invalid),
@@ -871,10 +913,6 @@ impl Engine<'_> {
             Add(_) | Subtract(_) => x.plus(y, matches!(op, Subtract(_)))?,
             _ => x.product(y, matches!(op, Divide(_)))?,
         };
-        Ok(Known(Value::Number {
-            quantity,
-            value,
-            unit: None,
-        }))
+        Ok(Known(Value::normalized(quantity, value)))
     }
 }

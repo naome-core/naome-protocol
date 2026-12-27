@@ -439,7 +439,7 @@ fn context_links_preserve_the_typed_grammar_and_scope() -> Result<()> {
     let plan = s.put(Kind::Plan, json!({}), vec![link("question", question)])?;
     let another = s.put(Kind::Plan, json!({"design":"alternative"}), vec![])?;
     let denied =
-        s.db.blob(br#"{"purposes":[],"version":1}"#, Id::blob(READ_ONLY))?
+        s.db.blob(br#"{"purposes":[],"version":1}"#, Id::blob(PUBLIC))?
             .id;
     let hidden = s.db.document(
         &Document::new(
@@ -453,7 +453,7 @@ fn context_links_preserve_the_typed_grammar_and_scope() -> Result<()> {
     )?;
     let outside = s.db.document(
         &Document::new(Kind::Plan, "elsewhere", SCOPE, json!({}), vec![])?,
-        Id::blob(READ_ONLY),
+        Id::blob(PUBLIC),
     )?;
     let policy = s.policy(None)?;
     for (extra, problem) in [
@@ -1025,6 +1025,241 @@ fn asymmetric_ranges_and_a_forecast_are_independent_of_calibration() -> Result<(
             },
             Problem::Unadmitted(low),
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_extra_binding_never_removes_the_source_of_a_checked_operand() -> Result<()> {
+    let (mut s, _, unit) = Study::with_unit([1, 1])?;
+    let rule = s.define(
+        json!({"type":"rule","predicate":"margin","parameters":[],"steps":[
+            {"op":"read","kind":"occurrence","role":"sample","field":"extent"},
+            {"op":"constant","value":100},{"op":"greater","left":0,"right":1}
+        ]}),
+        vec![named("result-kind", "0", unit), named("unit", "1", unit)],
+    )?;
+    let policy = s.notice_policy(None)?;
+    let bytes = b"measured extent";
+    let source = Id::blob(bytes);
+    let sample = s.put(
+        Kind::Occurrence,
+        json!({"extent":129,"unit":"m"}),
+        vec![link("source-input", source)],
+    )?;
+    let query = |extra| {
+        let mut inputs = vec![link("sample", sample)];
+        if let Some(role) = extra {
+            inputs.push(link(role, sample));
+        }
+        s.bound_query(rule, json!({"predicate":"margin"}), inputs, policy)
+    };
+    let queries = [query(None)?, query(Some("reading"))?, query(Some("other"))?];
+    let missing = s.db.snapshot("missing source", Default::default())?;
+    s.db.blob(bytes, s.access)?;
+    let complete = s.db.snapshot("source recovered", [missing.id()?].into())?;
+    checked(&s.db, complete.id()?, &queries[0], Standing::Supported)?;
+    let withdrawal = s.put(
+        Kind::Notice,
+        json!({"action":"withdraw","reason":"source was mistranscribed"}),
+        vec![link("target", source)],
+    )?;
+    crate::support::fixture::sign(&s.db, withdrawal, SCOPE, "notice", 10)?;
+    let revoked =
+        s.db.snapshot("signed withdrawal", [complete.id()?].into())?;
+    let impact =
+        s.db.impact_with_policy(&revoked, withdrawal, 1000, Some(policy))?;
+    for q in &queries {
+        let current = naome_protocol::evaluation::assess(&s.db, &revoked, q)?;
+        assert_eq!(current.result, Some(Standing::Unresolved));
+        assert_eq!(current.applicable_notices, [withdrawal].into());
+        assert!(current.frontier.is_empty() && current.dependencies.contains(&source));
+        assert!(impact.by_kind["argument"].contains(&q.arguments[0]));
+    }
+    checked(&s.db, complete.id()?, &queries[0], Standing::Supported)?;
+    s.db.withdraw(source)?;
+    for head in [&missing, &complete] {
+        for q in &queries {
+            let (r, coverage) = naome_protocol::evaluation::assess_with_coverage(&s.db, head, q)?;
+            assert_eq!(r.result, Some(Standing::Unresolved), "{q:?}");
+            assert_eq!(r.frontier, [source].into());
+            assert_eq!(coverage.unavailable_input, r.frontier);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_withdrawals_follow_all_observations_regardless_of_operand_name() -> Result<()> {
+    for role in ["reading", "reference", "outcome"] {
+        let mut s = Study::new()?;
+        let rule = s.define(
+            json!({"type":"rule","predicate":"consistent","parameters":[],"steps":[
+                {"op":"observe","test":"all","role":"sample","field":"valid","value":true},
+                {"op":"observe","test":"all","role":role,"field":"valid","value":true},
+                {"op":"and","left":0,"right":1}
+            ]}),
+            vec![],
+        )?;
+        let policy = s.notice_policy(None)?;
+        let source = s.db.blob(b"original", s.access)?.id;
+        let make = |event, inputs| {
+            s.put(
+                Kind::Occurrence,
+                json!({"valid":true,"mode":"axis","event":event}),
+                inputs,
+            )
+        };
+        let control = make(1, vec![])?;
+        let query = |event| {
+            let sample = make(event, vec![link("source-input", source)])?;
+            s.bound_query(
+                rule,
+                json!({"predicate":"consistent"}),
+                vec![link("sample", sample), link(role, control)],
+                policy,
+            )
+        };
+        let mixed = query(2)?;
+        let disjoint = query(1)?;
+        let before = s.db.snapshot_id("observations", Default::default())?;
+        let (receipt, original) = s.db.assess_and_deposit(before, &mixed)?;
+        assert_eq!(original.result, Some(Standing::Supported));
+        let notice = s.put(
+            Kind::Notice,
+            json!({"action":"withdraw","interval":[2,2],"reason":"misread"}),
+            vec![link("target", source)],
+        )?;
+        crate::support::fixture::sign(&s.db, notice, SCOPE, "notice", 10)?;
+        let after = s.db.snapshot_id("scoped withdrawal", [before].into())?;
+        let impact = s.db.impact_head(after, notice, 1000, Some(policy))?;
+        assert!(impact.by_kind["argument"].contains(&mixed.arguments[0]));
+        assert!(!impact.by_kind["argument"].contains(&disjoint.arguments[0]));
+        checked(&s.db, after, &mixed, Standing::Unresolved)?;
+        checked(&s.db, after, &disjoint, Standing::Supported)?;
+        assert!(s.db.replay_local_assessment(receipt)?.matches);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rule_can_compare_documented_fields_without_weakening_another_use() -> Result<()> {
+    let (mut s, _, unit) = Study::with_unit([1, 1])?;
+    let mut rule = |recorded: Value| {
+        s.define(
+            json!({"type":"rule","predicate":"increased","parameters":[],
+                "recorded":recorded,"steps":[
+                    {"op":"read","kind":"occurrence","role":"start","field":"ticks","index":0},
+                    {"op":"read","kind":"occurrence","role":"end","field":"ticks","index":1},
+                    {"op":"greater","left":1,"right":0}]}),
+            vec![
+                named("result-kind", "0", unit),
+                named("result-kind", "1", unit),
+            ],
+        )
+    };
+    let both = rule(json!(["start", "end"]))?;
+    let mixed = rule(json!(["start"]))?;
+    let unused = rule(json!(["absent"]))?;
+    let duplicate = rule(json!(["start", "start"]))?;
+    let policy = s.policy(None)?;
+    let refused = s.policy(Some(both))?;
+    let source = Id::blob(b"report not yet available");
+    let measurement = |ticks| {
+        s.put(
+            Kind::Occurrence,
+            json!({"ticks":ticks,"unit":"m"}),
+            vec![link("source-input", source)],
+        )
+    };
+    let increasing = measurement([10, 15])?;
+    let decreasing = measurement([15, 10])?;
+    let extra = s.put(Kind::Plan, json!({}), vec![link("input", increasing)])?;
+    let query = |rule, id, assumption: Option<Id>| {
+        let mut inputs = vec![link("start", id), link("end", id)];
+        if let Some(record) = assumption {
+            inputs.push(link("assumption", record));
+        }
+        s.bound_query(rule, json!({"predicate":"increased"}), inputs, policy)
+    };
+    let positive = query(both, increasing, None)?;
+    let negative = query(both, decreasing, None)?;
+    let required = [
+        query(mixed, increasing, None)?,
+        query(both, increasing, Some(increasing))?,
+        query(both, increasing, Some(extra))?,
+        query(unused, increasing, None)?,
+        query(duplicate, increasing, None)?,
+        Query {
+            policy: refused,
+            ..positive.clone()
+        },
+    ];
+    let head = s.db.snapshot("documented fields", Default::default())?;
+    for (q, expected) in [
+        (&positive, Standing::Supported),
+        (&negative, Standing::Refuted),
+    ] {
+        let r = naome_protocol::evaluation::assess(&s.db, &head, q)?;
+        assert_eq!(r.result, Some(expected));
+        assert!(r.frontier.is_empty());
+    }
+    for q in &required {
+        let r = naome_protocol::evaluation::assess(&s.db, &head, q)?;
+        assert_eq!(r.result, Some(Standing::Unresolved));
+        assert_eq!(r.frontier, [source].into());
+    }
+    s.db.blob(b"report not yet available", s.access)?;
+    let covered = s.db.snapshot_id("report recovered", [head.id()?].into())?;
+    for q in &required[..3] {
+        checked(&s.db, covered, q, Standing::Supported)?;
+    }
+    for (q, id) in required[3..5].iter().zip([unused, duplicate]) {
+        unresolved(&s.db, covered, q, Problem::InvalidDefinition(id))?;
+    }
+    unresolved(&s.db, covered, &required[5], Problem::Unadmitted(both))?;
+    Ok(())
+}
+
+#[test]
+fn presence_and_an_alias_cannot_substitute_for_a_checked_read() -> Result<()> {
+    let mut study = Study::new()?;
+    let reading = study.diary("Ada", 1, 13)?;
+    let define = |s: &mut Study, recorded: Value| {
+        s.define(
+            json!({"type":"rule","predicate":"reports","parameters":[],
+            "recorded":recorded,"requires":[1],"steps":[
+                {"op":"observe","test":"all","role":"sample","field":"copy","value":1},
+                {"op":"observe","test":"present","role":"reading"},
+                {"op":"and","left":0,"right":1}
+            ]}),
+            vec![],
+        )
+    };
+    let checked = define(&mut study, json!(["sample"]))?;
+    let unchecked = define(&mut study, json!(["reading"]))?;
+    let obsolete = study.observation_rule(
+        json!([{
+            "op":"observe","test":"difference","field":"days","unit":"unit",
+            "matching":[],"compare":{"above":"threshold"}
+        }]),
+        &[],
+        vec![],
+    )?;
+    let policy = study.policy(None)?;
+    for (rule, error) in [
+        (checked, Problem::UnboundEvidence(reading)),
+        (unchecked, Problem::InvalidDefinition(unchecked)),
+        (obsolete, Problem::InvalidDefinition(obsolete)),
+    ] {
+        let query = study.bound_query(
+            rule,
+            json!({"predicate":"reports","unit":"days","threshold":2}),
+            vec![link("sample", reading), link("reading", reading)],
+            policy,
+        )?;
+        let head = study.db.snapshot_id("binding only", Default::default())?;
+        unresolved(&study.db, head, &query, error)?;
     }
     Ok(())
 }

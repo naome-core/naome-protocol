@@ -17,13 +17,12 @@ pub(crate) use backlinks::BacklinkIndex;
 pub use snapshot::{InventoryBudgetExceeded, Snapshot};
 pub(crate) use snapshot::{InventoryReader, ReadBudget};
 
-use crate::profile::ReviewAccess;
+pub(crate) use crate::profile::AccessUse;
 use crate::{
-    profile::{Document, Kind, PROFILE, PUBLIC, READ_ONLY, allows, supported_profile},
+    profile::{Document, Kind, PROFILE, PROFILE_ID, PUBLIC, allows},
     wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, bail, ensure};
-pub(crate) use derived_access::AccessUse;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -48,6 +47,22 @@ pub(crate) struct DependencyWalk {
     pub closure: Closure,
     pub step_budget: BTreeSet<Id>,
     pub depth_limit: BTreeSet<Id>,
+}
+
+/// Follow each reachable ID once, in depth-first order. The caller checks
+/// access and determines which links and resource charges apply to this use.
+pub(crate) fn reachable(
+    roots: impl IntoIterator<Item = Id>,
+    mut visit: impl FnMut(Id, &mut Vec<Id>) -> Result<()>,
+) -> Result<BTreeSet<Id>> {
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if seen.insert(id) {
+            visit(id, &mut pending)?;
+        }
+    }
+    Ok(seen)
 }
 
 /// A suffix of the record order in the report's immutable snapshot.
@@ -297,7 +312,7 @@ impl Archive {
         }
         tx.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
         tx.execute_batch(schema::ARCHIVE)?;
-        for bytes in [PUBLIC, READ_ONLY, PROFILE] {
+        for bytes in [PUBLIC, PROFILE] {
             archive.blob(bytes, Id::blob(PUBLIC))?;
         }
         tx.commit()?;
@@ -341,9 +356,7 @@ impl Archive {
     }
     pub fn withdraw(&self, id: Id) -> Result<()> {
         ensure!(
-            !id.is_record()
-                && ![Id::blob(PUBLIC), Id::blob(READ_ONLY)].contains(&id)
-                && supported_profile(id).is_none(),
+            !id.is_record() && ![Id::blob(PUBLIC), *PROFILE_ID].contains(&id),
             "withdraw a non-bootstrap payload"
         );
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
@@ -396,38 +409,6 @@ impl Archive {
         self.check_access(access, |policy| allows(policy, "read"))?;
         Ok(bytes)
     }
-    pub(crate) fn resolve_for_review(
-        &self,
-        s: &Snapshot,
-        id: Id,
-        access: &ReviewAccess<'_>,
-    ) -> Result<Vec<u8>> {
-        InventoryReader::materialized(self, s)
-            .resolve_with(id, false, AccessUse::Review(access))
-            .map(|(bytes, _)| bytes)
-    }
-    pub(crate) fn readable(&self, s: &Snapshot, id: Id) -> Result<Id> {
-        InventoryReader::materialized(self, s).readable(id)
-    }
-
-    fn read_access_with(
-        &self,
-        id: Id,
-        mut contains: impl FnMut(Id) -> Result<bool>,
-        require_access: impl FnOnce(Id) -> Result<()>,
-    ) -> Result<Id> {
-        ensure!(contains(id)?, NotVisible("outside snapshot"));
-        let acl: Id = scalar(
-            &self.db,
-            "SELECT access FROM objects WHERE id=? AND data IS NOT NULL",
-            [id],
-        )
-        .optional()?
-        .context(NotVisible("unavailable"))?;
-        ensure!(contains(acl)?, NotVisible("missing access descriptor"));
-        require_access(acl)?;
-        Ok(acl)
-    }
     pub(crate) fn check_access(&self, acl: Id, allows: impl FnOnce(&[u8]) -> bool) -> Result<()> {
         ensure!(
             !self.point_only(acl)?,
@@ -461,7 +442,7 @@ impl Archive {
             // decode_document only requests a supported profile after resolving the record.
             // Public syntax is readable when interpreting a record for a custom purpose.
             if input != id
-                && !matches!(purpose, "read" | "train")
+                && purpose != "read"
                 && let Ok((bytes, grant)) = resolve(input, "read")
                 && grant == Id::blob(PUBLIC)
             {
@@ -469,14 +450,6 @@ impl Archive {
             }
             Ok(resolve(input, purpose)?.0)
         })
-    }
-    pub(crate) fn read_for_review(
-        &self,
-        s: &Snapshot,
-        id: Id,
-        access: &ReviewAccess<'_>,
-    ) -> Result<Document> {
-        self.read_with(id, |id| self.resolve_for_review(s, id, access))
     }
     pub(crate) fn read_with(
         &self,
@@ -492,20 +465,13 @@ impl Archive {
         bytes: &[u8],
         resolve_profile: impl FnOnce(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
-        Self::decode_document_with_profile(bytes, resolve_profile).map(|(document, _)| document)
-    }
-
-    fn decode_document_with_profile(
-        bytes: &[u8],
-        resolve_profile: impl FnOnce(Id) -> Result<Vec<u8>>,
-    ) -> Result<(Document, Id)> {
         let r = Record::decode(bytes)?;
-        let profile = supported_profile(r.profile).context("unsupported profile")?;
+        ensure!(r.profile == *PROFILE_ID, "unsupported profile");
         ensure!(
-            resolve_profile(r.profile)? == profile,
+            resolve_profile(r.profile)? == PROFILE,
             "inconsistent profile bytes"
         );
-        Ok((Document::decode(&r)?, r.profile))
+        Document::decode(&r)
     }
     /// Resolve the graph under one read transaction, including all access checks.
     pub fn explain(
@@ -518,22 +484,7 @@ impl Archive {
     ) -> Closure {
         InventoryReader::materialized(self, s).explain(roots, purpose, budget, depth)
     }
-    pub(crate) fn explain_for_review(
-        &self,
-        s: &Snapshot,
-        roots: &[Id],
-        access: &ReviewAccess<'_>,
-    ) -> Closure {
-        self.dependency_walk(
-            roots,
-            s.objects.len(),
-            EVIDENCE_DEPTH,
-            |_, _| false,
-            |id| self.resolve_for_review(s, id, access),
-        )
-        .closure
-    }
-    fn dependency_walk(
+    pub(crate) fn dependency_walk(
         &self,
         roots: &[Id],
         budget: usize,
@@ -667,20 +618,25 @@ fn check_object_bounds(bytes: &[u8], access: Id) -> Result<()> {
     );
     Ok(())
 }
+// Unknown profiles may travel opaquely. Superseded native formats may not.
+static RETIRED_PROFILES: std::sync::LazyLock<[Id; 2]> = std::sync::LazyLock::new(|| {
+    [
+        "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df",
+        "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851",
+    ]
+    .map(|id| id.parse().unwrap())
+});
+
 fn validate(id: Id, b: &[u8], access: Id) -> Result<Option<Record>> {
     check_object_bounds(b, access)?;
     id.verify(b)?;
     if id.is_record() {
         let record = Record::decode(b)?;
         ensure!(record.access == access, "access mismatch");
-        // Other unknown profiles can still be carried opaquely. This published
-        // encoding has been explicitly retired from archive admission.
-        static RETIRED: std::sync::LazyLock<Id> = std::sync::LazyLock::new(|| {
-            "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df"
-                .parse()
-                .unwrap()
-        });
-        ensure!(record.profile != *RETIRED, "retired record profile");
+        ensure!(
+            !RETIRED_PROFILES.contains(&record.profile),
+            "retired record profile"
+        );
         return Ok(Some(record));
     }
     Ok(None)

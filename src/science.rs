@@ -16,6 +16,7 @@ macro_rules! vocabulary {
 }
 
 mod comparison;
+mod data;
 mod definition;
 mod evaluator;
 mod evidence;
@@ -32,7 +33,7 @@ mod source;
 mod synthesis;
 mod term;
 
-use crate::evaluation::{Receipt, Standing};
+use crate::evaluation::{Receipt, Standing, Warrants};
 use crate::{
     profile::{Document, Kind, RESEARCH_POLICY},
     store::{Archive, InventoryBudgetExceeded, ReadBudget},
@@ -50,7 +51,7 @@ pub(crate) use evidence::OBSERVATIONS;
 pub(crate) use evidence::{Comparison, IntervalTest};
 pub(crate) use inputs::{Read, walk_sources};
 pub use number::Fraction;
-pub(crate) use policy::Grants;
+pub(crate) use policy::{Grants, Interpretation};
 pub use policy::{MachineUse, Permissions, ScienceLimits, WasmGrant, WasmUse};
 #[cfg(feature = "cli")]
 pub(crate) use portable::{BLOCK as BINARY_BLOCK_BYTES, FUEL_PER_STEP, PAGE as WASM_PAGE_BYTES};
@@ -107,12 +108,16 @@ pub const MAX_RESULT_NODES: usize = 8192;
 pub const MAX_LINKS: usize = MAX_ITEMS + 3;
 
 impl Document {
-    /// A text note carries no operands. An observation or derivation used
+    /// An annotation carries no operands. An observation or derivation used
     /// as context must itself be an input of the calculation.
     fn data_context(&self) -> bool {
         matches!(self.kind, Kind::Occurrence | Kind::Derivation)
-            && !(self.fields.len() == 1
-                && self.text_field("note").is_some()
+            && !(!self.fields.is_empty()
+                && self.fields.iter().all(|(name, value)| match name.as_str() {
+                    "note" => value.is_string(),
+                    "annotations" => value.is_object(),
+                    _ => false,
+                })
                 && self.inputs.iter().all(|edge| {
                     !self.is_premise(edge) || matches!(edge.role.as_str(), "question" | "plan")
                 }))
@@ -126,6 +131,15 @@ impl Document {
 
     pub(crate) fn has_science_rule(&self) -> bool {
         matches!(self.kind, Kind::Claim | Kind::Assessment) && self.science_rules().next().is_some()
+    }
+
+    /// Recover the same operand declarations when tracing a stored argument.
+    /// This does not admit a program or authorize a shorter evidence walk.
+    pub(crate) fn observation_inputs(&self, argument: &Document) -> Option<Vec<(Id, Kind)>> {
+        let definition::Definition::Rule(body) = self.structured_field("definition").ok()? else {
+            return None;
+        };
+        Some(body.observation_roles(MAX_ARITY).ok()?.inputs(argument))
     }
 }
 
@@ -254,7 +268,7 @@ crate::profile::unique_json::exact_enum! {
 
 impl Value {
     /// A closed result can leave an evaluation without borrowing a group's
-    /// in-memory members. Unknown is never an observed training value.
+    /// in-memory members. Unknown is never an observed value.
     pub(crate) fn closed(&self) -> bool {
         match self {
             Self::Unknown | Self::Group { .. } => false,
@@ -262,7 +276,7 @@ impl Value {
             _ => true,
         }
     }
-    fn kind(&self) -> Option<Id> {
+    pub(crate) fn kind(&self) -> Option<Id> {
         match self {
             Self::Number { quantity, .. } => Some(*quantity),
             Self::Symbol { vocabulary, .. } => Some(*vocabulary),
@@ -273,6 +287,14 @@ impl Value {
             Self::Truth { .. } | Self::Unknown => None,
         }
     }
+    fn normalized(quantity: Id, value: Fraction) -> Self {
+        Self::Number {
+            quantity,
+            value,
+            unit: None,
+        }
+    }
+
     fn number(&self) -> Result<(Id, Fraction)> {
         let Self::Number {
             quantity,
@@ -308,6 +330,10 @@ pub struct Calculation {
     pub value: Value,
     #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub definitions: BTreeSet<Id>,
+    /// Checked imports without a local admission. None was executed or used as a premise.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
+    pub unadmitted_imports: BTreeSet<Id>,
     /// Admitted premises read while evaluating guards and selected results.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     #[serde(deserialize_with = "crate::profile::unique_json::set")]
@@ -352,10 +378,19 @@ pub struct Calculation {
 impl Calculation {
     /// Each recipient enforces its own ceilings. Compare the work actually
     /// performed, including intermediate results and every source binding.
-    pub(crate) fn same_evidence(&self, checked: &Self) -> bool {
+    pub(crate) fn same_evidence(
+        &self,
+        checked: &Self,
+        issuer: &Grants,
+        inspected_only: &BTreeSet<Id>,
+    ) -> bool {
         self.value == checked.value
             && self.definitions == checked.definitions
             && self.assumptions == checked.assumptions
+            // Unused admissions may differ, but each report must describe its own policy.
+            && self.definitions.difference(&issuer.definitions).eq(&self.unadmitted_imports)
+            && (!issuer.require_all_imports || self.unadmitted_imports.is_empty())
+            && self.unadmitted_imports.is_subset(inspected_only)
             && self.derivations == checked.derivations
             && self.sources == checked.sources
             && self.matched_source_bytes == checked.matched_source_bytes
@@ -366,14 +401,16 @@ impl Calculation {
             && self.operations == checked.operations
             && self.machines.len() == checked.machines.len()
             && self.machines.iter().all(|(id, usage)| {
-                usage.transitions <= usage.limit
+                issuer.machines.get(id) == Some(&usage.limit)
+                    && usage.transitions <= usage.limit
                     && checked.machines.get(id).is_some_and(|other| {
                         usage.calls == other.calls && usage.transitions == other.transitions
                     })
             })
             && self.wasm.len() == checked.wasm.len()
             && self.wasm.iter().all(|(id, usage)| {
-                usage.fuel <= usage.limit.fuel
+                issuer.wasm.get(id) == Some(&usage.limit)
+                    && usage.fuel <= usage.limit.fuel
                     && usage.peak_pages <= usage.limit.pages
                     && checked.wasm.get(id).is_some_and(|other| {
                         usage.calls == other.calls
@@ -394,7 +431,7 @@ pub(crate) struct Inputs<'a> {
 
 // A projected series can supply different declared types to several parameters.
 enum Members<'a> {
-    Fields(definition::Named<'a>),
+    Fields(BTreeMap<&'a str, Value>),
     Items(Rc<[Value]>),
 }
 
@@ -405,22 +442,14 @@ struct Engine<'a> {
     reader: Option<&'a mut dyn source::SourceReader>,
     target: &'a Document,
     grants: Rc<Grants>,
-    machines: BTreeMap<Id, MachineUse>,
-    wasm: BTreeMap<Id, WasmUse>,
-    types: BTreeMap<Id, Rc<Type>>,
-    definitions: BTreeSet<Id>,
-    mappings: BTreeMap<Id, Id>,
-    assumptions: BTreeSet<Id>,
+    types: BTreeMap<Id, Type>,
+    /// Only these imports could have been omitted under a different issuer's policy.
+    inspected_only: BTreeSet<Id>,
     values: BTreeMap<Id, Value>,
     contexts: BTreeSet<Id>,
     groups: BTreeMap<(Id, Id), Members<'a>>,
-    sources: BTreeSet<(Id, Id)>,
-    matched_source_bytes: BTreeSet<Id>,
-    source_reads: BTreeMap<Id, SourceRead>,
-    executions: BTreeMap<Id, Id>,
-    audits: BTreeMap<Id, BTreeSet<Id>>,
     budget: usize,
-    operations: usize,
+    trace: Calculation,
 }
 
 impl<'a> Engine<'a> {
@@ -430,22 +459,30 @@ impl<'a> Engine<'a> {
             reader: inputs.reader,
             target,
             grants,
-            machines: BTreeMap::new(),
-            wasm: BTreeMap::new(),
             types: BTreeMap::new(),
-            definitions: BTreeSet::new(),
-            mappings: BTreeMap::new(),
-            assumptions: BTreeSet::new(),
+            inspected_only: BTreeSet::new(),
             values: BTreeMap::new(),
             contexts: BTreeSet::new(),
             groups: BTreeMap::new(),
-            sources: BTreeSet::new(),
-            matched_source_bytes: BTreeSet::new(),
-            source_reads: BTreeMap::new(),
-            executions: BTreeMap::new(),
-            audits: BTreeMap::new(),
             budget,
-            operations: 0,
+            // Only finish can return this trace. The result and the derivation
+            // subset become known once every operand and source has been checked.
+            trace: Calculation {
+                value: Value::Unknown,
+                derivations: BTreeMap::new(),
+                machines: BTreeMap::new(),
+                wasm: BTreeMap::new(),
+                definitions: BTreeSet::new(),
+                unadmitted_imports: BTreeSet::new(),
+                mappings: BTreeMap::new(),
+                assumptions: BTreeSet::new(),
+                sources: BTreeSet::new(),
+                matched_source_bytes: BTreeSet::new(),
+                source_reads: BTreeMap::new(),
+                executions: BTreeMap::new(),
+                audits: BTreeMap::new(),
+                operations: 0,
+            },
         }
     }
 
@@ -455,8 +492,8 @@ impl<'a> Engine<'a> {
     }
 
     fn spend(&mut self, units: usize) -> Result<()> {
-        ensure!(units <= self.budget - self.operations, Budget);
-        self.operations += units;
+        ensure!(units <= self.budget - self.trace.operations, Budget);
+        self.trace.operations += units;
         Ok(())
     }
 
@@ -498,64 +535,53 @@ impl<'a> Engine<'a> {
     }
 
     fn finish(self, value: Value) -> Result<Calculation> {
+        let mut remaining = MAX_RESULT_NODES;
+        self.finish_bounded(value, &mut remaining)
+    }
+
+    fn finish_bounded(self, value: Value, remaining: &mut usize) -> Result<Calculation> {
         // A context may be bound later in the same calculation. Check after
         // evaluating every parameter so that their order is immaterial.
         for id in self.contexts {
             ensure!(self.values.contains_key(&id), UnboundEvidence(id));
         }
+        let mut trace = self.trace;
+        let cited = || trace.sources.iter().map(|(record, _)| *record);
         if self.grants.require_audit
-            && let Some(&(record, _)) = self
-                .sources
-                .iter()
-                .find(|(record, _)| !self.audits.contains_key(record))
+            && let Some(id) = cited().find(|id| !trace.audits.contains_key(id))
         {
-            bail!(AuditRequired(record))
+            bail!(AuditRequired(id))
         }
         if self.grants.require_execution
-            && let Some(&(record, _)) = self
-                .sources
-                .iter()
-                .find(|(record, _)| !self.executions.contains_key(record))
+            && let Some(id) = cited().find(|id| !trace.executions.contains_key(id))
         {
-            bail!(UnverifiedExecution(record));
+            bail!(UnverifiedExecution(id))
         }
         if self.grants.require_source_bytes
-            && let Some(&(record, _)) = self.sources.iter().find(|(record, _)| {
-                !self.matched_source_bytes.contains(record)
-                    && !self.source_reads.contains_key(record)
+            && let Some(id) = cited().find(|id| {
+                !trace.matched_source_bytes.contains(id) && !trace.source_reads.contains_key(id)
             })
         {
-            bail!(UncheckedSource(record));
+            bail!(UncheckedSource(id))
         }
-        let derivations: BTreeMap<_, _> = self
-            .values
-            .into_iter()
-            .filter(|(id, _)| self.docs[id].kind == Kind::Derivation)
-            .collect();
-        let mut remaining = MAX_RESULT_NODES;
-        for result in derivations.values().chain([&value]) {
+        let mut values = self.values;
+        values.retain(|id, _| self.docs[id].kind == Kind::Derivation);
+        for result in values.values().chain([&value]) {
             if matches!(
                 result,
                 Value::Term { .. } | Value::Bytes { .. } | Value::Json { .. }
             ) {
-                result.count_nodes(self.grants.limits.depth, &mut remaining)?;
+                result.count_nodes(self.grants.limits.depth, remaining)?;
             }
         }
-        Ok(Calculation {
-            value,
-            definitions: self.definitions,
-            mappings: self.mappings,
-            assumptions: self.assumptions,
-            derivations,
-            sources: self.sources,
-            matched_source_bytes: self.matched_source_bytes,
-            source_reads: self.source_reads,
-            executions: self.executions,
-            audits: self.audits,
-            wasm: self.wasm,
-            machines: self.machines,
-            operations: self.operations,
-        })
+        trace.unadmitted_imports = trace
+            .definitions
+            .difference(&self.grants.definitions)
+            .copied()
+            .collect();
+        trace.derivations = values;
+        trace.value = value;
+        Ok(trace)
     }
 
     fn study_bindings(&mut self, doc: &'a Document) -> Result<Bindings<'a>> {
@@ -590,7 +616,7 @@ impl<'a> Engine<'a> {
 
     fn symbol(&self, vocabulary: Id, term: &str) -> Result<Value> {
         ensure!(
-            matches!(&*self.types[&vocabulary], Type::Vocabulary(terms) if terms.contains(term)),
+            matches!(&self.types[&vocabulary], Type::Vocabulary(terms) if terms.contains(term)),
             Incompatible
         );
         Ok(Value::Symbol {
@@ -611,7 +637,7 @@ impl<'a> Engine<'a> {
         let value = match doc.kind {
             Kind::Mapping => self.mapped(id, doc, &mut links, depth + 1)?,
             Kind::Derivation if links.contains("audit-source") => {
-                ensure!(doc.fields.is_empty(), Invalid);
+                self.data_fields(doc, &[])?;
                 self.audit(
                     links.one("observation")?,
                     links.one("audit-source")?,
@@ -619,11 +645,11 @@ impl<'a> Engine<'a> {
                 )?
             }
             Kind::Derivation => {
-                ensure!(doc.fields.is_empty(), Invalid);
+                self.data_fields(doc, &[])?;
                 let method = links.one("method")?;
                 let inputs = links.take("input");
-                let definition = self.definition(method, depth + 1)?;
-                let value = self.apply_bound(definition.function()?, inputs, None, depth + 1)?;
+                let program = self.function(method, depth + 1)?;
+                let value = self.apply_bound(&program, inputs, None, depth + 1)?;
                 ensure!(value.kind().is_some(), Incompatible);
                 value
             }
@@ -631,30 +657,24 @@ impl<'a> Engine<'a> {
                 self.interpret_source(id, doc, &mut links, depth + 1)?
             }
             Kind::Occurrence if links.contains("unit") => {
-                ensure!(doc.fields.len() == 1, Invalid);
+                self.data_fields(doc, &["value"])?;
                 self.cite(id, &mut links)?;
                 let unit = links.one("unit")?;
                 self.normalize(unit, doc.field("value").context(Invalid)?, depth + 1)?
             }
             Kind::Occurrence => {
                 let schema = links.one("type")?;
-                match &*self.definition(schema, depth + 1)? {
+                match self.definition(schema, depth + 1)? {
                     kind if kind.accepts_bytes() => {
-                        ensure!(
-                            doc.fields
-                                .keys()
-                                .all(|k| matches!(k.as_str(), "byte_range" | "value")),
-                            Invalid
-                        );
+                        self.data_fields(doc, &["byte_range", "value"])?;
                         let source = self.cite(id, &mut links)?;
                         let bytes = self.read_source(id, doc, source, None)?;
-                        ensure!(bytes.len() <= self.grants.limits.source_bytes, Limit);
                         let bytes: Arc<[u8]> = bytes.into();
                         let result = self.typed_bytes(schema, bytes.clone(), depth + 1)?;
-                        if bytes.len() == self.source_reads[&id].total_bytes
+                        if bytes.len() == self.trace.source_reads[&id].total_bytes
                             && !matches!(&result,Value::Json {data,..} if *data!=bytes)
                         {
-                            self.matched_source_bytes.insert(id);
+                            self.trace.matched_source_bytes.insert(id);
                         }
                         if let Some(raw) = doc.fields.get("value") {
                             let agrees = match &result {
@@ -667,13 +687,14 @@ impl<'a> Engine<'a> {
                     }
                     Type::Datatype(datatype) => {
                         let source = self.cite(id, &mut links)?;
-                        ensure!(
-                            doc.fields.len() == 1
-                                || (datatype.encoded()
-                                    && doc.fields.len() == 2
-                                    && doc.fields.contains_key("byte_range")),
-                            Invalid
-                        );
+                        self.data_fields(
+                            doc,
+                            if datatype.encoded() {
+                                &["value", "byte_range"]
+                            } else {
+                                &["value"]
+                            },
+                        )?;
                         let term = doc.fields.get("value").context(Invalid)?;
                         let value =
                             self.observed_term(schema, term, links.take("input"), depth + 1)?;
@@ -683,29 +704,17 @@ impl<'a> Engine<'a> {
                         value
                     }
                     Type::Vocabulary(_) => {
-                        ensure!(doc.fields.len() == 1, Invalid);
+                        self.data_fields(doc, &["value"])?;
                         self.cite(id, &mut links)?;
                         self.symbol(schema, doc.field("value").context(Invalid)?)?
                     }
                     Type::Structure(fields) => {
-                        ensure!(doc.fields.is_empty(), Invalid);
-                        let members = links.take("field");
-                        for (name, &kind) in fields {
-                            let child = *members.get(name.as_str()).context(Invalid)?;
-                            self.member(child, kind, depth + 1)?;
-                        }
-                        ensure!(members.len() == fields.len(), Invalid);
-                        self.group_value(schema, id, Members::Fields(members))
+                        let group = self.structure(id, doc, &fields, &mut links, depth + 1)?;
+                        self.group_value(schema, id, group)
                     }
                     Type::Sequence(kind) => {
-                        ensure!(doc.fields.is_empty(), Invalid);
-                        let items = links.indexed("item")?;
-                        ensure!(!items.is_empty(), Invalid);
-                        let members = items
-                            .into_iter()
-                            .map(|id| self.member(id, *kind, depth + 1))
-                            .collect::<Result<_>>()?;
-                        self.group_value(schema, id, Members::Items(members))
+                        let group = self.items(id, doc, kind, &mut links, depth + 1)?;
+                        self.group_value(schema, id, group)
                     }
                     _ => bail!(Incompatible),
                 }
@@ -752,7 +761,7 @@ impl<'a> Engine<'a> {
         if let Some(proof) = links.optional("execution-proof")? {
             self.check_execution(id, source, proof)?;
         }
-        self.sources.insert((id, source));
+        self.trace.sources.insert((id, source));
         Ok(source)
     }
 }
@@ -865,17 +874,23 @@ fn with_datum<T>(
     finish(engine, value)
 }
 
-/// Assessment already verified the evidence closure, access and notice search.
-pub(crate) fn evaluate<'a>(
-    inputs: Inputs<'a>,
+/// The admission decision, resolved instructions and their operation charges
+/// stay together from premise selection through the last correction case.
+pub(crate) struct BoundRule<'a> {
+    engine: Engine<'a>,
+    program: Rc<program::Program>,
+    argument: &'a Document,
+    id: Id,
+}
+
+pub(crate) fn bind_rule<'a>(
+    docs: &'a Documents,
     grants: Rc<Grants>,
     claim: &'a Document,
     (argument, id): (&'a Document, Id),
-    corrections: &[Id],
-    receipt: &mut Receipt,
     budget: usize,
-) -> Result<(Calculation, Vec<Standing>)> {
-    let mut engine = Engine::new(inputs, grants, claim, budget);
+) -> Result<BoundRule<'a>> {
+    let mut engine = Engine::new(Inputs { docs, reader: None }, grants, claim, budget);
     let predicate = claim.text_field("predicate").context(Invalid)?;
     let pinned = claim.has_science_rule();
     let report = claim.optional(REPORT_ROLE).context(Invalid)?;
@@ -890,20 +905,16 @@ pub(crate) fn evaluate<'a>(
     if pinned {
         ensure!(claim.one(RULE_ROLE).context(Invalid)? == rule, Invalid);
     }
-    let goal = claim.fields.get("goal");
-    let mut schemas = claim.inputs.iter().filter(|e| e.role == GOAL_TYPE_ROLE);
-    let schema = schemas.next();
-    ensure!(
-        schemas.next().is_none() && schema.is_none_or(|e| e.qualifier.is_empty()),
-        Invalid
-    );
+    ensure!(label(predicate), Invalid);
+    let goal = claim.formal_goal()?;
     let definition = engine.definition(rule, 0)?;
-    let Type::Program(program) = &*definition else {
+    let Type::Program(program) = definition else {
         bail!(Incompatible)
     };
+    let evidence_rule = program.signature.predicate.as_deref();
     if report.is_none() {
         engine.require_originals(claim)?;
-        if program.predicate.is_some() {
+        if evidence_rule.is_some() {
             engine.require_originals(argument)?;
         }
     }
@@ -912,51 +923,103 @@ pub(crate) fn evaluate<'a>(
             !pinned
                 && report.is_none()
                 && expected == rule
-                && program.predicate.is_some()
-                && claim
-                    .inputs
-                    .iter()
-                    .filter(|e| e.role == EVIDENCE_RULE_ROLE)
-                    .all(|e| e.qualifier.is_empty()),
+                && evidence_rule.is_some()
+                && claim.unqualified(EVIDENCE_RULE_ROLE).is_ok(),
             Invalid
         );
     }
     if argument.calibrated() || claim.score_only() {
-        ensure!(program.predicate.is_some() && report.is_none(), Invalid);
+        ensure!(evidence_rule.is_some() && report.is_none(), Invalid);
     }
-    if predicate == GOAL_PREDICATE {
-        ensure!(
-            program.predicate.is_none()
-                && claim.fields.len() == 2
-                && goal.is_some_and(|v| v.is_array())
-                && (pinned || schema.is_some()),
-            Invalid
-        );
-    } else {
-        ensure!(
-            label(predicate) && schema.is_none() && goal.is_none(),
-            Invalid
-        );
-        match &program.predicate {
-            Some(rule) => ensure!(rule.name == predicate, Invalid),
-            None => ensure!(
-                report.is_some()
-                    || argument.roles(CLAIM_INPUT_ROLE).next().is_some()
-                    || claim.fields.values().all(|v| v.is_string()),
-                Invalid
-            ),
+    if let Some(goal) = &goal {
+        ensure!(evidence_rule.is_none() && report.is_none(), Invalid);
+        engine.data_fields(claim, &["predicate", goal.name])?;
+    } else if let Some(rule) = evidence_rule {
+        ensure!(rule.name == predicate, Invalid);
+    } else if report.is_none() && argument.roles(CLAIM_INPUT_ROLE).next().is_none() {
+        // An unbound numeric threshold or other structured operand must not
+        // silently become explanatory text. Only explicit annotations are inert.
+        for (name, value) in &claim.fields {
+            if !value.is_string() {
+                ensure!(name == "annotations" && value.is_object(), Invalid);
+                engine.spend(1)?;
+            }
         }
     }
+    if let Some(validator) = report {
+        ensure!(validator == rule && !pinned && goal.is_none(), Invalid);
+    }
+    if let Some(predicate) = evidence_rule {
+        for role in &predicate.recorded {
+            crate::evaluation::check_operand(claim, argument, role).context(Invalid)?;
+            let mut ids = argument.roles(role).peekable();
+            ensure!(ids.peek().is_some(), Invalid);
+            for id in ids {
+                let doc = engine.document(id)?;
+                ensure!(
+                    doc.kind == Kind::Occurrence && doc.scope == claim.scope,
+                    OutsideScope
+                );
+            }
+        }
+    }
+    Ok(BoundRule {
+        engine,
+        program,
+        argument,
+        id,
+    })
+}
+
+impl BoundRule<'_> {
+    pub(crate) fn observation_inputs(&self) -> Option<Vec<(Id, Kind)>> {
+        self.program
+            .signature
+            .predicate
+            .as_ref()
+            .map(|p| p.observations.inputs(self.argument))
+    }
+
+    pub(crate) fn binding_cost(&self) -> usize {
+        self.engine.trace.operations
+    }
+
+    pub(crate) fn recorded(&self) -> Option<&BTreeSet<String>> {
+        self.program
+            .signature
+            .predicate
+            .as_ref()
+            .map(|p| &p.recorded)
+            .filter(|roles| !roles.is_empty())
+    }
+}
+
+pub(crate) fn evaluate(
+    bound: BoundRule<'_>,
+    reader: &mut dyn source::SourceReader,
+    corrections: &[Id],
+    receipt: &mut Receipt,
+) -> Result<(Calculation, Warrants, BTreeSet<Id>)> {
+    let BoundRule {
+        engine,
+        program,
+        argument,
+        id,
+    } = bound;
+    let mut engine = Engine {
+        reader: Some(reader),
+        ..engine
+    };
+    let claim = engine.target;
+    let goal = claim.formal_goal()?;
+    let evidence_rule = program.signature.predicate.as_deref();
+    let program = program.as_ref();
     let mut reports = Vec::new();
-    let mut alternatives = Vec::new();
-    let result = if let Some(validator) = report {
-        ensure!(
-            validator == rule && !pinned && goal.is_none() && schema.is_none(),
-            Invalid
-        );
+    let mut warrants = Warrants::default();
+    let result = if claim.report_rule() {
         reports = engine.reports(program, argument, id)?;
         Value::Truth { value: true }
-    } else if let Some(predicate) = &program.predicate {
+    } else if let Some(predicate) = evidence_rule {
         ensure!(
             argument
                 .inputs
@@ -966,7 +1029,6 @@ pub(crate) fn evaluate<'a>(
             Invalid
         );
         let mut roles = BTreeMap::new();
-        let mut common = None;
         let mut used = Vec::new();
         for (index, correction) in corrections
             .iter()
@@ -990,7 +1052,7 @@ pub(crate) fn evaluate<'a>(
             let value = engine.run(program, &[], 0, Some(&mut evidence))?;
             for original in std::mem::take(&mut engine.contexts) {
                 ensure!(
-                    engine.sources.contains(&(id, original)),
+                    engine.trace.sources.contains(&(id, original)),
                     UnboundEvidence(original)
                 );
             }
@@ -999,40 +1061,45 @@ pub(crate) fn evaluate<'a>(
             // Every correction runs the same statically bound program, with
             // the same operand roles. Reject even an alias of a checked record
             // if it was supplied in an unused role.
-            if index == 0 && (argument.calibrated() || application.is_some()) {
-                // A claimant may pin a subset of the original operands. Each
-                // pin must actually participate, even for an unfamiliar role.
-                for edge in &claim.inputs {
-                    if !matches!(
-                        edge.role.as_str(),
-                        RULE_ROLE | EVIDENCE_RULE_ROLE | "question" | "plan"
-                    ) {
-                        ensure!(
-                            evidence.roles.contains_key(&edge.role)
-                                && engine.sources.contains(&(id, edge.target)),
-                            UnboundEvidence(edge.target)
-                        );
+            if index == 0 {
+                let strict =
+                    argument.calibrated() || claim.roles(EVIDENCE_RULE_ROLE).next().is_some();
+                let check = |edge: &crate::profile::Link| -> Result<()> {
+                    ensure!(
+                        evidence
+                            .roles
+                            .get(&edge.role)
+                            .is_some_and(|ids| ids.contains(&edge.target))
+                            && engine.trace.sources.contains(&(id, edge.target)),
+                        UnboundEvidence(edge.target)
+                    );
+                    Ok(())
+                };
+                if strict {
+                    for edge in &claim.inputs {
+                        if !matches!(
+                            edge.role.as_str(),
+                            RULE_ROLE | EVIDENCE_RULE_ROLE | "question" | "plan"
+                        ) {
+                            check(edge)?;
+                        }
                     }
                 }
                 for edge in &argument.inputs {
-                    if !matches!(edge.role.as_str(), RULE_ROLE | "claim") {
-                        ensure!(
-                            edge.qualifier.is_empty()
-                                && evidence.roles.contains_key(&edge.role)
-                                && engine.sources.contains(&(id, edge.target)),
-                            UnboundEvidence(edge.target)
-                        );
+                    if strict && !matches!(edge.role.as_str(), RULE_ROLE | "claim") {
+                        ensure!(edge.qualifier.is_empty(), UnboundEvidence(edge.target));
+                        check(edge)?;
                         used.push(edge.target);
+                    } else if argument.dependency_role(edge)
+                        == crate::profile::DependencyRole::Outcome
+                        || predicate.recorded.contains(&edge.role)
+                    {
+                        check(edge)?;
                     }
                 }
             }
             reports.extend(evidence.branch(&engine, result)?);
-            alternatives.push(result);
-            if common.as_ref().is_some_and(|v| *v != value) {
-                common = Some(Value::Unknown);
-            } else {
-                common = Some(value);
-            }
+            warrants.include(result);
         }
         if argument.calibrated() {
             receipt.check(
@@ -1042,14 +1109,13 @@ pub(crate) fn evaluate<'a>(
                 &used,
             );
         }
-        common.context(Invalid)?
+        match warrants.alternatives().result {
+            Standing::Supported => Value::Truth { value: true },
+            Standing::Refuted => Value::Truth { value: false },
+            _ => Value::Unknown,
+        }
     } else {
-        ensure!(
-            argument.fields.iter().all(|(name, value)| {
-                matches!(name.as_str(), "method" | "origin") && value.as_str().is_some_and(label)
-            }),
-            Invalid
-        );
+        engine.argument_fields(argument)?;
         let mut bindings = engine.study_bindings(argument)?;
         let target = bindings.one("claim")?;
         bindings.one(RULE_ROLE)?;
@@ -1059,22 +1125,21 @@ pub(crate) fn evaluate<'a>(
         engine.apply_bound(program, inputs, Some((target, propositions)), 0)?
     };
     if let Some(goal) = goal {
-        let Value::Term { schema: actual, .. } = &result else {
-            bail!(Incompatible)
-        };
+        let actual = result.kind().context(Incompatible)?;
         ensure!(
-            schema.is_none_or(|expected| expected.target == *actual),
+            result.closed() && goal.schema.is_none_or(|id| id == actual),
             Incompatible
         );
-        let expected = engine.literal(*actual, goal)?;
+        let expected = engine.literal(actual, goal.value)?;
         ensure!(engine.same(&result, &expected)?, ConclusionMismatch);
-        alternatives.push(Standing::Supported);
-    } else if alternatives.is_empty()
+        warrants.include(Standing::Supported);
+    } else if warrants.is_empty()
         && !(receipt.judgment.is_some() && result.closed() && result.kind().is_some())
     {
-        alternatives.push(result.standing()?);
+        warrants.include(result.standing()?);
     }
+    let inspected_only = std::mem::take(&mut engine.inspected_only);
     let calculation = engine.finish(result)?;
     receipt.branches.extend(reports);
-    Ok((calculation, alternatives))
+    Ok((calculation, warrants, inspected_only))
 }

@@ -1,5 +1,5 @@
 use super::{Archive, Id, Path, PathBuf, Result, Subcommand, input, print};
-use crate::{profile::READ_ONLY, science::Permissions};
+use crate::{profile::PUBLIC, science::Permissions};
 
 #[derive(clap::Args)]
 pub struct Arguments {
@@ -13,7 +13,9 @@ enum Command {
     /// No notice keys are included. Use put for a policy with authorities.
     Admit {
         receiver: String,
-        /// JSON array of distinct definition IDs, or - for stdin. Include every dependency.
+        /// JSON array of distinct definition IDs, or - for stdin. Admit every type
+        /// and every function or premise used. Imports are checked
+        /// even in unselected cases. Use --require-all-imports for strict admission.
         definitions: PathBuf,
         #[command(flatten)]
         permissions: Box<Permissions>,
@@ -23,6 +25,11 @@ enum Command {
     },
     /// Recompute a reported value or an evaluator's conclusion without issuing a verdict.
     /// Use assess with a defined-rule argument to check notices and a claim.
+    ///
+    /// A structure can mix field links with typed fields on the occurrence.
+    /// Cite source-input for inline fields or a sequence in value (including []).
+    /// Term slots can reuse input names. Every link must be used. The expanded
+    /// result, including repeated subtrees, must fit the recipient's limits.
     ///
     /// An occurrence can cite a blob or a capture descriptor as source-input.
     /// byte_range selects [start,end) in bytes from zero. Omit it for the whole
@@ -53,7 +60,7 @@ pub(super) fn run(path: &Path, args: Arguments) -> Result<()> {
         } => {
             let selected: Vec<Id> = input(&definitions)?;
             let policy = permissions.document(&receiver, &selected)?;
-            print(Archive::open(path)?.document(&policy, access.unwrap_or(Id::blob(READ_ONLY)))?)
+            print(Archive::open(path)?.document(&policy, access.unwrap_or(Id::blob(PUBLIC)))?)
         }
         Command::Compute {
             head,
@@ -107,6 +114,8 @@ pub(super) fn capabilities() -> serde_json::Value {
         },
         "synthesis_role": crate::science::SYNTHESIS_ROLE,
         "judgment_role":crate::science::JUDGMENT_ROLE,
+        "interpretations":{"role":crate::science::SYNTHESIS_ROLE,"name":"qualifier",
+            "max_selections":crate::science::MAX_ITEMS,"shared_result_nodes":crate::science::MAX_RESULT_NODES},
         "claim_input_role":crate::science::CLAIM_INPUT_ROLE,
         "auditor_role":crate::science::AUDITOR_ROLE,
         "source_audit":{"role":"audit-source","policy_field":"require_audit",
@@ -120,6 +129,8 @@ pub(super) fn capabilities() -> serde_json::Value {
         "machine_operations": crate::science::MACHINE_OPERATIONS,
         "max_machine_transitions": crate::evaluation::MAX_EVALUATION_STEPS,
         "goal_type_role": crate::science::GOAL_TYPE_ROLE,
+        "proof": {"goal_field":"goal","field_selector":"goal-type.qualifier",
+            "predicate":"label","strict_imports":"require_all_imports","premises":"assumptions"},
         "definition_types": crate::science::DEFINITION_TYPES,
         "observation_tests":crate::science::OBSERVATIONS,
         "study_roles": crate::science::STUDY_ROLES,

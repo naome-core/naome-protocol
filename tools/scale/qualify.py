@@ -113,7 +113,8 @@ def verify(report):
         elif phase == "first":
             require(result["payload_bytes"] == PAYLOAD_BYTES[size], f"wrong initial payload for {key}")
         elif phase == "merge":
-            require(result["members"] == size + 3, f"missing members for {key}")
+            # Each record travels with the common research profile and public read grant.
+            require(result["members"] == size + 2, f"wrong member count for {key}")
         else:
             require(result["payload_bytes"] == 203, f"wrong append payload for {key}")
         observed = deterministic_fields(result)

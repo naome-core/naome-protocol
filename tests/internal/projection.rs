@@ -12,7 +12,7 @@ fn publication_stays_with_the_opened_directory_after_a_move() -> Result<()> {
     let destination = Destination::lock(&output)?;
     fs::rename(&original, &moved)?;
     fs::create_dir(&original)?;
-    destination.publish(&output, b"test", || Ok(()))?;
+    destination.publish(b"test", || Ok(()))?;
     assert_eq!(fs::read(moved.join("projection.nao"))?, b"test");
     assert_eq!(fs::read_dir(original)?.count(), 0);
     Ok(())
@@ -29,7 +29,7 @@ fn publication_reports_contention_and_preserves_a_competing_file() -> Result<()>
     assert_eq!(error_report(&conflict)["code"], "projection_output_busy");
 
     let failed = destination
-        .publish(&output, b"test", || {
+        .publish(b"test", || {
             // A writer outside nao can take the name even while we hold the lock.
             Ok(fs::write(&output, b"other")?)
         })
@@ -46,7 +46,7 @@ fn publication_reports_contention_and_preserves_a_competing_file() -> Result<()>
 fn interrupted_projection_resumes_with_the_same_mapping() -> Result<()> {
     const ROOT: &str = "NAO_TEST_PROJECT_CRASH_DIR";
     let key = crate::test_support::fixture_key(3);
-    let access = Id::blob(profile::READ_ONLY);
+    let access = Id::blob(profile::PUBLIC);
     if let Some(root) = env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let db = Archive::open_existing(&root.join("source"))?;
@@ -56,17 +56,13 @@ fn interrupted_projection_resumes_with_the_same_mapping() -> Result<()> {
         let transaction = db.db.unchecked_transaction()?;
         let mut disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, &key, access)?;
         let destination = Destination::lock(&output)?;
-        destination.publish(
-            &output,
-            &disclosure.archive.db.serialize(rusqlite::MAIN_DB)?,
-            || {
-                if env::var("NAO_TEST_PROJECT_BOUNDARY")? == "before" {
-                    std::process::exit(81);
-                }
-                transaction.commit()?;
-                std::process::exit(82);
-            },
-        )?;
+        destination.publish(&disclosure.archive.db.serialize(rusqlite::MAIN_DB)?, || {
+            if env::var("NAO_TEST_PROJECT_BOUNDARY")? == "before" {
+                std::process::exit(81);
+            }
+            transaction.commit()?;
+            std::process::exit(82);
+        })?;
         anyhow::bail!("child survived its interruption")
     }
     let temp = tempfile::tempdir()?;

@@ -1,11 +1,11 @@
 //! Bind definitions by content ID. No symbol table, implicit unit catalog or
-//! fallback to another version. Every referenced definition needs admission.
+//! fallback to another version. Inspecting an import never grants permission to use it.
 use super::{
     Document, Engine, Fraction, Id, Kind, MAX_ITEMS,
     Problem::*,
     SCOPE, Value,
     evaluator::Equations,
-    program::{Body, Program},
+    program::{Body, Code, Program, Signature},
     relation::Relation,
     term::{Constructors, Datatype},
 };
@@ -147,11 +147,10 @@ pub(super) struct Unit {
 
 impl Unit {
     pub fn normalize(&self, n: Fraction) -> Result<Value> {
-        Ok(Value::Number {
-            quantity: self.quantity,
-            value: n.scale(self.factor, self.offset, false)?,
-            unit: None,
-        })
+        Ok(Value::normalized(
+            self.quantity,
+            n.scale(self.factor, self.offset, false)?,
+        ))
     }
 
     pub fn express(&self, (kind, n): (Id, Fraction)) -> Result<Fraction> {
@@ -160,14 +159,17 @@ impl Unit {
     }
 }
 
+// Cache the typed binding itself. Immutable programs and composite definitions
+// can be used during further resolution without copying their contents.
+#[derive(Clone)]
 pub(super) enum Type {
-    Dimension(Dimension),
+    Dimension(Rc<Dimension>),
     Quantity {
-        dimension: Dimension,
+        dimension: Rc<Dimension>,
         difference: Option<Id>,
     },
-    Unit(Unit),
-    Vocabulary(BTreeSet<String>),
+    Unit(Rc<Unit>),
+    Vocabulary(Rc<BTreeSet<String>>),
     Bytes,
     Json,
     Text {
@@ -177,12 +179,12 @@ pub(super) enum Type {
         validator: Id,
         raw: Id,
     },
-    Structure(BTreeMap<String, Id>),
+    Structure(Rc<BTreeMap<String, Id>>),
     Sequence(Id),
-    Datatype(Datatype),
-    Assumption(Value),
-    Program(Program),
-    Relation(Relation),
+    Datatype(Rc<Datatype>),
+    Assumption(Rc<Value>),
+    Program(Rc<Program>),
+    Relation(Rc<Relation>),
 }
 impl Type {
     // A JSON string is a byte-encoded value, but cannot carry a plan or log.
@@ -194,7 +196,7 @@ impl Type {
         self.accepts_document() || matches!(self, Self::Text { .. })
     }
 
-    pub fn unit(&self) -> Result<&Unit> {
+    pub fn unit(&self) -> Result<&Rc<Unit>> {
         let Self::Unit(unit) = self else {
             bail!(Incompatible)
         };
@@ -203,12 +205,19 @@ impl Type {
 
     // A predicate reads assessment evidence. Only the assessment entry
     // point may select it, never a function import or an ordinary call.
-    pub fn function(&self) -> Result<&Program> {
+    pub fn function(self) -> Result<Rc<Program>> {
         let Self::Program(program) = self else {
             bail!(Incompatible)
         };
-        ensure!(program.predicate.is_none(), Incompatible);
+        ensure!(program.signature.predicate.is_none(), Incompatible);
         Ok(program)
+    }
+
+    pub fn item(&self) -> Result<Id> {
+        let Self::Sequence(kind) = self else {
+            bail!(Incompatible)
+        };
+        Ok(*kind)
     }
 
     pub fn data_type(&self) -> Result<()> {
@@ -226,7 +235,7 @@ impl Type {
         );
         Ok(())
     }
-    pub fn scalar(&self) -> Result<(&Dimension, Option<Id>)> {
+    pub fn scalar(&self) -> Result<(&Rc<Dimension>, Option<Id>)> {
         let Self::Quantity {
             dimension,
             difference,
@@ -239,27 +248,55 @@ impl Type {
 }
 
 impl Engine<'_> {
-    pub(super) fn definition(&mut self, id: Id, depth: usize) -> Result<Rc<Type>> {
+    pub(super) fn function(&mut self, id: Id, depth: usize) -> Result<Rc<Program>> {
+        self.definition(id, depth)?.function()
+    }
+
+    pub(super) fn definition(&mut self, id: Id, depth: usize) -> Result<Type> {
+        self.resolve_definition(id, depth, false)
+    }
+
+    pub(super) fn require_admission(&mut self, id: Id) -> Result<()> {
+        ensure!(self.grants.definitions.contains(&id), Unadmitted(id));
+        self.inspected_only.remove(&id);
+        Ok(())
+    }
+
+    /// Check the entire imported definition even if it is never selected.
+    /// A later call or premise read checks admission again, before cache access.
+    pub(super) fn inspect_import(&mut self, id: Id, depth: usize) -> Result<Type> {
+        self.resolve_definition(id, depth, true)
+    }
+
+    fn resolve_definition(&mut self, id: Id, depth: usize, import: bool) -> Result<Type> {
         self.charge(depth)?;
+        if !import {
+            self.require_admission(id)?;
+        } else if self.grants.require_all_imports {
+            ensure!(self.grants.definitions.contains(&id), Unadmitted(id));
+        }
         if let Some(t) = self.types.get(&id) {
             return Ok(t.clone());
         }
-        ensure!(self.grants.definitions.contains(&id), Unadmitted(id));
-        let bound = self.bind_definition(id, depth + 1).map_err(|error| {
-            if error.downcast_ref() == Some(&Invalid) {
-                error.context(InvalidDefinition(id))
-            } else {
-                error
-            }
-        })?;
-        self.definitions.insert(id);
-        ensure!(self.definitions.len() <= MAX_ITEMS, Limit);
-        let bound = Rc::new(bound);
+        if import {
+            self.inspected_only.insert(id);
+        }
+        let bound = self
+            .bind_definition(id, depth + 1, import && !self.grants.require_all_imports)
+            .map_err(|error| {
+                if error.downcast_ref() == Some(&Invalid) {
+                    error.context(InvalidDefinition(id))
+                } else {
+                    error
+                }
+            })?;
+        self.trace.definitions.insert(id);
+        ensure!(self.trace.definitions.len() <= MAX_ITEMS, Limit);
         self.types.insert(id, bound.clone());
         Ok(bound)
     }
 
-    fn bind_definition(&mut self, id: Id, child: usize) -> Result<Type> {
+    fn bind_definition(&mut self, id: Id, child: usize, inspect_only: bool) -> Result<Type> {
         let doc = self.document(id)?;
         ensure!(
             doc.kind == Kind::Profile
@@ -290,7 +327,7 @@ impl Engine<'_> {
             .structured_field::<Definition>("definition")
             .context(Invalid)?;
         let spec = match body {
-            Definition::BaseDimension {} => Type::Dimension(Dimension([(id, 1)].into())),
+            Definition::BaseDimension {} => Type::Dimension(Dimension([(id, 1)].into()).into()),
             Definition::Dimension { powers } => {
                 let factors = links.indexed("factor")?;
                 ensure!(powers.len() == factors.len() && powers.len() <= 32, Invalid);
@@ -298,20 +335,20 @@ impl Engine<'_> {
                 for (id, power) in factors.into_iter().zip(powers) {
                     ensure!(power != 0, Invalid);
                     let d = self.definition(id, child)?;
-                    let Type::Dimension(other) = &*d else {
+                    let Type::Dimension(other) = d else {
                         bail!(Incompatible)
                     };
-                    dim.add(other, i32::from(power))?;
+                    dim.add(&other, i32::from(power))?;
                 }
-                Type::Dimension(dim)
+                Type::Dimension(dim.into())
             }
             Definition::Quantity {} => {
                 let d = self.definition(links.one("dimension")?, child)?;
-                let Type::Dimension(dim) = &*d else {
+                let Type::Dimension(dim) = d else {
                     bail!(Incompatible)
                 };
                 Type::Quantity {
-                    dimension: dim.clone(),
+                    dimension: dim,
                     difference: None,
                 }
             }
@@ -335,12 +372,12 @@ impl Engine<'_> {
                 let (_, point) = q.scalar()?;
                 ensure!(label(&symbol) && factor > Fraction::ZERO, Invalid);
                 ensure!(point.is_some() || offset == Fraction::ZERO, Incompatible);
-                Type::Unit(Unit {
+                Type::Unit(Rc::new(Unit {
                     symbol,
                     quantity,
                     factor,
                     offset,
-                })
+                }))
             }
             Definition::Vocabulary { terms } => {
                 let n = terms.len();
@@ -348,7 +385,7 @@ impl Engine<'_> {
                     (1..=MAX_ITEMS).contains(&n) && terms.iter().all(|s| label(s)),
                     Invalid
                 );
-                Type::Vocabulary(terms)
+                Type::Vocabulary(terms.into())
             }
             Definition::Bytes {} => Type::Bytes,
             Definition::Json {} => Type::Json,
@@ -356,11 +393,11 @@ impl Engine<'_> {
             Definition::Format { encoding } => {
                 ensure!(label(&encoding), Invalid);
                 let validator = links.one("validator")?;
-                let check = self.definition(validator, child)?;
-                let [(_, raw)] = check.function()?.signature.parameters_for(None)? else {
+                let check = self.function(validator, child)?;
+                let [(_, raw)] = check.signature.parameters_for(None)? else {
                     bail!(Incompatible)
                 };
-                ensure!(matches!(&*self.types[raw], Type::Bytes), Incompatible);
+                ensure!(matches!(&self.types[raw], Type::Bytes), Incompatible);
                 Type::Format {
                     validator,
                     raw: *raw,
@@ -376,22 +413,25 @@ impl Engine<'_> {
                     fields.insert(key.to_owned(), t);
                 }
                 ensure!(!fields.is_empty(), Invalid);
-                Type::Structure(fields)
+                Type::Structure(fields.into())
             }
             Definition::Sequence {} => {
                 let t = links.one("item-type")?;
                 self.definition(t, child)?.data_type()?;
                 Type::Sequence(t)
             }
-            Definition::Datatype(body) => Type::Datatype(body.bind(id, &mut links, self, child)?),
+            Definition::Datatype(body) => {
+                Type::Datatype(body.bind(id, &mut links, self, child)?.into())
+            }
             Definition::Assumption { value } => {
                 let schema = links.one("type")?;
                 self.definition(schema, child)?;
-                Type::Assumption(self.literal(schema, &value)?)
+                Type::Assumption(self.literal(schema, &value)?.into())
             }
-            Definition::Evaluator(body) => Type::Program(body.bind(id, &mut links, self, child)?),
+            Definition::Evaluator(body) => body.bind(id, &mut links, self, child)?,
             Definition::Machine { parameters } => {
-                Type::Program(Program::machine(id, parameters, &mut links, self, child)?)
+                let signature = Signature::bind(parameters, &mut links, self, child)?;
+                signature.machine(id, &mut links, self, child)?
             }
             Definition::Wasm {
                 parameters,
@@ -399,14 +439,19 @@ impl Engine<'_> {
                 module,
             } => {
                 ensure!(abi == super::WASM_ABI, Invalid);
-                let signature =
-                    super::program::Signature::bind(parameters, &mut links, self, child)?;
-                let module = super::portable::Module::bind(id, &module, self)?;
-                Type::Program(signature.with_module(module))
+                let signature = Signature::bind(parameters, &mut links, self, child)?;
+                if !inspect_only {
+                    ensure!(self.grants.wasm.contains_key(&id), UnapprovedModule(id));
+                }
+                signature.program(Code::Wasm(super::portable::Module::bind(
+                    id, &module, self,
+                )?))
             }
-            Definition::Relation(body) => Type::Relation(body.bind(&mut links, self, child)?),
-            Definition::Method(body) => Type::Program(body.bind(&mut links, true, self, child)?),
-            Definition::Rule(body) => Type::Program(body.bind(&mut links, false, self, child)?),
+            Definition::Relation(body) => {
+                Type::Relation(body.bind(&mut links, self, child)?.into())
+            }
+            Definition::Method(body) => body.bind(&mut links, true, self, child)?,
+            Definition::Rule(body) => body.bind(&mut links, false, self, child)?,
         };
         links.finish()?;
         Ok(spec)

@@ -7,23 +7,13 @@ use support::{
 use crate::support::fixture::{self, put};
 use naome_protocol::{
     evaluation::{self, Query, Standing},
-    profile::{Document, Kind, PUBLIC, READ_ONLY, link},
+    profile::{Document, Kind, PUBLIC, link},
     review::{Case, RejectionCode, ReviewRequest},
     store::Archive,
     wire::{Id, Record},
 };
 use serde_json::json;
 use std::collections::BTreeSet;
-
-// Derivations identify the sorted grant, independent of the test process's map order.
-fn training_grant(project: &str, start: u64, expires: u64) -> Result<Vec<u8>> {
-    let mut grant = json!({
-        "version":1,"purposes":["read","train"],
-        "training":{"project":project,"not_before":start,"expires":expires}
-    });
-    grant.sort_all_objects();
-    Ok(serde_json::to_vec(&grant)?)
-}
 
 #[test]
 fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
@@ -38,9 +28,9 @@ fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
             i.published,
             i.policy,
             vec![
-                review_case(plan, i.receipts[0], "train"),
+                review_case(plan, i.receipts[0], "first"),
                 review_case(plan, i.receipts[1], "test"),
-                review_case(i.control, i.receipts[2], "train"),
+                review_case(i.control, i.receipts[2], "first"),
             ],
         )
     };
@@ -53,19 +43,22 @@ fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
     let mut d = a.read(&s, i.receipts[0], "read")?;
     d.fields.insert("value".into(), json!("fail"));
     let wrong = a.document(&d, Id::blob(PUBLIC))?;
-    let sealed = a.document(&a.read(&s, plan, "read")?, Id::blob(READ_ONLY))?;
+    let deny = a
+        .blob(br#"{"purposes":[],"version":1}"#, Id::blob(PUBLIC))?
+        .id;
+    let sealed = a.document(&a.read(&s, plan, "read")?, deny)?;
     let head = a.snapshot("later", [s.id()?].into())?.id()?;
     let req = ReviewRequest {
         feature_cutoff: head,
         horizon: head,
         cases: vec![
-            review_case(plan, wrong, "train"),
-            review_case(sealed, i.receipts[3], "train"),
+            review_case(plan, wrong, "first"),
+            review_case(sealed, i.receipts[3], "first"),
         ],
         ..req
     };
     assert_verified(&a, &req, &[])?;
-    assert!(support::training_omits(&a, &a.head(head)?, sealed)?);
+    assert!(a.resolve_head(head, sealed, "read").is_err());
     Ok(())
 }
 
@@ -75,7 +68,7 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("evidence.nao");
     let db = Archive::open(&path)?;
-    let feature = db.blob(b"readable baseline", Id::blob(READ_ONLY))?.id;
+    let feature = db.blob(b"readable baseline", Id::blob(PUBLIC))?.id;
     let trial = fixture::seed(&db)?;
     drop(db);
     let before = std::fs::read(&path)?;
@@ -103,24 +96,32 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
         assert!(error.to_string().contains("duplicate set member"));
         assert_eq!(std::fs::read(&path)?, before);
     }
-    for (purpose, rejection) in [(None, None), (Some("train"), Some("input_unavailable"))] {
-        if let Some(value) = purpose {
-            request["purpose"] = json!(value);
-        }
+    std::fs::write(
+        dir.path().join("request.json"),
+        serde_json::to_vec(&request)?,
+    )?;
+    let report = support::run_json(dir.path(), &path, &["review", "request.json"])?;
+    assert_eq!(report["horizon"], json!(trial.published));
+    let row = &report["rows"][0];
+    assert_eq!(row["receipt"], json!(trial.receipts[2]));
+    assert!(row.get("rejection").is_none());
+    assert!(!row["origin_attestations"].as_array().unwrap().is_empty());
+    assert_eq!(std::fs::read(&path)?, before);
+    for (field, value) in [
+        ("purpose", "train"),
+        ("purpose", "read"),
+        ("project", "optics"),
+    ] {
+        request[field] = json!(value);
+        assert!(serde_json::from_value::<ReviewRequest>(request.clone()).is_err());
         std::fs::write(
             dir.path().join("request.json"),
             serde_json::to_vec(&request)?,
         )?;
-        let report = support::run_json(dir.path(), &path, &["review", "request.json"])?;
-        assert_eq!(report["horizon"], json!(trial.published));
-        let row = &report["rows"][0];
-        assert_eq!(row["receipt"], json!(trial.receipts[2]));
-        assert_eq!(row["rejection"]["code"], json!(rejection), "{row}");
-        if rejection.is_none() {
-            assert!(row.get("rejection").is_none());
-            assert!(!row["origin_attestations"].as_array().unwrap().is_empty());
-        }
+        let err = support::run_json(dir.path(), &path, &["review", "request.json"]).unwrap_err();
+        assert!(err.to_string().contains("unknown field"));
         assert_eq!(std::fs::read(&path)?, before);
+        request.as_object_mut().unwrap().remove(field);
     }
     Ok(())
 }
@@ -146,7 +147,7 @@ fn cross_partition_exclusions_are_symmetric_and_ignore_ineligible_rows() -> Resu
     let row = |index: usize, feature, partition: &str| {
         review_case(feature, case.receipts[index], partition)
     };
-    for (left, right) in [("train", "test"), ("test", "train"), ("B", "A")] {
+    for (left, right) in [("first", "test"), ("test", "first"), ("B", "A")] {
         let candidates = [
             row(0, shared, left),
             row(1, shared, right),
@@ -255,6 +256,9 @@ fn origin_verification_bounds_origin_discovery_on_local_and_imported_heads() -> 
             vec![],
         )?;
     }
+    let extra = source
+        .blob(b"unrelated inventory item", Id::blob(PUBLIC))?
+        .id;
     let large = source.snapshot("other observations", [small.id()?].into())?;
     let head = large.id()?;
     assert!(expected.is_subset(&large.objects));
@@ -263,7 +267,7 @@ fn origin_verification_bounds_origin_discovery_on_local_and_imported_heads() -> 
         expected
     );
 
-    let receiver = support::without(&source, &large, &[Id::blob(READ_ONLY)])?;
+    let receiver = support::without(&source, &large, &[extra])?;
     let received = receiver.head(head)?;
     let before = receiver.snapshot_id("origin lookup", [head].into())?;
     let error = receiver
@@ -295,7 +299,9 @@ fn origin_discovery_stops_within_budget_in_a_partial_archive_without_notice_keys
     let (receipt, _) = source.assess_and_deposit(trial.s0, &query)?;
     let small = source.snapshot("issued receipt", [trial.s0].into())?;
     let mut observations = 0;
-    for sequence in 0..1024 {
+    // The witness ID depends on the profile. Generate a full over-budget tail
+    // in canonical ID order, even when that ID sorts near the end.
+    for sequence in 0..65_536 {
         let record = Document::new(
             Kind::Occurrence,
             "Later observations",
@@ -313,9 +319,12 @@ fn origin_discovery_stops_within_budget_in_a_partial_archive_without_notice_keys
         }
     }
     assert!(observations > query.budget);
+    let extra = source
+        .blob(b"unrelated inventory item", Id::blob(PUBLIC))?
+        .id;
     let large = source.snapshot("expanded archive", [small.id()?].into())?;
     let head = large.id()?;
-    let peer = support::without(&source, &large, &[Id::blob(READ_ONLY)])?;
+    let peer = support::without(&source, &large, &[extra])?;
     let expected = source.verify_origin(&small, receipt, "synthetic")?;
     let view = peer.head(head)?;
     assert_eq!(peer.verify_origin(&view, receipt, "synthetic")?, expected);
@@ -370,7 +379,7 @@ fn current_review_follows_the_selected_origin_and_its_scoped_withdrawal() -> Res
         assert_eq!(witnesses, [selected].into());
         cases.push(Case {
             origin_attestations: witnesses,
-            ..review_case(plan, receipt, "train")
+            ..review_case(plan, receipt, "first")
         });
         let request = ReviewRequest {
             forecast_plan: Some(plan),
@@ -548,7 +557,7 @@ fn review_reuses_inventories_without_widening_query_budgets() -> Result<()> {
         case.policy,
         receipts
             .iter()
-            .map(|&receipt| review_case(plan, receipt, "train"))
+            .map(|&receipt| review_case(plan, receipt, "first"))
             .collect(),
     );
     let current = archive.review_evidence(&request)?;
@@ -633,23 +642,14 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
         json!({"distribution":"one task"}),
         vec![link("task", task)],
     )?;
-    let training = put(Kind::Manifest, json!({"distribution":"other data"}), vec![])?;
-    let parent = put(
-        Kind::Model,
-        json!({"controller":fixture::public_key(32)}),
-        vec![link("training", training)],
-    )?;
-    let candidate = put(
-        Kind::Model,
-        json!({"controller":hex::encode_upper(fixture::fixture_key(22).verifying_key().to_bytes())}),
-        vec![link("parent", parent), link("training", training)],
-    )?;
+    let parent = support::study_arm(&a, 32, vec![])?;
+    let candidate = support::study_arm(&a, 22, vec![link("reference", parent)])?;
     let (method, policy) = single_trial_rule(&a)?;
     let make_plan = |use_range, reassess_when| {
         put(
             Kind::Plan,
             json!({"rule":"defined-study","independent_roles":["sample"],"design":{},
-            "parents":{"new":"old"},"schedule":["new","old"],"comparison_budget":1000,
+            "schedule":["new","old"],"comparison_budget":1000,
             "limits":{"new":{"steps":1},"old":{"steps":1}},"use_range":use_range,"reassess_when":reassess_when}),
             vec![
                 arm_link("arm", "old", parent),
@@ -664,15 +664,13 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
     let no_trigger = make_plan("held-out family", "")?;
     let sealed = a.snapshot("precommit", BTreeSet::new())?;
     let sealed_head = a.deposit_manifest(&sealed)?;
-    let scoped = training_grant("trial-methods", 0, 4_102_444_800)?;
-    a.blob(&scoped, Id::blob(PUBLIC))?;
+    let audit = support::audit_grant(&a)?;
     for (plan, exposures, grant, empty_field) in [
-        (plan, 0, PUBLIC, None),
-        (plan, 0, READ_ONLY, None),
-        (plan, 0, scoped.as_slice(), None),
-        (plan, 1, PUBLIC, None),
-        (no_scope, 0, PUBLIC, Some("use_range")),
-        (no_trigger, 0, PUBLIC, Some("reassess_when")),
+        (plan, 0, Id::blob(PUBLIC), None),
+        (plan, 0, audit, None),
+        (plan, 1, Id::blob(PUBLIC), None),
+        (no_scope, 0, Id::blob(PUBLIC), Some("use_range")),
+        (no_trigger, 0, Id::blob(PUBLIC), Some("reassess_when")),
     ] {
         let observation = a.document(
             &Document::new(
@@ -682,7 +680,7 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
                 trial_log(task, exposures),
                 vec![link("plan", plan), link("sealed-head", sealed_head)],
             )?,
-            Id::blob(grant),
+            grant,
         )?;
         let sig = fixture::sign(&a, observation, "held-out trial", "trial-controller", 21)?;
         let head = a.snapshot("trial", [sealed_head].into())?;
@@ -740,12 +738,12 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
             let issued = a.snapshot("decision", [head.id()?].into())?;
             let mut outcome = a.read(&issued, id, "read")?;
             assert!(outcome.field::<bool>("criterion_met")?);
-            assert_eq!(outcome.one("parent")?, parent);
-            let public_decision = a.document(&outcome, Id::blob(PUBLIC))?;
+            assert_eq!(outcome.one("plan")?, plan);
+            let reissued = a.document(&outcome, audit)?;
             outcome.fields.remove("rule");
-            let missing_rule = a.document(&outcome, Id::blob(PUBLIC))?;
+            let missing_rule = a.document(&outcome, audit)?;
             outcome.fields.insert("rule".into(), json!("unknown"));
-            let unknown_rule = a.document(&outcome, Id::blob(PUBLIC))?;
+            let unknown_rule = a.document(&outcome, audit)?;
             let published = a.snapshot("trial decisions", [issued.id()?].into())?;
             let receiver = Archive::memory()?;
             receiver.merge_head(&a, published.id()?)?;
@@ -761,18 +759,15 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
                 );
                 assert_eq!(
                     Record::decode(&peer.resolve(&view, id, "read")?)?.access,
-                    Id::blob(grant)
+                    Id::blob(PUBLIC)
                 );
-                for decision in [id, public_decision] {
-                    assert_eq!(
-                        peer.resolve_head(view.id()?, decision, "train").is_ok(),
-                        grant == PUBLIC
-                    );
+                for decision in [id, reissued] {
+                    assert!(peer.resolve_head(view.id()?, decision, "audit").is_err());
                 }
                 for decision in [missing_rule, unknown_rule] {
                     assert!(peer.resolve_head(view.id()?, decision, "read").is_ok());
                     let err = peer
-                        .resolve_head(view.id()?, decision, "train")
+                        .resolve_head(view.id()?, decision, "audit")
                         .unwrap_err();
                     assert_eq!(err.to_string(), "unsupported comparison rule");
                 }
@@ -803,7 +798,7 @@ fn review_rejects_duplicate_targets_false_origins_and_superseded_receipts() -> R
             i.feature_cutoff,
             i.published,
             i.policy,
-            ["train", "test"]
+            ["first", "test"]
                 .iter()
                 .map(|part| review_case(plan, i.receipts[2], part))
                 .collect(),
@@ -812,7 +807,7 @@ fn review_rejects_duplicate_targets_false_origins_and_superseded_receipts() -> R
     let split = a.review_evidence(&req)?;
     assert!(split.rows.iter().all(|row| row.rejection.is_some()));
     assert_rejected(&split.rows[0], RejectionCode::PartitionConflict);
-    req.cases[1].partition = "train".into();
+    req.cases[1].partition = "first".into();
     let repeated = a.review_evidence(&req)?;
     assert_eq!(
         repeated
@@ -827,7 +822,7 @@ fn review_rejects_duplicate_targets_false_origins_and_superseded_receipts() -> R
 
     req.cases.push(Case {
         features: vec![],
-        ..review_case(plan, i.receipts[2], "train")
+        ..review_case(plan, i.receipts[2], "first")
     });
     let mut invalid_pair = req.clone();
     invalid_pair.cases = vec![req.cases[2].clone(); 2];
@@ -847,7 +842,7 @@ fn review_rejects_duplicate_targets_false_origins_and_superseded_receipts() -> R
     assert_rejected(&rows[2], RejectionCode::InvalidCase);
     req.cases = vec![Case {
         origin: "observed".into(),
-        ..review_case(plan, i.receipts[2], "train")
+        ..review_case(plan, i.receipts[2], "first")
     }];
     assert_rejected(
         &a.review_evidence(&req)?.rows[0],
@@ -914,6 +909,24 @@ fn outcome_request(
     use_outcome_feature: bool,
     storage: OutcomeStorage,
 ) -> Result<(ReviewRequest, Id)> {
+    outcome_with_source(
+        archive,
+        early,
+        use_outcome_feature,
+        storage,
+        "outcome-input",
+        false,
+    )
+}
+
+fn outcome_with_source(
+    archive: &Archive,
+    early: bool,
+    use_outcome_feature: bool,
+    storage: OutcomeStorage,
+    role: &str,
+    shared_source: bool,
+) -> Result<(ReviewRequest, Id)> {
     let data = fixture::seed(archive)?;
     let old = archive.head(data.s0)?;
     let mut q = data.queries[2].clone();
@@ -942,7 +955,14 @@ fn outcome_request(
         .blob(b"shared pre-outcome baseline", Id::blob(PUBLIC))?
         .id;
     let before = archive.head(data.feature_cutoff)?;
+    let mut registered = archive.read(&before, plan, "read")?;
+    registered.inputs.push(link("baseline", baseline));
+    if shared_source {
+        registered.inputs.push(link("baseline", raw_id));
+    }
+    let plan = archive.document(&registered, Id::blob(PUBLIC))?;
     let mut members = before.objects.clone();
+    members.insert(plan);
     members.insert(baseline);
     let (exposed, recorded_payload) = match storage {
         OutcomeStorage::Raw { later, .. } => (raw_id, deposit_raw(later)?),
@@ -1006,12 +1026,19 @@ fn outcome_request(
         members,
     )?;
     let cutoff = archive.deposit_manifest(&before)?;
-    outcome.inputs.push(link("outcome-input", recorded_payload));
+    outcome.inputs.push(link(role, recorded_payload));
     outcome.inputs.push(link("baseline", baseline));
     let outcome_id = archive.document(&outcome, Id::blob(PUBLIC))?;
     let mut release = archive.read(&old, argument.one("release")?, "read")?;
     release.inputs.retain(|e| e.role != "feature-cutoff");
     release.inputs.push(link("feature-cutoff", cutoff));
+    for doc in [&mut release, &mut argument] {
+        doc.inputs
+            .iter_mut()
+            .find(|e| e.role == "plan")
+            .unwrap()
+            .target = plan;
+    }
     release
         .fields
         .insert("source".into(), json!("synthetic prospective review"));
@@ -1412,7 +1439,7 @@ fn prospective_review_requires_an_admitted_witness_and_concealed_outcomes() -> R
                 vec![review_case(
                     if signed { outcome } else { plan },
                     receipt_id,
-                    "train",
+                    "first",
                 )],
             )
         };
@@ -1497,37 +1524,16 @@ fn forward_outcome(db: &Archive, subject: &str, claim: Id, receipt: Id) -> Resul
 fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
     let common = Archive::memory()?;
     let public = Id::blob(PUBLIC);
-    let read_only = Id::blob(READ_ONLY);
-    let grant = |project: &str, start: u64, end: u64| {
-        common
-            .blob(&training_grant(project, start, end)?, public)
-            .map(|deposit| deposit.id)
-    };
-    let optics = grant("optics", 1, u64::MAX)?;
-    let second_interval = grant("optics", 2, u64::MAX - 1)?;
-    let first_interval = grant("optics", 1, u64::MAX - 2)?;
-    let overlap = grant("optics", 2, u64::MAX - 2)?;
+    let audit = support::audit_grant(&common)?;
     let profile = support::Reports::numeric(&common, "1", "quantity")?;
     let policy = outcome_policy(&common, "lab", &[&profile])?;
     let claim = reported_claim(&common, "reading", &profile)?;
     let value = json!({"observation":[483,10]});
     let cases = [
         ("open", public, public, public),
-        ("read only", read_only, public, read_only),
-        ("project", public, optics, optics),
-        ("overlap", first_interval, second_interval, overlap),
-        (
-            "other project",
-            optics,
-            grant("control", 1, u64::MAX)?,
-            read_only,
-        ),
-        (
-            "adjacent intervals",
-            grant("optics", 0, 1)?,
-            optics,
-            read_only,
-        ),
+        ("custom source", audit, public, public),
+        ("custom observation", public, audit, public),
+        ("both custom", audit, audit, public),
     ];
     let setup = common.snapshot("common inputs", Default::default())?;
     let shared = setup.id()?;
@@ -1558,11 +1564,24 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
                 ..query
             },
         )?;
+        let issued = sender.snapshot("issued", Default::default())?;
+        let broadened = sender.document(&sender.read(&issued, forwarded, "read")?, audit)?;
         let published = sender.snapshot("publication", Default::default())?;
         let receiver = Archive::memory()?;
         let head = receiver.merge_head(&sender, published.id()?)?;
         for peer in [&sender, &receiver] {
             let snapshot = peer.head(head)?;
+            assert_eq!(
+                peer.resolve_head(head, source, "audit").is_ok(),
+                source_grant == audit
+            );
+            assert_eq!(
+                peer.resolve_head(head, outcome, "audit").is_ok(),
+                observation_grant == audit
+            );
+            assert!(peer.resolve_head(head, broadened, "read").is_ok());
+            assert!(peer.resolve_head(head, broadened, "audit").is_err());
+            assert!(peer.custody_resolve(head, broadened, "audit").is_err());
             for id in [direct, forwarded] {
                 peer.verify_origin(&snapshot, id, "synthetic")?;
                 let replay = peer.replay_assessment(&snapshot, id)?;
@@ -1577,14 +1596,8 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
                     Record::decode(&peer.resolve(&snapshot, id, "read")?)?.access,
                     expected
                 );
-                assert_eq!(
-                    peer.resolve_head(head, id, "train").is_ok(),
-                    expected == public
-                );
-                assert_eq!(
-                    peer.resolve(&snapshot, id, "train").is_ok(),
-                    expected == public
-                );
+                assert!(peer.resolve_head(head, id, "audit").is_err());
+                assert!(peer.resolve(&snapshot, id, "audit").is_err());
             }
         }
     }
@@ -1595,14 +1608,12 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
 fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Result<()> {
     let a = Archive::memory()?;
     let unrestricted = Id::blob(PUBLIC);
-    let grant = |expires| {
-        a.blob(&training_grant("methods-study", 0, expires)?, unrestricted)
-            .map(|deposit| deposit.id)
-    };
     let restricted = a
-        .blob(b"synthetic baseline, one participant", grant(u64::MAX)?)?
+        .blob(
+            b"synthetic baseline, one participant",
+            support::audit_grant(&a)?,
+        )?
         .id;
-    let expired = a.blob(b"expired baseline", grant(1)?)?.id;
     let time = support::Reports::numeric(&a, "day", "event")?;
     let absolute = support::Reports::numeric(&a, "mm", "absolute_bound")?;
     let readings = support::Reports::readings(&a)?;
@@ -1703,13 +1714,12 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
                 .outcomes(None)?,
             receipt.outcomes(None)?
         );
-        checks.push(review_case(restricted, receipt_id, "train"));
+        checks.push(review_case(restricted, receipt_id, "first"));
     }
+    let denied = b.blob(br#"{"purposes":[],"version":1}"#, unrestricted)?.id;
+    let withheld = b.blob(b"withheld baseline", denied)?.id;
     let head = b.snapshot("ready", [source.id()?].into())?;
-    let mut req = ReviewRequest {
-        project: Some("methods-study".into()),
-        ..review_request(before, head.id()?, policy, checks)
-    };
+    let mut req = review_request(before, head.id()?, policy, checks);
     assert_eq!(
         b.review_evidence(&req)?
             .rows
@@ -1718,18 +1728,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
             .count(),
         4
     );
-    req.project = Some("different-study".into());
-    assert!(
-        b.review_evidence(&req)?
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .next()
-            .is_none()
-    );
-    req.project = Some("methods-study".into());
-    req.cases[0].features = vec![expired];
+    req.cases[0].features = vec![withheld];
     assert_eq!(
         b.review_evidence(&req)?
             .rows
@@ -1738,7 +1737,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
             .count(),
         3
     );
-    assert!(support::training_omits(&b, &head, restricted)?);
+    assert!(b.resolve_head(head.id()?, withheld, "read").is_err());
     let query = &queries[1];
     let original_argument = a.read(&source, query.arguments[0], "read")?;
     // Keep the signed interval fixed while changing the numerical proposition.
@@ -2011,7 +2010,7 @@ fn joint_review_admits_only_members_authorized_by_a_selected_source() -> Result<
     let bytes = b"independent bytes with a conflicting access grant";
     let local_cut = archive.snapshot_id("local evidence", Default::default())?;
     let source = Archive::memory()?;
-    let member = source.blob(bytes, Id::blob(READ_ONLY))?.id;
+    let member = source.blob(bytes, support::audit_grant(&source)?)?.id;
     let remote = source.snapshot_id("peer custody", Default::default())?;
     let full = Archive::memory()?;
     full.merge_head(&source, remote)?;
@@ -2022,7 +2021,6 @@ fn joint_review_admits_only_members_authorized_by_a_selected_source() -> Result<
     assert!(archive.resolve_head(remote, member, "read").is_err());
 
     let mut request = ReviewRequest {
-        purpose: Default::default(),
         ..review_request(local_cut, local_cut, policy, vec![])
     };
     let withheld = archive
@@ -2046,9 +2044,9 @@ fn joint_review_admits_only_members_authorized_by_a_selected_source() -> Result<
         .review_joint(&request, Default::default())?
         .review_horizon;
     assert_ne!(admitted, withheld);
-    assert_eq!(archive.resolve_head(admitted, member, "train")?, bytes);
-    assert_eq!(archive.custody_resolve(admitted, member, "train")?, bytes);
-    assert!(archive.resolve_head(withheld, member, "train").is_err());
+    assert_eq!(archive.resolve_head(admitted, member, "read")?, bytes);
+    assert_eq!(archive.custody_resolve(admitted, member, "read")?, bytes);
+    assert!(archive.resolve_head(withheld, member, "audit").is_err());
     Ok(())
 }
 
@@ -2072,7 +2070,6 @@ fn joint_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
         }
     }
     let request = ReviewRequest {
-        purpose: Default::default(),
         ..review_request(local_cut.id()?, local_cut.id()?, policy, vec![])
     };
     let horizon = a.review_joint(&request, origins.clone())?.review_horizon;
@@ -2160,72 +2157,49 @@ fn comparison_checks_each_protected_tasks_declared_roles_at_precommitment() -> R
         json!({"question":"reading"}),
         vec![link("observation", observed)],
     )?;
-    let empty = put(Kind::Manifest, json!({}), vec![])?;
-    let model = |links| {
-        put(
-            Kind::Model,
-            json!({"controller":fixture::public_key(31)}),
-            links,
-        )
-    };
-    let parent = model(vec![link("training", empty)])?;
-    let undocumented = model(vec![])?;
-    let missing_ancestor = model(vec![link("training", empty), link("parent", undocumented)])?;
-    let clean_ancestor = model(vec![link("training", empty), link("parent", parent)])?;
+    let parent = support::study_arm(&db, 31, vec![])?;
+    let missing = Id::record(b"unavailable dependency");
+    let missing_ancestor = support::study_arm(&db, 32, vec![link("method", missing)])?;
+    let clean_ancestor = support::study_arm(&db, 32, vec![link("method", parent)])?;
     let protected = put(Kind::Manifest, json!({}), vec![link("task", task)])?;
     let keys = [naome_protocol::profile::PublicKey::from(
         fixture::fixture_key(21).verifying_key(),
     )]
     .into();
-    let ancestral_training = put(Kind::Manifest, json!({}), vec![link("example", observed)])?;
-    let ancestor = put(
-        Kind::Model,
-        json!({"controller":fixture::public_key(32)}),
-        vec![link("training", ancestral_training)],
-    )?;
-    let inherited = put(
-        Kind::Model,
-        json!({"controller":fixture::public_key(33)}),
-        vec![link("parent", ancestor), link("training", empty)],
-    )?;
+    let ancestor = support::study_arm(&db, 32, vec![link("example", observed)])?;
+    let inherited = support::study_arm(&db, 33, vec![link("method", ancestor)])?;
     for (parent, role, used, rejection) in [
-        (
-            undocumented,
-            "sample",
-            other,
-            Some("missing training manifest in model ancestry"),
-        ),
         (
             missing_ancestor,
             "sample",
             other,
-            Some("missing training manifest in model ancestry"),
+            Some("unknown method dependencies"),
         ),
         (clean_ancestor, "sample", other, None),
         (
             inherited,
             "sample",
             other,
-            Some("shared training and protected sample"),
+            Some("shared method and protected sample"),
         ),
         (
             parent,
             "sample",
             specimen,
-            Some("shared training and protected sample"),
+            Some("shared method and protected sample"),
         ),
         (parent, "sample", other, None),
         (
             parent,
             "sample",
             task,
-            Some("protected task in training lineage"),
+            Some("protected task in method dependencies"),
         ),
         (
             parent,
             "procedure",
             other,
-            Some("shared training and protected procedure"),
+            Some("shared method and protected procedure"),
         ),
         (
             parent,
@@ -2237,27 +2211,22 @@ fn comparison_checks_each_protected_tasks_declared_roles_at_precommitment() -> R
             parent,
             "sample",
             Id::blob(b"missing"),
-            Some("unknown training lineage"),
+            Some("unknown method dependencies"),
         ),
     ] {
-        let training = put(
-            Kind::Manifest,
-            json!({}),
-            vec![link("example", used), link("procedure", method)],
-        )?;
-        let candidate = put(
-            Kind::Model,
-            json!({"controller":fixture::public_key(34)}),
+        let candidate = support::study_arm(
+            &db,
+            34,
             vec![
-                link("training", empty),
-                link("training", training),
-                link("parent", parent),
+                link("example", used),
+                link("procedure", method),
+                link("method", parent),
             ],
         )?;
         let plan = put(
             Kind::Plan,
             json!({"rule":"defined-study","independent_roles":[role],"design":{},
-            "parents":{"new":"old"},"schedule":["new","old"],"comparison_budget":1000,
+            "schedule":["new","old"],"comparison_budget":1000,
             "limits":{"new":{"steps":1},"old":{"steps":1}},"use_range":"named task","reassess_when":"new evidence"}),
             vec![
                 arm_link("arm", "old", parent),
@@ -2304,9 +2273,8 @@ fn comparison_checks_each_protected_tasks_declared_roles_at_precommitment() -> R
                         .unwrap(),
                     "read"
                 )?
-                .roles("training")
-                .collect::<std::collections::BTreeSet<_>>(),
-                [empty, training].into()
+                .one("example")?,
+                used
             );
             assert_eq!(doc.fields["independent_roles"], json!([role]));
         }
@@ -2630,7 +2598,7 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
     let evidence = db.snapshot("receipts", [after].into())?;
     let cases = ids
         .into_iter()
-        .zip(["train", "test"])
+        .zip(["first", "test"])
         .map(|(receipt, partition)| {
             Ok(Case {
                 features: vec![feature],
@@ -2752,7 +2720,7 @@ fn current_review_rechecks_time_bound_notices() -> Result<()> {
             origin: "synthetic".into(),
             condition: None,
             origin_attestations: Default::default(),
-            partition: "train".into(),
+            partition: "first".into(),
         }],
     );
     let stale = archive.review_evidence(&request)?;
@@ -2806,7 +2774,7 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
                 case.feature_cutoff,
                 db.snapshot_id("receipts", Default::default())?,
                 query.policy,
-                vec![review_case(plan, receipt, "train")],
+                vec![review_case(plan, receipt, "first")],
             )
         };
         let review = db.review_evidence(&request)?;
@@ -2895,7 +2863,7 @@ fn current_prospective_review_binds_the_named_plan_and_live_timing_witness() -> 
             db.snapshot_id("receipts", Default::default())?,
             policy,
             [valid, invalid, matching, wrong_mode, wrong_event]
-                .map(|receipt| review_case(feature, receipt, "train"))
+                .map(|receipt| review_case(feature, receipt, "first"))
                 .into(),
         )
     };
@@ -3246,7 +3214,7 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
                 separate.id()?,
                 horizon.id()?,
                 admitted,
-                vec![review_case(first, label, "train")],
+                vec![review_case(first, label, "first")],
             );
             assert_verified(&db, &request, &[label])?;
             for inputs in [[first, third], [third, first]] {
@@ -3323,6 +3291,113 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
         }
         let checked = evaluation::assess(&db, &horizon, &required(&direct, notice))?;
         assert!(checked.horizon_complete && checked.applicable_notices.contains(&notice));
+    }
+    Ok(())
+}
+#[test]
+fn interleaved_replays_keep_submission_order_and_horizon_local_permissions() -> Result<()> {
+    use naome_protocol::review::ReviewStanding;
+    let sender = Archive::memory()?;
+    let feature = sender.blob(b"published feature", Id::blob(PUBLIC))?.id;
+    let private = sender
+        .blob(b"local grant", support::audit_grant(&sender)?)?
+        .id;
+    let trial = fixture::seed(&sender)?;
+    let issued = [2, 3].map(|i| {
+        sender
+            .assess_and_deposit(trial.published, &trial.queries[i])
+            .map(|r| r.0)
+    });
+    let [third, fourth] = issued;
+    let mut cases = [third?, trial.receipts[2], fourth?, trial.receipts[3]]
+        .map(|r| review_case(feature, r, "first"))
+        .to_vec();
+    cases.push(cases[0].clone());
+    cases.push(review_case(private, trial.receipts[3], "first"));
+    let review = sender.snapshot_id("batch", [trial.published].into())?;
+    let local = Archive::memory()?;
+    local.blob(b"local grant", Id::blob(PUBLIC))?;
+    sender.withdraw(private)?;
+    local.merge_head(&sender, review)?;
+    for peer in [&sender, &local] {
+        for standing in [ReviewStanding::Current, ReviewStanding::Historical] {
+            let request = ReviewRequest {
+                standing,
+                ..review_request(trial.feature_cutoff, review, trial.policy, cases.clone())
+            };
+            let rows = peer.review_evidence(&request)?.rows;
+            assert_eq!(rows.len(), cases.len());
+            for (i, (row, case)) in rows.iter().zip(&cases).enumerate() {
+                assert_eq!(row.receipt, case.receipt);
+                match i {
+                    4 => assert_rejected(row, RejectionCode::DuplicateCase),
+                    5 => assert_rejected(row, RejectionCode::InputUnavailable),
+                    _ => assert!(row.rejection.is_none(), "{row:?}"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prospective_review_checks_the_payload_of_each_outcome_regardless_of_link_name() -> Result<()> {
+    for early in [false, true] {
+        for role in [
+            "outcome-input",
+            "source-input",
+            "instrument-log",
+            "baseline",
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let author = Archive::open(tmp.path().join("author.nao"))?;
+            let path = tmp.path().join("recipient.nao");
+            let receiver = Archive::open(&path)?;
+            let storage = OutcomeStorage::Raw {
+                earlier: RawJson::Compact(b""),
+                later: RawJson::Compact(b""),
+            };
+            let (request, source) =
+                outcome_with_source(&author, early, false, storage, role, false)?;
+            receiver.merge_head(&author, request.horizon)?;
+            for archive in [&author, &receiver] {
+                let result = archive.review_evidence(&request)?;
+                assert_eq!(
+                    result.rows[0].rejection.as_ref().map(|r| r.code),
+                    early.then_some(RejectionCode::OutcomeExposed),
+                    "link={role}, source={source}, early={early}"
+                );
+                #[cfg(feature = "cli")]
+                assert_eq!(
+                    review_cli(&path, &request)?["rows"],
+                    serde_json::to_value(&result.rows)?
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn precommitted_common_inputs_cannot_hide_a_second_use_as_an_outcome() -> Result<()> {
+    for role in [
+        "outcome-input",
+        "source-input",
+        "instrument-log",
+        "baseline",
+    ] {
+        let db = Archive::memory()?;
+        let storage = OutcomeStorage::Raw {
+            earlier: RawJson::Compact(b""),
+            later: RawJson::Compact(b""),
+        };
+        let (request, _) = outcome_with_source(&db, true, false, storage, role, true)?;
+        let result = db.review_evidence(&request)?;
+        assert_eq!(
+            result.rows[0].rejection.as_ref().map(|r| r.code),
+            (role != "baseline").then_some(RejectionCode::OutcomeExposed),
+            "{role}"
+        );
     }
     Ok(())
 }

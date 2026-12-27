@@ -9,7 +9,56 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, de::Error};
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
+
+/// A formal target is independent of the author's explanatory text.
+pub(crate) struct Goal<'a> {
+    pub name: &'a str,
+    pub value: &'a Json,
+    pub schema: Option<Id>,
+}
+
+impl Document {
+    pub(crate) fn formal_goal(&self) -> Result<Option<Goal<'_>>> {
+        let mut types = self
+            .inputs
+            .iter()
+            .filter(|e| e.role == super::GOAL_TYPE_ROLE);
+        let schema = types.next();
+        ensure!(types.next().is_none(), Invalid);
+        let name = match schema.map(|e| e.qualifier.as_str()) {
+            Some("" | "goal") | None => "goal",
+            Some(name) => {
+                ensure!(
+                    label(name)
+                        && !self.fields.contains_key("goal")
+                        && !matches!(
+                            name,
+                            "predicate" | "score_only" | "statement" | "title" | "proposition"
+                        ),
+                    Invalid
+                );
+                name
+            }
+        };
+        let Some(value) = self.fields.get(name) else {
+            ensure!(
+                schema.is_none() && self.text_field("predicate") != Some(super::GOAL_PREDICATE),
+                Invalid
+            );
+            return Ok(None);
+        };
+        ensure!(self.has_science_rule() || schema.is_some(), Invalid);
+        Ok(Some(Goal {
+            name,
+            value,
+            schema: schema.map(|e| e.target),
+        }))
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,13 +86,13 @@ fn tokens<'de, D: Deserializer<'de>>(input: D) -> Result<BTreeMap<String, Vec<u8
 }
 
 pub(super) struct Datatype {
-    constructors: BTreeMap<String, Vec<Id>>,
+    constructors: BTreeMap<String, Rc<[Id]>>,
     tokens: BTreeMap<String, Vec<u8>>,
 }
 
 impl Datatype {
-    pub(super) fn slots(&self, name: &str) -> Result<&[Id]> {
-        Ok(self.constructors.get(name).context(Incompatible)?)
+    pub(super) fn slots(&self, name: &str) -> Result<&Rc<[Id]>> {
+        self.constructors.get(name).context(Incompatible)
     }
     pub fn encoded(&self) -> bool {
         !self.tokens.is_empty()
@@ -75,7 +124,7 @@ impl Constructors {
                 label(&name) && slots.len() <= engine.grants.limits.arity,
                 Invalid
             );
-            let mut types = Vec::new();
+            let mut types = Vec::with_capacity(slots.len());
             for slot in slots {
                 let kind = if slot == "self" {
                     id
@@ -87,7 +136,7 @@ impl Constructors {
                         component.data_type()?;
                         ensure!(
                             tokens.is_empty()
-                                || matches!(&*component, Type::Datatype(t) if t.encoded()),
+                                || matches!(&component, Type::Datatype(t) if t.encoded()),
                             Incompatible
                         );
                     }
@@ -95,7 +144,7 @@ impl Constructors {
                 };
                 types.push(kind);
             }
-            bound.insert(name, types);
+            bound.insert(name, types.into());
         }
         ensure!(used.len() == components.len(), Invalid);
         Ok(Datatype {
@@ -106,6 +155,30 @@ impl Constructors {
 }
 
 impl Value {
+    /// A native term spends two JSON levels per edge (the object and its args).
+    /// A JSON leaf can have independent nesting even when the term itself fits.
+    pub(crate) fn check_json_depth(&self, enclosing: usize) -> Result<()> {
+        match self {
+            Self::Term { args, .. } => {
+                for arg in args.iter() {
+                    arg.check_json_depth(enclosing + 2)?;
+                }
+            }
+            Self::Json { data, .. } => {
+                let room = crate::profile::MAX_JSON_DEPTH
+                    .checked_sub(enclosing + 1)
+                    .context(Depth)?;
+                // Every nested container needs at least two bytes.
+                if data.len() / 2 > room {
+                    let json = super::portable::json_data::parse(data).context(Invalid)?;
+                    ensure!(crate::profile::unique_json::fits_depth(&json, room), Depth);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn size(&self, depth: usize) -> Result<usize> {
         let mut remaining = MAX_ITEMS;
         self.count_nodes(depth, &mut remaining)?;
@@ -114,15 +187,20 @@ impl Value {
 
     // Count expanded occurrences, even when two slots share the same allocation.
     pub(super) fn count_nodes(&self, depth: usize, remaining: &mut usize) -> Result<()> {
-        // Charge shared binary leaves at each position where they will be serialized.
-        let nodes = match self {
-            Self::Bytes { data, .. } | Self::Json { data, .. } => data.len().div_ceil(1024).max(1),
-            _ => 1,
-        };
-        *remaining = remaining.checked_sub(nodes).context(Limit)?;
-        if let Self::Term { args, .. } = self {
-            for arg in args.iter() {
-                arg.count_nodes(depth.checked_sub(1).context(Depth)?, remaining)?;
+        let mut pending = vec![(self, depth)];
+        while let Some((value, depth)) = pending.pop() {
+            let nodes = match value {
+                Self::Bytes { data, .. } | Self::Json { data, .. } => {
+                    data.len().div_ceil(1024).max(1)
+                }
+                _ => 1,
+            };
+            *remaining = remaining.checked_sub(nodes).context(Limit)?;
+            if let Self::Term { args, .. } = value
+                && !args.is_empty()
+            {
+                let child = depth.checked_sub(1).context(Depth)?;
+                pending.extend(args.iter().rev().map(|arg| (arg, child)));
             }
         }
         Ok(())
@@ -148,7 +226,7 @@ impl Engine<'_> {
             else {
                 bail!(Incompatible)
             };
-            let Type::Datatype(datatype) = &*self.types[schema] else {
+            let Type::Datatype(datatype) = &self.types[schema] else {
                 bail!(Incompatible)
             };
             let token = datatype.tokens.get(constructor).context(Invalid)?;
@@ -161,13 +239,14 @@ impl Engine<'_> {
                 self.read_source(id, doc, source, None)? == bytes,
                 SourceMismatch(id)
             );
-            if bytes.len() == self.source_reads[&id].total_bytes {
-                self.matched_source_bytes.insert(id);
+            if bytes.len() == self.trace.source_reads[&id].total_bytes {
+                self.trace.matched_source_bytes.insert(id);
             }
         } else {
             // The evidence walk already checked the complete blob and its access.
             ensure!(Id::blob(&bytes) == source, SourceMismatch(id));
-            self.matched_source_bytes.insert(id);
+            self.check_source_bytes(bytes.len())?;
+            self.trace.matched_source_bytes.insert(id);
         }
         Ok(())
     }
@@ -187,8 +266,11 @@ impl Engine<'_> {
         &self,
         schema: Id,
         term: &'a Json,
-    ) -> Result<(&'a str, &'a [Json], Vec<Id>)> {
-        let Type::Datatype(datatype) = &**self.types.get(&schema).context(Invalid)? else {
+    ) -> Result<(
+        &'a str,
+        impl ExactSizeIterator<Item = (&'a Json, Id)> + DoubleEndedIterator + use<'a>,
+    )> {
+        let Type::Datatype(datatype) = self.types.get(&schema).context(Invalid)? else {
             bail!(Incompatible)
         };
         let (tag, args) = term
@@ -196,9 +278,12 @@ impl Engine<'_> {
             .and_then(|a| a.split_first())
             .context(Invalid)?;
         let name = tag.as_str().context(Invalid)?;
-        let kinds = datatype.slots(name)?;
+        let kinds = datatype.slots(name)?.clone();
         ensure!(kinds.len() == args.len(), Incompatible);
-        Ok((name, args, kinds.to_vec()))
+        Ok((
+            name,
+            args.iter().enumerate().map(move |(i, arg)| (arg, kinds[i])),
+        ))
     }
 
     pub(super) fn construct(&mut self, schema: Id, name: &str, args: Vec<Value>) -> Result<Value> {
@@ -214,19 +299,17 @@ impl Engine<'_> {
     /// An assumption or a proof goal is closed. It cannot pick up a value
     /// supplied by the proof or the evaluator.
     pub(super) fn literal(&mut self, schema: Id, term: &Json) -> Result<Value> {
-        self.read_term(schema, term, &mut BTreeMap::new(), 0)
+        self.read_term(schema, term, None)
     }
 
-    /// Decode closed reported data in reference units. Keep the more restrictive
-    /// constructor-only grammar of proof goals and assumptions independent.
+    /// Decode closed reported data in reference units.
     pub(super) fn reported(&mut self, schema: Id, raw: &Json, depth: usize) -> Result<Value> {
         self.charge(depth)?;
-        match &*self.types[&schema] {
-            Type::Quantity { .. } => Ok(Value::Number {
-                quantity: schema,
-                value: super::Fraction::deserialize(raw).context(Invalid)?,
-                unit: None,
-            }),
+        match &self.types[&schema] {
+            Type::Quantity { .. } => Ok(Value::normalized(
+                schema,
+                super::Fraction::deserialize(raw).context(Invalid)?,
+            )),
             Type::Vocabulary(_) => self.symbol(schema, raw.as_str().context(Invalid)?),
             Type::Json | Type::Text { .. } => self.json_input(schema, raw),
             Type::Bytes | Type::Format { .. } => {
@@ -237,10 +320,8 @@ impl Engine<'_> {
                 self.typed_bytes(schema, bytes.into(), depth)
             }
             Type::Datatype(_) => {
-                let (tag, args, kinds) = self.constructor(schema, raw)?;
+                let (tag, args) = self.constructor(schema, raw)?;
                 let args = args
-                    .iter()
-                    .zip(kinds)
                     .map(|(arg, kind)| self.reported(kind, arg, depth + 1))
                     .collect::<Result<_>>()?;
                 self.construct(schema, tag, args)
@@ -259,34 +340,61 @@ impl Engine<'_> {
         let mut values = BTreeMap::new();
         for (name, id) in inputs {
             ensure!(label(name), Invalid);
-            values.insert(name, self.data(id, depth)?);
+            values.insert(name, (self.data(id, depth)?, false));
         }
-        let value = self.read_term(schema, term, &mut values, 0)?;
-        ensure!(values.is_empty(), Invalid);
-        Ok(value)
+        self.read_term(schema, term, Some(values))
     }
 
+    /// Resolve each binding once, but check its type at every use. The postorder
+    /// builder charges each expanded subtree, even for a shared leaf.
     fn read_term(
         &mut self,
         schema: Id,
         term: &Json,
-        inputs: &mut BTreeMap<&str, Value>,
-        depth: usize,
+        mut inputs: Option<BTreeMap<&str, (Value, bool)>>,
     ) -> Result<Value> {
-        ensure!(depth <= self.grants.limits.depth, Depth);
-        if depth > 0
-            && let Some(name) = term.as_str()
-        {
-            let value = inputs.remove(name).context(Invalid)?;
-            ensure!(value.kind() == Some(schema), Incompatible);
-            return Ok(value);
+        enum Step<'a> {
+            Read(Id, &'a Json, usize),
+            Build(Id, &'a str, usize),
         }
-        let (name, args, kinds) = self.constructor(schema, term)?;
-        let operands = args
-            .iter()
-            .zip(kinds)
-            .map(|(arg, kind)| self.read_term(kind, arg, inputs, depth + 1))
-            .collect::<Result<_>>()?;
-        self.construct(schema, name, operands)
+        let mut pending = vec![Step::Read(schema, term, 0)];
+        let mut values = Vec::new();
+        let mut nodes = 0;
+        while let Some(step) = pending.pop() {
+            match step {
+                Step::Read(kind, raw, depth) => {
+                    ensure!(depth <= self.grants.limits.depth, Depth);
+                    nodes += 1;
+                    ensure!(nodes <= MAX_ITEMS, Limit);
+                    if inputs.is_none() && !matches!(&self.types[&kind], Type::Datatype(_)) {
+                        values.push(self.reported(kind, raw, depth)?);
+                    } else if depth > 0
+                        && let Some(inputs) = &mut inputs
+                        && let Some(name) = raw.as_str()
+                    {
+                        let (value, used) = inputs.get_mut(name).context(Invalid)?;
+                        ensure!(value.kind() == Some(kind), Incompatible);
+                        *used = true;
+                        values.push(value.clone());
+                    } else {
+                        let (tag, args) = self.constructor(kind, raw)?;
+                        pending.push(Step::Build(kind, tag, args.len()));
+                        pending.extend(
+                            args.rev()
+                                .map(|(arg, slot)| Step::Read(slot, arg, depth + 1)),
+                        );
+                    }
+                }
+                Step::Build(kind, tag, count) => {
+                    let args = values.split_off(values.len() - count);
+                    values.push(self.construct(kind, tag, args)?);
+                }
+            }
+        }
+        ensure!(
+            inputs.is_none_or(|m| m.values().all(|(_, used)| *used)),
+            Invalid
+        );
+        values.pop().context(Invalid)
     }
 }

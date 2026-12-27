@@ -13,22 +13,6 @@ class ByteBudget(ValueError):
     pass
 
 
-def intersect(a, b):
-    purposes = [x for x in ("read", "train") if x in a["purposes"] and x in b["purposes"]]
-    result = dict(version=1, purposes=purposes)
-    if "train" in purposes:
-        windows = [v["training"] for v in (a, b) if "training" in v]
-        if windows:
-            start = max(v["not_before"] for v in windows)
-            stop = min(v["expires"] for v in windows)
-            projects = {v["project"] for v in windows}
-            if start >= stop or len(projects) != 1 or "" in projects:
-                purposes.remove("train")
-            else:
-                result["training"] = dict(project=projects.pop(), not_before=start, expires=stop)
-    return result
-
-
 class Horizon:
     """An immutable selection from the reconstructed custody chain."""
 
@@ -116,8 +100,10 @@ class Evaluation:
                 "invalid score request")
         self.rules = self.policy["fields"]
         self.remaining = self.query["byte_limit"]
+        self.payload_grants = set()
         self.dependencies = {self.target, self.policy_id}
         self.visible, self.applicable, self.excluded, self.frontier = set(), set(), set(), set()
+        self.uncertain = set()
         self.signatures = defaultdict(list)
         self.receipt = dict(checks=[], branches=[], argument_evidence=[], horizon_complete=False,
                             result=None if self.score_only else "unresolved")
@@ -192,9 +178,10 @@ class Evaluation:
                 return key
         return None
 
-    def walk(self, starts, steps, stops=()):
+    def walk(self, starts, steps, stops=(), recorded=(), available=None):
         queue = deque((key, 0) for key in starts)
         visited, missing = set(), set()
+        fields = set()
         while queue:
             key, depth = queue.popleft()
             if key in visited or key in missing:
@@ -203,15 +190,24 @@ class Evaluation:
                 missing.add(key)
                 continue
             steps -= 1
-            if not self.h.readable(key):
+            if (available is not None and key not in available) or not self.h.readable(key):
                 missing.add(key)
                 continue
             visited.add(key)
             for i, child in enumerate(self.h.children(key)):
                 if key in stops and i >= 2:
                     break
+                if (recorded and key in (self.current, self.target) and i >= 2
+                        and self.h.docs[key]["inputs"][i - 2]["role"] in recorded):
+                    # Preserve the occurrence and its envelope. A second,
+                    # ordinary route still queues the complete record.
+                    if child in available:
+                        envelope = {child, *list(self.h.children(child))[:2]}
+                        if envelope <= available:
+                            fields.update(envelope)
+                            continue
                 queue.append((child, depth + 1))
-        return visited, missing
+        return visited | fields, missing
 
     def rights(self, links):
         roots = [e["target"] for e in links if e["role"] != "snapshot"]
@@ -223,16 +219,13 @@ class Evaluation:
             self.remaining -= sum(len(self.h.raw[k]) for k in visited if k.startswith("1:0:"))
             if self.remaining < 0:
                 raise ByteBudget("byte_budget_exhausted")
-            result = read(self.p.grants[self.p.public])
-            for key in sorted(grants):
-                result = intersect(result, self.h.grants[key])
-            return result, missing
+            require(all("read" in self.h.grants[k]["purposes"] for k in grants), "unreadable input")
+            return read(self.p.grants[self.p.public]), missing
 
         grant, missing = resolve()
         if missing and all(k in self.h.records and k not in self.h.raw for k in missing):
             classes = self.receipt.get("notice_search", {}).get("classified_records", {})
             grant, missing = resolve({classes[k] for k in missing if k in classes})
-            grant = intersect(grant, dict(version=1, purposes=["read"]))
         if missing:
             grant = dict(version=1, purposes=[])
         return identifier(compact(grant))
@@ -394,33 +387,43 @@ class Evaluation:
                 pending[rank] = task
         return [pending[k] for k in sorted(pending)]
 
-    def notices(self, visited):
+    def notices(self, visited, calculation=None, documentary=()):
         affected = False
         for key in sorted(self.visible):
             doc = self.h.docs[key]
             matches = [v for v in targets(doc, "target") if v in visited]
-            if not matches or doc["scope"] != self.claim["scope"]:
+            if doc["scope"] != self.claim["scope"]:
                 continue
             action, reason = doc["fields"].get("action"), doc["fields"].get("reason")
             if action not in ("challenge", "replace", "withdraw") or not reason:
+                continue
+            if not matches:
+                if (action == "withdraw" and any(v in documentary for v in targets(doc, "target"))
+                        and self.signature(key, "notice", doc["scope"])):
+                    self.excluded.add(key)
                 continue
             signature = self.signature(key, "notice", doc["scope"])
             if not signature:
                 self.check("notice authority", "fail", "no admitted challenge issuer", [key])
                 continue
             if action == "withdraw":
-                argument = self.h.docs[self.current]
-                calibration = targets(argument, "calibration")
-                calibration_fields = self.h.docs[calibration[0]]["fields"] if calibration else {}
-                coordinates = calibration_fields | self.claim["fields"] | argument["fields"]
+                coordinates = calculation.coordinates if calculation else {}
                 window = doc["fields"].get("interval")
                 mode = doc["fields"].get("mode")
                 event = coordinates.get("event")
-                if ((mode and coordinates.get("mode", mode) != mode)
+                actual = coordinates.get("mode")
+                if ((mode and actual is not None and actual != mode)
                         or (window and event is not None and not window[0] <= event <= window[1])):
                     self.excluded.add(key)
                     self.check("withdrawal applicability", "not_applicable",
                                "measurement outside the withdrawn mode or event interval", [key, signature, *matches])
+                    continue
+                if (mode and actual is None) or (window and event is None):
+                    self.uncertain.add(key)
+                    missing = "mode" if mode and actual is None else "event"
+                    self.unknown("withdrawal applicability", "withdrawal needs a measurement " + missing,
+                                 [key, signature, *matches])
+                    affected = True
                     continue
             self.applicable.add(key)
             self.check("scoped notice", "pass", reason, [key, signature])
@@ -637,7 +640,19 @@ class Evaluation:
                         sources=[], checks=dict(start=len(checks)), branches=dict(start=len(branches)))
         self.receipt["argument_evidence"].append(evidence)
         visited, missing = self.walk([key], self.query["budget"])
+        provenance = visited
         self.dependencies.update(visited)
+        calculation = binding_error = None
+        if method == "defined-rule":
+            try:
+                calculation = Calculation(self)
+                calculation.bind(argument)
+            except (Problem, ValueError) as error:
+                binding_error = error
+            else:
+                if calculation.recorded:
+                    visited, missing = self.walk([key], self.query["budget"], recorded=calculation.recorded,
+                                                 available=provenance)
         self.frontier.update(missing)
         try:
             if missing:
@@ -645,7 +660,7 @@ class Evaluation:
                 return
             require(argument.get("kind") == "argument" and self.context(argument), "argument context")
             require(not self.check_corrections(), "admitted input correction requires reassessment")
-            require(not self.notices(visited), "argument under an admitted notice")
+            require(not self.notices(visited, calculation, provenance - visited), "argument under an admitted notice")
             for role in binding.get("operands", []):
                 def operands(doc):
                     return {(e["target"], e["qualifier"]) for e in doc["inputs"] if e["role"] == role}
@@ -659,7 +674,9 @@ class Evaluation:
             elif method == "reviewed-warrant":
                 result = self.reviewed(argument, evidence)
             elif method == "defined-rule":
-                result = Calculation(self).run(argument, evidence)
+                if binding_error:
+                    raise binding_error
+                result = calculation.run(evidence)
             else:
                 raise NotImplementedError(method)
             require(not evidence["source_required"] or
@@ -690,7 +707,7 @@ class Evaluation:
                     self.check("input correction applicability", "not_applicable",
                                "all query arguments exclude the corrected scope", [notice, signature])
             failure = self.freshness()
-            known = self.applicable | (self.excluded if not self.frontier else set())
+            known = self.applicable | (self.excluded - self.uncertain if not self.frontier else set())
             if not set(self.query["required_notices"]) <= known:
                 failure = "required notice applicability unknown"
         if failure:

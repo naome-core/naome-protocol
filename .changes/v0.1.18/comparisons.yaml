@@ -1,5 +1,5 @@
 kind: upgrade
-body: The compare command checks signed studies with one or more arms. A registered schedule binds each observation to a task, arm and exact resource budget. The check and metric each receive the observations by arm name. Successor studies verify the direct parent link. Admitted programs decide how to compare the observations and can count regressions.
+body: The compare command checks signed studies with one or more arms. A registered schedule binds each observation to a task, arm and exact resource budget. The check and metric each receive the observations by arm name. The controller must be independent of each method’s responsible party. Admitted programs decide how to compare the observations and can count regressions.
 custom:
   area: Studies
-  action: Use compare with --policy and a defined-study plan. Register parents for successor claims. Read criterion_met for a Boolean criterion or result and the selected links for a choice.
+  action: Use compare with --policy and a defined-study plan. Register scientific profiles as arms and link their dependencies. Omit parents. Read criterion_met for a Boolean criterion or result and the selected links for a choice.

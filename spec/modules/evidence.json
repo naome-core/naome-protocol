@@ -59,7 +59,7 @@
   },
   "rules": {
     "attestation": {
-      "notice": "For a Notice with a target edge into the argument's dependency closure, require matching scope, a surviving \"notice\" attestation and a nonempty reason. Actions \"withdraw\", \"challenge\" and \"replace\" open the affected warrant. A withdrawal may specify mode and a closed interval of signed integer events. A known mismatch on either excludes it. For a restriction on an entire Argument or its data-origin attestation, use the common mode and common event of all reading Occurrences, independently. With no readings use the Calibration mode and Argument event for a calibrated rule, otherwise the outcome Occurrences. Use the Projection for a certified hull and the Claim for delegation. A missing, out-of-context or conflicting coordinate remains unknown. For a reporting claim use the coordinates of the bound outcome for that outcome and its attestation. Follow the selected Argument's outcome edges or, for delegation, the signed Assessment's arguments for that same Claim. An argument elsewhere in the archive grants no such binding. If a cited source is also a reported outcome, check both uses, including active dependencies of the citation. A repeated dependency on the native receipt does not introduce another measurement. In assessment, impact and review check only targets reached by the selected uses. Any applicable target makes the notice applicable. Otherwise require exclusion on every matched target to exclude the notice. Unknown applicability leaves the warrant open. Another surviving admitted signature on the same original can sustain a warrant. A scoped withdrawal against a report or signature follows the measured use.",
+      "notice": "For a Notice with a target edge into the argument's dependency closure, require matching scope, a surviving \"notice\" attestation and a nonempty reason. Actions \"withdraw\", \"challenge\" and \"replace\" open the affected warrant. A withdrawal may specify mode and a closed interval of signed integer events. A known mismatch on either excludes it. For an Argument and its data-origin attestation, determine the common mode and common event independently across its observation inputs. Use the observation inputs required by the method, independent of the names chosen for its operands. For signed reports use the bound outcomes. Use the Projection for a certified hull. In delegation start with the Claim's coordinates. Retain each only if every argument in the signed assessment binds and confirms it. Follow nested delegations for the same Claim, once per receipt and argument. Missing or unbound evidence confirms no coordinates. A calibrated argument must already agree with the Claim. Without a binding keep the coordinates unknown. Use the same selection for assessment, impact, origin verification and review, checking each input separately for a controlled forecast release. A missing, out-of-context or conflicting coordinate remains unknown. For a reporting claim use the coordinates of the bound outcome for that outcome and its attestation. Follow the selected Argument's outcome edges or, for delegation, the signed Assessment's arguments for that same Claim. An argument elsewhere in the archive grants no such binding. If a cited source is also a reported outcome, check both uses, including active dependencies of the citation. A repeated dependency on the native receipt does not introduce another measurement. In assessment, impact and review check only targets reached by the selected uses. Any applicable target makes the notice applicable. Otherwise require exclusion on every matched target to exclude the notice. Unknown applicability leaves the warrant open. Another surviving admitted signature on the same original can sustain a warrant. A scoped withdrawal against a report or signature follows the measured use.",
       "signed_array": [
         "REP-attestation",
         "$target",
@@ -559,7 +559,7 @@
   },
   "vectors": {
     "attestation": {
-      "access": "1:1:4f1d4ad15e92011997ed709942128761a50c9d4374a50421c279f8ce9b5abae0",
+      "access": "1:1:a0eb62c0b60fb5b427d71e7346b2892f92615ed41a7d676fe6f5585a82753367",
       "document": {
         "fields": {
           "context": "research-policy",
@@ -578,7 +578,7 @@
         "scope": "transition-1",
         "subject": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
       },
-      "id": "1:0:09e339921fc11e722e0de5296a406013ee7a1d70ab6e0b064620778fafab2cec"
+      "id": "1:0:2670ce54b7252277d518de239842e91a7edd4c3e2a6a7d76767e270f53702d73"
     }
   }
 }

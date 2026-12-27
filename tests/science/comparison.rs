@@ -71,21 +71,12 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
         json!({}),
         vec![link("task", a), link("task", b)],
     )?;
-    let training = study.put(Kind::Manifest, json!({"set":"train"}), vec![])?;
-    let parent = study.put(
-        Kind::Model,
-        json!({"controller":hex::encode(SigningKey::from_bytes(&[8;32]).verifying_key().to_bytes())}),
-        vec![link("training", training)],
-    )?;
-    let candidate = study.put(
-        Kind::Model,
-        json!({"controller":hex::encode(SigningKey::from_bytes(&[9;32]).verifying_key().to_bytes())}),
-        vec![link("parent", parent), link("training", training)],
-    )?;
+    let parent = support::study_arm(&study.db, 8, vec![])?;
+    let candidate = support::study_arm(&study.db, 9, vec![link("method", parent)])?;
     let plan = |rule, check: Option<Id>| {
         study.put(Kind::Plan,json!({
         "rule":"defined-study","comparison_budget":1000,"independent_roles":["sample"],"design":"paired latency",
-        "schedule":["candidate","parent"],"parents":{"candidate":"parent"},
+        "schedule":["candidate","parent"],
         "limits":{"candidate":{"runs":2},"parent":{"runs":2}},"use_range":"same task family","reassess_when":"new workload"
     }),vec![named("arm","parent",parent),named("arm","candidate",candidate),link("protected",protected),
         link("comparison",delta),link("criterion",rule)].into_iter().chain(check.map(|id|link("study-check",id))).collect())
@@ -131,7 +122,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
                 "research-policy",
                 &key,
             )?,
-            Id::blob(READ_ONLY),
+            Id::blob(PUBLIC),
         )?;
         Ok(Comparison {
             plan,
@@ -221,7 +212,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
             result.fields["calculation"]["value"]["value"],
             json!([3, 1])
         );
-        assert_eq!(result.one("parent")?, parent);
+        assert!(result.roles("parent").next().is_none());
         assert_eq!(result.one("policy")?, policy);
         let peer = Archive::memory()?;
         let head = peer.merge_head(&study.db, issued.id()?)?;
@@ -229,7 +220,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
             peer.compare_with_policy(&peer.head(head)?, &request, &keys, policy)?,
             id
         );
-        assert!(peer.resolve_head(head, id, "train").is_err());
+        assert!(peer.resolve_head(head, id, "audit").is_err());
     }
     Ok(())
 }
@@ -386,7 +377,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
         decide(&leaked)
             .unwrap_err()
             .to_string()
-            .contains("shared training and protected sample")
+            .contains("shared method and protected sample")
     );
     assert_eq!(
         study
@@ -439,7 +430,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
         recipient.compare_with_policy(&recipient.head(head)?, &good, &keys, grants)?,
         id
     );
-    assert!(recipient.resolve_head(head, id, "train").is_err());
+    assert!(recipient.resolve_head(head, id, "audit").is_err());
     Ok(())
 }
 
@@ -521,25 +512,12 @@ impl Study {
 }
 
 #[test]
-fn scheduled_successor_studies_count_regressions_and_check_lineage_beyond_1024() -> Result<()> {
+fn scheduled_studies_count_regressions_and_reject_obsolete_plans_beyond_1024() -> Result<()> {
     use naome_protocol::comparison::TrialRejection::{self, *};
     let mut study = Study::new()?;
     let (method, criterion) = study.trial_counts(2)?;
-    let train = study.put(Kind::Manifest, json!({}), vec![])?;
-    let model = |seed, parent: Option<Id>| {
-        let owner = SigningKey::from_bytes(&[seed; 32]).verifying_key();
-        study.put(
-            Kind::Model,
-            json!({"controller":hex::encode(owner.to_bytes())}),
-            [link("training", train)]
-                .into_iter()
-                .chain(parent.map(|id| link("parent", id)))
-                .collect(),
-        )
-    };
-    let parent = model(6, None)?;
-    let child = model(7, Some(parent))?;
-    let unrelated = model(8, None)?;
+    let parent = support::study_arm(&study.db, 6, vec![])?;
+    let child = support::study_arm(&study.db, 7, vec![link("method", parent)])?;
     let tasks = (0..1025)
         .map(|i| {
             study.put(
@@ -549,26 +527,38 @@ fn scheduled_successor_studies_count_regressions_and_check_lineage_beyond_1024()
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let plan = |n, arm, rule| -> Result<_> {
+    let plan = |n, parents, rule| -> Result<_> {
         let held = study.put(
             Kind::Manifest,
             json!({}),
             tasks[..n].iter().map(|&id| link("task", id)).collect(),
         )?;
-        study.put(Kind::Plan,json!({"rule":rule,"design":{},"schedule":["B","A"],"parents":{"A":"B"},
+        let mut fields = json!({"rule":rule,"design":{},"schedule":["B","A"],
             "limits":{"A":{"runs":n},"B":{"runs":n}},"comparison_budget":100000,
-            "independent_roles":["sample"],"use_range":"trial only","reassess_when":"new training"}),
-            vec![named("arm","A",arm),named("arm","B",parent),link("protected",held),
-                 link("comparison",method),link("criterion",criterion)])
+            "independent_roles":["sample"],"use_range":"trial only","reassess_when":"method revision"});
+        if parents {
+            fields["parents"] = json!({"A":"B"});
+        }
+        study.put(
+            Kind::Plan,
+            fields,
+            vec![
+                named("arm", "A", child),
+                named("arm", "B", parent),
+                link("protected", held),
+                link("comparison", method),
+                link("criterion", criterion),
+            ],
+        )
     };
     let plans = [
-        plan(1024, child, "defined-study")?,
-        plan(1025, child, "defined-study")?,
+        plan(1024, false, "defined-study")?,
+        plan(1025, false, "defined-study")?,
     ];
     let wrong = [
-        plan(4, unrelated, "defined-study")?,
-        plan(4, child, "paired-count")?,
-        plan(4, child, "defined-comparison")?,
+        plan(4, true, "defined-study")?,
+        plan(4, false, "paired-count")?,
+        plan(4, false, "defined-comparison")?,
     ];
     let sealed = study.db.snapshot("sealed", Default::default())?;
     let sealed_head = study.db.deposit_manifest(&sealed)?;
@@ -617,7 +607,7 @@ fn scheduled_successor_studies_count_regressions_and_check_lineage_beyond_1024()
         let view = db.head(current.id()?)?;
         let run = |request| db.compare_with_policy(&view, request, &keys, policy);
         for (request, reason) in invalid.iter().zip([
-            TrialPairingMismatch,
+            TrialProtocolMismatch,
             TrialProtocolMismatch,
             TrialProtocolMismatch,
         ]) {
@@ -631,7 +621,7 @@ fn scheduled_successor_studies_count_regressions_and_check_lineage_beyond_1024()
             let result = db.read(&db.snapshot("checked", Default::default())?, id, "read")?;
             let counts = &result.fields["calculation"]["value"]["args"];
             assert_eq!(result.fields["tested"], n);
-            assert_eq!(result.one("parent")?, parent);
+            assert!(result.roles("parent").next().is_none());
             assert_eq!(result.fields["criterion_met"], true);
             let regressions = n.div_ceil(4);
             for (i, expected) in [n - regressions, regressions, regressions]

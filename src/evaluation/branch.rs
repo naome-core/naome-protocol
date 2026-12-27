@@ -111,7 +111,7 @@ fn diagnostic<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
 }
 
 impl ReceiptBranch {
-    /// Diagnostic extensions cannot supply or impersonate structured results.
+    /// Diagnostic extensions cannot supply or impersonate current or retired results.
     pub const RESERVED_FIELDS: &[&str] = &[
         "score",
         "hull",
@@ -122,6 +122,7 @@ impl ReceiptBranch {
         "conditional_result",
         "report",
         "reports",
+        // Reject retired result envelopes before the diagnostic fallback.
         "training_target",
         "training_targets",
         "calculation",

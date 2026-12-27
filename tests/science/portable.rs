@@ -73,7 +73,7 @@ fn each_recipient_can_set_native_limits_within_its_work_budget() -> Result<()> {
     })?;
     let rejected = Permissions {
         limits: ScienceLimits {
-            depth: 33,
+            depth: ScienceLimits::CEILINGS.depth + 1,
             ..limits
         },
         ..Default::default()

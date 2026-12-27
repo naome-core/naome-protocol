@@ -1,7 +1,7 @@
 //! Match each submitted witness against the caller’s adjudicated evidence.
 use super::{ExpectedArgument, ExpectedEvidence};
 use crate::{
-    evaluation::{Check, OpenTaskKey, Receipt, Status, WarrantReview},
+    evaluation::{ArgumentEvidence, Check, OpenTaskKey, Receipt, Status, WarrantReview},
     wire::Id,
 };
 use serde::{Deserialize, Serialize};
@@ -177,23 +177,23 @@ impl ExpectedArgument {
 }
 
 impl ExpectedEvidence {
-    pub(super) fn witness_failure(&self, receipt: &Receipt) -> Option<String> {
+    pub(super) fn witness_failure<'a>(
+        &self,
+        receipt: &Receipt,
+        pairs: impl Iterator<Item = (&'a ExpectedArgument, &'a ArgumentEvidence)>,
+    ) -> Option<String> {
         let reported = receipt
             .notice_search
             .as_ref()
             .and_then(|s| s.classified_records.as_ref());
         if reported.map_or(0, BTreeMap::len) != self.notice_classifications.len()
-            || self
-                .notice_classifications
-                .iter()
-                .any(|(target, signatures)| {
-                    !reported
-                        .and_then(|m| m.get(target))
-                        .is_some_and(|signature| {
-                            signatures.contains(signature)
-                                && receipt.dependencies.contains(signature)
-                        })
-                })
+            || !reported.into_iter().flatten().all(|(target, signature)| {
+                receipt.dependencies.contains(signature)
+                    && self
+                        .notice_classifications
+                        .get(target)
+                        .is_some_and(|s| s.contains(signature))
+            })
         {
             return Some("missing or unverified notice classification".into());
         }
@@ -213,14 +213,7 @@ impl ExpectedEvidence {
             .iter()
             .map(|check| witness_check(check).then_some(check))
             .collect();
-        for expected in &self.arguments {
-            let Some(arg) = receipt
-                .argument_evidence
-                .iter()
-                .find(|arg| arg.argument == expected.id)
-            else {
-                return Some(format!("missing argument {}", expected.id));
-            };
+        for (expected, arg) in pairs {
             let checks = &mut remaining[arg.checks.clone()];
             // An exclusion is evidence about this argument only. Another argument
             // can still apply the same notice to a different measurement.

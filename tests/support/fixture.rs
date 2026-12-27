@@ -3,6 +3,10 @@ use anyhow::Result;
 use naome_protocol::{store::Archive, wire::Id};
 use serde_json::json;
 
+pub fn evidence_rule(db: &Archive, predicate: &str, steps: serde_json::Value) -> Result<Id> {
+    predicate_rule(db, predicate, steps, &[])
+}
+
 pub fn count(db: &Archive) -> Result<Id> {
     evidence_rule(
         db,

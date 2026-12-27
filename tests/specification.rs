@@ -184,6 +184,24 @@ mod publication {
             module!(owner)["generated"]["capabilities"][key] = value.clone();
         }
         let mut files = BTreeMap::new();
+        // Keep the independent CBOR examples fixed. Refresh only the two
+        // resources bound to the current edition and the resulting kit pin.
+        let original = naome_protocol::kit::bytes();
+        let mut kit: Value = serde_json::from_slice(original).unwrap();
+        for resource in kit[6].as_array_mut().unwrap() {
+            let bytes = match resource[0].as_str().unwrap() {
+                "profile" => naome_protocol::profile::PROFILE,
+                "public" => naome_protocol::profile::PUBLIC,
+                _ => continue,
+            };
+            resource[1] = json!(hex::encode(bytes));
+        }
+        let kit = serde_json::to_vec(&kit).unwrap();
+        module!("encoding")["generated"]["capabilities"]["kits"]["A"] =
+            json!(hex::encode(Sha256::digest(&kit)));
+        module!("archive")["rules"]["archive"]["grants"] =
+            json!([std::str::from_utf8(naome_protocol::profile::PUBLIC).unwrap()]);
+        files.insert("spec/kits/A.json".to_string(), (original, kit));
         for (name, section) in modules {
             let data = encode(section);
             let pin = &mut spec["modules"][&name];
@@ -199,6 +217,9 @@ mod publication {
         for (path, pin) in spec["resources"].as_object_mut().unwrap() {
             let bytes = specification::resource(path).unwrap();
             assert!(fs::read(format!("spec/{path}")).unwrap() == bytes);
+            let bytes = files
+                .get(&format!("spec/{path}"))
+                .map_or(bytes, |(_, data)| data.as_slice());
             *pin = json!({"sha256":hex::encode(Sha256::digest(bytes)), "id":Id::blob(bytes)});
         }
         files.insert(SPECIFICATION_PATH.to_owned(), (SPECIFICATION, encode(spec)));

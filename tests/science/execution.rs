@@ -29,8 +29,8 @@ fn costs(value: u64) -> BTreeMap<String, u64> {
 }
 
 fn procedure(s: &Study, question: Id, environment: Id, worker: u8) -> Result<(Id, Id, Id)> {
-    let program = s.db.blob(b"count above threshold", Id::blob(READ_ONLY))?.id;
-    let data = s.db.blob(&[9, 0, 9, 0, 8, 7], Id::blob(READ_ONLY))?.id;
+    let program = s.db.blob(b"count above threshold", Id::blob(PUBLIC))?.id;
+    let data = s.db.blob(&[9, 0, 9, 0, 8, 7], Id::blob(PUBLIC))?.id;
     let plan = s.put(
         Kind::Plan,
         json!({"parameters":{"threshold":6,"metadata":{"$serde_json::private::Number":"42"}},"worker":key(worker),
@@ -76,7 +76,7 @@ fn two_independent_workers_one_question_and_replayable_typed_results() -> Result
     let question = s.put(Kind::Question, json!({"title":"How many peaks?"}), vec![])?;
     let mut results = Vec::new();
     for (name, worker) in [("count", 2), ("histogram", 3)] {
-        let env = s.db.blob(name.as_bytes(), Id::blob(READ_ONLY))?.id;
+        let env = s.db.blob(name.as_bytes(), Id::blob(PUBLIC))?.id;
         let (plan, procedure_sig, data) = procedure(&s, question, env, worker)?;
         let h = s.db.snapshot("registered", Default::default())?;
         let raw = s.db.resolve(&h, data, "read")?;
@@ -94,13 +94,13 @@ fn two_independent_workers_one_question_and_replayable_typed_results() -> Result
         };
         assert_eq!(total, 4);
         let output =
-            s.db.blob(total.to_string().as_bytes(), Id::blob(READ_ONLY))?
+            s.db.blob(total.to_string().as_bytes(), Id::blob(PUBLIC))?
                 .id;
         let trace =
-            s.db.blob(format!("{name}: {total}").as_bytes(), Id::blob(READ_ONLY))?
+            s.db.blob(format!("{name}: {total}").as_bytes(), Id::blob(PUBLIC))?
                 .id;
         let report = report(plan, procedure_sig, 12, 4, Some(output), Some(trace))?;
-        let occurrence = s.db.document(&report, Id::blob(READ_ONLY))?;
+        let occurrence = s.db.document(&report, Id::blob(PUBLIC))?;
         let signature = signed(&s.db, occurrence, "readback", worker)?;
         let wrong = signed(&s.db, occurrence, "readback", 4)?;
         let mut altered = report.clone();
@@ -109,7 +109,7 @@ fn two_independent_workers_one_question_and_replayable_typed_results() -> Result
         let untrusted = signed(&s.db, other, "readback", worker)?;
         let mut excess = report.clone();
         excess.fields.insert("spent".into(), json!(costs(6)));
-        let over = s.db.document(&excess, Id::blob(READ_ONLY))?;
+        let over = s.db.document(&excess, Id::blob(PUBLIC))?;
         let bad = signed(&s.db, over, "readback", worker)?;
         let observation = |source, proof: Option<Id>| {
             let mut links = vec![link("interpret", digit), link("source-input", source)];
@@ -117,7 +117,7 @@ fn two_independent_workers_one_question_and_replayable_typed_results() -> Result
             s.put(Kind::Occurrence, json!({}), links)
         };
         let observed = observation(output, Some(signature))?;
-        let forged = observation(s.db.blob(b"7", Id::blob(READ_ONLY))?.id, Some(signature))?;
+        let forged = observation(s.db.blob(b"7", Id::blob(PUBLIC))?.id, Some(signature))?;
         let unchecked = observation(output, None)?;
         let trust = |procedure| {
             s.grants(Permissions {
@@ -205,7 +205,7 @@ fn non_execution_requires_a_signed_empty_outcome() -> Result<()> {
     ] {
         let occurrence = s.db.document(
             &report(plan, sig, time, cost, None, trace)?,
-            Id::blob(READ_ONLY),
+            Id::blob(PUBLIC),
         )?;
         let proof = signed(&s.db, occurrence, "readback", 2)?;
         let head = s.db.snapshot_id("after", Default::default())?;

@@ -15,29 +15,13 @@ impl BacklinkIndex {
         &self,
         inventory: &InventoryReader<'_>,
         target: Id,
-        limit: usize,
-    ) -> Result<Vec<Id>> {
-        self.candidates_after(inventory, target, None, limit)
-    }
-
-    fn candidates_after(
-        &self,
-        inventory: &InventoryReader<'_>,
-        target: Id,
         after: Option<Id>,
         limit: usize,
     ) -> Result<Vec<Id>> {
-        let mut found = Vec::new();
-        let prefix = format!("r/{target}/");
-        let after = after.map(|id| format!("{prefix}{id}"));
-        inventory.tree.borrow_mut().prefix_after(
-            self.root,
-            &prefix,
-            after.as_deref(),
-            limit,
-            &mut found,
-        )?;
-        Ok(found)
+        inventory
+            .tree
+            .borrow_mut()
+            .links(self.root, "r", target, after, limit)
     }
 
     /// Merge sorted backlink lists, keeping one next record per target.
@@ -51,7 +35,7 @@ impl BacklinkIndex {
         let mut after = None;
         let mut advance = move || -> Result<Option<Id>> {
             for target in targets.drain(..) {
-                if let Some(id) = self.candidates_after(inventory, target, after, 1)?.pop() {
+                if let Some(id) = self.candidates(inventory, target, after, 1)?.pop() {
                     next.entry(id).or_default().push(target);
                 }
             }
@@ -90,20 +74,14 @@ impl InventoryReader<'_> {
         let mut queue = inputs.clone();
         let mut tree = self.tree.borrow_mut();
         for direction in ["c", "r"] {
-            let mut candidates = Vec::new();
+            let mut candidates = BTreeSet::new();
             for id in queue {
-                tree.prefix(
-                    root,
-                    &format!("{direction}/{id}/"),
-                    remaining + 1,
-                    &mut candidates,
-                )?;
-                if candidates.len() > remaining {
+                let Some(ids) = tree.complete_links(root, direction, id, &mut remaining)? else {
                     return Ok(None);
-                }
+                };
+                candidates.extend(ids);
             }
-            remaining -= candidates.len();
-            queue = candidates.into_iter().collect();
+            queue = candidates;
             witnesses.extend(&queue);
         }
         Ok(Some(witnesses))

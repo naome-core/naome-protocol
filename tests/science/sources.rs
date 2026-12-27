@@ -50,7 +50,7 @@ fn decode_an_excerpt_compare_the_report_and_replay_on_a_second_peer() -> Result<
         json!({"type":"datatype","constructors":{"four":[]},"tokens":{"four":"34"}}),
         vec![],
     )?;
-    let source = study.db.blob(b"event=4.", Id::blob(READ_ONLY))?.id;
+    let source = study.db.blob(b"event=4.", Id::blob(PUBLIC))?.id;
     let observation = |binding, fields| {
         study.put(
             Kind::Occurrence,
@@ -211,7 +211,7 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
         ],
     )?;
     let rule = s.above(qty, unit, 5)?;
-    let raw = s.db.blob(b"three pairs", Id::blob(READ_ONLY))?.id;
+    let raw = s.db.blob(b"three pairs", Id::blob(PUBLIC))?.id;
     let original = s.db.document(
         &Document::new(
             Kind::Occurrence,
@@ -220,7 +220,7 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
             json!({"value":[3,1]}),
             vec![link("unit", foreign), link("source-input", raw)],
         )?,
-        Id::blob(READ_ONLY),
+        Id::blob(PUBLIC),
     )?;
     let question = s.put(
         Kind::Question,
@@ -250,7 +250,7 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
         );
         policy
     };
-    let p = s.db.document(&policy, Id::blob(READ_ONLY))?;
+    let p = s.db.document(&policy, Id::blob(PUBLIC))?;
     let q = s.query(rule, good, p)?;
     let direct = s.query(rule, original, p)?;
     let before = s.db.snapshot("mapped", Default::default())?;
@@ -348,7 +348,7 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
             named("function", "intersects", intersects),
         ],
     )?;
-    let source = s.db.blob(b"image version", Id::blob(READ_ONLY))?.id;
+    let source = s.db.blob(b"image version", Id::blob(PUBLIC))?.id;
     let region =
         |a, b, c, d| json!({"profile":selector,"selector":["tile",[a,1],[b,1],[c,1],[d,1]]});
     let citation = |range: Value| {
@@ -388,7 +388,7 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
         policy
             .fields
             .insert("keys".into(), json!({"notice":[fixture::public_key(9)]}));
-        s.db.document(&policy, Id::blob(READ_ONLY))
+        s.db.document(&policy, Id::blob(PUBLIC))
     };
     let admitted = policy(vec![selector], None)?;
     let plain = policy(vec![], None)?;

@@ -24,8 +24,8 @@ pub(crate) fn walk_sources(
     mut visit: impl FnMut(Id, &Record, Result<Document>) -> Result<()>,
 ) -> Result<DependencyWalk> {
     let mut required = BTreeSet::from_iter(roots.iter().copied());
-    let mut files = BTreeSet::new();
-    let mut typed = Vec::new();
+    // Every use must permit deferred block reads. An interpreter needs no byte type.
+    let mut readers = BTreeMap::<Id, BTreeSet<Id>>::new();
     let mut byte_types = BTreeSet::new();
     let mut chunks = BTreeMap::new();
     let mut blobs = Vec::new();
@@ -58,9 +58,9 @@ pub(crate) fn walk_sources(
                 for edge in &doc.inputs {
                     if reader && edge.role == "source-input" && edge.target.is_record() {
                         if doc.roles("interpret").next().is_some() {
-                            files.insert(edge.target);
+                            readers.entry(edge.target).or_default();
                         } else if let Ok(schema) = doc.one("type") {
-                            typed.push((edge.target, schema));
+                            readers.entry(edge.target).or_default().insert(schema);
                         } else {
                             required.insert(edge.target);
                         }
@@ -74,16 +74,13 @@ pub(crate) fn walk_sources(
         visit(id, &record, decoded)?;
         Ok(record.inputs().collect())
     })?;
-    for (file, schema) in typed {
-        if byte_types.contains(&schema) {
-            files.insert(file);
-        } else {
-            required.insert(file);
-        }
-    }
     let mut deferred = BTreeSet::new();
     for (file, blocks) in chunks {
-        if files.contains(&file) && !required.contains(&file) {
+        if !required.contains(&file)
+            && readers
+                .get(&file)
+                .is_some_and(|types| types.is_subset(&byte_types))
+        {
             deferred.extend(blocks);
         } else {
             required.extend(blocks);

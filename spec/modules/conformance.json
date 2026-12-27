@@ -10,7 +10,7 @@
         "submission": "Submissions"
       },
       "execution": "Resolve SuiteCase.archive as a direct child of the directory containing cases.json. Verify each .nao file in a clean database against the common SuiteCase.head of the cases naming it. Produce one CaseReceipt per input key using the original query with materialized defaults. No answer key is needed for assessment. To check coverage include independent archives for both measurement methods, reviewed alternatives, record observations, typed calculations and formal proofs, as well as policy, signature, disclosure and budget variants. A case family or filename never selects the evaluator.",
-      "grading": "Require the head, full query including ordered arguments, policy, limits, previous receipts, required notices and freshness time. Check the complete horizon and notice search, empty frontier, no unscanned suffix and accountable argument ranges. Match result, checks, tasks by key, branches, arguments, sources and any synthesis or judgment to independently adjudicated evidence. For source-required arguments require exact citing pairs. Otherwise allow subsets. Match uncited_required_tests. Compare deliberately partial disclosures separately against their expected omissions.",
+      "grading": "Require the head, full query including ordered arguments, policy, limits, previous receipts, required notices and freshness time. Check the complete horizon and notice search, empty frontier, no unscanned suffix and accountable argument ranges. Match result, checks, tasks by key, branches, arguments, sources and the primary judgment, synthesis and named interpretations including open entries to independently adjudicated evidence. For source-required arguments require exact citing pairs. Otherwise allow subsets. Match uncited_required_tests. Compare deliberately partial disclosures separately against their expected omissions.",
       "identity": "Compute the blob ID of a compact JSON array [\"REP-conformance-suite\",catalogue ID,evidence key ID,archives]. Use blob IDs of exact files. archives maps distinct filenames in ASCII byte order to their file blob IDs. Require regular non-symlink archive files with nonempty ASCII alphanumeric, hyphen or dot names not starting with dot. Pin independently. Reject duplicate case names in catalogue, key or submission.",
       "names": "Reject duplicate object keys and repeated members of sets in case files, keys and submitted receipts. Require every field marked required, including explicit null results. Reject unknown fields in closed objects. Preserve ordered sequences and allow their repeated values. Use the literal names, including spaces, in rules.receipt.checks and the exact code strings in rules.receipt.task_templates. Status, attribution, checks and task keys are normative for grading. Translation of a task message does not change its key. Native replay additionally compares the entire identity including basis text, task messages, array ordering and empty versus omitted fields.",
       "notices": [
@@ -25,7 +25,8 @@
         "Use \"warrant criterion PROFILE/NAME\" or \"warrant criterion PROFILE/CONDITION/NAME\" with the actual IDs and name. For a review-criterion task without a signed review, require the criterion check with status unknown and inputs [argument, condition] or [argument, profile] for an unconditional criterion. Do not supply a signature check for a missing review.",
         "Use the same admitted signature in the review entry and check. Compare source IDs as sets and include them in dependencies. Multiple locators in one source remain part of the signed record. Translated explanations do not affect grading. Reject missing, extra or contradictory notice and review checks. Byte-identical receipts also require the native transcript encoding."
       ],
-      "work": "Use a nonempty catalogue. Charge (1 + argument count) times max(1,budget) plus comparison-receipt count and required-notice count per query, plus max(1,budget) for synthesis or judgment. Sum declared byte limits. Bound the total distinct archive bytes independently."
+      "verdict": "An incomplete horizon gives unknown. With a complete horizon, an issued primary scientific judgment gives judgment and an open one gives unknown. Compare the entire judgment with the key even when the labels agree. Otherwise use the claim standing if present, or the distinct branch scores in lexical order joined by +, using unknown when there are no scores. Reject labels outside Verdict. If a submitted judgment label differs from the expected label, count it in other_disagreements. A different judgment with the same label is an evidence failure.",
+      "work": "Use a nonempty catalogue. Charge (1 + argument count) times max(1,budget) plus comparison-receipt count and required-notice count per query, plus max(1,budget) for each judgment or synthesis link, including every qualified synthesis. Sum declared byte limits. Bound the total distinct archive bytes independently."
     }
   },
   "schema": {
@@ -149,6 +150,12 @@
           "head": {
             "$ref": "#/$defs/Id"
           },
+          "interpretations": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Judgment"
+            },
+            "type": "object"
+          },
           "judgment": {
             "anyOf": [
               {
@@ -190,7 +197,7 @@
             "uniqueItems": true
           },
           "verdict": {
-            "type": "string"
+            "$ref": "#/$defs/Verdict"
           },
           "visible_notices": {
             "items": {
@@ -514,6 +521,37 @@
         },
         "minProperties": 1,
         "type": "object"
+      },
+      "Verdict": {
+        "oneOf": [
+          {
+            "const": "pass"
+          },
+          {
+            "const": "fail"
+          },
+          {
+            "const": "fail+pass"
+          },
+          {
+            "const": "supported"
+          },
+          {
+            "const": "refuted"
+          },
+          {
+            "const": "contested"
+          },
+          {
+            "const": "unresolved"
+          },
+          {
+            "const": "unknown"
+          },
+          {
+            "const": "judgment"
+          }
+        ]
       }
     }
   }

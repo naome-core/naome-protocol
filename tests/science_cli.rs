@@ -536,7 +536,7 @@ fn an_imported_relation_and_checker_need_independent_admission_even_after_replay
         reader.call(&["show", issued, &opaque])?["fields"]["definition"],
         future
     );
-    reader.call(&["show", issued, &input, "--purpose", "train"])?;
+    reader.call(&["show", issued, &input, "--purpose", "read"])?;
     reader.run(
         &["show", issued, &checker, "--purpose", "train"],
         Value::Null,
@@ -871,6 +871,72 @@ fn a_recipient_can_regenerate_a_theoretical_plan_without_an_action_catalog() -> 
     assert_eq!(propose(&reader, &policy, true)?, generated);
     let plan = reader.call(&["show", issued, generated["proposals"][0].as_str().unwrap()])?;
     assert_eq!(plan["fields"], json!({"hypothesis":{"dimension":5}}));
+    Ok(())
+}
+
+#[test]
+fn encoded_source_limits_are_independent_of_storage_layout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [author, peer] = Client::pair(dir.path());
+    let owner = author.blob("owner", "lab")?;
+    let blob = author.blob("sample", "xABy")?;
+    let file: String = serde_json::from_value(author.call(&[
+        "capture",
+        "sample",
+        "text/plain",
+        "--chunk-size",
+        "2",
+    ])?)?;
+    let schema = author.definitions("tag", "science-definition/1", "study", &blob, &owner, None)(
+        json!({"type":"datatype","constructors":{"tag":[]},"tokens":{"tag":"4142"}}),
+        vec![],
+    )?;
+    let mut ids = vec![];
+    for source in [&file, &blob] {
+        ids.push(author.records("tag", "study")(
+            "occurrence",
+            json!({"value":["tag"],"byte_range":[1,3]}),
+            vec![edge("type", &schema, ""), edge("source-input", source, "")],
+        )?);
+    }
+    let head: String = serde_json::from_value(author.call(&["snapshot", "study"])?)?;
+    author.send(&peer, &head, &ids[0])?;
+    for limit in [1, 2, 3] {
+        let policy = peer.run(
+            &[
+                "science",
+                "admit",
+                "reader",
+                "-",
+                "--max-source-bytes",
+                &limit.to_string(),
+            ],
+            json!([schema]),
+            true,
+        )?;
+        let horizon = peer.call(&["snapshot", "reader", "--parent", &head])?;
+        for id in &ids {
+            let result = peer.run(
+                &[
+                    "science",
+                    "compute",
+                    horizon.as_str().unwrap(),
+                    policy.as_str().unwrap(),
+                    id,
+                ],
+                Value::Null,
+                limit >= 2,
+            )?;
+            if limit < 2 {
+                assert_eq!(result["code"], "science_limit");
+            } else {
+                assert_eq!(result["value"]["constructor"], "tag");
+                assert_eq!(result["source_reads"][id]["byte_range"], json!([1, 3]));
+                assert_eq!(result["source_reads"][id]["total_bytes"], 4);
+                assert!(result.get("matched_source_bytes").is_none());
+            }
+        }
+    }
     Ok(())
 }
 

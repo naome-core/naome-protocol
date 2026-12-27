@@ -318,6 +318,15 @@ fn canonical_number(n: &mut Number) -> serde_json::Result<()> {
     Ok(())
 }
 
+/// Count containers, including empty ones. Text and scalar values consume no level.
+pub(crate) fn fits_depth(value: &Value, levels: usize) -> bool {
+    match value {
+        Value::Array(values) => levels > 0 && values.iter().all(|v| fits_depth(v, levels - 1)),
+        Value::Object(fields) => levels > 0 && fields.values().all(|v| fits_depth(v, levels - 1)),
+        _ => true,
+    }
+}
+
 pub(super) fn normalize(value: &mut Value) -> serde_json::Result<()> {
     match value {
         Value::Number(n) => canonical_number(n)?,

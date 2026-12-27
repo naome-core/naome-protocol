@@ -169,7 +169,7 @@ fn raw_ranges_restrictions_and_failed_admissions() -> Result<()> {
     let stream = Id::blob(b"scope");
     let mut blocks = Vec::new();
     for (block, data) in [vec![4; BLOCK], vec![9; 17]].into_iter().enumerate() {
-        let mut item = Item::blob(data, Id::blob(READ_ONLY));
+        let mut item = Item::blob(data, public());
         item.member.position = Some(Position {
             stream,
             block: block as u64,
@@ -184,7 +184,7 @@ fn raw_ranges_restrictions_and_failed_admissions() -> Result<()> {
         [4, 4, 9, 9, 9]
     );
     assert!(a.custody_range(head, stream, BLOCK as u64, 18).is_err());
-    assert!(a.custody_resolve(head, id, "train").is_err());
+    assert!(a.custody_resolve(head, id, "audit").is_err());
     let mut invalid = Item::blob(b"complete".to_vec(), public());
     invalid.bytes.pop();
     assert!(
@@ -270,10 +270,10 @@ fn history_sample(archive: &Archive, commits: usize) -> Result<serde_json::Value
         }
     }
     if commits == 512 {
-        // The initial inventory contains the research profile and both access descriptors.
+        // The independent writer starts with the research profile and the public read grant.
         assert_eq!(
             parent.unwrap().to_string(),
-            "1:1:a33b0eabaa4b3b57028f2dc0844a436771c479b94f6917dc4614200ee883fd5c"
+            "1:1:05b23ca5eb0d8265146993a5ede5c8d5568de8679c23ffc1909f79b057372eb9"
         );
         assert_eq!(io.backing_reads, io.reads);
     }
@@ -602,7 +602,7 @@ fn a_pinned_but_incomplete_index_cannot_exclude_a_notice() -> Result<()> {
     a.register_snapshot(&claimed.manifest()?, false)?;
     assert!(b.merge_head(&a, pin).is_err());
     assert!(b.custody_head(pin).is_err());
-    assert!(b.custody_raw(notice_id).is_err());
+    assert!(b.raw(notice_id)?.is_none());
     assert!(b.custody_tips("lab", None, 10)?.is_empty());
     assert!(b.custody_head(base).is_ok());
     let unscoped = a

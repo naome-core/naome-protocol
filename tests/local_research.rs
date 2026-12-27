@@ -10,7 +10,7 @@ use naome_protocol::{
         MAX_EVALUATION_BYTE_LIMIT, QuestionCoverageReason, ReadStatus, assess,
         assess_with_coverage, default_byte_limit, deposit_receipt,
     },
-    profile::{Document, Kind, PUBLIC, READ_ONLY, link},
+    profile::{Document, Kind, PUBLIC, link},
     store::{Archive, ArchiveError},
     wire::Id,
 };
@@ -725,7 +725,7 @@ fn capture_keeps_a_public_payloads_link_to_read_only_research_read_only() -> Res
                 json!({}),
                 vec![],
             )?,
-            Id::blob(READ_ONLY),
+            Id::blob(PUBLIC),
         )?
         .to_string();
     drop(archive);
@@ -761,7 +761,7 @@ fn capture_keeps_a_public_payloads_link_to_read_only_research_read_only() -> Res
             identifier(&head),
             identifier(&plain),
             "--purpose",
-            "train"
+            "read"
         ])?["kind"],
         "descriptor"
     );
@@ -1829,6 +1829,35 @@ fn assessment_session_recovers_per_line_and_stops_at_the_byte_limit() -> Result<
 }
 
 #[test]
+fn aborted_assessments_do_not_publish_cached_read_decisions() -> Result<()> {
+    use naome_protocol::evaluation::AssessmentSession;
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    let query = &case.queries[2];
+    let stable = archive.snapshot_id("accepted cut", Default::default())?;
+    let withdrawn = archive.snapshot("withdrawn header", Default::default())?;
+    let missing = archive.deposit_manifest(&withdrawn)?;
+    archive.withdraw(missing)?;
+    let mut session = AssessmentSession::new(&archive);
+    let (id, receipt, first) = session.assess_and_deposit(stable, query)?;
+    assert!(first.decoded_records > 0);
+    for _ in 0..2 {
+        let error = session.assess_and_deposit(missing, query).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ArchiveError>(),
+            Some(&ArchiveError::SnapshotManifestWithdrawn)
+        );
+    }
+    let (retry, checked, work) = session.assess_and_deposit(stable, query)?;
+    assert_eq!((id, receipt), (retry, checked));
+    assert_eq!(work, first);
+    let (_, _, warm) = session.assess_and_deposit(stable, query)?;
+    assert_eq!(warm.reused_records, first.decoded_records);
+    assert_eq!(warm.reused_record_bytes, first.decoded_record_bytes);
+    Ok(())
+}
+
+#[test]
 fn assessment_session_reuses_verified_records_at_new_heads_and_observes_withdrawal() -> Result<()> {
     use std::{
         io::{BufRead, BufReader, Write},
@@ -1943,7 +1972,7 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
     let path = root.join("archive.nao");
     let cli = Cli(&path, root);
     let archive = Archive::open(&path)?;
-    let public = Id::blob(PUBLIC);
+    let public = support::audit_grant(&archive)?;
     let claim = archive.document(
         &Document::new(Kind::Claim, "claim", "scope", json!({}), vec![])?,
         public,
@@ -1956,7 +1985,7 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
             json!({}),
             vec![link("claim", claim)],
         )?,
-        Id::blob(READ_ONLY),
+        Id::blob(PUBLIC),
     )?;
     for n in 0..18 {
         archive.document(
@@ -1983,7 +2012,7 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
         "explain", &head, &target, "--budget", "3", "--after", cursor,
     ])?;
     assert_eq!(next["after"], graph["unscanned"]["after"]);
-    for purpose in ["read", "train"] {
+    for purpose in ["read", "audit"] {
         let mut after = None;
         let mut seen = 0;
         let mut finished = false;
@@ -2011,7 +2040,7 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
                 .unwrap()
                 .contains(&json!(readonly))
             {
-                assert_eq!(purpose, "train");
+                assert_eq!(purpose, "audit");
                 seen += 1;
             }
             if received["unscanned"].is_null() {
@@ -2021,7 +2050,7 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
             after = serde_json::from_value(received["unscanned"]["after"].clone())?;
         }
         assert!(finished);
-        assert_eq!(seen, usize::from(purpose == "train"));
+        assert_eq!(seen, usize::from(purpose == "audit"));
     }
     let zero = cli.invoke(&["explain", &head, &target, "--budget", "0"])?;
     assert!(!zero.status.success());
@@ -2049,7 +2078,7 @@ fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
         content.as_slice(),
         "application/octet-stream",
         300_000,
-        Id::blob(READ_ONLY),
+        Id::blob(PUBLIC),
     )?;
     let withheld = archive
         .blob(br#"{"purposes":[],"version":1}"#, Id::blob(PUBLIC))?
@@ -2231,7 +2260,7 @@ fn blob_reports_withdrawal_for_small_and_large_payloads_after_reopen() -> Result
         assert_eq!(cli.run(&["blob", "bytes"])?, reported("available"));
         assert!(cli.invoke(&["withdraw", &id])?.status.success());
         assert_eq!(cli.run(&["blob", "bytes"])?, reported("withdrawn"));
-        let wrong_access = Id::blob(READ_ONLY).to_string();
+        let wrong_access = Id::blob(b"other access").to_string();
         assert!(
             !cli.invoke(&["blob", "bytes", "--access", &wrong_access])?
                 .status
@@ -2301,7 +2330,7 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
         "--append-at",
         "3",
         "--access",
-        &Id::blob(READ_ONLY).to_string(),
+        &Id::blob(b"other access").to_string(),
     ])?;
     assert!(!blocked.status.success());
     fs::write(root.join("part"), b"xyz")?;
@@ -2353,6 +2382,7 @@ fn put_rejects_the_retired_profile_and_uses_one_layout_for_all_observations() ->
     let put = |profile| cli.run(&["put", "observation.json", "--profile", profile]);
     let research = put(general)?;
     assert!(put(measurement).is_err());
+    assert!(put("1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851").is_err());
     assert_eq!(cli.run(&["put", "observation.json"])?, research);
     let head = cli.run(&["snapshot", "declared profiles"])?;
     cli.run(&["extract", identifier(&head), "published.nao"])?;
@@ -2469,6 +2499,10 @@ fn archive_open_checks_object_definitions_and_rejects_retired_layouts() -> Resul
     for change in [
         "ALTER TABLE archive_omissions ADD COLUMN obsolete TEXT",
         "CREATE TABLE attempts(id TEXT PRIMARY KEY,request BLOB)",
+        "DELETE FROM objects WHERE access=id",
+        "UPDATE objects SET data=x'00' WHERE access!=id",
+        "UPDATE objects SET point_only=1 WHERE access=id",
+        "UPDATE objects SET access=id WHERE access!=id",
         "DROP TRIGGER custody_log_absence",
         "CREATE TABLE archive_deposits(serial INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE)",
         "CREATE TABLE archive_point_only(id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID",
@@ -2679,7 +2713,40 @@ fn removed_commands_and_record_kinds_are_unavailable() -> Result<()> {
             assert!(!help.contains(name), "{name}");
         }
     }
-    for n in [13, 20, 21, 22] {
+    let head = Id::blob(b"pinned head").to_string();
+    cli.reject(
+        &["extract", &head, "removed.nao", "--train"],
+        "invalid_arguments",
+    )?;
+    assert!(!dir.path().join("removed.nao").exists());
+    for name in ["extract", "compare", "review"] {
+        let output = cli.invoke(&[name, "--help"])?;
+        assert!(output.status.success());
+        let usage = String::from_utf8(output.stdout)?;
+        for retired in ["--train", "training", "project to check", "parents for"] {
+            assert!(!usage.contains(retired), "{name}: {usage}");
+        }
+    }
+    let capabilities = cli.run(&["capabilities"])?;
+    for key in [
+        "compiled_search_modes",
+        "search_limits",
+        "reservation_ledger",
+    ] {
+        assert!(capabilities.get(key).is_none());
+    }
+    assert_eq!(
+        capabilities["public"],
+        Id::blob(br#"{"purposes":["read"],"version":1}"#).to_string()
+    );
+    for kind in ["model", "label", "authority", "closure", "selection"] {
+        let retired = json!({"kind":kind,"subject":"legacy","scope":"archive","fields":{}});
+        assert!(serde_json::from_value::<Document>(retired.clone()).is_err());
+        let outcome = cli.stdin(&["put", "-"], &serde_json::to_vec(&retired)?)?;
+        assert!(!outcome.status.success(), "{kind}");
+        assert!(!path.exists());
+    }
+    for n in [13, 15, 20, 21, 22] {
         assert!(naome_protocol::profile::Kind::decode(n).is_err());
     }
     assert!(!path.exists());

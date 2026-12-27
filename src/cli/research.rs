@@ -59,10 +59,6 @@ pub struct ReassessArguments {
     /// Override the saved query time for freshness checks.
     #[arg(long)]
     pub(super) at: Option<u64>,
-    /// Override the saved step budget for the successor only (maximum 100000).
-    #[arg(long)]
-    pub(super) budget: Option<usize>,
-    /// Override the saved byte limit for the successor only (maximum 134217728 bytes, 128 MiB).
-    #[arg(long)]
-    pub(super) byte_limit: Option<usize>,
+    #[command(flatten)]
+    pub(super) limits: crate::evaluation::ReassessmentLimits,
 }

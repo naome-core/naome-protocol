@@ -1,0 +1,5 @@
+kind: upgrade
+body: The label, train and adopt commands, model records and training manifests have been removed. Extract no longer accepts --train. Review returns evidence witnesses or a rejection for each case.
+custom:
+  area: Evidence
+  action: Handle training and model changes outside the protocol. Use extract with explicit roots or members for authorized evidence exchange.

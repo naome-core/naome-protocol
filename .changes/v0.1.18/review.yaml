@@ -1,5 +1,5 @@
 kind: upgrade
-body: The review command checks existing assessment receipts for provenance, independence, prior exposure and corrections. Delegation, review and impact analysis distinguish current evidence from earlier versions, comparison receipts and merely visible notices. Access checks still cover the full history.
+body: The review command checks existing assessment receipts for provenance, independence, prior exposure and corrections. Delegation, review and impact analysis distinguish current evidence from earlier versions, comparison receipts and merely visible notices. Access checks still cover the full history. Forecast reviews check the evidence behind each observed outcome even when its links have custom names.
 custom:
   area: Evidence
-  action: Replace label and train requests with review requests that cite receipts and specify the evidence horizon.
+  action: For evidence review, cite receipts and specify the evidence horizon. Omit purpose and project. Register shared inputs as baseline links on the forecast plan before the cutoff.
