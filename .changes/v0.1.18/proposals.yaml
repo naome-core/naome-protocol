@@ -1,0 +1,4 @@
+kind: change
+body: Use propose with an admitted generator to derive research plans from a question and named inputs. Each plan cites its generation record.
+custom:
+  area: Planning

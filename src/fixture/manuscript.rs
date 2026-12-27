@@ -1,5 +1,5 @@
 //! A synthetic critical edition with two readings of a single manuscript passage.
-use super::{fixture_key, put, query, sign, withdrawal_tasks};
+use super::{public_key, put, query, sign, withdrawal_tasks};
 use crate::{
     conformance::{
         AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_packet,
@@ -95,6 +95,7 @@ impl Reading {
 }
 
 fn independent_transcriptions(db: &Archive, policy: Id, first: Id, second: Id) -> Result<Query> {
+    let rule = super::independence(db)?;
     let claim = put(
         db,
         Kind::Claim,
@@ -104,15 +105,16 @@ fn independent_transcriptions(db: &Archive, policy: Id, first: Id, second: Id) -
             "predicate": "independent-witnesses",
             "statement": "The two transcriptions provide independent manuscript witnesses."
         }),
-        vec![],
+        vec![link("science-rule", rule)],
     )?;
     let argument = put(
         db,
         Kind::Argument,
         MANUSCRIPT,
         PASSAGE,
-        json!({"method": "source-independence"}),
+        json!({"method": "defined-rule"}),
         vec![
+            link("science-rule", rule),
             link("claim", claim),
             link("transcription", first),
             link("transcription", second),
@@ -141,7 +143,10 @@ pub fn seed(db: &Archive, reviews: Reviews) -> Result<Editions> {
     };
     let pro = inclusion.profile(db)?;
     let con = objection.profile(db)?;
-    let key = |n| hex::encode(fixture_key(n).verifying_key().to_bytes());
+    let mut admitted = vec![link("warrant-profile", pro), link("warrant-profile", con)];
+    if reviews == Reviews::SecondTranscription {
+        admitted.push(link("admit-definition", super::independence(db)?));
+    }
     let policy = put(
         db,
         Kind::Policy,
@@ -150,9 +155,9 @@ pub fn seed(db: &Archive, reviews: Reviews) -> Result<Editions> {
         json!({
             "acquisition_basis": "admitted-custody", "source_required_for": [PREDICATE],
             "statement": "One admitted, unchallenged editorial argument suffices for its reading. Opposing admitted arguments leave the passage contested.",
-            "keys": {"editor": [key(inclusion.reviewer), key(objection.reviewer)], "notice": [key(12)]}
+            "keys": {"editor": [public_key(inclusion.reviewer), public_key(objection.reviewer)], "notice": [public_key(12)]}
         }),
-        vec![link("warrant-profile", pro), link("warrant-profile", con)],
+        admitted,
     )?;
     let question = put(
         db,
@@ -341,33 +346,33 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                     .read(horizon, argument, "read")?
                     .roles("transcription")
                     .collect();
-                let mut expected = ExpectedArgument::new(
+                let parent = db.read(horizon, witnesses[0], "read")?.one("manuscript")?;
+                let citations = witnesses
+                    .iter()
+                    .flat_map(|&id| [(argument, id), (id, parent)]);
+                let check = RequiredCheck::observation(
                     argument,
-                    "source-independence",
+                    super::independence(&db)?,
+                    false,
+                    9,
+                    citations,
+                    json!({"records":2,"parents":1,"shared":parent}),
+                )?;
+                let mut case = AdjudicatedCase::single(
+                    "independent-witnesses",
+                    independence,
+                    "refuted",
+                    "defined-rule",
                     WarrantBasis::Computed,
-                    Some(Standing::Refuted),
-                )
-                .with_sources(argument, witnesses.iter().copied());
-                for &transcription in &witnesses {
+                    vec![check],
+                    vec![],
+                )?
+                .sources(argument, witnesses.iter().copied());
+                for transcription in witnesses {
                     let manuscript = db.read(horizon, transcription, "read")?.one("manuscript")?;
-                    expected = expected.with_sources(transcription, [manuscript]);
+                    case = case.sources(transcription, [manuscript]);
                 }
-                entries.push(AdjudicatedCase {
-                    name: "independent-witnesses",
-                    query: independence,
-                    verdict: "refuted",
-                    checks: vec![
-                        RequiredCheck::new(
-                            argument,
-                            "source-independence",
-                            Status::Pass,
-                            witnesses,
-                        )
-                        .with_branches(vec![json!({"documents":2,"distinct_source_records":1})]),
-                    ],
-                    tasks: vec![],
-                    arguments: vec![expected],
-                });
+                entries.push(case);
             }
             add_adjudicated_packet(
                 dir,

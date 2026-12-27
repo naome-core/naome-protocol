@@ -1,4 +1,5 @@
 //! Immutable B+ tree pages keyed by ASCII protocol keys. Admission batches are sorted once.
+use crate::store::scalar;
 use crate::wire::Id;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -14,16 +15,9 @@ pub(in crate::store) const MAX_DEPTH: usize = 32;
 pub(in crate::store) const MAX_PAGE: usize = 16 * 1024;
 type Entry = (String, Id);
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("missing inventory page {0}")]
 pub(in crate::store) struct MissingPage(pub Id);
-
-impl std::fmt::Display for MissingPage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "missing inventory page {}", self.0)
-    }
-}
-
-impl std::error::Error for MissingPage {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
@@ -97,21 +91,17 @@ impl<'a> Tree<'a> {
         }
     }
     fn backing(&mut self, id: Id, pending: Option<&str>) -> Result<Vec<u8>> {
-        let mut stored: Option<Vec<u8>> = self
-            .db
-            .prepare_cached("SELECT data FROM custody_pages WHERE id=?")?
-            .query_row([id.to_string()], |row| row.get(0))
-            .optional()?;
+        let mut stored: Option<Vec<u8>> =
+            scalar(self.db, "SELECT data FROM custody_pages WHERE id=?", [id]).optional()?;
         if stored.is_none()
             && let Some(head) = pending
         {
-            stored = self
-                .db
-                .prepare_cached(
-                    "SELECT data FROM archive_exchange_staged_pages WHERE head=? AND id=?",
-                )?
-                .query_row(params![head, id.to_string()], |row| row.get(0))
-                .optional()?;
+            stored = scalar(
+                self.db,
+                "SELECT data FROM archive_exchange_staged_pages WHERE head=? AND id=?",
+                params![head, id],
+            )
+            .optional()?;
         }
         let stored = stored.with_context(|| MissingPage(id))?;
         ensure!(stored.len() <= MAX_PAGE, "oversized backing page");
@@ -169,7 +159,7 @@ impl<'a> Tree<'a> {
             if self
                 .db
                 .prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
-                .execute(params![id.to_string(), stored])?
+                .execute(params![id, stored])?
                 != 0
             {
                 self.io.writes += 1;
@@ -199,7 +189,7 @@ impl<'a> Tree<'a> {
             let id = Id::blob(&bytes);
             self.db.execute(
                 "INSERT OR IGNORE INTO custody_pages VALUES(?,?)",
-                params![id.to_string(), bytes],
+                params![id, bytes],
             )?;
             return Ok(id);
         }
@@ -274,7 +264,7 @@ impl<'a> Tree<'a> {
         Ok(page)
     }
 
-    /// Resolve sorted, possibly absent keys in one descent per matching child.
+    /// Sorted requests reuse the same immutable path cache as point reads.
     pub(super) fn lookup_many(
         &mut self,
         root: Option<Id>,
@@ -282,65 +272,31 @@ impl<'a> Tree<'a> {
     ) -> Result<BTreeMap<String, Id>> {
         let mut found = BTreeMap::new();
         if let Some(root) = root {
-            self.lookup_slice(root, &keys.into_iter().collect::<Vec<_>>(), 0, &mut found)?;
+            for key in keys {
+                if let Some(value) = self.get(root, &key)? {
+                    found.insert(key, value);
+                }
+            }
         }
         Ok(found)
     }
-    fn lookup_slice(
-        &mut self,
-        id: Id,
-        keys: &[String],
-        depth: usize,
-        found: &mut BTreeMap<String, Id>,
-    ) -> Result<()> {
-        ensure!(depth <= MAX_DEPTH, "tree depth limit");
-        if keys.is_empty() {
-            return Ok(());
-        }
-        match self.cached(id)?.as_ref() {
-            Page::Leaf(rows) => {
-                for key in keys {
-                    if let Ok(i) = rows.binary_search_by(|(k, _)| k.cmp(key)) {
-                        found.insert(key.clone(), rows[i].1);
-                    }
-                }
-            }
-            Page::Branch(rows) => {
-                for (i, (start, child)) in rows.iter().enumerate() {
-                    let lo = keys.partition_point(|k| k < start);
-                    let hi = rows
-                        .get(i + 1)
-                        .map_or(keys.len(), |(end, _)| keys.partition_point(|k| k < end));
-                    if lo < hi {
-                        self.lookup_slice(*child, &keys[lo..hi], depth + 1, found)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+    pub fn get(&mut self, root: Id, key: &str) -> Result<Option<Id>> {
+        Ok(self
+            .seek(root, key, |(found, value)| (found == key).then_some(*value))?
+            .flatten())
     }
-    pub fn get(&mut self, mut root: Id, key: &str) -> Result<Option<Id>> {
-        for _ in 0..=MAX_DEPTH {
-            match self.cached(root)?.as_ref() {
-                Page::Leaf(rows) => {
-                    return Ok(rows
-                        .binary_search_by(|(k, _)| k.as_str().cmp(key))
-                        .ok()
-                        .map(|i| rows[i].1));
-                }
-                Page::Branch(rows) => {
-                    let n = rows.partition_point(|(k, _)| k.as_str() <= key);
-                    if n == 0 {
-                        return Ok(None);
-                    }
-                    root = rows[n - 1].1;
-                }
-            }
-        }
-        anyhow::bail!("tree depth limit")
-    }
+
     /// Seek the greatest key at or below an inclusive upper bound.
-    pub(super) fn last_at_or_before(&mut self, mut root: Id, upper: &str) -> Result<Option<Entry>> {
+    pub(super) fn last_at_or_before(&mut self, root: Id, upper: &str) -> Result<Option<Entry>> {
+        self.seek(root, upper, Entry::clone)
+    }
+
+    fn seek<T>(
+        &mut self,
+        mut root: Id,
+        upper: &str,
+        select: impl FnOnce(&Entry) -> T,
+    ) -> Result<Option<T>> {
         for _ in 0..=MAX_DEPTH {
             let page = self.cached(root)?;
             let entries = page.entries();
@@ -349,7 +305,7 @@ impl<'a> Tree<'a> {
                 return Ok(None);
             };
             if matches!(page.as_ref(), Page::Leaf(_)) {
-                return Ok(Some(entry.clone()));
+                return Ok(Some(select(entry)));
             }
             root = entry.1;
         }

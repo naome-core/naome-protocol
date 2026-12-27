@@ -3,8 +3,8 @@ use witnesses::{ExpectedNotice, ExpectedReview};
 
 use crate::{
     evaluation::{
-        Check, OpenTaskKey, Query, ReadInventory, Receipt, SourceUse, Standing, Status,
-        WarrantBasis, assess_with_inventory, validate_query,
+        Check, OpenTaskKey, Query, ReadInventory, Receipt, ReceiptBranch, SourceUse, Standing,
+        Status, WarrantBasis, assess_with_inventory, validate_query,
     },
     store::{Archive, Bundle, Snapshot},
     wire::Id,
@@ -92,6 +92,52 @@ pub(crate) struct AdjudicatedCase<'a> {
     pub arguments: Vec<ExpectedArgument>,
 }
 
+impl<'a> AdjudicatedCase<'a> {
+    /// A single argument supplies the entire expected verdict. Check-only
+    /// cases have a score but no standing on the argument.
+    pub(crate) fn single(
+        name: &'a str,
+        query: &'a Query,
+        verdict: &'a str,
+        method: &str,
+        basis: WarrantBasis,
+        checks: Vec<RequiredCheck>,
+        tasks: Vec<OpenTaskKey>,
+    ) -> Result<Self> {
+        ensure!(
+            query.arguments.len() == 1,
+            "expected exactly one fixture argument"
+        );
+        let result = match verdict {
+            "pass" | "fail" | "fail+pass" => None,
+            _ => Some(Standing::deserialize(Value::from(verdict))?),
+        };
+        let expected = ExpectedArgument::new(query.arguments[0], method, basis, result);
+        Ok(Self {
+            name,
+            query,
+            verdict,
+            checks,
+            tasks,
+            arguments: vec![expected],
+        })
+    }
+
+    pub(crate) fn required_sources(
+        mut self,
+        record: Id,
+        sources: impl IntoIterator<Item = Id>,
+    ) -> Self {
+        self.arguments[0].source_required = true;
+        self.sources(record, sources)
+    }
+
+    pub(crate) fn sources(mut self, record: Id, sources: impl IntoIterator<Item = Id>) -> Self {
+        self.arguments[0].add_sources(record, sources);
+        self
+    }
+}
+
 pub(crate) fn add_adjudicated_packet<'a>(
     dir: &Path,
     family: &str,
@@ -134,6 +180,8 @@ pub(crate) fn add_adjudicated_packet<'a>(
                 checks: case.checks,
                 tasks: case.tasks.into_iter().collect(),
                 arguments,
+                synthesis: None,
+                judgment: None,
             },
         );
     }
@@ -149,7 +197,7 @@ pub(crate) struct RequiredCheck {
     inputs: Vec<Id>,
     /// Scientific values this check contributes to its argument's branch range.
     #[serde(serialize_with = "crate::profile::unique_json::sorted_fields")]
-    branches: Vec<Value>,
+    branches: Vec<ReceiptBranch>,
 }
 
 impl RequiredCheck {
@@ -168,9 +216,31 @@ impl RequiredCheck {
         }
     }
 
-    pub(crate) fn with_branches(mut self, branches: Vec<Value>) -> Self {
-        self.branches = branches;
-        self
+    pub(crate) fn observation(
+        argument: Id,
+        rule: Id,
+        value: bool,
+        operations: usize,
+        sources: impl Iterator<Item = (Id, Id)>,
+        diagnostic: Value,
+    ) -> Result<Self> {
+        let sources = sources.collect::<BTreeSet<_>>();
+        let calculation = serde_json::json!({"value":{"type":"truth","value":value},"definitions":[rule],"sources":sources,"operations":operations,"derivations":{}});
+        Self::new(
+            argument,
+            crate::science::METHOD,
+            Status::Pass,
+            vec![argument, rule],
+        )
+        .with_branches(vec![
+            diagnostic,
+            serde_json::json!({"calculation":calculation}),
+        ])
+    }
+
+    pub(crate) fn with_branches(mut self, branches: Vec<Value>) -> Result<Self> {
+        self.branches = serde_json::from_value(Value::Array(branches))?;
+        Ok(self)
     }
 
     fn concerns(&self, check: &Check) -> bool {
@@ -218,20 +288,16 @@ impl ExpectedArgument {
         sources: impl IntoIterator<Item = Id>,
     ) -> Self {
         self.source_required = true;
-        self.with_sources(record, sources)
+        self.add_sources(record, sources);
+        self
     }
 
-    pub(crate) fn with_sources(
-        mut self,
-        record: Id,
-        sources: impl IntoIterator<Item = Id>,
-    ) -> Self {
+    fn add_sources(&mut self, record: Id, sources: impl IntoIterator<Item = Id>) {
         self.sources.extend(
             sources
                 .into_iter()
                 .map(|source| SourceUse { record, source }),
         );
-        self
     }
 }
 
@@ -246,6 +312,10 @@ pub struct ExpectedEvidence {
     pub(crate) checks: Vec<RequiredCheck>,
     tasks: BTreeSet<OpenTaskKey>,
     arguments: Vec<ExpectedArgument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    synthesis: Option<crate::science::Synthesis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judgment: Option<crate::science::Judgment>,
 }
 
 impl ExpectedEvidence {
@@ -289,6 +359,10 @@ impl ExpectedEvidence {
                 Some("wrong snapshot or assessment query".into())
             } else if let Err(error) = receipt.validate_argument_ranges() {
                 Some(error.to_string())
+            } else if receipt.judgment != self.judgment {
+                Some("primary scientific judgment differs from the key".into())
+            } else if receipt.synthesis != self.synthesis {
+                Some("scientific interpretation differs from the key".into())
             } else {
                 self.check_failure(receipt)
                     .or_else(|| self.branch_failure(receipt))
@@ -440,7 +514,7 @@ impl ExpectedEvidence {
     }
 
     fn branch_failure(&self, receipt: &Receipt) -> Option<String> {
-        let mut expected = BTreeMap::<Id, Vec<&Value>>::new();
+        let mut expected = BTreeMap::<Id, Vec<&ReceiptBranch>>::new();
         for check in &self.checks {
             expected
                 .entry(check.argument)
@@ -460,8 +534,7 @@ impl ExpectedEvidence {
                 ));
             }
             for branch in branches {
-                let encoded = serde_json::json!(branch);
-                let Some(matched) = remaining.iter().position(|&wanted| wanted == &encoded) else {
+                let Some(matched) = remaining.iter().position(|&wanted| wanted == branch) else {
                     return Some(format!(
                         "wrong scientific branch for argument {}",
                         entry.argument
@@ -488,7 +561,8 @@ pub type Submissions = CaseMap<CaseReceipt>;
 /// Receiver-owned ceilings on the sum of the work requested by all suite cases.
 #[derive(clap::Args)]
 pub struct SuiteWork {
-    /// Maximum evaluation steps for scans and arguments, plus one per previous receipt or required notice.
+    /// Maximum evaluation steps for scans, arguments and selected syntheses,
+    /// plus one per previous receipt or required notice.
     #[arg(long, default_value_t = Self::default().max_total_steps)]
     max_total_steps: u64,
     /// Maximum sum of declared evaluation byte budgets for all cases.
@@ -505,7 +579,7 @@ impl Default for SuiteWork {
     }
 }
 impl SuiteWork {
-    fn admit(&self, cases: &Cases) -> Result<()> {
+    fn admit(&self, cases: &Cases) -> Result<u64> {
         ensure!(!cases.is_empty(), "empty conformance suite");
         let mut steps = self.max_total_steps;
         let mut bytes = self.max_evaluation_bytes;
@@ -524,7 +598,7 @@ impl SuiteWork {
                 .checked_sub(q.byte_limit as u64)
                 .context("suite exceeds --max-evaluation-bytes")?;
         }
-        Ok(())
+        Ok(steps)
     }
 }
 
@@ -636,28 +710,10 @@ pub(crate) fn report(
     packet_budget: u64,
 ) -> Result<Vec<u8>> {
     // Stage the report until the full suite and its size check have succeeded.
-    struct Buffer {
-        bytes: Vec<u8>,
-        limit: usize,
-    }
-    impl Write for Buffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.limit - self.bytes.len() {
-                return Err(std::io::Error::other(
-                    "conformance report exceeds --max-bytes",
-                ));
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut buf = Buffer {
+    let mut buf = crate::wire::LimitedBuffer {
         bytes: Vec::new(),
         limit,
+        message: "conformance report exceeds --max-bytes",
     };
     let mut serializer = serde_json::Serializer::pretty(&mut buf);
     let mut map = serializer.serialize_map(Some(cases.len()))?;
@@ -676,7 +732,7 @@ fn visit_cases(
     mut packet_budget: u64,
     mut visit: impl FnMut(&str, CaseReceipt) -> Result<()>,
 ) -> Result<()> {
-    work.admit(cases)?;
+    let mut remaining = work.admit(cases)?;
     let mut packets: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for (key, case) in cases.iter() {
         packets
@@ -691,7 +747,26 @@ fn visit_cases(
         // All queries for this packet read the same isolated archive and snapshot.
         let mut inventory = ReadInventory::default();
         let head = bundle.snapshot.id()?;
+        // The catalogue names the policy. Only its packet reveals whether a
+        // synthesis is requested. Reserve its budget before evaluating the case.
+        let mut policies = BTreeMap::new();
         for (key, query) in queries {
+            let synthesis = policies.entry(query.policy).or_insert_with(|| {
+                archive
+                    .read(&bundle.snapshot, query.policy, "read")
+                    .is_ok_and(|policy| {
+                        policy
+                            .roles(crate::science::SYNTHESIS_ROLE)
+                            .next()
+                            .is_some()
+                            || policy.roles(crate::science::JUDGMENT_ROLE).next().is_some()
+                    })
+            });
+            if *synthesis {
+                remaining = remaining
+                    .checked_sub(query.budget.max(1) as u64)
+                    .context("suite exceeds --max-total-steps")?;
+            }
             let receipt =
                 assess_with_inventory(&archive, &bundle.snapshot, query, &mut inventory)?.receipt;
             visit(
@@ -706,15 +781,20 @@ fn visit_cases(
     }
     Ok(())
 }
-fn verdict(receipt: &Receipt) -> Result<String> {
+fn verdict(receipt: &Receipt) -> String {
     if !receipt.horizon_complete {
-        return Ok("unknown".into());
+        return "unknown".into();
+    }
+    if let Some(judgment) = &receipt.judgment {
+        return if judgment.issued().is_some() {
+            "judgment"
+        } else {
+            "unknown"
+        }
+        .into();
     }
     if let Some(standing) = receipt.result {
-        return Ok(serde_json::to_value(standing)?
-            .as_str()
-            .context("standing")?
-            .to_owned());
+        return standing.as_str().to_owned();
     }
     let scores: BTreeSet<_> = receipt
         .branches
@@ -722,9 +802,9 @@ fn verdict(receipt: &Receipt) -> Result<String> {
         .filter_map(|branch| branch.score().map(|s| s.as_str()))
         .collect();
     if scores.is_empty() {
-        Ok("unknown".into())
+        "unknown".into()
     } else {
-        Ok(scores.into_iter().collect::<Vec<_>>().join("+"))
+        scores.into_iter().collect::<Vec<_>>().join("+")
     }
 }
 
@@ -771,7 +851,7 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
         ensure!(!case.family.trim().is_empty(), "empty case family");
         let expected = &evidence[id];
         let entry = &submitted[id];
-        let got = verdict(&entry.receipt)?;
+        let got = verdict(&entry.receipt);
         ensure!(
             vocabulary.contains(&expected.verdict.as_str()) && vocabulary.contains(&got.as_str()),
             "unknown outcome"

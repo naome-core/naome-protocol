@@ -1,6 +1,8 @@
 mod backlinks;
 mod derived_access;
 mod exchange;
+#[cfg(feature = "cli")]
+pub(crate) use exchange::exchange_capabilities;
 mod extents;
 mod inventory;
 mod point;
@@ -8,7 +10,6 @@ mod point;
 pub use inventory::Manifest;
 pub mod custody;
 mod schema;
-mod search_index;
 pub mod sharing;
 mod snapshot;
 pub(crate) use backlinks::BacklinkIndex;
@@ -16,16 +17,12 @@ pub use exchange::{
     Bundle, ExchangeCursorMismatch, ExchangeImportStatus, ExchangePage, ExchangeProgress,
     MemberProof, Packet,
 };
-#[cfg(feature = "cli")]
-pub(crate) use search_index::IndexPreparation;
-pub(crate) use snapshot::{ByteBudget, InventoryReadBudget, InventoryReader};
 pub use snapshot::{InventoryBudgetExceeded, Snapshot};
+pub(crate) use snapshot::{InventoryReader, ReadBudget};
 
-use crate::profile::TrainingAccess;
+use crate::profile::ReviewAccess;
 use crate::{
-    profile::{
-        Document, Kind, MEASUREMENT_PROFILE, PROFILE, PUBLIC, READ_ONLY, allows, supported_profile,
-    },
+    profile::{Document, Kind, PROFILE, PUBLIC, READ_ONLY, allows, supported_profile},
     wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -44,12 +41,21 @@ pub struct Closure {
     pub frontier: BTreeMap<Id, String>,
 }
 
+pub(crate) const EVIDENCE_DEPTH: usize = 48;
+
 /// Keep traversal limits distinct from read failures without interpreting display messages.
 #[derive(Default)]
 pub(crate) struct DependencyWalk {
     pub closure: Closure,
     pub step_budget: BTreeSet<Id>,
     pub depth_limit: BTreeSet<Id>,
+}
+
+/// A suffix of the record order in the report's immutable snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UnscannedRecords {
+    pub after: Option<RecordCursor>,
+    pub next: Id,
 }
 
 /// An exclusive resume position in a particular snapshot's ordered record inventory.
@@ -119,87 +125,89 @@ pub struct Page {
     pub source: String,
 }
 /// Archive conditions with a stable identity for automated callers.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(thiserror::Error, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ArchiveError {
+    #[error("unsupported archive schema")]
     UnsupportedArchiveSchema,
+    #[error("archive data could not be read or verified")]
     ArchiveReadFailed,
+    #[error("unknown snapshot")]
     UnknownSnapshot,
+    #[error("receipt horizon was not independently admitted; specify its enclosing snapshot")]
     ReceiptHorizonNotAdmitted,
+    #[error("receipt inventory outside the selected horizon")]
     ReceiptInventoryOutsideView,
+    #[error("snapshot manifest was withdrawn")]
     SnapshotManifestWithdrawn,
+    #[error("the private projection mapping access descriptor was withdrawn")]
     ProjectionMappingAccessWithdrawn,
+    #[error("snapshot parents must be manifest blob identifiers")]
     InvalidSnapshotParent,
+    #[error("no full local tip to continue")]
     NoFullTip,
+    #[error("multiple local tips compete for continuation; select a source or an explicit parent")]
     AmbiguousTip,
+    #[error("scan cursor is outside the snapshot record inventory")]
     InvalidRecordCursor,
+    #[error("archive staging limit exceeded")]
     StagingLimitExceeded,
 }
 
-impl std::fmt::Display for ArchiveError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::ArchiveReadFailed => "archive data could not be read or verified",
-            Self::UnsupportedArchiveSchema => "unsupported archive schema",
-            Self::InvalidRecordCursor => "scan cursor is outside the snapshot record inventory",
-            Self::NoFullTip => "no full local tip to continue",
-            Self::AmbiguousTip => "multiple local tips compete for continuation; select a source or an explicit parent",
-            Self::UnknownSnapshot => "unknown snapshot",
-            Self::ReceiptHorizonNotAdmitted => "receipt horizon was not independently admitted; specify its enclosing snapshot",
-            Self::ReceiptInventoryOutsideView => "receipt inventory outside the selected horizon",
-            Self::SnapshotManifestWithdrawn => "snapshot manifest was withdrawn",
-            Self::ProjectionMappingAccessWithdrawn => "the private projection mapping access descriptor was withdrawn",
-            Self::InvalidSnapshotParent => "snapshot parents must be manifest blob identifiers",
-            Self::StagingLimitExceeded => "archive staging limit exceeded",
-        })
-    }
-}
-impl std::error::Error for ArchiveError {}
-
-/// Expected visibility failures are indistinguishable from absence in search.
-#[derive(Debug)]
+/// An object is unavailable under the requested access policy.
+#[derive(thiserror::Error, Debug)]
+#[error("{0}")]
 struct NotVisible(&'static str);
 
-impl std::fmt::Display for NotVisible {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(self.0)
+// Catalog identifiers use the same canonical text as other external interfaces.
+// Decode borrowed SQLite text directly and reject malformed rows at the boundary.
+impl rusqlite::types::FromSql for Id {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        value
+            .as_str()?
+            .parse()
+            .map_err(|e: anyhow::Error| rusqlite::types::FromSqlError::Other(e.into()))
     }
 }
-impl std::error::Error for NotVisible {}
+
+impl rusqlite::ToSql for Id {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(self.to_string().into())
+    }
+}
+
+pub(crate) fn scalar<T: rusqlite::types::FromSql>(
+    db: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<T> {
+    db.prepare_cached(sql)?.query_row(params, |row| row.get(0))
+}
 
 pub struct Archive {
     pub(crate) db: Connection,
 }
 
-/// A nested deposit joins its caller's transaction. Only the owner commits or
+/// A nested operation joins its caller's custody view. Only the owner commits or
 /// rolls back, so a failed batch cannot leave a successfully nested write behind.
-#[must_use]
-pub(crate) struct WriteTransaction<'a>(Option<Transaction<'a>>);
-
-impl<'a> WriteTransaction<'a> {
-    fn begin(db: &'a Connection, behavior: TransactionBehavior) -> Result<Self> {
-        let owned = db
-            .is_autocommit()
-            .then(|| Transaction::new_unchecked(db, behavior))
-            .transpose()?;
-        Ok(Self(owned))
+fn in_transaction<T>(
+    db: &Connection,
+    behavior: TransactionBehavior,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if !db.is_autocommit() {
+        return run();
     }
-
-    pub(crate) fn commit(self) -> Result<()> {
-        if let Some(tx) = self.0 {
-            tx.commit()?;
-        }
-        Ok(())
-    }
+    let transaction = Transaction::new_unchecked(db, behavior)?;
+    let result = run()?;
+    transaction.commit()?;
+    Ok(result)
 }
 
 #[derive(Serialize)]
 pub struct ArchiveStatus {
-    pub reservation_ledger: String,
     pub full_snapshot: Option<WorkingSnapshot>,
-    pub search_head: Option<Id>,
-    pub search_pinned: bool,
     pub pending_objects: u64,
 }
 
@@ -251,11 +259,11 @@ impl Archive {
         let tx = Transaction::new_unchecked(&archive.db, TransactionBehavior::Immediate)?;
         // A concurrent opener may have initialized the empty file before we took the lock.
         let initialize = empty
-            && tx.query_row(
+            && scalar::<bool>(
+                &tx,
                 "SELECT application_id=0 AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema)
                  FROM pragma_application_id",
                 [],
-                |row| row.get::<_, bool>(0),
             )?;
         if !initialize {
             schema::check(&tx)?;
@@ -275,24 +283,13 @@ impl Archive {
     }
 
     /// Reserve the writer before reading the inputs used by the deposit.
-    pub(crate) fn write_transaction(&self) -> Result<WriteTransaction<'_>> {
-        WriteTransaction::begin(&self.db, TransactionBehavior::Immediate)
+    pub(crate) fn with_writer<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        in_transaction(&self.db, TransactionBehavior::Immediate, run)
     }
 
-    /// Defer the writer lock until the first write.
-    pub(crate) fn deferred_write_transaction(&self) -> Result<WriteTransaction<'_>> {
-        WriteTransaction::begin(&self.db, TransactionBehavior::Deferred)
-    }
-
-    /// All reads observe one custody state, including when called inside an existing transaction.
-    pub(crate) fn with_read_view<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
-        if !self.db.is_autocommit() {
-            return read();
-        }
-        let transaction = self.db.unchecked_transaction()?;
-        let result = read()?;
-        transaction.commit()?;
-        Ok(result)
+    /// Keep a stable read view and defer any writer lock until the first deposit.
+    pub(crate) fn with_read_view<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        in_transaction(&self.db, TransactionBehavior::Deferred, run)
     }
 
     /// Deposit bytes and report whether the archive can supply them under their original access policy.
@@ -305,11 +302,7 @@ impl Archive {
         })
     }
     pub fn document(&self, d: &Document, access: Id) -> Result<Id> {
-        let record = d.encode(access)?;
-        if record.profile == Id::blob(MEASUREMENT_PROFILE) && self.raw(record.profile)?.is_none() {
-            self.blob(MEASUREMENT_PROFILE, Id::blob(PUBLIC))?;
-        }
-        self.record(&record)
+        self.record(&d.encode(access)?)
     }
     pub fn record(&self, r: &Record) -> Result<Id> {
         let b = r.encode();
@@ -330,20 +323,18 @@ impl Archive {
         );
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         ensure!(
-            tx.execute("UPDATE objects SET data=NULL WHERE id=?", [id.to_string()])? == 1,
+            tx.execute("UPDATE objects SET data=NULL WHERE id=?", [id])? == 1,
             "unknown payload"
         );
         extents::remove(&tx, &id.to_string())?;
-        tx.execute("INSERT OR IGNORE INTO suspended_releases SELECT head FROM archive_release_members WHERE member=?",[id.to_string()])?;
+        tx.execute("INSERT OR IGNORE INTO suspended_releases SELECT head FROM archive_release_members WHERE member=?",[id])?;
         tx.commit()?;
         Ok(())
     }
     pub(crate) fn size(&self, id: Id) -> Result<usize> {
         Ok(usize::try_from(
-            self.db
-                .prepare_cached("SELECT CASE WHEN o.data IS NULL THEN 0 ELSE coalesce(r.length,e.length,length(o.data),0) END FROM objects o LEFT JOIN custody_records r ON o.id=r.id
-                   LEFT JOIN archive_extents e ON e.id=o.id WHERE o.id=?")?
-                .query_row([id.to_string()], |r| r.get::<_, i64>(0))
+            scalar::<i64>(&self.db, "SELECT CASE WHEN o.data IS NULL THEN 0 ELSE coalesce(r.length,e.length,length(o.data),0) END FROM objects o LEFT JOIN custody_records r ON o.id=r.id
+                   LEFT JOIN archive_extents e ON e.id=o.id WHERE o.id=?", [id])
                 .optional()?
                 .unwrap_or(0),
         )?)
@@ -356,7 +347,7 @@ impl Archive {
     }
 
     fn raw_catalog_bytes(&self, id: Id) -> Result<Option<(Vec<u8>, Id)>> {
-        let item: Option<(Vec<u8>, String, Option<i64>)> = self
+        let item: Option<(Vec<u8>, Id, Option<i64>)> = self
             .db
             .prepare_cached(
                 "SELECT coalesce(e.inline_data, CASE WHEN r.id IS NULL THEN o.data ELSE substr(p.data,r.start+1,r.length) END),
@@ -365,9 +356,7 @@ impl Archive {
                  LEFT JOIN custody_packs p ON p.id=r.pack LEFT JOIN archive_extents e ON e.id=o.id
                  WHERE o.id=? AND o.data IS NOT NULL",
             )?
-            .query_row([id.to_string()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
+            .query_row([id], |row| row.try_into())
             .optional()?;
         item.map(|(b, a, length)| {
             let b = if let Some(n) = length {
@@ -376,19 +365,16 @@ impl Archive {
                 id.verify(&b)?;
                 b
             };
-            Ok((b, a.parse()?))
+            Ok((b, a))
         })
         .transpose()
     }
     pub fn resolve(&self, s: &Snapshot, id: Id, purpose: &str) -> Result<Vec<u8>> {
         self.with_read_view(|| {
-            self.resolve_with(s, id, purpose == "read", AccessUse::Purpose(purpose))
+            InventoryReader::materialized(self, s)
+                .resolve_for(id, purpose)
                 .map(|(bytes, _)| bytes)
         })
-    }
-
-    pub(crate) fn read_local(&self, id: Id) -> Result<Document> {
-        self.read_with(id, |key| self.resolve_local(key))
     }
 
     pub(crate) fn resolve_local(&self, id: Id) -> Result<Vec<u8>> {
@@ -396,47 +382,18 @@ impl Archive {
         self.check_access(access, |policy| allows(policy, "read"))?;
         Ok(bytes)
     }
-    pub(crate) fn resolve_for_training(
+    pub(crate) fn resolve_for_review(
         &self,
         s: &Snapshot,
         id: Id,
-        access: &TrainingAccess<'_>,
+        access: &ReviewAccess<'_>,
     ) -> Result<Vec<u8>> {
-        self.resolve_with(s, id, false, AccessUse::Training(access))
+        InventoryReader::materialized(self, s)
+            .resolve_with(id, false, AccessUse::Review(access))
             .map(|(bytes, _)| bytes)
     }
-    fn resolve_with(
-        &self,
-        s: &Snapshot,
-        id: Id,
-        point_read: bool,
-        usage: AccessUse<'_>,
-    ) -> Result<(Vec<u8>, Id)> {
-        ensure!(s.objects.contains(&id), "outside snapshot");
-        let (b, acl) = self.raw_catalog_bytes(id)?.context("unavailable")?;
-        ensure!(s.objects.contains(&acl), "missing access descriptor");
-        self.require_point_scope(id, acl, point_read.then(|| s.id()).transpose()?)?;
-        self.require_snapshot_exchange_access(s, id, acl, point_read)?;
-        self.check_access(acl, |policy| usage.permits(policy))?;
-        usage.check_sources(id, &b, || Ok(InventoryReader::materialized(self, s)))?;
-        Ok((b, acl))
-    }
-    /// Return the checked read grant without materializing the payload.
     pub(crate) fn readable(&self, s: &Snapshot, id: Id) -> Result<Id> {
-        let access = self.snapshot_read_access(s, id, true)?;
-        self.check_access(access, |policy| allows(policy, "read"))?;
-        Ok(access)
-    }
-
-    fn snapshot_read_access(&self, s: &Snapshot, id: Id, point_read: bool) -> Result<Id> {
-        self.read_access_with(
-            id,
-            |key| Ok(s.objects.contains(&key)),
-            |acl| {
-                self.require_point_scope(id, acl, point_read.then(|| s.id()).transpose()?)?;
-                self.require_snapshot_exchange_access(s, id, acl, point_read)
-            },
-        )
+        InventoryReader::materialized(self, s).readable(id)
     }
 
     fn read_access_with(
@@ -446,13 +403,13 @@ impl Archive {
         require_access: impl FnOnce(Id) -> Result<()>,
     ) -> Result<Id> {
         ensure!(contains(id)?, NotVisible("outside snapshot"));
-        let acl: String = self
-            .db
-            .prepare_cached("SELECT access FROM objects WHERE id=? AND data IS NOT NULL")?
-            .query_row([id.to_string()], |row| row.get(0))
-            .optional()?
-            .context(NotVisible("unavailable"))?;
-        let acl = acl.parse()?;
+        let acl: Id = scalar(
+            &self.db,
+            "SELECT access FROM objects WHERE id=? AND data IS NOT NULL",
+            [id],
+        )
+        .optional()?
+        .context(NotVisible("unavailable"))?;
         ensure!(contains(acl)?, NotVisible("missing access descriptor"));
         require_access(acl)?;
         Ok(acl)
@@ -490,20 +447,13 @@ impl Archive {
             Ok(resolve(input, purpose)?.0)
         })
     }
-    /// An executor authority, decision and attestation must carry the public descriptor.
-    pub(crate) fn read_public(&self, s: &Snapshot, id: Id) -> Result<Document> {
-        self.read_with(id, |input| {
-            self.resolve_with(s, input, false, AccessUse::Public)
-                .map(|(bytes, _)| bytes)
-        })
-    }
-    pub(crate) fn read_for_training(
+    pub(crate) fn read_for_review(
         &self,
         s: &Snapshot,
         id: Id,
-        access: &TrainingAccess<'_>,
+        access: &ReviewAccess<'_>,
     ) -> Result<Document> {
-        self.read_with(id, |id| self.resolve_for_training(s, id, access))
+        self.read_with(id, |id| self.resolve_for_review(s, id, access))
     }
     pub(crate) fn read_with(
         &self,
@@ -537,8 +487,7 @@ impl Archive {
     fn id_set(&self, sql: &str) -> Result<BTreeSet<Id>> {
         self.db
             .prepare(sql)?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .map(|row| row?.parse())
+            .query_and_then([], |row| Ok(row.get(0)?))?
             .collect()
     }
 
@@ -559,18 +508,18 @@ impl Archive {
         )
         .closure
     }
-    pub(crate) fn explain_for_training(
+    pub(crate) fn explain_for_review(
         &self,
         s: &Snapshot,
         roots: &[Id],
-        access: &TrainingAccess<'_>,
+        access: &ReviewAccess<'_>,
     ) -> Closure {
         self.dependency_walk(
             roots,
             s.objects.len(),
-            48,
+            EVIDENCE_DEPTH,
             |_, _| false,
-            |id| self.resolve_for_training(s, id, access),
+            |id| self.resolve_for_review(s, id, access),
         )
         .closure
     }
@@ -579,7 +528,7 @@ impl Archive {
         roots: &[Id],
         budget: usize,
         depth: usize,
-        value_only: impl Fn(Id, &Record) -> bool,
+        value_only: impl FnMut(Id, &Record) -> bool,
         resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> DependencyWalk {
         self.walk_dependencies(roots, budget, depth, value_only, resolve)
@@ -597,7 +546,7 @@ impl Archive {
         roots: &[Id],
         budget: usize,
         depth: usize,
-        value_only: impl Fn(Id, &Record) -> bool,
+        mut value_only: impl FnMut(Id, &Record) -> bool,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<DependencyWalk> {
         Self::walk_inputs(roots, budget, depth, |id| {
@@ -665,21 +614,10 @@ impl Archive {
         budget: usize,
         after: Option<RecordCursor>,
     ) -> Result<Page> {
-        let mut page = Page::start(s.id()?, &s.source, budget)?;
-        let after = after
-            .map(|cursor| cursor.resume(page.head, |id| Ok(s.objects.contains(&id))))
-            .transpose()?;
-        let finished = s.records_after(after).all(|id| {
-            page.examine(
-                id,
-                budget,
-                || self.read(s, id, purpose),
-                kind,
-                subject,
-                scope,
-            )
-        });
-        Ok(page.finish(finished))
+        self.with_read_view(|| {
+            InventoryReader::materialized(self, s)
+                .discover(kind, subject, scope, purpose, budget, after)
+        })
     }
 
     /// Enumerate the requested part of the authenticated inventory without hydrating the cut.
@@ -695,102 +633,9 @@ impl Archive {
         after: Option<RecordCursor>,
     ) -> Result<Page> {
         self.with_read_view(|| {
-            let manifest = self.active_manifest(head)?;
-            let mut page = Page::start(manifest.id()?, &manifest.source, budget)?;
-            let mut tree = custody::tree::Tree::new(&self.db);
-            let after = after
-                .map(|cursor| {
-                    cursor.resume(page.head, |id| {
-                        Ok(tree.get(manifest.inventory, &id.to_string())? == Some(id))
-                    })
-                })
-                .transpose()?;
-            let finished = manifest.scan_records_after(
-                &mut custody::tree::Tree::new(&self.db),
-                after,
-                |id| {
-                    Ok(page.examine(
-                        id,
-                        budget,
-                        || {
-                            let (bytes, _) = self.resolve_inventory_member(
-                                &manifest,
-                                id,
-                                purpose,
-                                purpose == "read",
-                                &mut tree,
-                            )?;
-                            Self::decode_document(&bytes, |profile| {
-                                Ok(self
-                                    .resolve_member_in(
-                                        &manifest,
-                                        profile,
-                                        purpose,
-                                        purpose == "read",
-                                        &mut tree,
-                                    )?
-                                    .0)
-                            })
-                        },
-                        kind,
-                        subject,
-                        scope,
-                    ))
-                },
-            )?;
-            Ok(page.finish(finished))
+            self.inventory_reader(head)?
+                .discover(kind, subject, scope, purpose, budget, after)
         })
-    }
-}
-
-impl Page {
-    fn start(head: Id, source: &str, budget: usize) -> Result<Self> {
-        ensure!(budget > 0, "positive page budget required");
-        Ok(Self {
-            head,
-            ids: Vec::new(),
-            after: None,
-            examined: 0,
-            excluded: 0,
-            ranking: "ascending content identifier",
-            source: source.to_owned(),
-        })
-    }
-    fn examine(
-        &mut self,
-        id: Id,
-        budget: usize,
-        read: impl FnOnce() -> Result<Document>,
-        kind: Option<Kind>,
-        subject: Option<&str>,
-        scope: Option<&str>,
-    ) -> bool {
-        if self.examined == budget {
-            return false;
-        }
-        self.examined += 1;
-        self.after = Some(RecordCursor {
-            head: self.head,
-            record: id,
-        });
-        match read() {
-            Ok(d)
-                if kind.is_none_or(|k| k == d.kind)
-                    && subject.is_none_or(|t| t == d.subject)
-                    && scope.is_none_or(|t| t == d.scope) =>
-            {
-                self.ids.push(id)
-            }
-            Err(_) => self.excluded += 1,
-            _ => {}
-        }
-        true
-    }
-    fn finish(mut self, complete: bool) -> Self {
-        if complete {
-            self.after = None;
-        }
-        self
     }
 }
 
@@ -807,6 +652,14 @@ fn validate(id: Id, b: &[u8], access: Id) -> Result<Option<Record>> {
     if id.is_record() {
         let record = Record::decode(b)?;
         ensure!(record.access == access, "access mismatch");
+        // Other unknown profiles can still be carried opaquely. This published
+        // encoding has been explicitly retired from archive admission.
+        static RETIRED: std::sync::LazyLock<Id> = std::sync::LazyLock::new(|| {
+            "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df"
+                .parse()
+                .unwrap()
+        });
+        ensure!(record.profile != *RETIRED, "retired record profile");
         return Ok(Some(record));
     }
     Ok(None)
@@ -825,24 +678,24 @@ pub enum ObjectAvailability {
 }
 
 fn insert(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectAvailability> {
-    let tx = WriteTransaction::begin(db, TransactionBehavior::Immediate)?;
-    let available = insert_bytes(db, id, b, access)?;
-    if available == ObjectAvailability::Available {
-        point::promote(db, &id.to_string())?;
-    }
-    tx.commit()?;
-    Ok(available)
+    in_transaction(db, TransactionBehavior::Immediate, || {
+        let available = insert_bytes(db, id, b, access)?;
+        if available == ObjectAvailability::Available {
+            point::promote(db, &id.to_string())?;
+        }
+        Ok(available)
+    })
 }
 
 /// Both full admission and point disclosure own a transaction around this write.
 fn insert_bytes(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectAvailability> {
     debug_assert!(!db.is_autocommit());
     if id.is_record()
-        && db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM custody_records WHERE id=? AND access=?)")?
-            .query_row(params![id.to_string(), access.to_string()], |r| {
-                r.get::<_, bool>(0)
-            })?
+        && scalar::<bool>(
+            db,
+            "SELECT EXISTS(SELECT 1 FROM custody_records WHERE id=? AND access=?)",
+            params![id, access],
+        )?
     {
         return Ok(ObjectAvailability::Available);
     }
@@ -850,7 +703,7 @@ fn insert_bytes(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectA
         return extents::put(db, id, b, access);
     }
     let key = id.to_string();
-    let access = access.to_string();
+
     let added = db
         .prepare_cached(
             "INSERT OR IGNORE INTO objects
@@ -868,7 +721,7 @@ fn insert_bytes(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectA
                      EXISTS(SELECT 1 FROM archive_extents WHERE id=?1)),data IS NULL
              FROM objects WHERE id=?1",
         )?
-        .query_row(params![key, access, b], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        .query_row(params![key, access, b], |row| row.try_into())?;
     if !same {
         bail!("conflicting access or bytes for immutable object {id}");
     }

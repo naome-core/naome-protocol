@@ -47,18 +47,22 @@ fn nested_delegation_checks_each_calibration_condition_against_its_source() -> R
     assert_eq!(forwarded.claim_standing(Some(con))?, Standing::Refuted);
 
     let inventory = ReadInventory::load(&archive, &issued, true)?;
+    let policy = archive.read(&issued, query.policy, "read")?;
     let context = EvaluationContext {
-        store: &archive,
-        horizon: &InventoryReader::materialized(&archive, &issued),
-        inventory: &inventory,
-        policy: archive.read(&issued, query.policy, "read")?,
+        evidence: super::EvidenceView {
+            horizon: &InventoryReader::materialized(&archive, &issued),
+            inventory: &inventory,
+        },
+        keys: policy.field("keys"),
+        policy,
         policy_id: query.policy,
         calibration_identities: Default::default(),
         input_corrections: vec![],
         argument_budget: query.budget,
     };
     let claim = archive.read(&issued, query.target, "read")?;
-    context.check_forwarded_bindings(query.target, &claim, &report)?;
+    let mut budget = crate::store::ReadBudget::new(query.byte_limit);
+    context.check_forwarded_bindings(query.target, &claim, &report, &mut budget)?;
     // Transposing the two case labels preserves the aggregate judgement.
     for branch in &mut report.branches {
         if let ReceiptBranch::Delegated { condition, .. } = branch {
@@ -67,7 +71,7 @@ fn nested_delegation_checks_each_calibration_condition_against_its_source() -> R
     }
     assert_eq!(report.claim_standing(None)?, Standing::Contested);
     let error = context
-        .check_forwarded_bindings(query.target, &claim, &report)
+        .check_forwarded_bindings(query.target, &claim, &report, &mut budget)
         .unwrap_err();
     assert!(
         error
@@ -188,10 +192,10 @@ fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<(
     let archive = Archive::memory()?;
     let seed = fixture::seed(&archive)?;
     let mut query = seed.queries[2].clone();
-    let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
     let mut policy = archive.read(&archive.head(seed.s0)?, query.policy, "read")?;
-    policy.fields.get_mut("keys").unwrap()["notice"] = json!([key(9)]);
-    policy.fields.get_mut("keys").unwrap()["horizon"] = json!([key(5), key(6)]);
+    policy.fields.get_mut("keys").unwrap()["notice"] = json!([fixture::public_key(9)]);
+    policy.fields.get_mut("keys").unwrap()["horizon"] =
+        json!([fixture::public_key(5), fixture::public_key(6)]);
     query.policy = archive.document(&policy, Id::blob(PUBLIC))?;
     query.current_at = Some(100);
     let scope = "notice-horizon";
@@ -327,79 +331,6 @@ fn targeted_notice_lookup_keeps_declared_edge_order() -> Result<()> {
         [(notice, vec![relevant[1], relevant[1]])]
     );
     assert_eq!(index.notices.len(), 33);
-    Ok(())
-}
-
-#[test]
-fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
-    let archive = Archive::memory()?;
-    let put = |kind, scope: &str, fields, links| {
-        fixture::put(&archive, kind, "grid", scope, fields, links)
-    };
-    let policy = put(
-        Kind::Policy,
-        "research-policy",
-        json!({"keys": {}, "acquisition_basis": "admitted-custody"}),
-        vec![],
-    )?;
-    let claim = put(
-        Kind::Claim,
-        "audit",
-        json!({"predicate": "exact-translation"}),
-        vec![],
-    )?;
-    let profile = |unit, functional| {
-        put(
-            Kind::Profile,
-            "audit",
-            json!({"unit": unit, "functional": functional, "max_um": u64::MAX, "step_um": 1, "reference_frame": "bench axis"}),
-            vec![],
-        )
-    };
-    let source = profile("um", "peak-to-peak")?;
-    let target = profile("mm", "endpoint-change")?;
-    for (positions, expected_mm, expected_um) in [
-        ([125, 0], "-0.125", json!(-125)),
-        (
-            [i64::MAX, i64::MIN],
-            "-18446744073709551.615",
-            json!("-18446744073709551615"),
-        ),
-    ] {
-        let trace = put(
-            Kind::Occurrence,
-            "audit",
-            json!({"positions_um": positions}),
-            vec![],
-        )?;
-        let argument = put(
-            Kind::Argument,
-            "audit",
-            json!({"method": "unit-grid-map"}),
-            vec![
-                link("claim", claim),
-                link("source-profile", source),
-                link("target-profile", target),
-                link("trace", trace),
-            ],
-        )?;
-        let head = archive.snapshot("grid", Default::default())?;
-        let query = serde_json::from_value(json!({
-            "arguments": [argument], "target": claim, "policy": policy, "budget": 1000
-        }))?;
-        let transcript = assess(&archive, &head, &query)?;
-        assert_eq!(transcript.result, Some(Standing::Refuted));
-        assert_eq!(
-            json!(transcript.branches[0])["reference_cases"][0]["target_mm"],
-            expected_mm
-        );
-        assert_eq!(
-            json!(transcript.branches[1])["witness"]["target_um"],
-            expected_um
-        );
-        let id = super::deposit_receipt(&archive, &head, &query, &transcript)?;
-        assert!(archive.replay_local_assessment(id)?.matches);
-    }
     Ok(())
 }
 

@@ -4,24 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// A requested assessment limit exceeds the evaluator's ceiling.
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("receipt evaluation budget exceeds the limit for {field} ({requested} > {maximum})")]
 pub struct AssessmentLimitExceeded {
     pub field: &'static str,
     pub requested: usize,
     pub maximum: usize,
 }
-
-impl std::fmt::Display for AssessmentLimitExceeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "receipt evaluation budget exceeds the limit for {} ({} > {})",
-            self.field, self.requested, self.maximum
-        )
-    }
-}
-
-impl std::error::Error for AssessmentLimitExceeded {}
 
 pub(crate) fn validate_limits(
     budget: usize,
@@ -42,16 +31,9 @@ pub(crate) fn validate_limits(
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("argument {0} occurs more than once")]
 pub struct DuplicateArgument(pub Id);
-
-impl std::fmt::Display for DuplicateArgument {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "argument {} occurs more than once", self.0)
-    }
-}
-
-impl std::error::Error for DuplicateArgument {}
 
 /// The caller's evaluation order, with exactly one contribution per selected argument.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,19 +86,12 @@ impl SelectedArguments {
     }
 }
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("{id} occurs more than once in {field}")]
 pub struct DuplicateQueryReference {
     pub field: &'static str,
     pub id: Id,
 }
-
-impl std::fmt::Display for DuplicateQueryReference {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} occurs more than once in {}", self.id, self.field)
-    }
-}
-
-impl std::error::Error for DuplicateQueryReference {}
 
 pub type Query = AssessmentQuery<SelectedArguments>;
 pub(crate) type QueryInput = AssessmentQuery<Vec<Id>>;

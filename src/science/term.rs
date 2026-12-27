@@ -1,7 +1,7 @@
 //! A datatype describes one family of constructors. Only the local "self"
 //! slot is recursive, so the immutable definition graph stays acyclic.
 use super::{
-    Engine, Id, MAX_ARITY, MAX_DEPTH, MAX_ITEMS, MAX_TOKEN_BYTES,
+    Document, Engine, Id, MAX_ITEMS, MAX_TOKEN_BYTES,
     Problem::*,
     Value,
     definition::{Bindings, Named, Type, label},
@@ -42,6 +42,9 @@ pub(super) struct Datatype {
 }
 
 impl Datatype {
+    pub(super) fn slots(&self, name: &str) -> Result<&[Id]> {
+        Ok(self.constructors.get(name).context(Incompatible)?)
+    }
     pub fn encoded(&self) -> bool {
         !self.tokens.is_empty()
     }
@@ -68,7 +71,10 @@ impl Constructors {
         let mut used = BTreeSet::new();
         let mut bound = BTreeMap::new();
         for (name, slots) in constructors {
-            ensure!(label(&name) && slots.len() <= MAX_ARITY, Invalid);
+            ensure!(
+                label(&name) && slots.len() <= engine.grants.limits.arity,
+                Invalid
+            );
             let mut types = Vec::new();
             for slot in slots {
                 let kind = if slot == "self" {
@@ -100,13 +106,23 @@ impl Constructors {
 }
 
 impl Value {
+    fn size(&self, depth: usize) -> Result<usize> {
+        let mut remaining = MAX_ITEMS;
+        self.count_nodes(depth, &mut remaining)?;
+        Ok(MAX_ITEMS - remaining)
+    }
+
     // Count expanded occurrences, even when two slots share the same allocation.
     pub(super) fn count_nodes(&self, depth: usize, remaining: &mut usize) -> Result<()> {
-        ensure!(depth <= MAX_DEPTH, Depth);
-        *remaining = remaining.checked_sub(1).context(Limit)?;
+        // Charge shared binary leaves at each position where they will be serialized.
+        let nodes = match self {
+            Self::Bytes { data, .. } | Self::Json { data, .. } => data.len().div_ceil(1024).max(1),
+            _ => 1,
+        };
+        *remaining = remaining.checked_sub(nodes).context(Limit)?;
         if let Self::Term { args, .. } = self {
             for arg in args.iter() {
-                arg.count_nodes(depth + 1, remaining)?;
+                arg.count_nodes(depth.checked_sub(1).context(Depth)?, remaining)?;
             }
         }
         Ok(())
@@ -114,9 +130,13 @@ impl Value {
 }
 
 impl Engine<'_> {
-    /// The evidence walk already resolved the source under the selected access
-    /// grant. Compare its entire content ID without a second read or host I/O.
-    pub(super) fn match_source(&mut self, id: Id, source: Id, term: &Value) -> Result<()> {
+    pub(super) fn match_source(
+        &mut self,
+        id: Id,
+        doc: &Document,
+        source: Id,
+        term: &Value,
+    ) -> Result<()> {
         let mut bytes = Vec::new();
         let mut pending = vec![term];
         while let Some(node) = pending.pop() {
@@ -136,17 +156,28 @@ impl Engine<'_> {
             self.spend(1 + token.len())?;
             pending.extend(args.iter().rev());
         }
-        ensure!(Id::blob(&bytes) == source, SourceMismatch(id));
-        self.matched_source_bytes.insert(id);
+        if doc.fields.contains_key("byte_range") {
+            ensure!(
+                self.read_source(id, doc, source, None)? == bytes,
+                SourceMismatch(id)
+            );
+            if bytes.len() == self.source_reads[&id].total_bytes {
+                self.matched_source_bytes.insert(id);
+            }
+        } else {
+            // The evidence walk already checked the complete blob and its access.
+            ensure!(Id::blob(&bytes) == source, SourceMismatch(id));
+            self.matched_source_bytes.insert(id);
+        }
         Ok(())
     }
 
     pub(super) fn same(&mut self, left: &Value, right: &Value) -> Result<bool> {
         ensure!(left.kind() == right.kind(), Incompatible);
         if matches!(left, Value::Term { .. }) {
-            let mut remaining = MAX_ITEMS;
-            left.count_nodes(0, &mut remaining)?;
-            self.spend(MAX_ITEMS - remaining)?;
+            self.spend(left.size(self.grants.limits.depth)?)?;
+        } else if let Value::Bytes { data, .. } | Value::Json { data, .. } = left {
+            self.spend(data.len().div_ceil(256))?;
         }
         Ok(left == right)
     }
@@ -165,9 +196,9 @@ impl Engine<'_> {
             .and_then(|a| a.split_first())
             .context(Invalid)?;
         let name = tag.as_str().context(Invalid)?;
-        let kinds = datatype.constructors.get(name).context(Incompatible)?;
+        let kinds = datatype.slots(name)?;
         ensure!(kinds.len() == args.len(), Incompatible);
-        Ok((name, args, kinds.clone()))
+        Ok((name, args, kinds.to_vec()))
     }
 
     pub(super) fn construct(&mut self, schema: Id, name: &str, args: Vec<Value>) -> Result<Value> {
@@ -176,9 +207,7 @@ impl Engine<'_> {
             constructor: name.to_owned(),
             args: args.into(),
         };
-        let mut remaining = MAX_ITEMS;
-        value.count_nodes(0, &mut remaining)?;
-        self.spend(MAX_ITEMS - remaining)?;
+        self.spend(value.size(self.grants.limits.depth)?)?;
         Ok(value)
     }
 
@@ -186,6 +215,38 @@ impl Engine<'_> {
     /// supplied by the proof or the evaluator.
     pub(super) fn literal(&mut self, schema: Id, term: &Json) -> Result<Value> {
         self.read_term(schema, term, &mut BTreeMap::new(), 0)
+    }
+
+    /// Decode closed reported data in reference units. Keep the more restrictive
+    /// constructor-only grammar of proof goals and assumptions independent.
+    pub(super) fn reported(&mut self, schema: Id, raw: &Json, depth: usize) -> Result<Value> {
+        self.charge(depth)?;
+        match &*self.types[&schema] {
+            Type::Quantity { .. } => Ok(Value::Number {
+                quantity: schema,
+                value: super::Fraction::deserialize(raw).context(Invalid)?,
+                unit: None,
+            }),
+            Type::Vocabulary(_) => self.symbol(schema, raw.as_str().context(Invalid)?),
+            Type::Json | Type::Text { .. } => self.json_input(schema, raw),
+            Type::Bytes | Type::Format { .. } => {
+                let bytes = super::portable::decode_hex(
+                    raw.as_str().context(Invalid)?,
+                    super::MAX_VALUE_BYTES,
+                )?;
+                self.typed_bytes(schema, bytes.into(), depth)
+            }
+            Type::Datatype(_) => {
+                let (tag, args, kinds) = self.constructor(schema, raw)?;
+                let args = args
+                    .iter()
+                    .zip(kinds)
+                    .map(|(arg, kind)| self.reported(kind, arg, depth + 1))
+                    .collect::<Result<_>>()?;
+                self.construct(schema, tag, args)
+            }
+            _ => bail!(Incompatible),
+        }
     }
 
     pub(super) fn observed_term(
@@ -212,7 +273,7 @@ impl Engine<'_> {
         inputs: &mut BTreeMap<&str, Value>,
         depth: usize,
     ) -> Result<Value> {
-        ensure!(depth <= MAX_DEPTH, Depth);
+        ensure!(depth <= self.grants.limits.depth, Depth);
         if depth > 0
             && let Some(name) = term.as_str()
         {

@@ -1,25 +1,26 @@
 //! Retained logical bytes for unfinished, verified page imports. SQLite owns the
 //! physical page allocation. Shared packets are conservatively charged per transfer.
+use crate::store::scalar;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 // Three serialized identifiers per staged packet or backlink.
 pub(super) const ENTRY_BYTES: usize = 208;
-const CHECKPOINT_BYTES: usize = 512;
+pub(super) const CHECKPOINT_BYTES: usize = 512;
 
 pub(super) fn usage(db: &Connection) -> Result<i64> {
-    Ok(db.query_row(
+    Ok(scalar(
+        db,
         "SELECT coalesce(sum(bytes),0) FROM archive_exchange_usage",
         [],
-        |row| row.get(0),
     )?)
 }
 
 pub(super) fn limit(db: &Connection) -> Result<i64> {
-    Ok(db.query_row(
+    Ok(scalar(
+        db,
         "SELECT bytes FROM archive_exchange_staging_limit",
         [],
-        |row| row.get(0),
     )?)
 }
 
@@ -73,13 +74,12 @@ pub(super) fn publish_pages(db: &Connection, head: &str) -> Result<()> {
 }
 
 pub(super) fn cancel(db: &Connection, head: &str) -> Result<bool> {
-    let complete: Option<bool> = db
-        .query_row(
-            "SELECT complete FROM archive_exchange_sessions WHERE head=?",
-            [head],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let complete: Option<bool> = scalar(
+        db,
+        "SELECT complete FROM archive_exchange_sessions WHERE head=?",
+        [head],
+    )
+    .optional()?;
     let Some(complete) = complete else {
         return Ok(false);
     };

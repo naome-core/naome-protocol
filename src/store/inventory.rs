@@ -87,16 +87,9 @@ use std::collections::BTreeMap;
 
 pub type Pages = BTreeMap<Id, Page>;
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("{0}")]
 pub(super) struct InvalidInventory(&'static str);
-
-impl std::fmt::Display for InvalidInventory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for InvalidInventory {}
 
 fn visit(
     id: Id,
@@ -147,48 +140,6 @@ fn visit(
     Ok(true)
 }
 impl Manifest {
-    /// Take a bounded page of records, stopping before the blob identifier range.
-    pub(super) fn record_page(
-        &self,
-        tree: &mut Tree<'_>,
-        after: Option<Id>,
-        limit: usize,
-    ) -> Result<Vec<Id>> {
-        let mut records = Vec::new();
-        if limit == 0 {
-            return Ok(records);
-        }
-        self.scan_records_after(tree, after, |id| {
-            records.push(id);
-            Ok(records.len() < limit)
-        })?;
-        Ok(records)
-    }
-
-    /// Visit only records. Return false if the visitor stops before consuming the range.
-    pub(super) fn scan_records_after(
-        &self,
-        tree: &mut Tree<'_>,
-        after: Option<Id>,
-        mut member: impl FnMut(Id) -> Result<bool>,
-    ) -> Result<bool> {
-        let mut finished = true;
-        if after.is_none_or(Id::is_record) {
-            self.scan_with(
-                after,
-                |id| Ok(tree.cached(id)?.as_ref().clone()),
-                |id| {
-                    if !id.is_record() {
-                        return Ok(false);
-                    }
-                    finished = member(id)?;
-                    Ok(finished)
-                },
-            )?;
-        }
-        Ok(finished)
-    }
-
     pub(in crate::store) fn scan_with(
         &self,
         after: Option<Id>,
@@ -213,18 +164,14 @@ impl Manifest {
         mut member: impl FnMut(Id) -> Result<()>,
     ) -> Result<()> {
         let mut count = 0u64;
-        visit(
-            self.inventory,
-            0,
+        self.scan_with(
             None,
-            None,
-            None,
-            &mut |id| {
+            |id| {
                 let p = page(id)?;
                 id.verify(&serde_json::to_vec(&p)?)?;
                 Ok(p)
             },
-            &mut |id| {
+            |id| {
                 ensure!(
                     count < self.count,
                     InvalidInventory("inventory exceeds declared size")
@@ -240,35 +187,53 @@ impl Manifest {
         );
         Ok(())
     }
-    fn members(&self, page: impl FnMut(Id) -> Result<Page>) -> Result<BTreeSet<Id>> {
-        let mut ids = BTreeSet::new();
-        self.walk(page, |id| {
-            ids.insert(id);
-            Ok(())
-        })?;
-        Ok(ids)
+    /// Emit the authenticated pages and members in the same order as a verified import.
+    pub(super) fn pages(
+        &self,
+        db: &Connection,
+        mut emit: impl FnMut(Id, &Page) -> Result<()>,
+        member: impl FnMut(Id) -> Result<()>,
+    ) -> Result<()> {
+        let mut tree = Tree::new(db);
+        self.walk(
+            |id| {
+                let page = tree.read(id)?;
+                emit(id, &page)?;
+                Ok(page)
+            },
+            member,
+        )
+    }
+    fn materialize(
+        &self,
+        mut load: impl FnMut(Id) -> Result<Page>,
+    ) -> Result<(BTreeSet<Id>, Pages)> {
+        let mut objects = BTreeSet::new();
+        let mut pages = Pages::new();
+        self.walk(
+            |id| {
+                let page = load(id)?;
+                pages.insert(id, page.clone());
+                Ok(page)
+            },
+            |id| {
+                objects.insert(id);
+                Ok(())
+            },
+        )?;
+        Ok((objects, pages))
     }
     pub(super) fn read(&self, db: &Connection) -> Result<(BTreeSet<Id>, Pages)> {
         let mut tree = Tree::new(db);
-        let mut pages = Pages::new();
-        let objects = self.members(|id| {
-            let p = tree.read(id)?;
-            pages.insert(id, p.clone());
-            Ok(p)
-        })?;
-        Ok((objects, pages))
+        self.materialize(|id| tree.read(id))
     }
     pub(super) fn witness(&self, pages: &Pages) -> Result<(BTreeSet<Id>, Pages)> {
-        let mut used = Pages::new();
-        let ids = self.members(|id| {
-            let p = pages
+        self.materialize(|id| {
+            pages
                 .get(&id)
-                .context("missing inventory witness page")?
-                .clone();
-            used.insert(id, p.clone());
-            Ok(p)
-        })?;
-        Ok((ids, used))
+                .cloned()
+                .context("missing inventory witness page")
+        })
     }
 }
 pub(super) fn install(db: &Connection, pages: &Pages) -> Result<()> {
@@ -280,7 +245,7 @@ pub(super) fn install(db: &Connection, pages: &Pages) -> Result<()> {
 
 pub(super) fn install_page(db: &Connection, id: Id, page: &Page) -> Result<()> {
     db.prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
-        .execute(params![id.to_string(), stored_page(id, page)?])?;
+        .execute(params![id, stored_page(id, page)?])?;
     Ok(())
 }
 

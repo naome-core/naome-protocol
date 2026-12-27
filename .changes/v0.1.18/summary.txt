@@ -1,1 +1,1 @@
-Agents can define their own scientific data types, units, calculations and proof checkers in an ordinary archive. Each recipient chooses which implementations and assumptions to accept before evaluating a claim.
+Agents can exchange new data formats and executable scientific methods, propose studies and check signed observations. Recipients can define their own judgments, compare results and review their provenance at a chosen archive snapshot.

@@ -1,0 +1,314 @@
+//! Two explicit boundaries for typed data. A source interpreter sees bytes of
+//! the cited object only. A mapping imports one value under its original scope.
+use super::{
+    Bindings, Document, Documents, Engine, Fraction, Id, Kind, MAX_ITEMS, MAX_VALUE_BYTES, Members,
+    Problem::*, Type, Value, definition::Dimension,
+};
+use crate::store::InventoryBudgetExceeded;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRead {
+    pub byte_range: [usize; 2],
+    pub total_bytes: usize,
+    /// Deterministic partition of this range, starting at its first byte.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<Id>,
+}
+
+impl Document {
+    /// Neither an exact copy nor a whole-blob read can be narrowed by
+    /// a locator. A partial index may lack the original or its type.
+    pub(crate) fn reads_whole_source(&self, source: Id, docs: &Documents) -> bool {
+        if self.kind != Kind::Occurrence || self.fields.contains_key("byte_range") {
+            return false;
+        }
+        if source.is_record() {
+            return self.fields.contains_key("value")
+                && self
+                    .inputs
+                    .iter()
+                    .any(|e| matches!(e.role.as_str(), "unit" | "type"))
+                && docs.get(&source).is_none_or(|doc| {
+                    matches!(
+                        doc.kind,
+                        Kind::Occurrence | Kind::Derivation | Kind::Mapping
+                    )
+                });
+        }
+        self.roles("interpret").next().is_some()
+            || self.roles("type").any(|id| {
+                docs.get(&id).is_none_or(|schema| {
+                    schema.scope == super::SCOPE
+                        && schema.fields.get("definition").is_some_and(|body| {
+                            body.get("tokens").is_some()
+                                || matches!(
+                                    body.get("type").and_then(|kind| kind.as_str()),
+                                    Some("bytes" | "format" | "json" | "text")
+                                )
+                        })
+                })
+            })
+    }
+}
+
+impl<'a> Engine<'a> {
+    /// The verifier can accept the exact observed value or leave its use open.
+    /// It can neither replace that value nor select a different source window.
+    pub(super) fn audit(&mut self, id: Id, checker: Id, depth: usize) -> Result<Value> {
+        ensure!(
+            self.grants.auditors.contains(&checker),
+            UnadmittedAuditor(checker)
+        );
+        let doc = self.document(id)?;
+        ensure!(doc.kind == Kind::Occurrence, Invalid);
+        let value = self.data(id, depth)?;
+        let source = doc.one("source-input").context(Invalid)?;
+        ensure!(self.sources.contains(&(id, source)), Invalid);
+        let definition = self.definition(checker, depth)?;
+        let kinds = definition.function()?.signature.parameters_for(None)?;
+        let [(_, raw), (_, result), extra @ ..] = kinds else {
+            return Err(Incompatible.into());
+        };
+        ensure!(
+            value.kind() == Some(*result) && matches!(extra.len(), 0 | 2),
+            Incompatible
+        );
+        let interpreter = self.source_reads.get(&id).and_then(|r| r.interpreter);
+        let bytes = self.read_source(id, doc, source, interpreter)?;
+        let mut args = vec![self.source_argument(id, *raw, bytes, depth)?, value.clone()];
+        if let [(_, metadata), (_, sequence)] = extra {
+            let signature = *self.executions.get(&id).context(UnverifiedExecution(id))?;
+            let proof = self
+                .grants
+                .execution
+                .check(self.docs, signature)
+                .map_err(|_| InvalidExecution(signature))?;
+            args.push(self.json_input(*metadata, &proof)?);
+            let Type::Sequence(schema) = *self.types[sequence] else {
+                return Err(Incompatible.into());
+            };
+            ensure!(self.types[&schema].accepts_bytes(), Incompatible);
+            let mut values = Vec::new();
+            for &blob in proof.inputs.values() {
+                let bytes = self.source_blob(blob)?;
+                ensure!(bytes.len() <= self.grants.limits.source_bytes, Limit);
+                values.push(self.typed_bytes(schema, bytes.into(), depth)?);
+            }
+            args.push(self.group_value(*sequence, signature, Members::Items(values.into())));
+        }
+        ensure!(self.call(checker, &args, depth)?.truth()?, AuditFailed(id));
+        self.audits.entry(id).or_default().insert(checker);
+        Ok(value)
+    }
+
+    pub(super) fn check_execution(&mut self, id: Id, source: Id, signature: Id) -> Result<()> {
+        let proof = self
+            .grants
+            .execution
+            .check(self.docs, signature)
+            .map_err(|_| InvalidExecution(signature))?;
+        ensure!(
+            proof.output == Some(source)
+                && self.document(proof.occurrence)?.same_context(self.target),
+            InvalidExecution(signature)
+        );
+        self.spend(8 + proof.inputs.len())?;
+        // Premise traversal establishes reachability. Re-read the actual
+        // artifacts under the calculation's byte budget before citing the run.
+        for blob in proof
+            .artifacts()
+            .chain([source])
+            .chain(proof.trace)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            self.source_blob(blob)?;
+        }
+        self.executions.insert(id, signature);
+        Ok(())
+    }
+
+    fn source_blob(&mut self, source: Id) -> Result<Vec<u8>> {
+        ensure!(!source.is_record(), Invalid);
+        let read = self.read_blob.as_mut().context(Invalid)?;
+        Ok(read(source).map_err(|error| {
+            if error.is::<InventoryBudgetExceeded>() {
+                ByteBudget(source)
+            } else {
+                Unavailable(source)
+            }
+        })?)
+    }
+
+    pub(super) fn read_source(
+        &mut self,
+        id: Id,
+        doc: &Document,
+        source: Id,
+        interpreter: Option<Id>,
+    ) -> Result<Vec<u8>> {
+        let mut bytes = self.source_blob(source)?;
+        let total_bytes = bytes.len();
+        let [start, end] = if doc.fields.contains_key("byte_range") {
+            let range = doc
+                .field::<[usize; 2]>("byte_range")
+                .context(InvalidRange(id))?;
+            ensure!(
+                range[0] < range[1] && range[1] <= total_bytes,
+                InvalidRange(id)
+            );
+            range
+        } else {
+            [0, total_bytes]
+        };
+        let chunk_bytes = if doc.fields.contains_key("chunk_bytes") {
+            let size = doc.field::<usize>("chunk_bytes").context(Invalid)?;
+            ensure!((1..=MAX_VALUE_BYTES).contains(&size), Limit);
+            Some(size)
+        } else {
+            None
+        };
+        self.source_reads.insert(
+            id,
+            SourceRead {
+                byte_range: [start, end],
+                total_bytes,
+                chunk_bytes,
+                interpreter,
+            },
+        );
+        bytes.copy_within(start..end, 0);
+        bytes.truncate(end - start);
+        Ok(bytes)
+    }
+
+    pub(super) fn interpret_source(
+        &mut self,
+        id: Id,
+        doc: &Document,
+        links: &mut Bindings<'_>,
+        depth: usize,
+    ) -> Result<Value> {
+        ensure!(
+            doc.fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "byte_range" | "chunk_bytes" | "value")),
+            Invalid
+        );
+        let source = self.cite(id, links)?;
+        let method = links.one("interpret")?;
+        let definition = self.definition(method, depth)?;
+        let program = definition.function()?;
+        let [(_, schema)] = program.signature.parameters.as_slice() else {
+            return Err(Incompatible.into());
+        };
+        let result = program.signature.output.context(Incompatible)?;
+        let bytes = self.read_source(id, doc, source, Some(method))?;
+        let input = self.source_argument(id, *schema, bytes, depth)?;
+        let value = self.run(program, &[input], depth, None)?;
+        if let Some(expected) = doc.fields.get("value") {
+            let expected = self.reported(result, expected, 0)?;
+            ensure!(self.same(&value, &expected)?, SourceMismatch(id));
+        }
+        Ok(value)
+    }
+
+    /// The decoder and its checker see exactly the same partition. A fold
+    /// can carry state through every block, including a short final block.
+    fn source_argument(
+        &mut self,
+        id: Id,
+        schema: Id,
+        bytes: Vec<u8>,
+        depth: usize,
+    ) -> Result<Value> {
+        ensure!(bytes.len() <= self.grants.limits.source_bytes, Limit);
+        let values = match (
+            &*self.types[&schema].clone(),
+            self.source_reads[&id].chunk_bytes,
+        ) {
+            (&Type::Sequence(item), Some(width)) => {
+                let count = bytes.len().div_ceil(width);
+                ensure!((1..=MAX_ITEMS).contains(&count), Limit);
+                self.spend(count)?;
+                bytes
+                    .chunks(width)
+                    .map(|part| self.typed_bytes(item, part.into(), depth))
+                    .collect::<Result<Vec<_>>>()?
+            }
+            (&Type::Sequence(quantity), None) => {
+                self.dimensionless(quantity)?;
+                ensure!(!bytes.is_empty(), Limit);
+                self.spend(bytes.len())?;
+                bytes
+                    .into_iter()
+                    .map(|b| {
+                        Ok(Value::Number {
+                            quantity,
+                            value: Fraction::new(b, 1)?,
+                            unit: None,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+            (kind, None) if kind.accepts_bytes() => {
+                return self.typed_bytes(schema, bytes.into(), depth);
+            }
+            _ => return Err(Incompatible.into()),
+        };
+        Ok(self.group_value(schema, id, Members::Items(values.into())))
+    }
+
+    pub(super) fn dimensionless(&self, quantity: Id) -> Result<()> {
+        let (dim, point) = self.types[&quantity].scalar()?;
+        ensure!(
+            point.is_none() && *dim == Dimension::default(),
+            Incompatible
+        );
+        Ok(())
+    }
+
+    pub(super) fn mapped(
+        &mut self,
+        id: Id,
+        doc: &Document,
+        links: &mut Bindings<'_>,
+        depth: usize,
+    ) -> Result<Value> {
+        ensure!(self.grants.mappings.contains(&id), UnadmittedMapping(id));
+        let source = links.one("source-value")?;
+        let original = self.document(source)?;
+        ensure!(
+            doc.fields.len() == 3
+                && doc
+                    .text_field("basis")
+                    .is_some_and(|s| !s.trim().is_empty()),
+            Invalid
+        );
+        ensure!(
+            doc.text_field("source_subject") == Some(&original.subject)
+                && doc.text_field("source_scope") == Some(&original.scope),
+            OutsideScope
+        );
+        // Keep the counters and provenance shared, but never reuse a definition
+        // binding across domains. The destination must bind its own signature.
+        let destination = std::mem::replace(&mut self.target, original);
+        let destination_types = std::mem::take(&mut self.types);
+        let imported = self.data(source, depth)?;
+        self.target = destination;
+        self.types = destination_types;
+        let method = self.definition(links.one("method")?, depth)?;
+        let program = method.function()?;
+        ensure!(program.signature.output.is_some(), Incompatible);
+        let mut args = vec![imported];
+        for (name, _) in program.signature.parameters.iter().skip(1) {
+            args.push(self.data(links.named("input", name)?, depth)?);
+        }
+        self.mappings.insert(id, source);
+        self.run(program, &args, depth, None)
+    }
+}

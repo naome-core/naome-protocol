@@ -1,0 +1,5 @@
+kind: upgrade
+body: A rule can report a forecast score separately from its conclusion. A recipient checks the computation, sources and score at each delegation. Verified hull disclosures preserve the registered criteria without disclosing individual readings.
+custom:
+  area: Assessment
+  action: Set score_only to true on a forecast claim and read the branch scores. Keep score separate from operands and prerequisites. Predicate names no longer select forecast mode. For certified hulls specify compare with the disclosed threshold or band.

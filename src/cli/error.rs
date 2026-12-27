@@ -1,6 +1,6 @@
 //! Machine-readable failures shared by command stderr and JSON-line sessions.
 use super::{projection, session};
-use crate::{evaluation, investigation, learning, store, wire::Id};
+use crate::{evaluation, store, wire::Id};
 use serde_json::{Value, json};
 
 /// Describe a command failure, retaining context independently of its typed fields.
@@ -25,17 +25,14 @@ fn fields(error: &anyhow::Error) -> Value {
             "terminal": true,
         });
     }
-    if let Some(rejection) = error.downcast_ref::<crate::executor::ReservationRejection>() {
+    if let Some(failure) = error.downcast_ref::<crate::execution::Failure>() {
+        return json!(failure);
+    }
+    if let Some(field) = error.downcast_ref::<crate::comparison::EmptyComparisonField>() {
+        return json!({"code": "invalid_comparison_plan", "field": field.0});
+    }
+    if let Some(rejection) = error.downcast_ref::<crate::comparison::TrialRejection>() {
         return json!(rejection);
-    }
-    if let Some(condition) = error.downcast_ref::<investigation::SelectionInputsUnavailable>() {
-        return json!({"code": "selection_inputs_unavailable", "inputs": condition.inputs});
-    }
-    if let Some(field) = error.downcast_ref::<investigation::SelectionRequestMismatch>() {
-        return json!({"code": "selection_request_mismatch", "field": field});
-    }
-    if let Some(field) = error.downcast_ref::<crate::adoption::EmptyAdoptionField>() {
-        return json!({"code": "invalid_adoption_plan", "field": field.0});
     }
     if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateQueryReference>() {
         return json!({"code": "duplicate_query_reference", "field": duplicate.field, "id": duplicate.id});
@@ -48,11 +45,6 @@ fn fields(error: &anyhow::Error) -> Value {
             "code": "assessment_limit_exceeded", "field": limit.field,
             "requested": limit.requested, "maximum": limit.maximum,
         });
-    }
-    if let Some(limit) = error.downcast_ref::<crate::search::SearchLimitExceeded>() {
-        let mut report = json!(limit);
-        report["code"] = json!("search_limit_exceeded");
-        return report;
     }
     if let Some(mismatch) = error.downcast_ref::<store::ExchangeCursorMismatch>() {
         let mut report = json!(mismatch);
@@ -70,8 +62,6 @@ fn fields(error: &anyhow::Error) -> Value {
         json!("byte_budget_exhausted")
     } else if let Some(condition) = error.downcast_ref::<projection::ProjectionError>() {
         json!(condition)
-    } else if error.is::<learning::InvalidLabelSelector>() {
-        json!(learning::RejectionCode::InvalidLabelSelector)
     } else if error.is::<clap::Error>() {
         json!("invalid_arguments")
     } else if error
@@ -85,17 +75,12 @@ fn fields(error: &anyhow::Error) -> Value {
     json!({"code": code})
 }
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("recovering {descriptor} at {head}")]
 pub(super) struct RecoveryRequest {
     pub(super) head: Id,
     pub(super) descriptor: Id,
     pub(super) budget_bytes: u64,
-}
-
-impl std::fmt::Display for RecoveryRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "recovering {} at {}", self.descriptor, self.head)
-    }
 }
 
 impl RecoveryRequest {

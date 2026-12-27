@@ -31,7 +31,7 @@ impl<'a> Witnesses<'a> {
                     "INSERT OR IGNORE INTO archive_exchange_staged_pages(head,id,data)
                  SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM custody_pages WHERE id=?2)",
                 )?
-                .execute(params![head, id.to_string(), data])?;
+                .execute(params![head, id, data])?;
             rows * (data.len() + head.len() + id.to_string().len())
         } else {
             install_page(self.db, id, page)?;
@@ -39,7 +39,7 @@ impl<'a> Witnesses<'a> {
         };
         self.db
             .prepare_cached("INSERT OR IGNORE INTO temp.incoming_pages VALUES(?)")?
-            .execute([id.to_string()])?;
+            .execute([id])?;
         Ok(retained)
     }
 
@@ -47,7 +47,7 @@ impl<'a> Witnesses<'a> {
         if Manifest::from_packet(id, bytes).is_some() {
             self.db
                 .prepare_cached("INSERT OR IGNORE INTO temp.incoming_horizons VALUES(?,?)")?
-                .execute(params![id.to_string(), bytes])?;
+                .execute(params![id, bytes])?;
         }
         Ok(())
     }
@@ -55,7 +55,7 @@ impl<'a> Witnesses<'a> {
     pub fn used(&self, id: Id) -> Result<()> {
         self.db
             .prepare_cached("DELETE FROM temp.incoming_pages WHERE id=?")?
-            .execute([id.to_string()])?;
+            .execute([id])?;
         Ok(())
     }
 
@@ -88,7 +88,7 @@ impl<'a> Witnesses<'a> {
                 .prepare_cached(
                     "SELECT id, header FROM temp.incoming_horizons WHERE id > ? ORDER BY id LIMIT 1",
                 )?
-                .query_row([&after], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_row([&after], |row| row.try_into())
                 .optional()?;
             let Some((id, bytes)) = next else {
                 anyhow::bail!("unreferenced inventory witness");

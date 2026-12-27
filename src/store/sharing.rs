@@ -1,9 +1,9 @@
 //! Complete inventories explicitly released to a configured replication group.
 use super::{
-    Archive, Snapshot, insert,
+    AccessUse, Archive, InventoryReader, Snapshot, insert,
     inventory::{InvalidInventory, Page, Pages, bound_parents},
-    snapshot::save_imported_head,
 };
+use crate::store::scalar;
 use crate::{
     profile::{Document, Kind, PROFILE, verify_attestation},
     wire::{Id, Record},
@@ -23,16 +23,9 @@ pub(super) fn review_withheld_access() -> Id {
     Id::blob(b"naome-review-withheld")
 }
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("{0}")]
 struct ReleaseUnavailable(&'static str);
-
-impl std::fmt::Display for ReleaseUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for ReleaseUnavailable {}
 
 fn charge_page(total: usize, page: &Page) -> Result<usize> {
     let total = total + serde_json::to_vec(page)?.len();
@@ -53,8 +46,8 @@ fn charge_member(total: usize, size: usize) -> Result<usize> {
     Ok(total)
 }
 
-fn check_manifest_bounds(snapshot: &Snapshot) -> Result<()> {
-    let count = snapshot.manifest.count;
+fn check_manifest_bounds(snapshot: &super::Manifest) -> Result<()> {
+    let count = snapshot.count;
     ensure!(
         snapshot.source.len() <= 256
             && snapshot.parents.len() <= MAX_MANIFEST_PARENTS
@@ -68,6 +61,7 @@ fn check_manifest(head: Id, snapshot: &Snapshot) -> Result<()> {
     check_manifest_bounds(snapshot)?;
     snapshot
         .verify_head(head)
+        .map(|_| ())
         .context("invalid or oversized release manifest")
 }
 
@@ -156,7 +150,7 @@ impl Replica {
             witnesses.link(id, &bytes)?;
         }
         witnesses.finish()?;
-        save_imported_head(&tx, self.head, &self.snapshot)?;
+        archive.register_snapshot(self.snapshot.manifest(), true)?;
         archive.register_release(self.head, &self.snapshot)?;
         tx.commit()?;
         Ok(self.head)
@@ -165,26 +159,18 @@ impl Replica {
 
 impl Archive {
     pub(super) fn suspend_release_on_exchange_access(&self, head: Id) -> Result<()> {
-        let key = head.to_string();
-        let available: bool = self
-            .db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM releases r WHERE r.head=?1 AND NOT EXISTS
-                 (SELECT 1 FROM suspended_releases WHERE head=?1))",
-            )?
-            .query_row([&key], |row| row.get(0))?;
-        if available {
+        if self.is_released(head)? {
             let mut acl = self
                 .db
                 .prepare_cached("SELECT access FROM objects WHERE id=?")?;
             for &id in &self.head(head)?.objects {
-                let access: String = acl.query_row([id.to_string()], |row| row.get(0))?;
+                let access: Id = acl.query_row([id], |row| row.get(0))?;
                 if self
-                    .require_exchange_access(head, id, access.parse()?, false)
+                    .require_exchange_access(head, id, access, false)
                     .is_err()
                 {
                     self.db
-                        .execute("INSERT OR IGNORE INTO suspended_releases VALUES(?)", [&key])?;
+                        .execute("INSERT OR IGNORE INTO suspended_releases VALUES(?)", [head])?;
                     break;
                 }
             }
@@ -203,7 +189,7 @@ impl Archive {
             .prepare_cached(
                 "SELECT (SELECT count(*) FROM releases), (SELECT count(*) FROM suspended_releases)",
             )?
-            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            .query_row([], |row| row.try_into())?;
         Ok(CatalogState {
             revision: observed as u64 + suspended as u64,
             available: usize::try_from(observed - suspended)?,
@@ -219,14 +205,13 @@ impl Archive {
                  (SELECT 1 FROM suspended_releases s WHERE s.head=r.head)
                  ORDER BY head LIMIT ?",
             )?
-            .query_map(
+            .query_and_then(
                 rusqlite::params![
                     after.map(|id| id.to_string()).unwrap_or_default(),
                     CATALOG_PAGE_SIZE as i64 + 1
                 ],
-                |row| row.get::<_, String>(0),
+                |row| Ok(row.get(0)?),
             )?
-            .map(|row| row?.parse())
             .collect::<Result<Vec<_>>>()?;
         tx.commit()?;
         let more = heads.len() > CATALOG_PAGE_SIZE;
@@ -241,11 +226,11 @@ impl Archive {
 
     /// A transient cursor for gossip. Reconciliation always uses content identifiers.
     pub fn latest_announcement_cursor(&self) -> Result<i64> {
-        Ok(self
-            .db
-            .query_row("SELECT coalesce(max(rowid), 0) FROM releases", [], |row| {
-                row.get(0)
-            })?)
+        Ok(scalar(
+            &self.db,
+            "SELECT coalesce(max(rowid), 0) FROM releases",
+            [],
+        )?)
     }
 
     pub fn announcements_after(&self, cursor: i64) -> Result<Vec<(i64, Id)>> {
@@ -255,21 +240,17 @@ impl Archive {
                  (SELECT 1 FROM suspended_releases s WHERE s.head=r.head)
                  ORDER BY rowid LIMIT ?",
             )?
-            .query_map(rusqlite::params![cursor, CATALOG_PAGE_SIZE as i64], |row| {
-                Ok((row.get(0)?, row.get::<_, String>(1)?))
+            .query_and_then(rusqlite::params![cursor, CATALOG_PAGE_SIZE as i64], |row| {
+                Ok(row.try_into()?)
             })?
-            .map(|row| {
-                let (cursor, head) = row?;
-                Ok((cursor, head.parse()?))
-            })
             .collect()
     }
 
     pub fn has_observed_release(&self, head: Id) -> Result<bool> {
-        Ok(self.db.query_row(
+        Ok(scalar(
+            &self.db,
             "SELECT EXISTS(SELECT 1 FROM releases WHERE head=?)",
-            [head.to_string()],
-            |row| row.get(0),
+            [head],
         )?)
     }
 
@@ -278,15 +259,17 @@ impl Archive {
         self.id_set("SELECT head FROM releases")
     }
 
+    fn is_released(&self, head: Id) -> Result<bool> {
+        Ok(scalar(
+            &self.db,
+            "SELECT EXISTS(SELECT 1 FROM releases WHERE head=?1 AND NOT EXISTS
+             (SELECT 1 FROM suspended_releases WHERE head=?1))",
+            [head],
+        )?)
+    }
+
     fn ensure_released(&self, head: Id) -> Result<()> {
-        let released: bool = self
-            .db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM releases WHERE head=?1 AND NOT EXISTS
-                           (SELECT 1 FROM suspended_releases s WHERE s.head=?1))",
-            )?
-            .query_row([head.to_string()], |r| r.get(0))?;
-        ensure!(released, "inventory has not been released");
+        ensure!(self.is_released(head)?, "inventory has not been released");
         Ok(())
     }
     /// A bounded network release includes membership witnesses needed for linked scientific cuts.
@@ -303,21 +286,21 @@ impl Archive {
         check_manifest(head, snapshot)?;
         let mut total = 0;
         let mut proof = Pages::new();
-        let mut tree = super::custody::tree::Tree::new(&self.db);
         let mut include = |m: &super::Manifest, total: &mut usize| {
-            m.walk(
-                |id| {
-                    let page = tree.read(id)?;
+            m.pages(
+                &self.db,
+                |id, page| {
                     if let std::collections::btree_map::Entry::Vacant(entry) = proof.entry(id) {
-                        *total = charge_page(*total, &page)?;
+                        *total = charge_page(*total, page)?;
                         entry.insert(page.clone());
                     }
-                    Ok(page)
+                    Ok(())
                 },
                 |_| Ok(()),
             )
         };
         include(snapshot.manifest(), &mut total)?;
+        let reader = InventoryReader::materialized(self, snapshot);
         for &id in &snapshot.objects {
             if self.point_only(id)? {
                 return Err(ReleaseUnavailable("member requires independent admission").into());
@@ -325,12 +308,7 @@ impl Archive {
             let size = self.size(id)?;
             total = charge_member(total, size)?;
             if !id.is_record() && size <= super::Manifest::MAX_PACKET_BYTES {
-                let (bytes, _) = self.resolve_with(
-                    snapshot,
-                    id,
-                    false,
-                    crate::store::AccessUse::Purpose("read"),
-                )?;
+                let (bytes, _) = reader.resolve_visited(id, false, AccessUse::Purpose("read"))?;
                 if let Some(m) = super::Manifest::from_packet(id, &bytes) {
                     include(&m, &mut total).map_err(|err| {
                         if err.is::<InvalidInventory>() {
@@ -350,12 +328,12 @@ impl Archive {
     pub fn released_member(&self, head: Id, id: Id) -> Result<Member> {
         let tx = self.db.unchecked_transaction()?;
         self.ensure_released(head)?;
-        let m = self.active_manifest(head)?;
+        let reader = self.inventory_reader(head)?;
         ensure!(
             self.size(id)? <= MAX_MEMBER_BYTES,
             "object exceeds network limit"
         );
-        let (bytes, access) = self.resolve_member(&m, id, "read", false)?;
+        let (bytes, access) = reader.resolve_with(id, false, AccessUse::Purpose("read"))?;
         if id.is_record() {
             ensure!(
                 Record::decode(&bytes)?.access == access,
@@ -372,9 +350,9 @@ impl Archive {
 
     pub fn release(&self, head: Id) -> Result<()> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let mut snapshot = self.snapshot_header(head)?;
-        check_manifest_bounds(&snapshot)?;
-        snapshot.load_pages(&self.db)?;
+        let manifest = self.active_manifest(head)?;
+        check_manifest_bounds(&manifest)?;
+        let snapshot = manifest.load(&self.db)?;
         self.save(&snapshot)?;
         self.register_release(head, &snapshot)?;
         tx.commit()?;
@@ -387,7 +365,7 @@ impl Archive {
             .prepare_cached("INSERT OR IGNORE INTO archive_release_members VALUES(?,?)")?;
         let head = head.to_string();
         for id in &s.objects {
-            insert.execute(params![id.to_string(), head])?;
+            insert.execute(params![id, head])?;
         }
         Ok(())
     }
@@ -395,9 +373,9 @@ impl Archive {
     // Both local publication and replica admission must be able to serve the complete cut.
     fn register_release(&self, head: Id, s: &Snapshot) -> Result<()> {
         self.release_pages(head, s)?;
+        let reader = InventoryReader::materialized(self, s);
         for &id in &s.objects {
-            let (bytes, _) =
-                self.resolve_with(s, id, false, crate::store::AccessUse::Purpose("read"))?;
+            let (bytes, _) = reader.resolve_visited(id, false, AccessUse::Purpose("read"))?;
             if id.is_record() {
                 let record = Record::decode(&bytes)?;
                 if record.profile == Id::blob(PROFILE) && record.kind == Kind::Attestation as u64 {
@@ -415,18 +393,17 @@ impl Archive {
                 }
             }
         }
-        let suspended: bool = self
-            .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM suspended_releases WHERE head=?)")?
-            .query_row([head.to_string()], |row| row.get(0))?;
+        let suspended: bool = scalar(
+            &self.db,
+            "SELECT EXISTS(SELECT 1 FROM suspended_releases WHERE head=?)",
+            [head],
+        )?;
         ensure!(
             !suspended,
             "release is suspended; seal a new snapshot to publish"
         );
-        self.db.execute(
-            "INSERT OR IGNORE INTO releases(head) VALUES(?)",
-            [head.to_string()],
-        )?;
+        self.db
+            .execute("INSERT OR IGNORE INTO releases(head) VALUES(?)", [head])?;
         self.index_release_members(head, s)?;
         Ok(())
     }
@@ -435,8 +412,7 @@ impl Archive {
 #[derive(Debug, serde::Serialize)]
 pub struct ReplicaReview {
     pub review_horizon: Id,
-    pub review_receipt: Id,
-    pub extraction: crate::learning::Extraction,
+    pub review: crate::review::Review,
 }
 
 impl Archive {
@@ -452,12 +428,9 @@ impl Archive {
                 if !objects.insert(id) && !withheld.contains(&id) {
                     continue;
                 }
-                let local_acl: Option<String> = access
-                    .query_row([id.to_string()], |row| row.get(0))
-                    .optional()?;
+                let local_acl: Option<Id> = access.query_row([id], |row| row.get(0)).optional()?;
                 let admitted = match local_acl {
                     Some(acl) => {
-                        let acl = acl.parse()?;
                         snapshot.objects.contains(&acl)
                             && !self.point_only(id)?
                             && self.require_exchange_access(head, id, acl, false).is_ok()
@@ -476,49 +449,24 @@ impl Archive {
             .id()
     }
 
-    /// Re-evaluate a local standing training request across its original
-    /// inventory and the complete releases visible to this custodian.
-    pub fn review_releases(
-        &self,
-        request: &crate::learning::TrainingRequest,
-    ) -> Result<ReplicaReview> {
-        use crate::learning::LabelStanding;
+    /// Review receipts against the union of the named horizon and all observed releases.
+    pub fn review_releases(&self, request: &crate::review::ReviewRequest) -> Result<ReplicaReview> {
         ensure!(
-            request.standing == LabelStanding::Current,
+            request.standing == crate::review::ReviewStanding::Current,
             "replica review requires current standing"
         );
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut parents = self.observed_releases()?;
-        parents.insert(request.label_head);
+        parents.insert(request.horizon);
         let parents = bound_parents(parents, |group| self.seal_review_union(group))?;
         let horizon = self.seal_review_union(parents)?;
-        let mut review = request.clone();
-        review.label_head = horizon;
-        let extraction = self.training_manifest(&review)?;
-        let mut links = vec![
-            crate::profile::link("extraction", extraction.manifest),
-            crate::profile::link("label-horizon", horizon),
-        ];
-        for (index, row) in extraction.rows.iter().enumerate() {
-            if row.rejection.is_some() {
-                let mut edge = crate::profile::link("withheld-label", row.label);
-                edge.qualifier = index.to_string();
-                links.push(edge);
-            }
-        }
-        let audit = Document::new(
-            Kind::Manifest,
-            "local training review",
-            "replica-review",
-            serde_json::json!({"request":request, "rows":extraction.rows}),
-            links,
-        )?;
-        let review_receipt = self.document(&audit, Id::blob(crate::profile::PUBLIC))?;
+        let mut check = request.clone();
+        check.horizon = horizon;
+        let review = self.review_evidence(&check)?;
         tx.commit()?;
         Ok(ReplicaReview {
             review_horizon: horizon,
-            review_receipt,
-            extraction,
+            review,
         })
     }
 }

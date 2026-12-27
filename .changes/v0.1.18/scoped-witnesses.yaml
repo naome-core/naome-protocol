@@ -1,0 +1,4 @@
+kind: change
+body: A withdrawal on an argument or its origin attestation now considers all readings. A mode or event excludes the withdrawal only when all readings agree on that coordinate.
+custom:
+  area: Evidence

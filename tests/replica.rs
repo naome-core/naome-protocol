@@ -314,7 +314,7 @@ fn record_access_comes_from_the_envelope() -> Result<()> {
 }
 
 #[test]
-fn replicated_releases_do_not_replace_the_local_search_head() -> Result<()> {
+fn replicated_releases_do_not_replace_the_local_full_snapshot() -> Result<()> {
     let source = Archive::memory()?;
     let target = Archive::memory()?;
     let work = target.snapshot("local work", Default::default())?.id()?;
@@ -322,8 +322,8 @@ fn replicated_releases_do_not_replace_the_local_search_head() -> Result<()> {
     let peer_id = replica(&source, &peer)?.commit(&target)?;
 
     assert!(target.releases()?.contains(&peer_id));
-    assert_eq!(target.search_head(None)?.id()?, work);
-    assert_eq!(target.search_head(Some(peer_id))?.id()?, peer_id);
+    assert_eq!(target.status()?.full_snapshot.unwrap().id, work);
+    assert_eq!(target.head(peer_id)?.id()?, peer_id);
     Ok(())
 }
 

@@ -1,0 +1,5 @@
+kind: upgrade
+body: Reports carry signed observations and source bindings for each condition. Recipients check the declared types, run the chosen rule and verify the allocation of values at each delegation. Withdrawals of individual observations or their signatures use the event and mode of that observation.
+custom:
+  area: Assessment
+  action: Replace typed-outcome and training-target profiles with a report-rule on the claim and the same science-rule on a defined-rule argument. Admit the definitions and the outcome signer. Read Receipt::outcomes for the selected condition.

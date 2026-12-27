@@ -1,0 +1,4 @@
+kind: change
+body: Define new data formats from raw bytes and an admitted validator. The same validator checks observations, program inputs and computed values of that type.
+custom:
+  area: Scientific definitions

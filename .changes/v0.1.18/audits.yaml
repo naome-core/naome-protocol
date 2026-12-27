@@ -1,0 +1,4 @@
+kind: change
+body: Use an audit-source derivation to check an observation against the cited bytes and, for signed procedures, the original inputs and execution evidence. Even an empty input list must match the declared item type and fold signature. A recipient can require these checks with science admit --require-audit.
+custom:
+  area: Evidence

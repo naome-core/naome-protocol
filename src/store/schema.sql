@@ -1,15 +1,9 @@
 CREATE TABLE objects(id TEXT PRIMARY KEY, data BLOB, access TEXT NOT NULL);
 CREATE TABLE heads(id TEXT PRIMARY KEY, manifest BLOB NOT NULL);
 CREATE TABLE rep_imported_heads(head TEXT PRIMARY KEY REFERENCES heads(id));
-CREATE TABLE rep_search_selection(singleton INTEGER PRIMARY KEY CHECK(singleton=1), head TEXT NOT NULL);
 CREATE TABLE releases(head TEXT PRIMARY KEY REFERENCES heads(id));
 CREATE TABLE suspended_releases(head TEXT PRIMARY KEY REFERENCES releases(head));
 CREATE VIEW available_releases AS SELECT head FROM releases EXCEPT SELECT head FROM suspended_releases;
-CREATE TABLE reservation_ledger(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL CHECK(length(id)=64 AND id NOT GLOB '*[^0-9a-f]*'));
-INSERT INTO reservation_ledger VALUES(1,lower(hex(randomblob(32))));
-CREATE TABLE limits(resource TEXT PRIMARY KEY, capacity INTEGER NOT NULL CHECK(capacity>=0));
-CREATE TABLE revocations(authority TEXT PRIMARY KEY);
-CREATE TABLE attempts(id TEXT PRIMARY KEY, request BLOB NOT NULL, state TEXT NOT NULL, witness TEXT, closure TEXT);
 
 CREATE TABLE custody_pages(id TEXT PRIMARY KEY NOT NULL, data BLOB NOT NULL);
 CREATE TABLE custody_heads(id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;
@@ -77,16 +71,3 @@ CREATE TABLE archive_exchange_backlinks(
 CREATE TABLE archive_exchange_backlink_state(
     head TEXT PRIMARY KEY,seen INTEGER NOT NULL,covered INTEGER NOT NULL
 ) WITHOUT ROWID;
-
-CREATE TABLE rep_attempt_spend(
-    authority TEXT NOT NULL,
-    resource TEXT NOT NULL,
-    spent INTEGER NOT NULL CHECK(typeof(spent)='integer' AND spent>=0),
-    PRIMARY KEY(authority,resource)
-) WITHOUT ROWID;
-CREATE TRIGGER rep_attempt_spend_insert AFTER INSERT ON attempts BEGIN
-    INSERT INTO rep_attempt_spend
-        SELECT json_extract(CAST(NEW.request AS TEXT),'$.authority'),cost.key,cost.value
-        FROM json_each(CAST(NEW.request AS TEXT),'$.costs') AS cost WHERE true
-        ON CONFLICT(authority,resource) DO UPDATE SET spent=spent+excluded.spent;
-END;

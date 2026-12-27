@@ -10,33 +10,21 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use ed25519_dalek::SigningKey;
+use serde::Deserialize;
 use std::collections::BTreeSet;
 
 pub(crate) const SCOPE: &str = "notice-coverage";
 pub(super) const FRESHNESS_SCOPE: &str = "notice-horizon";
 
-pub(super) enum SearchRole {
-    Notice,
-    Attestation,
-    IdentityCheck,
-    Freshness,
-    Evidence,
-}
-
-pub(super) fn search_role(document: &Document) -> SearchRole {
+// Keep this match exhaustive. A newly admitted kind must explicitly declare
+// whether it can contribute to the notice horizon before exclusion is allowed.
+pub(super) fn notice_kind(document: &Document) -> Option<Kind> {
     match document.kind {
-        Kind::Notice => SearchRole::Notice,
-        Kind::Attestation => SearchRole::Attestation,
-        Kind::Assessment
-            if document
-                .fields
-                .get("test")
-                .and_then(serde_json::Value::as_str)
-                == Some(CALIBRATION_EVENT_IDENTITY) =>
-        {
-            SearchRole::IdentityCheck
+        Kind::Notice | Kind::Attestation => Some(document.kind),
+        Kind::Assessment if document.text_field("test") == Some(CALIBRATION_EVENT_IDENTITY) => {
+            Some(Kind::Assessment)
         }
-        Kind::Occurrence if document.scope == FRESHNESS_SCOPE => SearchRole::Freshness,
+        Kind::Occurrence if document.scope == FRESHNESS_SCOPE => Some(Kind::Occurrence),
         Kind::Profile
         | Kind::Question
         | Kind::Plan
@@ -47,17 +35,13 @@ pub(super) fn search_role(document: &Document) -> SearchRole {
         | Kind::Assessment
         | Kind::Decision
         | Kind::Mapping
-        | Kind::Label
         | Kind::Manifest
         | Kind::Model
         | Kind::Calibration
         | Kind::Guarantee
         | Kind::Projection
         | Kind::Policy
-        | Kind::Authority
-        | Kind::Closure
-        | Kind::Selection
-        | Kind::Descriptor => SearchRole::Evidence,
+        | Kind::Descriptor => None,
     }
 }
 
@@ -65,20 +49,24 @@ pub(crate) const ROLE: &str = "notice-search-exclusion";
 
 fn verify_record(document: &Document) -> Result<()> {
     ensure!(
-        matches!(search_role(document), SearchRole::Evidence),
+        notice_kind(document).is_none(),
         "record can contribute directly to the notice search"
     );
     Ok(())
 }
 
-fn trusted_keys(policy: &Document) -> Result<BTreeSet<PublicKey>> {
-    policy
+pub(super) fn trusted_keys(policy: &Document) -> Result<Option<BTreeSet<PublicKey>>> {
+    // Linked calibration identity discovery can depend on otherwise ordinary records.
+    if policy.fields.contains_key("foreign_calibration_keys") {
+        return Ok(None);
+    }
+    let keys = policy
         .fields
         .get("keys")
         .and_then(|keys| keys.get(ROLE))
-        .map(|keys| serde_json::from_value(keys.clone()).map_err(Into::into))
-        .transpose()
-        .map(Option::unwrap_or_default)
+        .map(BTreeSet::<PublicKey>::deserialize)
+        .transpose()?;
+    Ok(keys.filter(|keys| !keys.is_empty()))
 }
 
 fn verify_signature(
@@ -109,25 +97,6 @@ pub(crate) fn is_classification(record: &crate::wire::Record) -> bool {
         && doc.fields.len() == 4
         && doc.inputs[0].qualifier.is_empty()
         && verify_signature(&doc, target, &[signer].into()).is_ok()
-}
-
-pub(super) struct CoverageAuthority {
-    keys: BTreeSet<PublicKey>,
-}
-
-impl CoverageAuthority {
-    pub(super) fn from_policy(policy: &Document) -> Result<Option<Self>> {
-        // Linked calibration identity discovery can depend on otherwise ordinary records.
-        if policy.fields.contains_key("foreign_calibration_keys") {
-            return Ok(None);
-        }
-        let keys = trusted_keys(policy)?;
-        Ok((!keys.is_empty()).then_some(Self { keys }))
-    }
-
-    pub(super) fn admits(&self, attestation: &Document, target: Id) -> bool {
-        verify_signature(attestation, target, &self.keys).is_ok()
-    }
 }
 
 impl Archive {

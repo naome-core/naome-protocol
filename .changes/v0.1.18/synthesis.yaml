@@ -1,0 +1,4 @@
+kind: change
+body: Use science admit --synthesis to choose how to interpret the checked arguments, their sources, shared derivations and assumptions. The receipt and question view report the interpretation separately from the claim's standing. Required notices cover the selected interpretation and its sources, even when no individual argument uses them.
+custom:
+  area: Evidence

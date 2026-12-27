@@ -1,0 +1,4 @@
+kind: change
+body: Bind observations to signed external outputs with execution-proof. Use science admit --require-execution to require that binding and --require-source-bytes to check the interpretation of the output.
+custom:
+  area: Evidence

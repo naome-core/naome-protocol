@@ -1,8 +1,4 @@
-use super::{
-    Assessment, NoticeSearch, Query,
-    coverage_session::CoverageCache,
-    notice_coverage::{CoverageAuthority, SearchRole, search_role},
-};
+use super::{Assessment, NoticeSearch, Query, coverage_session::CoverageCache, notice_coverage};
 use crate::{
     profile::{Document, Kind, PublicKey, RESEARCH_POLICY, verify_attestation},
     store::{Archive, InventoryReader, RecordCursor, Snapshot},
@@ -30,12 +26,7 @@ pub(crate) struct ReadInventory {
     complete_scan: Option<(usize, usize)>,
 }
 
-/// A suffix of the record order in the report's immutable snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct UnscannedRecords {
-    pub after: Option<RecordCursor>,
-    pub next: Id,
-}
+pub use crate::store::UnscannedRecords;
 
 impl ReadInventory {
     pub(crate) fn for_replay() -> Self {
@@ -68,37 +59,15 @@ impl ReadInventory {
         horizon: &InventoryReader<'_>,
         budget: usize,
     ) -> Result<(Self, BTreeSet<Id>, Option<UnscannedRecords>)> {
-        let head = horizon.id()?;
         let mut inventory = Self::default();
         let mut frontier = BTreeSet::new();
-        let mut remaining = budget;
-        let mut after = None;
-        loop {
-            let limit = remaining.saturating_add(1).min(128);
-            let page = horizon.records_after(after, limit)?;
-            let finished = page.len() < limit;
-            for id in page {
-                if remaining > 0 {
-                    remaining -= 1;
-                    if !inventory.read(horizon, id, true) {
-                        frontier.insert(id);
-                    }
-                } else {
-                    return Ok((
-                        inventory,
-                        frontier,
-                        Some(UnscannedRecords {
-                            after: after.map(|record| RecordCursor { head, record }),
-                            next: id,
-                        }),
-                    ));
-                }
-                after = Some(id);
+        let unscanned = horizon.scan_records(None, budget, |id| {
+            if !inventory.read(horizon, id, true) {
+                frontier.insert(id);
             }
-            if finished {
-                return Ok((inventory, frontier, None));
-            }
-        }
+            Ok(true)
+        })?;
+        Ok((inventory, frontier, unscanned))
     }
 
     pub(crate) fn notice_search_complete(&self) -> bool {
@@ -125,6 +94,21 @@ impl ReadInventory {
         true
     }
 
+    pub(crate) fn verified_signatures<'a>(
+        &'a self,
+        id: Id,
+        scope: &'a str,
+        role: &'a str,
+        trusted: &'a BTreeSet<PublicKey>,
+    ) -> impl Iterator<Item = Id> + 'a {
+        self.attestations(id)
+            .filter_map(move |(signature, record)| {
+                verify_attestation(record, id, scope, role, RESEARCH_POLICY, trusted)
+                    .ok()
+                    .map(|()| signature)
+            })
+    }
+
     pub(crate) fn attestations(&self, target: Id) -> impl Iterator<Item = (Id, &Document)> {
         self.attestations
             .get(&target)
@@ -141,7 +125,7 @@ impl ReadInventory {
         policy: Id,
     ) -> Result<BTreeMap<Id, BTreeSet<Id>>> {
         let policy = archive.read(snapshot, policy, "read")?;
-        let Some(authority) = CoverageAuthority::from_policy(&policy)? else {
+        let Some(authority) = notice_coverage::trusted_keys(&policy)? else {
             return Ok(BTreeMap::new());
         };
         let mut allowed = BTreeMap::new();
@@ -158,13 +142,18 @@ impl ReadInventory {
         Ok(allowed)
     }
 
-    fn classifications(
-        &self,
+    fn classifications<'a>(
+        &'a self,
         target: Id,
-        authority: &CoverageAuthority,
-    ) -> impl Iterator<Item = Id> {
-        self.attestations(target)
-            .filter_map(move |(id, doc)| authority.admits(doc, target).then_some(id))
+        authority: &'a BTreeSet<PublicKey>,
+    ) -> impl Iterator<Item = Id> + 'a {
+        self.verified_signatures(
+            target,
+            notice_coverage::SCOPE,
+            notice_coverage::ROLE,
+            authority,
+        )
+        .filter(move |_| target.is_record())
     }
 
     pub(super) fn matching_notices(
@@ -204,50 +193,42 @@ impl ReadInventory {
         read: Result<Document>,
         retain: bool,
     ) -> bool {
-        let hidden = match read {
-            Ok(document) => {
-                match search_role(&document) {
-                    SearchRole::Notice => {
-                        if self.notices.insert(id) {
-                            for (position, target) in document.roles("target").enumerate() {
-                                self.notice_targets
-                                    .entry(target)
-                                    .or_default()
-                                    .push((id, position));
-                            }
-                        }
+        let Ok(document) = read else {
+            self.inspected.insert(id, horizon.may_be_notice(id));
+            return false;
+        };
+        self.inspected.insert(id, false);
+        match notice_coverage::notice_kind(&document) {
+            Some(Kind::Notice) => {
+                if self.notices.insert(id) {
+                    for (position, target) in document.roles("target").enumerate() {
+                        self.notice_targets
+                            .entry(target)
+                            .or_default()
+                            .push((id, position));
                     }
-                    SearchRole::Attestation => {
-                        if let Ok(target) = document.one("signed-original") {
-                            self.attestations.entry(target).or_default().insert(id);
-                        }
-                    }
-                    SearchRole::IdentityCheck => {
-                        if !retain {
-                            self.skipped_identity_checks = true;
-                            self.inspected.insert(id, false);
-                            return true;
-                        }
-                        self.identity_checks.insert(id);
-                    }
-                    _ if !retain => {
-                        self.inspected.insert(id, false);
-                        return true;
-                    }
-                    _ => {}
                 }
-                if document.kind == Kind::Profile && document.scope == "reviewed-alternatives" {
-                    self.review_alternatives
-                        .insert(id, document.roles("alternative").collect());
+            }
+            Some(Kind::Attestation) => {
+                if let Ok(target) = document.one("signed-original") {
+                    self.attestations.entry(target).or_default().insert(id);
                 }
-                self.documents.insert(id, document);
-                self.inspected.insert(id, false);
+            }
+            Some(Kind::Assessment) if retain => {
+                self.identity_checks.insert(id);
+            }
+            kind if !retain => {
+                self.skipped_identity_checks |= kind == Some(Kind::Assessment);
                 return true;
             }
-            Err(_) => horizon.may_be_notice(id),
-        };
-        self.inspected.insert(id, hidden);
-        false
+            _ => {}
+        }
+        if document.kind == Kind::Profile && document.scope == "reviewed-alternatives" {
+            self.review_alternatives
+                .insert(id, document.roles("alternative").collect());
+        }
+        self.documents.insert(id, document);
+        true
     }
 
     pub(super) fn search(
@@ -255,12 +236,12 @@ impl ReadInventory {
         horizon: &InventoryReader<'_>,
         query: &Query,
         assessment: &mut Assessment,
-        coverage: Option<&CoverageAuthority>,
+        coverage: Option<&BTreeSet<PublicKey>>,
         mut cache: Option<&mut CoverageCache>,
     ) -> Result<()> {
         let out = &mut assessment.receipt;
         let reasons = &mut assessment.coverage_reasons;
-        let bytes_left = assessment.read_budget.bytes_mut();
+        let bytes_left = &mut assessment.read_budget;
         if let Some((records, bytes)) = self.complete_scan
             && records <= query.budget
             && bytes <= bytes_left.remaining()
@@ -276,52 +257,42 @@ impl ReadInventory {
         let mut hidden = BTreeSet::new();
         let starting_bytes = bytes_left.remaining();
         let mut records = 0;
-        let mut after = None;
-        let mut index = 0;
-        'pages: loop {
-            let limit = 128.min(query.budget.saturating_sub(index).saturating_add(1));
-            let page = horizon.records_after(after, limit)?;
-            let complete = page.len() < limit;
-            for id in page {
-                after = Some(id);
-                let position = index;
-                index += 1;
-                if position >= query.budget || bytes_left.remaining() == 0 {
-                    if position >= query.budget {
-                        reasons.step_budget.insert(id);
-                    }
-                    if bytes_left.remaining() == 0 {
-                        reasons.byte_budget.insert(id);
-                    }
-                    out.unscanned_records_from = Some(id);
-                    out.frontier.insert(id);
-                    break 'pages;
-                }
-                records += 1;
-                let size = self.size(horizon.archive, id)?;
-                if bytes_left.charge(size).is_err() {
-                    reasons.byte_budget.insert(id);
-                    out.frontier.insert(id);
-                    continue;
-                }
-                if !self.inspected.contains_key(&id) {
-                    let retain = self.reserve_cache_bytes(size);
-                    let read = match cache.as_deref_mut() {
-                        Some(cache) => cache.read(horizon, id, size),
-                        None => horizon.read(id),
-                    };
-                    self.record_read(horizon, id, read, retain);
-                }
-                if self.notices.contains(&id) {
-                    out.visible_notices.insert(id);
-                }
-                if self.inspected.get(&id) == Some(&true) {
-                    hidden.insert(id);
-                }
+        let unscanned = horizon.scan_records(None, query.budget, |id| {
+            if bytes_left.remaining() == 0 {
+                return Ok(false);
             }
-            if complete {
-                break;
+            records += 1;
+            let size = self.size(horizon.archive, id)?;
+            if bytes_left.charge(size).is_err() {
+                reasons.byte_budget.insert(id);
+                out.frontier.insert(id);
+                return Ok(true);
             }
+            if !self.inspected.contains_key(&id) {
+                let retain = self.reserve_cache_bytes(size);
+                let read = match cache.as_deref_mut() {
+                    Some(cache) => cache.read(horizon, id, size),
+                    None => horizon.read(id),
+                };
+                self.record_read(horizon, id, read, retain);
+            }
+            if self.notices.contains(&id) {
+                out.visible_notices.insert(id);
+            }
+            if self.inspected.get(&id) == Some(&true) {
+                hidden.insert(id);
+            }
+            Ok(true)
+        })?;
+        if let Some(UnscannedRecords { next, .. }) = unscanned {
+            if records == query.budget {
+                reasons.step_budget.insert(next);
+            }
+            if bytes_left.remaining() == 0 {
+                reasons.byte_budget.insert(next);
+            }
+            out.unscanned_records_from = Some(next);
+            out.frontier.insert(next);
         }
 
         // A covered scan depends on the current recipient policy and cannot populate the
@@ -436,51 +407,27 @@ impl Archive {
     ) -> Result<Value> {
         ensure!(budget > 0, "positive page budget required");
         let head = inventory.id()?;
-        let mut after = after
-            .map(|cursor| cursor.resume(head, |id| inventory.contains(id)))
-            .transpose()?;
-        let mut remaining = budget;
-        let mut unscanned = None;
         let mut unsearched = BTreeSet::new();
         let mut arguments = Vec::new();
         let mut notices: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-        'pages: loop {
-            let limit = remaining.saturating_add(1).min(64);
-            let page = inventory.records_after(after, limit)?;
-            if page.is_empty() {
-                break;
-            }
-            for id in page {
-                if remaining == 0 {
-                    unscanned = Some(UnscannedRecords {
-                        after: after.map(|record| RecordCursor { head, record }),
-                        next: id,
-                    });
-                    break 'pages;
-                } else {
-                    remaining -= 1;
-                    match inventory.read_for(id, purpose) {
-                        Ok(doc)
-                            if doc.kind == Kind::Argument
-                                && doc.roles("claim").any(|claim| claim == target) =>
-                        {
-                            arguments.push(id);
-                        }
-                        Ok(doc) if doc.kind == Kind::Notice => {
-                            notices.insert(
-                                id,
-                                doc.inputs.into_iter().map(|edge| edge.target).collect(),
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(_) => {
-                            unsearched.insert(id);
-                        }
-                    }
+        let unscanned = inventory.scan_records(after, budget, |id| {
+            match inventory.read_for(id, purpose) {
+                Ok(doc)
+                    if doc.kind == Kind::Argument
+                        && doc.roles("claim").any(|claim| claim == target) =>
+                {
+                    arguments.push(id);
                 }
-                after = Some(id);
+                Ok(doc) if doc.kind == Kind::Notice => {
+                    notices.insert(id, doc.inputs.into_iter().map(|edge| edge.target).collect());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    unsearched.insert(id);
+                }
             }
-        }
+            Ok(true)
+        })?;
         let roots: Vec<_> = arguments.iter().copied().chain([target]).collect();
         let graph = inventory.explain(&roots, purpose, budget, depth);
         let contrary: Vec<_> = notices
@@ -503,8 +450,8 @@ impl Archive {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct EvidenceView<'a, 'db> {
-    pub store: &'a Archive,
     pub horizon: &'a InventoryReader<'db>,
     pub inventory: &'a ReadInventory,
 }
@@ -527,14 +474,11 @@ impl EvidenceView<'_, '_> {
         role: &'a str,
         trusted: &'a BTreeSet<PublicKey>,
     ) -> impl Iterator<Item = Id> + 'a {
-        let readable = self.horizon.resolve(id).is_ok();
-        self.inventory
-            .attestations(id)
-            .filter_map(move |(signature, record)| {
-                (readable
-                    && verify_attestation(record, id, scope, role, RESEARCH_POLICY, trusted)
-                        .is_ok())
-                .then_some(signature)
-            })
+        self.horizon
+            .resolve(id)
+            .is_ok()
+            .then(|| self.inventory.verified_signatures(id, scope, role, trusted))
+            .into_iter()
+            .flatten()
     }
 }

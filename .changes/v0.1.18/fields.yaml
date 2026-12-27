@@ -1,0 +1,4 @@
+kind: change
+body: Document::field can borrow strings and other deserializable values from a record. Existing calls returning owned values still work.
+custom:
+  area: Rust library

@@ -1,6 +1,6 @@
 //! Admission of evidence that two calibration records describe the same physical event.
 use super::{
-    Method, Status,
+    Status,
     correction::{LinkedCalibrationNotice, MeasurementUse, WithdrawalApplicability},
     inventory::EvidenceView,
 };
@@ -29,7 +29,7 @@ impl EvidenceView<'_, '_> {
     }
 
     fn check_inventory(&self, head: Id, calibration: Id, original: Id) -> Result<String> {
-        let manifest = self.store.linked_snapshot_in(self.horizon, head)?;
+        let manifest = self.horizon.linked_snapshot(head)?;
         ensure!(
             manifest.objects.contains(&calibration) && manifest.objects.contains(&original),
             "calibration or original outside its asserted inventory"
@@ -214,9 +214,7 @@ impl CalibrationIdentities {
                 continue;
             }
             let measurement = match document.kind {
-                Kind::Argument
-                    if document.argument_method() == Some(Method::SimultaneousBounds) =>
-                {
+                Kind::Argument if document.calibrated() => {
                     MeasurementUse::for_argument(document, |reading| docs.get(&reading))
                 }
                 Kind::Occurrence if document.fields.contains_key("gauge") => {
@@ -227,7 +225,7 @@ impl CalibrationIdentities {
             let Some(measurement) = measurement else {
                 continue;
             };
-            if !measurement.complete() {
+            if measurement.required().is_err() {
                 uses.unknown.insert(id);
             } else if !measurement.matches_mode(&proof.mode) {
                 continue;
@@ -252,7 +250,7 @@ impl CalibrationIdentities {
         })?;
         uses.evidence = evidence
             .horizon
-            .evidence_walk(&[notice_id, signature], None, budget);
+            .evidence_walk(&[notice_id, signature], budget, |_, _| false);
         if !uses.evidence.closure.frontier.is_empty() {
             uses.affected.clear();
         }
@@ -287,9 +285,8 @@ fn endpoints<'a>(
     ensure!(
         claim.kind == Kind::Claim
             && claim.builtin_predicate() == Some(CALIBRATION_EVENT_IDENTITY)
-            && claim.field::<String>("granularity")? == "execution"
-            && claim.scope == assertion.scope
-            && claim.subject == assertion.subject,
+            && claim.field::<&str>("granularity")? == "execution"
+            && claim.same_context(assertion),
         "identity claim is outside the correction profile"
     );
     Ok((
@@ -308,8 +305,8 @@ fn verify_check(
     budget: usize,
 ) -> Result<AdmittedIdentity> {
     ensure!(
-        assertion.field::<String>("coverage")? == "complete"
-            && !assertion.field::<String>("basis")?.trim().is_empty(),
+        assertion.field::<&str>("coverage")? == "complete"
+            && !assertion.field::<&str>("basis")?.trim().is_empty(),
         "identity check lacks a reason or a closed search scope"
     );
     let source = claim.one("source-calibration")?;
@@ -321,12 +318,15 @@ fn verify_check(
     ensure!(
         !mode.is_empty()
             && !time_basis.is_empty()
-            && to.field::<String>("event_time_basis")? == time_basis
-            && to.field::<String>("mode")? == mode,
+            && to.field::<&str>("event_time_basis")? == time_basis
+            && to.field::<&str>("mode")? == mode,
         "calibration modes or time axes are incompatible"
     );
-    super::correction::require_micrometres(from)?;
-    super::correction::require_micrometres(to)?;
+    let unit = from.field::<&str>("unit")?;
+    ensure!(
+        !unit.trim().is_empty() && to.text_field("unit") == Some(unit),
+        "calibration units are incompatible"
+    );
     let source_original = assertion.one("source-evidence")?;
     let recipient_original = assertion.one("recipient-evidence")?;
     ensure!(
@@ -346,9 +346,12 @@ fn verify_check(
         source_inventory != recipient_inventory,
         "expected two archive sources"
     );
-    let proof = view
-        .horizon
-        .explain(&[check, signature], "read", budget, 48);
+    let proof = view.horizon.explain(
+        &[check, signature],
+        "read",
+        budget,
+        crate::store::EVIDENCE_DEPTH,
+    );
     ensure!(
         proof.frontier.is_empty(),
         "identity has an unavailable dependency"
@@ -375,10 +378,7 @@ fn challenged(
         let notice = &view.inventory.documents[&id];
         scopes.contains(&&notice.scope)
             && matches!(
-                notice
-                    .fields
-                    .get("action")
-                    .and_then(serde_json::Value::as_str),
+                notice.text_field("action"),
                 Some("withdraw" | "challenge" | "replace")
             )
             && notice.roles("target").any(|target| {

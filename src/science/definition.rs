@@ -6,6 +6,7 @@ use super::{
     SCOPE, Value,
     evaluator::Equations,
     program::{Body, Program},
+    relation::Relation,
     term::{Constructors, Datatype},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,7 +16,7 @@ use std::{
     rc::Rc,
 };
 
-pub(super) fn label(s: &str) -> bool {
+pub(crate) fn label(s: &str) -> bool {
     s.len() <= 256 && !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
 
@@ -25,9 +26,13 @@ pub(super) type Named<'a> = BTreeMap<&'a str, Id>;
 pub(super) struct Bindings<'a>(BTreeMap<&'a str, Named<'a>>);
 impl<'a> Bindings<'a> {
     pub fn new(doc: &'a Document) -> Result<Self> {
+        Self::select(doc, |_| true)
+    }
+
+    pub fn select(doc: &'a Document, include: impl Fn(&str) -> bool) -> Result<Self> {
         ensure!(doc.inputs.len() <= super::MAX_LINKS, Limit);
         let mut roles = Self(BTreeMap::new());
-        for edge in &doc.inputs {
+        for edge in doc.inputs.iter().filter(|edge| include(&edge.role)) {
             let links = roles.0.entry(&edge.role).or_default();
             ensure!(
                 links.insert(&edge.qualifier, edge.target).is_none(),
@@ -70,34 +75,37 @@ impl<'a> Bindings<'a> {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Definition {
-    BaseDimension {},
-    Dimension {
-        powers: Vec<i8>,
-    },
-    Quantity {},
-    Point {},
-    Unit {
+vocabulary! {
+    pub(super) enum Definition, "type", DEFINITION_TYPES;
+    "base_dimension" => BaseDimension {},
+    "dimension" => Dimension { powers: Vec<i8> },
+    "quantity" => Quantity {},
+    "point" => Point {},
+    "unit" => Unit {
         symbol: String,
+        #[serde(deserialize_with = "Fraction::buffered")]
         factor: Fraction,
         #[serde(default = "zero")]
+        #[serde(deserialize_with = "Fraction::buffered")]
         offset: Fraction,
     },
-    Vocabulary {
-        terms: Vec<String>,
-    },
-    Structure {},
-    Sequence {},
-    Datatype(Constructors),
-    Assumption {
-        value: serde_json::Value,
-    },
-    Evaluator(Equations),
-    Method(Body),
-    Rule(Body),
+    "vocabulary" => Vocabulary { terms: Vec<String> },
+    "bytes" => Bytes {},
+    "json" => Json {},
+    "text" => Text { allow_empty: bool },
+    "format" => Format { encoding: String },
+    "structure" => Structure {},
+    "sequence" => Sequence {},
+    "method" => Method(Body),
+    "rule" => Rule(Body),
+    "datatype" => Datatype(Constructors),
+    "assumption" => Assumption { value: serde_json::Value },
+    "evaluator" => Evaluator(Equations),
+    "machine" => Machine { parameters: Vec<String> },
+    "wasm" => Wasm { parameters: Vec<String>, abi: String, module: String },
+    "relation" => Relation(Relation),
 }
+
 fn zero() -> Fraction {
     Fraction::ZERO
 }
@@ -121,31 +129,90 @@ impl Dimension {
     }
 }
 
+pub(super) struct Unit {
+    pub symbol: String,
+    pub quantity: Id,
+    factor: Fraction,
+    offset: Fraction,
+}
+
+impl Unit {
+    pub fn normalize(&self, n: Fraction) -> Result<Value> {
+        Ok(Value::Number {
+            quantity: self.quantity,
+            value: n.scale(self.factor, self.offset, false)?,
+            unit: None,
+        })
+    }
+
+    pub fn express(&self, (kind, n): (Id, Fraction)) -> Result<Fraction> {
+        ensure!(kind == self.quantity, Incompatible);
+        n.scale(self.factor, self.offset, true)
+    }
+}
+
 pub(super) enum Type {
     Dimension(Dimension),
     Quantity {
         dimension: Dimension,
         difference: Option<Id>,
     },
-    Unit {
-        quantity: Id,
-        factor: Fraction,
-        offset: Fraction,
-    },
+    Unit(Unit),
     Vocabulary(BTreeSet<String>),
+    Bytes,
+    Json,
+    Text {
+        allow_empty: bool,
+    },
+    Format {
+        validator: Id,
+        raw: Id,
+    },
     Structure(BTreeMap<String, Id>),
     Sequence(Id),
     Datatype(Datatype),
     Assumption(Value),
     Program(Program),
+    Relation(Relation),
 }
 impl Type {
+    // A JSON string is a byte-encoded value, but cannot carry a plan or log.
+    pub fn accepts_document(&self) -> bool {
+        matches!(self, Self::Bytes | Self::Json | Self::Format { .. })
+    }
+
+    pub fn accepts_bytes(&self) -> bool {
+        self.accepts_document() || matches!(self, Self::Text { .. })
+    }
+
+    pub fn unit(&self) -> Result<&Unit> {
+        let Self::Unit(unit) = self else {
+            bail!(Incompatible)
+        };
+        Ok(unit)
+    }
+
+    // A predicate reads assessment evidence. Only the assessment entry
+    // point may select it, never a function import or an ordinary call.
+    pub fn function(&self) -> Result<&Program> {
+        let Self::Program(program) = self else {
+            bail!(Incompatible)
+        };
+        ensure!(program.predicate.is_none(), Incompatible);
+        Ok(program)
+    }
+
     pub fn data_type(&self) -> Result<()> {
         ensure!(
-            !matches!(
-                self,
-                Self::Program(_) | Self::Assumption(_) | Self::Unit { .. } | Self::Dimension(_)
-            ),
+            self.accepts_bytes()
+                || matches!(
+                    self,
+                    Self::Quantity { .. }
+                        | Self::Vocabulary(_)
+                        | Self::Structure(_)
+                        | Self::Sequence(_)
+                        | Self::Datatype(_)
+                ),
             Incompatible
         );
         Ok(())
@@ -168,7 +235,7 @@ impl Engine<'_> {
         if let Some(t) = self.types.get(&id) {
             return Ok(t.clone());
         }
-        ensure!(self.admitted.contains(&id), Unadmitted(id));
+        ensure!(self.grants.definitions.contains(&id), Unadmitted(id));
         let bound = self.bind_definition(id, depth + 1).map_err(|error| {
             if error.downcast_ref() == Some(&Invalid) {
                 error.context(InvalidDefinition(id))
@@ -176,7 +243,8 @@ impl Engine<'_> {
                 error
             }
         })?;
-        ensure!(self.types.len() < MAX_ITEMS, Limit);
+        self.definitions.insert(id);
+        ensure!(self.definitions.len() <= MAX_ITEMS, Limit);
         let bound = Rc::new(bound);
         self.types.insert(id, bound.clone());
         Ok(bound)
@@ -191,25 +259,27 @@ impl Engine<'_> {
                 && label(&doc.subject),
             Invalid
         );
-        let version: String = doc.field("version").context(Invalid)?;
-        let domain: String = doc.field("domain").context(Invalid)?;
-        ensure!(label(&version) && label(&domain), Invalid);
-        ensure!(domain == "*" || domain == self.scope, OutsideScope);
+        let version: &str = doc.field("version").context(Invalid)?;
+        let domain: &str = doc.field("domain").context(Invalid)?;
+        ensure!(label(version) && label(domain), Invalid);
+        ensure!(domain == "*" || domain == self.target.scope, OutsideScope);
         let mut links = Bindings::new(doc)?;
         links.source()?;
         links.one("responsible")?;
         if links.contains("previous-version") {
             let previous = self.document(links.one("previous-version")?)?;
-            let old: String = previous.field("version").context(Invalid)?;
+            let old: &str = previous.field("version").context(Invalid)?;
             ensure!(
                 previous.kind == Kind::Profile
                     && previous.scope == SCOPE
-                    && label(&old)
+                    && label(old)
                     && old != version,
                 Invalid
             );
         }
-        let body = doc.field::<Definition>("definition").context(Invalid)?;
+        let body = doc
+            .structured_field::<Definition>("definition")
+            .context(Invalid)?;
         let spec = match body {
             Definition::BaseDimension {} => Type::Dimension(Dimension([(id, 1)].into())),
             Definition::Dimension { powers } => {
@@ -256,11 +326,12 @@ impl Engine<'_> {
                 let (_, point) = q.scalar()?;
                 ensure!(label(&symbol) && factor > Fraction::ZERO, Invalid);
                 ensure!(point.is_some() || offset == Fraction::ZERO, Incompatible);
-                Type::Unit {
+                Type::Unit(Unit {
+                    symbol,
                     quantity,
                     factor,
                     offset,
-                }
+                })
             }
             Definition::Vocabulary { terms } => {
                 let n = terms.len();
@@ -271,6 +342,22 @@ impl Engine<'_> {
                 let terms = terms.into_iter().collect::<BTreeSet<_>>();
                 ensure!(terms.len() == n, Invalid);
                 Type::Vocabulary(terms)
+            }
+            Definition::Bytes {} => Type::Bytes,
+            Definition::Json {} => Type::Json,
+            Definition::Text { allow_empty } => Type::Text { allow_empty },
+            Definition::Format { encoding } => {
+                ensure!(label(&encoding), Invalid);
+                let validator = links.one("validator")?;
+                let check = self.definition(validator, child)?;
+                let [(_, raw)] = check.function()?.signature.parameters_for(None)? else {
+                    bail!(Incompatible)
+                };
+                ensure!(matches!(&*self.types[raw], Type::Bytes), Incompatible);
+                Type::Format {
+                    validator,
+                    raw: *raw,
+                }
             }
             Definition::Structure {} => {
                 let mut fields = BTreeMap::new();
@@ -296,6 +383,21 @@ impl Engine<'_> {
                 Type::Assumption(self.literal(schema, &value)?)
             }
             Definition::Evaluator(body) => Type::Program(body.bind(id, &mut links, self, child)?),
+            Definition::Machine { parameters } => {
+                Type::Program(Program::machine(id, parameters, &mut links, self, child)?)
+            }
+            Definition::Wasm {
+                parameters,
+                abi,
+                module,
+            } => {
+                ensure!(abi == super::WASM_ABI, Invalid);
+                let signature =
+                    super::program::Signature::bind(parameters, &mut links, self, child)?;
+                let module = super::portable::Module::bind(id, &module, self)?;
+                Type::Program(signature.with_module(module))
+            }
+            Definition::Relation(body) => Type::Relation(body.bind(&mut links, self, child)?),
             Definition::Method(body) => Type::Program(body.bind(&mut links, true, self, child)?),
             Definition::Rule(body) => Type::Program(body.bind(&mut links, false, self, child)?),
         };
@@ -303,38 +405,29 @@ impl Engine<'_> {
         Ok(spec)
     }
 
+    pub(super) fn linear_ratio(&mut self, [source, target]: [Id; 2]) -> Result<Fraction> {
+        let from = self.definition(source, 0)?;
+        let from = from.unit()?;
+        let to = self.definition(target, 0)?;
+        let to = to.unit()?;
+        ensure!(
+            from.quantity == to.quantity && self.types[&from.quantity].scalar()?.1.is_none(),
+            Incompatible
+        );
+        to.factor.product(from.factor, true)
+    }
+
     pub(super) fn normalize(&mut self, id: Id, n: Fraction, depth: usize) -> Result<Value> {
-        let unit = self.definition(id, depth)?;
-        let Type::Unit {
-            quantity,
-            factor,
-            offset,
-        } = *unit
-        else {
-            bail!(Incompatible)
-        };
-        Ok(Value::Number {
-            quantity,
-            value: n.product(factor, false)?.plus(offset, false)?,
-            unit: None,
-        })
+        self.definition(id, depth)?.unit()?.normalize(n)
     }
 
     pub(super) fn convert(&mut self, value: Value, id: Id) -> Result<Value> {
-        let (kind, n) = value.number()?;
-        let unit = self.definition(id, 0)?;
-        let Type::Unit {
-            quantity,
-            factor,
-            offset,
-        } = *unit
-        else {
-            bail!(Incompatible)
-        };
-        ensure!(kind == quantity, Incompatible);
+        let amount = value.number()?;
+        let definition = self.definition(id, 0)?;
+        let unit = definition.unit()?;
         Ok(Value::Number {
-            quantity,
-            value: n.plus(offset, true)?.product(factor, true)?,
+            quantity: unit.quantity,
+            value: unit.express(amount)?,
             unit: Some(id),
         })
     }

@@ -15,41 +15,25 @@ impl Study {
     }
 
     fn prove(&self, checker: Id, proof: Id, goal: Value, policy: Id) -> Result<Query> {
-        let claim = self.put(
-            Kind::Claim,
+        self.submission(
+            checker,
             json!({"predicate":"derivable","goal":goal}),
-            vec![link("science-rule", checker)],
-        )?;
-        let arg = self.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", claim),
-                link("science-rule", checker),
-                named("input", "proof", proof),
-            ],
-        )?;
-        Ok(serde_json::from_value(
-            json!({"target":claim,"arguments":[arg],"policy":policy,"budget":1000}),
-        )?)
+            "proof",
+            proof,
+            policy,
+        )
     }
 }
 
 #[test]
 fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> Result<()> {
     let mut s = Study::new()?;
-    let formula = s.define(
-        json!({"type":"datatype","constructors":{
-            "P":[],"Q":[],"R":[],"implies":["self","self"]
-        }}),
-        vec![],
-    )?;
-    let proof = s.define(
-        json!({"type":"datatype","constructors":{
-            "p":[],"pq":[],"qr":[],"apply":["self","self"]
-        }}),
-        vec![],
-    )?;
+    let formula = s.datatype(json!({
+        "P":[],"Q":[],"R":[],"implies":["self","self"]
+    }))?;
+    let proof = s.datatype(json!({
+        "p":[],"pq":[],"qr":[],"apply":["self","self"]
+    }))?;
     let mut axiom = |value| {
         s.define(
             json!({"type":"assumption","value":value}),
@@ -99,26 +83,17 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
     let withheld = s.policy(Some(qr))?;
     let snapshot = s.db.snapshot("proof", Default::default())?;
     let head = snapshot.id()?;
-    let (id, report) = s.db.assess_and_deposit(head, &q)?;
-    assert_eq!(
-        report.result,
-        Some(Standing::Supported),
-        "{:?}",
-        report.open_tasks
-    );
-    assert!(s.db.replay_local_assessment(id)?.matches);
+    let report = checked(&s.db, head, &q, Standing::Supported)?;
     let calculation = s.db.compute(head, policy, derivation, None, 1000)?;
     assert_eq!(calculation.assumptions, [p, pq, qr].into());
     let premise = s.db.compute(head, policy, short, None, 1000)?;
     assert_eq!(premise.assumptions, [p].into());
     assert_eq!(premise.definitions, calculation.definitions);
     // The full implementation requires review even for a shorter proof.
-    assert_eq!(
-        s.db.compute(head, withheld, short, None, 1000)
-            .unwrap_err()
-            .downcast::<naome_protocol::science::Problem>()?,
-        naome_protocol::science::Problem::Unadmitted(qr)
-    );
+    rejects(
+        s.db.compute(head, withheld, short, None, 1000),
+        Problem::Unadmitted(qr),
+    )?;
     assert_eq!(
         serde_json::to_value(&calculation.value)?["constructor"],
         "R"
@@ -131,42 +106,29 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
     let mut peer = Archive::memory()?;
     peer.import_trusted_bundle(&s.db.export(&snapshot, "read")?)?;
     for omitted in [Some(pq), Some(detach), Some(check), None] {
-        let selected = s
-            .definitions
-            .iter()
-            .copied()
-            .filter(|id| Some(*id) != omitted)
-            .collect::<Vec<_>>();
+        let selected = s.selected(omitted);
         let mut local = q.clone();
         local.policy = peer.science_policy("second lab", &selected, Id::blob(READ_ONLY))?;
         let h = peer.snapshot_id("review", [head].into())?;
-        let (receipt, result) = peer.assess_and_deposit(h, &local)?;
         if let Some(id) = omitted {
-            assert_eq!(result.result, Some(Standing::Unresolved));
-            assert!(
-                result
-                    .open_tasks
-                    .keys()
-                    .any(|k| k.code == "unadmitted_definition" && k.inputs.contains(&id))
-            );
+            unresolved(&peer, h, &local, Problem::Unadmitted(id))?;
         } else {
-            assert_eq!(result.branches, report.branches);
-            assert_eq!(result.result, Some(Standing::Supported));
+            assert_eq!(
+                checked(&peer, h, &local, Standing::Supported)?.branches,
+                report.branches
+            );
         }
-        assert!(peer.replay_local_assessment(receipt)?.matches);
     }
     for (query, reason) in [
         (incorrect, "no_matching_case"),
         (swapped, "conclusion_mismatch"),
     ] {
-        let (receipt, open) = peer.assess_and_deposit(head, &query)?;
-        assert_eq!(open.result, Some(Standing::Unresolved));
+        let open = checked(&peer, head, &query, Standing::Unresolved)?;
         assert!(
             open.open_tasks.keys().any(|k| k.code == reason),
             "{:?}",
             open.open_tasks
         );
-        assert!(peer.replay_local_assessment(receipt)?.matches);
     }
     Ok(())
 }
@@ -174,7 +136,7 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
 #[test]
 fn an_integer_square_root_uses_guarded_iteration_and_exact_arithmetic_in_both_directions()
 -> Result<()> {
-    use naome_protocol::science::{Fraction, Problem, Value as Computed};
+    use naome_protocol::science::{Fraction, Value as Computed};
     let mut s = Study::new()?;
     let dimensionless = s.define(json!({"type":"dimension","powers":[]}), vec![])?;
     let number = s.define(
@@ -244,26 +206,15 @@ fn an_integer_square_root_uses_guarded_iteration_and_exact_arithmetic_in_both_di
                 value: Fraction::new(n.isqrt(), 1)?
             }
         );
-        assert_eq!(
-            compute(id, c.operations - 1)
-                .unwrap_err()
-                .downcast::<Problem>()?,
-            Problem::Budget
-        );
+        rejects(compute(id, c.operations - 1), Problem::Budget)?;
         assert_eq!(compute(id, c.operations)?.operations, c.operations);
     }
-    assert_eq!(
-        compute(invalid, 10_000)
-            .unwrap_err()
-            .downcast::<Problem>()?,
-        Problem::Prerequisite
-    );
+    rejects(compute(invalid, 10_000), Problem::Prerequisite)?;
     Ok(())
 }
 
 #[test]
 fn an_interpretation_checks_the_exact_source_and_can_abstain() -> Result<()> {
-    use naome_protocol::science::Problem;
     let mut s = Study::new()?;
     // The local transcription convention covers the entire original binary message.
     let marks = s.define(
@@ -305,8 +256,7 @@ fn an_interpretation_checks_the_exact_source_and_can_abstain() -> Result<()> {
     ] {
         let query = s.query(rule, input, policy)?;
         let head = s.db.snapshot_id("reading", Default::default())?;
-        let (receipt, result) = s.db.assess_and_deposit(head, &query)?;
-        assert_eq!(result.result, Some(expected), "{:?}", result.open_tasks);
+        let result = checked(&s.db, head, &query, expected)?;
         if let Some(code) = code {
             assert!(result.open_tasks.keys().any(|key| key.code == code));
         }
@@ -321,21 +271,17 @@ fn an_interpretation_checks_the_exact_source_and_can_abstain() -> Result<()> {
                 json!([input])
             );
         }
-        assert!(s.db.replay_local_assessment(receipt)?.matches);
     }
     Ok(())
 }
 
 #[test]
 fn recursive_evaluators_share_the_callers_limits_even_when_terms_share_storage() -> Result<()> {
-    use naome_protocol::science::{MAX_DEPTH, MAX_ITEMS, MAX_RESULT_NODES, Problem};
+    use naome_protocol::science::{MAX_DEPTH, MAX_ITEMS, MAX_RESULT_NODES};
     let mut s = Study::new()?;
-    let tree = s.define(
-        json!({"type":"datatype","constructors":{
-            "z":[],"s":["self"],"pair":["self","self"]
-        }}),
-        vec![],
-    )?;
+    let tree = s.datatype(json!({
+        "z":[],"s":["self"],"pair":["self","self"]
+    }))?;
     let input = s.term(tree, json!(["z"]))?;
     let mut eval = |body: Value| {
         s.define(
@@ -393,21 +339,17 @@ fn recursive_evaluators_share_the_callers_limits_even_when_terms_share_storage()
         .into_iter()
         .chain([(outside, Problem::Depth), (too_many, Problem::Limit)])
     {
-        assert_eq!(compute(id).unwrap_err().downcast::<Problem>()?, problem);
+        rejects(compute(id), problem)?;
     }
     assert_eq!(head, s.db.snapshot_id("limits", Default::default())?);
-    let (receipt, result) = s.db.assess_and_deposit(head, &boundary)?;
-    assert_eq!(result.result, Some(Standing::Supported));
-    assert!(s.db.replay_local_assessment(receipt)?.matches);
+    checked(&s.db, head, &boundary, Standing::Supported)?;
     Ok(())
 }
 
 #[test]
 fn symbolic_expressions_keep_the_units_and_sources_of_their_leaves() -> Result<()> {
-    use naome_protocol::science::{Fraction, Problem, Value as Computed};
-    let mut s = Study::new()?;
-    let amount = s.quantity()?;
-    let whole = s.unit(amount, [1, 1])?;
+    use naome_protocol::science::{Fraction, Value as Computed};
+    let (mut s, amount, whole) = Study::with_unit([1, 1])?;
     let half = s.unit(amount, [1, 2])?;
     let other = s.define(
         json!({"type":"quantity"}),
@@ -483,32 +425,17 @@ fn symbolic_expressions_keep_the_units_and_sources_of_their_leaves() -> Result<(
             .collect::<std::collections::BTreeSet<_>>(),
         [a, b, correct].into()
     );
-    assert_eq!(
-        run(mismatch).unwrap_err().downcast::<Problem>()?,
-        Problem::Incompatible
-    );
-    let (_, pass) = s.db.assess_and_deposit(head, &supported)?;
-    assert_eq!(pass.result, Some(Standing::Supported));
+    rejects(run(mismatch), Problem::Incompatible)?;
+    checked(&s.db, head, &supported, Standing::Supported)?;
     // Missing information in a guard cannot select the false catch-all branch.
-    let (receipt, open) = s.db.assess_and_deposit(head, &missing)?;
-    assert_eq!(open.result, Some(Standing::Unresolved));
-    assert!(
-        open.open_tasks
-            .keys()
-            .any(|k| k.code == "no_matching_case" && k.inputs.contains(&reduce))
-    );
-    assert!(s.db.replay_local_assessment(receipt)?.matches);
+    unresolved(&s.db, head, &missing, Problem::NoCase(reduce))?;
     Ok(())
 }
 
 #[test]
 fn malformed_cases_and_type_substitutions_cannot_hide_behind_an_earlier_match() -> Result<()> {
-    use naome_protocol::science::Problem;
     let mut s = Study::new()?;
-    let t = s.define(
-        json!({"type":"datatype","constructors":{"A":[],"B":[]}}),
-        vec![],
-    )?;
+    let t = s.datatype(json!({"A":[],"B":[]}))?;
     let revised = s.define(
         json!({"type":"datatype","constructors":{"A":[],"B":[]}}),
         vec![link("previous-version", t)],
@@ -556,29 +483,41 @@ fn malformed_cases_and_type_substitutions_cannot_hide_behind_an_earlier_match() 
         vec![named("parameter", "x", t)],
     )?;
     cases.push((valid, newer, Problem::Incompatible));
+    // An assessment predicate needs the argument evidence. It is not a
+    // zero-argument function, even inside a guard that never executes.
+    let predicate = s.define(
+        json!({"type":"rule","predicate":"observed","parameters":[],
+            "steps":[{"op":"observe","test":"present","role":"sample"}]}),
+        vec![],
+    )?;
+    let checker = s.define(
+        json!({"type":"evaluator","parameters":["proof"],"cases":[
+            {"when":[["A"]],"then":["A"]},
+            {"when":[["B"]],"guard":{"call":"lookup","args":[]},"then":["B"]}
+        ]}),
+        vec![
+            named("parameter", "proof", t),
+            link("result-type", t),
+            named("function", "lookup", predicate),
+        ],
+    )?;
     let policy = s.policy(None)?;
+    for (proof, goal) in [
+        (input, json!(["A"])),
+        (s.term(t, json!(["B"]))?, json!(["B"])),
+    ] {
+        let query = s.prove(checker, proof, goal, policy)?;
+        let head = s.db.snapshot_id("guard import", Default::default())?;
+        unresolved(&s.db, head, &query, Problem::Incompatible)?;
+    }
     for (rule, value, problem) in cases {
         let q = s.query(rule, value, policy)?;
         let h = s.db.snapshot_id("validation", Default::default())?;
-        let (receipt, open) = s.db.assess_and_deposit(h, &q)?;
-        assert_eq!(open.result, Some(Standing::Unresolved));
-        assert!(open.branches.is_empty());
-        assert!(
-            open.open_tasks
-                .keys()
-                .any(|key| key.code == problem.code()
-                    && key.inputs.iter().copied().eq(problem.input())),
-            "{:?}",
-            open.open_tasks
-        );
-        assert!(s.db.replay_local_assessment(receipt)?.matches);
+        assert!(unresolved(&s.db, h, &q, problem)?.branches.is_empty());
     }
     let query = s.query(valid, input, policy)?;
     let h = s.db.snapshot_id("valid", Default::default())?;
-    assert_eq!(
-        s.db.assess_and_deposit(h, &query)?.1.result,
-        Some(Standing::Supported)
-    );
+    checked(&s.db, h, &query, Standing::Supported)?;
     Ok(())
 }
 
@@ -587,10 +526,7 @@ fn malformed_cases_and_type_substitutions_cannot_hide_behind_an_earlier_match() 
 fn a_withdrawn_axiom_reopens_its_proof_but_not_its_historical_receipt() -> Result<()> {
     use naome_protocol::fixture::sign;
     let mut s = Study::new()?;
-    let formula = s.define(
-        json!({"type":"datatype","constructors":{"A":[],"B":[]}}),
-        vec![],
-    )?;
+    let formula = s.datatype(json!({"A":[],"B":[]}))?;
     let first = s.define(
         json!({"type":"assumption","value":["A"]}),
         vec![link("type", formula)],
@@ -640,12 +576,9 @@ fn a_withdrawn_axiom_reopens_its_proof_but_not_its_historical_receipt() -> Resul
 
 #[test]
 fn nested_imports_and_case_expressions_share_the_definition_depth_limit() -> Result<()> {
-    use naome_protocol::science::{MAX_DEPTH, Problem};
+    use naome_protocol::science::MAX_DEPTH;
     let mut s = Study::new()?;
-    let t = s.define(
-        json!({"type":"datatype","constructors":{"end":[],"wrap":["self"]}}),
-        vec![],
-    )?;
+    let t = s.datatype(json!({"end":[],"wrap":["self"]}))?;
     let mut previous = None;
     for _ in 0..3 {
         let mut edges = vec![named("parameter", "x", t), link("result-type", t)];
@@ -667,18 +600,15 @@ fn nested_imports_and_case_expressions_share_the_definition_depth_limit() -> Res
     let input = s.derive(previous.unwrap(), &[("x", s.term(t, json!(["end"]))?)])?;
     let policy = s.policy(None)?;
     let head = s.db.snapshot_id("nested", Default::default())?;
-    assert_eq!(
-        s.db.compute(head, policy, input, None, 1000)
-            .unwrap_err()
-            .downcast::<Problem>()?,
-        Problem::Depth
-    );
+    rejects(
+        s.db.compute(head, policy, input, None, 1000),
+        Problem::Depth,
+    )?;
     Ok(())
 }
 
 #[test]
 fn an_empty_or_malformed_encoding_never_disables_a_requested_source_check() -> Result<()> {
-    use naome_protocol::science::Problem;
     let mut s = Study::new()?;
     let mut cases = Vec::new();
     for tokens in [
@@ -698,12 +628,10 @@ fn an_empty_or_malformed_encoding_never_disables_a_requested_source_check() -> R
     let policy = s.policy(None)?;
     let head = s.db.snapshot_id("malformed", Default::default())?;
     for (input, t) in cases {
-        assert_eq!(
-            s.db.compute(head, policy, input, None, 1000)
-                .unwrap_err()
-                .downcast::<Problem>()?,
-            Problem::InvalidDefinition(t)
-        );
+        rejects(
+            s.db.compute(head, policy, input, None, 1000),
+            Problem::InvalidDefinition(t),
+        )?;
     }
     Ok(())
 }
@@ -711,7 +639,7 @@ fn an_empty_or_malformed_encoding_never_disables_a_requested_source_check() -> R
 #[test]
 fn a_boolean_or_an_extra_sentence_cannot_establish_a_formal_goal() -> Result<()> {
     let mut s = Study::new()?;
-    let formula = s.define(json!({"type":"datatype","constructors":{"P":[]}}), vec![])?;
+    let formula = s.datatype(json!({"P":[]}))?;
     let proof = s.term(formula, json!(["P"]))?;
     let boolean = s.define(
         json!({"type":"evaluator","parameters":["proof"],
@@ -754,24 +682,219 @@ fn a_boolean_or_an_extra_sentence_cannot_establish_a_formal_goal() -> Result<()>
             "invalid_science_record",
         ),
     ] {
-        let c = s.put(Kind::Claim, fields, vec![link("science-rule", program)])?;
-        let a = s.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", c),
-                link("science-rule", program),
-                named("input", "proof", proof),
-            ],
-        )?;
-        let q = serde_json::from_value(
-            json!({"target":c,"arguments":[a],"policy":policy,"budget":1000}),
-        )?;
+        let q = s.submission(program, fields, "proof", proof, policy)?;
         let h = s.db.snapshot_id("binding", Default::default())?;
-        let (receipt, result) = s.db.assess_and_deposit(h, &q)?;
-        assert_eq!(result.result, Some(Standing::Unresolved));
+        let result = checked(&s.db, h, &q, Standing::Unresolved)?;
         assert!(result.open_tasks.keys().any(|k| k.code == expected));
-        assert!(s.db.replay_local_assessment(receipt)?.matches);
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_decimal_and_wide_fraction_calculations_survive_exchange_and_replay() -> Result<()> {
+    use naome_protocol::science::Fraction;
+    let (mut s, quantity, unit) = Study::with_unit([1, 1])?;
+    let sum = s.binary("add", quantity, quantity, quantity)?;
+    let subtract = s.binary("subtract", quantity, quantity, quantity)?;
+    let input = |text: &str| {
+        let source = s.db.blob(text.as_bytes(), s.access)?.id;
+        s.put(
+            Kind::Occurrence,
+            json!({"value":serde_json::from_str::<Value>(text)?}),
+            vec![link("unit", unit), link("source-input", source)],
+        )
+    };
+    let diff = s.derive(
+        subtract,
+        &[
+            ("a", s.number(unit, i64::MAX)?),
+            ("b", s.number(unit, i64::MIN)?),
+        ],
+    )?;
+    let exact = s.derive(
+        subtract,
+        &[
+            ("a", input("1.000000000000000000000001")?),
+            ("b", input("1.0")?),
+        ],
+    )?;
+    let larger = s.derive(
+        sum,
+        &[
+            ("a", input("18446744073709551616")?),
+            ("b", input("[1,3]")?),
+        ],
+    )?;
+    let smallest = input(&i128::MIN.to_string())?;
+    let invalid = input(r#"{"estimate":2,"radius":1}"#)?;
+    let below = input("1e-400")?;
+    let marker = json!({"$serde_json::private::Number":"42"});
+    assert!(serde_json::from_str::<Fraction>(&marker.to_string()).is_err());
+    let disguised_number = json!({"type":"number","quantity":quantity,"value":marker});
+    assert!(
+        serde_json::from_slice::<naome_protocol::science::Value>(&serde_json::to_vec(
+            &disguised_number
+        )?)
+        .is_err()
+    );
+    let disguised = s.put(
+        Kind::Occurrence,
+        json!({"value":marker}),
+        vec![link("unit", unit), link("source-input", s.source)],
+    )?;
+    let disguised_unit = s.define(
+        json!({"type":"unit","symbol":"tick","factor":marker}),
+        vec![link("quantity", quantity)],
+    )?;
+    let half = s.define(
+        json!({"type":"unit","symbol":"tick","factor":[1,2]}),
+        vec![link("quantity", quantity)],
+    )?;
+    let rule = s.above(quantity, unit, i64::MAX)?;
+    let big_rule = s.define(
+        json!({"type":"rule","parameters":["x"],"steps":[
+        {"op":"input","name":"x"},{"op":"constant","value":[18446744073709551617_u128,1]},
+        {"op":"greater","left":0,"right":1}]}),
+        vec![named("parameter", "x", quantity), named("unit", "1", unit)],
+    )?;
+    let p = s.policy(None)?;
+    let query = s.query(rule, larger, p)?;
+    let high = s.query(big_rule, larger, p)?;
+    let head = s.db.snapshot("exact", Default::default())?;
+    let mut peer = Archive::memory()?;
+    let h = peer.import_trusted_bundle(&s.db.export(&head, "read")?)?;
+    assert_eq!(h, head.id()?);
+    for a in [&s.db, &peer] {
+        let compute = |id, target| a.compute(h, p, id, target, 1000);
+        for (id, target, expected) in [
+            (diff, None, [18446744073709551615_i128, 1]),
+            (diff, Some(half), [36893488147419103230, 1]),
+            (exact, None, [1, 10_i128.pow(24)]),
+            (larger, None, [55340232221128654849, 3]),
+            (smallest, None, [i128::MIN, 1]),
+        ] {
+            let v = compute(id, target)?.value;
+            assert_eq!(json!(v)["value"], json!(expected));
+            assert_eq!(
+                serde_json::from_slice::<naome_protocol::science::Value>(&serde_json::to_vec(&v)?)?,
+                v
+            );
+        }
+        rejects(compute(invalid, None), Problem::Invalid)?;
+        rejects(compute(below, None), Problem::Invalid)?;
+        rejects(compute(disguised, None), Problem::Invalid)?;
+        rejects(
+            compute(diff, Some(disguised_unit)),
+            Problem::InvalidDefinition(disguised_unit),
+        )?;
+        checked(a, h, &query, Standing::Supported)?;
+        checked(a, h, &high, Standing::Refuted)?;
+    }
+    assert_eq!(Fraction::new(i128::MIN, i128::MIN)?, Fraction::new(1, 1)?);
+    assert!(Fraction::new(i128::MIN, -1).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_offset_can_cancel_a_wide_intermediate_but_never_a_true_overflow() -> Result<()> {
+    let (mut s, difference, _) = Study::with_unit([1, 1])?;
+    let point = s.define(
+        json!({"type":"point"}),
+        vec![link("difference", difference)],
+    )?;
+    let unit = s.define(
+        json!({"type":"unit","symbol":"scale","factor":i128::MAX,"offset":-i128::MAX}),
+        vec![link("quantity", point)],
+    )?;
+    let within = s.number(unit, 2)?;
+    let outside = s.number(unit, 3)?;
+    let policy = s.policy(None)?;
+    let head = s.db.snapshot("affine", Default::default())?;
+    let mut peer = Archive::memory()?;
+    let h = peer.import_trusted_bundle(&s.db.export(&head, "read")?)?;
+    for db in [&s.db, &peer] {
+        let read = |id, target| db.compute(h, policy, id, target, 100);
+        assert_eq!(
+            json!(read(within, None)?.value)["value"],
+            json!([i128::MAX, 1])
+        );
+        assert_eq!(
+            json!(read(within, Some(unit))?.value)["value"],
+            json!([2, 1])
+        );
+        rejects(read(outside, None), Problem::Arithmetic)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_point_estimate_and_its_error_bound_do_not_substitute_for_an_exact_number() -> Result<()> {
+    let (mut s, q, unit) = Study::with_unit([1, 1])?;
+    let estimate = s.define(
+        json!({"type":"datatype","constructors":{"estimate":["x","x"]}}),
+        vec![named("component-type", "x", q)],
+    )?;
+    let nominal = s.above(q, unit, 100)?;
+    let lower = s.binary("subtract", q, q, q)?;
+    let nonnegative = s.define(
+        json!({"type":"rule","parameters":["r"],"steps":[
+            {"op":"constant","value":0},{"op":"input","name":"r"},
+            {"op":"greater","left":0,"right":1},{"op":"not","input":2}
+        ]}),
+        vec![named("unit", "0", unit), named("parameter", "r", q)],
+    )?;
+    let conservative = s.define(
+        json!({"type":"evaluator","parameters":["x"],"cases":[
+            {"when":[["estimate","p","r"]],"guard":{"call":"allowed","args":["r"]},
+             "then":{"call":"above","args":[{"call":"lower","args":["p","r"]}]}}
+        ]}),
+        vec![
+            named("parameter", "x", estimate),
+            named("function", "allowed", nonnegative),
+            named("function", "above", nominal),
+            named("function", "lower", lower),
+        ],
+    )?;
+    let policy = s.policy(None)?;
+    let point = s.number(unit, 101)?;
+    let bounded = |r| {
+        s.put(
+            Kind::Occurrence,
+            json!({"value":["estimate","center","radius"]}),
+            vec![
+                link("type", estimate),
+                link("source-input", s.source),
+                named("input", "center", point),
+                named("input", "radius", s.number(unit, r)?),
+            ],
+        )
+    };
+    let wide = bounded(2)?;
+    let cases = [
+        (nominal, point, Standing::Supported),
+        (nominal, wide, Standing::Unresolved),
+        (conservative, point, Standing::Unresolved),
+        (conservative, wide, Standing::Refuted),
+        (conservative, bounded(0)?, Standing::Supported),
+        (conservative, bounded(-1)?, Standing::Unresolved),
+    ]
+    .map(|(rule, input, expected)| {
+        let predicate = if rule == nominal {
+            "reading above 100"
+        } else {
+            "lower bound above 100"
+        };
+        let query = s.submission(rule, json!({"predicate":predicate}), "x", input, policy)?;
+        Ok((query, expected))
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
+    let head = s.db.snapshot("precision", Default::default())?;
+    let mut peer = Archive::memory()?;
+    let h = peer.import_trusted_bundle(&s.db.export(&head, "read")?)?;
+    for (query, expected) in cases {
+        let original = checked(&s.db, h, &query, expected)?;
+        assert_eq!(checked(&peer, h, &query, expected)?, original);
     }
     Ok(())
 }

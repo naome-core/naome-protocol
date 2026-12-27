@@ -1,0 +1,5 @@
+kind: upgrade
+body: Ranked search, model sessions, preparation and search snapshot pins have been removed.
+custom:
+  area: Archive
+  action: Use show or resolve for an exact ID, discover for structured queries and question --head to select a snapshot.

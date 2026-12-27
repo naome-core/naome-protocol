@@ -7,7 +7,7 @@ use std::{
 };
 
 pub(super) const MAGIC: &[u8; 4] = b"NAOF";
-const MAX_HEADER: usize = 32 * 1024;
+pub(in crate::store) const MAX_HEADER: usize = 32 * 1024;
 
 fn put(out: &mut impl Write, bytes: &[u8]) -> Result<()> {
     out.write_all(&(u32::try_from(bytes.len())?).to_be_bytes())?;
@@ -205,7 +205,7 @@ impl Archive {
         tx.execute(
             "INSERT INTO custody_pull_cursors VALUES(?,?,?) ON CONFLICT(target)
              DO UPDATE SET cursor=excluded.cursor,sequence=excluded.sequence WHERE excluded.sequence>sequence",
-            params![target.to_string(), next.to_string(),i64::try_from(delta.sequence)?],
+            params![target, next,i64::try_from(delta.sequence)?],
         )?;
         tx.commit()?;
         Ok(result)

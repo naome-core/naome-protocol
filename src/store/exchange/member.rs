@@ -1,5 +1,6 @@
 //! Read-purpose point disclosure. Its independently pinned cut is never registered as a full head.
 use super::{Archive, Packet, validate};
+use crate::store::scalar;
 use crate::{
     profile::{PUBLIC, allows},
     store::{
@@ -19,15 +20,15 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufReader, Read},
+    io::Read,
 };
 
-const MAX_PROOF_BYTES: usize = 4 * MAX_BYTES + 8 * 1024 * 1024;
-const PROOF_VERSION: u8 = 2;
+pub(super) const MAX_PROOF_BYTES: usize = 4 * MAX_BYTES + 8 * 1024 * 1024;
+pub(super) const PROOF_VERSION: u8 = 2;
 // The member, its profile, both access policies and the public root. Each
 // packet can carry an inventory path and a custody path including their roots.
-const PACKETS_PER_MEMBER: usize = 5;
-const PAGES_PER_MEMBER: usize = PACKETS_PER_MEMBER * 2 * (tree::MAX_DEPTH + 1);
+pub(super) const PACKETS_PER_MEMBER: usize = 5;
+pub(super) const PAGES_PER_MEMBER: usize = PACKETS_PER_MEMBER * 2 * (tree::MAX_DEPTH + 1);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,10 +94,7 @@ impl MemberProof {
     }
 
     pub fn read(reader: impl Read) -> Result<Self> {
-        let mut limited = reader.take(MAX_PROOF_BYTES as u64 + 1);
-        let value = serde_json::from_reader(BufReader::new(&mut limited))?;
-        ensure!(limited.limit() > 0, "member proof byte limit");
-        Ok(value)
+        super::read_json(reader, MAX_PROOF_BYTES as u64, "member proof byte limit")
     }
 }
 
@@ -155,14 +153,7 @@ impl Archive {
                 pending.push(access);
                 wire_bytes += bytes.len() * 2 + 192;
                 ensure!(wire_bytes <= MAX_PROOF_BYTES, "member proof byte limit");
-                packets.insert(
-                    key,
-                    Packet {
-                        id: key,
-                        access,
-                        hex: hex::encode(bytes),
-                    },
-                );
+                packets.insert(key, Packet::new(key, access, &bytes));
             }
             Ok(MemberProof {
                 version: PROOF_VERSION,
@@ -255,20 +246,16 @@ impl Archive {
             rusqlite::TransactionBehavior::Immediate,
         )?;
         let head_key = head.to_string();
-        let mut added_grant = false;
         for (key, (access, bytes)) in contents {
             point::mark_new(&tx, key)?;
             ensure!(
                 insert_bytes(&tx, key, &bytes, access)? == ObjectAvailability::Available,
                 "locally withdrawn point disclosure"
             );
-            added_grant |= tx.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO archive_point_access VALUES(?,?,?)",
-                params![head_key, key.to_string(), access.to_string()],
-            )? != 0;
-        }
-        if added_grant {
-            crate::store::search_index::invalidate_access_scope(&tx, &head_key)?;
+                params![head_key, key, access],
+            )?;
         }
         tx.commit()?;
         Ok(requested.to_vec())
@@ -281,10 +268,11 @@ impl Archive {
         purpose: &str,
     ) -> Result<(Vec<u8>, Id)> {
         if let Some(proved) = self.point_access(head, id)?
-            && !self
-                .db
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM heads WHERE id=?)")?
-                .query_row([head.to_string()], |row| row.get::<_, bool>(0))?
+            && !scalar::<bool>(
+                &self.db,
+                "SELECT EXISTS(SELECT 1 FROM heads WHERE id=?)",
+                [head],
+            )?
         {
             ensure!(
                 purpose == "read",
@@ -297,6 +285,6 @@ impl Archive {
             self.check_access(access, |p| allows(p, purpose))?;
             return Ok((bytes, access));
         }
-        self.resolve_member(&self.active_manifest(head)?, id, purpose, purpose == "read")
+        self.inventory_reader(head)?.resolve_for(id, purpose)
     }
 }

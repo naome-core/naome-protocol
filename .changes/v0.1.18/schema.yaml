@@ -1,0 +1,5 @@
+kind: upgrade
+body: Archive open rejects earlier SQLite layouts including reservation tables and optional indexes. The original files remain unchanged.
+custom:
+  area: Storage
+  action: Create a new archive. Export compatible evidence from the original application before switching and verify it after import.

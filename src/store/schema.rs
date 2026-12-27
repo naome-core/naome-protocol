@@ -5,26 +5,13 @@ use std::sync::LazyLock;
 
 pub(super) const APPLICATION_ID: u32 = u32::from_be_bytes(*b"NAOM");
 pub(super) const ARCHIVE: &str = include_str!("schema.sql");
-pub(super) const SEARCH_INDEX: &str = concat!(
-    include_str!("search_index/schema.sql"),
-    "\n",
-    include_str!("search_index/visibility.sql"),
-    "\n",
-    include_str!("search_index/positions.sql"),
-    "\n",
-    include_str!("search_index/vector_visibility.sql"),
-);
-
 type Catalog = Vec<String>;
 
 // SQLite stores each explicit table, index, view and trigger definition in its catalog.
-// Derive both valid states from the SQL used to create them.
-static EXPECTED: LazyLock<Result<(Catalog, Catalog)>> = LazyLock::new(|| {
+static EXPECTED: LazyLock<Result<Catalog>> = LazyLock::new(|| {
     let db = Connection::open_in_memory()?;
     db.execute_batch(ARCHIVE)?;
-    let archive = catalog(&db)?;
-    db.execute_batch(SEARCH_INDEX)?;
-    Ok((archive, catalog(&db)?))
+    catalog(&db)
 });
 
 fn catalog(db: &Connection) -> Result<Catalog> {
@@ -68,16 +55,6 @@ fn same_definition(left: &str, right: &str) -> bool {
     }
 }
 
-/// Archive open validates the entire catalog. One table distinguishes the optional index.
-pub(super) fn search_installed(db: &Connection) -> Result<bool> {
-    Ok(db
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-         WHERE type='table' AND name='rep_search_heads' COLLATE NOCASE)",
-        )?
-        .query_row([], |row| row.get(0))?)
-}
-
 pub(super) fn check(db: &Connection) -> Result<()> {
     let owner: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     ensure!(
@@ -85,17 +62,15 @@ pub(super) fn check(db: &Connection) -> Result<()> {
         super::ArchiveError::UnsupportedArchiveSchema
     );
     let actual = catalog(db)?;
-    let (base, indexed) = EXPECTED
+    let expected = EXPECTED
         .as_ref()
         .map_err(|e| anyhow!("cannot load the current archive schema: {e}"))?;
     ensure!(
-        [base, indexed]
-            .iter()
-            .any(|expected| expected.len() == actual.len()
-                && expected
-                    .iter()
-                    .zip(&actual)
-                    .all(|(a, b)| same_definition(a, b))),
+        expected.len() == actual.len()
+            && expected
+                .iter()
+                .zip(&actual)
+                .all(|(a, b)| same_definition(a, b)),
         super::ArchiveError::UnsupportedArchiveSchema
     );
     Ok(())

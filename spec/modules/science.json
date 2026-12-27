@@ -1,0 +1,4501 @@
+{
+  "examples": {
+    "bound": {
+      "parameters": [
+        "x"
+      ],
+      "steps": [
+        {
+          "name": "x",
+          "op": "input"
+        },
+        {
+          "op": "constant",
+          "value": [
+            3,
+            1
+          ]
+        },
+        {
+          "left": 0,
+          "op": "greater",
+          "right": 1
+        }
+      ],
+      "type": "rule"
+    },
+    "count": {
+      "parameters": [],
+      "predicate": "sample-reports",
+      "steps": [
+        {
+          "compare": {
+            "equal": "count"
+          },
+          "key": "respondent",
+          "op": "observe",
+          "role": "response",
+          "subject": "population",
+          "test": "distinct"
+        }
+      ],
+      "type": "rule"
+    },
+    "datatype": {
+      "constructors": {
+        "P": [],
+        "Q": [],
+        "implies": [
+          "self",
+          "self"
+        ]
+      },
+      "type": "datatype"
+    },
+    "decreases": {
+      "parameters": [],
+      "predicate": "two-decreases",
+      "requires": [
+        2
+      ],
+      "steps": [
+        {
+          "compare": {
+            "above": "threshold"
+          },
+          "field": "days",
+          "matching": [],
+          "op": "observe",
+          "projection": [
+            "last",
+            "first"
+          ],
+          "role": "left",
+          "test": "difference",
+          "unit": "unit"
+        },
+        {
+          "compare": {
+            "above": "threshold"
+          },
+          "field": "days",
+          "matching": [],
+          "op": "observe",
+          "projection": [
+            "last",
+            "first"
+          ],
+          "role": "right",
+          "test": "difference",
+          "unit": "unit"
+        },
+        {
+          "key": "participant",
+          "op": "observe",
+          "roles": [
+            "left",
+            "right"
+          ],
+          "test": "distinct"
+        },
+        {
+          "left": 0,
+          "op": "and",
+          "right": 1
+        }
+      ],
+      "type": "rule"
+    },
+    "detach": {
+      "cases": [
+        {
+          "then": "y",
+          "when": [
+            [
+              "implies",
+              "x",
+              "y"
+            ],
+            "x"
+          ]
+        }
+      ],
+      "parameters": [
+        "major",
+        "minor"
+      ],
+      "type": "evaluator"
+    },
+    "embedding": {
+      "field": "positions",
+      "frame": "reference_frame",
+      "limit": "max_ticks",
+      "op": "observe",
+      "probe": [
+        "low",
+        "high"
+      ],
+      "projection": "projection",
+      "samples": "trace",
+      "source": "source-profile",
+      "target": "target-profile",
+      "test": "embedding",
+      "unit": "unit"
+    },
+    "facts": {
+      "left": [
+        "standing",
+        "a"
+      ],
+      "overlap": [
+        "shared_source",
+        "a",
+        "b"
+      ],
+      "right": [
+        "standing",
+        "b"
+      ]
+    },
+    "json": {
+      "type": "json"
+    },
+    "machine": {
+      "parameters": [
+        "program"
+      ],
+      "type": "machine"
+    },
+    "observation": {
+      "arm": "A",
+      "costs": {
+        "samples": 15
+      },
+      "id": "r2",
+      "task": "<ID>",
+      "value": {
+        "estimate": [
+          7,
+          5
+        ],
+        "omitted": [
+          "sensor-3"
+        ]
+      }
+    },
+    "portable_frames": {
+      "bytes": "4100",
+      "input_hex": "0200000041001000000001000000000000000200000000000000",
+      "number": [
+        1,
+        2
+      ]
+    },
+    "proof": {
+      "cases": [
+        {
+          "then": {
+            "assume": "p"
+          },
+          "when": [
+            [
+              "p"
+            ]
+          ]
+        },
+        {
+          "then": {
+            "assume": "pq"
+          },
+          "when": [
+            [
+              "pq"
+            ]
+          ]
+        },
+        {
+          "then": {
+            "args": [
+              {
+                "args": [
+                  "a"
+                ],
+                "call": "self"
+              },
+              {
+                "args": [
+                  "b"
+                ],
+                "call": "self"
+              }
+            ],
+            "call": "detach"
+          },
+          "when": [
+            [
+              "apply",
+              "a",
+              "b"
+            ]
+          ]
+        }
+      ],
+      "parameters": [
+        "proof"
+      ],
+      "type": "evaluator"
+    },
+    "proof_bindings": [
+      "For examples.detach link both parameters and result-type to examples.datatype. The repeated x checks the antecedent in modus ponens.",
+      "A second evaluator checks proof trees. Declare the tree type and two assumptions, each with a type link to the formula datatype.",
+      {
+        "constructors": {
+          "apply": [
+            "self",
+            "self"
+          ],
+          "p": [],
+          "pq": []
+        },
+        "type": "datatype"
+      },
+      {
+        "type": "assumption",
+        "value": [
+          "P"
+        ]
+      },
+      {
+        "type": "assumption",
+        "value": [
+          "implies",
+          [
+            "P"
+          ],
+          [
+            "Q"
+          ]
+        ]
+      },
+      "Bind parameter proof to the tree type and result-type to examples.datatype. Bind function detach to examples.detach. Bind assumption p and pq to the first and second assumptions respectively.",
+      "This checker derives [\"Q\"] from [\"apply\",[\"pq\"],[\"p\"]]. Reversing the premises leaves the inference open. The checker, its inference rule and both assumptions are independently selectable definitions. A verifier must still consider whether the chosen calculus and axioms are justified."
+    ],
+    "relation": {
+      "from": "occurrence",
+      "meaning": "test-of",
+      "role": "investigates",
+      "to": "question",
+      "type": "relation"
+    },
+    "restricted_proof": [
+      "The mathematics packet uses the definitions in rules.definitions. The Claim binds an evaluator to the goal [\"least\",[\"zero\"],[\"containing-zero\"]]. The proof supplies membership and a lower bound. The introduction rule matches the latter against an independently admitted assumption. The question view displays a formal goal as JSON, separate from authored text.",
+      "The extension tests whether every nonempty finite set contains zero. Its restricted link identifies the narrower proposition for context. The rule checks the supplied witness independently of the narrower proof. A singleton-0 contains zero. A singleton-1 carries the remaining bits of a positive natural after its leading one. The empty suffix represents one, the suffix [\"1\"] represents three. Concatenation joins bit strings. A union is a counterexample only if both children exclude zero. The evaluator accepts positive singletons and recursively checks unions. Zero or a malformed witness leaves the argument open. The rule requires a verified counterexample before returning false. The calculation cites the witness Occurrence and its source. Withdrawing the narrower proof does not remove the counterexample."
+    ],
+    "survey": "In a survey, count response records by respondent, with population naming the Claim subject. An unbound sample has no upper bound. A population claim needs more than a count. For example, an all test on sampling_frame can select non-rider-coverage or population-coverage, and a present test on comparison can select causal-identification or causal-comparison. In both cases open the selected task. The study defines those names and conditions.",
+    "token_match": {
+      "hex": "4e45",
+      "term": [
+        "pair",
+        [
+          "north"
+        ],
+        [
+          "east"
+        ]
+      ]
+    },
+    "tokens": {
+      "constructors": {
+        "east": [],
+        "north": [],
+        "pair": [
+          "self",
+          "self"
+        ]
+      },
+      "tokens": {
+        "east": "45",
+        "north": "4e",
+        "pair": ""
+      },
+      "type": "datatype"
+    },
+    "unit": {
+      "factor": [
+        7,
+        3
+      ],
+      "symbol": "q",
+      "type": "unit"
+    },
+    "witness_rule": "For example, test a claim of independent witnesses by following the manuscript edges on transcription records. A shared ancestor refutes independence. Without one, request independent custody evidence. See examples.witnesses.",
+    "witnesses": [
+      {
+        "op": "observe",
+        "parent": "manuscript",
+        "role": "transcription",
+        "test": "shared"
+      },
+      {
+        "input": 0,
+        "op": "not"
+      },
+      {
+        "condition": 1,
+        "op": "open",
+        "yes": "independent-custody"
+      },
+      {
+        "left": 1,
+        "op": "and",
+        "right": 2
+      }
+    ]
+  },
+  "generated": {
+    "capabilities": {
+      "science": {
+        "admission_role": "admit-definition",
+        "argument_admission_role": "admit-argument",
+        "auditor_role": "admit-auditor",
+        "claim_input_role": "claim-input",
+        "comparison_rules": [
+          "defined-study"
+        ],
+        "default_limits": {
+          "arity": 32,
+          "depth": 16,
+          "program_steps": 256,
+          "source_bytes": 1024
+        },
+        "definition_types": [
+          "base_dimension",
+          "dimension",
+          "quantity",
+          "point",
+          "unit",
+          "vocabulary",
+          "bytes",
+          "json",
+          "text",
+          "format",
+          "structure",
+          "sequence",
+          "method",
+          "rule",
+          "datatype",
+          "assumption",
+          "evaluator",
+          "machine",
+          "wasm",
+          "relation"
+        ],
+        "distinct_operands": {
+          "default_identity": "record",
+          "identity_field": "key",
+          "min_roles": 2,
+          "roles_from": "occurrence"
+        },
+        "evidence": {
+          "claim_role": "evidence-rule",
+          "conversion_role": "source-unit",
+          "correction_role": "calibration",
+          "interval_bindings": [
+            "range-unit",
+            "lower",
+            "upper"
+          ],
+          "score_request": "score_only"
+        },
+        "execution_evidence": {
+          "command": "verify-execution",
+          "plan_role": "admit-procedure",
+          "policy_field": "require_execution",
+          "proof_role": "execution-proof",
+          "trusted_roles": [
+            "procedure",
+            "readback"
+          ]
+        },
+        "generate": {
+          "command": "propose",
+          "output": "json_plan_fields",
+          "question_parameter": "question"
+        },
+        "goal_predicate": "derivable",
+        "goal_type_role": "goal-type",
+        "judgment_role": "judgment",
+        "machine_operations": [
+          "initialize",
+          "halt",
+          "step",
+          "output"
+        ],
+        "machine_role": "run-machine",
+        "mapping_role": "admit-mapping",
+        "max_arity": 1024,
+        "max_depth": 32,
+        "max_evaluator_cases": 100000,
+        "max_items": 1024,
+        "max_links": 1027,
+        "max_machine_transitions": 100000,
+        "max_program_steps": 100000,
+        "max_result_nodes": 8192,
+        "max_term_nodes": 1024,
+        "max_token_bytes": 256,
+        "method": "defined-rule",
+        "numbers": {
+          "approximation": "defined_type",
+          "fraction": "reduced_i128",
+          "literal": "exact_decimal",
+          "wasm_fraction_bits": 64
+        },
+        "observation_tests": [
+          "difference",
+          "registration",
+          "distinct",
+          "all",
+          "present",
+          "shared",
+          "related",
+          "embedding"
+        ],
+        "relation_operands": [
+          "from_field",
+          "to_field",
+          "qualifier"
+        ],
+        "relation_role": "use-relation",
+        "reports": {
+          "alternatives": "condition",
+          "authority": "outcome",
+          "claim_role": "report-rule",
+          "parameter": "type",
+          "sources": "source-input",
+          "values": "values"
+        },
+        "rule_role": "science-rule",
+        "scope": "science-definition/1",
+        "selector_operands": [
+          [
+            "correction",
+            "use"
+          ],
+          [
+            "correction",
+            "byte_start",
+            "byte_end"
+          ]
+        ],
+        "selector_role": "compare-selector",
+        "source_audit": {
+          "optional_execution_parameters": [
+            "proof",
+            "inputs"
+          ],
+          "parameters": [
+            "source",
+            "value"
+          ],
+          "policy_field": "require_audit",
+          "role": "audit-source"
+        },
+        "source_interpretation": {
+          "chunk_field": "chunk_bytes",
+          "end_exclusive": true,
+          "max_bytes": 134217728,
+          "max_chunk_bytes": 4194304,
+          "max_chunks": 1024,
+          "policy_field": "require_source_bytes",
+          "role": "interpret",
+          "window": "byte_range"
+        },
+        "study_roles": [
+          "question",
+          "plan",
+          "context"
+        ],
+        "synthesis_facts": {
+          "binary": [
+            "shared_source",
+            "same_citations",
+            "shared_derivation",
+            "same_assumptions",
+            "shared_assumption"
+          ],
+          "derived": [
+            "argument",
+            "measure"
+          ],
+          "series": {
+            "all_arguments_order": "argument_id",
+            "maximum": 1024,
+            "order": "argument_label",
+            "role": "series"
+          },
+          "unary": [
+            "standing",
+            "conditional",
+            "method",
+            "checked",
+            "source_bytes",
+            "source_handling",
+            "execution",
+            "audit",
+            "cited",
+            "value",
+            "evidence"
+          ]
+        },
+        "synthesis_role": "synthesis",
+        "wasm": {
+          "abi": "nao-wasm/1",
+          "block_bytes": 256,
+          "encoding": "hex",
+          "exports": [
+            "memory",
+            "nao_alloc",
+            "nao_eval"
+          ],
+          "fuel_per_step": 1024,
+          "imports": false,
+          "max_grant": {
+            "fuel": 102400000,
+            "pages": 256
+          },
+          "max_module_bytes": 1048576,
+          "max_value_bytes": 4194304,
+          "page_bytes": 65536,
+          "role": "run-wasm",
+          "validator_role": "validator"
+        }
+      },
+      "science_problems": {
+        "with_input": [
+          "invalid_science_definition",
+          "science_input_unavailable",
+          "unadmitted_definition",
+          "unadmitted_argument",
+          "unchecked_argument_value",
+          "unadmitted_mapping",
+          "source_bytes_unchecked",
+          "unadmitted_auditor",
+          "source_audit_required",
+          "source_audit_failed",
+          "execution_proof_required",
+          "invalid_execution_proof",
+          "invalid_source_range",
+          "invalid_generated_plans",
+          "source_byte_budget_exhausted",
+          "machine_not_authorized",
+          "machine_transition_limit",
+          "wasm_not_authorized",
+          "invalid_wasm_module",
+          "wasm_fuel_exhausted",
+          "wasm_memory_limit",
+          "wasm_execution_trap",
+          "invalid_wasm_result",
+          "invalid_typed_bytes",
+          "no_matching_case",
+          "source_bytes_mismatch",
+          "unbound_scientific_evidence"
+        ],
+        "without_input": [
+          "invalid_science_record",
+          "synthesis_argument_mismatch",
+          "judgment_evidence_incomplete",
+          "typed_judgment_has_no_standing",
+          "synthesis_premise_challenged",
+          "outside_science_scope",
+          "incompatible_science_types",
+          "unsupported_unit",
+          "undefined_arithmetic",
+          "unmet_prerequisite",
+          "conclusion_mismatch",
+          "science_budget_exhausted",
+          "science_depth_limit",
+          "science_limit"
+        ]
+      }
+    },
+    "science_ceilings": {
+      "arity": 1024,
+      "depth": 32,
+      "program_steps": 100000,
+      "source_bytes": 134217728
+    }
+  },
+  "rules": {
+    "definition_admission": {
+      "authority": "Use ordinary research records, snapshots and access descriptors. A name, symbol or version string never identifies a meaning. Use the complete record ID. A recipient chooses each admissible definition separately through an unqualified admit-definition edge on its research-policy. Transfer, references and admission of a parent grant no other admission or access. Unknown definitions may travel as research data. Leave a dependent judgement open if an operation cannot be interpreted.",
+      "bindings": "Labels contain 1 to 256 UTF-8 bytes, no control characters and at least one non-whitespace character. Compare text literally. Definition links have empty qualifiers unless specified. Each (role, qualifier) occurs once. A source-input may carry a locator. Indexed links use canonical decimal zero-based qualifiers. Require all listed members and bindings and reject unexpected ones in the typed calculation.",
+      "data": "Data types are quantity, point, vocabulary, bytes, json, text, format, structure, sequence and datatype IDs. Programs and assumptions have separate roles.",
+      "envelope": "Use a Profile with label subject and scope science-definition/1. Supply exactly version (local label), domain (study scope or * for general applicability) and definition matching schema Definition.",
+      "lineage": "Bind one source-input for the reference material and one responsible for the party or attribution statement. An optional previous-version identifies a definition with a different version label. Keep the full lineage for access and replay. Following that edge alone neither uses the predecessor as a premise nor admits it. Any other active path to the predecessor still counts for notices. Never replace a reference in place.",
+      "numbers": "Accept an exact JSON number or [n,d] with signed 128-bit integer tokens in lowest terms and d positive. Convert decimals exactly. Excluding zero, require at most 165 significant digits and a power of ten from -126 to 38 after stripping insignificant zeros. Reduce exact intermediate ratios at each arithmetic result and after an entire affine conversion. Compare exactly. Division by zero and reduced components outside signed 128 bits leave the calculation open. Return a reduced pair. For the narrower binary interface use rules.portable."
+    },
+    "definitions": {
+      "assumption": "Supply a closed term as value and a type link to its datatype. This is an independently admitted premise.",
+      "base_dimension": "Its own ID supplies an independent axis.",
+      "bytes": "An arbitrary octet string, including the empty string.",
+      "datatype": "Define a family of terms as in rules.terms.",
+      "dimension": "powers is an array of up to 32 nonzero signed 8-bit exponents. Link factor at each index to a dimension. Sum the powered vectors in order, cancelling zeros. Empty powers give a dimensionless quantity. Keep at most 32 axes with exponents between -64 and 64.",
+      "evaluator": "Define a function or decision by cases as in rules.evaluators.",
+      "format": "A distinct binary type with a validator under rules.values.",
+      "json": "One research JSON value of any shape under this exact definition ID. Apply rules.values.json to every producer and consumer.",
+      "machine": "Define state transitions and their result as in rules.machines.",
+      "method": "Run rules.programs with a declared result-type link.",
+      "point": "Bind difference to a linear quantity on the same axis.",
+      "quantity": "Bind dimension to a dimension definition. Two quantities with equal dimensions still have distinct meanings.",
+      "relation": "Interpret directed links as in rules.relations.",
+      "rule": "Use rules.programs with a Boolean result. For a predicate with empty parameters use rules.observation_binding.",
+      "sequence": "Link item-type to the type of each member.",
+      "structure": "One field-type link per named field, qualified by its label. Require 1 through max_items fields.",
+      "text": "A JSON string under this definition ID. Require at least one non-whitespace character, or the empty string if allow_empty is true. Preserve the exact string. Use the same JSON encoding, ScientificValue and limits as for json.",
+      "unit": "Supply a symbol label and positive factor. An optional offset defaults to [0,1] and must be zero for linear quantities. Bind quantity to a quantity or point. Reference value = reading * factor + offset. Invert only within the identical quantity or point definition.",
+      "vocabulary": "terms is a list of 1 through max_items distinct labels.",
+      "wasm": "Supply a portable function as in rules.portable."
+    },
+    "evaluators": {
+      "binding": [
+        "Declare parameters and parameter links as in rules.programs. A result-type link declares a value-returning function. Without it, require a Boolean. An evaluator may call or be called by another evaluator, method or rule subject to these signatures. Its cases array contains 1 to program_steps objects with when, optional guard and then. Validate every pattern, expression and named import before selecting a case, including unreached branches. A predicate that reads assessment evidence cannot serve as a function import, even with no arguments. Use one definition admission per exact referenced ID. There is no host code, I/O, clock, random state or implicit lookup in an evaluator.",
+        "Match the when array in parameter order, one pattern per parameter. A label binds the value to a variable local to that case. \"_\" matches anything and never binds. Repeating a variable requires the same type and equal values. A constructor pattern matches the exact constructor and recursively matches its operands in order. Compare terms by type, constructor and ordered operands. Compare numeric leaves on the reference scale, symbols by vocabulary and term, bytes and format values by schema and bytes, json values under rules.values.json, and groups by schema and record ID."
+      ],
+      "charges": [
+        "Bind signature first then clauses in declaration order. Visit each pattern in parameter order, guard even when implicit, then result, each in preorder. Charge one per visited constructor pattern, variable, wildcard, literal Boolean or expression. A non-self call or assumption also requests its definition at the point of binding, before its arguments, even for a repeated imported name. Bind each first definition recursively. A datatype binds constructor labels in UTF-8 order, slots in listed order, requesting each distinct non-self component name just once. A self slot and a self call during binding request nothing. An assumption requests its type then constructs its literal.",
+        "Construct goal, assumption and input terms from leaves up, charging the full expanded node count of every constructed subtree. No additional visit charge for reading a constructor literal. A named embedded operand is loaded separately as data and consumed once. An input Occurrence requests its type even when cached. Construction during expression evaluation costs both the expression visit and the expanded subtree. Variable reads and assumption reads during evaluation only charge the expression. Record only assumptions actually read in Calculation.assumptions.",
+        "At runtime charge each pattern node visited, stopping a mismatch before remaining children or parameters. Charge a repeated variable's comparison as well (expanded nodes for a term). Charge the guard only after matching, and the result only after a true guard. At a call first charge the call expression, then evaluate its arguments left to right, then request the callee definition even when cached, including a non-tail self call. A direct tail self call skips that request. No extra debit on ordinary program entry. Finally construct the goal and charge equality on the result.",
+        "For examples.proof_bindings with no external slots or tokens, bind proof, tree and formula, then p and pq as used by the first two clauses. Each assumption requests formula. The literal P costs 1 and implies(P,Q) costs 1+1+3. In the third clause request detach before binding its two self-call operands. Detach requests formula three times, binds four pattern nodes, the default guard and the variable result. Load the proof Occurrence and request tree. Construct apply(pq,p) at cost 1+1+3. The first two cases fail at their roots, the third matches three nodes. Evaluate its guard, then both recursive calls, each of which requests proof. Visit pq after one mismatch and p with none. Request detach and visit its four pattern nodes, compare repeated x on P at cost 1, evaluate guard and y, construct Q and compare it at cost 1 each."
+      ],
+      "expressions": {
+        "assumption": "{\"assume\":\"a\"} reads the value of the assumption edge qualified a.",
+        "call": "{\"call\":\"f\",\"args\":[...]} evaluates arguments left to right and invokes function f (qualifier) in declared parameter order. Reserve self in both import roles for recursion without a link.",
+        "constructor": "[tag,expr,...] constructs a term of the expected type.",
+        "variable": "A string reads its bound variable. A Boolean is literal."
+      },
+      "order": "Names are labels. Each imported name must be used. Bind repeated imports of the same role and name to a single edge. Select the first matching case whose Boolean guard is true. An omitted guard is true. A failed calculation in a guard or result propagates immediately. Only a pattern mismatch or a computed false guard proceeds to the next case. If none applies, return no_matching_case with the evaluator ID."
+    },
+    "execution": [
+      "The investigator records a procedure as a Plan. Bind question to a Question in the same subject and scope. Bind program and environment to blobs. Each input names a blob by a unique nonblank qualifier. Other links are unqualified. Specify parameters, worker (public key), valid (inclusive pair of unsigned integer times) and limits (nonblank unit names to unsigned integer ceilings). Sign under role procedure in the study scope. This describes the method and its conditions.",
+      "A worker signs an Occurrence under readback in the same scope. Use the Plan's subject and scope, and unqualified links to the plan and procedure-signature. Supply exactly three fields, execution, time and spent. Require the time within valid. Use exactly the units in limits, each amount unsigned and within the corresponding limit. For observed execution link outcome to the exact output blob and optionally trace to a further evidence blob. For not-executed omit both links and report zero spent for every unit.",
+      "The recipient links the exact Plan by admit-procedure on its Policy and admits procedure and readback keys separately. Verify both signatures in research-policy context. Match the worker to the Plan and verify the cited artifacts at the selected horizon. verify-execution also checks the independently supplied plan ID. A valid account establishes what the signers attested. Physical execution, clock accuracy and the completeness of the account need independent evidence.",
+      "A typed citing Occurrence may bind execution-proof to the readback attestation. Require observed execution in the same study and match source-input to the exact output blob. Record the verified signature in calculation.executions by citing record. Charge eight operations plus one per named input and read the artifacts under the calculation's byte budget. A Policy with require_execution true requires such a proof on each cited observation. Combine it with require_source_bytes to check the interpretation of those output bytes as well. A missing proof leaves execution_proof_required, an invalid one invalid_execution_proof. Ordinary assessment still checks notices against the dependencies."
+    ],
+    "instructions": {
+      "add": "left and right are the same linear quantity, or a point and its difference in either order.",
+      "and": "Boolean conjunction of left and right. Propagate unknown for an unknown operand.",
+      "at": "sequence selects a sequence. Read the indicated index.",
+      "call": "Bind function to a program. Supply args in parameter order.",
+      "choose": "Boolean condition selects yes or no of identical type.",
+      "constant": "value is a fraction. Bind unit.",
+      "decide": "Read all three required conditions in order (when, support, refute). Require earlier register indices for all three. Return true only for (true,true,false) and false only for (true,false,true). All other combinations give unknown, including a false guard and any unknown operand. A false guard does not fail a prerequisite or erase a score already recorded. This instruction itself emits no task.",
+      "divide": "Divide left by right on the reference scale. Bind result-kind to a linear quantity of the quotient dimension. Reject division by zero. No point operands in a product or quotient.",
+      "equal": "Compare like scalars, bytes, JSON values, terms or Booleans at left and right.",
+      "field": "record selects a structure. Read field name.",
+      "fold": "Bind function to a value-returning program. Start with initial. All aligned sequences must have the same length as sequence. At each index pass accumulator, sequence member, corresponding aligned members in order and any extra args. Preserve the accumulator type. Omitted aligned and args are empty. With zero members check the already bound signature against the accumulator, item types and extra arguments and require its return type to equal the accumulator type. Return the initial value without a call or a definition request. As with other instructions, pending operands require the signature lookup and yield a pending result.",
+      "greater": "Strictly compare numbers of identical kind at left and right.",
+      "input": "name selects a parameter.",
+      "is_integer": "Require a scalar input. Return true exactly when the reduced denominator in reference units is one. A pending scalar yields an unknown truth value.",
+      "length": "Count the members of sequence. Bind result-kind to a dimensionless linear quantity. Return the reference count.",
+      "multiply": "Multiply left and right on the reference scale. Bind result-kind to a linear quantity of the product dimension.",
+      "not": "Negate Boolean input.",
+      "observe": "Read evidence under rules.observation_binding and dispatch test according to rules.observations.",
+      "open": "The open instruction takes a Boolean condition register and a yes task label. When false use the optional no label. For a known condition with no selected label return true. With a label, record the task and return unknown. An unknown condition selects neither task and returns unknown.",
+      "or": "Boolean disjunction of left and right. Propagate unknown for an unknown operand.",
+      "ranges": "Predicate only. Require exactly one unqualified link each named lower, upper and range-unit for the program. Reuse these bindings at every ranges step. Look up both endpoint program definitions in that order then the Unit definition, charging each even when cached. Defer the result-kind link (Sequence of quantity Q), qualified by decimal step index, until the indexed import pass. Require a named operand other than calibration or the special reading role, a field label, optional distinct label, minimum > 0 and fewer than arity known args. Validate the role. The bound Unit must have quantity Q and its symbol must exactly equal Claim.unit. For difference true require a linear quantity. With Argument calibration require its mode and the Argument event. Without calibration forbid the reading role. After checking all role bindings, take each Occurrence ID once in first-link order. Require at least minimum IDs in Claim context or fail with unmet_prerequisite. A second qualifier on the same record never supplies another observation. Only omission disables the optional distinct field check. Reject null. Each must have exactly the same optional calibration, same unit symbol and, for calibrated records, matching mode and event. Each requested distinct field is a nonblank unique string. Read field as a fraction or, if difference true, a pair of signed i64 positions and use last minus first. Convert the measured number x to x * factor + offset of the range-unit. For each member call lower then upper at depth one with that normalized quantity Q (no unit) followed by args. Require results of Q, convert each endpoint y back to (y - offset) / factor and require integral results with low <= high. Retain pairs in order in the stated unit. Record arithmetic replay on these occurrence IDs. Retain the latest ranges as intervals, hull [min(low),max(high)] and joint [max(low),min(high)], preserving a reversed last pair for empty intersection. Return the four endpoints in this order as normalized numbers of Q (apply factor and offset again). During execution do not look up the result kind or charge again for calibration coordinates. Charge one source read per occurrence, then one definition lookup for each endpoint call (including cache hits) plus the called program at depth one. Creating the four-member sequence is free. Each step retains its own sequence even when later steps use the same result kind. Only the last ranges step supplies the measurement branch. Ordinary at instructions charge one step each and return the zero-based member without another lookup.",
+      "read": "Predicate only. Bind result-kind by decimal step index. Use role claim for the target Claim, calibration for Calibration or a named operand (excluding claim, science-rule, input, reading and calibration) for Occurrence, Plan or Guarantee. Except for Claim, validate the role binding and read one matching Argument target for one step and an original citation. Require Claim context except that Calibration need only match scope. For Calibration substitute the active correction Notice after reading the original. Require equality of one target per listed links role between selected source and Argument. Require every matching field equal to its specified string. Both lists default empty. Without field, forbid index and conversion and use the entire fields object as JSON input. Otherwise select the named field then optional zero-based array index. Decode as a reported value. For a Unit result require matching unit symbol and normalize the fraction. With convert true, bind a nonempty source-unit map qualified by exact unit symbol, normalize with the unit named by source.unit, and require the resulting quantity equal result-kind. All converting reads share the program's source-unit links. For each such instruction visit the definitions in symbol order at binding, charging cache hits as usual. As for ranges, defer the indexed result-kind definition lookup until all steps and signatures have been bound. During execution, beyond the instruction charge, Claim is free and the original source costs one operation, with no second read charge for a replacement. For a convertible or Unit field, charge one definition lookup for the actual Unit at depth one even when cached. The unit symbol is free. For other selected fields charge the reported-value decoder at depth one. For whole fields use JSON input block charges without this decoder. For Calibration require an explicit field on the original excluding mode, interval, action, unit and reason. A non-Claim, non-Calibration source with a calibration edge must bind exactly the Argument calibration.",
+      "score": "Predicate only, at most once. Map the input condition true, false or unknown to pass, fail or unknown. The score is a separate output. Forbid references to this step as an operand or prerequisite. As the last instruction it leaves the scientific conclusion unknown. An unknown prerequisite also makes the score unknown.",
+      "subtract": "Subtract like quantities, a difference from its point, or like points to obtain their difference. Use left and right.",
+      "symbol": "term belongs to the linked vocabulary."
+    },
+    "interpretation": {
+      "facts": {
+        "audit": "as for execution, counting successfully audited observations (rules.sources) instead of verified outputs",
+        "checked": "yes if the warrant and required source checks succeeded, otherwise no. A completed check may still yield an unresolved scientific conclusion.",
+        "cited": "yes if at least one source is cited, otherwise no",
+        "conditional": "conditional_result, or none if absent",
+        "execution": "all, partial or unchecked according to how many citations bind a verified external output (rules.execution), unknown without a calculation or citations",
+        "method": "submitted argument method name",
+        "same_assumptions": "yes or no for equal sets of assumption IDs read",
+        "same_citations": "yes or no for identical sets of (citing record, source) pairs, unknown if either set is empty",
+        "shared_assumption": "yes or no for a nonempty intersection of those sets",
+        "shared_derivation": "yes or no for a common intermediate Derivation ID",
+        "shared_source": "yes or no for intersecting sets of directly cited source IDs, unknown if either set is empty",
+        "source_bytes": "all if every citing Occurrence matched the whole source, partial for some, unchecked for no matches, unknown if the argument has no citations",
+        "source_handling": "Use exact for a whole match, then interpreted for a source program, then excerpt for a partial read and reported otherwise. Use mixed for different methods and unknown without a calculation or citations.",
+        "standing": "supported, refuted, contested or unresolved when the argument supplies an ordinary standing"
+      },
+      "labels": "Resolve each request from the argument evidence computed in this query. For label requests construct a nullary term in the parameter's exact datatype. An unavailable constructor leaves the interpretation open. Unary requests take one argument label and binary requests take two.",
+      "resolution": [
+        "shared_derivation, same_assumptions and shared_assumption yield unknown unless both arguments have a local calculation. Two empty assumption sets are equal and have no common element. Different annotations may cite the same underlying file even when shared_source returns no. Distinct IDs do not establish independence. Exact bytes do not establish accurate measurement or interpretation. Any source rating, uncertainty model, aggregation or proposed action belongs to the selected program and its declared premises.",
+        "Two unary requests return data directly. For [\"value\",\"a\"] pass the closed calculated value of argument a to a parameter of the same type. For [\"evidence\",\"a\"] pass JSON bytes with the Claim fields under claim, the Boolean checked, the argument evidence under argument and its checks and branches under their own names. Rebase the two half-open ranges in argument to start at zero within the supplied slices. Both requests record the argument ID as the resolved fact. A diagnostic synthesis can inspect a failed check through evidence. It cannot use that calculation through value or derived (unchecked_argument_value).",
+        "To pass a checked intermediate result to a program, use a request [\"derived\",\"a\",\"metric\"] and a measure link qualified by metric. Require an actual Derivation ID in the calculation for argument a, with the same study and the exact parameter type. The resolved fact records that ID. A reported value supplied alongside the arguments cannot replace a calculated result. Use only closed results here and in rules.review. Numbers, symbols, bytes, format and json values, truth values and constructor terms with closed components are closed. A group needs the originating calculation's member table. Unknown is never a value for a typed contribution.",
+        "To work across a selection with one parameter, supply a series link qualified by the parameter name instead of a facts entry. The target is a Derivation in this study. Its sole field, fact, names a unary request in generated.capabilities.science.synthesis_facts or \"derived\". Supply the argument labels in the main interpretation as usual. For \"derived\", the series must link one measure per label, qualified by that label, under the same checks as a single intermediate. Otherwise supply no measures. Retain the type and value of each projection. The series forms a sequence in ascending UTF-8 order of the argument labels, independent of query order. The receipt identifies each series by parameter. An empty facts object is valid when a series supplies a parameter. Each series and the selection itself have at most max_items members, subject to the total link bound. Charge one operation per member and one per measure read.",
+        "For a method reusable on a new selection, set the Derivation fields to {\"facts\":{},\"all_arguments\":true}. Omit argument links and supply at least one series. The labels are the complete argument ID strings, sorted by UTF-8 bytes. Include every selected Argument exactly once. For example, a series pointing to {\"fact\":\"value\"} can pass a sequence of interpretations to a method that returns a distribution and dissenting opinions in a newly defined format. Do not silently drop a missing value.",
+        "Check the dependency closure, access, corrections and withdrawals for the interpretation before deciding whether required notices are covered. Execute the method only at a complete required horizon. A successful synthesis includes derivation, the resolved facts by parameter and the complete calculation. A question view reports the recorded synthesis alongside the reported standing. An unsuccessful interpretation opens a synthesis or judgment task with the machine-readable reason in criterion. Use synthesis_argument_mismatch for a changed selection or an unused argument, and synthesis_premise_challenged for a blocking notice. An incomplete required horizon cannot yield a synthesis. A synthesis never votes on the claim, clears a conflict or replaces an individual result.",
+        "A primary judgment starts with {\"status\":\"open\",\"derivation\":\"<ID>\"}. Require a complete horizon and notice scan, an empty frontier, every selected argument checked and a closed calculation result. An unchecked argument or indeterminate result leaves judgment_evidence_incomplete. On success return judgment with status \"issued\", derivation, facts, any series and calculation. Read the conclusion from calculation.value. Both statuses are distinct from an ordinary unresolved standing. Keep the supporting checks and tasks in either case. Review a primary judgment as a whole. It has no standing for a delegated ordinary claim or an individual branch condition."
+      ],
+      "selection": [
+        "The Policy may select one unqualified synthesis or judgment edge. A synthesis interprets an ordinary assessment while preserving its standing. A judgment supplies the primary conclusion. In that case receipt.result is null throughout, including on failure. Never infer a standing by applying the ordinary aggregation table afterwards.",
+        "The target of either edge is a Derivation in the Claim's subject and scope. Link method to an admitted program and each selected Argument by an argument link qualified with a distinct label. Require exactly the selected IDs, once each, in any order. The facts field maps program parameter names to requests. Use 1 to arity requests, counting each series once. Reference every selected argument. A series covers all of them. For other parameters supply ordinary named input links, for example to an estimate of uncertainty with its own unit and source. Bind each parameter once. An interpretation needs the current assessment and cannot run as a standalone derivation."
+      ]
+    },
+    "machines": {
+      "evaluation": [
+        "Require the exact type identities on every signature. Resolve all four programs under ordinary definition admission. Each invocation requires a separate run-machine grant in the research policy for that exact machine ID, in addition to its admit-definition edge. Its qualifier is the maximum number of transitions as a canonical decimal integer from 0 through max_machine_transitions. Reject duplicate grants for the same machine or a grant for an unlisted definition. A recipient can admit several implementations with distinct limits. A received policy has no effect unless the recipient selects it.",
+        "Run initialize once. Test halt before every step, including the first. If true, run output and return. Otherwise consume one transition before calling step, then repeat. Permit an immediate halt with zero transitions. Share each machine's allowance across all its invocations in a calculation, including calls by other programs. Charge all four programs to the enclosing operation and depth budgets. A transition returns to the same call depth. No host code, files, network access or ambient state are available.",
+        "A missing grant yields machine_not_authorized. Exhaustion yields machine_transition_limit. Each identifies the machine and supplies no partial result. On success the calculation's machines map gives limit, calls and transitions by executed machine ID. Omit an empty map."
+      ],
+      "operations": {
+        "halt": "S -> Boolean Return true exactly when output is ready.",
+        "initialize": "X -> S Return the initial state, a data value.",
+        "output": "S -> Y Read the result from a halted state.",
+        "step": "S -> S Return the next state."
+      },
+      "signature": "A Profile can define an interpreter with its operational semantics. Encode the program to interpret as ordinary typed data. For example, use a recursive datatype for a language of instructions. A machine has the same parameter, result-type and domain conventions as an evaluator. In addition to the parameter links bind four unqualified program links. Let X be the ordered parameter types, S the state type and Y the declared result type, or Boolean when result-type is absent."
+    },
+    "mapping": [
+      "A Mapping belongs to the destination study. Bind source-value to one typed record and method to a value-returning program. Declare exactly source_subject, source_scope and a nonblank basis explaining the comparison. The two coordinates must match the source record. The recipient must admit the exact Mapping by an unqualified admit-mapping link. No other input from that study inherits permission.",
+      "Compute the original value in its own study. Bind the method in the destination. Pass the original value as its first parameter. Supply any remaining parameters as named input links from the destination study. The method can impose comparability checks using requires, convert data or return the original value. Type identity is still exact. A shared quantity definition, for example, must apply in both scopes. Keep the original citations, shared operation and machine limits, and a mappings map from Mapping IDs to imported record IDs. Bind definitions afresh when crossing a study boundary.",
+      "During assessment, challenges in the original scope also apply to the imported value's own premises. Keep sibling premises in their scopes. An explicit basis makes the assumption inspectable. The decision to accept that assumption belongs to the recipient."
+    ],
+    "observation_binding": {
+      "compare": "For distinct use [low,high]=[K,K+U]. closed means the Claim binds the role or the test binds all operand roles. For equal N (unsigned) use within [N,N]. For within [a,b] (inclusive signed 64-bit, a<=b) return true when low>=a and high<=b, false when low>b or when closed and high<a, otherwise unknown. For above t (signed 64-bit) return true when low>t, false only when closed and high<=t, otherwise unknown. Apply closed ONLY to refutation from the upper endpoint. Inclusion uses the selected records even for an open enumeration. An open sample can establish a count of the submitted records. It does not by itself establish the population size. An empty interval is unknown. A difference measurement uses a closed singleton interval.",
+      "distinct": "To require distinct operands, name two or more different roles whose Occurrences the rule reads through difference, all, a single-role distinct test or the samples of embedding. Step order does not matter. A present test or an unrelated link alone cannot supply an operand. Each role must select one Occurrence of the Claim subject and scope, with the same complete bindings as in the other instruction. Omit role, subject and compare. With no key, compare record IDs. With a key label, compare nonblank text identities in that field. Reject a null or invalid key. Count each record ID once across all roles and report missing identities. Include operands mapping each selected role to its actual record ID and, when specified, key in the diagnostic. For R selected roles, return true when K = R, false when K+U < R and unknown otherwise. This set is closed by the selection itself. Reusing an input is permitted without this test.",
+      "embedding": [
+        "Each Profile must match the Claim subject and scope. Require the same nonblank frame string, a projection and unsigned limit on each Profile and one edge per Profile to its unit definition from rules.definitions. Both units must belong to the same linear quantity. Admit each definition by ID. One tick is one source unit. Both domains start at zero and include every whole tick through their respective maxima. The target unit factor divided by the source factor defaults to a decimal scale of 10^p, with p from 0 to 18. A rule can instead specify ratio as a reduced fraction. Require exact agreement with the quotient of the two unit factors. In that case report ticks_per_target_unit as that pair and each target as a reduced signed fraction string n/d with positive denominator, even for whole values. Convert wide tick differences before narrowing any result.",
+        "Each trace is an Occurrence of the same subject and scope with a nonempty array of signed 64-bit ticks in the named field. A projection [a,b] selects two entries from first, last, min, max or {\"at\":i} for a zero-based index and subtracts a from b. Missing positions leave the check open. For example [\"first\",\"last\"] measures net change and [\"min\",\"max\"] measures range. Compute in signed 128 bits. A trace outside the source domain leaves the check open. Report units in source, target order, definition operations and the reference_cases with source_ticks, target as exact text (p decimal places or a fraction for an explicit ratio), and within_target_grid. Encode witness target_ticks like an interval endpoint. A difference refutes exactness. For distinct functions a target outside its domain also refutes exactness.",
+        "The rule supplies a probe of 2 to arity entries, each low or high. If the target ends earlier and no sample refutes the mapping, let D be the first excluded tick. Substitute min(D, 2^63-1) for high and high minus D for low. Evaluate the proposed trace with the same two projections. Accept it as a counterexample only if both are defined and the source returns D. For example, [\"high\",\"high\",\"low\"] tests a decrease from the first to the third position. A probe supplies no observation or citation. Without a counterexample, agreement on examples leaves different functions open.",
+        "For identical known functions report an exact mapping with domain_ticks and ticks_per_target_unit if the target covers the source. Otherwise report a partial mapping with domain_ticks and first_excluded_tick and refute full coverage. The unit definitions establish the scale only. They cannot certify a calibration or the equivalence of two functions. In units use the two Unit definition IDs in source then target order, not the Profile IDs. trace is the array of signed integers. For a decimal scale encode factor as the integer 10^p. For an explicit ratio encode the reduced pair instead. The reference case target is the target projection y divided by the unit ratio, even when it differs from x. Do not convert the source projection x for that field.",
+        "Charge the observe step, then one source operation each for source and target Profile, then ordinary unit definition lookups at depth zero in that order. For each distinct sample ID in ascending order charge one source read, then the trace length before projection. Do not charge a synthetic probe. Append each following object as a separate Diagnostic branch. Use the specified JSON property names and replace $ placeholders by their typed values.",
+        {
+          "reference_cases": [
+            {
+              "source_ticks": "$x",
+              "target": "$text",
+              "within_target_grid": "$0<=y<=n"
+            }
+          ],
+          "units": [
+            "$source_id",
+            "$target_id"
+          ]
+        },
+        "Repeat the reference case object for every sample or use an empty array. Let x and y denote the source and target projections, m and n the two maxima. For identical projections emit exactly one of the following mappings, exact if m <= n, partial otherwise.",
+        {
+          "domain_ticks": [
+            0,
+            "$m"
+          ],
+          "mapping": "exact",
+          "ticks_per_target_unit": "$factor"
+        },
+        {
+          "domain_ticks": [
+            0,
+            "$n"
+          ],
+          "first_excluded_tick": "$n+1",
+          "mapping": "partial"
+        },
+        "For unequal projections use the last sample with x != y or y outside [0,n]. Only if none exists try the declared probe as described above. Emit the following mapping on a witness. Add basis equal to declared-domain inside witness for a synthetic trace only. If neither exists emit no second diagnostic, open definition-equivalence with no inputs and message different projections and return unknown.",
+        {
+          "mapping": "counterexample",
+          "witness": {
+            "source_ticks": "$x",
+            "target_ticks": "$y",
+            "trace": "$trace"
+          }
+        }
+      ],
+      "entry": "A rule with a predicate label and parameters [] is an assessment entry point. Match the Claim predicate exactly. A formal goal requires a separate typed proof. The rule reads linked evidence through observe instructions at the checked horizon. The Claim can bind the full set of (target,qualifier) pairs for each selected role. Check these before deduplicating records by target ID. Each record read consumes a step and contributes its actual citation to the calculation. Definition admission, domain, notices and argument authorization still apply.",
+      "originals": "When reading an Occurrence, Guarantee or Plan with read, each Occurrence with all or a named difference, or each member with ranges, check any calibration link against the Argument calibration. Charge one operation per other active record link. For each such linked data context as defined in rules.values.links.context, Mapping, Calibration or Guarantee require a direct citation from the Argument in this run. An unchecked original yields unbound_scientific_evidence with its ID.",
+      "projection": "After original binding, and independently on each distinct or embedding sample and each registration release, check any raw Occurrence quoting another Occurrence by source-input. Require the same subject and scope. Every quoted field must be present in that original with the same canonical JSON value. Checking a different field of the original does not establish this equality. If the check fails return unbound_scientific_evidence with the cited ID. Walk the quotations with a stack, processing each record edge in stored order for one additional operation. Check each copy even on a shared path, expanding each distinct original once per check. Stop at a blob or a different record kind. Mappings and derivations remain premises when counting identities. Use typed calculations for transformations. Signed reports follow their own rule.",
+      "references": "Except for a signed report, inspect record links context, source-input and calibration on the Claim. For predicate programs also inspect context and source-input record links on the Argument. Charge one operation per such link after binding the rule. A linked data context, Mapping, Calibration or Guarantee must be evaluated as an input of the calculation or directly read by this predicate program. Otherwise emit unbound_scientific_evidence with the unconsumed ID. Only difference with the reserved reading role can use a recorded value independently of its provenance.",
+      "transcript": "Select distinct IDs in increasing order for each role. Charge one operation per record read even on repeated tests, record its citation [Argument ID,record ID], and one per element of a trace read. A present test inspects only the binding set and therefore charges just its instruction and cites no record. All reads every selected record. For distinct append a diagnostic branch with integer fields records, distinct, missing, and for multi-role selection also operands and optional key. Missing identities emit a single unknown check with inputs in ID order. Do not emit a check for a successful observe. The final calculation branch follows all diagnostic branches. Definition-grant and computation steps use rules.resources. The difference branch is {\"difference\":delta}. The shared branch is {\"records\":number of roots,\"parents\":number of distinct direct valid parents,\"shared\":first shared ID or null}. For shared, initialize ownership with each selected root as its own owner. Walk from each root in increasing ID order, citing [argument,root] then [child,parent] at each parent read. At the first previously owned node stop this path, recording that ID only for a different owner. Otherwise mark its owner as the current root and continue. Use each parent once per child even when repeated. No extra debit for the diagnostic branch."
+    },
+    "observations": {
+      "all": "Read each of the nonempty set of Occurrences selected by role. Require the exact scope. Return true only if every selected fields object contains field with the supplied JSON value, including any nested content. Compare without converting numeric strings or substituting null for an absent field. Visit all selected IDs even after a mismatch. When count is supplied require exactly that many distinct IDs before reading members, otherwise invalid. If the selected record has a calibration edge require it to match the Argument calibration.",
+      "difference": "Read a single reading Occurrence of the Claim subject and scope. Subtract the first of two signed 64-bit integers in field from the second in signed 128-bit arithmetic. Require the string named by unit on both records to agree and every Claim field named in matching to agree. Report difference as an exact interval endpoint and apply compare. A reading supplies only its value and coordinates. Keep its full provenance for source corrections. A rule using it cannot mix in other observation tests. To combine several sources specify a different role for each difference. Each named role must resolve to a single Occurrence and requires full provenance. The reserved reading role is selected only by omitting role. An optional projection uses the position selectors in rules.observation_binding.embedding on a nonempty array instead of a pair. Charge each array element for an explicit projection.",
+      "distinct": "With role, select a nonempty set of Occurrences in scope. For EACH Occurrence compare its subject to Claim.subject. When the test supplies subject as a field name, compare that Occurrence's fields[subject] string to Claim.subject instead. Do not look up the field on the Claim. Count distinct nonblank strings named by key in the selected Occurrences. Report records, distinct K and missing U. List missing, blank and non-string identities in an unknown check named by key. Test [K,K+U] if compare is specified. Otherwise successful enumeration returns true. With roles instead, test the identities of the selected Occurrence operands under rules.observation_binding.",
+      "embedding": "Use source and target Profile roles and the samples role of traces with integer arrays in field. Supply frame, projection, limit, unit and probe as in rules.observation_binding.embedding. Only ratio is optional. Charge each observed trace element.",
+      "present": "Test whether role has any targets. Presence alone cites no source.",
+      "registration": "If compare is present first require exact equality to Claim.compare and validate the referenced Claim value using the comparison rules. Require one distinct plan ID and one release ID bound to Plan and Occurrence in Claim context. Read and cite in that order. Each matching field supplied by Claim must equal the Plan field. Require release.plan linking to that Plan, u64 sealed < released and concealed true, else plan or controlled release mismatch. Require Policy acquisition_basis admitted-custody, else no acquisition trust basis. On the first run emit acquisition policy on release. Return true. Charge one read and citation for each of plan and release on every run, in addition to the instruction.",
+      "related": "Bind relation at the instruction index. Test the directed edge between the records selected by from and to under that definition, as specified in rules.relations.",
+      "shared": "Start at two or more distinct Derivations in role matching Claim subject and scope. Follow parent links through Derivations and Occurrences. Stop a path at an ambiguous or invalid parent. Report these and missing first links as unknown checks. Report records, direct parents and shared (a common record ID, or null). Return true exactly for a demonstrated intersection, including a shared root."
+    },
+    "plans": [
+      "A Plan may link its Question directly. For a reproducible proposal, supply a Question, a generator program, optional named inputs, a limit of 1 through max_items proposals and a computation budget. The recipient admits the definitions by Policy. A generator link on the Question pins the program. Its first parameter, question, receives the Question fields as JSON bytes. Bind every remaining parameter to one named typed record. Use a bytes, format or json type for question and the result.",
+      "Return a JSON array of distinct nonempty Plan field objects. An empty array is valid. When supplied, action_type and objective are labels and costs maps labels to unsigned integer amounts. Inherit any fixed objective from the Question and reject disagreement. Charge one step per returned plan. Deposit the generate-plans Derivation with its snapshot, budget, limit, calculation, Policy, Question, generator and inputs. Each proposed Plan links its Question and that Derivation by generated-by. Use the same access grant throughout. Record the entire generation atomically. The investigator decides which plans to pursue."
+    ],
+    "portable": {
+      "binding": "A wasm definition is a callable program. It can itself be the science-rule on both Claim and defined-rule Argument. Apply the same binding and claim checks as for an ordinary typed program without a predicate field. Read and validate all Policy grants first, rejecting duplicates, malformed limits and any run-wasm target missing from admit-definition. For a requested definition charge its lookup and require admission, check the exact abi, bind parameter types in order and any result-type, then require a run-wasm grant for this exact ID before checking size, charging module blocks or decoding the binary. Missing optional permission here gives wasm_not_authorized. Only after binding load argument values and invoke the program. Invocation adds a call charge without another lookup for this directly bound program. Unused grants never appear in Calculation.wasm.",
+      "engine": "Use the version 1 binary header, at most max_module_bytes decoded octets, no imports, no start function and one exported 32-bit memory. Each call starts with a fresh instance. No file, network, clock, random state, host functions or archive handles are available. The reference execution and fuel schedule use wasmi 2.0.3 in deterministic mode with eager validation, strict engine limits and fuel enabled. Disable multiple memories, memory64, SIMD and relaxed SIMD. Permit at most one table with up to 65536 elements. Exceeding a growth limit traps. Fuel counts interpreter work under this schedule. It is not elapsed time, physical energy or a promise of comparable costs on other engines.",
+      "errors": "Report wasm_not_authorized for a missing grant, invalid_wasm_module for an invalid module or interface, wasm_memory_limit for an allocation or growth failure, wasm_fuel_exhausted for exhausted module fuel, wasm_execution_trap for another trap and invalid_wasm_result for an invalid result slice or payload. No failed call supplies a result. On success the calculation's wasm map records limit, calls, fuel and peak_pages by executed definition ID. Share each fuel allowance across all calls in this calculation, including calls from validators and folds. When the remaining operation budget caps fuel below the grant, exhaustion reports science_budget_exhausted.",
+      "exports": {
+        "memory": "One exported 32-bit linear memory. Reject out-of-range slices. Interpret offsets and lengths as unsigned 32-bit integers.",
+        "nao_alloc": {
+          "meaning": "input length to input offset",
+          "parameters": [
+            "i32"
+          ],
+          "result": "i32"
+        },
+        "nao_eval": {
+          "meaning": "input offset and length to output offset in the high 32 bits and output length in the low 32 bits",
+          "parameters": [
+            "i32",
+            "i32"
+          ],
+          "result": "i64"
+        }
+      },
+      "framing": "Call the allocator once. Copy the complete input there and call nao_eval once. Concatenate one frame per argument in parameter order. Each frame starts with its payload length as four little-endian bytes, excluding the length itself. The signature supplies the type. The result occupies one payload without the outer length. Use the same payload grammar recursively.",
+      "grant": "Bind the parameter links and optional result-type as in rules.evaluators. Require the exact module definition and every referenced definition to be admitted. Also require a run-wasm edge on the Policy for this exact definition ID, qualified by \"fuel,pages\" in canonical unsigned decimal. Allow 0 through max_grant.fuel per calculation and 1 through max_grant.pages pages of page_bytes octets each per call. Duplicate grants and grants to unlisted definitions are invalid. A module invited by another program needs its own grant. Bind the signature before decoding the module. For a Boolean predicate omit result-type and specify at least one typed parameter. Use type wasm, abi from capabilities.science.wasm.abi, parameters in call order and lowercase module hex. Each additional call starts afresh even when using the same definition.",
+      "json": "When an argument is specified as JSON bytes, serialize the designated fields alone as compact UTF-8 research JSON with object keys sorted recursively by UTF-8 bytes. Preserve array order. An output interpreted as JSON must contain a single value without duplicate keys at any depth. Use bytes, format or json as selected by the signature. Preserve the original result bytes for bytes and format. For json return the normalized value. JSON strings that resemble record IDs never authorize a lookup.",
+      "meter": {
+        "bytes_per_unit": 64,
+        "dynamic": "In addition to the opcode, debit floor(n / bytes_per_unit) for each successful memory.copy, memory.fill or memory.init of n bytes and each memory.grow of n additional bytes. For table.copy, table.init, table.fill and table.grow use the number of elements times table_element_bytes. Do not combine remainders between operations. No variable debit for scalar loads and stores, including unaligned accesses.",
+        "example": "With one memory page, no locals and no additional calls, nao_alloc containing i32.const 16 then end costs 2. A nao_eval containing i32.const 0, i32.const 1, i32.store8, i64.const 1 then end costs 5. The call costs 7 fuel and returns the Boolean true. With 6 fuel and sufficient operation budget, report wasm_fuel_exhausted. In addition to definition, binding and argument costs, for one numeric argument and a one-byte truth result charge one call, three input appends, one fuel block, one page, one output block and one decoded node.",
+        "locals_per_unit": 8,
+        "other_operator": 1,
+        "region_entry": 1,
+        "regions": "Assign instructions in binary order at translation time. Start a region at function entry and add ceil(nonparameter locals / locals_per_unit) there. Add each original operator cost to the active region BEFORE handling its control effect. Include folded instructions and trailing operators after a branch. A block inherits its enclosing region. A reachable loop starts a new region for its body, paid on every iteration. An if charges its test to the parent. For a runtime condition create a separate region for each present arm. Only the entered arm pays. An implicit else copying block results also costs a region entry. Explicit else starts a new region. End restores the enclosing region. A branch to a block end does not charge entry a second time. Prepay region_entry plus the assigned static charges even if an instruction exits early. A return or trap does not refund them.",
+        "static_conditions": "Use operand-stack constant propagation before splitting a conditional. For an immediate condition the then instructions share their enclosing region, even if skipped. A translated explicit else has its own entry. A nested control frame entered while statically unreachable inherits the current counter until it ends. For translation-sensitive optimizations and stack representation the pinned deterministic engine is the execution profile. Implementations need not use that engine but must match its observable costs and traps.",
+        "table_element_bytes": 8,
+        "unit": "One integer fuel account per calculation and admitted module. Set the invocation allowance once before instantiation as specified in rules.resources.accounting. Share it across nao_alloc and nao_eval, including nested function calls. Fresh instance initialization, compilation, validation, the host input copy and host result read consume no fuel. Debit the sum of entered region costs and dynamic costs. If a debit exceeds the balance, stop before the affected work. Equality is sufficient.",
+        "zero_cost": [
+          "nop",
+          "drop",
+          "block",
+          "loop",
+          "unreachable",
+          "return",
+          "else",
+          "end"
+        ]
+      },
+      "payload": {
+        "boolean_result": {
+          "00": false,
+          "01": true,
+          "02": "unknown"
+        },
+        "bytes": "Raw octets. For format also check its admitted validator.",
+        "datatype": "One frame for the UTF-8 constructor label followed by one frame per operand in order. Require exact arity.",
+        "json": "Use canonical UTF-8 bytes for input. For output apply rules.values.json to the unframed result or the payload of a nested frame.",
+        "number": "For quantity and point use two signed 64-bit little-endian integers, numerator then positive denominator, reduced in reference units. Reject a wider input with undefined_arithmetic before invoking the module.",
+        "sequence": "One frame per member in order, input only.",
+        "structure": "One frame per field in ascending UTF-8 field name order, input only.",
+        "vocabulary": "UTF-8 bytes of the admitted label."
+      },
+      "result": "Reject unknown constructors, malformed lengths, trailing data and noncanonical fractions. Limit output to max_value_bytes. A sequence or structure cannot be a direct module result. Use a json or format value for such data.",
+      "validation": {
+        "application": "Apply the minimum average after the total function body size reaches the threshold. Only one table and memory are available at instantiation. The stack limit applies to the execution engine's value stack.",
+        "average_threshold_bytes": 1000,
+        "binary": "Wasm core binary version 1. Enable mutable globals, multi-value, sign extension, saturating float-to-int conversions, bulk memory, reference types, tail calls, extended constant expressions and scalar floats. Disable custom pages, wide arithmetic, threads, exceptions, full GC, components and all other proposals except the reference types required for tables. Use deterministic floating-point operations. No imports or start function. Extra exports are inert.",
+        "max_call_depth": 1000,
+        "max_data_segments": 1000,
+        "max_element_segments": 1000,
+        "max_functions": 10000,
+        "max_globals": 1000,
+        "max_params": 32,
+        "max_results": 32,
+        "max_stack_bytes": 1000000,
+        "max_tables_at_validation": 100,
+        "min_average_function_body_bytes": 40
+      }
+    },
+    "programs": [
+      "Methods and rules supply parameters, steps (1 to program_steps instructions) and optionally requires (up to program_steps indices). Use 1 to arity distinct parameter names. Each has a parameter link qualified by its name to the expected type. A method has a result-type link. A rule returns a Boolean. The exception is an assessment rule in rules.observations. It has no parameters, reads evidence directly and may return unknown. Each instruction is an object tagged op. Its result has the index of the instruction. Read only earlier results. Reference links for an instruction carry its index as qualifier.",
+      "Evaluate all steps in order, including both arms of a choice. Every parameter and every step must contribute to the last result, a required test or the score. Every requires entry must evaluate to true.",
+      "An unknown choose condition selects neither arm. Retain the common type of the two arms. Operations that need an unknown operand check the operand types and return an unknown of their result type. Check a dependent call's signature without running its body. Continue checking independent steps and all prerequisites. A false prerequisite yields unmet_prerequisite. An unknown prerequisite leaves a well-typed result unknown. A non-Boolean condition yields incompatible_science_types. An unknown final result leaves the argument unresolved. Keep the original checks, tasks, citations and calculation in the receipt."
+    ],
+    "relations": [
+      "A relation definition assigns meaning to an existing edge with the specified role and endpoint kinds.",
+      "The role and meaning are labels. The optional arguments array names up to arity operands in order. With a nonempty array link when to a Boolean program of that arity. Each operand is {\"from_field\":\"key\"}, {\"to_field\":\"key\"} or \"qualifier\". Read the named field of the edge owner or target, or the literal qualifier label. The program signature gives each field its type. Missing data or a failed program cannot establish a match or a negative result.",
+      "A closed reported value is an exact number or reduced fraction in reference units, a vocabulary label, lowercase hexadecimal for bytes or format, a JSON subtree for json or a constructor with closed reported operands. Resolve its type from the receiving signature. For a numeric Occurrence's value field, apply its declared unit before comparison. Require that definition in the available graph, including when the unit occurs only on the candidate and the program uses another unit for the same quantity. For a qualifier use a vocabulary parameter. A condition must compute true for the edge to match. An unconditional relation only tests the role and the two kinds. Each candidate comparison and each visited value node cost one operation in addition to the called program.",
+      "In a question view, select the Policy explicitly. Follow incoming edges for relations listed by unqualified use-relation links, once per definition. Admit those definitions and all their imports independently. Load the definitions and check their access within the view's byte budget. Use the question scope for binding and share one interpreter budget across the view. Report matches in relations with definition, from, to, role, qualifier and meaning. Charge storage of each matched qualifier in 256-byte blocks. A failed candidate interpretation reports limited coverage with relation_unknown. Keep successful interpretations of the same edge. Apply the selected definitions to incoming edges at each reached record, including responses to an earlier observation. Existing navigation, access checks and verification of signatures remain independent.",
+      "An observe instruction with test \"related\" names two distinct Argument roles in from and to. Each must select one record of the declared kind. Bind relation at the instruction index and check Claim bindings as for other operands. Cite both endpoints. Return true for a matching edge even if another qualifier cannot be interpreted. Return false only for a complete negative test on this owner. An absence here says nothing about links on other records or at other horizons.",
+      "A record accepting the study links of rules.values can also link relation-type to a relation definition, qualified by its additional role. Require one or more links in that role and a successful match for each. The role must be a premise and cannot replace a study or computational binding. These two explicit uses require definition admission. They do not need a navigation grant. When an endpoint belongs to another study, check challenges to that endpoint and its premises in the original scope as in rules.mapping. This does not import the endpoint as a computational operand. No match grants authority over another record."
+    ],
+    "reports": {
+      "application": "To assert that a source reports values, link the Claim to a unary Boolean checker by report-rule. Use the same checker as the science-rule on a defined-rule Argument. Omit science-rule on this Claim. This pins the reporting operation, so no additional admit-argument grant is needed. Admit every definition independently. The Claim can also receive reviewed-warrant and delegated arguments. Do not mix a report with a formal goal.",
+      "conditions": "Require one Occurrence for each distinct condition linked by the Claim. Each such Occurrence links exactly that condition. Otherwise require a single unconditional Occurrence. Use at most max_items occurrences. Do not infer a missing, censored or approximate value from an absent report. Declare the distinct constructors and the rules that check them in the study.",
+      "delegation": "Report branches preserve the occurrence ID, typed values, source sets and any condition. Agreement about the existence of a report does not imply agreement between its values. Union the distinct reports of positive and contested contributions, ignoring purely qualitative reviews. An unattributed positive contribution makes the set unknown. In a delegated case an absent reports field inherits the aggregate, null means missing attribution and an empty collection contributes no value. Recompute the signed observations and compare each delegated allocation, including nested conditions, against its linked receipt.",
+      "inputs": "On this Argument use only claim, science-rule and outcome links with empty qualifiers. Each outcome is a signed Occurrence in the same scope and subject with one type link to the parameter definition. Require a surviving signature from an admitted outcome key and agreement on every mode and event declared by the Claim. Each Occurrence can include mode, event, a condition link, study links as in rules.values.study and source-input links. Apply the same study checks and costs even when the outcome is signed. A required witness is a citation, not evidence that the blob contents were decoded.",
+      "sources": "An empty source-input qualifier cites a source for the observation. Each nonempty qualifier must be a value key. If the Claim specifies witnesses, require a nonempty array of unique names matching exactly the value keys and source qualifiers. Require every source set pinned by a source-input qualifier on the Claim to match the corresponding occurrence set. Record the argument-to-occurrence and occurrence-to-source pairs. Retain the original signed occurrence for precision, locators and exact source versions.",
+      "validation": "Run the checker on every value in one shared calculation. Charge one step per occurrence and per cited source, ordinary definition and expression costs, and the retained value node bound across the stated and reported values. Only a complete set of accepted values supports the report. A disagreement with a specific value, a rejected input or incomplete attribution leaves this application open.",
+      "values": "On each Occurrence require a values object with 1 to max_items label keys. Read each entry as a closed reported value in the declared type. On the Claim, an optional values object must match the complete typed map after normalization. An explicit statement must be Reported values followed by a space and the compact canonical values object. In the absence of values the exact statement is “A source reports values under the declared rule.”"
+    },
+    "resources": {
+      "accounting": [
+        "Measure nesting from zero up to depth. Each data or program call descends one level. While binding an evaluator, patterns and expressions start one level below its definition. A named import is resolved at the depth of the expression that references it. During execution, patterns, guards and results start at the call depth. Descend one level per child pattern, operand or nested call. A direct self call as the entire then expression replaces the inputs and restarts the case list at the current depth. Apply the same depth limit separately from the root of a term.",
+        "Charge one operation per study link and per role selected by a distinct operand test, in addition to the records read. Charge one operation per data or definition request (including cache hits), executed instruction, pattern or expression node visited during binding or evaluation, including the default true guard. A direct tail call charges the call expression and arguments without another definition lookup. Additionally charge one per expanded node of each constructed term, including literal subterms, and of the left term in each equality test. Token matching costs one per node and byte emitted. Use a fresh cache per argument and for the optional interpretation. In the latter also charge one per selected argument and per attributed citation, branch, assumption, matched occurrence and intermediate derivation consulted.",
+        "For binary values charge one operation per started block_bytes octets on construction and on the left side of an equality test. Binding a portable module costs one per started 32 binary module bytes. Charge one for the call and one per started block_bytes octets of each input append (length, primitive field, constructor label or binary payload). Limit available fuel to the lesser of the remaining grant and fuel_per_step times the remaining operations. Charge one operation per started fuel_per_step units used, one per allocated page at return and one per started block_bytes result octets. Charge each decoded node and the usual construction and validation costs. Exceeding any budget invalidates the whole calculation.",
+        "For science_budget_exhausted consider a larger request budget. For science_depth_limit or science_limit check the selected Policy and the applicable ceilings. A computation on its own checks no notices and confers no scientific standing. The standalone calculation uses assessment_limits.dependency_depth and assessment_limits.default_bytes. Its traversal and execution each use the supplied step budget."
+      ],
+      "binding_order": "Charge the outer definition first, then resolve parameters in order, then result-type if present, then instruction imports in instruction order. On a first request bind its own children recursively before the next sibling. Cache successful definitions only. Subsequent requests charge once without descending. After binding load input data in parameter order, then execute steps in order. A scalar Occurrence costs one data request plus a unit request, a constant one instruction plus a unit request. Normalization uses the cached scale and offset. A fresh unit requests its quantity, a fresh linear quantity its dimension. A data cache hit costs one and skips both binding and normalization.",
+      "bound_example": "For examples.bound with one base dimension, its quantity as parameter x, a single unit of that quantity for both constant and observation, one source-citing numeric Occurrence, no study links, auxiliary methods or conversions, charge in this order: rule, parameter quantity, base dimension, constant unit, its quantity, input occurrence, its unit, input instruction, constant instruction, its unit, greater instruction. This takes 11 operations. The four distinct definitions are the rule, quantity, dimension and unit. No derivation is involved. Return truth for the strict comparison in reference units. Include exactly one sources pair [Occurrence ID, target of its source-input link]. Neither definition provenance nor the Argument's input binding generates an additional pair. With an observation test instead, each record read by the test adds [Argument ID,record ID].",
+      "limits": "Limit each calculation to max_items distinct definitions, max_items input records and max_links links per typed record. Each term contains at most max_term_nodes expanded nodes including its leaves. Count shared subtrees on each reference. Each binary leaf costs one node per started KiB, at least one node. Allow at most max_result_nodes nodes across term and binary results and retained derivations of those forms. Count the result again when it is also a derivation. The transport size of the enclosing record still applies.",
+      "policy": "The optional Policy field science_limits is an object. Each member is an unsigned integer. Omission selects the corresponding default. Reject unknown members or values above the ceilings. The request's budget, byte_limit, access checks and any additional execution grants still apply. A larger declared ceiling alone never allocates that resource. Use program_steps for native instructions or evaluator cases, arity for parameters and operands, depth for native and term nesting, and source_bytes for a whole source window."
+    },
+    "review": [
+      "Supply feature_cutoff and horizon as snapshot IDs. The former must be contained in the latter. Specify a recipient policy, an array of independent_roles and an ordered array of cases. Each case supplies a receipt ID, a declared origin, a nonempty array of features, a partition name and optionally a condition and exact origin_attestations. The optional purpose is read by default. For train check any applicable project and validity restrictions at checked_at. Use standing current by default or historical for replay under present permissions.",
+      "Rebuild each assessment from its recorded query and horizon, verifying its identity and policy. Check the dependencies of the features at the cutoff and evidence at the review horizon. Verify data-origin signatures on contributing arguments, including delegated arguments. Require each requested independence role. For both features and evidence, apply the definition lineage rule to previous-version links of scientific definitions. Keep the full graph for authorization. Exclude history-only paths from independence groups and present notice applicability. Keep any other active path to the same ID. Across otherwise eligible cases flag every partition_conflict involving the same claim or a shared target of a declared role. Flag duplicate_case for repeated receipt, condition and feature lists within a partition.",
+      "An optional forecast_plan requests controlled release checks. Require each argument's signed release to cover the plan, cutoff and declared measurement coordinates of every reading or outcome. Verify concealment and strictly ordered sealing and release times. Detect declared outcomes in the earlier inventory, including equivalent full payloads across chunk layouts and JSON copies differing only in whitespace outside strings. An unreadable potential match cannot establish non-exposure. A retrospective review without a forecast plan makes no prospective claim.",
+      "Current review also checks freshness, withdrawals, input corrections, standing, applicable notices and any typed results at the chosen horizon. Preserve disagreements. A changed interpretation or an open correction can require reassessment. Return one row per supplied case in order with its receipt, verified witnesses when available, and a structured rejection on failure. Review writes no records. A successful row checks the stated conditions and can refer to an unresolved claim.",
+      "Each argument declares observed, simulated, synthetic or inferred origin. Identify surviving origin witnesses across the delegation. Reject conflicts. Require the admitted release authority at the receipt horizon. Compare valid raw or declared JSON up to wire_limits.bytes per copy. Repeated framing bytes alone are insufficient to establish exposure. Declare revealing components separately. Check a selected condition with its common premises. Past comparison and reassessment edges alone establish no shared exposure."
+    ],
+    "sources": {
+      "audit": [
+        "Use a Derivation with empty fields, observation pointing to a typed Occurrence and audit-source pointing to a Boolean program admitted by both admit-definition and admit-auditor. Use this Derivation where the checked value is needed. The checker receives the same source window and the actual computed or reported value, in that order. Use rules.sources.interpret for the first parameter. Preserve the partition when the Occurrence sets chunk_bytes. For a reported scalar without a range the checker sees the complete blob. A locator narrowing the report cannot narrow the checker's dependency on the whole source.",
+        "A four-parameter checker may also use verified execution under rules.execution. Its third argument is the verified description as JSON bytes matching ExecutionEvidence.",
+        "The inputs object maps names to blob IDs. The fourth argument is a sequence of the actual input blobs as bytes, format, json or text values, in ascending UTF-8 order of those names. Require this item type even for a Plan without inputs. Each read consumes the shared byte budget. There is no implicit access to a host process. The checker may compute an independent prediction and compare it to the output.",
+        "True returns the observed value unchanged and records the checker ID in calculation.audits under the Occurrence ID. False yields source_audit_failed. A missing grant yields unadmitted_auditor. Unknown, a trap or an invalid input cannot pass. A Policy with require_audit true requires at least one successful check for every cited observation in the calculation (source_audit_required). The recipient still decides whether the checker is independent and adequate."
+      ],
+      "interpret": {
+        "binary": "Use one bytes, format, json or text value and omit chunk_bytes.",
+        "chunks": "For a sequence of bytes, format, json or text values require chunk_bytes from 1 to max_value_bytes. Partition from the start in order without overlap or padding. Only the last chunk may be shorter. Require 1 through max_items blocks, validate each item and charge one extra operation per block. Each json block must independently contain one complete value.",
+        "octets": "Omit chunk_bytes. Map each octet in a nonempty window to a value [octet,1] of one dimensionless linear quantity. Charge one extra operation per octet."
+      },
+      "verification": [
+        "For example, fold can pass the previous sample's state and a count to a function on each block. This permits an event crossing a block boundary to be counted once. The same source window and the entire program remain subject to the receiver's budgets. The archive reads the blob in full even for a range. Chunking bounds individual values and can bound the memory of a called function. It does not imply streaming from the storage medium.",
+        "If value is present, compare the computed value with that closed reported result. A mismatch yields source_bytes_mismatch. Otherwise the interpreter supplies the value. Record byte_range, total_bytes, any chunk_bytes and any interpreter ID in source_reads by Occurrence. Record whole-blob token or binary matches in matched_source_bytes. A Policy with require_source_bytes true rejects citations without a whole match or a recorded read (source_bytes_unchecked). A byte match or interpreter run establishes neither a unique parsing nor a correct measurement."
+      ],
+      "windows": [
+        "An Occurrence of an encoded datatype may add byte_range [start,end]. Use zero-based byte offsets into the exact source-input blob, start inclusive and end exclusive, with 0 <= start < end <= blob length. Compare the complete token expansion to just these bytes. An ordinary locator alone still selects no bytes for this check.",
+        "Alternatively, bind interpret to a value-returning program and source-input to a blob. The optional fields are byte_range, chunk_bytes and value. Use the complete blob when byte_range is absent. Supply the selected data to the program's single parameter in one of these forms."
+      ]
+    },
+    "study": {
+      "arguments": "For a single bytes, format or json parameter supply canonical JSON bytes matching Study. Map labels to arm IDs, preserving task and signed observation order. Require study-check. Alternatively with a schedule use one sequence parameter per arm, named for that arm, and supply its closed typed values in manifest order. Reject missing, reordered or mistyped observations. Use the same arguments for study-check when present and require true. Bind a sequence to its arm by name in both programs, even when parameter orders differ. Reject an unregistered, missing or mistyped arm. Share the budget, counters and recipient grants. A failed study-check yields incomplete_study.",
+      "control": "The observation is an Occurrence in the same study, with plan and sealed-head links and optional source-input links, all unqualified. Require concealed_until_test true, previous_exposures zero and a nonempty observations array. Neither the observation nor its trial-controller signature may already be in the sealed head. Require the current horizon to contain that head's objects. Check read rights at both horizons. The caller supplies the trusted controller key independently. It must differ from each Model's controller key and each scientific Profile's responsible key. For Profiles supply the public key as lowercase hexadecimal text in the responsible blob. Apply the separation rule to model lineage and method inputs. A declaration about concealment does not prove it.",
+      "observations": "Each row matches Observation. Require a unique id label, a registered task and an arm label. The limits object maps each arm name to a nonempty object of resource labels and unsigned 64-bit amounts. For each row supply exactly that arm's resource keys in costs. Subtract the charges cumulatively and reject an overrun. Require at most comparison_budget observations with comparison_budget at most assessment_limits.max_steps. Without a schedule different arms can report different tasks, repetitions, units and total effort.",
+      "registration": "Use defined-study. Reject obsolete paired-count and defined-comparison plans. Require design (any research JSON), nonempty independent_roles, limits, comparison_budget, nonblank use_range and reassess_when. Bind protected to a Manifest of distinct task IDs, comparison to a program and arm to each distinct method or Model qualified by its unique arm label. Optional study-check, criterion, question and source-input links are unqualified. Require 1 through max_items arms and at least one task. Reject minimum_gain and per_arm_budget. Freeze registration and all tested definitions at the sealed head.",
+      "rejections": "Use TrialRejection for rejected comparisons. Record the zero-based observation index on invalid_study_observation. For invalid_trial_pair the index denotes a task in the protected manifest. Keep an invalid study distinct from criterion_met false.",
+      "result": "A Boolean comparison supplies criterion_met. With criterion pass the closed comparison metric to this Boolean program. Otherwise require study-check and a bytes, format or json result encoding an object with exactly result and selected under rules.portable.json. Use any JSON result and distinct observed arm names. An empty array is a valid choice. An unobserved, duplicated or unknown selection yields invalid_study_selection. Record registered and tested task counts, observation count, calculation, result, applicability and reassessment conditions in a Derivation. Each selected link binds the method ID to its arm name. A recipient can recompute the comparison from the same registration and signed evidence under its own grants. An affirmative result grants no permission to change a deployed method. Retain the signed evidence, registration, policy, protected tasks, calculation and conditions with any criterion_met, including false. A rejected study creates no result.",
+      "schedule": "Optional schedule lists each arm exactly once. Require one row per task and arm, in manifest order then schedule order. Require exact exhaustion of each resource. With schedule an optional nonempty parents map names distinct child and parent arms. Require the Model child to name its unique parent and use the same resource limits. Report invalid pairs by zero-based task index and expected task.",
+      "scope": "The signature binds the report. It cannot establish actual resource use. For a reproducible procedure, a recipient can repeat each run on the named input and compare its measured cost with the signed row. For example, an evidence series (rules.interpretation) exposes the fuel used by each portable method during reassessment. Match the method, input and metering schedule, retain repetitions and flag any missing runs. Replaying the comparison alone uses the same reported costs.",
+      "separation": "Each protected task must bind each independence role. Check the dependencies of scientific methods and training Manifests of all Models, following parent ancestry. Require at least one training Manifest per model. Missing history, protected task exposure or overlap with a protected role target prevents admission."
+    },
+    "terms": [
+      "The constructors object maps 1 through max_items distinct labels to ordered arrays of 0 to arity operand types. Use \"self\" for recursion within this datatype. For each other type label supply one component-type link qualified by that label to a data type. Use every binding.",
+      "A term is a nonempty array. The first element is a constructor label. Check the remaining elements against its operand types in order. A closed term uses only constructors, including for every nested operand. For example, [\"implies\",[\"P\"],[\"Q\"]] is a closed term of examples.datatype. An identical spelling in another datatype has a different identity.",
+      "For a term Occurrence bind type and source-input and supply the single field value. The root must be a constructor. A nested operand may also be a label referring to one input link qualified by that label. Use each link exactly once. Read these inputs in label order under rules.values. This allows a term such as [\"length\",\"x\"] to contain a measurement with its own source and unit. Assumptions and proof goals never accept such substitutions.",
+      "An optional nonempty tokens object specifies a byte encoding. It maps every constructor label to its prefix of 0 to max_token_bytes bytes expressed as lowercase hexadecimal. Every component type must itself have an encoding.",
+      "For an Occurrence of an encoded type, visit the term in preorder, appending each constructor's prefix before visiting its operands from left to right. Compute the blob ID of the concatenation. It must equal the entire source-input ID even if the edge carries a locator, except when the Occurrence explicitly sets byte_range as in rules.sources. Report source_bytes_mismatch with the Occurrence ID on disagreement. Access to the source is still mandatory. A match establishes byte agreement only. Ambiguous encodings, different parses and competing readings can yield the same bytes. With no encoding, the source is an ordinary citation."
+    ],
+    "values": {
+      "json": {
+        "input": "Parse one complete UTF-8 JSON value with unique keys at every depth. Reject a second value or duplicate key as invalid_typed_bytes with the definition ID. Apply rules.research.json and rules.research.numbers. The input and the canonical representation must each fit max_value_bytes. Retain the original source bytes independently.",
+        "occurrence": "Bind type and source-input. Read the source window as in rules.sources. The only optional fields are byte_range and value. The latter is a JSON subtree. Require it to equal the decoded value or report source_bytes_mismatch with the Occurrence ID. A successful read can satisfy require_source_bytes. Mark matched_source_bytes only when the canonical bytes equal the entire original blob.",
+        "output": "Return a ScientificValue tagged json with schema equal to the definition ID and value equal to the JSON subtree. Compare definition ID and canonical bytes for equality. Preserve array order, integer precision and the distinction between integer and decimal tokens. Apply binary block charges and retained node limits to JSON bytes. Charge incoming bytes before normalization and compare using the canonical length."
+      },
+      "links": {
+        "context": "A Question, Plan, Occurrence or Derivation. An Occurrence or Derivation must also be evaluated as data in the same calculation, in any parameter order. A text annotation with just one string field note and no active links other than question or plan is exempt. Report unbound_scientific_evidence with the unconsumed ID.",
+        "plan": "A Plan specific to this measurement or procedure.",
+        "question": "A Question."
+      },
+      "premises": "These links are dependencies for access, corrections and withdrawals. They supply no parameter, source-input, definition admission or verdict. Preserve the fields and computational bindings required by rules.values.reported. To test a sampling condition, bind it as an input to the rule. A plan linked from one Argument applies to that Argument. A plan on the common Claim is a premise of every Argument for that Claim. A link alone establishes neither advance registration nor execution of the plan.",
+      "reported": [
+        "Require the subject and scope of each input to match its study. rules.mapping defines the explicit Mapping between studies. For a scalar Occurrence, use the single field value and one source-input. A number is a fraction with a unit link. A symbol is an exact term with a type link to its vocabulary. Checking the reported value does not establish that the source was read or measured correctly. In an assessment, neither the target Claim nor the selected Policy can serve as the source for a calculation, including an interpretation.",
+        "Use {\"type\":\"bytes\"} for arbitrary data. For a new representation, use a definition such as {\"type\":\"format\",\"encoding\":\"interval-set\"} and one validator link to a Boolean program with a single bytes parameter. The encoding is a label. The definition ID binds its meaning. Require true on the exact bytes whenever creating a value of this type, including program results and reported values. False yields invalid_typed_bytes. An indeterminate or unavailable check supplies no value. Two formats with the same spelling or byte layout are distinct unless their IDs agree.",
+        "For bytes and format, link type and source-input on an Occurrence. Read the exact blob, optionally restricted to byte_range (rules.sources). If the optional value field is present it must give those bytes in lowercase hexadecimal, two digits per octet without a prefix. A calculation returns a value with type \"bytes\", schema equal to the definition ID and hex containing that encoding. One binary value holds at most max_value_bytes bytes. rules.sources describes how to read larger observations.",
+        "A compound Occurrence has empty fields and a type link. For a structure bind one field link per declared name, qualified by that name. For a sequence bind 1 through max_items item links in index order by qualifier. Each link targets an Occurrence, Derivation or Mapping of the declared type. A data Derivation has empty fields, a method link and one input link per parameter, qualified by the parameter name. Recompute the method at each horizon. For an interpretation of checked arguments use the form in rules.interpretation.",
+        "When a typed Occurrence cites another Occurrence, Derivation or Mapping as source-input, evaluate that original at the next depth under the same policy and meter. Require equality of their typed results after normalization. An unequal copy yields source_bytes_mismatch on the copy. A structurally invalid original or a Calibration or Guarantee used as a scalar source yields unbound_scientific_evidence on the original. Use a Derivation for a transformation. A blob citation alone asserts a reported value. Use the independent checks in rules.sources to verify the bytes or their interpretation."
+      ],
+      "study": "Typed Occurrences, Mappings, data and synthesis Derivations and Arguments with named parameters may each carry one unqualified link per role in rules.values.links. Require a readable record with the same subject and scope."
+    }
+  },
+  "schema": {
+    "$defs": {
+      "ArgumentEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "argument": {
+            "$ref": "#/$defs/Id"
+          },
+          "basis": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WarrantBasis"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "branches": {
+            "properties": {
+              "end": {
+                "$ref": "#/$defs/usize"
+              },
+              "start": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
+          "case_attribution_missing": {
+            "type": "boolean"
+          },
+          "checks": {
+            "properties": {
+              "end": {
+                "$ref": "#/$defs/usize"
+              },
+              "start": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
+          "conditional_result": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Standing"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "method": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "qualitative_only": {
+            "type": "boolean"
+          },
+          "report_cases_checked": {
+            "type": "boolean"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Standing"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reviews": {
+            "items": {
+              "$ref": "#/$defs/WarrantReview"
+            },
+            "type": "array"
+          },
+          "source_required": {
+            "type": "boolean"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/$defs/SourceUse"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "uncited_required_tests": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "unconditional_delegated_conflict": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "argument",
+          "method",
+          "basis",
+          "source_required",
+          "sources",
+          "result",
+          "checks",
+          "branches"
+        ],
+        "type": "object"
+      },
+      "Binary": {
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "$ref": "#/$defs/usize"
+          },
+          "right": {
+            "$ref": "#/$defs/usize"
+          }
+        },
+        "required": [
+          "left",
+          "right"
+        ],
+        "type": "object"
+      },
+      "Body": {
+        "additionalProperties": false,
+        "properties": {
+          "parameters": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "predicate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requires": {
+            "items": {
+              "$ref": "#/$defs/usize"
+            },
+            "type": "array"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/$defs/Op"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "parameters",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "Boundary": {
+        "oneOf": [
+          {
+            "const": "low"
+          },
+          {
+            "const": "high"
+          }
+        ]
+      },
+      "Calculation": {
+        "additionalProperties": false,
+        "properties": {
+          "assumptions": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "audits": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "definitions": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "derivations": {
+            "additionalProperties": {
+              "$ref": "#/$defs/ScientificValue"
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "executions": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Id"
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "machines": {
+            "additionalProperties": {
+              "$ref": "#/$defs/MachineUse"
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "mappings": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Id"
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "matched_source_bytes": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "operations": {
+            "$ref": "#/$defs/usize"
+          },
+          "source_reads": {
+            "additionalProperties": {
+              "$ref": "#/$defs/SourceRead"
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "sources": {
+            "items": {
+              "items": false,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/Id"
+                },
+                {
+                  "$ref": "#/$defs/Id"
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "value": {
+            "$ref": "#/$defs/ScientificValue"
+          },
+          "wasm": {
+            "additionalProperties": {
+              "$ref": "#/$defs/WasmUse"
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "value",
+          "definitions",
+          "derivations",
+          "sources",
+          "operations"
+        ],
+        "type": "object"
+      },
+      "Case": {
+        "additionalProperties": false,
+        "properties": {
+          "condition": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "features": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array"
+          },
+          "origin": {
+            "type": "string"
+          },
+          "origin_attestations": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "partition": {
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "features",
+          "receipt",
+          "origin",
+          "partition"
+        ],
+        "type": "object"
+      },
+      "Comparison": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "above": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "above"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "equal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "equal"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "within": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "within"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ComparisonRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "observation": {
+            "$ref": "#/$defs/Id"
+          },
+          "plan": {
+            "$ref": "#/$defs/Id"
+          },
+          "sealed_head": {
+            "$ref": "#/$defs/Id"
+          },
+          "signature": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "plan",
+          "sealed_head",
+          "observation",
+          "signature"
+        ],
+        "type": "object"
+      },
+      "Constructors": {
+        "additionalProperties": false,
+        "properties": {
+          "constructors": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "tokens": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Hex"
+            },
+            "minProperties": 1,
+            "type": "object"
+          }
+        },
+        "required": [
+          "constructors"
+        ],
+        "type": "object"
+      },
+      "Costs": {
+        "additionalProperties": {
+          "$ref": "#/$defs/u64"
+        },
+        "type": "object"
+      },
+      "Definition": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "base_dimension"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "powers": {
+                "items": {
+                  "$ref": "#/$defs/i8"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "dimension"
+              }
+            },
+            "required": [
+              "powers",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "quantity"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "point"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "factor": {
+                "$ref": "#/$defs/Fraction"
+              },
+              "offset": {
+                "$ref": "#/$defs/Fraction",
+                "default": [
+                  0,
+                  1
+                ]
+              },
+              "symbol": {
+                "type": "string"
+              },
+              "type": {
+                "const": "unit"
+              }
+            },
+            "required": [
+              "symbol",
+              "factor",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "terms": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "vocabulary"
+              }
+            },
+            "required": [
+              "terms",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "bytes"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "json"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "allow_empty": {
+                "type": "boolean"
+              },
+              "type": {
+                "const": "text"
+              }
+            },
+            "required": [
+              "allow_empty",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "encoding": {
+                "type": "string"
+              },
+              "type": {
+                "const": "format"
+              }
+            },
+            "required": [
+              "encoding",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "structure"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "sequence"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "parameters": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "predicate": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "requires": {
+                "items": {
+                  "$ref": "#/$defs/usize"
+                },
+                "type": "array"
+              },
+              "steps": {
+                "items": {
+                  "$ref": "#/$defs/Op"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "method"
+              }
+            },
+            "required": [
+              "parameters",
+              "steps",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "parameters": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "predicate": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "requires": {
+                "items": {
+                  "$ref": "#/$defs/usize"
+                },
+                "type": "array"
+              },
+              "steps": {
+                "items": {
+                  "$ref": "#/$defs/Op"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "rule"
+              }
+            },
+            "required": [
+              "parameters",
+              "steps",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "constructors": {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              "tokens": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Hex"
+                },
+                "minProperties": 1,
+                "type": "object"
+              },
+              "type": {
+                "const": "datatype"
+              }
+            },
+            "required": [
+              "constructors",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "assumption"
+              },
+              "value": true
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "cases": {
+                "items": {
+                  "$ref": "#/$defs/Equation"
+                },
+                "type": "array"
+              },
+              "parameters": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "evaluator"
+              }
+            },
+            "required": [
+              "parameters",
+              "cases",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "parameters": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "machine"
+              }
+            },
+            "required": [
+              "parameters",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "abi": {
+                "type": "string"
+              },
+              "module": {
+                "type": "string"
+              },
+              "parameters": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "wasm"
+              }
+            },
+            "required": [
+              "parameters",
+              "abi",
+              "module",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "arguments": {
+                "items": {
+                  "$ref": "#/$defs/Operand"
+                },
+                "type": "array"
+              },
+              "from": {
+                "$ref": "#/$defs/Kind"
+              },
+              "meaning": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "to": {
+                "$ref": "#/$defs/Kind"
+              },
+              "type": {
+                "const": "relation"
+              }
+            },
+            "required": [
+              "role",
+              "from",
+              "to",
+              "meaning",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "EmbeddingTest": {
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "frame": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "string"
+          },
+          "probe": {
+            "items": {
+              "$ref": "#/$defs/Boundary"
+            },
+            "type": "array"
+          },
+          "projection": {
+            "type": "string"
+          },
+          "ratio": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Fraction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "samples": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "target",
+          "samples",
+          "frame",
+          "projection",
+          "limit",
+          "unit",
+          "probe",
+          "field"
+        ],
+        "type": "object"
+      },
+      "Equation": {
+        "additionalProperties": false,
+        "properties": {
+          "guard": {
+            "default": true
+          },
+          "then": true,
+          "when": {
+            "items": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "when",
+          "then"
+        ],
+        "type": "object"
+      },
+      "Equations": {
+        "additionalProperties": false,
+        "properties": {
+          "cases": {
+            "items": {
+              "$ref": "#/$defs/Equation"
+            },
+            "type": "array"
+          },
+          "parameters": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "parameters",
+          "cases"
+        ],
+        "type": "object"
+      },
+      "ExecutionEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "environment": {
+            "$ref": "#/$defs/Id"
+          },
+          "execution": {
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "occurrence": {
+            "$ref": "#/$defs/Id"
+          },
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parameters": true,
+          "plan": {
+            "$ref": "#/$defs/Id"
+          },
+          "procedure_signature": {
+            "$ref": "#/$defs/Id"
+          },
+          "program": {
+            "$ref": "#/$defs/Id"
+          },
+          "signature": {
+            "$ref": "#/$defs/Id"
+          },
+          "spent": {
+            "$ref": "#/$defs/Costs"
+          },
+          "time": {
+            "$ref": "#/$defs/u64"
+          },
+          "trace": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "worker": {
+            "$ref": "#/$defs/PublicKey"
+          }
+        },
+        "required": [
+          "plan",
+          "procedure_signature",
+          "program",
+          "environment",
+          "inputs",
+          "parameters",
+          "worker",
+          "occurrence",
+          "signature",
+          "execution",
+          "time",
+          "spent"
+        ],
+        "type": "object"
+      },
+      "ExecutionFailure": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_execution_proof"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "unverified_procedure"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "untrusted_worker"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "execution_cost_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "execution_plan_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Fraction": {
+        "oneOf": [
+          {
+            "type": "number"
+          },
+          {
+            "items": false,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "$ref": "#/$defs/i128"
+              },
+              {
+                "$ref": "#/$defs/i128",
+                "minimum": 1
+              }
+            ],
+            "type": "array"
+          }
+        ]
+      },
+      "GeneratedPlans": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "$ref": "#/$defs/Id"
+          },
+          "proposals": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generation",
+          "proposals"
+        ],
+        "type": "object"
+      },
+      "Identities": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "compare": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Comparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "key": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "subject": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "role",
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "roles": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "roles"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Judgment": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "derivation": {
+                "$ref": "#/$defs/Id"
+              },
+              "status": {
+                "const": "open"
+              }
+            },
+            "required": [
+              "derivation",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              },
+              "derivation": {
+                "$ref": "#/$defs/Id"
+              },
+              "facts": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "series": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Id"
+                },
+                "type": "object"
+              },
+              "status": {
+                "const": "issued"
+              }
+            },
+            "required": [
+              "derivation",
+              "facts",
+              "calculation",
+              "status"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "MachineUse": {
+        "additionalProperties": false,
+        "properties": {
+          "calls": {
+            "$ref": "#/$defs/usize"
+          },
+          "limit": {
+            "$ref": "#/$defs/usize"
+          },
+          "transitions": {
+            "$ref": "#/$defs/usize"
+          }
+        },
+        "required": [
+          "limit",
+          "calls",
+          "transitions"
+        ],
+        "type": "object"
+      },
+      "Observation": {
+        "additionalProperties": false,
+        "properties": {
+          "arm": {
+            "type": "string"
+          },
+          "costs": {
+            "$ref": "#/$defs/Costs"
+          },
+          "id": {
+            "type": "string"
+          },
+          "task": {
+            "$ref": "#/$defs/Id"
+          },
+          "value": true
+        },
+        "required": [
+          "id",
+          "task",
+          "arm",
+          "costs",
+          "value"
+        ],
+        "type": "object"
+      },
+      "Op": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "compare": {
+                "$ref": "#/$defs/Comparison"
+              },
+              "field": {
+                "type": "string"
+              },
+              "matching": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "op": {
+                "const": "observe"
+              },
+              "projection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Projection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "test": {
+                "const": "difference"
+              },
+              "unit": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "unit",
+              "matching",
+              "compare",
+              "test",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "compare": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Comparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "matching": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "op": {
+                "const": "observe"
+              },
+              "test": {
+                "const": "registration"
+              }
+            },
+            "required": [
+              "matching",
+              "test",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "compare": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Comparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "key": {
+                "type": "string"
+              },
+              "op": {
+                "const": "observe"
+              },
+              "role": {
+                "type": "string"
+              },
+              "subject": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "test": {
+                "const": "distinct"
+              }
+            },
+            "required": [
+              "role",
+              "key",
+              "test",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "op": {
+                "const": "observe"
+              },
+              "roles": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "test": {
+                "const": "distinct"
+              }
+            },
+            "required": [
+              "roles",
+              "test",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "count": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/usize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "field": {
+                "type": "string"
+              },
+              "op": {
+                "const": "observe"
+              },
+              "role": {
+                "type": "string"
+              },
+              "test": {
+                "const": "all"
+              },
+              "value": true
+            },
+            "required": [
+              "role",
+              "field",
+              "value",
+              "test",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "observe"
+              },
+              "role": {
+                "type": "string"
+              },
+              "test": {
+                "const": "present"
+              }
+            },
+            "required": [
+              "role",
+              "test",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "observe"
+              },
+              "parent": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "test": {
+                "const": "shared"
+              }
+            },
+            "required": [
+              "role",
+              "parent",
+              "test",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "op": {
+                "const": "observe"
+              },
+              "test": {
+                "const": "related"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to",
+              "test",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "frame": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "string"
+              },
+              "op": {
+                "const": "observe"
+              },
+              "probe": {
+                "items": {
+                  "$ref": "#/$defs/Boundary"
+                },
+                "type": "array"
+              },
+              "projection": {
+                "type": "string"
+              },
+              "ratio": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Fraction"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "samples": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "test": {
+                "const": "embedding"
+              },
+              "unit": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "samples",
+              "frame",
+              "projection",
+              "limit",
+              "unit",
+              "probe",
+              "field",
+              "test",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "convert": {
+                "type": "boolean"
+              },
+              "field": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "index": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/usize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "int64": {
+                "type": "boolean"
+              },
+              "kind": {
+                "$ref": "#/$defs/Kind"
+              },
+              "links": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "matching": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "op": {
+                "const": "read"
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "role",
+              "kind",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "args": {
+                "items": {
+                  "$ref": "#/$defs/usize"
+                },
+                "type": "array"
+              },
+              "difference": {
+                "type": "boolean"
+              },
+              "distinct": {
+                "type": "string"
+              },
+              "field": {
+                "type": "string"
+              },
+              "minimum": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "ranges"
+              },
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "role",
+              "field",
+              "minimum",
+              "args",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "input": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "score"
+              }
+            },
+            "required": [
+              "input",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "decide"
+              },
+              "refute": {
+                "$ref": "#/$defs/usize"
+              },
+              "support": {
+                "$ref": "#/$defs/usize"
+              },
+              "when": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "when",
+              "support",
+              "refute",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "$ref": "#/$defs/usize"
+              },
+              "no": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "op": {
+                "const": "open"
+              },
+              "yes": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "condition",
+              "yes",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "op": {
+                "const": "input"
+              }
+            },
+            "required": [
+              "name",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "constant"
+              },
+              "value": {
+                "$ref": "#/$defs/Fraction"
+              }
+            },
+            "required": [
+              "value",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "symbol"
+              },
+              "term": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "term",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "op": {
+                "const": "field"
+              },
+              "record": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "record",
+              "name",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "index": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "at"
+              },
+              "sequence": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "sequence",
+              "index",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "length"
+              },
+              "sequence": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "sequence",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "left": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "add"
+              },
+              "right": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "left",
+              "right",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "left": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "subtract"
+              },
+              "right": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "left",
+              "right",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "left": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "multiply"
+              },
+              "right": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "left",
+              "right",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "left": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "divide"
+              },
+              "right": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "left",
+              "right",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "left": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "equal"
+              },
+              "right": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "left",
+              "right",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "left": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "greater"
+              },
+              "right": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "left",
+              "right",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "left": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "and"
+              },
+              "right": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "left",
+              "right",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "left": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "or"
+              },
+              "right": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "left",
+              "right",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "input": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "is_integer"
+              }
+            },
+            "required": [
+              "input",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "input": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "not"
+              }
+            },
+            "required": [
+              "input",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "$ref": "#/$defs/usize"
+              },
+              "no": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "choose"
+              },
+              "yes": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "condition",
+              "yes",
+              "no",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "args": {
+                "items": {
+                  "$ref": "#/$defs/usize"
+                },
+                "type": "array"
+              },
+              "op": {
+                "const": "call"
+              }
+            },
+            "required": [
+              "args",
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aligned": {
+                "items": {
+                  "$ref": "#/$defs/usize"
+                },
+                "type": "array"
+              },
+              "args": {
+                "items": {
+                  "$ref": "#/$defs/usize"
+                },
+                "type": "array"
+              },
+              "initial": {
+                "$ref": "#/$defs/usize"
+              },
+              "op": {
+                "const": "fold"
+              },
+              "sequence": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "sequence",
+              "initial",
+              "op"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Operand": {
+        "oneOf": [
+          {
+            "const": "qualifier"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "from_field": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from_field"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "to_field": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "to_field"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Position": {
+        "oneOf": [
+          {
+            "const": "first"
+          },
+          {
+            "const": "last"
+          },
+          {
+            "const": "min"
+          },
+          {
+            "const": "max"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "at"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Projection": {
+        "items": {
+          "$ref": "#/$defs/Position"
+        },
+        "maxItems": 2,
+        "minItems": 2,
+        "type": "array"
+      },
+      "ProposalRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "$ref": "#/$defs/usize"
+          },
+          "generator": {
+            "$ref": "#/$defs/Id"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "limit": {
+            "$ref": "#/$defs/usize",
+            "maximum": 1024,
+            "minimum": 1
+          },
+          "question": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "question",
+          "generator",
+          "limit",
+          "budget"
+        ],
+        "type": "object"
+      },
+      "Purpose": {
+        "oneOf": [
+          {
+            "const": "read"
+          },
+          {
+            "const": "train"
+          }
+        ]
+      },
+      "Ranges": {
+        "additionalProperties": false,
+        "properties": {
+          "args": {
+            "items": {
+              "$ref": "#/$defs/usize"
+            },
+            "type": "array"
+          },
+          "difference": {
+            "type": "boolean"
+          },
+          "distinct": {
+            "type": "string"
+          },
+          "field": {
+            "type": "string"
+          },
+          "minimum": {
+            "$ref": "#/$defs/usize"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "field",
+          "minimum",
+          "args"
+        ],
+        "type": "object"
+      },
+      "ReadbackAttestation": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/Id"
+          },
+          "signature_valid": {
+            "type": "boolean"
+          },
+          "signer": {
+            "$ref": "#/$defs/PublicKey"
+          },
+          "signer_trusted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "signer",
+          "signature_valid"
+        ],
+        "type": "object"
+      },
+      "RecordInput": {
+        "additionalProperties": false,
+        "properties": {
+          "convert": {
+            "type": "boolean"
+          },
+          "field": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "index": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/usize"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "int64": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/$defs/Kind"
+          },
+          "links": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "matching": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "Rejection": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/RejectionCode"
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "RejectionCode": {
+        "oneOf": [
+          {
+            "const": "invalid_case"
+          },
+          {
+            "const": "invalid_evidence"
+          },
+          {
+            "const": "input_unavailable"
+          },
+          {
+            "const": "replay_mismatch"
+          },
+          {
+            "const": "policy_mismatch"
+          },
+          {
+            "const": "origin_unverified"
+          },
+          {
+            "const": "release_unverified"
+          },
+          {
+            "const": "outcome_exposed"
+          },
+          {
+            "const": "reassessment_required"
+          },
+          {
+            "const": "partition_conflict"
+          },
+          {
+            "const": "duplicate_case"
+          },
+          {
+            "const": "missing_independence_axis"
+          }
+        ]
+      },
+      "Relation": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "items": {
+              "$ref": "#/$defs/Operand"
+            },
+            "type": "array"
+          },
+          "from": {
+            "$ref": "#/$defs/Kind"
+          },
+          "meaning": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "to": {
+            "$ref": "#/$defs/Kind"
+          }
+        },
+        "required": [
+          "role",
+          "from",
+          "to",
+          "meaning"
+        ],
+        "type": "object"
+      },
+      "RelationMatch": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "$ref": "#/$defs/Id"
+          },
+          "from": {
+            "$ref": "#/$defs/Id"
+          },
+          "meaning": {
+            "type": "string"
+          },
+          "qualifier": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "to": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "definition",
+          "from",
+          "to",
+          "role",
+          "qualifier",
+          "meaning"
+        ],
+        "type": "object"
+      },
+      "Report": {
+        "additionalProperties": false,
+        "properties": {
+          "occurrence": {
+            "$ref": "#/$defs/Id"
+          },
+          "sources": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "type": "object"
+          },
+          "values": {
+            "additionalProperties": {
+              "$ref": "#/$defs/ScientificValue"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "occurrence",
+          "values"
+        ],
+        "type": "object"
+      },
+      "Review": {
+        "additionalProperties": false,
+        "properties": {
+          "checked_at": {
+            "$ref": "#/$defs/u64"
+          },
+          "horizon": {
+            "$ref": "#/$defs/Id"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/$defs/ReviewRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "horizon",
+          "checked_at",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "ReviewRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "cases": {
+            "items": {
+              "$ref": "#/$defs/Case"
+            },
+            "type": "array"
+          },
+          "feature_cutoff": {
+            "$ref": "#/$defs/Id"
+          },
+          "forecast_plan": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "horizon": {
+            "$ref": "#/$defs/Id"
+          },
+          "independent_roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "policy": {
+            "$ref": "#/$defs/Id"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "purpose": {
+            "$ref": "#/$defs/Purpose"
+          },
+          "standing": {
+            "$ref": "#/$defs/ReviewStanding"
+          }
+        },
+        "required": [
+          "feature_cutoff",
+          "horizon",
+          "policy",
+          "cases",
+          "independent_roles"
+        ],
+        "type": "object"
+      },
+      "ReviewRow": {
+        "additionalProperties": false,
+        "properties": {
+          "origin_attestations": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "receipt": {
+            "$ref": "#/$defs/Id"
+          },
+          "rejection": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Rejection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "release_attestations": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "ReviewStanding": {
+        "oneOf": [
+          {
+            "const": "current"
+          },
+          {
+            "const": "historical"
+          }
+        ]
+      },
+      "ScienceLimits": {
+        "additionalProperties": false,
+        "properties": {
+          "arity": {
+            "$ref": "#/$defs/usize",
+            "default": 32,
+            "maximum": 1024
+          },
+          "depth": {
+            "$ref": "#/$defs/usize",
+            "default": 16,
+            "maximum": 32
+          },
+          "program_steps": {
+            "$ref": "#/$defs/usize",
+            "default": 256,
+            "maximum": 100000
+          },
+          "source_bytes": {
+            "$ref": "#/$defs/usize",
+            "default": 1024,
+            "maximum": 134217728
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ScientificValue": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "quantity": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": {
+                "const": "number"
+              },
+              "unit": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Id"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "value": {
+                "$ref": "#/$defs/Fraction"
+              }
+            },
+            "required": [
+              "quantity",
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "term": {
+                "type": "string"
+              },
+              "type": {
+                "const": "symbol"
+              },
+              "vocabulary": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "required": [
+              "vocabulary",
+              "term",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "hex": {
+                "$ref": "#/$defs/Hex"
+              },
+              "schema": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": {
+                "const": "bytes"
+              }
+            },
+            "required": [
+              "schema",
+              "hex",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "schema": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": {
+                "const": "json"
+              },
+              "value": true
+            },
+            "required": [
+              "schema",
+              "value",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "record": {
+                "$ref": "#/$defs/Id"
+              },
+              "schema": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": {
+                "const": "group"
+              }
+            },
+            "required": [
+              "schema",
+              "record",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "args": {
+                "items": {
+                  "$ref": "#/$defs/ScientificValue"
+                },
+                "type": "array"
+              },
+              "constructor": {
+                "type": "string"
+              },
+              "schema": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": {
+                "const": "term"
+              }
+            },
+            "required": [
+              "schema",
+              "constructor",
+              "args",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "unknown"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "truth"
+              },
+              "value": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "value",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SourceRead": {
+        "additionalProperties": false,
+        "properties": {
+          "byte_range": {
+            "items": {
+              "$ref": "#/$defs/usize"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "chunk_bytes": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/usize"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "interpreter": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total_bytes": {
+            "$ref": "#/$defs/usize"
+          }
+        },
+        "required": [
+          "byte_range",
+          "total_bytes"
+        ],
+        "type": "object"
+      },
+      "Study": {
+        "additionalProperties": false,
+        "properties": {
+          "arms": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "design": true,
+          "limits": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Costs"
+            },
+            "type": "object"
+          },
+          "observations": {
+            "items": {
+              "$ref": "#/$defs/Observation"
+            },
+            "type": "array"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "design",
+          "arms",
+          "limits",
+          "tasks",
+          "observations"
+        ],
+        "type": "object"
+      },
+      "Synthesis": {
+        "additionalProperties": false,
+        "properties": {
+          "calculation": {
+            "$ref": "#/$defs/Calculation"
+          },
+          "derivation": {
+            "$ref": "#/$defs/Id"
+          },
+          "facts": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "series": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "derivation",
+          "facts",
+          "calculation"
+        ],
+        "type": "object"
+      },
+      "Test": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "compare": {
+                "$ref": "#/$defs/Comparison"
+              },
+              "field": {
+                "type": "string"
+              },
+              "matching": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "projection": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Projection"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "test": {
+                "const": "difference"
+              },
+              "unit": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "unit",
+              "matching",
+              "compare",
+              "test"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "compare": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Comparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "matching": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "test": {
+                "const": "registration"
+              }
+            },
+            "required": [
+              "matching",
+              "test"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "compare": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Comparison"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "key": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "subject": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "test": {
+                "const": "distinct"
+              }
+            },
+            "required": [
+              "role",
+              "key",
+              "test"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "roles": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "test": {
+                "const": "distinct"
+              }
+            },
+            "required": [
+              "roles",
+              "test"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "count": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/usize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "field": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "test": {
+                "const": "all"
+              },
+              "value": true
+            },
+            "required": [
+              "role",
+              "field",
+              "value",
+              "test"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "type": "string"
+              },
+              "test": {
+                "const": "present"
+              }
+            },
+            "required": [
+              "role",
+              "test"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "parent": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "test": {
+                "const": "shared"
+              }
+            },
+            "required": [
+              "role",
+              "parent",
+              "test"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "test": {
+                "const": "related"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to",
+              "test"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "frame": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "string"
+              },
+              "probe": {
+                "items": {
+                  "$ref": "#/$defs/Boundary"
+                },
+                "type": "array"
+              },
+              "projection": {
+                "type": "string"
+              },
+              "ratio": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Fraction"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "samples": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "test": {
+                "const": "embedding"
+              },
+              "unit": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "samples",
+              "frame",
+              "projection",
+              "limit",
+              "unit",
+              "probe",
+              "field",
+              "test"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TrialRejection": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_precommitment"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "trial_protocol_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "untrusted_trial_controller"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "trial_control_not_independent"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "trial_pairing_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "protected_task_exposure"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "trial_budget_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_trial_manifest"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "incomplete_paired_results"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_trial_pair"
+              },
+              "index": {
+                "$ref": "#/$defs/usize"
+              },
+              "task": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "required": [
+              "index",
+              "task",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_study_observation"
+              },
+              "index": {
+                "$ref": "#/$defs/usize"
+              }
+            },
+            "required": [
+              "index",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "incomplete_study"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_study_selection"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WasmGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "fuel": {
+            "$ref": "#/$defs/u64",
+            "maximum": 102400000
+          },
+          "pages": {
+            "$ref": "#/$defs/usize",
+            "maximum": 256,
+            "minimum": 1
+          }
+        },
+        "required": [
+          "fuel",
+          "pages"
+        ],
+        "type": "object"
+      },
+      "WasmUse": {
+        "additionalProperties": false,
+        "properties": {
+          "calls": {
+            "$ref": "#/$defs/usize"
+          },
+          "fuel": {
+            "$ref": "#/$defs/u64"
+          },
+          "limit": {
+            "$ref": "#/$defs/WasmGrant"
+          },
+          "peak_pages": {
+            "$ref": "#/$defs/usize"
+          }
+        },
+        "required": [
+          "limit",
+          "calls",
+          "fuel",
+          "peak_pages"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

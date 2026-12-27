@@ -22,6 +22,7 @@ fn cited_blob_bytes_are_charged_once_before_links_are_returned() -> Result<()> {
                 question,
                 1,
                 limit,
+                None,
             )
         })
     };
@@ -93,6 +94,7 @@ fn payload_budget_charges_the_root_profile_and_reused_acl() -> Result<()> {
                 question,
                 8,
                 bytes,
+                None,
             )
         })
     };

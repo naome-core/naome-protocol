@@ -1,5 +1,6 @@
 //! Candidate reverse links for native custody and verified read exchange.
 use super::{Archive, InventoryReader};
+use crate::store::scalar;
 use crate::wire::Id;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
@@ -55,16 +56,15 @@ impl BacklinkIndex {
                     "SELECT record FROM archive_exchange_backlinks
                      WHERE head=? AND target=? AND record>? ORDER BY record LIMIT ?",
                 )?
-                .query_map(
+                .query_and_then(
                     params![
-                        head.to_string(),
-                        target.to_string(),
+                        head,
+                        target,
                         after.map(|id| id.to_string()).unwrap_or_default(),
                         i64::try_from(limit)?
                     ],
-                    |row| row.get::<_, String>(0),
+                    |row| Ok(row.get(0)?),
                 )?
-                .map(|row| row?.parse())
                 .collect(),
         }
     }
@@ -104,22 +104,54 @@ impl Archive {
             }));
         }
         // Pending sessions and membership-only exchanges cannot supply this index.
-        let coverage: Option<bool> = self
-            .db
-            .prepare_cached(
-                "SELECT coalesce(b.seen=s.seen AND b.covered,0) FROM archive_exchange_sessions s
+        let coverage: Option<bool> = scalar(
+            &self.db,
+            "SELECT coalesce(b.seen=s.seen AND b.covered,0) FROM archive_exchange_sessions s
              LEFT JOIN archive_exchange_backlink_state b ON b.head=s.head
              WHERE s.head=? AND s.complete AND (
                  b.head IS NOT NULL OR EXISTS(
                      SELECT 1 FROM archive_exchange_backlinks l WHERE l.head=s.head
                  )
              )",
-            )?
-            .query_row([head.to_string()], |row| row.get(0))
-            .optional()?;
+            [head],
+        )
+        .optional()?;
         Ok(coverage.map(|complete| BacklinkIndex {
             source: Source::Exchange(head),
             complete,
         }))
+    }
+}
+
+impl InventoryReader<'_> {
+    /// After a complete custody review, look up all notices citing the
+    /// supplied premises, followed by candidate signing records.
+    pub(crate) fn notice_witnesses(
+        &self,
+        root: Id,
+        inputs: &BTreeSet<Id>,
+        mut remaining: usize,
+    ) -> Result<Option<BTreeSet<Id>>> {
+        let mut witnesses = BTreeSet::new();
+        let mut queue = inputs.clone();
+        let mut tree = self.tree.borrow_mut();
+        for direction in ["c", "r"] {
+            let mut candidates = Vec::new();
+            for id in queue {
+                tree.prefix(
+                    root,
+                    &format!("{direction}/{id}/"),
+                    remaining + 1,
+                    &mut candidates,
+                )?;
+                if candidates.len() > remaining {
+                    return Ok(None);
+                }
+            }
+            remaining -= candidates.len();
+            queue = candidates.into_iter().collect();
+            witnesses.extend(&queue);
+        }
+        Ok(Some(witnesses))
     }
 }

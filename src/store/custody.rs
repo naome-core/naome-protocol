@@ -1,5 +1,8 @@
 //! Authenticated archive admission, immutable laboratory lineages and indexed reads.
+use crate::store::scalar;
 mod frame;
+#[cfg(feature = "cli")]
+pub(super) use frame::MAX_HEADER as FRAME_HEADER_BYTES;
 mod replication;
 mod review;
 pub(super) mod tree;
@@ -9,7 +12,7 @@ pub use tree::PageIo;
 
 use super::{Archive, ObjectAvailability, insert, validate};
 use crate::{
-    profile::{Document, MEASUREMENT_PROFILE, PROFILE, PUBLIC, READ_ONLY, allows},
+    profile::{Document, PROFILE, PUBLIC, READ_ONLY, allows},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -143,9 +146,7 @@ impl Archive {
             .transpose()
     }
     fn custody_head_data(&self, id: Id) -> Result<Option<Vec<u8>>> {
-        self.db
-            .prepare_cached("SELECT data FROM custody_heads WHERE id=?")?
-            .query_row([id.to_string()], |r| r.get(0))
+        scalar(&self.db, "SELECT data FROM custody_heads WHERE id=?", [id])
             .optional()
             .map_err(Into::into)
     }
@@ -230,7 +231,7 @@ impl Archive {
         let public = Id::blob(PUBLIC);
         let read_only = Id::blob(READ_ONLY);
         let bootstrap = if bootstrap_members {
-            [PUBLIC, READ_ONLY, PROFILE, MEASUREMENT_PROFILE]
+            [PUBLIC, READ_ONLY, PROFILE]
                 .into_iter()
                 .map(|b| Item::blob(b.to_vec(), public))
                 .collect()
@@ -359,10 +360,11 @@ impl Archive {
                 } else {
                     opaque += 1;
                 }
-                let exists: bool = self
-                    .db
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM custody_records WHERE id=?)")?
-                    .query_row([id.to_string()], |r| r.get(0))?;
+                let exists: bool = scalar(
+                    &self.db,
+                    "SELECT EXISTS(SELECT 1 FROM custody_records WHERE id=?)",
+                    [id],
+                )?;
                 if !exists {
                     slots.push((id, access, pack.len(), item.bytes.len()));
                     pack.extend_from_slice(&item.bytes);
@@ -407,18 +409,12 @@ impl Archive {
                 let key = id.to_string();
                 let catalog = self.db.prepare_cached("INSERT INTO objects(id,data,access) VALUES(?,x'',?) ON CONFLICT(id) DO UPDATE SET data=x''
                  WHERE objects.data IS NOT NULL AND objects.access=excluded.access")?
-                    .execute(params![key, access.to_string()])?;
+                    .execute(params![key, access])?;
                 ensure!(catalog == 1, "conflicting custody for packed record");
                 super::point::promote(&self.db, &key)?;
                 self.db
                     .prepare_cached("INSERT INTO custody_records VALUES(?,?,?,?,?)")?
-                    .execute(params![
-                        key,
-                        segment,
-                        start as i64,
-                        len as i64,
-                        access.to_string()
-                    ])?;
+                    .execute(params![key, segment, start as i64, len as i64, access])?;
                 super::extents::remove(&self.db, &key)?;
             }
         }
@@ -447,25 +443,23 @@ impl Archive {
         let id = manifest.id()?;
         if self.db.execute(
             "INSERT OR IGNORE INTO custody_heads VALUES(?,?)",
-            params![id.to_string(), bytes],
+            params![id, bytes],
         )? != 0
         {
             if track_tip {
-                self.db.execute(
-                    "INSERT INTO custody_tips VALUES(?,?)",
-                    params![source, id.to_string()],
-                )?;
+                self.db
+                    .execute("INSERT INTO custody_tips VALUES(?,?)", params![source, id])?;
                 if let Some(p) = parent {
                     self.db.execute(
                         "DELETE FROM custody_tips WHERE source=? AND head=?",
-                        params![source, p.to_string()],
+                        params![source, p],
                     )?;
                 }
             }
             for (level, ancestor) in head.ancestors.iter().enumerate() {
                 self.db
                     .prepare_cached("INSERT INTO custody_jumps VALUES(?,?,?)")?
-                    .execute(params![id.to_string(), level as i64, ancestor.to_string()])?;
+                    .execute(params![id, level as i64, ancestor])?;
             }
         }
         Ok(Admission {
@@ -486,8 +480,8 @@ impl Archive {
         purpose: &str,
     ) -> Result<(Vec<u8>, Id)> {
         let (bytes, access) = self.read_member_under(tree, h, h.tree, id, purpose)?;
-        super::AccessUse::Purpose(purpose).check_sources(id, &bytes, || {
-            Ok(super::InventoryReader::paged(self, h.manifest()?))
+        super::AccessUse::Purpose(purpose).check_sources(id, &bytes, |sources, budget| {
+            super::InventoryReader::paged(self, h.manifest()?).derived_access(sources, budget, None)
         })?;
         Ok((bytes, access))
     }

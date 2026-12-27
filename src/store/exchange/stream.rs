@@ -3,29 +3,29 @@
 //! withheld objects, as in the original exchange format.
 use super::{Archive, Packet, Snapshot, add_packet, inventory};
 use crate::{
-    store::snapshot::save_imported_head,
+    store::InventoryReader,
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read, Write};
 
-const FORMAT: &str = "naome-archive-stream";
+pub(super) const FORMAT: &str = "naome-archive-stream";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Witness {
+struct Witness<P> {
     page: Id,
-    data: inventory::Page,
+    data: P,
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StreamRow {
-    Witness(Witness),
+    Witness(Witness<inventory::Page>),
     Packet(Packet),
     End(()),
 }
-const MAX_HEADER: usize = 32 * 1024;
-const MAX_PACKET: usize = 2 * MAX_BYTES + 512;
+pub(super) const MAX_HEADER: usize = 32 * 1024;
+pub(super) const MAX_PACKET: usize = 2 * MAX_BYTES + 512;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +43,11 @@ impl Archive {
         purpose: &str,
         mut output: impl Write,
     ) -> Result<usize> {
-        self.write_stream(snapshot.manifest(), Some(snapshot), purpose, &mut output)
+        self.write_stream(
+            InventoryReader::materialized(self, snapshot),
+            purpose,
+            &mut output,
+        )
     }
     /// Ordinary read disclosure visits bounded inventory paths. Training additionally checks
     /// the selected scientific evidence closure for each candidate.
@@ -53,22 +57,18 @@ impl Archive {
         purpose: &str,
         output: &mut dyn Write,
     ) -> Result<usize> {
-        let manifest = self.active_manifest(head)?;
-        let view = if purpose == "train" {
-            Some(self.head(head)?)
-        } else {
-            None
-        };
-        self.write_stream(&manifest, view.as_ref(), purpose, output)
+        if purpose == "train" {
+            return self.export_stream(&self.head(head)?, purpose, output);
+        }
+        self.write_stream(self.inventory_reader(head)?, purpose, output)
     }
     fn write_stream(
         &self,
-        manifest: &super::Manifest,
-        view: Option<&Snapshot>,
+        inventory: InventoryReader<'_>,
         purpose: &str,
         output: &mut dyn Write,
     ) -> Result<usize> {
-        use super::super::custody::tree::Tree;
+        let manifest = inventory.manifest();
         self.with_read_view(|| {
             serde_json::to_writer(
                 &mut *output,
@@ -80,69 +80,23 @@ impl Archive {
             )?;
             output.write_all(b"\n")?;
             let output = std::cell::RefCell::new(output);
-            let mut pages = Tree::new(&self.db);
-            let mut access = Tree::new(&self.db);
             let mut count = 0;
-            let emit = |id, tree: &mut Tree<'_>| -> Result<_> {
-                let data = tree.read(id)?;
+            let emit = |page, data: &inventory::Page| -> Result<()> {
                 let mut writer = output.borrow_mut();
-                serde_json::to_writer(
-                    &mut **writer,
-                    &Witness {
-                        page: id,
-                        data: data.clone(),
-                    },
-                )?;
-                writer.write_all(b"\n")?;
-                Ok(data)
+                serde_json::to_writer(&mut **writer, &Witness { page, data })?;
+                Ok(writer.write_all(b"\n")?)
             };
-            manifest.walk(
-                |id| emit(id, &mut pages),
-                |id| {
-                    if purpose == "train"
-                        && let Some(view) = view
-                        && !self
-                            .explain(view, &[id], purpose, view.objects.len(), 48)
-                            .frontier
-                            .is_empty()
-                    {
-                        return Ok(());
-                    }
-                    let resolved = if let Some(view) = view {
-                        self.resolve_with(
-                            view,
-                            id,
-                            false,
-                            crate::store::AccessUse::Purpose(purpose),
-                        )
-                    } else {
-                        self.resolve_inventory_member(manifest, id, purpose, false, &mut access)
-                    };
-                    let Ok((bytes, access)) = resolved else {
-                        return Ok(());
-                    };
-                    if let Some(linked) = super::Manifest::from_packet(id, &bytes) {
-                        // A missing linked horizon is evidence of an incomplete replay. Send
-                        // it only when every page is available, without retaining its membership.
-                        let mut tree = Tree::new(&self.db);
-                        if linked.walk(|page| tree.read(page), |_| Ok(())).is_ok() {
-                            linked.walk(|page| emit(page, &mut tree), |_| Ok(()))?
-                        }
-                    }
-                    let mut writer = output.borrow_mut();
-                    serde_json::to_writer(
-                        &mut **writer,
-                        &Packet {
-                            id,
-                            access,
-                            hex: hex::encode(bytes),
-                        },
-                    )?;
-                    writer.write_all(b"\n")?;
-                    count += 1;
-                    Ok(())
-                },
-            )?;
+            manifest.pages(&self.db, emit, |id| {
+                let Some((bytes, access)) = inventory.transfer_visited(id, purpose) else {
+                    return Ok(());
+                };
+                self.linked_pages(id, &bytes, emit)?;
+                let mut writer = output.borrow_mut();
+                serde_json::to_writer(&mut **writer, &Packet::new(id, access, &bytes))?;
+                writer.write_all(b"\n")?;
+                count += 1;
+                Ok(())
+            })?;
             output.into_inner().write_all(b"null\n")?;
             Ok(count)
         })
@@ -204,7 +158,7 @@ impl Archive {
         header.snapshot.verify(header.head)?;
         witnesses.walk(&header.snapshot)?;
         witnesses.finish()?;
-        save_imported_head(&tx, header.head, &Snapshot::header(header.snapshot))?;
+        self.register_snapshot(&header.snapshot, true)?;
         tx.commit()?;
         Ok(header.head)
     }

@@ -1,0 +1,4 @@
+kind: change
+body: A rule can read the exact claim fields through claim-input. Interpretation methods can consume checked values or the evidence for every selected argument in record ID order.
+custom:
+  area: Assessment

@@ -1,9 +1,7 @@
 //! Rights of scientific values derived from a pinned evidence graph.
-use super::{Archive, ByteBudget, Closure, InventoryReader, ObjectAvailability, Snapshot};
+use super::{Archive, Closure, InventoryReader, ObjectAvailability, ReadBudget, Snapshot};
 use crate::{
-    profile::{
-        Access, Document, Kind, PUBLIC, READ_ONLY, TrainingAccess, allows, supported_profile,
-    },
+    profile::{Access, Document, Kind, PUBLIC, READ_ONLY, ReviewAccess, allows, supported_profile},
     wire::{Id, Record},
 };
 use anyhow::{Context, Result, ensure};
@@ -15,14 +13,14 @@ impl InventoryReader<'_> {
     pub(crate) fn derived_access(
         &self,
         sources: &[Id],
-        bytes: &mut ByteBudget,
+        bytes: &mut ReadBudget,
         verified_head: Option<&Snapshot>,
     ) -> Result<Vec<u8>> {
         let mut access = Access::derived();
         let closure = self.collect_source_grants(sources, &mut access, bytes, |_, _| false)?;
         if !closure.frontier.is_empty() {
             // A locally verified precommitment can exist only in the head catalog.
-            // It supports a readable decision, but confers no transferable training grant.
+            // It supports a readable comparison, but confers no transferable training grant.
             if let Some(head) = verified_head.map(Snapshot::id).transpose()?
                 && closure.frontier.len() == 1
                 && closure.frontier.contains_key(&head)
@@ -61,7 +59,7 @@ impl InventoryReader<'_> {
         &self,
         sources: &[Id],
         access: &mut Access,
-        budget: &mut ByteBudget,
+        budget: &mut ReadBudget,
         value_only: impl Fn(Id, &Record) -> bool,
     ) -> Result<Closure> {
         self.archive
@@ -74,7 +72,7 @@ impl InventoryReader<'_> {
         &self,
         receipt: Id,
         requested: Id,
-        budget: &mut ByteBudget,
+        budget: &mut ReadBudget,
     ) -> Result<Vec<u8>> {
         let policy = if requested == Id::blob(READ_ONLY) {
             READ_ONLY.to_vec()
@@ -99,7 +97,7 @@ impl InventoryReader<'_> {
     pub(crate) fn access_for_derivative(
         &self,
         doc: &Document,
-        budget: &mut ByteBudget,
+        budget: &mut ReadBudget,
         verified_head: Option<&Snapshot>,
     ) -> Result<Vec<u8>> {
         // The newly deposited manifest commits to this inventory and is outside its own horizon.
@@ -107,31 +105,17 @@ impl InventoryReader<'_> {
             .inputs
             .iter()
             .filter(|edge| {
-                !matches!(doc.kind, Kind::Assessment | Kind::Selection) || edge.role != "snapshot"
+                !matches!(doc.kind, Kind::Assessment | Kind::Derivation) || edge.role != "snapshot"
             })
             .map(|edge| edge.target)
             .collect::<Vec<_>>();
-        if doc.kind == Kind::Selection {
-            // Ranking can record an ineligible plan. Issuing that
-            // selection still requires a readable grant covering every cited source.
-            let mut access = Access::derived();
-            let closure =
-                self.collect_source_grants(&sources, &mut access, budget, |_, _| false)?;
-            ensure!(
-                closure.frontier.is_empty(),
-                crate::investigation::SelectionInputsUnavailable {
-                    inputs: closure.frontier.into_keys().collect(),
-                }
-            );
-            return access.bytes();
-        }
         self.derived_access(&sources, budget, verified_head)
     }
 
     pub(crate) fn deposit_derived(
         &self,
         doc: &Document,
-        budget: &mut ByteBudget,
+        budget: &mut ReadBudget,
         verified_head: Option<&Snapshot>,
     ) -> Result<Id> {
         let bytes = self.access_for_derivative(doc, budget, verified_head)?;
@@ -144,7 +128,7 @@ impl Archive {
         &self,
         sources: &[Id],
         access: &mut Access,
-        budget: &mut ByteBudget,
+        budget: &mut ReadBudget,
         value_only: impl Fn(Id, &Record) -> bool,
         mut read_access: impl FnMut(Id) -> Result<Id>,
     ) -> Result<Closure> {
@@ -173,47 +157,7 @@ impl Archive {
         .map(|walk| walk.closure)
     }
 
-    /// The signed observation can postdate the dispatch snapshot. Follow just the
-    /// closure's dependencies in the same transaction that reconciles the witness.
-    pub(crate) fn deposit_local_closure(
-        &self,
-        doc: &Document,
-        budget: &mut ByteBudget,
-    ) -> Result<Id> {
-        ensure!(
-            doc.kind == Kind::Closure && !self.db.is_autocommit(),
-            "expected a local closure transaction"
-        );
-        let sources = doc
-            .inputs
-            .iter()
-            .map(|edge| edge.target)
-            .collect::<Vec<_>>();
-        let mut grant = Access::derived();
-        let mut deposits = self
-            .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_deposits WHERE id=?)")?;
-        let closure = self.collect_source_grants(
-            &sources,
-            &mut grant,
-            budget,
-            |_, _| false,
-            |id| {
-                self.read_access_with(
-                    id,
-                    |member| Ok(deposits.query_row([member.to_string()], |row| row.get(0))?),
-                    |acl| self.require_point_scope(id, acl, None),
-                )
-            },
-        )?;
-        if closure.frontier.is_empty() {
-            self.deposit_with_grant(doc, &grant.bytes()?)
-        } else {
-            self.deposit_with_grant(doc, NO_GRANT)
-        }
-    }
-
-    fn deposit_with_grant(&self, doc: &Document, bytes: &[u8]) -> Result<Id> {
+    pub(crate) fn deposit_with_grant(&self, doc: &Document, bytes: &[u8]) -> Result<Id> {
         let crate::store::BlobDeposit {
             id: acl,
             availability: state,
@@ -228,27 +172,28 @@ impl Archive {
 
 pub(crate) enum AccessUse<'a> {
     Purpose(&'a str),
-    Training(&'a TrainingAccess<'a>),
-    Public,
+    Review(&'a ReviewAccess<'a>),
 }
 
 impl AccessUse<'_> {
     pub(super) fn permits(&self, policy: &[u8]) -> bool {
         match self {
             Self::Purpose(purpose) => allows(policy, purpose),
-            Self::Training(access) => access.allows(policy),
-            Self::Public => policy == PUBLIC,
+            Self::Review(access) => access.allows(policy),
         }
     }
 
     /// A derivative's envelope cannot grant broader use than its evidence.
-    pub(super) fn check_sources<'a>(
+    pub(super) fn check_sources(
         &self,
         id: Id,
         bytes: &[u8],
-        inventory: impl FnOnce() -> Result<InventoryReader<'a>>,
+        grant: impl FnOnce(&[Id], &mut ReadBudget) -> Result<Vec<u8>>,
     ) -> Result<()> {
-        if !id.is_record() || matches!(self, Self::Purpose("read")) {
+        if !id.is_record()
+            || matches!(self, Self::Purpose("read"))
+            || matches!(self, Self::Review(access) if access.read_only())
+        {
             return Ok(());
         }
         let record = Record::decode(bytes)?;
@@ -256,24 +201,25 @@ impl AccessUse<'_> {
             return Ok(());
         };
         let derived = match Kind::decode(record.kind) {
-            Ok(Kind::Assessment | Kind::Label | Kind::Selection) => true,
-            Ok(Kind::Decision) => crate::adoption::is_trial_result(&Document::decode(&record)?)?,
-            Ok(Kind::Occurrence | Kind::Attestation | Kind::Closure)
-                if profile == crate::profile::PROFILE =>
-            {
+            Ok(Kind::Assessment) => true,
+            Ok(Kind::Derivation) => {
+                let doc = Document::decode(&record)?;
+                doc.text_field("method") == Some("generate-plans")
+                    || crate::comparison::is_trial_result(&doc)?
+            }
+            Ok(Kind::Plan) => Document::decode(&record)?
+                .roles("generated-by")
+                .next()
+                .is_some(),
+            Ok(Kind::Occurrence | Kind::Attestation) if profile == crate::profile::PROFILE => {
                 Document::decode(&record).is_ok_and(|document| match document.kind {
                     Kind::Occurrence => {
                         document.fields.contains_key("execution")
-                            && document.roles("decision").next().is_some()
+                            && document.roles("plan").next().is_some()
                     }
                     Kind::Attestation => {
-                        document
-                            .fields
-                            .get("role")
-                            .and_then(serde_json::Value::as_str)
-                            == Some("readback")
+                        matches!(document.text_field("role"), Some("readback" | "procedure"))
                     }
-                    Kind::Closure => document.roles("occurrence").next().is_some(),
                     _ => false,
                 })
             }
@@ -282,10 +228,9 @@ impl AccessUse<'_> {
         if derived {
             let sources = record.inputs().collect::<Vec<_>>();
             ensure!(
-                self.permits(&inventory()?.derived_access(
+                self.permits(&grant(
                     &sources,
-                    &mut ByteBudget::new(crate::evaluation::default_byte_limit()),
-                    None
+                    &mut ReadBudget::new(crate::evaluation::default_byte_limit()),
                 )?),
                 "use withheld"
             );

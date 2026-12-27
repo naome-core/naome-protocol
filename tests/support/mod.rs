@@ -1,0 +1,416 @@
+use anyhow::Result;
+use naome_protocol::{
+    evaluation::{Query, Standing, assess},
+    fixture::{self, Investigation},
+    profile::{Document, Kind, Link},
+    review::{RejectionCode, ReviewRequest, ReviewRow},
+    store::{Archive, Snapshot},
+    wire::Id,
+};
+use serde_json::Value;
+
+/// A fresh trial for every scenario, including every iteration of a case table.
+pub fn seeded() -> Result<(Archive, Investigation)> {
+    let archive = Archive::memory()?;
+    let case = fixture::seed(&archive)?;
+    Ok((archive, case))
+}
+
+pub fn scoped<'a>(
+    db: &'a Archive,
+    subject: &'a str,
+    scope: &'a str,
+) -> impl Fn(Kind, Value, Vec<Link>) -> Result<Id> + Copy + 'a {
+    move |kind, fields, links| fixture::put(db, kind, subject, scope, fields, links)
+}
+
+#[track_caller]
+pub fn assert_rejected(row: &ReviewRow, code: RejectionCode) {
+    assert_eq!(
+        row.rejection.as_ref().map(|r| r.code),
+        Some(code),
+        "{row:?}"
+    );
+}
+
+#[track_caller]
+pub fn assert_verified(db: &Archive, request: &ReviewRequest, expected: &[Id]) -> Result<()> {
+    let report = db.review_evidence(request)?;
+    assert_eq!(
+        report
+            .rows
+            .iter()
+            .filter(|row| row.rejection.is_none())
+            .map(|row| row.receipt)
+            .collect::<Vec<_>>(),
+        expected,
+        "{:?}",
+        report.rows
+    );
+    Ok(())
+}
+
+#[track_caller]
+pub fn assert_standing(
+    db: &Archive,
+    head: &Snapshot,
+    query: &Query,
+    expected: Standing,
+) -> Result<()> {
+    let report = assess(db, head, query)?;
+    assert_eq!(report.result, Some(expected), "{report:?}");
+    Ok(())
+}
+
+#[track_caller]
+pub fn replace_input(doc: &mut Document, role: &str, id: Id) {
+    doc.inputs
+        .iter_mut()
+        .find(|e| e.role == role)
+        .unwrap_or_else(|| panic!("no input with role {role}"))
+        .target = id;
+}
+
+pub fn with_argument(query: &Query, argument: Id) -> Query {
+    Query {
+        arguments: argument.into(),
+        ..query.clone()
+    }
+}
+
+/// Commands with an explicit database and JSON on standard output.
+pub fn run_json(
+    root: &std::path::Path,
+    db: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+) -> Result<Value> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
+        .current_dir(root)
+        .arg("--db")
+        .arg(db)
+        .args(args)
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+pub fn review_case(feature: Id, receipt: Id, partition: &str) -> naome_protocol::review::Case {
+    naome_protocol::review::Case {
+        features: vec![feature],
+        receipt,
+        origin: "synthetic".into(),
+        condition: None,
+        origin_attestations: Default::default(),
+        partition: partition.into(),
+    }
+}
+
+pub fn review_request(
+    feature_cutoff: Id,
+    horizon: Id,
+    policy: Id,
+    cases: Vec<naome_protocol::review::Case>,
+) -> ReviewRequest {
+    ReviewRequest {
+        feature_cutoff,
+        horizon,
+        policy,
+        cases,
+        standing: Default::default(),
+        forecast_plan: None,
+        project: None,
+        independent_roles: Default::default(),
+        purpose: naome_protocol::review::Purpose::Train,
+    }
+}
+
+pub fn definition(db: &Archive, name: &str, body: Value, mut links: Vec<Link>) -> Result<Id> {
+    use naome_protocol::profile::{PUBLIC, link};
+    let public = Id::blob(PUBLIC);
+    links.extend([
+        link(
+            "source-input",
+            db.blob(&serde_json::to_vec(&body)?, public)?.id,
+        ),
+        link("responsible", db.blob(b"Trial investigators", public)?.id),
+    ]);
+    fixture::put(
+        db,
+        Kind::Profile,
+        name,
+        naome_protocol::science::SCOPE,
+        serde_json::json!({"domain":"*", "version":"1", "definition":body}),
+        links,
+    )
+}
+
+pub fn named(role: &str, qualifier: &str, target: Id) -> Link {
+    Link {
+        role: role.into(),
+        qualifier: qualifier.into(),
+        target,
+    }
+}
+
+/// A study that designates a single cell by its row in a fixed column.
+pub struct Cells {
+    pub method: Id,
+    names: Id,
+}
+
+impl Cells {
+    pub fn new(db: &Archive) -> Result<Self> {
+        use serde_json::json;
+        let names = definition(
+            db,
+            "cell",
+            json!({"type":"vocabulary","terms":["0","1","2","4","7"]}),
+            vec![],
+        )?;
+        let method = definition(
+            db,
+            "same cell",
+            json!({
+            "type":"rule", "parameters":["change","use"], "steps":[
+                {"op":"input","name":"change"}, {"op":"input","name":"use"},
+                {"op":"equal","left":0,"right":1}
+            ]}),
+            vec![
+                named("parameter", "change", names),
+                named("parameter", "use", names),
+            ],
+        )?;
+        Ok(Self { method, names })
+    }
+
+    pub fn grants(&self) -> [Link; 3] {
+        use naome_protocol::profile::link;
+        [
+            link("admit-definition", self.names),
+            link("admit-definition", self.method),
+            link("compare-selector", self.method),
+        ]
+    }
+
+    pub fn pin(&self) -> Link {
+        naome_protocol::profile::link("selector-profile", self.method)
+    }
+
+    pub fn row(&self, n: usize) -> Value {
+        serde_json::json!({"profile":self.method,"selector":n.to_string()})
+    }
+}
+
+/// A study supplies the checker and all the types of its signed reports.
+pub struct Reports {
+    pub schema: Id,
+    pub rule: Id,
+    definitions: Vec<Id>,
+}
+
+impl Reports {
+    fn new(
+        db: &Archive,
+        schema: Id,
+        cases: Value,
+        mut functions: Vec<Link>,
+        mut definitions: Vec<Id>,
+    ) -> Result<Self> {
+        use serde_json::json;
+        functions.push(named("parameter", "value", schema));
+        let rule = definition(
+            db,
+            "admissible observation",
+            json!({"type":"evaluator","parameters":["value"],"cases":cases}),
+            functions,
+        )?;
+        definitions.extend([schema, rule]);
+        Ok(Self {
+            schema,
+            rule,
+            definitions,
+        })
+    }
+
+    pub fn grants(&self) -> Vec<Link> {
+        self.definitions
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|id| naome_protocol::profile::link("admit-definition", id))
+            .collect()
+    }
+    pub fn claim(&self) -> Link {
+        naome_protocol::profile::link("report-rule", self.rule)
+    }
+    pub fn kind(&self) -> Link {
+        naome_protocol::profile::link("type", self.schema)
+    }
+    pub fn method(&self) -> Link {
+        naome_protocol::profile::link("science-rule", self.rule)
+    }
+
+    pub fn readings(db: &Archive) -> Result<Self> {
+        use serde_json::json;
+        let text = definition(
+            db,
+            "reading",
+            json!({"type":"text","allow_empty":true}),
+            vec![],
+        )?;
+        let selector = definition(
+            db,
+            "locator",
+            json!({"type":"text","allow_empty":false}),
+            vec![],
+        )?;
+        let schema = definition(
+            db,
+            "edition",
+            json!({"type":"datatype","constructors":{"reading":["text","locator"]}}),
+            vec![
+                named("component-type", "text", text),
+                named("component-type", "locator", selector),
+            ],
+        )?;
+        Self::new(
+            db,
+            schema,
+            json!([{"when":["_"],"then":true}]),
+            vec![],
+            vec![text, selector],
+        )
+    }
+
+    pub fn numeric(db: &Archive, unit: &str, kind: &str) -> Result<Self> {
+        use naome_protocol::profile::link;
+        use serde_json::json;
+        let dim = definition(db, unit, json!({"type":"base_dimension"}), vec![])?;
+        let q = definition(
+            db,
+            unit,
+            json!({"type":"quantity"}),
+            vec![link("dimension", dim)],
+        )?;
+        let mut definitions = vec![dim, q];
+        if kind == "quantity" {
+            return Self::new(
+                db,
+                q,
+                json!([{"when":["_"],"then":true}]),
+                vec![],
+                definitions,
+            );
+        }
+        let mut constructors =
+            json!({"not_sampled":[],"unavailable":[],"withdrawn":[],"unknown":[]});
+        let mut cases = json!([]);
+        let names = if kind == "event" {
+            vec!["observed", "right_censored"]
+        } else {
+            vec![kind]
+        };
+        let check = if kind == "event" {
+            let time = definition(
+                db,
+                unit,
+                json!({"type":"unit","symbol":unit,"factor":1}),
+                vec![link("quantity", q)],
+            )?;
+            definitions.push(time);
+            definition(
+                db,
+                "integer day in range",
+                json!({"type":"rule","parameters":["n"],"steps":[
+                    {"op":"input","name":"n"},{"op":"constant","value":0},{"op":"constant","value":u64::MAX},
+                    {"op":"greater","left":1,"right":0},{"op":"greater","left":0,"right":2},
+                    {"op":"or","left":3,"right":4},{"op":"not","input":5},
+                    {"op":"is_integer","input":0},{"op":"and","left":6,"right":7}
+                ]}),
+                vec![
+                    named("parameter", "n", q),
+                    named("unit", "1", time),
+                    named("unit", "2", time),
+                ],
+            )?
+        } else {
+            definition(
+                db,
+                "ordered limits",
+                json!({"type":"rule","parameters":["a","b"],"steps":[
+                    {"op":"input","name":"a"},{"op":"input","name":"b"},
+                    {"op":"greater","left":0,"right":1},{"op":"not","input":2}
+                ]}),
+                vec![named("parameter", "a", q), named("parameter", "b", q)],
+            )?
+        };
+        definitions.push(check);
+        for name in names {
+            let (params, args) = if kind == "event" {
+                (json!(["x"]), json!(["a"]))
+            } else {
+                (json!(["x", "x"]), json!(["a", "b"]))
+            };
+            constructors[name] = params;
+            let pattern = [json!(name)]
+                .into_iter()
+                .chain(args.as_array().unwrap().iter().cloned())
+                .collect::<Vec<_>>();
+            cases
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"when":[pattern],"then":{"call":"check","args":args}}));
+        }
+        cases
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"when":["_"],"then":true}));
+        let schema = definition(
+            db,
+            kind,
+            json!({"type":"datatype","constructors":constructors}),
+            vec![named("component-type", "x", q)],
+        )?;
+        Self::new(
+            db,
+            schema,
+            cases,
+            vec![named("function", "check", check)],
+            definitions,
+        )
+    }
+}
+
+/// Read the constructor tree with reduced numeric leaves. Check the original
+/// record IDs, typed schemas and source witnesses separately.
+pub fn values(report: &naome_protocol::science::Report) -> Value {
+    use naome_protocol::science::Value as V;
+    use serde_json::json;
+    fn raw(value: &V) -> Value {
+        match value {
+            V::Term {
+                constructor, args, ..
+            } => Value::Array(
+                [json!(constructor)]
+                    .into_iter()
+                    .chain(args.iter().map(raw))
+                    .collect(),
+            ),
+            V::Number { value, .. } => json!(value),
+            V::Json { data, .. } => serde_json::from_slice(data).unwrap(),
+            other => panic!("unexpected value {other:?}"),
+        }
+    }
+    Value::Object(
+        report
+            .values
+            .iter()
+            .map(|(key, value)| (key.clone(), raw(value)))
+            .collect(),
+    )
+}

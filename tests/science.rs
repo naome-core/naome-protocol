@@ -1,8 +1,9 @@
 //! Rules and unit names are authored after compilation and travel as ordinary records.
 use anyhow::Result;
 use naome_protocol::{
-    evaluation::{Query, Standing, WarrantBasis},
+    evaluation::{Query, Receipt, Standing, WarrantBasis},
     profile::{Document, Kind, Link, READ_ONLY, link},
+    science::{Calculation, Problem},
     store::Archive,
     wire::Id,
 };
@@ -18,8 +19,29 @@ fn named(role: &str, name: &str, target: Id) -> Link {
     }
 }
 
+fn rejects(run: Result<Calculation>, expected: Problem) -> Result<()> {
+    assert_eq!(run.unwrap_err().downcast::<Problem>()?, expected);
+    Ok(())
+}
+
+fn checked(db: &Archive, head: Id, q: &Query, expected: Standing) -> Result<Receipt> {
+    let (id, receipt) = db.assess_and_deposit(head, q)?;
+    assert_eq!(receipt.result, Some(expected), "{receipt:?}");
+    assert!(db.replay_local_assessment(id)?.matches);
+    Ok(receipt)
+}
+
+fn unresolved(db: &Archive, head: Id, q: &Query, problem: Problem) -> Result<Receipt> {
+    let receipt = checked(db, head, q, Standing::Unresolved)?;
+    assert!(receipt.open_tasks.keys().any(
+        |key| key.code == problem.code() && key.inputs.iter().copied().eq(problem.input())
+    ), "{:?}",receipt.open_tasks);
+    Ok(receipt)
+}
+
 struct Study {
     db: Archive,
+    access: Id,
     source: Id,
     author: Id,
     definitions: Vec<Id>,
@@ -27,13 +49,30 @@ struct Study {
 
 impl Study {
     fn new() -> Result<Self> {
+        Self::with_access(Id::blob(READ_ONLY))
+    }
+
+    fn with_unit(factor: [i64; 2]) -> Result<(Self, Id, Id)> {
+        let mut study = Self::new()?;
+        let quantity = study.quantity()?;
+        let unit = study.unit(quantity, factor)?;
+        Ok((study, quantity, unit))
+    }
+
+    fn datatype(&mut self, constructors: Value) -> Result<Id> {
+        self.define(
+            json!({"type":"datatype","constructors":constructors}),
+            vec![],
+        )
+    }
+
+    fn with_access(access: Id) -> Result<Self> {
         let db = Archive::memory()?;
-        let source = db
-            .blob(b"Instrument and decision protocol", Id::blob(READ_ONLY))?
-            .id;
-        let author = db.blob(b"Team A", Id::blob(READ_ONLY))?.id;
+        let source = db.blob(b"Instrument and decision protocol", access)?.id;
+        let author = db.blob(b"Team A", access)?.id;
         Ok(Self {
             db,
+            access,
             source,
             author,
             definitions: vec![],
@@ -43,11 +82,15 @@ impl Study {
     fn put(&self, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
         self.db.document(
             &Document::new(kind, "sample", SCOPE, fields, links)?,
-            Id::blob(READ_ONLY),
+            self.access,
         )
     }
 
-    fn define(&mut self, body: Value, mut links: Vec<Link>) -> Result<Id> {
+    fn define(&mut self, body: Value, links: Vec<Link>) -> Result<Id> {
+        self.define_for(SCOPE, body, links)
+    }
+
+    fn define_for(&mut self, domain: &str, body: Value, mut links: Vec<Link>) -> Result<Id> {
         let version = if links.iter().any(|e| e.role == "previous-version") {
             "2"
         } else {
@@ -62,10 +105,10 @@ impl Study {
                 Kind::Profile,
                 "local term",
                 "science-definition/1",
-                json!({"domain":SCOPE,"version":version,"definition":body}),
+                json!({"domain":domain,"version":version,"definition":body}),
                 links,
             )?,
-            Id::blob(READ_ONLY),
+            self.access,
         )?;
         self.definitions.push(id);
         Ok(id)
@@ -84,10 +127,7 @@ impl Study {
     }
 
     fn number(&self, unit: Id, n: i64) -> Result<Id> {
-        let raw = self
-            .db
-            .blob(n.to_string().as_bytes(), Id::blob(READ_ONLY))?
-            .id;
+        let raw = self.db.blob(n.to_string().as_bytes(), self.access)?.id;
         self.put(
             Kind::Occurrence,
             json!({"value":[n,1]}),
@@ -95,14 +135,17 @@ impl Study {
         )
     }
 
-    fn policy(&self, omit: Option<Id>) -> Result<Id> {
-        let ids = self
-            .definitions
+    fn selected(&self, omit: Option<Id>) -> Vec<Id> {
+        self.definitions
             .iter()
             .copied()
             .filter(|&id| Some(id) != omit)
-            .collect::<Vec<_>>();
-        self.db.science_policy("reader", &ids, Id::blob(READ_ONLY))
+            .collect()
+    }
+
+    fn policy(&self, omit: Option<Id>) -> Result<Id> {
+        self.db
+            .science_policy("reader", &self.selected(omit), self.access)
     }
 
     fn above(&mut self, quantity: Id, unit: Id, threshold: i64) -> Result<Id> {
@@ -116,20 +159,36 @@ impl Study {
     }
 
     fn query(&self, rule: Id, value: Id, policy: Id) -> Result<Query> {
-        let c = self.put(
-            Kind::Claim,
+        self.submission(
+            rule,
             json!({"predicate":"score-above","statement":"Prüfkriterium erfüllt?"}),
-            vec![link("science-rule", rule)],
-        )?;
-        let a = self.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", c),
-                link("science-rule", rule),
-                named("input", "x", value),
-            ],
-        )?;
+            "x",
+            value,
+            policy,
+        )
+    }
+
+    fn submission(
+        &self,
+        rule: Id,
+        fields: Value,
+        parameter: &str,
+        value: Id,
+        policy: Id,
+    ) -> Result<Query> {
+        self.bound_query(rule, fields, vec![named("input", parameter, value)], policy)
+    }
+
+    fn bound_query(
+        &self,
+        rule: Id,
+        fields: Value,
+        mut inputs: Vec<Link>,
+        policy: Id,
+    ) -> Result<Query> {
+        let c = self.put(Kind::Claim, fields, vec![link("science-rule", rule)])?;
+        inputs.splice(..0, [link("claim", c), link("science-rule", rule)]);
+        let a = self.put(Kind::Argument, json!({"method":"defined-rule"}), inputs)?;
         Ok(serde_json::from_value(
             json!({"target":c,"arguments":[a],"policy":policy,"budget":1000}),
         )?)
@@ -138,9 +197,7 @@ impl Study {
 
 #[test]
 fn same_symbol_and_new_quantity_checked_by_both_recipients() -> Result<()> {
-    let mut study = Study::new()?;
-    let qty = study.quantity()?;
-    let base = study.unit(qty, [1, 1])?;
+    let (mut study, qty, base) = Study::with_unit([1, 1])?;
     let scaled = study.unit(qty, [7, 3])?;
     let rule = study.above(qty, base, 3)?;
     let value = study.number(scaled, 2)?;
@@ -152,21 +209,13 @@ fn same_symbol_and_new_quantity_checked_by_both_recipients() -> Result<()> {
     peer.import_trusted_bundle(&study.db.export(&head, "read")?)?;
     for db in [&study.db, &peer] {
         q.policy = policy;
-        let (id, report) = db.assess_and_deposit(head.id()?, &q)?;
-        assert_eq!(report.result, Some(Standing::Supported), "{report:?}");
+        let report = checked(db, head.id()?, &q, Standing::Supported)?;
         assert_eq!(
             report.argument_evidence[0].basis,
             Some(WarrantBasis::Computed)
         );
-        assert!(db.replay_local_assessment(id)?.matches);
         q.policy = refused;
-        let (_, open) = db.assess_and_deposit(head.id()?, &q)?;
-        assert_eq!(open.result, Some(Standing::Unresolved));
-        assert!(
-            open.open_tasks
-                .keys()
-                .any(|k| k.code == "unadmitted_definition")
-        );
+        unresolved(db, head.id()?, &q, Problem::Unadmitted(scaled))?;
     }
     Ok(())
 }
@@ -174,23 +223,22 @@ fn same_symbol_and_new_quantity_checked_by_both_recipients() -> Result<()> {
 #[cfg(feature = "cli")]
 impl Study {
     fn notice_policy(&self, omit: Option<Id>) -> Result<Id> {
-        let key = hex::encode(
-            naome_protocol::fixture::fixture_key(10)
-                .verifying_key()
-                .to_bytes(),
-        );
+        self.signed_policy(omit, "notice", 10)
+    }
+
+    fn signed_policy(&self, omit: Option<Id>, role: &str, seed: u8) -> Result<Id> {
+        let key = naome_protocol::fixture::public_key(seed);
         let links = self
-            .definitions
-            .iter()
-            .filter(|&&id| Some(id) != omit)
-            .map(|&id| link("admit-definition", id))
+            .selected(omit)
+            .into_iter()
+            .map(|id| link("admit-definition", id))
             .collect();
         self.db.document(
             &Document::new(
                 Kind::Policy,
                 "reader",
                 "research-policy",
-                json!({"keys":{"notice":[key]}}),
+                json!({"keys":{(role):[key]}}),
                 links,
             )?,
             Id::blob(READ_ONLY),
@@ -202,9 +250,7 @@ impl Study {
 #[test]
 fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Result<()> {
     use naome_protocol::fixture::sign;
-    let mut study = Study::new()?;
-    let quantity = study.quantity()?;
-    let base = study.unit(quantity, [1, 1])?;
+    let (mut study, quantity, base) = Study::with_unit([1, 1])?;
     let old = study.unit(quantity, [2, 1])?;
     let rule = study.above(quantity, base, 3)?;
     let original = study.notice_policy(None)?;
@@ -291,7 +337,7 @@ impl Study {
 
 #[test]
 fn dimensional_algebra_distinguishes_origins_differences_and_nominal_types() -> Result<()> {
-    use naome_protocol::science::{Problem, Value as Computed};
+    use naome_protocol::science::Value as Computed;
     let mut study = Study::new()?;
     let linear = study.quantity()?;
     let axis = study.definitions[0];
@@ -326,7 +372,14 @@ fn dimensional_algebra_distinguishes_origins_differences_and_nominal_types() -> 
     let addition = study.binary("add", point, point, point)?;
     let two_points = study.derive(addition, &[("a", x), ("b", y)])?;
     let huge = study.number(delta, i64::MAX)?;
-    let overflow = study.derive(product, &[("a", huge), ("b", huge)])?;
+    let wide = study.derive(product, &[("a", huge), ("b", huge)])?;
+    let overflow = study.derive(
+        product,
+        &[("a", study.number(shifted, i64::MAX)?), ("b", huge)],
+    )?;
+    let extra = study.binary("add", area, area, area)?;
+    let twice = study.derive(extra, &[("a", wide), ("b", wide)])?;
+    let beyond = study.derive(extra, &[("a", twice), ("b", wide)])?;
     let policy = study.policy(None)?;
     let head = study.db.snapshot_id("numbers", Default::default())?;
     let compute = |id, unit| study.db.compute(head, policy, id, unit, 1000);
@@ -344,18 +397,20 @@ fn dimensional_algebra_distinguishes_origins_differences_and_nominal_types() -> 
             }
         );
     }
+    assert_eq!(
+        json!(compute(wide, None)?.value)["value"],
+        json!([i128::from(i64::MAX).pow(2), 1])
+    );
     for (id, unit, problem) in [
         (bad_div, None, Problem::Arithmetic),
         (mismatch, None, Problem::Incompatible),
         (two_points, None, Problem::Incompatible),
-        (overflow, None, Problem::Arithmetic),
+        (overflow, None, Problem::Incompatible),
+        (beyond, None, Problem::Arithmetic),
         (x, Some(delta), Problem::Incompatible),
         (width, Some(foreign), Problem::Incompatible),
     ] {
-        assert_eq!(
-            compute(id, unit).unwrap_err().downcast::<Problem>()?,
-            problem
-        );
+        rejects(compute(id, unit), problem)?;
     }
     Ok(())
 }
@@ -458,19 +513,14 @@ fn structured_qualitative_evidence_can_be_reduced_by_a_local_method() -> Result<
         (no, Standing::Refuted),
         (both, Standing::Contested),
     ] {
-        let (id, report) = s.db.assess_and_deposit(head, &q)?;
-        assert_eq!(report.result, Some(standing), "{:?}", report.checks);
-        assert!(s.db.replay_local_assessment(id)?.matches);
+        checked(&s.db, head, &q, standing)?;
     }
     Ok(())
 }
 
 #[test]
 fn invalid_or_unknown_programs_never_supply_a_warrant() -> Result<()> {
-    use naome_protocol::science::Problem;
-    let mut s = Study::new()?;
-    let qty = s.quantity()?;
-    let u = s.unit(qty, [1, 1])?;
+    let (mut s, qty, u) = Study::with_unit([1, 1])?;
     let input = s.number(u, 4)?;
     let mut cases = Vec::new();
     for op in [
@@ -511,29 +561,17 @@ fn invalid_or_unknown_programs_never_supply_a_warrant() -> Result<()> {
     let control = s.query(valid, input, s.policy(None)?)?;
     let h = s.db.snapshot_id("open", Default::default())?;
     for (q, problem) in cases {
-        let (id, report) = s.db.assess_and_deposit(h, &q)?;
-        assert_eq!(report.result, Some(Standing::Unresolved));
-        assert!(report.horizon_complete);
-        assert!(report.open_tasks.keys().any(
-            |key| key.code == problem.code() && key.inputs.iter().copied().eq(problem.input())
-        ));
-        assert!(s.db.replay_local_assessment(id)?.matches);
+        assert!(unresolved(&s.db, h, &q, problem)?.horizon_complete);
     }
-    let (_, report) = s.db.assess_and_deposit(h, &control)?;
-    assert_eq!(report.result, Some(Standing::Supported));
+    checked(&s.db, h, &control, Standing::Supported)?;
     Ok(())
 }
 
 #[cfg(feature = "cli")]
 #[test]
 fn the_rule_controls_the_claim_even_when_its_name_matches_a_builtin() -> Result<()> {
-    use naome_protocol::{
-        fixture::{fixture_key, sign},
-        learning::LabelSelector,
-    };
-    let mut study = Study::new()?;
-    let qty = study.quantity()?;
-    let unit = study.unit(qty, [1, 1])?;
+    use naome_protocol::fixture::sign;
+    let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let rule = study.above(qty, unit, 3)?;
     let value = study.number(unit, 4)?;
     let question = study.put(
@@ -556,21 +594,7 @@ fn the_rule_controls_the_claim_even_when_its_name_matches_a_builtin() -> Result<
             named("input", "x", value),
         ],
     )?;
-    let key = hex::encode(fixture_key(7).verifying_key().to_bytes());
-    let policy = study.db.document(
-        &Document::new(
-            Kind::Policy,
-            "peer",
-            "research-policy",
-            json!({"keys":{"data-origin":[key]}}),
-            study
-                .definitions
-                .iter()
-                .map(|&id| link("admit-definition", id))
-                .collect(),
-        )?,
-        Id::blob(READ_ONLY),
-    )?;
+    let policy = study.signed_policy(None, "data-origin", 7)?;
     let q: Query = serde_json::from_value(
         json!({"target":claim,"arguments":[argument],"policy":policy,"budget":1000}),
     )?;
@@ -590,29 +614,25 @@ fn the_rule_controls_the_claim_even_when_its_name_matches_a_builtin() -> Result<
     assert!(
         study
             .db
-            .label(&assessment, id, "synthetic", LabelSelector::Claim)
+            .verify_origin(&assessment, id, "synthetic")
             .is_err()
     );
     sign(&study.db, argument, SCOPE, "data-origin", 7)?;
     let attested = study.db.snapshot("signed", [assessment.id()?].into())?;
-    let label = study
-        .db
-        .label(&attested, id, "synthetic", LabelSelector::Claim)?;
-    let labeled = study.db.snapshot("labeled", [attested.id()?].into())?;
-    assert_eq!(
-        study.db.read(&labeled, label, "read")?.fields["value"],
-        "supported"
+    assert!(
+        !study
+            .db
+            .verify_origin(&attested, id, "synthetic")?
+            .is_empty()
     );
-    assert!(study.db.read(&labeled, label, "train").is_err());
+    assert!(study.db.replay_assessment(&attested, id)?.matches);
     Ok(())
 }
 
 #[test]
 fn budget_exhaustion_is_retriable_and_the_original_receipt_replays() -> Result<()> {
     use naome_protocol::evaluation::{ReassessmentLimits, assess_with_coverage};
-    let mut study = Study::new()?;
-    let qty = study.quantity()?;
-    let unit = study.unit(qty, [1, 1])?;
+    let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let mut steps = vec![json!({"op":"input","name":"x"})];
     for i in 1..64 {
         steps.push(json!({"op":"add","left":i-1,"right":0}));
@@ -659,9 +679,7 @@ fn budget_exhaustion_is_retriable_and_the_original_receipt_replays() -> Result<(
 
 #[test]
 fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Result<()> {
-    let mut study = Study::new()?;
-    let qty = study.quantity()?;
-    let unit = study.unit(qty, [1, 1])?;
+    let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let mut compare = |op| {
         study.define(
             json!({
@@ -728,25 +746,21 @@ fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Resu
         let q = serde_json::from_value(
             json!({"target":target,"arguments":[arg],"policy":policy,"budget":1000}),
         )?;
-        let (id, report) = study.db.assess_and_deposit(head, &q)?;
         let expected = if arg == correct {
             Standing::Supported
         } else {
             Standing::Unresolved
         };
-        assert_eq!(report.result, Some(expected));
+        let report = checked(&study.db, head, &q, expected)?;
         assert_eq!(report.branches.is_empty(), arg != correct);
-        assert!(study.db.replay_local_assessment(id)?.matches);
     }
     Ok(())
 }
 
 #[test]
 fn nested_calls_stop_at_the_limit_without_changing_the_archive() -> Result<()> {
-    use naome_protocol::science::{MAX_DEPTH, Problem};
-    let mut study = Study::new()?;
-    let qty = study.quantity()?;
-    let unit = study.unit(qty, [1, 1])?;
+    use naome_protocol::science::MAX_DEPTH;
+    let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let raw = study.number(unit, 1)?;
     let mut functions = Vec::new();
     for _ in 0..=MAX_DEPTH {
@@ -767,20 +781,15 @@ fn nested_calls_stop_at_the_limit_without_changing_the_archive() -> Result<()> {
     let head = study.db.snapshot_id("nested", Default::default())?;
     let compute = |id| study.db.compute(head, policy, id, None, 1000);
     assert_eq!(compute(inside)?.value, compute(raw)?.value);
-    assert_eq!(
-        compute(outside).unwrap_err().downcast::<Problem>()?,
-        Problem::Depth
-    );
+    rejects(compute(outside), Problem::Depth)?;
     assert_eq!(study.db.snapshot_id("nested", Default::default())?, head);
     Ok(())
 }
 
 #[test]
 fn admission_cannot_reveal_withheld_or_later_sources() -> Result<()> {
-    use naome_protocol::{evaluation::assess_with_coverage, profile::PUBLIC, science::Problem};
-    let mut study = Study::new()?;
-    let qty = study.quantity()?;
-    let unit = study.unit(qty, [1, 1])?;
+    use naome_protocol::{evaluation::assess_with_coverage, profile::PUBLIC};
+    let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let rule = study.define(
         json!({
             "type":"rule","parameters":["x"],"steps":[
@@ -820,11 +829,10 @@ fn admission_cannot_reveal_withheld_or_later_sources() -> Result<()> {
         (&before, &b, pending, later),
         (&after, &a, withheld, hidden),
     ] {
-        let err = study
-            .db
-            .compute(view.id()?, policy, input, None, 1000)
-            .unwrap_err();
-        assert_eq!(err.downcast::<Problem>()?, Problem::Unavailable(source));
+        rejects(
+            study.db.compute(view.id()?, policy, input, None, 1000),
+            Problem::Unavailable(source),
+        )?;
         let (report, reasons) = assess_with_coverage(&study.db, view, query)?;
         assert_eq!(report.result, Some(Standing::Unresolved));
         assert!(report.branches.is_empty());
@@ -837,13 +845,15 @@ fn admission_cannot_reveal_withheld_or_later_sources() -> Result<()> {
 
 #[test]
 fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
-    let study = Study::new()?;
+    let mut study = Study::new()?;
+    let rule=study.define(json!({"type":"rule","parameters":[],"predicate":"raw-change-above","steps":[
+        {"op":"observe","test":"difference","field":"positions","unit":"unit","matching":[],"compare":{"above":"threshold"}}
+    ]}),vec![])?;
     let reading = study.put(
         Kind::Occurrence,
         json!({"positions":[2,9],"unit":"ms"}),
         vec![],
     )?;
-    let policy = study.policy(None)?;
     let assess = |role| -> Result<_> {
         let c = study.put(
             Kind::Claim,
@@ -852,9 +862,20 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
         )?;
         let a = study.put(
             Kind::Argument,
-            json!({"method":"recorded-difference"}),
-            vec![link("claim", c), link("reading", reading)],
+            json!({"method":"defined-rule"}),
+            vec![
+                link("claim", c),
+                link("reading", reading),
+                link("science-rule", rule),
+            ],
         )?;
+        let grant = naome_protocol::science::Permissions {
+            arguments: vec![a],
+            ..Default::default()
+        };
+        let policy = study
+            .db
+            .document(&grant.document("reader", &[rule])?, Id::blob(READ_ONLY))?;
         let q = serde_json::from_value(
             json!({"target":c,"arguments":[a],"policy":policy,"budget":1000}),
         )?;
@@ -870,3 +891,394 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
 
 #[path = "science/foundations.rs"]
 mod foundations;
+
+#[path = "science/methods.rs"]
+mod methods;
+
+#[path = "science/evidence.rs"]
+mod evidence;
+
+#[path = "science/sources.rs"]
+mod sources;
+
+#[path = "science/execution.rs"]
+mod execution;
+
+#[path = "science/relations.rs"]
+mod relations;
+
+#[path = "science/planning.rs"]
+mod planning;
+
+#[path = "science/comparison.rs"]
+mod comparison;
+
+#[path = "science/synthesis.rs"]
+mod synthesis;
+
+#[path = "science/portable.rs"]
+mod portable;
+
+#[path = "science/judgments.rs"]
+mod judgments;
+
+const ENDPOINTS: [&str; 2] = ["first", "last"];
+const EXTREMA: [&str; 2] = ["min", "max"];
+
+impl Study {
+    fn grid_rule(&mut self, probe: Value) -> Result<Id> {
+        self.mapping(json!({"frame":"reference_frame","projection":"projection","limit":"max_ticks","unit":"unit","probe":probe}))
+    }
+
+    fn mapping(&mut self, mut test: Value) -> Result<Id> {
+        test["op"] = json!("observe");
+        test["test"] = json!("embedding");
+        test["source"] = json!("source-profile");
+        test["target"] = json!("target-profile");
+        test["samples"] = json!("trace");
+        test["field"] = json!("positions");
+        self.define(
+            json!({"type":"rule","predicate":"exact-translation","parameters":[],"steps":[test]}),
+            vec![],
+        )
+    }
+
+    fn grid_profile(
+        &self,
+        unit: Id,
+        projection: [&str; 2],
+        max: u64,
+        missing: Option<&str>,
+    ) -> Result<Id> {
+        let mut fields =
+            json!({"projection":projection,"max_ticks":max,"reference_frame":"bench axis"});
+        if let Some(key) = missing {
+            fields.as_object_mut().unwrap().remove(key);
+        }
+        self.put(Kind::Profile, fields, vec![link("unit", unit)])
+    }
+
+    fn grid(
+        &self,
+        rule: Id,
+        from: Id,
+        to: Id,
+        traces: &[&[i64]],
+        policy: Id,
+    ) -> Result<naome_protocol::evaluation::Receipt> {
+        let mut edges = vec![link("source-profile", from), link("target-profile", to)];
+        for positions in traces {
+            let trace = self.put(Kind::Occurrence, json!({"positions":positions}), vec![])?;
+            edges.push(link("trace", trace));
+        }
+        let q = self.bound_query(
+            rule,
+            json!({"predicate":"exact-translation"}),
+            edges,
+            policy,
+        )?;
+        let head = self.db.snapshot_id("grid", Default::default())?;
+        let (id, receipt) = self.db.assess_and_deposit(head, &q)?;
+        assert!(self.db.replay_local_assessment(id)?.matches);
+        Ok(receipt)
+    }
+}
+
+#[test]
+fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()> {
+    use Standing::{Refuted, Supported, Unresolved};
+    let (mut study, quantity, tick) = Study::with_unit([1, 1_000_000])?;
+    let rule = study.grid_rule(json!(["low", "high"]))?;
+    let scaled = study.unit(quantity, [1, 1000])?;
+    let policy = study.policy(None)?;
+    let source = study.grid_profile(tick, ENDPOINTS, 1000, None)?;
+    for (projection, domain, missing, turning, expected) in [
+        (ENDPOINTS, 1000, None, true, Supported),
+        (ENDPOINTS, 200, None, true, Refuted),
+        (EXTREMA, 1000, None, true, Refuted),
+        (EXTREMA, 200, None, false, Refuted),
+        (EXTREMA, 300, None, false, Refuted),
+        (EXTREMA, 1000, None, false, Unresolved),
+        (ENDPOINTS, 1000, Some("projection"), true, Unresolved),
+        (ENDPOINTS, 1000, Some("reference_frame"), true, Unresolved),
+    ] {
+        let target = study.grid_profile(scaled, projection, domain, missing)?;
+        let mut traces: Vec<&[i64]> = vec![&[0, 0], &[0, 200], &[0, 250]];
+        if turning {
+            traces.push(&[0, 260, 180]);
+        }
+        let r = study.grid(rule, source, target, &traces, policy)?;
+        assert_eq!(r.result, Some(expected), "{r:?}");
+        if domain == 300 {
+            assert_eq!(
+                json!(r.branches[1])["witness"],
+                json!({"basis":"declared-domain","trace":[0,301],"source_ticks":301,"target_ticks":301})
+            );
+        }
+        if turning && projection == EXTREMA {
+            assert_eq!(json!(r.branches[1])["witness"]["target_ticks"], 260);
+            assert_eq!(json!(r.branches[1])["witness"]["source_ticks"], 180);
+        }
+    }
+    let target = study.grid_profile(scaled, ENDPOINTS, 1000, None)?;
+    let obsolete = |unit| {
+        study.put(Kind::Profile,
+        json!({"unit":unit,"functional":"endpoint-change","step_um":1,"max_um":1000,"reference_frame":"bench axis"}),
+        vec![])
+    };
+    let old = study.grid(rule, obsolete("um")?, obsolete("mm")?, &[], policy)?;
+    assert_eq!(old.result, Some(Unresolved));
+    assert!(old.branches.is_empty());
+    let open = study.grid(rule, source, target, &[], study.policy(Some(tick))?)?;
+    assert!(
+        open.open_tasks
+            .keys()
+            .any(|k| k.code == "unadmitted_definition")
+    );
+    let other = study.define(
+        json!({"type":"quantity"}),
+        vec![
+            link("dimension", study.definitions[0]),
+            link("previous-version", quantity),
+        ],
+    )?;
+    for unit in [study.unit(other, [1, 1000])?, study.unit(quantity, [1, 3])?] {
+        let target = study.grid_profile(unit, ENDPOINTS, 1000, None)?;
+        let r = study.grid(rule, source, target, &[], study.policy(None)?)?;
+        assert_eq!(r.result, Some(Unresolved));
+        assert!(
+            r.open_tasks
+                .keys()
+                .any(|k| k.code == "incompatible_science_types")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_domain_counterexample_fits_signed_positions_even_at_the_full_grid_span() -> Result<()> {
+    let (mut study, quantity, tick) = Study::with_unit([1, 1])?;
+    let rule = study.grid_rule(json!(["low", "high"]))?;
+    let scaled = study.unit(quantity, [100, 1])?;
+    let source = study.grid_profile(tick, EXTREMA, u64::MAX, None)?;
+    let target = study.grid_profile(scaled, ENDPOINTS, u64::MAX - 1, None)?;
+    let receipt = study.grid(rule, source, target, &[], study.policy(None)?)?;
+    assert_eq!(receipt.result, Some(Standing::Refuted));
+    assert_eq!(
+        json!(receipt.branches[1])["witness"],
+        json!({"basis":"declared-domain","trace":[i64::MIN,i64::MAX],
+            "source_ticks":u64::MAX,"target_ticks":u64::MAX})
+    );
+    Ok(())
+}
+
+#[test]
+fn the_rule_proposes_a_boundary_trace_but_both_projections_must_verify_it() -> Result<()> {
+    let (mut study, _, unit) = Study::with_unit([1, 1])?;
+    let from = study.grid_profile(unit, ["last", "first"], 7, None)?;
+    let to = study.grid_profile(unit, EXTREMA, 3, None)?;
+    for (probe, expected) in [
+        (json!(["low", "high"]), Standing::Unresolved),
+        (json!(["high", "high", "low"]), Standing::Refuted),
+        (json!(["high"]), Standing::Unresolved),
+        (json!(vec!["low"; 33]), Standing::Unresolved),
+    ] {
+        let rule = study.grid_rule(probe.clone())?;
+        let r = study.grid(rule, from, to, &[], study.policy(None)?)?;
+        assert_eq!(r.result, Some(expected), "{r:?}");
+        if !(2..=32).contains(&probe.as_array().unwrap().len()) {
+            assert!(
+                r.open_tasks
+                    .keys()
+                    .any(|k| k.code == Problem::InvalidDefinition(rule).code()
+                        && k.inputs.contains(&rule))
+            );
+        } else if expected == Standing::Refuted {
+            assert_eq!(
+                json!(r.branches[1])["witness"],
+                json!({"basis":"declared-domain","trace":[4,4,0],"source_ticks":4,"target_ticks":4})
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn descending_grid_trace_replays_with_its_recorded_evaluator() -> Result<()> {
+    let (mut study, quantity, tick) = Study::with_unit([1, 1])?;
+    let rule = study.grid_rule(json!(["low", "high"]))?;
+    let scaled = study.unit(quantity, [1000, 1])?;
+    let source = study.grid_profile(tick, EXTREMA, u64::MAX, None)?;
+    let target = study.grid_profile(scaled, ENDPOINTS, u64::MAX, None)?;
+    for (positions, expected, ticks) in [
+        ([125, 0], "-0.125", json!(-125)),
+        (
+            [i64::MAX, i64::MIN],
+            "-18446744073709551.615",
+            json!(-18446744073709551615_i128),
+        ),
+    ] {
+        let r = study.grid(rule, source, target, &[&positions], study.policy(None)?)?;
+        assert_eq!(r.result, Some(Standing::Refuted));
+        assert_eq!(
+            json!(r.branches[0])["reference_cases"][0]["target"],
+            expected
+        );
+        assert_eq!(json!(r.branches[1])["witness"]["target_ticks"], ticks);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_queue_rule_combines_independent_traces_without_a_reading_shortcut() -> Result<()> {
+    let mut study = Study::new()?;
+    let rule = study.define(
+        json!({
+        "type":"rule","predicate":"queue-stabilized","parameters":[],"steps":[
+            {"op":"observe","test":"difference","role":"backlog","field":"jobs","unit":"basis",
+             "projection":[{"at":1},"last"],"matching":["partition"],"compare":{"within":"range"}},
+            {"op":"observe","test":"difference","role":"capacity","field":"slots","unit":"basis",
+             "projection":["min","max"],"matching":[],"compare":{"above":"reserve"}},
+            {"op":"and","left":0,"right":1}
+        ]}),
+        vec![],
+    )?;
+    let policy = study.policy(None)?;
+    let capacity = study.put(
+        Kind::Occurrence,
+        json!({"basis":"tasks","slots":[3,9,1]}),
+        vec![],
+    )?;
+    for (jobs, partition, shortcut, expected) in [
+        (vec![4, 7, 5], "a", false, Standing::Supported),
+        (vec![4, 7, 9], "a", false, Standing::Refuted),
+        (vec![4, 7, 5], "b", false, Standing::Unresolved),
+        (vec![4], "a", false, Standing::Unresolved),
+        (vec![4, 7, 5], "a", true, Standing::Unresolved),
+    ] {
+        let backlog = study.put(
+            Kind::Occurrence,
+            json!({"basis":"tasks","jobs":jobs,"partition":partition}),
+            vec![],
+        )?;
+        let mut inputs = vec![link("backlog", backlog), link("capacity", capacity)];
+        if shortcut {
+            inputs.push(link("reading", capacity));
+        }
+        let q = study.bound_query(rule,json!({"predicate":"queue-stabilized","range":[-2,0],"reserve":7,"basis":"tasks","partition":"a"}),inputs,policy)?;
+        let head = study.db.snapshot_id("queue", Default::default())?;
+        let r = checked(&study.db, head, &q, expected)?;
+        if expected == Standing::Supported {
+            assert_eq!(json!(r.branches[0])["difference"], -2);
+            assert_eq!(json!(r.branches[1])["difference"], 8);
+            assert_eq!(r.argument_evidence[0].sources.len(), 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn frame_rates_require_the_declared_exact_ratio_and_keep_wide_results() -> Result<()> {
+    let (mut study, quantity, frame) = Study::with_unit([1, 24])?;
+    let other = study.unit(quantity, [1, 30])?;
+    let timeline = |unit| {
+        study.put(
+            Kind::Profile,
+            json!({"clock":"camera","indices":ENDPOINTS,"duration":u64::MAX}),
+            vec![link("rate", unit)],
+        )
+    };
+    let (from, to) = (timeline(frame)?, timeline(other)?);
+    let implicit = study.mapping(json!({}))?;
+    let old = study.grid(implicit, from, to, &[], study.policy(None)?)?;
+    assert!(
+        old.open_tasks
+            .keys()
+            .any(|k| k.code == "invalid_science_definition" && k.inputs.contains(&implicit))
+    );
+    for (ratio, expected) in [
+        ([4, 5], Standing::Supported),
+        ([5, 4], Standing::Unresolved),
+    ] {
+        let rule = study.mapping(json!({"frame":"clock","projection":"indices","limit":"duration","unit":"rate","ratio":ratio,"probe":["low","high"]}))?;
+        let receipt = study.grid(
+            rule,
+            from,
+            to,
+            &[&[0, 4], &[i64::MIN, i64::MAX]],
+            study.policy(None)?,
+        )?;
+        assert_eq!(receipt.result, Some(expected), "{receipt:?}");
+        if expected == Standing::Supported {
+            let cases = &json!(receipt.branches[0])["reference_cases"];
+            let targets: std::collections::BTreeSet<_> = cases
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["target"].as_str().unwrap())
+                .collect();
+            assert_eq!(targets, ["5/1", "92233720368547758075/4"].into());
+            assert_eq!(
+                json!(receipt.branches[1])["ticks_per_target_unit"],
+                json!(ratio)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn build_logs_distinguish_builders_from_common_inputs() -> Result<()> {
+    let mut study = Study::new()?;
+    let rule = study.define(json!({
+        "type":"rule","predicate":"repeated-build","parameters":[],"steps":[
+            {"op":"observe","test":"distinct","role":"log","key":"worker","compare":{"within":"workers"}},
+            {"op":"observe","test":"all","role":"log","field":"state","value":"passed"},
+            {"op":"and","left":0,"right":1},
+            {"op":"observe","test":"shared","role":"output","parent":"built-from"},
+            {"op":"and","left":2,"right":3}
+        ]}),vec![])?;
+    let policy = study.policy(None)?;
+    let log = |worker: &str, state: &str| {
+        study.put(
+            Kind::Occurrence,
+            json!({"worker":worker,"state":state}),
+            vec![],
+        )
+    };
+    let build = |name: &str, input| {
+        study.put(
+            Kind::Derivation,
+            json!({"artifact":name}),
+            vec![link("built-from", input)],
+        )
+    };
+    let a = log("alpha", "passed")?;
+    let rev = study.put(Kind::Occurrence, json!({"revision":12}), vec![])?;
+    let first = build("library", rev)?;
+    for (worker, state, parent, expected) in [
+        ("beta", "passed", rev, Standing::Supported),
+        ("beta", "failed", rev, Standing::Refuted),
+        ("beta", "passed", a, Standing::Refuted),
+        ("", "passed", rev, Standing::Unresolved),
+    ] {
+        let q = study.bound_query(
+            rule,
+            json!({"predicate":"repeated-build","workers":[2,2]}),
+            vec![
+                link("log", a),
+                link("log", log(worker, state)?),
+                link("output", first),
+                link("output", build("binary", parent)?),
+            ],
+            policy,
+        )?;
+        let head = study.db.snapshot_id("builds", Default::default())?;
+        let r = checked(&study.db, head, &q, expected)?;
+        assert_eq!(
+            json!(r.branches[1])["shared"],
+            json!((parent == rev).then_some(rev))
+        );
+    }
+    Ok(())
+}

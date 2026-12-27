@@ -1,0 +1,5 @@
+kind: upgrade
+body: The CLI no longer scores or selects plans, allocates resources, authorizes work, dispatches jobs or executes experiments.
+custom:
+  area: Planning
+  action: Record plans and signed observations with put and sign. Use recover to check the contents of a captured file.

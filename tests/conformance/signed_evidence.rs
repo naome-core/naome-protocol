@@ -10,16 +10,21 @@ use naome_protocol::{
 use serde_json::{Value, json};
 use std::fs;
 
-#[test]
-fn overlapping_checks_require_a_complete_assignment_in_any_order() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fixture::trial(dir.path())?;
-    let suite = dir.path().join("conformance");
-    let name = "finite-set-proof/restricted-theorem";
+fn editable_case(root: &std::path::Path, name: &str) -> Result<(std::path::PathBuf, Cases, Value)> {
+    fixture::trial(root)?;
+    let suite = root.join("conformance");
     let mut cases: Cases = serde_json::from_slice(&fs::read(suite.join("cases.json"))?)?;
     cases.retain(|id, _| id == name);
     let mut key: Value = serde_json::from_slice(&fs::read(suite.join("evidence.json"))?)?;
     key.as_object_mut().unwrap().retain(|id, _| id == name);
+    Ok((suite, cases, key))
+}
+
+#[test]
+fn overlapping_checks_require_a_complete_assignment_in_any_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let name = "finite-set-proof/restricted-theorem";
+    let (suite, cases, key) = editable_case(dir.path(), name)?;
     let q = &cases[name].query;
     let (a, b, c) = (q.target, q.policy, q.arguments[0]);
     let mut reports = run(&suite, &cases)?;
@@ -79,17 +84,11 @@ fn overlapping_checks_require_a_complete_assignment_in_any_order() -> Result<()>
 
 #[test]
 fn required_evidence_is_consistent_per_argument_input_and_branch() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fixture::trial(dir.path())?;
-    let suite = dir.path().join("conformance");
-    let mut cases: Cases = serde_json::from_slice(&fs::read(suite.join("cases.json"))?)?;
-    let mut key: SuiteKey = serde_json::from_slice(&fs::read(suite.join("evidence.json"))?)?;
     let rivals = "rivals/score-above";
     let proof = "finite-set-proof/restricted-theorem";
     let survey = "household-survey/distinct-households";
-    cases.retain(|name, _| [rivals, proof, survey].contains(&name.as_str()));
-    key.retain(|id, _| cases.contains_key(id));
-    let original = serde_json::to_value(run(&suite, &cases)?)?;
+    let (cases, key, reports) = super::run_cases(&[rivals, proof, survey])?;
+    let original = serde_json::to_value(reports)?;
     let check = |case: &str, change: &dyn Fn(&mut Receipt), accepted: bool| -> Result<()> {
         let mut reports: Submissions = serde_json::from_value(original.clone())?;
         change(&mut reports.get_mut(case).unwrap().receipt);
@@ -107,7 +106,7 @@ fn required_evidence_is_consistent_per_argument_input_and_branch() -> Result<()>
     check(rivals, &|r| r.checks.reverse(), true)?;
     for test in [
         "arithmetic replay",
-        "score-above",
+        "forecast score",
         "scope and exposure",
         "acquisition policy",
     ] {
@@ -137,7 +136,8 @@ fn required_evidence_is_consistent_per_argument_input_and_branch() -> Result<()>
         },
         false,
     )?;
-    for (case, name) in [(proof, "least-zero"), (survey, "sample-description")] {
+    for case in [proof, survey] {
+        let name = "defined-rule";
         for (supplement, in_range) in [(false, true), (false, false), (true, true)] {
             check(
                 case,
@@ -193,17 +193,11 @@ fn required_evidence_is_consistent_per_argument_input_and_branch() -> Result<()>
 
 #[test]
 fn grader_requires_the_exact_notice_and_review_evidence_even_when_verdicts_match() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fixture::trial(dir.path())?;
-    let suite = dir.path().join("conformance");
-    let mut cases: Cases = serde_json::from_slice(&fs::read(suite.join("cases.json"))?)?;
-    let mut key: SuiteKey = serde_json::from_slice(&fs::read(suite.join("evidence.json"))?)?;
     let rivals = "rivals/above";
     let reading = "manuscript-s0/reading";
     let revised = "manuscript-s1/reading";
-    cases.retain(|name, _| [rivals, reading, revised].contains(&name.as_str()));
-    key.retain(|name, _| cases.contains_key(name));
-    let original = serde_json::to_value(run(&suite, &cases)?)?;
+    let (cases, key, reports) = super::run_cases(&[rivals, reading, revised])?;
+    let original = serde_json::to_value(reports)?;
     let reject = |case: &str, change: fn(&mut Receipt)| -> Result<()> {
         let mut reports: Submissions = serde_json::from_value(original.clone())?;
         change(&mut reports.get_mut(case).unwrap().receipt);
@@ -374,13 +368,8 @@ fn grader_requires_the_exact_notice_and_review_evidence_even_when_verdicts_match
 #[test]
 fn another_admitted_editor_can_sign_the_same_judgement() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    fixture::trial(dir.path())?;
-    let suite = dir.path().join("conformance");
     let name = "manuscript-s0/reading";
-    let mut cases: Cases = serde_json::from_slice(&fs::read(suite.join("cases.json"))?)?;
-    cases.retain(|id, _| id == name);
-    let mut key: Value = serde_json::from_slice(&fs::read(suite.join("evidence.json"))?)?;
-    key.as_object_mut().unwrap().retain(|id, _| id == name);
+    let (suite, cases, mut key) = editable_case(dir.path(), name)?;
     let mut reports = run(&suite, &cases)?;
     let entry = reports.get_mut(name).unwrap();
     let mut archive = Archive::memory()?;
@@ -418,11 +407,8 @@ fn another_admitted_editor_can_sign_the_same_judgement() -> Result<()> {
 #[test]
 fn a_partial_packet_requires_the_adjudicated_classification_and_its_dependency() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    fixture::trial(dir.path())?;
-    let suite = dir.path().join("conformance");
     let name = "finite-set-proof/restricted-theorem";
-    let mut cases: Cases = serde_json::from_slice(&fs::read(suite.join("cases.json"))?)?;
-    cases.retain(|id, _| id == name);
+    let (suite, mut cases, mut key) = editable_case(dir.path(), name)?;
     let case = cases.get_mut(name).unwrap();
     let path = suite.join(&case.packet);
     let mut archive = Archive::memory()?;
@@ -447,8 +433,6 @@ fn a_partial_packet_requires_the_adjudicated_classification_and_its_dependency()
     packet.packets.retain(|p| p.id != hidden);
     fs::write(&path, serde_json::to_vec(&packet)?)?;
 
-    let mut key: Value = serde_json::from_slice(&fs::read(suite.join("evidence.json"))?)?;
-    key.as_object_mut().unwrap().retain(|id, _| id == name);
     key[name]["head"] = json!(signed.id()?);
     key[name]["notice_classifications"] = json!({(hidden.to_string()):[signature]});
     let key: SuiteKey = serde_json::from_value(key)?;

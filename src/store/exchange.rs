@@ -1,8 +1,7 @@
 //! Offline inventory packets and atomic import into a custody archive.
 use super::{
-    Archive, Manifest, Snapshot, insert,
+    AccessUse, Archive, InventoryReader, Manifest, Snapshot, insert,
     inventory::{self, Pages, witness::Witnesses},
-    snapshot::save_imported_head,
     validate,
 };
 use crate::wire::{Id, MAX_BYTES, Record};
@@ -21,6 +20,25 @@ pub use page::{ExchangeCursorMismatch, ExchangeImportStatus, ExchangePage, Excha
 mod stream;
 pub use member::MemberProof;
 
+#[cfg(feature = "cli")]
+pub(crate) fn exchange_capabilities() -> serde_json::Value {
+    use super::custody::{self, tree};
+    serde_json::json!({
+        "parents":inventory::MAX_MANIFEST_PARENTS,
+        "manifest_bytes":Manifest::MAX_PACKET_BYTES,
+        "tree":{"depth":tree::MAX_DEPTH,"fanout":tree::FANOUT,"node_bytes":tree::MAX_PAGE},
+        "page":{"format":page::FORMAT,"members":page::PAGE_LIMIT,"bytes":page::WIRE_BYTES},
+        "staging":{"entry_bytes":staging::ENTRY_BYTES,"checkpoint_bytes":staging::CHECKPOINT_BYTES,
+            "indexed_edges":custody::MAX_INDEXED_EDGES},
+        "member":{"version":member::PROOF_VERSION,"bytes":member::MAX_PROOF_BYTES,
+            "packets_per_member":member::PACKETS_PER_MEMBER,"pages_per_member":member::PAGES_PER_MEMBER},
+        "bundle_bytes":Bundle::MAX_FILE_BYTES,
+        "stream":{"format":stream::FORMAT,"header_bytes":stream::MAX_HEADER,"row_bytes":stream::MAX_PACKET},
+        "custody":{"block_bytes":custody::BLOCK,"members":custody::MEMBERS,"batch_bytes":custody::BATCH_BYTES,
+            "frame_header_bytes":custody::FRAME_HEADER_BYTES},
+    })
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +51,14 @@ pub struct Packet {
 }
 
 impl Packet {
+    fn new(id: Id, access: Id, bytes: &[u8]) -> Self {
+        Self {
+            id,
+            access,
+            hex: hex::encode(bytes),
+        }
+    }
+
     fn decode(&self, bytes: &mut Vec<u8>) -> Result<Option<Record>> {
         ensure!(self.hex.len() <= 2 * MAX_BYTES, "oversized packet");
         decode_packet_hex(&self.hex, bytes)?;
@@ -73,8 +99,7 @@ impl TryFrom<WireBundle> for Bundle {
     type Error = anyhow::Error;
     fn try_from(input: WireBundle) -> Result<Self> {
         input.snapshot.verify(input.head)?;
-        let mut snapshot = Snapshot::header(input.snapshot);
-        snapshot.hydrate(&input.pages)?;
+        let snapshot = input.snapshot.witnessed(&input.pages)?;
         let packet_ids: BTreeSet<_> = input.packets.iter().map(|p| p.id).collect();
         let omitted = snapshot.objects.difference(&packet_ids).copied().collect();
         Ok(Self {
@@ -111,61 +136,46 @@ impl Bundle {
     }
 
     fn read_bounded(reader: impl Read, limit: u64) -> Result<Self> {
-        let mut limited = reader.take(limit + 1);
-        let bundle = serde_json::from_reader(BufReader::new(&mut limited));
-        // The parser checks through EOF, including trailing whitespace. Reading
-        // the sentinel byte distinguishes a valid file at the limit from a prefix.
-        ensure!(limited.limit() > 0, "exchange byte limit");
-        Ok(bundle?)
+        read_json(reader, limit, "exchange byte limit")
     }
+}
+
+// Read one sentinel byte past the budget so a prefix with trailing whitespace
+// cannot be mistaken for an entire packet at the limit.
+fn read_json<T: serde::de::DeserializeOwned>(
+    reader: impl Read,
+    limit: u64,
+    reason: &'static str,
+) -> Result<T> {
+    let mut limited = reader.take(limit + 1);
+    let parsed = serde_json::from_reader(BufReader::new(&mut limited));
+    ensure!(limited.limit() > 0, reason);
+    Ok(parsed?)
 }
 
 fn decode_packet_hex(encoded: &str, decoded: &mut Vec<u8>) -> Result<(), hex::FromHexError> {
-    const NIBBLES: [u8; 256] = {
-        let mut values = [u8::MAX; 256];
-        let lower = b"0123456789abcdef";
-        let upper = b"0123456789ABCDEF";
-        let mut n = 0;
-        while n < lower.len() {
-            values[lower[n] as usize] = n as u8;
-            values[upper[n] as usize] = n as u8;
-            n += 1;
+    decoded.resize(encoded.len() / 2, 0);
+    hex::decode_to_slice(encoded, decoded)
+}
+
+impl InventoryReader<'_> {
+    /// Transfer never relies on a read-only point grant. Training also needs
+    /// the complete evidence closure for the member being transferred.
+    fn transfer_visited(&self, id: Id, purpose: &str) -> Option<(Vec<u8>, Id)> {
+        if purpose == "train"
+            && !self
+                .explain(&[id], purpose, self.member_count(), super::EVIDENCE_DEPTH)
+                .frontier
+                .is_empty()
+        {
+            return None;
         }
-        values
-    };
-
-    let (pairs, remainder) = encoded.as_bytes().as_chunks::<2>();
-    if !remainder.is_empty() {
-        return Err(hex::FromHexError::OddLength);
+        self.resolve_visited(id, false, AccessUse::Purpose(purpose))
+            .ok()
     }
-
-    // Accumulate invalid-nibble sentinels while decoding. Only malformed input
-    // needs a second pass to recover the precise error and byte offset.
-    let mut nibbles = 0;
-    decoded.clear();
-    decoded.extend(pairs.iter().map(|&[high, low]| {
-        let high = NIBBLES[high as usize];
-        let low = NIBBLES[low as usize];
-        nibbles |= high | low;
-        (high << 4) | low
-    }));
-    if nibbles > 0x0f {
-        hex::decode_to_slice(encoded, decoded)?;
-    }
-    Ok(())
 }
 
 impl Archive {
-    fn packet(&self, s: &Snapshot, id: Id, purpose: &str) -> Result<Packet> {
-        let (bytes, access) =
-            self.resolve_with(s, id, false, crate::store::AccessUse::Purpose(purpose))?;
-        Ok(Packet {
-            id,
-            access,
-            hex: hex::encode(bytes),
-        })
-    }
-
     pub fn export(&self, s: &Snapshot, purpose: &str) -> Result<Bundle> {
         let packet = self.export_page(s, purpose, None, usize::MAX)?;
         ensure!(
@@ -204,11 +214,15 @@ impl Archive {
             );
             (Id::blob(&manifest), used)
         };
+        let mut pages = s.pages.clone();
+        let mut linked_bytes = 0;
+        const MAX_BUNDLE: usize = 255 * 1024 * 1024;
         let mut last = None;
         let mut continuation = None;
         let mut examined = 0;
         let mut packets = Vec::new();
         let mut omitted = BTreeSet::new();
+        let inventory = InventoryReader::materialized(self, s);
         for &id in &s.objects {
             if after.is_some_and(|a| id <= a) || continuation.is_some() {
                 omitted.insert(id);
@@ -223,16 +237,23 @@ impl Archive {
             last = Some(id);
             examined += 1;
             used += reserved;
-            if let Some(packet) = self.exchange_packet(s, id, purpose) {
-                packets.push(packet);
+            if let Some((bytes, access)) = inventory.transfer_visited(id, purpose) {
+                self.collect_linked_pages(
+                    id,
+                    &bytes,
+                    &mut pages,
+                    &mut linked_bytes,
+                    MAX_BUNDLE - used,
+                )?;
+                packets.push(Packet::new(id, access, &bytes));
             } else {
                 omitted.insert(id);
             }
         }
-        let mut pages = s.pages.clone();
-        for p in &packets {
-            self.collect_linked_pages(p, &mut pages, &mut used, 255 * 1024 * 1024)?;
-        }
+        ensure!(
+            used + linked_bytes <= MAX_BUNDLE,
+            "exchange witnesses exceed JSON budget; use stream export"
+        );
         Ok(Bundle {
             pages,
             head,
@@ -244,51 +265,39 @@ impl Archive {
     }
     fn collect_linked_pages(
         &self,
-        packet: &Packet,
+        id: Id,
+        bytes: &[u8],
         pages: &mut Pages,
         used: &mut usize,
         limit: usize,
     ) -> Result<()> {
-        if packet.id.is_record() {
-            return Ok(());
-        }
-        // Snapshot commitments are small. Larger scientific payloads have no witness sidecar.
-        if packet.hex.len() > 65536 {
-            return Ok(());
-        }
-        let Some(manifest) = Manifest::from_packet(packet.id, &hex::decode(&packet.hex)?) else {
-            return Ok(());
-        };
-        let mut tree = super::custody::tree::Tree::new(&self.db);
-        if manifest.walk(|id| tree.read(id), |_| Ok(())).is_ok() {
-            manifest.walk(
-                |id| {
-                    let p = tree.read(id)?;
-                    if let std::collections::btree_map::Entry::Vacant(slot) = pages.entry(id) {
-                        *used += serde_json::to_vec(&p)?.len() + 96;
-                        ensure!(
-                            *used <= limit,
-                            "exchange witnesses exceed JSON budget; use stream export"
-                        );
-                        slot.insert(p.clone());
-                    }
-                    Ok(p)
-                },
-                |_| Ok(()),
-            )?;
+        self.linked_pages(id, bytes, |key, page| {
+            if let std::collections::btree_map::Entry::Vacant(slot) = pages.entry(key) {
+                *used += serde_json::to_vec(page)?.len() + 96;
+                ensure!(
+                    *used <= limit,
+                    "exchange witnesses exceed JSON budget; use stream export"
+                );
+                slot.insert(page.clone());
+            }
+            Ok(())
+        })
+    }
+
+    /// A missing linked horizon means replay is incomplete. Only start sending it
+    /// after a complete bounded-memory walk of its inventory in this same view.
+    fn linked_pages(
+        &self,
+        id: Id,
+        bytes: &[u8],
+        emit: impl FnMut(Id, &inventory::Page) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(manifest) = Manifest::from_packet(id, bytes)
+            && manifest.pages(&self.db, |_, _| Ok(()), |_| Ok(())).is_ok()
+        {
+            manifest.pages(&self.db, emit, |_| Ok(()))?;
         }
         Ok(())
-    }
-    fn exchange_packet(&self, s: &Snapshot, id: Id, purpose: &str) -> Option<Packet> {
-        if purpose == "train"
-            && !self
-                .explain(s, &[id], purpose, s.objects.len(), 48)
-                .frontier
-                .is_empty()
-        {
-            return None;
-        }
-        self.packet(s, id, purpose).ok()
     }
 
     pub fn import_trusted_bundle(&mut self, b: &Bundle) -> Result<Id> {
@@ -305,7 +314,7 @@ impl Archive {
             witnesses.link(p.id, &bytes)?;
         }
         witnesses.finish()?;
-        save_imported_head(&tx, b.head, &b.snapshot)?;
+        self.register_snapshot(b.snapshot.manifest(), true)?;
         tx.commit()?;
         Ok(b.head)
     }

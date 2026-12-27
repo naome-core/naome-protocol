@@ -278,10 +278,10 @@ fn history_sample(archive: &Archive, commits: usize) -> Result<serde_json::Value
         }
     }
     if commits == 512 {
-        // Reproduced with the writer at 74e984d2 using the current measurement profile bytes.
+        // The initial inventory contains the research profile and both access descriptors.
         assert_eq!(
             parent.unwrap().to_string(),
-            "1:1:4abc74a5e7018576d11a12072794a0d5dcbcec747958888b029267a97e4ab765"
+            "1:1:a33b0eabaa4b3b57028f2dc0844a436771c479b94f6917dc4614200ee883fd5c"
         );
         assert_eq!(io.backing_reads, io.reads);
     }

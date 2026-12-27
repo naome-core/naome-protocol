@@ -1,6 +1,7 @@
 //! Root-scoped dependency routing. Scientific adjudication requires its own profile and evidence.
 use super::*;
 use crate::evaluation::{correction::Notice, dependency_correction::DependencyCorrection};
+use crate::store::scalar;
 use std::collections::VecDeque;
 
 #[derive(Serialize, Deserialize)]
@@ -24,32 +25,24 @@ pub enum ReviewOutcome {
     Open { reason: ReviewOpenReason },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewOpenReason {
+    #[error("missing pinned source")]
     MissingPinnedSource,
+    #[error("restricted, opaque or incomplete coverage")]
     IncompleteCoverage,
+    #[error("withdrawn member in the selected inventory")]
     WithdrawnMember,
+    #[error("target outside the selected view")]
     TargetOutsideView,
+    #[error("review budget exhausted")]
     BudgetExhausted,
+    #[error("unresolved declared dependency")]
     UnresolvedDependency,
+    #[error("inventory unavailable")]
     InventoryUnavailable,
 }
-
-impl std::fmt::Display for ReviewOpenReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::MissingPinnedSource => "missing pinned source",
-            Self::IncompleteCoverage => "restricted, opaque or incomplete coverage",
-            Self::WithdrawnMember => "withdrawn member in the selected inventory",
-            Self::TargetOutsideView => "target outside the selected view",
-            Self::BudgetExhausted => "review budget exhausted",
-            Self::UnresolvedDependency => "unresolved declared dependency",
-            Self::InventoryUnavailable => "inventory unavailable",
-        })
-    }
-}
-impl std::error::Error for ReviewOpenReason {}
 
 #[derive(Serialize)]
 pub struct Review {
@@ -150,7 +143,7 @@ impl Archive {
         let mut checked = 0;
         while let Some(row) = rows.next()? {
             checked += 1;
-            let id: Id = row.get::<_, String>(0)?.parse()?;
+            let id: Id = row.get::<_, Id>(0)?;
             ensure!(checked <= budget, ReviewOpenReason::BudgetExhausted);
             ensure!(
                 tree.get(h.tree, &object(id))?.is_none(),
@@ -379,15 +372,15 @@ impl Archive {
         let id = Id::blob(&data);
         self.db.execute(
             "INSERT OR IGNORE INTO custody_receipts VALUES(?,?)",
-            params![id.to_string(), data],
+            params![id, data],
         )?;
         Ok(id)
     }
     pub fn custody_receipt(&self, id: Id) -> Result<Vec<u8>> {
-        let data: Vec<u8> = self.db.query_row(
+        let data: Vec<u8> = scalar(
+            &self.db,
             "SELECT data FROM custody_receipts WHERE id=?",
-            [id.to_string()],
-            |r| r.get(0),
+            [id],
         )?;
         id.verify(&data)?;
         Ok(data)

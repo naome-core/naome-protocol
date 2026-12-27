@@ -1,0 +1,4 @@
+kind: change
+body: Use verify-execution to verify a signed procedure and observation against a recipient policy, including the inputs, environment, trace and reported costs.
+custom:
+  area: Evidence

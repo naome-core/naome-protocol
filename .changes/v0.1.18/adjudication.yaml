@@ -1,0 +1,5 @@
+kind: upgrade
+body: Conformance keys and submissions use the same typed branches. A malformed calculation in the key fails decoding before grading.
+custom:
+  area: Conformance
+  action: Use the ReceiptBranch schema for every entry of checks[].branches in evidence.json.

@@ -118,7 +118,7 @@ impl Receipt {
         self.open_tasks = earlier;
     }
 
-    pub(super) fn open_named(&mut self, code: &str, inputs: &[Id], message: &str) {
+    pub(crate) fn open_named(&mut self, code: &str, inputs: &[Id], message: &str) {
         self.open(OpenTaskKey::new(code, None, inputs), message);
     }
 }

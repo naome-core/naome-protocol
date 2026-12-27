@@ -1,4 +1,3 @@
-mod measurement;
 mod public_key;
 pub use public_key::PublicKey;
 pub(crate) mod unique_json;
@@ -10,22 +9,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const PROFILE: &[u8] = include_bytes!("../spec/kits/research-profile.txt");
-pub const MEASUREMENT_PROFILE: &[u8] = include_bytes!("../spec/kits/measurement-profile.txt");
-
-/// Published comparison rules for scoped source corrections.
-pub const TABLE_ROWS: &[u8] = include_bytes!("../spec/kits/table-rows.txt");
-pub const INSTRUMENT_TIME: &[u8] = include_bytes!("../spec/kits/instrument-time.txt");
 
 pub(crate) fn supported_profile(id: Id) -> Option<&'static [u8]> {
-    static PROFILES: std::sync::LazyLock<[(Id, &[u8]); 2]> = std::sync::LazyLock::new(|| {
-        [
-            (Id::blob(PROFILE), PROFILE),
-            (Id::blob(MEASUREMENT_PROFILE), MEASUREMENT_PROFILE),
-        ]
-    });
-    PROFILES
-        .iter()
-        .find_map(|&(profile, bytes)| (profile == id).then_some(bytes))
+    static RESEARCH: std::sync::LazyLock<Id> = std::sync::LazyLock::new(|| Id::blob(PROFILE));
+    (id == *RESEARCH).then_some(PROFILE)
 }
 
 pub const PUBLIC: &[u8] = br#"{"purposes":["read","train"],"version":1}"#;
@@ -34,73 +21,53 @@ pub const READ_ONLY: &[u8] = br#"{"purposes":["read"],"version":1}"#;
 pub(crate) const RESEARCH_POLICY: &str = "research-policy";
 pub(crate) const CALIBRATION_EVENT_IDENTITY: &str = "calibration-event-identity";
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
-#[repr(u64)]
-pub enum Kind {
-    Profile = 1,
-    Question,
-    Plan,
-    Occurrence,
-    Derivation,
-    Claim,
-    Argument,
-    Assessment,
-    Notice,
-    Decision,
-    Attestation,
-    Mapping,
-    Label,
-    Manifest,
-    Model,
-    Calibration,
-    Guarantee,
-    Projection,
-    Policy,
-    Authority,
-    Closure,
-    Selection,
-    Descriptor,
+// Keep each canonical wire number next to its kind. Reordering the
+// declaration cannot change a record's identity.
+macro_rules! record_kinds {
+    ($($kind:ident = $number:literal,)*) => {
+        #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+        #[repr(u64)]
+        pub enum Kind { $($kind = $number,)* }
+
+        impl Kind {
+            pub fn decode(n: u64) -> Result<Self> {
+                match n {
+                    $($number => Ok(Self::$kind),)*
+                    _ => bail!("unknown kind"),
+                }
+            }
+        }
+    };
 }
-impl Kind {
-    pub fn decode(n: u64) -> Result<Self> {
-        const ALL: [Kind; 23] = [
-            Kind::Profile,
-            Kind::Question,
-            Kind::Plan,
-            Kind::Occurrence,
-            Kind::Derivation,
-            Kind::Claim,
-            Kind::Argument,
-            Kind::Assessment,
-            Kind::Notice,
-            Kind::Decision,
-            Kind::Attestation,
-            Kind::Mapping,
-            Kind::Label,
-            Kind::Manifest,
-            Kind::Model,
-            Kind::Calibration,
-            Kind::Guarantee,
-            Kind::Projection,
-            Kind::Policy,
-            Kind::Authority,
-            Kind::Closure,
-            Kind::Selection,
-            Kind::Descriptor,
-        ];
-        ALL.iter()
-            .copied()
-            .find(|k| *k as u64 == n)
-            .context("unknown kind")
-    }
+
+record_kinds! {
+    Profile = 1,
+    Question = 2,
+    Plan = 3,
+    Occurrence = 4,
+    Derivation = 5,
+    Claim = 6,
+    Argument = 7,
+    Assessment = 8,
+    Notice = 9,
+    Decision = 10,
+    Attestation = 11,
+    Mapping = 12,
+    Manifest = 14,
+    Model = 15,
+    Calibration = 16,
+    Guarantee = 17,
+    Projection = 18,
+    Policy = 19,
+    Descriptor = 23,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Document {
-    /// An explicit envelope profile. An absent pin lets the writer select the default layout.
+    /// Optional assertion of the research profile ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Id>,
     pub kind: Kind,
@@ -124,6 +91,7 @@ pub(crate) enum DependencyRole {
     Outcome,
     Evidence,
     Audit,
+    History,
     ReceiptContext,
 }
 
@@ -149,44 +117,16 @@ impl Document {
         })
     }
     pub fn encode(&self, access: Id) -> Result<Record> {
-        if let Some(profile) = self.profile {
-            return self.encode_with_profile(access, profile);
-        }
-        if let Some(fields) = self.measurement_fields() {
-            return self.envelope(MEASUREMENT_PROFILE, fields.encode(self), access);
-        }
-        self.encode_research(access)
-    }
-
-    /// Encode in the declared profile even if another profile accepts the same fields.
-    fn encode_with_profile(&self, access: Id, profile: Id) -> Result<Record> {
-        match supported_profile(profile) {
-            Some(PROFILE) => self.encode_research(access),
-            Some(MEASUREMENT_PROFILE) => {
-                let fields = self
-                    .measurement_fields()
-                    .context("invalid paired measurement")?;
-                self.envelope(MEASUREMENT_PROFILE, fields.encode(self), access)
-            }
-            _ => bail!("unknown profile"),
-        }
-    }
-
-    fn encode_research(&self, access: Id) -> Result<Record> {
+        ensure!(
+            self.profile
+                .is_none_or(|id| supported_profile(id).is_some()),
+            "unknown profile"
+        );
         let body = unique_json::canonical_bytes(serde_json::to_value((
             &self.subject,
             &self.scope,
             &self.fields,
         ))?)?;
-        self.envelope(PROFILE, Term::Bytes(body), access)
-    }
-    fn measurement_fields(&self) -> Option<measurement::Fields> {
-        if self.kind != Kind::Occurrence {
-            return None;
-        }
-        serde_json::from_value(serde_json::to_value(&self.fields).ok()?).ok()
-    }
-    fn envelope(&self, profile: &[u8], body: Term, access: Id) -> Result<Record> {
         ensure!(
             !self.subject.is_empty() && !self.scope.is_empty(),
             "empty subject or scope"
@@ -200,9 +140,9 @@ impl Document {
         }
         Ok(Record {
             kind: self.kind as u64,
-            profile: Id::blob(profile),
+            profile: Id::blob(PROFILE),
             access,
-            body,
+            body: Term::Bytes(body),
             critical: vec![],
             edges: self
                 .inputs
@@ -221,23 +161,17 @@ impl Document {
     pub fn decode(r: &Record) -> Result<Self> {
         ensure!(r.critical.is_empty(), "unknown critical extension");
         let kind = Kind::decode(r.kind)?;
-        let profile = supported_profile(r.profile).context("unknown profile")?;
-        let (subject, scope, fields) = if profile == PROFILE {
-            let Term::Bytes(bytes) = &r.body else {
-                bail!("invalid research body")
-            };
-            #[derive(Deserialize)]
-            struct Body(
-                String,
-                String,
-                #[serde(deserialize_with = "unique_json::fields")] BTreeMap<String, Value>,
-            );
-            let Body(subject, scope, fields) = serde_json::from_slice(bytes)?;
-            (subject, scope, fields)
-        } else {
-            ensure!(kind == Kind::Occurrence, "invalid measurement kind");
-            measurement::Fields::decode(&r.body)?
+        supported_profile(r.profile).context("unknown profile")?;
+        let Term::Bytes(bytes) = &r.body else {
+            bail!("invalid research body")
         };
+        #[derive(Deserialize)]
+        struct Body(
+            String,
+            String,
+            #[serde(deserialize_with = "unique_json::fields")] BTreeMap<String, Value>,
+        );
+        let Body(subject, scope, fields) = serde_json::from_slice(bytes)?;
         let mut inputs = Vec::new();
         for e in &r.edges {
             ensure!(e.role == 1, "unknown input role");
@@ -253,7 +187,7 @@ impl Document {
                 qualifier: qualifier.clone(),
             });
         }
-        let mut d = Self {
+        let d = Self {
             profile: None,
             kind,
             subject,
@@ -261,27 +195,44 @@ impl Document {
             fields,
             inputs,
         };
-        let encoded = d.encode_with_profile(r.access, r.profile)?;
+        let encoded = d.encode(r.access)?;
         ensure!(encoded == *r, "noncanonical research record");
-        // Preserve the pin in a typed export when automatic re-import would choose another layout.
-        if profile == PROFILE && d.measurement_fields().is_some() {
-            d.profile = Some(r.profile);
-        }
         Ok(d)
     }
     pub(crate) fn dependency_role(&self, link: &Link) -> DependencyRole {
         match link.role.as_str() {
             "reading" | "outcome" | "outcome-input" => DependencyRole::Outcome,
-            "correction" | "previous-result" | "previous-version" => DependencyRole::Audit,
-            "dependency" | "visible-notice" | "required-notice" | "previous-receipt"
-            | "reassessed-from"
-                if self.kind == Kind::Assessment
-                    && self.fields.contains_key("original_transcript") =>
+            "previous-version"
+                if self.kind == Kind::Profile
+                    && self.scope == crate::science::SCOPE
+                    && link.qualifier.is_empty() =>
             {
-                DependencyRole::ReceiptContext
+                DependencyRole::History
+            }
+            "correction" | "previous-result" | "previous-version" => DependencyRole::Audit,
+            role if self.kind == Kind::Assessment && self.fields.contains_key("original_transcript") =>
+            {
+                match role {
+                    "visible-notice" | "previous-receipt" | "reassessed-from" => DependencyRole::History,
+                    "dependency" | "required-notice" => DependencyRole::ReceiptContext,
+                    _ => DependencyRole::Evidence,
+                }
             }
             _ => DependencyRole::Evidence,
         }
+    }
+
+    /// Comparison history still constrains access. It cannot alone make a
+    /// previous use current. Keep recorded dependencies and required notices.
+    pub(crate) fn active_links(&self) -> impl Iterator<Item = &Link> {
+        self.inputs.iter().filter(|edge| self.dependency_role(edge) != DependencyRole::History)
+    }
+
+    pub(crate) fn is_premise(&self, edge: &Link) -> bool {
+        matches!(
+            self.dependency_role(edge),
+            DependencyRole::Evidence | DependencyRole::Outcome
+        )
     }
 
     /// Follow scientific outcome inputs and the complete payload of a captured observation.
@@ -303,20 +254,51 @@ impl Document {
             .filter(move |l| l.role == role)
             .map(|l| l.target)
     }
+    pub(crate) fn text_field(&self, key: &str) -> Option<&str> {
+        self.fields.get(key)?.as_str()
+    }
+
+    /// Optional claim fields constrain a source only when they were declared.
+    pub(crate) fn agrees_on(&self, source: &Self, fields: &[impl AsRef<str>]) -> bool {
+        fields.iter().map(AsRef::as_ref).all(|key| {
+            self.fields
+                .get(key)
+                .is_none_or(|v| source.fields.get(key) == Some(v))
+        })
+    }
+
+    pub(crate) fn same_context(&self, other: &Self) -> bool {
+        self.subject == other.subject && self.scope == other.scope
+    }
+
     pub fn one(&self, role: &str) -> Result<Id> {
+        self.optional(role)?
+            .with_context(|| format!("missing {role}"))
+    }
+
+    pub(crate) fn optional(&self, role: &str) -> Result<Option<Id>> {
         let mut r = self.roles(role);
-        let id = r.next().with_context(|| format!("missing {role}"))?;
+        let id = r.next();
         ensure!(r.next().is_none(), "ambiguous {role}");
         Ok(id)
     }
-    pub fn field<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
-        serde_json::from_value(
-            self.fields
-                .get(key)
-                .with_context(|| format!("missing {key}"))?
-                .clone(),
-        )
-        .with_context(|| format!("invalid {key}"))
+    /// Borrow an arbitrary JSON subtree without reinterpreting its object keys.
+    pub fn raw_field(&self, key: &str) -> Result<&Value> {
+        self.fields
+            .get(key)
+            .with_context(|| format!("missing {key}"))
+    }
+
+    /// Serde buffers tagged enums in a format that cannot carry i128.
+    /// Keep exact number tokens at the boundary into nested tagged schemas.
+    pub fn structured_field<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
+        serde_json::from_reader(serde_json::to_vec(self.raw_field(key)?)?.as_slice())
+            .with_context(|| format!("invalid {key}"))
+    }
+
+    /// Decode a typed field. For arbitrary JSON use [Self::raw_field].
+    pub fn field<'a, T: serde::Deserialize<'a>>(&'a self, key: &str) -> Result<T> {
+        T::deserialize(self.raw_field(key)?).with_context(|| format!("invalid {key}"))
     }
 }
 pub fn link(role: &str, target: Id) -> Link {
@@ -425,13 +407,18 @@ fn decode_training_grant<'de, D: serde::Deserializer<'de>>(
     TrainingGrant::deserialize(decoder).map(Some)
 }
 
-pub(crate) struct TrainingAccess<'a> {
+pub(crate) struct ReviewAccess<'a> {
+    purpose: crate::review::Purpose,
     project: Option<&'a str>,
     pub(crate) checked_at: u64,
 }
 
-impl<'a> TrainingAccess<'a> {
-    pub(crate) fn new(project: Option<&'a str>) -> Result<Self> {
+impl<'a> ReviewAccess<'a> {
+    pub(crate) fn new(purpose: crate::review::Purpose, project: Option<&'a str>) -> Result<Self> {
+        ensure!(
+            project.is_none() || purpose == crate::review::Purpose::Train,
+            "project requires a train grant"
+        );
         ensure!(
             project.is_none_or(|name| !name.trim().is_empty()),
             "empty training project"
@@ -440,11 +427,18 @@ impl<'a> TrainingAccess<'a> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
         Ok(Self {
+            purpose,
             project,
             checked_at,
         })
     }
+    pub(crate) fn read_only(&self) -> bool {
+        self.purpose == crate::review::Purpose::Read
+    }
     pub(crate) fn allows(&self, bytes: &[u8]) -> bool {
+        if self.read_only() {
+            return allows(bytes, "read");
+        }
         permits_purpose(
             bytes,
             "train",

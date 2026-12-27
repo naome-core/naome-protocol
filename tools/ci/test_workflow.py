@@ -80,32 +80,18 @@ class RoutingTests(unittest.TestCase):
             workflow.plan(main, topic, "merge_group")
         self.assertEqual(workflow.plan(main, topic, "local")["base_commit"], self.base)
 
-    def test_model_and_distribution_inputs_require_package_checks(self):
-        for path in ["src/search/gemma_worker.py", "src/cli/search.rs", "src/store/search_index/rank.rs",
-                     "requirements-search.txt", "spec/kits/A.json", "README.md", ".github/workflows/ci.yml",
+    def test_distribution_inputs_require_package_checks(self):
+        for path in ["spec/kits/A.json", "spec/protocol.json", "spec/modules/exchange.json",
+                     "src/specification.rs", "README.md", ".github/workflows/ci.yml",
                      "tools/ci/package_release.py", "build.rs", "Cargo.lock", "rust-toolchain.toml"]:
             self.assertTrue(workflow.package_input(path), path)
 
-    def test_cli_dispatch_change_alone_selects_packages_and_real_model(self):
-        head = self.change("src/cli.rs", "// CLI search dispatch changed")
+    def test_cli_dispatch_change_alone_selects_packages(self):
+        head = self.change("src/cli.rs", "// CLI dispatch changed")
         plan = workflow.plan(self.base, head, "local")
         self.assertEqual(plan["reasons"], ["src/cli.rs"])
         self.assertTrue(plan["qualify_packages"])
-        self.assertTrue(plan["qualify_model"])
         self.assertFalse(plan["prepare_candidate"])
-
-    def test_model_fixtures_each_select_model_and_packages(self):
-        for path, model_input in (("tests/fixtures/search-multilingual.jsonl", True),
-                                  ("tests/fixtures/search_audio_timeline.py", True),
-                                  ("tests/fixtures/ordinary.txt", False)):
-            with self.subTest(path=path):
-                base = self.git("rev-parse", "HEAD")
-                head = self.change(path, "updated fixture")
-                plan = workflow.plan(base, head, "local")
-                self.assertEqual(plan["reasons"], [path] if model_input else [])
-                self.assertEqual(plan["qualify_model"], model_input)
-                self.assertEqual(plan["qualify_packages"], model_input)
-                self.assertFalse(plan["prepare_candidate"])
 
     def test_custody_qualification_test_change_selects_package_jobs(self):
         path = "src/store/custody/tests.rs"
@@ -113,18 +99,15 @@ class RoutingTests(unittest.TestCase):
         plan = workflow.plan(self.base, head, "local")
         self.assertEqual(plan["reasons"], [path])
         self.assertTrue(plan["qualify_packages"])
-        self.assertFalse(plan["qualify_model"])
         self.assertFalse(plan["prepare_candidate"])
-        source = self.change("src/search.rs", "// model integration\n")
-        self.assertTrue(workflow.plan(self.base, source, "local")["qualify_model"])
 
-    def test_packaged_docs_do_not_install_model_but_release_candidate_always_does(self):
+    def test_packaged_docs_need_packages_but_only_notes_trigger_candidate(self):
         docs = self.change("README.md", "Getting started")
         plan = workflow.plan(self.base, docs, "local")
         self.assertTrue(plan["qualify_packages"])
-        self.assertFalse(plan["qualify_model"])
+        self.assertFalse(plan["prepare_candidate"])
         notes = self.change(".changes/v0.1.15/summary.txt", "Example")
-        self.assertTrue(workflow.plan(docs, notes, "local")["qualify_model"])
+        self.assertTrue(workflow.plan(docs, notes, "local")["prepare_candidate"])
 
     def test_gate_requires_selected_job_and_all_platforms(self):
         expected = dict(quality="success", linux="success", macos="success", windows_tests="success", release="success")
@@ -341,7 +324,7 @@ class StatusTests(unittest.TestCase):
     ci_run = dict(repository={"full_name": workflow.REPO}, head_sha="head", event="pull_request",
                path=".github/workflows/ci.yml", html_url="run", conclusion="success", status="completed")
     evidence = dict(pr_head="head", base_commit="base", event="pull_request", tested_commit="tested",
-                    pr_number=31, qualify_packages=True, qualify_model=True, prepare_candidate=True)
+                    pr_number=31, qualify_packages=True, prepare_candidate=True)
 
     def plan_zip(self, entries):
         buffer = io.BytesIO()

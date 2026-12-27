@@ -320,44 +320,61 @@ fn bootstrap_kit_and_published_record_identity() -> Result<()> {
 }
 
 #[test]
-fn bootstrap_interpretation_checks_which_profiles_the_kit_supplies() -> Result<()> {
-    use naome_protocol::profile::{Document, Kind, MEASUREMENT_PROFILE};
+fn readings_use_the_research_envelope_and_reject_the_retired_layout() -> Result<()> {
+    use naome_protocol::profile::{Document, Kind, PROFILE};
     use sha2::{Digest, Sha256};
-    let measurement = Document::new(
-        Kind::Occurrence,
-        "dial",
-        "readout",
-        json!({"gauge":"A","positions":[1,2],"mode":"cold","event":4,"unit":"mm","source":"lab"}),
-        vec![],
-    )?
-    .encode(Id::blob(PUBLIC))?;
-    assert_eq!(measurement.profile, Id::blob(MEASUREMENT_PROFILE));
-    for supplied in [false, true] {
-        let mut package: serde_json::Value = serde_json::from_slice(kit::bytes())?;
-        let resources = package[6].as_array_mut().unwrap();
-        resources.push(json!(["reading", hex::encode(measurement.encode())]));
-        if supplied {
-            resources.push(json!(["paired-profile", hex::encode(MEASUREMENT_PROFILE)]));
-            resources.push(json!(["known", hex::encode(b"known-profile")]));
-        }
-        resources.sort_by(|left, right| left[0].as_str().cmp(&right[0].as_str()));
-        let (expected, answer) = if supplied {
-            ("pass", "known")
-        } else {
-            ("unknown", "missing")
-        };
-        package[5].as_array_mut().unwrap().push(json!([
-            "paired",
+    let fields = json!({"gauge":"A","positions":[i64::MIN,i64::MAX],"mode":"axial","event":-1,"unit":"um","source":"fixture"});
+    let doc = Document::new(Kind::Occurrence, "s", "p", fields, vec![])?;
+    let measurement = doc.encode(Id::blob(PUBLIC))?;
+    assert_eq!(measurement.profile, Id::blob(PROFILE));
+    let bytes = measurement.encode();
+    assert_eq!(Document::decode(&Record::decode(&bytes)?)?, doc);
+    assert_eq!(
+        Id::record(&bytes).to_string(),
+        "1:0:886b964991dc631e3a4552b22b52485394e54025b4bc800157df82ed3525ffee"
+    );
+    // The superseded profile encoded these same fields positionally.
+    let old = hex::decode(
+        "860483010158204cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df88617361706141821bffffffffffffffff1bfffffffffffffffe65617869616c0162756d67666978747572658083010158204f1d4ad15e92011997ed709942128761a50c9d4374a50421c279f8ce9b5abae080",
+    )?;
+    let retired = Record::decode(&old)?;
+    assert_ne!(Id::record(&old), Id::record(&bytes));
+    assert!(Document::decode(&retired).is_err());
+    let db = Archive::memory()?;
+    assert!(db.record(&retired).is_err());
+    assert!(
+        db.selected_snapshot("rejected", Default::default(), [Id::record(&old)].into())
+            .is_err()
+    );
+    let mut package: serde_json::Value = serde_json::from_slice(kit::bytes())?;
+    let resources = package[6].as_array_mut().unwrap();
+    resources.extend([
+        json!(["reading", hex::encode(bytes)]),
+        json!(["known", hex::encode(b"known-profile")]),
+        json!(["retired", hex::encode(old)]),
+    ]);
+    resources.sort_by(|left, right| left[0].as_str().cmp(&right[0].as_str()));
+    package[5].as_array_mut().unwrap().extend([
+        json!([
+            "current",
             "interpretation",
             "reading",
             "base",
-            expected,
-            answer
-        ]));
-        let bytes = serde_json::to_vec(&package)?;
-        let results = kit::test(&bytes, &hex::encode(Sha256::digest(&bytes)))?;
-        assert!(results.iter().all(|result| result.matches));
-    }
+            "pass",
+            "known"
+        ]),
+        json!([
+            "former",
+            "interpretation",
+            "retired",
+            "base",
+            "unknown",
+            "missing"
+        ]),
+    ]);
+    let bytes = serde_json::to_vec(&package)?;
+    let results = kit::test(&bytes, &hex::encode(Sha256::digest(&bytes)))?;
+    assert!(results.iter().all(|result| result.matches));
     Ok(())
 }
 

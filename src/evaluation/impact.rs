@@ -16,7 +16,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Archive {
@@ -44,7 +43,10 @@ impl Archive {
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Option<Impact>> {
-        if !(1..=100_000).contains(&budget) || self.custody_head(head).is_err() {
+        let Ok(proof) = self.custody_head(head) else {
+            return Ok(None);
+        };
+        if !(1..=100_000).contains(&budget) {
             return Ok(None);
         }
         let n = self.read_head(head, notice, "read")?;
@@ -52,11 +54,8 @@ impl Archive {
             return Ok(None);
         }
         let source = n.one("source-version")?;
-        let route = crate::store::custody::Federation::new([head].into())?.review(
-            &[(self, head)],
-            source,
-            budget,
-        )?;
+        let federation = crate::store::custody::Federation::new([head].into())?;
+        let route = federation.review(&[(self, head)], source, budget)?;
         if matches!(
             route.outcome,
             crate::store::custody::ReviewOutcome::Open { .. }
@@ -64,33 +63,77 @@ impl Archive {
         {
             return Ok(None);
         }
-        let mut docs = BTreeMap::new();
-        for id in route.dependents.iter().copied().filter(|id| id.is_record()) {
-            docs.insert(id, self.read_head(head, id, "read")?);
-        }
         let horizon = self.inventory_reader(head)?;
-        let correction = DependencyCorrection::parse(&n, &horizon)?;
+        let mut inventory = ReadInventory::default();
+        for id in route.dependents.iter().copied().filter(|id| id.is_record()) {
+            if !inventory.read(&horizon, id, true) {
+                return Ok(None);
+            }
+        }
+        let mut correction = DependencyCorrection::parse(&n, &horizon)?;
         let authority = if let Some(id) = policy {
-            let policy = self.read_head(head, id, "read")?;
+            let policy = horizon.read(id)?;
             ensure!(
                 policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
                 "unsupported impact policy"
             );
-            let keys = correction_keys(&policy)?;
+            if let Some(inputs) = correction.selector_inputs(&horizon, &policy, budget) {
+                // Source backlinks alone omit challenges to a program and its
+                // inputs. Use the same complete custody cut for both searches.
+                let Some(mut extra) =
+                    horizon.notice_witnesses(proof.tree, &inputs, budget - inputs.len())?
+                else {
+                    return Ok(None);
+                };
+                extra.extend(&inputs);
+                // Only an explicit range may narrow a whole-blob read. A
+                // scalar citation needs its type to distinguish the two.
+                extra.extend(
+                    inventory
+                        .documents
+                        .values()
+                        .filter(|d| {
+                            d.kind == Kind::Occurrence
+                                && d.roles("source-input").any(|id| id == source)
+                        })
+                        .flat_map(|d| d.roles("type")),
+                );
+                if extra.len() > budget {
+                    return Ok(None);
+                }
+                for target in extra.into_iter().filter(|id| id.is_record()) {
+                    if !inventory.documents.contains_key(&target)
+                        && !inventory.read(&horizon, target, true)
+                    {
+                        return Ok(None);
+                    }
+                }
+                correction.bind_checked(
+                    &n,
+                    EvidenceView {
+                        horizon: &horizon,
+                        inventory: &inventory,
+                    },
+                    &policy,
+                    budget,
+                    &inputs,
+                );
+            }
             correction_signature(
                 &horizon,
-                &keys,
+                &correction_keys(&policy)?,
                 notice,
                 &n,
-                docs.iter().map(|(&id, d)| (id, d)),
+                inventory.attestations(notice),
             )
         } else {
             None
         };
         let mut frontier = BTreeSet::new();
-        let impacts = correction.trace_documents(&docs, &mut frontier, |_| true);
+        let docs = &inventory.documents;
+        let impacts = correction.trace_documents(docs, &mut frontier, |_| true);
         Ok(Some(input_report(
-            head, notice, &docs, impacts, frontier, None, authority,
+            head, notice, docs, impacts, frontier, None, authority,
         )?))
     }
 
@@ -131,7 +174,7 @@ impl Archive {
         let n = horizon.read(notice)?;
         ensure!(n.kind == Kind::Notice, "expected notice");
         let correction_notice = Notice(&n);
-        let input_correction = DependencyCorrection::is_correction(&n)
+        let mut input_correction = DependencyCorrection::is_correction(&n)
             .then(|| DependencyCorrection::parse(&n, horizon))
             .transpose()?;
         let has_calibration = input_correction.is_none() && n.roles("calibration").next().is_some();
@@ -143,7 +186,6 @@ impl Archive {
         let (inventory, mut frontier, unscanned) = ReadInventory::bounded(horizon, budget)?;
         let docs = &inventory.documents;
         let evidence = EvidenceView {
-            store: self,
             horizon,
             inventory: &inventory,
         };
@@ -159,7 +201,10 @@ impl Archive {
                 policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
                 "unsupported impact policy"
             );
-            if input_correction.is_some() {
+            if let Some(correction) = &mut input_correction {
+                if frontier.is_empty() {
+                    correction.bind(&n, evidence, &policy, budget);
+                }
                 correction_authority = correction_signature(
                     horizon,
                     &correction_keys(&policy)?,
@@ -265,7 +310,7 @@ fn attestation_uses(
         let Ok(original) = signature.one("signed-original") else {
             continue;
         };
-        let Some(role) = signature.fields.get("role").and_then(Value::as_str) else {
+        let Some(role) = signature.text_field("role") else {
             continue;
         };
         let Some(source) = docs.get(&original) else {
@@ -289,6 +334,13 @@ fn attestation_uses(
                 continue;
             }
         }
+        if role == "outcome"
+            && notice.action() == Some("withdraw")
+            && notice
+                .excludes_current_withdrawal(&source.scope, MeasurementUse::from_reading(source))
+        {
+            continue;
+        }
         witnesses.entry(original).or_default().insert(role);
     }
     let mut uses = BTreeSet::new();
@@ -300,7 +352,7 @@ fn attestation_uses(
             continue;
         }
         let (operand, role) = match argument.argument_method() {
-            Some(Method::TypedOutcome) => ("outcome", Some("outcome")),
+            Some(Method::DefinedRule) => ("outcome", Some("outcome")),
             Some(Method::Delegated) => ("receipt", Some("assessor")),
             Some(Method::CertifiedHull) => ("projection", Some("projection")),
             Some(Method::ReviewedWarrant) => {
@@ -311,13 +363,13 @@ fn attestation_uses(
                 }
                 let role = profile
                     .and_then(|id| docs.get(&id))
-                    .and_then(|d| d.fields.get("reviewer_role")?.as_str());
+                    .and_then(|d| d.text_field("reviewer_role"));
                 ("review", role)
             }
             Some(Method::SignedTests) => {
                 let role = match policy {
                     Some(p) => {
-                        let Some(name) = argument.fields.get("rule").and_then(Value::as_str) else {
+                        let Some(name) = argument.text_field("rule") else {
                             continue;
                         };
                         let Some(role) = p
@@ -362,6 +414,7 @@ fn trace_notice_impact(
     mut warrant_users: impl FnMut(Id) -> Result<BTreeSet<Id>>,
 ) -> Result<BTreeSet<Id>> {
     let withdrawal = calibration.is_none() && notice.action() == Some("withdraw");
+    let reports = withdrawal.then(|| MeasurementUse::reports(docs.values(), |id| docs.get(&id)));
     let argument_excluded = |id: Id, argument: &Document| {
         if linked_uses.contains(&id) || argument.kind != Kind::Argument {
             return false;
@@ -371,24 +424,27 @@ fn trace_notice_impact(
                 .roles("calibration")
                 .any(|cal| initial.contains(&cal) && limits.excludes(argument, docs.get(&cal)));
         }
-        withdrawal
-            && MeasurementUse::for_argument(argument, |id| docs.get(&id)).is_some_and(
-                |measurement| notice.excludes_current_withdrawal(&argument.scope, measurement),
-            )
+        let Some(reports) = &reports else {
+            return false;
+        };
+        let common = MeasurementUse::for_argument(argument, |id| docs.get(&id)).unwrap_or_default();
+        if notice.excludes_current_withdrawal(&argument.scope, common) {
+            return true;
+        }
+        let Ok(claim) = argument.one("claim") else {
+            return false;
+        };
+        initial.iter().all(|&target| {
+            reports(claim, target).is_some_and(|measured| {
+                notice.excludes_current_withdrawal(&argument.scope, measured)
+            })
+        })
     };
     let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
     let mut excluded_uses = BTreeSet::new();
     let mut direct = BTreeSet::new();
     for (&id, d) in docs {
         if matches!(d.kind, Kind::Notice | Kind::Attestation | Kind::Policy) {
-            continue;
-        }
-        // A different differential bias can change scores and bounds while arithmetic replay passes.
-        if d.kind == Kind::Label
-            && d.fields.get("check").and_then(Value::as_str) == Some("arithmetic replay")
-            && calibration.is_some()
-            && notice.0.field::<i64>("bias").is_ok()
-        {
             continue;
         }
         if withdrawal || calibration.is_some() {
@@ -427,10 +483,7 @@ fn trace_notice_impact(
         {
             direct.insert(id);
         }
-        for edge in &d.inputs {
-            if d.definition_history(edge) {
-                continue;
-            }
+        for edge in d.active_links() {
             if matches!(
                 edge.role.as_str(),
                 "source-calibration" | "recipient-calibration"

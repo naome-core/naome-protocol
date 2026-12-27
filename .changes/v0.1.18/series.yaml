@@ -1,0 +1,4 @@
+kind: change
+body: Pass a sequence of checked results or intermediate values from selected arguments to a synthesis program. The argument labels determine the sequence order.
+custom:
+  area: Evidence

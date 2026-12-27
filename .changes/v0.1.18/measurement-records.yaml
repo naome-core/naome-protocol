@@ -1,0 +1,5 @@
+kind: upgrade
+body: Measurements use the standard research record. The compact measurement profile is rejected. Re-encoding a compact record changes its ID and invalidates signatures over the old ID. Removing the profile from the initial inventory also changes heads that included it.
+custom:
+  area: Records
+  action: Deposit measurements under the research profile, update dependent references, obtain new signatures and reassess on the new head. Preserve original bytes separately.

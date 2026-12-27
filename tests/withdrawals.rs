@@ -1,16 +1,21 @@
 #![cfg(feature = "cli")]
 
+pub mod support;
+use support::{
+    assert_rejected, assert_standing, assert_verified, replace_input, scoped, with_argument,
+};
+
 use anyhow::{Context, Result};
-use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
-    evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
+    evaluation::{Query, Receipt, Standing, Status, assess, assess_with_coverage, deposit_receipt},
     fixture::{self, Investigation, put},
-    learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, PUBLIC, link},
+    review::{RejectionCode, ReviewRequest, ReviewStanding},
     store::{Archive, Snapshot},
     wire::Id,
 };
 use serde_json::json;
+use support::{review_case, review_request};
 
 const SUBJECT: &str = "bar-7";
 const SCOPE: &str = "transition-1";
@@ -21,67 +26,84 @@ fn threshold_query(archive: &Archive, case: &Investigation) -> Result<Query> {
     policy
         .fields
         .get_mut("keys")
-        .context("missing policy keys")?["notice"] = json!([hex::encode(
-        fixture::fixture_key(9).verifying_key().to_bytes()
-    )]);
+        .context("missing policy keys")?["notice"] = json!([fixture::public_key(9)]);
     query.policy = archive.document(&policy, Id::blob(PUBLIC))?;
     Ok(query)
 }
 
-fn withdraw(archive: &Archive, target: Id) -> Result<Id> {
-    let notice = put(
+fn delegate(archive: &Archive, head: Id, query: &Query) -> Result<(Query, Id, Standing)> {
+    let (receipt, transcript) = archive.assess_and_deposit(head, query)?;
+    fixture::sign(archive, receipt, SCOPE, "assessor", 4)?;
+    let argument = fixture::bar(
         archive,
-        Kind::Notice,
-        SUBJECT,
-        SCOPE,
-        json!({"action":"withdraw","reason":"record withdrawn for this transition"}),
-        vec![link("target", target)],
+        Kind::Argument,
+        json!({"method":"delegated"}),
+        vec![link("claim", query.target), link("receipt", receipt)],
     )?;
-    fixture::sign(archive, notice, SCOPE, "notice", 9)?;
-    Ok(notice)
+    Ok((
+        with_argument(query, argument),
+        receipt,
+        transcript.result.unwrap(),
+    ))
+}
+
+fn withdraw(archive: &Archive, target: Id) -> Result<Id> {
+    withdrawal(
+        archive,
+        target,
+        "record withdrawn for this transition",
+        json!({}),
+    )
+}
+
+fn withdrawal(
+    archive: &Archive,
+    target: Id,
+    reason: &str,
+    mut fields: serde_json::Value,
+) -> Result<Id> {
+    fields["action"] = json!("withdraw");
+    fields["reason"] = json!(reason);
+    let id = fixture::bar(archive, Kind::Notice, fields, vec![link("target", target)])?;
+    fixture::sign(archive, id, SCOPE, "notice", 9)?;
+    Ok(id)
 }
 
 fn raw_claim(archive: &Archive) -> Result<Id> {
-    put(
+    fixture::bar(
         archive,
         Kind::Claim,
-        SUBJECT,
-        SCOPE,
         json!({"predicate":"raw-change-above","unit":"um","threshold":200}),
-        vec![],
+        vec![link("science-rule", fixture::difference(archive)?)],
     )
 }
 
 fn raw_argument(archive: &Archive, claim: Id, reading: Id, edition: u8) -> Result<Id> {
-    put(
+    fixture::bar(
         archive,
         Kind::Argument,
-        SUBJECT,
-        SCOPE,
-        json!({"method":"recorded-difference","edition":edition}),
-        vec![link("claim", claim), link("reading", reading)],
+        json!({"method":"defined-rule","edition":edition}),
+        vec![
+            link("claim", claim),
+            link("reading", reading),
+            link("science-rule", fixture::difference(archive)?),
+        ],
     )
 }
 
 #[test]
 fn coverage_reports_missing_sources_of_a_calibration_correction() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = &case.queries[2];
     let source = archive.blob(b"reference comparison", Id::blob(PUBLIC))?.id;
-    let report = put(
-        &archive,
+    let deposit = scoped(&archive, "lab", SCOPE);
+    let report = deposit(
         Kind::Occurrence,
-        "lab",
-        SCOPE,
         json!({"unit":"um","bias":80}),
         vec![link("source-input", source)],
     )?;
-    let notice = put(
-        &archive,
+    let notice = deposit(
         Kind::Notice,
-        "lab",
-        SCOPE,
         json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1],"reason":"bias"}),
         vec![
             link("calibration", case.calibration),
@@ -109,14 +131,10 @@ fn coverage_reports_missing_sources_of_a_calibration_correction() -> Result<()> 
 
 #[test]
 fn withdrawing_the_only_correction_report_leaves_the_claim_unresolved() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = threshold_query(&archive, &case)?;
     let original = archive.snapshot("original", Default::default())?;
-    assert_eq!(
-        assess(&archive, &original, &query)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(&archive, &original, &query, Standing::Supported)?;
 
     let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
     let corrected = archive.snapshot("corrected", [original.id()?].into())?;
@@ -151,8 +169,7 @@ fn withdrawing_the_only_correction_report_leaves_the_claim_unresolved() -> Resul
 
 #[test]
 fn correction_warrants_follow_the_surviving_attestation_and_route_each_withdrawal() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = threshold_query(&archive, &case)?;
     let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
     let mut signatures = [
@@ -197,8 +214,7 @@ fn correction_warrants_follow_the_surviving_attestation_and_route_each_withdrawa
 
 #[test]
 fn question_follows_only_scoped_calibration_signatures_of_correction_notices() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let base = archive.head(case.s0)?;
     let argument = archive.read(&base, case.queries[2].arguments[0], "read")?;
     let plan = archive.read(&base, argument.one("plan")?, "read")?;
@@ -234,16 +250,12 @@ fn question_follows_only_scoped_calibration_signatures_of_correction_notices() -
 
 #[test]
 fn a_rival_correction_survives_withdrawal_of_the_other_labs_report() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = threshold_query(&archive, &case)?;
     let first = fixture::notice(&archive, case.calibration, 80, 1)?;
     let second = fixture::notice(&archive, case.calibration, 10, 2)?;
     let rival = archive.snapshot("rival corrections", Default::default())?;
-    assert_eq!(
-        assess(&archive, &rival, &query)?.result,
-        Some(Standing::Contested)
-    );
+    assert_standing(&archive, &rival, &query, Standing::Contested)?;
 
     let report = archive.read(&rival, first, "read")?.one("evidence")?;
     let withdrawal = withdraw(&archive, report)?;
@@ -254,7 +266,13 @@ fn a_rival_correction_survives_withdrawal_of_the_other_labs_report() -> Result<(
         receipt.applicable_notices,
         [first, second, withdrawal].into()
     );
-    assert_eq!(receipt.branches.len(), 1);
+    assert!(matches!(
+        receipt.branches.as_slice(),
+        [
+            naome_protocol::evaluation::ReceiptBranch::Measurement { .. },
+            naome_protocol::evaluation::ReceiptBranch::Calculation { .. }
+        ]
+    ));
     assert_eq!(json!(receipt.branches[0])["notice"], json!(second));
     assert_eq!(json!(receipt.branches[0])["joint"], json!([220, 270]));
     Ok(())
@@ -263,8 +281,7 @@ fn a_rival_correction_survives_withdrawal_of_the_other_labs_report() -> Result<(
 #[test]
 fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displacement() -> Result<()>
 {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let physical = threshold_query(&archive, &case)?;
     let argument = archive.read(&archive.head(case.s0)?, physical.arguments[0], "read")?;
     let reading = argument
@@ -278,16 +295,15 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
         ..physical.clone()
     };
     let conditional = Query {
-        arguments: put(
+        arguments: fixture::bar(
             &archive,
             Kind::Argument,
-            SUBJECT,
-            SCOPE,
-            json!({"method":"recorded-difference"}),
+            json!({"method":"defined-rule"}),
             vec![
                 link("claim", target),
                 link("reading", reading),
                 link("assumption", case.calibration),
+                link("science-rule", fixture::difference(&archive)?),
             ],
         )?
         .into(),
@@ -297,10 +313,7 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
     let before = archive.snapshot("calibrated", Default::default())?;
     let original = assess(&archive, &before, &physical)?;
     assert_eq!(original.result, Some(Standing::Supported));
-    assert_eq!(
-        assess(&archive, &before, &conditional)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(&archive, &before, &conditional, Standing::Supported)?;
     let withdrawal = withdraw(&archive, case.calibration)?;
     let after = archive.snapshot("calibration withdrawn", [before.id()?].into())?;
     let measurement = assess(&archive, &after, &physical)?;
@@ -313,10 +326,7 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
     assert!(arithmetic.horizon_complete && arithmetic.obligations().is_empty());
     assert!(arithmetic.visible_notices.contains(&withdrawal));
     assert!(arithmetic.applicable_notices.is_empty());
-    assert_eq!(
-        json!(arithmetic.branches),
-        json!([{"raw_difference":"260"}])
-    );
+    assert_eq!(json!(arithmetic.branches[0]), json!({"difference":260}));
     let contingent = assess(&archive, &after, &conditional)?;
     assert_eq!(contingent.result, Some(Standing::Unresolved));
     assert!(contingent.applicable_notices.contains(&withdrawal));
@@ -329,8 +339,7 @@ fn calibration_withdrawal_preserves_recorded_values_but_blocks_physical_displace
 
 #[test]
 fn malformed_calibration_notices_require_matching_scope_and_admitted_authority() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = &case.queries[2];
     for (scope, signer, expected) in [
         ("other-transition", None, Standing::Supported),
@@ -366,8 +375,7 @@ fn malformed_calibration_notices_require_matching_scope_and_admitted_authority()
 
 #[test]
 fn ambiguous_calibration_cannot_decide_a_measurement() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = &case.queries[2];
     let other = put(
         &archive,
@@ -377,19 +385,15 @@ fn ambiguous_calibration_cannot_decide_a_measurement() -> Result<()> {
         json!({}),
         vec![],
     )?;
-    let report = put(
+    let report = fixture::bar(
         &archive,
         Kind::Occurrence,
-        SUBJECT,
-        SCOPE,
         json!({"unit":"um","bias":80}),
         vec![],
     )?;
-    let notice = put(
+    let notice = fixture::bar(
         &archive,
         Kind::Notice,
-        SUBJECT,
-        SCOPE,
         json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1]}),
         vec![
             link("calibration", case.calibration),
@@ -398,10 +402,7 @@ fn ambiguous_calibration_cannot_decide_a_measurement() -> Result<()> {
         ],
     )?;
     let unsigned = archive.snapshot("unsigned notice", [case.s0].into())?;
-    assert_eq!(
-        assess(&archive, &unsigned, query)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(&archive, &unsigned, query, Standing::Supported)?;
     fixture::sign(&archive, notice, SCOPE, "calibration", 1)?;
     let head = archive.snapshot("ambiguous notice", [unsigned.id()?].into())?;
     let assessment = assess(&archive, &head, query)?;
@@ -415,8 +416,7 @@ fn ambiguous_calibration_cannot_decide_a_measurement() -> Result<()> {
 
 #[test]
 fn shared_guarantees_do_not_extend_a_calibration_correction_to_a_later_event() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let source = archive.head(case.s0)?;
     let first = &case.queries[2];
     let mut later = first.clone();
@@ -433,14 +433,8 @@ fn shared_guarantees_do_not_extend_a_calibration_correction_to_a_later_event() -
     let receipt_id = deposit_receipt(&archive, &before, &later, &receipt)?;
     let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
     let head = archive.snapshot("corrected first event", [before.id()?].into())?;
-    assert_eq!(
-        assess(&archive, &head, first)?.result,
-        Some(Standing::Refuted)
-    );
-    assert_eq!(
-        assess(&archive, &head, &later)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(&archive, &head, first, Standing::Refuted)?;
+    assert_standing(&archive, &head, &later, Standing::Supported)?;
     let impact = archive.impact_head(head.id()?, correction, 1000, Some(first.policy))?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     assert!(impact.by_kind["argument"].contains(&first.arguments[0]));
@@ -451,8 +445,7 @@ fn shared_guarantees_do_not_extend_a_calibration_correction_to_a_later_event() -
 
 #[test]
 fn only_arguments_using_the_withdrawn_reading_lose_support() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let mut query = threshold_query(&archive, &case)?;
     let argument = archive.read(&archive.head(case.s0)?, query.arguments[0], "read")?;
     let readings: Vec<_> = argument.roles("reading").collect();
@@ -464,10 +457,7 @@ fn only_arguments_using_the_withdrawn_reading_lose_support() -> Result<()> {
     .try_into()?;
     let independent = raw_argument(&archive, query.target, readings[1], 1)?;
     let before = archive.snapshot("both readings", Default::default())?;
-    assert_eq!(
-        assess(&archive, &before, &query)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(&archive, &before, &query, Standing::Supported)?;
     withdraw(&archive, readings[0])?;
     let after = archive.snapshot("first reading withdrawn", [before.id()?].into())?;
     let shared = assess(&archive, &after, &query)?;
@@ -476,7 +466,7 @@ fn only_arguments_using_the_withdrawn_reading_lose_support() -> Result<()> {
     query.arguments.push(independent)?;
     let surviving = assess(&archive, &after, &query)?;
     assert_eq!(surviving.result, Some(Standing::Supported));
-    assert_eq!(json!(surviving.branches), json!([{"raw_difference":"250"}]));
+    assert_eq!(json!(surviving.branches[0]), json!({"difference":250}));
     Ok(())
 }
 
@@ -516,16 +506,78 @@ fn measurement_at(
             _ => {}
         }
     }
-    Ok(Query {
-        arguments: archive.document(&argument, public)?.into(),
-        ..query.clone()
-    })
+    Ok(with_argument(query, archive.document(&argument, public)?))
+}
+
+#[test]
+fn scoped_origin_withdrawals_follow_all_readings_in_either_order() -> Result<()> {
+    let (db, case) = support::seeded()?;
+    let query = threshold_query(&db, &case)?;
+    let base = db.head(case.s0)?;
+    let original = db.read(&base, query.arguments[0], "read")?;
+    let plan = original.one("plan")?;
+    for (index, event, mode, blocked) in [
+        (1, Some(2), "axial", true),
+        (0, Some(2), "axial", true),
+        (1, None, "axial", true),
+        (0, None, "radial", false),
+        (1, Some(1), "axial", false),
+    ] {
+        let mut argument = original.clone();
+        let edge = argument
+            .inputs
+            .iter_mut()
+            .filter(|e| e.role == "reading")
+            .nth(index)
+            .unwrap();
+        let mut reading = db.read(&base, edge.target, "read")?;
+        reading.fields.remove("event");
+        if let Some(event) = event {
+            reading.fields.insert("event".into(), json!(event));
+        }
+        edge.target = db.document(&reading, Id::blob(PUBLIC))?;
+        let arg = db.document(&argument, Id::blob(PUBLIC))?;
+        let witness = fixture::sign(&db, arg, SCOPE, "data-origin", 7)?;
+        let assessed = db.snapshot_id("paired inputs", Default::default())?;
+        let (receipt, _) = db.assess_and_deposit(assessed, &with_argument(&query, arg))?;
+        let before = db.snapshot("original witness", [assessed].into())?;
+        assert_eq!(
+            db.verify_origin(&before, receipt, "synthetic")?,
+            [witness].into()
+        );
+        restricted_withdrawal(&db, witness, json!({"mode":mode,"interval":[2,2]}))?;
+        let after = db.snapshot("restricted origin", [before.id()?].into())?;
+        assert!(db.replay_local_assessment(receipt)?.matches);
+        assert_eq!(
+            db.verify_origin(&after, receipt, "synthetic").is_err(),
+            blocked
+        );
+        let mut request = review_request(
+            case.feature_cutoff,
+            after.id()?,
+            query.policy,
+            vec![review_case(plan, receipt, "train")],
+        );
+        for code in [
+            RejectionCode::OriginUnverified,
+            RejectionCode::ReassessmentRequired,
+        ] {
+            let report = db.review_evidence(&request)?;
+            assert_eq!(
+                report.rows[0].rejection.as_ref().map(|r| r.code),
+                blocked.then_some(code)
+            );
+            request.cases[0].origin_attestations.insert(witness);
+        }
+        request.standing = ReviewStanding::Historical;
+        assert_verified(&db, &request, &[receipt])?;
+    }
+    Ok(())
 }
 
 #[test]
 fn scoped_withdrawal_preserves_other_measurement_modes_and_events() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = threshold_query(&archive, &case)?;
     let mut measurements = Vec::new();
     for (mode, event, affected) in [
@@ -549,15 +601,12 @@ fn scoped_withdrawal_preserves_other_measurement_modes_and_events() -> Result<()
         vec![link("calibration", case.calibration)],
     )?;
     let before = archive.snapshot("calibrated", Default::default())?;
-    let notice = put(
+    let notice = withdrawal(
         &archive,
-        Kind::Notice,
-        SUBJECT,
-        SCOPE,
-        json!({"action":"withdraw","reason":"axial drift","mode":"axial","interval":[3,5]}),
-        vec![link("target", case.calibration)],
+        case.calibration,
+        "axial drift",
+        json!({"mode":"axial","interval":[3,5]}),
     )?;
-    fixture::sign(&archive, notice, SCOPE, "notice", 9)?;
     let after = archive.snapshot("limited withdrawal", [before.id()?].into())?;
     let impact = archive.impact(&after, notice, after.objects.len())?;
     assert!(impact.frontier.is_empty());
@@ -592,8 +641,7 @@ fn scoped_withdrawal_preserves_other_measurement_modes_and_events() -> Result<()
 
 #[test]
 fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = threshold_query(&archive, &case)?;
     let radial = measurement_at(&archive, &case, &query, "radial", 4)?;
     fixture::sign(&archive, radial.arguments[0], SCOPE, "data-origin", 7)?;
@@ -603,38 +651,28 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
     let receipt = deposit_receipt(&archive, &measured, &radial, &original)?;
     fixture::sign(&archive, receipt, SCOPE, "assessor", 4)?;
     let signed = archive.snapshot("signed radial receipt", [measured.id()?].into())?;
-    let radial_label = archive.label(&signed, receipt, "synthetic", LabelSelector::Claim)?;
+    archive.verify_origin(&signed, receipt, "synthetic")?;
 
-    let argument = put(
+    let argument = fixture::bar(
         &archive,
         Kind::Argument,
-        SUBJECT,
-        SCOPE,
         json!({"method":"delegated","origin":"synthetic"}),
         vec![link("claim", radial.target), link("receipt", receipt)],
     )?;
     fixture::sign(&archive, argument, SCOPE, "data-origin", 7)?;
-    let delegated = Query {
-        arguments: argument.into(),
-        ..radial.clone()
-    };
+    let delegated = with_argument(&radial, argument);
     let before = archive.snapshot("delegated radial receipt", [measured.id()?].into())?;
     let original_delegate = assess(&archive, &before, &delegated)?;
     assert_eq!(original_delegate.result, Some(Standing::Supported));
     let delegated_receipt = deposit_receipt(&archive, &before, &delegated, &original_delegate)?;
 
     let assessed = archive.snapshot("delegated assessment", [before.id()?].into())?;
-    let delegated_label = archive.label(
-        &assessed,
-        delegated_receipt,
-        "synthetic",
-        LabelSelector::Claim,
-    )?;
+    archive.verify_origin(&assessed, delegated_receipt, "synthetic")?;
     let plan = archive
         .read(&before, radial.arguments[0], "read")?
         .one("plan")?;
 
-    let notice = signed_withdrawal(
+    let notice = restricted_withdrawal(
         &archive,
         case.calibration,
         json!({"mode":"axial","interval":[3,5]}),
@@ -682,39 +720,38 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
     assert!(!impact.by_kind["argument"].contains(&radial.arguments[0]));
     assert!(impact.by_kind["assessment"].contains(&delegated_receipt));
     assert!(!impact.by_kind["assessment"].contains(&receipt));
-    assert!(impact.by_kind["label"].contains(&delegated_label));
-    assert!(!impact.by_kind["label"].contains(&radial_label));
 
-    let mut request = TrainingRequest {
-        feature_cutoff: before.id()?,
-        label_head: after.id()?,
-        policy: radial.policy,
-        standing: Default::default(),
-        forecast_plan: None,
-        project: None,
-        examples: [radial_label, delegated_label]
+    let mut request = review_request(
+        before.id()?,
+        after.id()?,
+        radial.policy,
+        [receipt, delegated_receipt]
             .into_iter()
-            .map(|label| Example {
-                features: vec![plan],
-                label,
-                partition: "train".into(),
-            })
+            .map(|result| review_case(plan, result, "train"))
             .collect(),
-        independent_roles: Default::default(),
-        binary: true,
-    };
-    let current = archive.training_manifest(&request)?;
-    assert_eq!(current.included().collect::<Vec<_>>(), [radial_label]);
-    assert_eq!(
-        current.rows[1].rejection.as_ref().map(|r| r.code),
-        Some(RejectionCode::ReassessmentRequired)
     );
-
-    request.standing = naome_protocol::learning::LabelStanding::Historical;
-    let historical = archive.training_manifest(&request)?;
+    let current = archive.review_evidence(&request)?;
     assert_eq!(
-        historical.included().collect::<Vec<_>>(),
-        [radial_label, delegated_label]
+        current
+            .rows
+            .iter()
+            .filter(|row| row.rejection.is_none())
+            .map(|row| row.receipt)
+            .collect::<Vec<_>>(),
+        [receipt]
+    );
+    assert_rejected(&current.rows[1], RejectionCode::ReassessmentRequired);
+
+    request.standing = naome_protocol::review::ReviewStanding::Historical;
+    let historical = archive.review_evidence(&request)?;
+    assert_eq!(
+        historical
+            .rows
+            .iter()
+            .filter(|row| row.rejection.is_none())
+            .map(|row| row.receipt)
+            .collect::<Vec<_>>(),
+        [receipt, delegated_receipt]
     );
     assert!(historical.rows.iter().all(|row| row.rejection.is_none()));
     assert_eq!(
@@ -731,25 +768,21 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
 
 #[test]
 fn direct_withdrawal_routes_affected_claims_and_arguments_without_a_prior_receipt() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let before = archive.head(case.s0)?;
     let query = threshold_query(&archive, &case)?;
     let argument = query.arguments[0];
     let mut members = before.objects.clone();
     members.insert(query.policy);
     let before = archive.seal_members(&before.source, before.parents.clone(), members)?;
-    assert_eq!(
-        assess(&archive, &before, &query)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(&archive, &before, &query, Standing::Supported)?;
 
     for (target, kind, mode, affected) in [
         (argument, "argument", "axial", true),
         (query.target, "claim", "axial", true),
         (argument, "argument", "radial", false),
     ] {
-        let notice = signed_withdrawal(&archive, target, json!({"mode":mode}))?;
+        let notice = restricted_withdrawal(&archive, target, json!({"mode":mode}))?;
         let signature = fixture::sign(&archive, notice, SCOPE, "notice", 9)?;
         let mut members = before.objects.clone();
         members.extend([notice, signature]);
@@ -783,28 +816,15 @@ fn direct_withdrawal_routes_affected_claims_and_arguments_without_a_prior_receip
 
 #[test]
 fn correction_evidence_withdrawals_use_the_measurement_context() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = threshold_query(&archive, &case)?;
     let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
     let corrected = archive.snapshot("corrected", Default::default())?;
     let report = archive
         .read(&corrected, correction, "read")?
         .one("evidence")?;
-    let withdraw_report = |mut fields: serde_json::Value| -> Result<Id> {
-        fields["action"] = json!("withdraw");
-        fields["reason"] = json!("limited laboratory withdrawal");
-        let id = put(
-            &archive,
-            Kind::Notice,
-            SUBJECT,
-            SCOPE,
-            fields,
-            vec![link("target", report)],
-        )?;
-        fixture::sign(&archive, id, SCOPE, "notice", 9)?;
-        Ok(id)
-    };
+    let withdraw_report =
+        |fields| withdrawal(&archive, report, "limited laboratory withdrawal", fields);
     let outside = withdraw_report(json!({"mode":"radial"}))?;
     let radial = archive.snapshot("radial withdrawal", [corrected.id()?].into())?;
     let retained = assess(&archive, &radial, &query)?;
@@ -835,24 +855,18 @@ fn correction_evidence_withdrawals_use_the_measurement_context() -> Result<()> {
 
 #[test]
 fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let mut query = threshold_query(&archive, &case)?;
     query.target = raw_claim(&archive)?;
-    let reading = put(
+    let reading = fixture::bar(
         &archive,
         Kind::Occurrence,
-        SUBJECT,
-        SCOPE,
         json!({"positions":[0,260],"unit":"um"}),
         vec![],
     )?;
     query.arguments = raw_argument(&archive, query.target, reading, 1)?.into();
     let before = archive.snapshot("unqualified reading", Default::default())?;
-    assert_eq!(
-        assess(&archive, &before, &query)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(&archive, &before, &query, Standing::Supported)?;
 
     let mut unresolved = std::collections::BTreeSet::new();
     for (limits, reason) in [
@@ -866,18 +880,7 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
         ),
         (json!({"interval":[5,3]}), "reversed withdrawal interval"),
     ] {
-        let mut fields = limits;
-        fields["action"] = json!("withdraw");
-        fields["reason"] = json!("restricted use");
-        let notice = put(
-            &archive,
-            Kind::Notice,
-            SUBJECT,
-            SCOPE,
-            fields,
-            vec![link("target", reading)],
-        )?;
-        fixture::sign(&archive, notice, SCOPE, "notice", 9)?;
+        let notice = withdrawal(&archive, reading, "restricted use", limits)?;
         let head = archive.snapshot("limited notice", [before.id()?].into())?;
         let impact = archive.impact(&head, notice, head.objects.len())?;
         assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
@@ -910,60 +913,58 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_known_mismatch_excludes_a_withdrawal_with_an_invalid_restriction() -> Result<()> {
-    for fields in [
-        json!({"mode":"radial","interval":[5,3]}),
-        json!({"mode":"","interval":[2,3]}),
-    ] {
-        let archive = Archive::memory()?;
-        let case = fixture::seed(&archive)?;
-        let query = threshold_query(&archive, &case)?;
-        let before = archive.snapshot("before", Default::default())?;
-        let original = assess(&archive, &before, &query)?;
-        assert_eq!(original.result, Some(Standing::Supported));
-        let notice = signed_withdrawal(&archive, case.calibration, fields)?;
-        let after = archive.snapshot("withdrawal", [before.id()?].into())?;
-        let (result, coverage) = assess_with_coverage(&archive, &after, &query)?;
-        assert!(coverage.unresolved_notice.is_empty());
-        assert_eq!(result.result, original.result);
-        assert_eq!(result.branches, original.branches);
-        assert!(
-            result.checks.iter().any(
-                |check| check.status == Status::NotApplicable && check.inputs.contains(&notice)
-            )
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn a_recorded_empty_mode_excludes_a_withdrawal_in_a_named_mode() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
-    let original_query = threshold_query(&archive, &case)?;
-    let query = measurement_at(&archive, &case, &original_query, "", 1)?;
-    let before = archive.snapshot("empty recorded mode", Default::default())?;
-    let original = assess(&archive, &before, &query)?;
-    assert_eq!(original.result, Some(Standing::Supported));
-    let notice = signed_withdrawal(&archive, case.calibration, json!({"mode":"axial"}))?;
-    let after = archive.snapshot("axial withdrawal", [before.id()?].into())?;
-    let result = assess(&archive, &after, &query)?;
+#[track_caller]
+fn assert_excluded(original: &Receipt, result: &Receipt, notice: Id) {
     assert_eq!(result.result, original.result);
     assert_eq!(result.branches, original.branches);
     assert!(
         result
             .checks
             .iter()
-            .any(|check| check.status == Status::NotApplicable && check.inputs.contains(&notice))
+            .any(|check| check.status == Status::NotApplicable && check.inputs.contains(&notice)),
+        "expected an inapplicable notice {notice} in {:?}",
+        result.checks
     );
+}
+
+#[test]
+fn a_known_mismatch_excludes_a_withdrawal_with_an_invalid_restriction() -> Result<()> {
+    for fields in [
+        json!({"mode":"radial","interval":[5,3]}),
+        json!({"mode":"","interval":[2,3]}),
+    ] {
+        let (archive, case) = support::seeded()?;
+        let query = threshold_query(&archive, &case)?;
+        let before = archive.snapshot("before", Default::default())?;
+        let original = assess(&archive, &before, &query)?;
+        assert_eq!(original.result, Some(Standing::Supported));
+        let notice = restricted_withdrawal(&archive, case.calibration, fields)?;
+        let after = archive.snapshot("withdrawal", [before.id()?].into())?;
+        let (result, coverage) = assess_with_coverage(&archive, &after, &query)?;
+        assert!(coverage.unresolved_notice.is_empty());
+        assert_excluded(&original, &result, notice);
+    }
     Ok(())
 }
 
 #[test]
-fn scoped_withdrawal_rechecks_label_and_feature_uses_independently() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+fn a_recorded_empty_mode_excludes_a_withdrawal_in_a_named_mode() -> Result<()> {
+    let (archive, case) = support::seeded()?;
+    let original_query = threshold_query(&archive, &case)?;
+    let query = measurement_at(&archive, &case, &original_query, "", 1)?;
+    let before = archive.snapshot("empty recorded mode", Default::default())?;
+    let original = assess(&archive, &before, &query)?;
+    assert_eq!(original.result, Some(Standing::Supported));
+    let notice = restricted_withdrawal(&archive, case.calibration, json!({"mode":"axial"}))?;
+    let after = archive.snapshot("axial withdrawal", [before.id()?].into())?;
+    let result = assess(&archive, &after, &query)?;
+    assert_excluded(&original, &result, notice);
+    Ok(())
+}
+
+#[test]
+fn scoped_withdrawal_rechecks_result_and_feature_uses_independently() -> Result<()> {
+    let (archive, case) = support::seeded()?;
     let original = threshold_query(&archive, &case)?;
     let radial = measurement_at(&archive, &case, &original, "radial", 1)?;
     fixture::sign(&archive, radial.arguments[0], SCOPE, "data-origin", 7)?;
@@ -972,105 +973,73 @@ fn scoped_withdrawal_rechecks_label_and_feature_uses_independently() -> Result<(
         .read(&before, original.arguments[0], "read")?
         .one("plan")?;
 
-    let make_label = |query: &Query| -> Result<Id> {
+    let make_receipt = |query: &Query| -> Result<Id> {
         let result = assess(&archive, &before, query)?;
         assert_eq!(result.result, Some(Standing::Supported));
         let id = deposit_receipt(&archive, &before, query, &result)?;
-        let assessed = archive.snapshot("assessed", [before.id()?].into())?;
-        archive.label(&assessed, id, "synthetic", LabelSelector::Claim)
+        Ok(id)
     };
-    let axial_label = make_label(&original)?;
-    let radial_label = make_label(&radial)?;
-    let labeled = archive.snapshot("labeled", [before.id()?].into())?;
+    let axial_receipt = make_receipt(&original)?;
+    let radial_receipt = make_receipt(&radial)?;
+    let resulted = archive.snapshot("resulted", [before.id()?].into())?;
 
-    let mut request = TrainingRequest {
-        feature_cutoff: before.id()?,
-        label_head: labeled.id()?,
-        policy: radial.policy,
-        standing: Default::default(),
-        forecast_plan: None,
-        project: None,
-        examples: vec![Example {
-            features: vec![plan],
-            label: radial_label,
-            partition: "train".into(),
-        }],
-        independent_roles: Default::default(),
-        binary: true,
-    };
-    assert_eq!(
-        archive
-            .training_manifest(&request)?
-            .included()
-            .collect::<Vec<_>>(),
-        [radial_label]
+    let mut request = review_request(
+        before.id()?,
+        resulted.id()?,
+        radial.policy,
+        vec![review_case(plan, radial_receipt, "train")],
     );
-    signed_withdrawal(
+    assert_verified(&archive, &request, &[radial_receipt])?;
+    restricted_withdrawal(
         &archive,
         case.calibration,
         json!({"mode":"axial","interval":[1,1]}),
     )?;
-    request.label_head = archive
-        .snapshot("axial withdrawal", [labeled.id()?].into())?
+    request.horizon = archive
+        .snapshot("axial withdrawal", [resulted.id()?].into())?
         .id()?;
-    assert_eq!(
-        archive
-            .training_manifest(&request)?
-            .included()
-            .collect::<Vec<_>>(),
-        [radial_label]
+    assert_verified(&archive, &request, &[radial_receipt])?;
+
+    request.cases[0].receipt = axial_receipt;
+    assert_rejected(
+        &archive.review_evidence(&request)?.rows[0],
+        RejectionCode::ReassessmentRequired,
     );
 
-    request.examples[0].label = axial_label;
-    assert_eq!(
-        archive.training_manifest(&request)?.rows[0]
-            .rejection
-            .as_ref()
-            .map(|r| r.code),
-        Some(RejectionCode::ReassessmentRequired)
-    );
-
-    request.examples[0].label = radial_label;
-    request.examples[0].features.push(case.calibration);
-    assert_eq!(
-        archive.training_manifest(&request)?.rows[0]
-            .rejection
-            .as_ref()
-            .map(|r| r.code),
-        Some(RejectionCode::ReassessmentRequired)
+    request.cases[0].receipt = radial_receipt;
+    request.cases[0].features.push(case.calibration);
+    assert_rejected(
+        &archive.review_evidence(&request)?.rows[0],
+        RejectionCode::ReassessmentRequired,
     );
     Ok(())
 }
 
+fn temperature_target(archive: &Archive) -> Result<(support::Reports, serde_json::Value)> {
+    Ok((
+        support::Reports::numeric(archive, "K", "quantity")?,
+        json!({"temperature":296}),
+    ))
+}
+
 #[test]
-fn training_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
+    let (archive, case) = support::seeded()?;
     let query = threshold_query(&archive, &case)?;
     let raw = raw_claim(&archive)?;
-    let profile = put(
-        &archive,
-        Kind::Profile,
-        SUBJECT,
-        "training-target",
-        json!({"target_type":"quantity","unit":"K"}),
-        vec![],
-    )?;
-    let value = json!({"kind":"quantity","ticks":296,"scale":0,"unit":"K"});
-    let typed = put(
+    let (profile, value) = temperature_target(&archive)?;
+    let typed = fixture::bar(
         &archive,
         Kind::Claim,
-        SUBJECT,
-        SCOPE,
-        json!({"predicate":"training-target","target":value}),
-        vec![link("target-profile", profile)],
+        json!({"predicate":"temperature","values":value}),
+        vec![profile.claim()],
     )?;
     let mut features = Vec::new();
     let mut withdrawals = Vec::new();
     let mut expected = Vec::new();
     for (method, role, claim, mode) in [
-        ("recorded-difference", "reading", raw, "axial"),
-        ("typed-outcome", "outcome", typed, "thermal"),
+        ("defined-rule", "reading", raw, "axial"),
+        ("defined-rule", "outcome", typed, "thermal"),
     ] {
         for (input_mode, input_event, declared_event, affected) in [
             (mode, Some(1), Some(2), true),
@@ -1085,28 +1054,24 @@ fn training_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> 
                     vec![],
                 )
             } else {
-                (
-                    json!({"target":value}),
-                    vec![link("target-profile", profile)],
-                )
+                (json!({"values":value}), vec![profile.kind()])
             };
             fields["mode"] = json!(input_mode);
             if let Some(event) = input_event {
                 fields["event"] = json!(event);
             }
-            let input = put(&archive, Kind::Occurrence, SUBJECT, SCOPE, fields, links)?;
+            let input = fixture::bar(&archive, Kind::Occurrence, fields, links)?;
             let mut fields = json!({"method":method});
             if let Some(event) = declared_event {
                 fields["event"] = json!(event);
             }
-            features.push(put(
-                &archive,
-                Kind::Argument,
-                SUBJECT,
-                SCOPE,
-                fields,
-                vec![link("claim", claim), link(role, input)],
-            )?);
+            let mut links = vec![link("claim", claim), link(role, input)];
+            if claim == raw {
+                links.push(link("science-rule", fixture::difference(&archive)?));
+            } else {
+                links.push(profile.method());
+            }
+            features.push(fixture::bar(&archive, Kind::Argument, fields, links)?);
             withdrawals.push((input, mode));
             expected.push(affected.then_some(RejectionCode::ReassessmentRequired));
         }
@@ -1115,35 +1080,35 @@ fn training_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> 
     let result = assess(&archive, &before, &query)?;
     assert_eq!(result.result, Some(Standing::Supported));
     let receipt = deposit_receipt(&archive, &before, &query, &result)?;
-    let assessed = archive.snapshot("independent label receipt", [before.id()?].into())?;
-    let label = archive.label(&assessed, receipt, "synthetic", LabelSelector::Claim)?;
+    let assessed = archive.snapshot("independent result receipt", [before.id()?].into())?;
     for (input, mode) in withdrawals {
-        signed_withdrawal(&archive, input, json!({"mode":mode,"interval":[1,1]}))?;
+        restricted_withdrawal(&archive, input, json!({"mode":mode,"interval":[1,1]}))?;
     }
     let after = archive.snapshot("scoped feature withdrawals", [assessed.id()?].into())?;
-    let mut request = TrainingRequest {
-        feature_cutoff: before.id()?,
-        label_head: after.id()?,
-        policy: query.policy,
-        standing: LabelStanding::Historical,
-        forecast_plan: None,
-        project: None,
-        examples: features
-            .into_iter()
-            .map(|feature| Example {
-                features: vec![feature],
-                label,
-                partition: "train".into(),
-            })
-            .collect(),
-        independent_roles: Default::default(),
-        binary: true,
+    let mut request = ReviewRequest {
+        standing: ReviewStanding::Historical,
+        ..review_request(
+            before.id()?,
+            after.id()?,
+            query.policy,
+            features
+                .into_iter()
+                .map(|feature| review_case(feature, receipt, "train"))
+                .collect(),
+        )
     };
-    let historical = archive.training_manifest(&request)?;
-    assert_eq!(historical.included().count(), expected.len());
+    let historical = archive.review_evidence(&request)?;
+    assert_eq!(
+        historical
+            .rows
+            .iter()
+            .filter(|row| row.rejection.is_none())
+            .count(),
+        expected.len()
+    );
 
-    request.standing = LabelStanding::Current;
-    let current = archive.training_manifest(&request)?;
+    request.standing = ReviewStanding::Current;
+    let current = archive.review_evidence(&request)?;
     let decisions: Vec<_> = current
         .rows
         .iter()
@@ -1151,16 +1116,15 @@ fn training_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> 
         .collect();
     assert_eq!(
         decisions, expected,
-        "cutoff {}, label head {}, policy {}",
-        request.feature_cutoff, request.label_head, request.policy
+        "cutoff {}, result head {}, policy {}",
+        request.feature_cutoff, request.horizon, request.policy
     );
     Ok(())
 }
 
 #[test]
 fn feature_groups_keep_their_own_withdrawal_scope() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let query = threshold_query(&archive, &case)?;
     let group = |scope, inputs: &[Id]| {
         put(
@@ -1200,18 +1164,17 @@ fn feature_groups_keep_their_own_withdrawal_scope() -> Result<()> {
     }
     features.extend(controls);
     let before = archive.snapshot("grouped feature cutoff", Default::default())?;
-    let label = independent_feature_label(&archive, &before, &query)?;
+    let result = independent_feature_result(&archive, &before, &query)?;
     for target in notices {
-        signed_withdrawal(&archive, target, json!({"mode":"axial","interval":[1,1]}))?;
+        restricted_withdrawal(&archive, target, json!({"mode":"axial","interval":[1,1]}))?;
     }
     let after = archive.snapshot("grouped feature withdrawals", [before.id()?].into())?;
-    check_feature_withdrawal_rows(&archive, &before, &after, query.policy, label, &features)
+    check_feature_withdrawal_rows(&archive, &before, &after, query.policy, result, &features)
 }
 
 #[test]
 fn imported_feature_groups_check_each_use_of_a_shared_calibration() -> Result<()> {
-    let sender = Archive::memory()?;
-    let case = fixture::seed(&sender)?;
+    let (sender, case) = support::seeded()?;
     let query = threshold_query(&sender, &case)?;
     let earlier = measurement_at(&sender, &case, &query, "axial", 1)?.arguments[0];
     let later = measurement_at(&sender, &case, &query, "axial", 2)?.arguments[0];
@@ -1237,8 +1200,8 @@ fn imported_feature_groups_check_each_use_of_a_shared_calibration() -> Result<()
         calibration,
         sender.read(&before, later, "read")?.one("calibration")?
     );
-    let label = independent_feature_label(&sender, &before, &query)?;
-    signed_withdrawal(
+    let result = independent_feature_result(&sender, &before, &query)?;
+    restricted_withdrawal(
         &sender,
         calibration,
         json!({"mode":"axial","interval":[1,1]}),
@@ -1250,15 +1213,13 @@ fn imported_feature_groups_check_each_use_of_a_shared_calibration() -> Result<()
         let packet = sender.export(snapshot, "read")?;
         assert_eq!(recipient.import_trusted_bundle(&packet)?, snapshot.id()?);
     }
-    check_feature_withdrawal_rows(&recipient, &before, &after, query.policy, label, &features)
+    check_feature_withdrawal_rows(&recipient, &before, &after, query.policy, result, &features)
 }
 
-fn independent_feature_label(archive: &Archive, before: &Snapshot, query: &Query) -> Result<Id> {
+fn independent_feature_result(archive: &Archive, before: &Snapshot, query: &Query) -> Result<Id> {
     let result = assess(archive, before, query)?;
     assert_eq!(result.result, Some(Standing::Supported));
-    let receipt = deposit_receipt(archive, before, query, &result)?;
-    let labeled = archive.snapshot("independent label receipt", [before.id()?].into())?;
-    archive.label(&labeled, receipt, "synthetic", LabelSelector::Claim)
+    deposit_receipt(archive, before, query, &result)
 }
 
 fn check_feature_withdrawal_rows(
@@ -1266,32 +1227,31 @@ fn check_feature_withdrawal_rows(
     before: &Snapshot,
     after: &Snapshot,
     policy: Id,
-    label: Id,
+    receipt: Id,
     features: &[(&str, Id, bool)],
 ) -> Result<()> {
-    let mut request = TrainingRequest {
-        feature_cutoff: before.id()?,
-        label_head: after.id()?,
-        policy,
-        standing: LabelStanding::Historical,
-        forecast_plan: None,
-        project: None,
-        examples: features
-            .iter()
-            .map(|&(_, feature, _)| Example {
-                features: vec![feature],
-                label,
-                partition: "train".into(),
-            })
-            .collect(),
-        independent_roles: Default::default(),
-        binary: true,
+    let mut request = ReviewRequest {
+        standing: ReviewStanding::Historical,
+        ..review_request(
+            before.id()?,
+            after.id()?,
+            policy,
+            features
+                .iter()
+                .map(|&(_, feature, _)| review_case(feature, receipt, "train"))
+                .collect(),
+        )
     };
-    let historical = archive.training_manifest(&request)?.included().count();
+    let historical = archive
+        .review_evidence(&request)?
+        .rows
+        .iter()
+        .filter(|row| row.rejection.is_none())
+        .count();
     assert_eq!(historical, features.len());
 
-    request.standing = LabelStanding::Current;
-    let current = archive.training_manifest(&request)?;
+    request.standing = ReviewStanding::Current;
+    let current = archive.review_evidence(&request)?;
     let decisions: Vec<_> = features
         .iter()
         .zip(&current.rows)
@@ -1307,51 +1267,26 @@ fn check_feature_withdrawal_rows(
         })
         .collect();
     eprintln!(
-        "cutoff {}, label head {}, policy {}, historical {historical}, current {decisions:?}",
-        request.feature_cutoff, request.label_head, request.policy
+        "cutoff {}, result head {}, policy {}, historical {historical}, current {decisions:?}",
+        request.feature_cutoff, request.horizon, request.policy
     );
     assert_eq!(decisions, expected);
     Ok(())
 }
 
-fn signed_withdrawal(archive: &Archive, target: Id, mut fields: serde_json::Value) -> Result<Id> {
-    fields["action"] = json!("withdraw");
-    fields["reason"] = json!("limited calibration use");
-    let id = put(
-        archive,
-        Kind::Notice,
-        SUBJECT,
-        SCOPE,
-        fields,
-        vec![link("target", target)],
-    )?;
-    fixture::sign(archive, id, SCOPE, "notice", 9)?;
-    Ok(id)
+fn restricted_withdrawal(archive: &Archive, target: Id, fields: serde_json::Value) -> Result<Id> {
+    withdrawal(archive, target, "limited calibration use", fields)
 }
 
 #[test]
 fn forwarding_honours_the_recipients_notice_authority_scope_and_target() -> Result<()> {
-    let db = Archive::memory()?;
-    let case = fixture::seed(&db)?;
+    let (db, case) = support::seeded()?;
     let direct = threshold_query(&db, &case)?;
     let measured = db.snapshot("measurement", Default::default())?;
     let plan = db
         .read(&measured, direct.arguments[0], "read")?
         .one("plan")?;
-    let (receipt, _) = db.assess_and_deposit(measured.id()?, &direct)?;
-    fixture::sign(&db, receipt, SCOPE, "assessor", 4)?;
-    let wrapper = put(
-        &db,
-        Kind::Argument,
-        SUBJECT,
-        SCOPE,
-        json!({"method":"delegated"}),
-        vec![link("claim", direct.target), link("receipt", receipt)],
-    )?;
-    let delegated = Query {
-        arguments: wrapper.into(),
-        ..direct.clone()
-    };
+    let (delegated, _, _) = delegate(&db, measured.id()?, &direct)?;
     let before = db.snapshot("signed assessment", [measured.id()?].into())?;
     let (prior, _) = db.assess_and_deposit(before.id()?, &delegated)?;
     for (scope, role, signer, applies) in [
@@ -1390,8 +1325,7 @@ fn forwarding_honours_the_recipients_notice_authority_scope_and_target() -> Resu
 
 #[test]
 fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority() -> Result<()> {
-    let db = Archive::memory()?;
-    let case = fixture::seed(&db)?;
+    let (db, case) = support::seeded()?;
     let base = threshold_query(&db, &case)?;
     let source = db.head(case.s0)?;
     let mut claim = db.read(&source, base.target, "read")?;
@@ -1399,12 +1333,7 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
     claim.fields.insert("event".into(), json!(1));
     let target = db.document(&claim, Id::blob(PUBLIC))?;
     let mut physical = db.read(&source, base.arguments[0], "read")?;
-    physical
-        .inputs
-        .iter_mut()
-        .find(|edge| edge.role == "claim")
-        .unwrap()
-        .target = target;
+    replace_input(&mut physical, "claim", target);
     let plan = physical.one("plan")?;
     let direct = Query {
         target,
@@ -1412,49 +1341,26 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
         ..base
     };
 
-    let report = put(
+    let report = fixture::bar(
         &db,
         Kind::Occurrence,
-        SUBJECT,
-        SCOPE,
         json!({"unit":"um","bias":80}),
         vec![],
     )?;
-    let correction = put(
+    let correction = fixture::bar(
         &db,
         Kind::Notice,
-        SUBJECT,
-        SCOPE,
         json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1]}),
         vec![
             link("calibration", case.calibration),
             link("evidence", report),
         ],
     )?;
-    let forward = |head| -> Result<(Query, Standing)> {
-        let (id, assessed) = db.assess_and_deposit(head, &direct)?;
-        fixture::sign(&db, id, SCOPE, "assessor", 4)?;
-        let argument = put(
-            &db,
-            Kind::Argument,
-            SUBJECT,
-            SCOPE,
-            json!({"method":"delegated"}),
-            vec![link("claim", target), link("receipt", id)],
-        )?;
-        Ok((
-            Query {
-                arguments: argument.into(),
-                ..direct.clone()
-            },
-            assessed.result.unwrap(),
-        ))
-    };
     let unsigned = db.snapshot_id("unconfirmed calibration", [case.s0].into())?;
-    let (old, initial) = forward(unsigned)?;
+    let (old, _, initial) = delegate(&db, unsigned, &direct)?;
     assert_eq!(initial, Standing::Supported);
     for restrictions in [json!({"mode":"radial"}), json!({"interval":[2,3]})] {
-        let notice = signed_withdrawal(&db, plan, restrictions)?;
+        let notice = restricted_withdrawal(&db, plan, restrictions)?;
         let head = db.snapshot("restricted withdrawal", [unsigned].into())?;
         for mut q in [direct.clone(), old.clone()] {
             q.required_notices = vec![notice];
@@ -1473,64 +1379,41 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
             .iter()
             .any(|c| c.status == Status::Unknown && c.inputs.contains(&correction))
     );
-    let (updated, revised) = forward(corrected.id()?)?;
+    let (updated, _, revised) = delegate(&db, corrected.id()?, &direct)?;
     assert_eq!(revised, Standing::Refuted);
     fixture::sign(&db, correction, SCOPE, "calibration", 2)?;
     let confirmed = db.snapshot("second laboratory confirmation", [corrected.id()?].into())?;
-    assert_eq!(
-        assess(&db, &confirmed, &updated)?.result,
-        Some(Standing::Refuted)
-    );
+    assert_standing(&db, &confirmed, &updated, Standing::Refuted)?;
     Ok(())
 }
 
 #[test]
 fn delegated_calibration_observes_recipient_report_withdrawal_policy() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let recipient = case.queries[2].clone();
-    let mut origin = recipient.clone();
-    let mut policy = archive.read(&archive.head(case.s0)?, origin.policy, "read")?;
-    let withdrawal_public_key = fixture::fixture_key(9).verifying_key().to_bytes();
-    policy.fields.get_mut("keys").unwrap()["notice"] = json!([hex::encode(withdrawal_public_key)]);
-    origin.policy = archive.document(&policy, Id::blob(PUBLIC))?;
+    let origin = threshold_query(&archive, &case)?;
     let first = fixture::notice(&archive, case.calibration, 80, 1)?;
     fixture::notice(&archive, case.calibration, 10, 2)?;
     let rival = archive.snapshot("rival corrections", [case.s0].into())?;
     let report = archive.read(&rival, first, "read")?.one("evidence")?;
-    let withdrawal = put(
+    withdrawal(
         &archive,
-        Kind::Notice,
-        SUBJECT,
-        SCOPE,
-        json!({"action":"withdraw","reason":"first correction report withdrawn"}),
-        vec![link("target", report)],
+        report,
+        "first correction report withdrawn",
+        json!({}),
     )?;
-    fixture::sign(&archive, withdrawal, SCOPE, "notice", 9)?;
     let signed_at = archive.snapshot_id("report withdrawn", [rival.id()?].into())?;
-    let (receipt, original) = archive.assess_and_deposit(signed_at, &origin)?;
-    assert_eq!(original.result, Some(Standing::Supported));
-    fixture::sign(&archive, receipt, SCOPE, "assessor", 4)?;
-    let delegated = put(
-        &archive,
-        Kind::Argument,
-        SUBJECT,
-        SCOPE,
-        json!({"method":"delegated"}),
-        vec![link("claim", origin.target), link("receipt", receipt)],
-    )?;
+    let (delegated, receipt, original) = delegate(&archive, signed_at, &origin)?;
+    assert_eq!(original, Standing::Supported);
     let view = archive.snapshot("receiving signed result", [signed_at].into())?;
     assert!(archive.replay_assessment(&view, receipt)?.matches);
-    assert_eq!(
-        assess(&archive, &view, &origin)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(&archive, &view, &origin, Standing::Supported)?;
     let direct = assess(&archive, &view, &recipient)?;
     let forwarded = assess(
         &archive,
         &view,
         &Query {
-            arguments: delegated.into(),
+            arguments: delegated.arguments,
             ..recipient
         },
     )?;
@@ -1545,30 +1428,40 @@ fn delegated_calibration_observes_recipient_report_withdrawal_policy() -> Result
 
 #[test]
 fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let mut query = case.queries[2].clone();
     let public = Id::blob(PUBLIC);
     let source = archive.blob(b"row 1, looked up in wrong units", public)?.id;
     let evidence = archive
         .blob(b"erratum lists correction to row 1", public)?
         .id;
-    let coverage = json!({"profile":"table-rows","selector":{"ranges":[[1,2]]}});
+    let mut cells = support::Cells::new(&archive)?;
+    // One full selector call fits, two do not. Additional witnesses to
+    // the same report must not change its exposure to the erratum.
+    let mut rule = archive.read(
+        &archive.snapshot("definitions", Default::default())?,
+        cells.method,
+        "read",
+    )?;
+    let steps = rule.fields.get_mut("definition").unwrap()["steps"]
+        .as_array_mut()
+        .unwrap();
+    for _ in 0..180 {
+        steps.push(json!({"op":"not","input":steps.len()-1}));
+    }
+    cells.method = archive.document(&rule, public)?;
+    query.budget = 300;
+    let coverage = cells.row(1);
     let mut input = link("source-input", source);
     input.qualifier = coverage.to_string();
-    let report = put(
-        &archive,
+    let lab = scoped(&archive, "calibration lab", SCOPE);
+    let report = lab(
         Kind::Occurrence,
-        "calibration lab",
-        SCOPE,
         json!({"unit":"um","bias":80}),
-        vec![input],
+        vec![input, cells.pin()],
     )?;
-    let correction = put(
-        &archive,
+    let correction = lab(
         Kind::Notice,
-        "calibration lab",
-        SCOPE,
         json!({"unit":"um","bias":80,"mode":"axial","interval":[1,1],"reason":"derived from comparison report"}),
         vec![
             link("calibration", case.calibration),
@@ -1577,23 +1470,24 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
     )?;
     fixture::sign(&archive, correction, SCOPE, "calibration", 1)?;
     let mut policy = archive.read(&archive.head(case.s0)?, query.policy, "read")?;
-    let source_public_key = fixture::fixture_key(9).verifying_key().to_bytes();
     policy.fields.insert(
         "input_correction_keys".into(),
-        json!({SCOPE : {(source.to_string()) : [hex::encode(source_public_key)]}}),
+        json!({SCOPE : {(source.to_string()) : [fixture::public_key(9)]}}),
     );
+    policy.inputs.extend(cells.grants());
     query.policy = archive.document(&policy, public)?;
-    let disjoint = put(
-        &archive,
+    let disjoint = lab(
         Kind::Notice,
-        "calibration lab",
-        SCOPE,
         json!({
             "action":"correct-input",
             "reason":"a different comparison row is erroneous",
-            "coverage":{"profile":"table-rows","selector":{"ranges":[[2,3]]}}
+            "coverage":cells.row(2)
         }),
-        vec![link("source-version", source), link("evidence", evidence)],
+        vec![
+            link("source-version", source),
+            link("evidence", evidence),
+            cells.pin(),
+        ],
     )?;
     fixture::sign(&archive, disjoint, SCOPE, "input-correction", 9)?;
     let before = archive.snapshot("report with disjoint erratum", [case.s0].into())?;
@@ -1602,13 +1496,24 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
     assert_eq!(original.result, Some(Standing::Refuted));
     assert!(original.horizon_complete && original.obligations().is_empty());
     assert_eq!(original.applicable_notices, [correction].into());
-    let erratum = put(
-        &archive,
+    fixture::sign(&archive, correction, SCOPE, "calibration", 2)?;
+    let next = archive.snapshot("another witness", [before.id()?].into())?;
+    let mut peer = Archive::memory()?;
+    peer.import_trusted_bundle(&archive.export(&next, "read")?)?;
+    for db in [&archive, &peer] {
+        let r = assess(db, &next, &query)?;
+        assert_eq!(r.result, original.result, "{:?}", r.open_tasks);
+        assert!(r.horizon_complete && r.obligations().is_empty());
+        assert_eq!(r.applicable_notices, original.applicable_notices);
+    }
+    let erratum = lab(
         Kind::Notice,
-        "calibration lab",
-        SCOPE,
         json!({"action":"correct-input","reason":"comparison row is erroneous","coverage":coverage}),
-        vec![link("source-version", source), link("evidence", evidence)],
+        vec![
+            link("source-version", source),
+            link("evidence", evidence),
+            cells.pin(),
+        ],
     )?;
     fixture::sign(&archive, erratum, SCOPE, "input-correction", 9)?;
     let after = archive.snapshot("same report after exact erratum", [before.id()?].into())?;
@@ -1633,8 +1538,7 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
 #[test]
 fn delegated_calibration_decisions_survive_exchange_only_under_compatible_authority() -> Result<()>
 {
-    let sender = Archive::memory()?;
-    let case = fixture::seed(&sender)?;
+    let (sender, case) = support::seeded()?;
     let direct = &case.queries[2];
     let mut policy = sender.read_head(case.s0, case.policy, "read")?;
     policy
@@ -1647,34 +1551,21 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
     let excluded = sender.document(&policy, Id::blob(PUBLIC))?;
     let notice = fixture::notice(&sender, case.calibration, 80, 1)?;
     let horizon = sender.snapshot_id("same signed notice under both policies", [case.s0].into())?;
-    let delegate = |archive: &Archive, head, query: &Query| -> Result<(Query, Id, Standing)> {
-        let (receipt, transcript) = archive.assess_and_deposit(head, query)?;
-        fixture::sign(archive, receipt, SCOPE, "assessor", 4)?;
-        let argument = put(
-            archive,
-            Kind::Argument,
-            SUBJECT,
-            SCOPE,
-            json!({"method":"delegated"}),
-            vec![link("claim", query.target), link("receipt", receipt)],
-        )?;
-        Ok((
-            Query {
-                arguments: argument.into(),
-                ..query.clone()
-            },
-            receipt,
-            transcript.result.unwrap(),
-        ))
-    };
     // The recorded change cites the same gauge but uses no calibration adjustment.
     let argument = sender.read_head(horizon, direct.arguments[0], "read")?;
-    let raw = raw_claim(&sender)?;
-    let raw_query = Query {
-        target: raw,
-        arguments: raw_argument(&sender, raw, argument.roles("reading").next().unwrap(), 1)?.into(),
-        ..direct.clone()
-    };
+    let raw = fixture::bar(
+        &sender,
+        Kind::Claim,
+        json!({"predicate":"raw-change-above","unit":"um","threshold":200}),
+        vec![],
+    )?;
+    let arg = raw_argument(&sender, raw, argument.roles("reading").next().unwrap(), 1)?;
+    let mut issuer = sender.read_head(case.s0, case.policy, "read")?;
+    for p in [&mut issuer, &mut policy] {
+        p.inputs.push(link("admit-argument", arg));
+    }
+    let recipient_policy = sender.document(&policy, Id::blob(PUBLIC))?;
+    let raw_query = fixture::query(raw, sender.document(&issuer, Id::blob(PUBLIC))?, &[arg])?;
     let raw_head = sender.snapshot_id("recorded gauge change", [horizon].into())?;
     let (forwarded_raw, _, raw_result) = delegate(&sender, raw_head, &raw_query)?;
     assert_eq!(raw_result, Standing::Supported);
@@ -1701,7 +1592,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
         &recipient,
         &signed,
         &Query {
-            policy: excluded,
+            policy: recipient_policy,
             ..forwarded_raw
         },
     )?;
@@ -1723,10 +1614,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
             policy: local,
             ..query.clone()
         };
-        assert_eq!(
-            assess(&recipient, &signed, &at_recipient(direct))?.result,
-            Some(expected_direct)
-        );
+        assert_standing(&recipient, &signed, &at_recipient(direct), expected_direct)?;
         let changed = assess(&recipient, &signed, &at_recipient(&delegation))?;
         assert_eq!(changed.result, Some(Standing::Unresolved));
         assert_eq!(
@@ -1745,11 +1633,13 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
         let (second, _, forwarded) = delegate(&recipient, signed.id()?, &delegation)?;
         assert_eq!(forwarded, expected);
         let next = recipient.snapshot("forwarded again", [signed.id()?].into())?;
-        assert_eq!(assess(&recipient, &next, &second)?.result, Some(expected));
-        assert_eq!(
-            assess(&recipient, &next, &at_recipient(&second))?.result,
-            Some(Standing::Unresolved)
-        );
+        assert_standing(&recipient, &next, &second, expected)?;
+        assert_standing(
+            &recipient,
+            &next,
+            &at_recipient(&second),
+            Standing::Unresolved,
+        )?;
     }
     Ok(())
 }
@@ -1757,73 +1647,56 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
 #[test]
 fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
     let archive = Archive::memory()?;
-    let key = |n| hex::encode(fixture::fixture_key(n).verifying_key().to_bytes());
+    let (profile, value) = temperature_target(&archive)?;
     let policy = put(
         &archive,
         Kind::Policy,
         SUBJECT,
         "research-policy",
-        json!({"keys":{"outcome":[key(1),key(2)],"notice":[key(9)]}}),
-        vec![],
+        json!({"keys":{"outcome":[fixture::public_key(1),fixture::public_key(2)],"notice":[fixture::public_key(9)]}}),
+        profile.grants(),
     )?;
-    let profile = put(
-        &archive,
-        Kind::Profile,
-        SUBJECT,
-        "training-target",
-        json!({"target_type":"quantity","unit":"K"}),
-        vec![],
-    )?;
-    let value = json!({"kind":"quantity","ticks":296,"scale":0,"unit":"K"});
-    let question = put(
+    let question = fixture::bar(
         &archive,
         Kind::Question,
-        SUBJECT,
-        SCOPE,
         json!({"title":"What was the measured temperature?"}),
         vec![],
     )?;
-    let claim = put(
+    let claim = fixture::bar(
         &archive,
         Kind::Claim,
-        SUBJECT,
-        SCOPE,
-        json!({"predicate":"training-target","target":value}),
-        vec![link("target-profile", profile), link("question", question)],
+        json!({"predicate":"temperature","values":value}),
+        vec![profile.claim(), link("question", question)],
     )?;
-    let reading = put(
+    let reading = fixture::bar(
         &archive,
         Kind::Occurrence,
-        SUBJECT,
-        SCOPE,
-        json!({"target":value,"mode":"thermal","event":4}),
-        vec![link("target-profile", profile)],
+        json!({"values":value,"mode":"thermal","event":4}),
+        vec![profile.kind()],
     )?;
-    let arg = put(
+    let arg = fixture::bar(
         &archive,
         Kind::Argument,
-        SUBJECT,
-        SCOPE,
-        json!({"method":"typed-outcome"}),
-        vec![link("claim", claim), link("outcome", reading)],
+        json!({"method":"defined-rule"}),
+        vec![
+            link("claim", claim),
+            link("outcome", reading),
+            profile.method(),
+        ],
     )?;
     let mut witnesses = [
         fixture::sign(&archive, reading, SCOPE, "outcome", 1)?,
         fixture::sign(&archive, reading, SCOPE, "outcome", 2)?,
     ];
     witnesses.sort();
-    let other_event = put(
+    let other_event = fixture::bar(
         &archive,
         Kind::Notice,
-        SUBJECT,
-        SCOPE,
         json!({"action":"withdraw","interval":[5,8],"reason":"Later events only"}),
         vec![link("target", witnesses[0])],
     )?;
     fixture::sign(&archive, other_event, SCOPE, "notice", 9)?;
-    let query: Query = serde_json::from_value(
-        json!({"target":claim,"arguments":[arg],"policy":policy,"budget":1000}),
-    )?;
+    let query: Query = fixture::query(claim, policy, &[arg])?;
     for (i, witness) in witnesses.iter().enumerate() {
         let head = archive.snapshot("with valid witness", Default::default())?;
         let receipt = assess(&archive, &head, &query)?;
@@ -1831,7 +1704,7 @@ fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
         let check = receipt
             .checks
             .iter()
-            .find(|c| c.test == "typed outcome")
+            .find(|c| c.test == "report authority")
             .unwrap();
         assert_eq!(check.inputs.last(), Some(witness));
         assert_eq!(receipt.applicable_notices.len(), 0, "surviving witness {i}");
@@ -1853,8 +1726,7 @@ fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
 
 #[test]
 fn the_two_gauge_warrant_needs_two_named_instruments() -> Result<()> {
-    let archive = Archive::memory()?;
-    let case = fixture::seed(&archive)?;
+    let (archive, case) = support::seeded()?;
     let mut query = threshold_query(&archive, &case)?;
     let base = archive.head(case.s0)?;
     let mut argument = archive.read(&base, query.arguments[0], "read")?;
@@ -1870,9 +1742,6 @@ fn the_two_gauge_warrant_needs_two_named_instruments() -> Result<()> {
     }
     query.arguments = archive.document(&argument, Id::blob(PUBLIC))?.into();
     let head = archive.snapshot("unnamed instruments", Default::default())?;
-    assert_eq!(
-        assess(&archive, &head, &query)?.result,
-        Some(Standing::Unresolved)
-    );
+    assert_standing(&archive, &head, &query, Standing::Unresolved)?;
     Ok(())
 }

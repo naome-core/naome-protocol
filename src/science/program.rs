@@ -1,19 +1,21 @@
-//! Both straight-line programs and recursive evaluators use the same typed
-//! call boundary. Neither can look up an ambient name or invoke host code.
+//! Programs, recursive evaluators and machines share a typed call boundary.
+//! Calls resolve through explicit bindings and cannot invoke host code.
 use super::{
-    Engine, Fraction, Id, MAX_ARITY, MAX_STEPS,
+    Engine, Fraction, Id,
     Problem::*,
     Value,
     definition::{Bindings, Named, Type, label},
-    evaluator::Cases,
+    evaluator::Clause,
+    evidence::{Evidence, Predicate, Ranges, RecordInput, Test},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::BTreeMap, rc::Rc};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Body {
+    predicate: Option<String>,
     parameters: Vec<String>,
     steps: Vec<Op>,
     #[serde(default)]
@@ -21,12 +23,38 @@ pub(super) struct Body {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binary {
+    left: usize,
+    right: usize,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Op {
+    Observe(Box<Test>),
+    Read(Box<RecordInput>),
+    Ranges(Box<Ranges>),
+    Score {
+        input: usize,
+    },
+    Decide {
+        when: usize,
+        support: usize,
+        refute: usize,
+    },
+    Open {
+        condition: usize,
+        yes: String,
+        no: Option<String>,
+    },
     Input {
         name: String,
+        #[serde(skip)]
+        position: usize,
     },
     Constant {
+        #[serde(deserialize_with = "Fraction::buffered")]
         value: Fraction,
     },
     Symbol {
@@ -40,37 +68,19 @@ enum Op {
         sequence: usize,
         index: usize,
     },
-    Add {
-        left: usize,
-        right: usize,
+    Length {
+        sequence: usize,
     },
-    Subtract {
-        left: usize,
-        right: usize,
-    },
-    Multiply {
-        left: usize,
-        right: usize,
-    },
-    Divide {
-        left: usize,
-        right: usize,
-    },
-    Equal {
-        left: usize,
-        right: usize,
-    },
-    Greater {
-        left: usize,
-        right: usize,
-    },
-    And {
-        left: usize,
-        right: usize,
-    },
-    Or {
-        left: usize,
-        right: usize,
+    Add(Binary),
+    Subtract(Binary),
+    Multiply(Binary),
+    Divide(Binary),
+    Equal(Binary),
+    Greater(Binary),
+    And(Binary),
+    Or(Binary),
+    IsInteger {
+        input: usize,
     },
     Not {
         input: usize,
@@ -87,38 +97,130 @@ enum Op {
         sequence: usize,
         initial: usize,
         #[serde(default)]
+        aligned: Vec<usize>,
+        #[serde(default)]
         args: Vec<usize>,
     },
 }
 use Op::*;
 
+pub(crate) const MACHINE_OPERATIONS: [&str; 4] = ["initialize", "halt", "step", "output"];
+
+/// An unresolved choice still has the type of its arms. Keep that type
+/// inside the program so later checks never need a fabricated value.
+#[derive(Clone)]
+enum Register {
+    Known(Value),
+    Pending(Option<Id>),
+}
+use Register::{Known, Pending};
+
+impl Register {
+    fn truth(test: Option<bool>) -> Self {
+        test.map_or(Pending(None), |value| Known(Value::Truth { value }))
+    }
+
+    fn kind(&self) -> Option<Id> {
+        match self {
+            Known(value) => value.kind(),
+            Pending(kind) => *kind,
+        }
+    }
+
+    fn condition(&self) -> Result<Option<bool>> {
+        match self {
+            Known(value) => value.truth().map(Some),
+            Pending(None) => Ok(None),
+            Pending(Some(_)) => bail!(Incompatible),
+        }
+    }
+}
+
 pub(super) struct Program {
     pub signature: Signature,
+    pub predicate: Option<Box<Predicate>>,
     code: Code,
 }
 
 enum Code {
+    Wasm(super::portable::Module),
     Steps {
         steps: Vec<(Op, Option<Id>)>,
         requires: Vec<usize>,
     },
-    Cases(Cases),
+    Cases {
+        id: Id,
+        clauses: Vec<Clause>,
+    },
+    Machine {
+        id: Id,
+        operations: [Id; 4],
+    },
 }
 
+#[derive(Default)]
 pub(super) struct Signature {
     pub parameters: Vec<(String, Id)>,
     pub output: Option<Id>,
 }
 
-impl Signature {
-    pub fn bind(
-        names: Vec<String>,
+impl Program {
+    // A machine binds four ordinary programs, with the initial result fixing the state type.
+    pub fn machine(
+        id: Id,
+        parameters: Vec<String>,
         links: &mut Bindings<'_>,
-        method: bool,
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<Self> {
-        ensure!((1..=MAX_ARITY).contains(&names.len()), Invalid);
+        let signature = Signature::bind(parameters, links, engine, depth)?;
+        let [init, halt, step, output] = MACHINE_OPERATIONS.map(|role| links.one(role));
+        let [initialize, halt, step, output] = [init?, halt?, step?, output?];
+        let init = engine.definition(initialize, depth)?;
+        let init = &init.function()?.signature;
+        let state = init.output.context(Incompatible)?;
+        init.check_inputs(signature.kinds())?;
+        for (function, result) in [
+            (halt, None),
+            (step, Some(state)),
+            (output, signature.output),
+        ] {
+            let definition = engine.definition(function, depth)?;
+            let signature = &definition.function()?.signature;
+            ensure!(signature.output == result, Incompatible);
+            signature.check_inputs([Some(state)].into_iter())?;
+        }
+        Ok(Self {
+            signature,
+            predicate: None,
+            code: Code::Machine {
+                id,
+                operations: [initialize, halt, step, output],
+            },
+        })
+    }
+}
+
+impl Signature {
+    pub(super) fn kinds(&self) -> impl Iterator<Item = Option<Id>> {
+        self.parameters.iter().map(|(_, kind)| Some(*kind))
+    }
+
+    fn check_inputs(&self, kinds: impl Iterator<Item = Option<Id>>) -> Result<()> {
+        ensure!(kinds.eq(self.kinds()), Incompatible);
+        Ok(())
+    }
+
+    pub fn bind(
+        names: Vec<String>,
+        links: &mut Bindings<'_>,
+        engine: &mut Engine<'_>,
+        depth: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=engine.grants.limits.arity).contains(&names.len()),
+            Invalid
+        );
         let mut parameters = Vec::new();
         for name in names {
             ensure!(label(&name), Invalid);
@@ -126,7 +228,7 @@ impl Signature {
             engine.definition(kind, depth)?.data_type()?;
             parameters.push((name, kind));
         }
-        let output = if method {
+        let output = if links.contains("result-type") {
             let kind = links.one("result-type")?;
             engine.definition(kind, depth)?.data_type()?;
             Some(kind)
@@ -136,76 +238,42 @@ impl Signature {
         Ok(Self { parameters, output })
     }
 
-    pub fn argument_types(&self, expected: Option<Id>) -> Result<Vec<Id>> {
+    pub fn parameters_for(&self, expected: Option<Id>) -> Result<&[(String, Id)]> {
         ensure!(self.output == expected, Incompatible);
-        Ok(self.parameters.iter().map(|(_, kind)| *kind).collect())
+        Ok(&self.parameters)
     }
 
-    pub fn with_cases(self, cases: Cases) -> Program {
+    pub fn with_cases(self, id: Id, clauses: Vec<Clause>) -> Program {
         Program {
             signature: self,
-            code: Code::Cases(cases),
+            predicate: None,
+            code: Code::Cases { id, clauses },
+        }
+    }
+
+    pub fn with_module(self, module: super::portable::Module) -> Program {
+        Program {
+            signature: self,
+            predicate: None,
+            code: Code::Wasm(module),
         }
     }
 }
 
 impl Body {
-    // All non-result steps must feed a later step or a prerequisite.
-    // Check this once, even when a fold invokes the program many times.
-    fn check_flow(&self) -> Result<()> {
-        let mut used = vec![false; self.steps.len()];
-        let mut names = BTreeSet::new();
-        for (i, op) in self.steps.iter().enumerate() {
-            let mut mark = |index: &usize| -> Result<()> {
-                ensure!(*index < i, Invalid);
-                used[*index] = true;
-                Ok(())
-            };
-            match op {
-                Input { name } => {
-                    names.insert(name);
+    pub(super) fn relation_roles(&self) -> impl Iterator<Item = &str> {
+        self.steps
+            .iter()
+            .filter_map(|op| {
+                if let Observe(test) = op
+                    && let Test::Related { from, to } = test.as_ref()
+                {
+                    Some([from.as_str(), to.as_str()])
+                } else {
+                    None
                 }
-                Constant { .. } | Symbol { .. } => {}
-                Field { record, .. } => mark(record)?,
-                At { sequence, .. } => mark(sequence)?,
-                Not { input } => mark(input)?,
-                Add { left, right }
-                | Subtract { left, right }
-                | Multiply { left, right }
-                | Divide { left, right }
-                | Equal { left, right }
-                | Greater { left, right }
-                | And { left, right }
-                | Or { left, right } => {
-                    mark(left)?;
-                    mark(right)?;
-                }
-                Choose { condition, yes, no } => {
-                    mark(condition)?;
-                    mark(yes)?;
-                    mark(no)?;
-                }
-                Call { args } => args.iter().try_for_each(mark)?,
-                Fold {
-                    sequence,
-                    initial,
-                    args,
-                } => {
-                    mark(sequence)?;
-                    mark(initial)?;
-                    args.iter().try_for_each(mark)?;
-                }
-            }
-        }
-        for &i in &self.requires {
-            *used.get_mut(i).context(Invalid)? = true;
-        }
-        used.pop();
-        ensure!(
-            used.into_iter().all(|u| u) && self.parameters.iter().collect::<BTreeSet<_>>() == names,
-            Invalid
-        );
-        Ok(())
+            })
+            .flatten()
     }
 
     pub fn bind(
@@ -215,99 +283,267 @@ impl Body {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<Program> {
+        let Self {
+            predicate,
+            parameters,
+            steps,
+            requires,
+        } = self;
         ensure!(
-            (1..=MAX_STEPS).contains(&self.steps.len()) && self.requires.len() <= MAX_STEPS,
+            (1..=engine.grants.limits.program_steps).contains(&steps.len())
+                && requires.len() <= engine.grants.limits.program_steps,
             Invalid
         );
-        self.check_flow()?;
-        let signature = Signature::bind(self.parameters, links, method, engine, depth)?;
-        let mut steps = Vec::new();
-        for (i, step) in self.steps.into_iter().enumerate() {
-            let role = match &step {
-                Constant { .. } => Some("unit"),
-                Symbol { .. } => Some("vocabulary"),
-                Multiply { .. } | Divide { .. } => Some("result-kind"),
-                Call { args } | Fold { args, .. } => {
-                    ensure!(args.len() <= MAX_ARITY, Invalid);
-                    Some("function")
+        ensure!(
+            parameters.len() <= engine.grants.limits.arity
+                && method == links.contains("result-type"),
+            Invalid
+        );
+        if let Some(name) = &predicate {
+            ensure!(!method && label(name) && parameters.is_empty(), Invalid);
+            Test::validate(
+                steps.iter().filter_map(|op| match op {
+                    Observe(test) => Some(test.as_ref()),
+                    _ => None,
+                }),
+                engine.grants.limits.arity,
+            )?;
+        }
+        // A step can use only earlier results. Resolve all references, including
+        // those in unselected arms, before executing the first instruction.
+        let mut used = Vec::with_capacity(steps.len());
+        let mut positions = parameters
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), (i, false)))
+            .collect::<BTreeMap<_, _>>();
+        ensure!(positions.len() == parameters.len(), Invalid);
+        let mut imports = Vec::new();
+        let mut bound = Vec::with_capacity(steps.len());
+        let mut score = None;
+        let mut predicate = predicate.map(Predicate::new);
+        for mut op in steps {
+            let mut mark = |i: &usize| -> Result<()> {
+                ensure!(Some(*i) != score, Invalid);
+                *used.get_mut(*i).context(Invalid)? = true;
+                Ok(())
+            };
+            match &mut op {
+                Input { name, position } => {
+                    let (i, used) = positions.get_mut(name.as_str()).context(Invalid)?;
+                    *used = true;
+                    *position = *i;
                 }
-                _ => None,
-            };
-            let reference = if let Some(role) = role {
-                let id = links.named(role, &i.to_string())?;
-                engine.definition(id, depth)?;
-                Some(id)
-            } else {
-                None
-            };
-            steps.push((step, reference));
+                Observe(test) => {
+                    ensure!(predicate.is_some(), Invalid);
+                    if matches!(test.as_ref(), Test::Related { .. }) {
+                        imports.push((bound.len(), "relation"));
+                    }
+                }
+                Read(input) => {
+                    input.bind(
+                        links,
+                        predicate.as_deref_mut().context(Invalid)?,
+                        engine,
+                        depth,
+                    )?;
+                    imports.push((bound.len(), "result-kind"));
+                }
+                Ranges(input) => {
+                    input.bind(
+                        links,
+                        predicate.as_deref_mut().context(Invalid)?,
+                        engine,
+                        depth,
+                    )?;
+                    input.args.iter().try_for_each(&mut mark)?;
+                    imports.push((bound.len(), "result-kind"));
+                }
+                Score { input } => {
+                    ensure!(predicate.is_some() && score.is_none(), Invalid);
+                    mark(input)?;
+                    score = Some(bound.len());
+                }
+                Decide {
+                    when,
+                    support,
+                    refute,
+                } => {
+                    mark(when)?;
+                    mark(support)?;
+                    mark(refute)?;
+                }
+                Open { condition, yes, no } => {
+                    ensure!(
+                        predicate.is_some() && label(yes) && no.as_deref().is_none_or(label),
+                        Invalid
+                    );
+                    mark(condition)?;
+                }
+                Constant { .. } => imports.push((bound.len(), "unit")),
+                Symbol { .. } => imports.push((bound.len(), "vocabulary")),
+                Field { record, .. } => mark(record)?,
+                At { sequence, .. } => mark(sequence)?,
+                Length { sequence } => {
+                    mark(sequence)?;
+                    imports.push((bound.len(), "result-kind"));
+                }
+                IsInteger { input } | Not { input } => mark(input)?,
+                Add(pair) | Subtract(pair) | Multiply(pair) | Divide(pair) | Equal(pair)
+                | Greater(pair) | And(pair) | Or(pair) => {
+                    mark(&pair.left)?;
+                    mark(&pair.right)?;
+                    if matches!(op, Multiply(_) | Divide(_)) {
+                        imports.push((bound.len(), "result-kind"));
+                    }
+                }
+                Choose { condition, yes, no } => {
+                    mark(condition)?;
+                    mark(yes)?;
+                    mark(no)?;
+                }
+                Call { args } | Fold { args, .. } => {
+                    ensure!(args.len() <= engine.grants.limits.arity, Invalid);
+                    args.iter().try_for_each(&mut mark)?;
+                    if let Fold {
+                        sequence,
+                        initial,
+                        aligned,
+                        args,
+                    } = &op
+                    {
+                        ensure!(
+                            aligned.is_empty()
+                                || 2 + aligned.len() + args.len() <= engine.grants.limits.arity,
+                            Invalid
+                        );
+                        aligned.iter().try_for_each(&mut mark)?;
+                        mark(sequence)?;
+                        mark(initial)?;
+                    }
+                    imports.push((bound.len(), "function"));
+                }
+            }
+            // The score is a separate output. It supplies no operand or premise.
+            used.push(matches!(op, Score { .. }));
+            bound.push((op, None));
+        }
+        for &i in &requires {
+            ensure!(Some(i) != score, Invalid);
+            *used.get_mut(i).context(Invalid)? = true;
+        }
+        used.pop();
+        ensure!(
+            used.into_iter().all(|used| used) && positions.values().all(|(_, used)| *used),
+            Invalid
+        );
+        let signature = if predicate.is_some() {
+            Signature::default()
+        } else {
+            Signature::bind(parameters, links, engine, depth)?
+        };
+        for (index, role) in imports {
+            let id = links.named(role, &index.to_string())?;
+            engine.definition(id, depth)?;
+            bound[index].1 = Some(id);
         }
         Ok(Program {
             signature,
+            predicate,
             code: Code::Steps {
-                steps,
-                requires: self.requires,
+                steps: bound,
+                requires,
             },
         })
     }
 }
 
 impl Engine<'_> {
-    pub(super) fn apply(
+    pub(super) fn apply_bound(
         &mut self,
-        method: Id,
+        program: &Program,
         mut inputs: Named<'_>,
         depth: usize,
     ) -> Result<Value> {
-        let t = self.definition(method, depth)?;
-        let Type::Program(program) = &*t else {
-            bail!(Incompatible)
-        };
         let mut args = Vec::new();
         for (name, _) in &program.signature.parameters {
             let id = inputs.remove(name.as_str()).context(Invalid)?;
             args.push(self.data(id, depth + 1)?);
         }
         ensure!(inputs.is_empty(), Invalid);
-        self.run(program, &args, depth)
+        self.run(program, &args, depth, None)
     }
 
     pub(super) fn call(&mut self, id: Id, inputs: &[Value], depth: usize) -> Result<Value> {
-        let t = self.definition(id, depth)?;
-        let Type::Program(program) = &*t else {
-            bail!(Incompatible)
-        };
-        self.run(program, inputs, depth)
+        let definition = self.definition(id, depth)?;
+        self.run(definition.function()?, inputs, depth, None)
     }
 
-    fn run(&mut self, p: &Program, args: &[Value], depth: usize) -> Result<Value> {
-        let parameters = &p.signature.parameters;
-        ensure!(
-            args.len() == parameters.len()
-                && args
-                    .iter()
-                    .zip(parameters)
-                    .all(|(v, (_, kind))| v.kind() == Some(*kind)),
-            Incompatible
-        );
+    pub(super) fn run(
+        &mut self,
+        p: &Program,
+        args: &[Value],
+        depth: usize,
+        mut evidence: Option<&mut Evidence<'_>>,
+    ) -> Result<Value> {
+        // Only the entry point has access to assessment evidence.
+        ensure!(p.predicate.is_some() == evidence.is_some(), Incompatible);
+        p.signature.check_inputs(args.iter().map(Value::kind))?;
         let result = match &p.code {
-            Code::Cases(cases) => cases.evaluate(self, args, depth)?,
+            Code::Wasm(module) => module.evaluate(self, args, p.signature.output, depth)?,
+            Code::Cases { id, clauses } => Clause::evaluate(clauses, *id, self, args, depth)?,
+            Code::Machine { id, operations } => {
+                let [initialize, halt, step, output] = *operations;
+                self.grants.machine(*id)?.calls += 1;
+                let mut state = self.call(initialize, args, depth + 1)?;
+                loop {
+                    let input = std::slice::from_ref(&state);
+                    if self.call(halt, input, depth + 1)?.truth()? {
+                        break self.call(output, input, depth + 1)?;
+                    }
+                    // Recursive invocations share the policy's transition allowance.
+                    let usage = self.grants.machine(*id)?;
+                    ensure!(usage.transitions < usage.limit, MachineLimit(*id));
+                    usage.transitions += 1;
+                    state = self.call(step, input, depth + 1)?;
+                }
+            }
             Code::Steps { steps, requires } => {
-                let inputs = parameters
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .zip(args)
-                    .collect::<BTreeMap<_, _>>();
                 let mut registers = Vec::with_capacity(steps.len());
                 for (op, reference) in steps {
                     self.charge(depth)?;
-                    let value = self.execute(op, *reference, &inputs, &registers, depth)?;
+                    let value = self.execute(
+                        op,
+                        *reference,
+                        args,
+                        &registers,
+                        depth,
+                        evidence.as_deref_mut(),
+                    )?;
                     registers.push(value);
                 }
+                // Check every type before returning an unmet prerequisite.
+                let mut pending = false;
+                let mut unmet = false;
                 for &i in requires {
-                    ensure!(registers[i].truth()?, Prerequisite);
+                    match registers[i].condition()? {
+                        Some(true) => {}
+                        Some(false) => unmet = true,
+                        None => pending = true,
+                    }
                 }
-                registers.pop().context(Invalid)?
+                ensure!(!unmet, Prerequisite);
+                if pending
+                    && let Some(evidence) = evidence
+                    && evidence.score.is_some()
+                {
+                    evidence.score(None);
+                }
+                match registers.pop().context(Invalid)? {
+                    Known(value) if !pending => value,
+                    Known(Value::Truth { .. }) | Pending(None) => Value::Unknown,
+                    _ => bail!(Incompatible),
+                }
             }
         };
         ensure!(result.kind() == p.signature.output, Incompatible);
@@ -318,157 +554,325 @@ impl Engine<'_> {
         &mut self,
         op: &Op,
         reference: Option<Id>,
-        inputs: &BTreeMap<&str, &Value>,
-        registers: &[Value],
+        inputs: &[Value],
+        registers: &[Register],
         depth: usize,
-    ) -> Result<Value> {
-        let get = |i: usize| registers.get(i).context(Invalid);
-        Ok(match op {
-            Input { name } => inputs[name.as_str()].clone(),
-            Constant { value } => self.normalize(reference.context(Invalid)?, *value, depth + 1)?,
-            Symbol { term } => {
-                let vocabulary = reference.context(Invalid)?;
-                ensure!(
-                    matches!(&*self.types[&vocabulary],Type::Vocabulary(terms) if terms.contains(term)),
-                    Incompatible
-                );
-                Value::Symbol {
-                    vocabulary,
-                    term: term.clone(),
-                }
+        evidence: Option<&mut Evidence<'_>>,
+    ) -> Result<Register> {
+        // Flow validation has already ruled out forward or absent operands.
+        let pair = |b: &Binary| (&registers[b.left], &registers[b.right]);
+        let value = match op {
+            Read(source) => {
+                evidence
+                    .context(Invalid)?
+                    .read(self, source, reference.context(Invalid)?)?
             }
+            Ranges(spec) => {
+                let args = spec
+                    .args
+                    .iter()
+                    .map(|&i| match &registers[i] {
+                        Known(value) => Ok(value.clone()),
+                        Pending(_) => Err(Prerequisite),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                evidence
+                    .context(Invalid)?
+                    .ranges(self, spec, reference.context(Invalid)?, args)?
+            }
+            Score { input } => {
+                let outcome = registers[*input].condition()?;
+                evidence.context(Invalid)?.score(outcome);
+                return Ok(Pending(None));
+            }
+            Decide {
+                when,
+                support,
+                refute,
+            } => {
+                let sides = (
+                    registers[*when].condition()?,
+                    registers[*support].condition()?,
+                    registers[*refute].condition()?,
+                );
+                return Ok(Register::truth(match sides {
+                    (Some(true), Some(true), Some(false)) => Some(true),
+                    (Some(true), Some(false), Some(true)) => Some(false),
+                    _ => None,
+                }));
+            }
+            Observe(test) => {
+                return Ok(Register::truth(
+                    evidence.context(Invalid)?.inspect(test, reference, self)?,
+                ));
+            }
+            Open { condition, yes, no } => {
+                let code = match registers[*condition].condition()? {
+                    Some(true) => Some(yes),
+                    Some(false) => no.as_ref(),
+                    None => return Ok(Pending(None)),
+                };
+                if let Some(code) = code {
+                    evidence
+                        .context(Invalid)?
+                        .receipt
+                        .open_named(code, &[], code);
+                    return Ok(Pending(None));
+                }
+                Value::Truth { value: true }
+            }
+            Input { position, .. } => inputs[*position].clone(),
+            Constant { value } => self.normalize(reference.context(Invalid)?, *value, depth + 1)?,
+            Symbol { term } => self.symbol(reference.context(Invalid)?, term)?,
             Field { record, name } => {
-                let mut group = self.group(get(*record)?, false)?;
-                self.values[&group.named("field", name)?].clone()
+                let record = &registers[*record];
+                let Known(value) = record else {
+                    let Type::Structure(fields) =
+                        &*self.types[&record.kind().context(Incompatible)?]
+                    else {
+                        bail!(Incompatible)
+                    };
+                    return Ok(Pending(Some(*fields.get(name).context(Invalid)?)));
+                };
+                let super::Members::Fields(fields) = self.group(value)? else {
+                    bail!(Incompatible)
+                };
+                self.values[fields.get(name.as_str()).context(Invalid)?].clone()
             }
             At { sequence, index } => {
-                let mut group = self.group(get(*sequence)?, true)?;
-                self.values[&group.named("item", &index.to_string())?].clone()
+                let sequence = &registers[*sequence];
+                let Known(value) = sequence else {
+                    return Ok(Pending(Some(self.item_kind(sequence)?)));
+                };
+                let items = self.sequence(value)?;
+                items.get(*index).context(Invalid)?.clone()
             }
-            Add { left, right }
-            | Subtract { left, right }
-            | Multiply { left, right }
-            | Divide { left, right } => {
-                self.arithmetic(op, get(*left)?, get(*right)?, reference)?
-            }
-            Equal { left, right } => {
-                let (l, r) = (get(*left)?, get(*right)?);
-                ensure!(!matches!(l, Value::Group { .. }), Incompatible);
-                Value::Truth {
-                    value: self.same(l, r)?,
+            Length { sequence } => {
+                let quantity = reference.context(Invalid)?;
+                self.dimensionless(quantity)?;
+                let seq = &registers[*sequence];
+                self.item_kind(seq)?;
+                let Known(value) = seq else {
+                    return Ok(Pending(Some(quantity)));
+                };
+                Value::Number {
+                    quantity,
+                    value: Fraction::new(self.sequence(value)?.len() as i64, 1)?,
+                    unit: None,
                 }
             }
-            Greater { left, right } => {
-                let (a, x) = get(*left)?.number()?;
-                let (b, y) = get(*right)?.number()?;
-                ensure!(a == b, Incompatible);
-                Value::Truth { value: x > y }
+            Add(b) | Subtract(b) | Multiply(b) | Divide(b) => {
+                let (l, r) = pair(b);
+                return self.arithmetic(op, l, r, reference);
             }
-            And { left, right } | Or { left, right } => {
-                let (x, y) = (get(*left)?.truth()?, get(*right)?.truth()?);
+            Equal(b) | Greater(b) => {
+                let (l, r) = pair(b);
+                ensure!(l.kind() == r.kind(), Incompatible);
+                let greater = matches!(op, Greater(_));
+                if greater {
+                    self.types[&l.kind().context(Incompatible)?].scalar()?;
+                } else if let Some(kind) = l.kind() {
+                    ensure!(
+                        !matches!(&*self.types[&kind], Type::Structure(_) | Type::Sequence(_)),
+                        Incompatible
+                    );
+                }
+                let (Known(l), Known(r)) = (l, r) else {
+                    return Ok(Pending(None));
+                };
                 Value::Truth {
-                    value: if matches!(op, And { .. }) {
-                        x && y
+                    value: if greater {
+                        l.number()?.1 > r.number()?.1
                     } else {
-                        x || y
+                        self.same(l, r)?
                     },
                 }
             }
-            Not { input } => Value::Truth {
-                value: !get(*input)?.truth()?,
-            },
+            And(b) | Or(b) => {
+                let (l, r) = pair(b);
+                let pair = l.condition()?.zip(r.condition()?);
+                return Ok(Register::truth(
+                    pair.map(|(x, y)| if matches!(op, And(_)) { x && y } else { x || y }),
+                ));
+            }
+            IsInteger { input } => {
+                let v = &registers[*input];
+                self.types[&v.kind().context(Incompatible)?].scalar()?;
+                let Known(v) = v else {
+                    return Ok(Pending(None));
+                };
+                let [_, d] = v.number()?.1.into();
+                Value::Truth { value: d == 1 }
+            }
+            Not { input } => {
+                return Ok(Register::truth(registers[*input].condition()?.map(|x| !x)));
+            }
             Choose { condition, yes, no } => {
-                let (a, b) = (get(*yes)?, get(*no)?);
+                let (a, b) = (&registers[*yes], &registers[*no]);
                 ensure!(a.kind() == b.kind(), Incompatible);
-                if get(*condition)?.truth()? {
-                    a.clone()
+                return Ok(match registers[*condition].condition()? {
+                    Some(true) => a.clone(),
+                    Some(false) => b.clone(),
+                    None => Pending(a.kind()),
+                });
+            }
+            Call { args } | Fold { args, .. } => {
+                let function = reference.context(Invalid)?;
+                let extras = args.iter().map(|&i| &registers[i]);
+                let mut columns = Vec::new();
+                let mut prefix = Vec::new();
+                let mut pending = extras.clone().any(|arg| matches!(arg, Pending(_)));
+                let initial = if let Fold {
+                    sequence,
+                    initial,
+                    aligned,
+                    ..
+                } = op
+                {
+                    let state = &registers[*initial];
+                    pending |= matches!(state, Pending(_));
+                    prefix.push(state.kind());
+                    for &index in std::iter::once(sequence).chain(aligned) {
+                        let group = &registers[index];
+                        prefix.push(Some(self.item_kind(group)?));
+                        match group {
+                            Known(value) => columns.push(self.sequence(value)?),
+                            Pending(_) => pending = true,
+                        }
+                    }
+                    ensure!(
+                        columns.iter().all(|c| c.len() == columns[0].len()),
+                        Incompatible
+                    );
+                    Some(state)
                 } else {
-                    b.clone()
+                    None
+                };
+                if pending || columns.first().is_some_and(|c| c.is_empty()) {
+                    // Neither case executes the body. An empty fold needs only the
+                    // already bound signature. A pending call requests it as usual.
+                    let definition = if pending {
+                        self.definition(function, depth + 1)?
+                    } else {
+                        self.types[&function].clone()
+                    };
+                    let p = definition.function()?;
+                    p.signature
+                        .check_inputs(prefix.into_iter().chain(extras.map(Register::kind)))?;
+                    if let Some(state) = initial {
+                        ensure!(p.signature.output == state.kind(), Incompatible);
+                        if !pending {
+                            return Ok(state.clone());
+                        }
+                    }
+                    return Ok(Pending(p.signature.output));
+                }
+                let mut params = vec![Value::Unknown; prefix.len()];
+                for arg in extras {
+                    let Known(value) = arg else {
+                        bail!(Incompatible)
+                    };
+                    params.push(value.clone());
+                }
+                if let Some(Known(state)) = initial {
+                    params[0] = state.clone();
+                    for index in 0..columns[0].len() {
+                        for (arg, column) in params[1..].iter_mut().zip(&columns) {
+                            *arg = column[index].clone();
+                        }
+                        let next = self.call(function, &params, depth + 1)?;
+                        ensure!(next.kind() == state.kind(), Incompatible);
+                        params[0] = next;
+                    }
+                    params.swap_remove(0)
+                } else {
+                    self.call(function, &params, depth + 1)?
                 }
             }
-            Call { args } => {
-                let values = args
-                    .iter()
-                    .map(|&i| get(i).cloned())
-                    .collect::<Result<Vec<_>>>()?;
-                self.call(reference.context(Invalid)?, &values, depth + 1)?
-            }
-            Fold {
-                sequence,
-                initial,
-                args,
-            } => {
-                let items = self.group(get(*sequence)?, true)?.indexed("item")?;
-                let mut state = get(*initial)?.clone();
-                let extra = args
-                    .iter()
-                    .map(|&i| get(i).cloned())
-                    .collect::<Result<Vec<_>>>()?;
-                for item in items {
-                    let mut params = vec![state.clone(), self.values[&item].clone()];
-                    params.extend_from_slice(&extra);
-                    let next = self.call(reference.context(Invalid)?, &params, depth + 1)?;
-                    ensure!(next.kind() == state.kind(), Incompatible);
-                    state = next;
-                }
-                state
-            }
+        };
+        // A called predicate can itself return an unknown observation.
+        // Preserve the same three-valued logic as an inline observation.
+        Ok(match value {
+            Value::Unknown => Pending(None),
+            other => Known(other),
         })
     }
 
-    fn group(&self, value: &Value, sequence: bool) -> Result<Bindings<'_>> {
-        let Value::Group { schema, record } = value else {
+    fn item_kind(&self, sequence: &Register) -> Result<Id> {
+        let Type::Sequence(kind) = *self.types[&sequence.kind().context(Incompatible)?] else {
             bail!(Incompatible)
         };
-        ensure!(
-            matches!(&*self.types[schema], Type::Sequence(_)) == sequence,
-            Incompatible
-        );
-        Bindings::new(self.document(*record)?)
+        Ok(kind)
+    }
+
+    pub(super) fn group(&self, value: &Value) -> Result<&super::Members<'_>> {
+        let Value::Group { record, schema } = value else {
+            bail!(Incompatible)
+        };
+        self.groups.get(&(*schema, *record)).context(Invalid)
+    }
+
+    fn sequence(&self, value: &Value) -> Result<Rc<[Value]>> {
+        let super::Members::Items(items) = self.group(value)? else {
+            bail!(Incompatible)
+        };
+        Ok(items.clone())
     }
 
     fn arithmetic(
         &self,
         op: &Op,
-        left: &Value,
-        right: &Value,
+        left: &Register,
+        right: &Register,
         output: Option<Id>,
-    ) -> Result<Value> {
-        let (a, x) = left.number()?;
-        let (b, y) = right.number()?;
+    ) -> Result<Register> {
+        let a = left.kind().context(Incompatible)?;
+        let b = right.kind().context(Incompatible)?;
         let (dim_a, delta_a) = self.types[&a].scalar()?;
         let (dim_b, delta_b) = self.types[&b].scalar()?;
-        let (quantity, value) = match op {
-            Add { .. } | Subtract { .. } => {
-                let sub = matches!(op, Subtract { .. });
-                let kind = match (delta_a, delta_b) {
+        let quantity = match op {
+            Add(_) | Subtract(_) => {
+                let sub = matches!(op, Subtract(_));
+                match (delta_a, delta_b) {
                     (None, None) if a == b => a,
                     (Some(d), None) if b == d => a,
                     (None, Some(d)) if a == d && !sub => b,
                     (Some(d), Some(_)) if a == b && sub => d,
                     _ => bail!(Incompatible),
-                };
-                (kind, x.plus(y, sub)?)
+                }
             }
-            Multiply { .. } | Divide { .. } => {
+            Multiply(_) | Divide(_) => {
                 let kind = output.context(Invalid)?;
                 let (dim, delta) = self.types[&kind].scalar()?;
                 ensure!(
                     delta_a.is_none() && delta_b.is_none() && delta.is_none(),
                     Incompatible
                 );
-                let divide = matches!(op, Divide { .. });
+                let divide = matches!(op, Divide(_));
                 let mut expected = dim_a.clone();
                 expected.add(dim_b, if divide { -1 } else { 1 })?;
                 ensure!(&expected == dim, Incompatible);
-                (kind, x.product(y, divide)?)
+                kind
             }
             _ => bail!(Invalid),
         };
-        Ok(Value::Number {
+        let (Known(left), Known(right)) = (left, right) else {
+            if matches!(op, Divide(_))
+                && let Known(divisor) = right
+            {
+                ensure!(divisor.number()?.1 != Fraction::ZERO, Arithmetic);
+            }
+            return Ok(Pending(Some(quantity)));
+        };
+        let (x, y) = (left.number()?.1, right.number()?.1);
+        let value = match op {
+            Add(_) | Subtract(_) => x.plus(y, matches!(op, Subtract(_)))?,
+            _ => x.product(y, matches!(op, Divide(_)))?,
+        };
+        Ok(Known(Value::Number {
             quantity,
             value,
             unit: None,
-        })
+        }))
     }
 }

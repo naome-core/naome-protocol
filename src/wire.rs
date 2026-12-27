@@ -5,8 +5,28 @@ use sha2::{Digest, Sha256};
 use std::{fmt, str::FromStr};
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DEPTH: usize = 48;
-const MAX_TERMS: usize = 500_000;
+pub(crate) const MAX_DEPTH: usize = 48;
+pub(crate) const MAX_TERMS: usize = 500_000;
+
+/// Stage serialized output without ever retaining a prefix beyond the caller's limit.
+pub(crate) struct LimitedBuffer {
+    pub bytes: Vec<u8>,
+    pub limit: usize,
+    pub message: &'static str,
+}
+
+impl std::io::Write for LimitedBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.limit - self.bytes.len() {
+            return Err(std::io::Error::other(self.message));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Id {
@@ -15,16 +35,9 @@ pub struct Id {
     digest: [u8; 32],
 }
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("identity mismatch for {0}")]
 pub(crate) struct IdentityMismatch(Id);
-
-impl fmt::Display for IdentityMismatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "identity mismatch for {}", self.0)
-    }
-}
-
-impl std::error::Error for IdentityMismatch {}
 
 impl Id {
     fn new(suite: u8, class: u8, tag: &[u8], bytes: &[u8]) -> Self {

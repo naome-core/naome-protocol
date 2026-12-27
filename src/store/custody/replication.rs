@@ -1,5 +1,6 @@
 //! Pull bounded deltas between independent custody databases. Each verified commit is restartable.
 use super::*;
+use crate::store::scalar;
 #[derive(Serialize)]
 pub struct Pull {
     pub sender_io: PageIo,
@@ -19,15 +20,15 @@ impl Archive {
         let mut q = self.db.prepare(
             "SELECT head FROM custody_tips WHERE source=? AND head>? ORDER BY head LIMIT ?",
         )?;
-        let rows = q.query_map(
+        q.query_and_then(
             params![
                 source,
                 after.map(|v| v.to_string()).unwrap_or_default(),
                 limit as i64
             ],
-            |r| r.get::<_, String>(0),
-        )?;
-        rows.map(|r| r?.parse()).collect()
+            |r| Ok(r.get(0)?),
+        )?
+        .collect()
     }
     /// Explicitly share or retract this exact tip. Grants do not follow future forks.
     pub fn custody_share(&self, id: Id, visible: bool) -> Result<()> {
@@ -36,26 +37,21 @@ impl Archive {
             let h = self.custody_head(id)?;
             ensure!(!h.restricted, "restricted inventory");
             self.check_withdrawals(&h, &mut Tree::new(&self.db), usize::MAX)?;
-            tx.execute("INSERT OR REPLACE INTO custody_grant_checks SELECT ?,coalesce(max(serial),0) FROM custody_withdrawal_log",[id.to_string()])?;
-            tx.execute(
-                "INSERT OR IGNORE INTO custody_shared VALUES(?)",
-                [id.to_string()],
-            )?;
+            tx.execute("INSERT OR REPLACE INTO custody_grant_checks SELECT ?,coalesce(max(serial),0) FROM custody_withdrawal_log",[id])?;
+            tx.execute("INSERT OR IGNORE INTO custody_shared VALUES(?)", [id])?;
         } else {
-            tx.execute(
-                "DELETE FROM custody_grant_checks WHERE head=?",
-                [id.to_string()],
-            )?;
-            tx.execute("DELETE FROM custody_shared WHERE head=?", [id.to_string()])?;
+            tx.execute("DELETE FROM custody_grant_checks WHERE head=?", [id])?;
+            tx.execute("DELETE FROM custody_shared WHERE head=?", [id])?;
         }
         tx.commit()?;
         Ok(())
     }
     pub(super) fn permitted_pull(&self, target: Id, tip: &Head) -> Result<PageIo> {
-        let shared: bool = self
-            .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM custody_shared WHERE head=?)")?
-            .query_row([target.to_string()], |r| r.get(0))?;
+        let shared: bool = scalar(
+            &self.db,
+            "SELECT EXISTS(SELECT 1 FROM custody_shared WHERE head=?)",
+            [target],
+        )?;
         ensure!(
             shared && !tip.restricted,
             "head has no current replica grant"
@@ -65,12 +61,12 @@ impl Archive {
         Ok(tree.io)
     }
     fn jump(&self, id: Id, level: u32) -> Result<Option<Id>> {
-        let value: Option<String> = self
-            .db
-            .prepare_cached("SELECT ancestor FROM custody_jumps WHERE head=? AND level=?")?
-            .query_row(params![id.to_string(), level], |r| r.get(0))
-            .optional()?;
-        value.map(|s| s.parse()).transpose()
+        Ok(scalar(
+            &self.db,
+            "SELECT ancestor FROM custody_jumps WHERE head=? AND level=?",
+            params![id, level],
+        )
+        .optional()?)
     }
     pub(super) fn custody_jumps(&self, mut ancestor: Option<Id>) -> Result<Vec<Id>> {
         let mut jumps = Vec::new();
@@ -92,10 +88,11 @@ impl Archive {
         Ok(head)
     }
     fn admitted(&self, id: Id) -> Result<bool> {
-        Ok(self
-            .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM custody_heads WHERE id=?)")?
-            .query_row([id.to_string()], |r| r.get(0))?)
+        Ok(scalar(
+            &self.db,
+            "SELECT EXISTS(SELECT 1 FROM custody_heads WHERE id=?)",
+            [id],
+        )?)
     }
     /// An operator supplies an independently pinned origin head. No socket or discovery authority is implied.
     pub fn custody_pull(&self, origin: &Archive, target: Id, budget: usize) -> Result<Pull> {
@@ -120,14 +117,12 @@ impl Archive {
         let mut cursor = target;
         let mut seq = tip.sequence;
         if !self.admitted(target)? {
-            let saved: Option<String> = self
-                .db
-                .query_row(
-                    "SELECT cursor FROM custody_pull_cursors WHERE target=?",
-                    [target.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let saved: Option<String> = scalar(
+                &self.db,
+                "SELECT cursor FROM custody_pull_cursors WHERE target=?",
+                [target],
+            )
+            .optional()?;
             let prefix = saved
                 .and_then(|s| s.parse::<Id>().ok())
                 .and_then(|id| self.custody_head(id).ok().map(|h| (id, h.sequence)))

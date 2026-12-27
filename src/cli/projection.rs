@@ -9,26 +9,18 @@ use std::io::ErrorKind;
 
 const LOCK: &str = ".nao-project.lock";
 
-#[derive(Debug, Serialize)]
+#[derive(thiserror::Error, Debug, Serialize)]
 pub(super) enum ProjectionError {
     #[serde(rename = "projection_output_busy")]
+    #[error("projection output directory is busy; retry the request")]
     OutputBusy,
     #[serde(rename = "projection_output_exists")]
+    #[error("projection destination already exists")]
     OutputExists,
     #[serde(rename = "projection_publication_pending")]
+    #[error("mapping committed; retry projection publication")]
     PublicationPending,
 }
-
-impl std::fmt::Display for ProjectionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::OutputBusy => "projection output directory is busy; retry the request",
-            Self::OutputExists => "projection destination already exists",
-            Self::PublicationPending => "mapping committed; retry projection publication",
-        })
-    }
-}
-impl std::error::Error for ProjectionError {}
 
 struct Destination {
     directory: Dir,

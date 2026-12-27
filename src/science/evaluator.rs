@@ -1,7 +1,7 @@
 //! Ordered equations for agent-defined functions and proof checkers. Resolve
 //! every case before selection, including imports in branches not taken.
 use super::{
-    Engine, Id, MAX_STEPS,
+    Engine, Id,
     Problem::*,
     Value,
     definition::{Bindings, Type, label},
@@ -32,24 +32,20 @@ fn always() -> Json {
     Json::Bool(true)
 }
 
-pub(super) struct Cases {
-    id: Id,
-    clauses: Vec<Clause>,
-}
-
-struct Clause {
+pub(super) struct Clause {
     when: Vec<Pattern>,
     guard: Expr,
     then: Expr,
 }
 
 enum Pattern {
-    Variable(String),
+    Ignore,
+    Variable(usize),
     Constructor(String, Vec<Pattern>),
 }
 
 enum Expr {
-    Variable(String),
+    Variable(usize),
     Truth(bool),
     Construct(Id, String, Vec<Expr>),
     Assume(Id),
@@ -64,9 +60,11 @@ impl Equations {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<Program> {
-        ensure!((1..=MAX_STEPS).contains(&self.cases.len()), Invalid);
-        let method = links.contains("result-type");
-        let signature = Signature::bind(self.parameters, links, method, engine, depth)?;
+        ensure!(
+            (1..=engine.grants.limits.program_steps).contains(&self.cases.len()),
+            Invalid
+        );
+        let signature = Signature::bind(self.parameters, links, engine, depth)?;
         let mut compiler = Compiler {
             id,
             signature: &signature,
@@ -88,7 +86,7 @@ impl Equations {
             let then = compiler.expression(engine, &case.then, signature.output, depth)?;
             clauses.push(Clause { when, guard, then });
         }
-        Ok(signature.with_cases(Cases { id, clauses }))
+        Ok(signature.with_cases(id, clauses))
     }
 }
 
@@ -98,7 +96,7 @@ struct Compiler<'a, 'doc> {
     signature: &'a Signature,
     links: &'a mut Bindings<'doc>,
     imports: BTreeMap<(&'static str, String), Id>,
-    variables: BTreeMap<String, Id>,
+    variables: BTreeMap<String, (usize, Id)>,
 }
 
 impl Compiler<'_, '_> {
@@ -123,12 +121,14 @@ impl Compiler<'_, '_> {
         engine.charge(depth)?;
         if let Some(var) = raw.as_str() {
             ensure!(label(var), Invalid);
-            if var != "_"
-                && let Some(previous) = self.variables.insert(var.to_owned(), kind)
-            {
-                ensure!(previous == kind, Incompatible);
+            if var == "_" {
+                return Ok(Pattern::Ignore);
             }
-            return Ok(Pattern::Variable(var.to_owned()));
+            let next = self.variables.len();
+            let &mut (position, previous) =
+                self.variables.entry(var.to_owned()).or_insert((next, kind));
+            ensure!(previous == kind, Incompatible);
+            return Ok(Pattern::Variable(position));
         }
         let (tag, args, kinds) = engine.constructor(kind, raw)?;
         let patterns = args
@@ -149,9 +149,9 @@ impl Compiler<'_, '_> {
         engine.charge(depth)?;
         match raw {
             Json::String(var) => {
-                let kind = *self.variables.get(var).context(Invalid)?;
+                let &(position, kind) = self.variables.get(var).context(Invalid)?;
                 ensure!(Some(kind) == expected, Incompatible);
-                Ok(Expr::Variable(var.clone()))
+                Ok(Expr::Variable(position))
             }
             Json::Bool(value) => {
                 ensure!(expected.is_none(), Incompatible);
@@ -160,7 +160,7 @@ impl Compiler<'_, '_> {
             Json::Array(_) => {
                 let kind = expected.context(Incompatible)?;
                 let (name, args, kinds) = engine.constructor(kind, raw)?;
-                let operands = self.operands(engine, args, kinds, depth)?;
+                let operands = self.operands(engine, args, kinds.into_iter(), depth)?;
                 Ok(Expr::Construct(kind, name.to_owned(), operands))
             }
             Json::Object(map) if map.len() == 1 => {
@@ -176,16 +176,16 @@ impl Compiler<'_, '_> {
             Json::Object(map) if map.len() == 2 => {
                 let name = map.get("call").and_then(Json::as_str).context(Invalid)?;
                 let args = map.get("args").and_then(Json::as_array).context(Invalid)?;
-                let (id, kinds) = if name == "self" {
-                    (self.id, self.signature.argument_types(expected)?)
+                let definition;
+                let (id, signature) = if name == "self" {
+                    (self.id, self.signature)
                 } else {
                     let id = self.import("function", name)?;
-                    let function = engine.definition(id, depth)?;
-                    let Type::Program(program) = &*function else {
-                        bail!(Incompatible)
-                    };
-                    (id, program.signature.argument_types(expected)?)
+                    definition = engine.definition(id, depth)?;
+                    (id, &definition.function()?.signature)
                 };
+                let params = signature.parameters_for(expected)?;
+                let kinds = params.iter().map(|(_, kind)| *kind);
                 Ok(Expr::Call(id, self.operands(engine, args, kinds, depth)?))
             }
             _ => bail!(Invalid),
@@ -196,7 +196,7 @@ impl Compiler<'_, '_> {
         &mut self,
         engine: &mut Engine<'_>,
         args: &[Json],
-        kinds: Vec<Id>,
+        kinds: impl ExactSizeIterator<Item = Id>,
         depth: usize,
     ) -> Result<Vec<Expr>> {
         ensure!(kinds.len() == args.len(), Invalid);
@@ -207,7 +207,7 @@ impl Compiler<'_, '_> {
     }
 }
 
-type Variables<'a> = BTreeMap<&'a str, &'a Value>;
+type Variables<'a> = Vec<&'a Value>;
 
 impl Pattern {
     fn matches<'a>(
@@ -219,11 +219,12 @@ impl Pattern {
     ) -> Result<bool> {
         engine.charge(depth)?;
         match self {
-            Self::Variable(name) if name == "_" => Ok(true),
-            Self::Variable(name) => match vars.insert(name, value) {
-                Some(bound) => engine.same(bound, value),
-                None => Ok(true),
-            },
+            Self::Ignore => Ok(true),
+            Self::Variable(i) if *i == vars.len() => {
+                vars.push(value);
+                Ok(true)
+            }
+            Self::Variable(i) => engine.same(vars[*i], value),
             Self::Constructor(name, patterns) => {
                 let Value::Term {
                     constructor, args, ..
@@ -265,7 +266,7 @@ impl Expr {
     ) -> Result<Value> {
         engine.charge(depth)?;
         match self {
-            Self::Variable(name) => Ok(vars[name.as_str()].clone()),
+            Self::Variable(i) => Ok(vars[*i].clone()),
             Self::Truth(value) => Ok(Value::Truth { value: *value }),
             Self::Construct(schema, name, args) => {
                 let args = Self::arguments(args, engine, vars, depth)?;
@@ -286,18 +287,19 @@ impl Expr {
     }
 }
 
-impl Cases {
+impl Clause {
     pub fn evaluate(
-        &self,
+        clauses: &[Self],
+        program: Id,
         engine: &mut Engine<'_>,
         inputs: &[Value],
         depth: usize,
     ) -> Result<Value> {
-        let mut args = inputs.to_vec();
+        let mut args = std::borrow::Cow::Borrowed(inputs);
         'restart: loop {
-            'select: for case in &self.clauses {
+            'select: for case in clauses {
                 let mut vars = Variables::new();
-                for (pattern, value) in case.when.iter().zip(&args) {
+                for (pattern, value) in case.when.iter().zip(args.iter()) {
                     if !pattern.matches(engine, value, &mut vars, depth)? {
                         continue 'select;
                     }
@@ -308,15 +310,15 @@ impl Cases {
                 // A direct self call replaces the current arguments. It consumes
                 // the same finite budget without growing the host call stack.
                 if let Expr::Call(id, next) = &case.then
-                    && *id == self.id
+                    && *id == program
                 {
                     engine.charge(depth)?;
-                    args = Expr::arguments(next, engine, &vars, depth)?;
+                    args = std::borrow::Cow::Owned(Expr::arguments(next, engine, &vars, depth)?);
                     continue 'restart;
                 }
                 return case.then.evaluate(engine, &vars, depth);
             }
-            bail!(NoCase(self.id))
+            bail!(NoCase(program))
         }
     }
 }

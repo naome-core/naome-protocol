@@ -1,33 +1,6 @@
-use crate::{
-    evaluation::{AssessmentSession, Query, QueryInput},
-    profile::PublicKey,
-    store::Archive,
-    wire::Id,
-};
-use anyhow::Result;
+use crate::{profile::PublicKey, wire::Id};
 use clap::Args;
-use serde::Deserialize;
-use std::io::{BufRead, Write};
 use std::path::PathBuf;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AssessmentRequest {
-    head: Id,
-    query: QueryInput,
-}
-
-pub(super) fn assessment_session(
-    archive: &Archive,
-    input: impl BufRead,
-    output: impl Write,
-) -> Result<()> {
-    let mut session = AssessmentSession::new(archive);
-    super::session::serve(input, output, |request: AssessmentRequest| {
-        let query = Query::try_from(request.query)?;
-        session.assess_and_deposit_report(request.head, &query)
-    })
-}
 
 #[derive(Args)]
 pub struct CaptureArguments {
@@ -48,10 +21,13 @@ pub struct CaptureArguments {
 #[derive(Args)]
 pub struct QuestionArguments {
     pub(super) id: Id,
+    /// Also follow the incoming relations selected by this recipient policy.
+    #[arg(long)]
+    pub(super) policy: Option<Id>,
     /// Public key accepted for readback in this question. Repeat for each trusted signer.
     #[arg(long)]
     pub(super) trusted_readback_key: Vec<PublicKey>,
-    /// Use this snapshot instead of the active search snapshot.
+    /// Use this snapshot. Defaults to the latest full local seal, then a local cut or first import.
     #[arg(long)]
     pub(super) head: Option<Id>,
     /// Candidate limit per scan of records, incoming links, or dependencies. Payload reads share a 64 MiB limit.

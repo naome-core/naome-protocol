@@ -9,7 +9,7 @@ use std::{path::PathBuf, process::ExitCode};
     bin_name = "nao",
     version,
     about = "Store, exchange and evaluate immutable research evidence",
-    after_help = "Command failures report one JSON object with code and error on stderr. Search-session uses the same fields for command failures on stdout."
+    after_help = "Command failures report one JSON object with code and error on stderr. The assess-session command reports individual request failures on stdout."
 )]
 struct Cli {
     /// Local archive path. Defaults to the absolute NAO_ARCHIVE path, or evidence.sqlite in this directory.

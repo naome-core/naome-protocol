@@ -1,5 +1,5 @@
 use super::{Archive, Id, Path, PathBuf, Result, Subcommand, input, print};
-use crate::profile::READ_ONLY;
+use crate::{profile::READ_ONLY, science::Permissions};
 
 #[derive(clap::Args)]
 pub struct Arguments {
@@ -9,12 +9,14 @@ pub struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Admit exactly the listed definitions, evaluators and assumptions by ID.
+    /// Admit definitions, arguments, auditors and bounded programs by ID.
     /// No notice keys are included. Use put for a policy with authorities.
     Admit {
         receiver: String,
         /// JSON array of distinct definition IDs, or - for stdin. Include every dependency.
         definitions: PathBuf,
+        #[command(flatten)]
+        permissions: Box<Permissions>,
         /// Access descriptor ID. Defaults to read only.
         #[arg(long)]
         access: Option<Id>,
@@ -24,7 +26,7 @@ enum Command {
     Compute {
         head: Id,
         policy: Id,
-        /// Occurrence or derivation ID.
+        /// Occurrence, derivation or explicitly authorized Mapping ID.
         input: Id,
         /// Convert a numeric result to this exact unit definition. Default is the reference scale.
         #[arg(long)]
@@ -40,14 +42,12 @@ pub(super) fn run(path: &Path, args: Arguments) -> Result<()> {
         Command::Admit {
             receiver,
             definitions,
+            permissions,
             access,
         } => {
             let selected: Vec<Id> = input(&definitions)?;
-            print(Archive::open(path)?.science_policy(
-                &receiver,
-                &selected,
-                access.unwrap_or(Id::blob(READ_ONLY)),
-            )?)
+            let policy = permissions.document(&receiver, &selected)?;
+            print(Archive::open(path)?.document(&policy, access.unwrap_or(Id::blob(READ_ONLY)))?)
         }
         Command::Compute {
             head,
@@ -57,4 +57,88 @@ pub(super) fn run(path: &Path, args: Arguments) -> Result<()> {
             budget,
         } => print(Archive::open_for_read(path)?.compute(head, policy, input, unit, budget)?),
     }
+}
+
+pub(super) fn capabilities() -> serde_json::Value {
+    let mut information = serde_json::json!({
+        "scope": crate::science::SCOPE,
+        "method": crate::science::METHOD,
+        "rule_role": crate::science::RULE_ROLE,
+        "admission_role": crate::science::ADMISSION_ROLE,
+        "argument_admission_role": crate::science::ARGUMENT_ROLE,
+        "mapping_role": crate::science::MAPPING_ROLE,
+        "comparison_rules":[crate::comparison::DEFINED_STUDY],
+        "relation_role": crate::science::RELATION_ROLE,
+        "selector_role": crate::science::SELECTOR_ROLE,
+        "selector_operands":[["correction","use"],["correction","byte_start","byte_end"]],
+        "execution_evidence":{
+            "command":"verify-execution", "plan_role":crate::science::EXECUTION_ROLE,
+            "proof_role":"execution-proof", "policy_field":"require_execution",
+            "trusted_roles":["procedure","readback"]
+        },
+        "relation_operands":["from_field","to_field","qualifier"],
+        "source_interpretation":{
+            "role":"interpret","window":"byte_range","end_exclusive":true,
+            "max_bytes":crate::science::ScienceLimits::CEILINGS.source_bytes,
+            "chunk_field":"chunk_bytes","max_chunks":crate::science::MAX_ITEMS,
+            "max_chunk_bytes":crate::science::MAX_VALUE_BYTES,"policy_field":"require_source_bytes"
+        },
+        "generate":{"command":"propose","question_parameter":"question","output":"json_plan_fields"},
+        "machine_role": crate::science::MACHINE_ROLE,
+        "wasm":{
+            "role":crate::science::WASM_ROLE, "abi":crate::science::WASM_ABI,
+            "encoding":"hex","imports":false,"exports":["memory","nao_alloc","nao_eval"],
+            "max_module_bytes":crate::science::MAX_MODULE_BYTES,
+            "max_value_bytes":crate::science::MAX_VALUE_BYTES,
+            "page_bytes":crate::science::WASM_PAGE_BYTES,
+            "fuel_per_step":crate::science::FUEL_PER_STEP,
+            "block_bytes":crate::science::BINARY_BLOCK_BYTES,
+            "max_grant":crate::science::WasmGrant::MAX,"validator_role":"validator"
+        },
+        "synthesis_role": crate::science::SYNTHESIS_ROLE,
+        "judgment_role":crate::science::JUDGMENT_ROLE,
+        "claim_input_role":crate::science::CLAIM_INPUT_ROLE,
+        "auditor_role":crate::science::AUDITOR_ROLE,
+        "source_audit":{"role":"audit-source","policy_field":"require_audit",
+            "parameters":["source","value"],"optional_execution_parameters":["proof","inputs"]},
+        "synthesis_facts": {
+            "unary": ["standing", "conditional", "method", "checked", "source_bytes", "source_handling", "execution", "audit", "cited", "value", "evidence"],
+            "derived": ["argument","measure"],
+            "series":{"role":"series","order":"argument_label","all_arguments_order":"argument_id","maximum":crate::science::MAX_ITEMS},
+            "binary": ["shared_source", "same_citations", "shared_derivation", "same_assumptions", "shared_assumption"]
+        },
+        "machine_operations": crate::science::MACHINE_OPERATIONS,
+        "max_machine_transitions": crate::evaluation::MAX_EVALUATION_STEPS,
+        "goal_type_role": crate::science::GOAL_TYPE_ROLE,
+        "definition_types": crate::science::DEFINITION_TYPES,
+        "observation_tests":crate::science::OBSERVATIONS,
+        "study_roles": crate::science::STUDY_ROLES,
+        "distinct_operands": {
+            "roles_from": "occurrence", "min_roles": 2,
+            "default_identity": "record", "identity_field": "key"
+        },
+        "goal_predicate": crate::science::GOAL_PREDICATE,
+        "default_limits": crate::science::ScienceLimits::default(),
+        "numbers":{"literal":"exact_decimal","fraction":"reduced_i128",
+            "approximation":"defined_type","wasm_fraction_bits":64},
+    });
+    information["evidence"] = serde_json::json!({
+        "claim_role":crate::science::EVIDENCE_RULE_ROLE,"score_request":"score_only",
+        "correction_role":"calibration","interval_bindings":["range-unit","lower","upper"],
+        "conversion_role":"source-unit"
+    });
+    information["reports"] = serde_json::json!({"claim_role":crate::science::REPORT_ROLE,
+        "parameter":"type","authority":"outcome","values":"values","sources":"source-input","alternatives":"condition"});
+    let caps = crate::science::ScienceLimits::CEILINGS;
+    information["max_depth"] = caps.depth.into();
+    information["max_arity"] = caps.arity.into();
+    information["max_program_steps"] = caps.program_steps.into();
+    information["max_evaluator_cases"] = caps.program_steps.into();
+    information["max_term_nodes"] = crate::science::MAX_ITEMS.into();
+    information["max_result_nodes"] = crate::science::MAX_RESULT_NODES.into();
+    information["max_token_bytes"] = crate::science::MAX_TOKEN_BYTES.into();
+    information["max_items"] = crate::science::MAX_ITEMS.into();
+    information["max_links"] = crate::science::MAX_LINKS.into();
+    information["specification"] = crate::SPECIFICATION_PATH.into();
+    information
 }

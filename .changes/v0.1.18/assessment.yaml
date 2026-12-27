@@ -1,4 +1,4 @@
 kind: change
-body: Link a claim and its argument to the same science-rule and select the defined-rule method. The assessment records the calculation or leaves the argument open when a definition, input or prerequisite is missing.
+body: Several rules and signed reviews can address one claim. Use science admit --argument for each independent rule application. Assessments retain every argument's result. A claim that names a rule still requires that exact rule.
 custom:
   area: Assessment

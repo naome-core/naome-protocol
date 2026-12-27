@@ -1,111 +1,102 @@
 use super::{Standing, Status};
-use crate::{profile::unique_json::sorted_fields, training_target::AttestedTarget, wire::Id};
+use crate::{profile::unique_json::sorted_fields, science::Report, wire::Id};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-/// Exact integer micrometres. Values outside the research profile's exact JSON
-/// integer range are encoded as canonical decimal strings.
+/// Exact interval endpoints in the declared reference unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "[Value; 2]", into = "[Value; 2]")]
 pub struct MeasurementInterval(pub [i128; 2]);
 
-impl From<MeasurementInterval> for [Value; 2] {
-    fn from(interval: MeasurementInterval) -> Self {
-        interval.0.map(|x| {
-            if let Ok(n) = i64::try_from(x) {
-                n.into()
-            } else if let Ok(n) = u64::try_from(x) {
-                n.into()
-            } else {
-                Value::String(x.to_string())
-            }
-        })
+// An untagged enum buffers arbitrary-precision numbers before checking its
+// variants. Recover those tokens and let the ordinary i128 decoder check them.
+fn endpoints<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    input: D,
+) -> Result<T, D::Error> {
+    T::deserialize(crate::profile::unique_json::buffered(input)?).map_err(serde::de::Error::custom)
+}
+
+crate::profile::unique_json::exact_enum! {
+    /// Scientific branches retain the field names committed in historical receipts.
+    #[derive(Debug, PartialEq)]
+    #[serde(untagged, deny_unknown_fields)]
+    pub enum ReceiptBranch {
+        Measurement {
+            #[serde(deserialize_with = "Option::deserialize")]
+            calibration: Option<Id>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            event: Option<i64>,
+            #[serde(deserialize_with = "endpoints")]
+            hull: MeasurementInterval,
+            #[serde(deserialize_with = "endpoints")]
+            intervals: Vec<MeasurementInterval>,
+            #[serde(deserialize_with = "endpoints")]
+            joint: MeasurementInterval,
+            #[serde(deserialize_with = "Option::deserialize")]
+            mode: Option<String>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            notice: Option<Id>,
+            physical: Standing,
+            score: Status,
+            unit: String,
+        },
+        Score {
+            argument: Id,
+            #[serde(deserialize_with = "Option::deserialize")]
+            condition: Option<Id>,
+            criterion: String,
+            #[serde(deserialize_with = "Option::deserialize")]
+            result: Option<Standing>,
+            score: Status,
+        },
+        CertifiedHull {
+            event: i64,
+            #[serde(deserialize_with = "endpoints")]
+            hull: MeasurementInterval,
+            mode: String,
+            score: Status,
+        },
+        Review {
+            condition: Id,
+            result: Standing,
+        },
+        Delegated {
+            condition: Id,
+            #[serde(deserialize_with = "Option::deserialize")]
+            conditional_result: Option<Standing>,
+            /// Absence inherits the aggregate. An explicit null records missing attribution.
+            #[serde(
+                default,
+                deserialize_with = "present_reports",
+                serialize_with = "sorted_fields",
+                skip_serializing_if = "Option::is_none"
+            )]
+            reports: Option<Option<BTreeSet<Report>>>,
+            result: Standing,
+        },
+        Report {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            condition: Option<Id>,
+            #[serde(serialize_with = "sorted_fields")]
+            report: Report,
+        },
+        Calculation {
+            #[serde(serialize_with = "sorted_fields")]
+            calculation: Box<crate::science::Calculation>,
+        },
+        /// Other method-specific evidence has no conditional standing or measurement score.
+        Diagnostic(#[serde(deserialize_with = "diagnostic", serialize_with = "sorted_fields")] Value),
     }
 }
 
-impl TryFrom<[Value; 2]> for MeasurementInterval {
-    type Error = anyhow::Error;
-
-    fn try_from([low, high]: [Value; 2]) -> Result<Self, Self::Error> {
-        fn endpoint(value: Value) -> anyhow::Result<i128> {
-            if let Some(n) = value.as_i64() {
-                return Ok(n.into());
-            }
-            if let Some(n) = value.as_u64() {
-                return Ok(n.into());
-            }
-            let text = value
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("expected an exact interval endpoint"))?;
-            let n: i128 = text.parse()?;
-            anyhow::ensure!(
-                !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&n)
-                    && n.to_string() == text,
-                "noncanonical interval endpoint"
-            );
-            Ok(n)
-        }
-        Ok(Self([endpoint(low)?, endpoint(high)?]))
-    }
-}
-
-/// Scientific branches retain the field names committed in historical receipts.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum ReceiptBranch {
-    Measurement {
-        bias: i64,
-        event: i64,
-        hull: MeasurementInterval,
-        intervals: Vec<MeasurementInterval>,
-        joint: MeasurementInterval,
-        mode: String,
-        #[serde(deserialize_with = "Option::deserialize")]
-        notice: Option<Id>,
-        physical: Standing,
-        score: Status,
-    },
-    CertifiedHull {
-        event: i64,
-        hull: MeasurementInterval,
-        mode: String,
-        score: Status,
-    },
-    Review {
-        condition: Id,
-        result: Standing,
-    },
-    Delegated {
-        condition: Id,
-        #[serde(deserialize_with = "Option::deserialize")]
-        conditional_result: Option<Standing>,
-        result: Standing,
-        /// Absence inherits the aggregate. An explicit null records missing attribution.
-        #[serde(
-            default,
-            deserialize_with = "present_targets",
-            serialize_with = "sorted_fields",
-            skip_serializing_if = "Option::is_none"
-        )]
-        training_targets: Option<Option<BTreeSet<AttestedTarget>>>,
-    },
-    Target {
-        #[serde(serialize_with = "sorted_fields")]
-        training_target: AttestedTarget,
-    },
-    /// Other method-specific evidence has no conditional standing or measurement score.
-    Diagnostic(#[serde(deserialize_with = "diagnostic", serialize_with = "sorted_fields")] Value),
-}
-
-fn present_targets<'de, D: Deserializer<'de>>(
+fn present_reports<'de, D: Deserializer<'de>>(
     d: D,
-) -> Result<Option<Option<BTreeSet<AttestedTarget>>>, D::Error> {
+) -> Result<Option<Option<BTreeSet<Report>>>, D::Error> {
     Option::deserialize(d).map(Some)
 }
 
 fn diagnostic<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
-    let value = Value::deserialize(d)?;
+    let value = crate::profile::unique_json::buffered(d)?;
     let fields = value
         .as_object()
         .ok_or_else(|| serde::de::Error::custom("expected a branch object"))?;
@@ -119,8 +110,11 @@ fn diagnostic<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
                 | "condition"
                 | "result"
                 | "conditional_result"
+                | "report"
+                | "reports"
                 | "training_target"
                 | "training_targets"
+                | "calculation"
         )
     }) {
         return Err(serde::de::Error::custom("invalid scientific branch"));
@@ -132,6 +126,7 @@ impl ReceiptBranch {
     pub fn condition(&self) -> Option<Id> {
         match self {
             Self::Measurement { notice, .. } => *notice,
+            Self::Report { condition, .. } | Self::Score { condition, .. } => *condition,
             Self::Review { condition, .. } | Self::Delegated { condition, .. } => Some(*condition),
             _ => None,
         }
@@ -140,6 +135,8 @@ impl ReceiptBranch {
     pub fn standing(&self) -> Option<Standing> {
         match self {
             Self::Measurement { physical, .. } => Some(*physical),
+            Self::Report { .. } => Some(Standing::Supported),
+            Self::Score { result, .. } => *result,
             Self::Review { result, .. } | Self::Delegated { result, .. } => Some(*result),
             _ => None,
         }
@@ -147,7 +144,13 @@ impl ReceiptBranch {
 
     pub fn score(&self) -> Option<Status> {
         match self {
-            Self::Measurement { score, .. } | Self::CertifiedHull { score, .. } => Some(*score),
+            Self::Score { score, .. }
+            | Self::Measurement { score, .. }
+            | Self::CertifiedHull { score, .. }
+                if *score != Status::NotApplicable =>
+            {
+                Some(*score)
+            }
             _ => None,
         }
     }

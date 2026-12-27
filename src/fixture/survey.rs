@@ -1,10 +1,8 @@
 //! A synthetic household survey. Duplicate forms and blank responses have distinct effects.
-use super::{fixture_key, put, query, sign};
+use super::{public_key, put, query, sign};
 use crate::{
-    conformance::{
-        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_packet,
-    },
-    evaluation::{OpenTaskKey, Standing, Status, WarrantBasis},
+    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
+    evaluation::{OpenTaskKey, Status, WarrantBasis},
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
 };
@@ -28,7 +26,8 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
         }),
         vec![],
     )?;
-    let reviewer_key = hex::encode(fixture_key(10).verifying_key().to_bytes());
+    let rule = super::count(&db)?;
+    let reviewer_key = public_key(10);
     let policy = put(
         &db,
         Kind::Policy,
@@ -37,7 +36,10 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
         json!({
             "source_required_for":["household-majority"],"keys":{"survey-reviewer":[reviewer_key]}
         }),
-        vec![link("warrant-profile", profile)],
+        vec![
+            link("warrant-profile", profile),
+            link("admit-definition", rule),
+        ],
     )?;
     let mut forms = Vec::new();
     // Six yes, four no and five blank forms. The final record is a second copy of household 1's form.
@@ -54,15 +56,11 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
     let count = record(
         Kind::Claim,
         json!({"predicate":"sample-reports","count":15}),
-        vec![],
+        vec![link("science-rule", rule)],
     )?;
     let mut inputs: Vec<_> = forms.iter().map(|&id| link("response", id)).collect();
-    inputs.push(link("claim", count));
-    let count_arg = record(
-        Kind::Argument,
-        json!({"method":"sample-description"}),
-        inputs,
-    )?;
+    inputs.extend([link("claim", count), link("science-rule", rule)]);
+    let count_arg = record(Kind::Argument, json!({"method":"defined-rule"}), inputs)?;
     let reported = query(count, policy, &[count_arg])?;
     let majority = |eligibility: &str, status: &str, reason: &str| -> Result<_> {
         let claim = record(
@@ -121,66 +119,47 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
         &db,
         &head,
         [
-            AdjudicatedCase {
-                name: "distinct-households",
-                query: &reported,
-                verdict: "supported",
-                checks: vec![
-                    RequiredCheck::new(
-                        count_arg,
-                        "sample-description",
-                        Status::Pass,
-                        forms.clone(),
-                    )
-                    .with_branches(vec![json!({"unique_reported_units":15})]),
-                ],
-                tasks: vec![],
-                arguments: vec![
-                    ExpectedArgument::new(
-                        count_arg,
-                        "sample-description",
-                        WarrantBasis::Computed,
-                        Some(Standing::Supported),
-                    )
-                    .with_sources(count_arg, forms.iter().copied()),
-                ],
-            },
-            AdjudicatedCase {
-                name: "majority-completed-ballots",
-                query: &answered,
-                verdict: "supported",
-                checks: reviewed(answered.arguments[0], answered_review, Status::Pass),
-                tasks: vec![],
-                arguments: vec![
-                    ExpectedArgument::new(
-                        answered.arguments[0],
-                        "reviewed-warrant",
-                        WarrantBasis::Reviewed,
-                        Some(Standing::Supported),
-                    )
-                    .with_required_sources(answered_review, forms.iter().copied()),
-                ],
-            },
-            AdjudicatedCase {
-                name: "majority-all-eligible",
-                query: &roster,
-                verdict: "unresolved",
-                checks: reviewed(roster.arguments[0], roster_review, Status::Unknown),
-                tasks: vec![
+            AdjudicatedCase::single(
+                "distinct-households",
+                &reported,
+                "supported",
+                "defined-rule",
+                WarrantBasis::Computed,
+                vec![RequiredCheck::observation(
+                    count_arg,
+                    rule,
+                    true,
+                    18,
+                    forms.iter().map(|&id| (count_arg, id)),
+                    json!({"records":16,"distinct":15,"missing":0}),
+                )?],
+                vec![],
+            )?
+            .sources(count_arg, forms.iter().copied()),
+            AdjudicatedCase::single(
+                "majority-completed-ballots",
+                &answered,
+                "supported",
+                "reviewed-warrant",
+                WarrantBasis::Reviewed,
+                reviewed(answered.arguments[0], answered_review, Status::Pass),
+                vec![],
+            )?
+            .required_sources(answered_review, forms.iter().copied()),
+            AdjudicatedCase::single(
+                "majority-all-eligible",
+                &roster,
+                "unresolved",
+                "reviewed-warrant",
+                WarrantBasis::Reviewed,
+                reviewed(roster.arguments[0], roster_review, Status::Unknown),
+                vec![
                     OpenTaskKey::new("review-criterion", Some(roster.arguments[0]), &[profile])
                         .criterion(None, "majority"),
                     OpenTaskKey::new("establish-warrant", None, &[]),
                 ],
-                arguments: vec![
-                    ExpectedArgument::new(
-                        roster.arguments[0],
-                        "reviewed-warrant",
-                        WarrantBasis::Reviewed,
-                        Some(Standing::Unresolved),
-                    )
-                    .with_required_sources(roster_review, forms),
-                ],
-            },
+            )?
+            .required_sources(roster_review, forms),
         ],
         (cases, key),
     )

@@ -55,10 +55,7 @@ fn declared_cases<'a>(profile: &Document) -> Result<BTreeMap<Option<Id>, ReviewC
                 profile.roles("alternative").next().is_none(),
                 "alternatives require a reviewed-alternatives profile"
             );
-            cases.insert(
-                None,
-                ReviewCase::new(&profile.field::<String>("polarity")?)?,
-            );
+            cases.insert(None, ReviewCase::new(profile.field::<&str>("polarity")?)?);
         }
         "reviewed-alternatives" => {
             ensure!(
@@ -145,7 +142,7 @@ impl Receipt {
         let mut pending = Vec::new();
         let mut collect = |transcript: &Receipt, pending: &mut Vec<Id>| {
             for proof in &transcript.argument_evidence {
-                let Some(branches) = transcript.branches.get(proof.branches.clone()) else {
+                let Ok(branches) = proof.branches_in(transcript) else {
                     continue;
                 };
                 if !branches
@@ -366,8 +363,7 @@ impl EvaluationContext<'_, '_> {
             let review = self.doc(id, Kind::Assessment)?;
             let criterion: String = review.field("criterion")?;
             ensure!(
-                review.subject == claim.subject
-                    && review.scope == claim.scope
+                review.same_context(claim)
                     && review.one("claim")? == claim_id
                     && review.one("warrant-profile")? == profile_id
                     && criteria.definitions.contains_key(&criterion),
@@ -432,7 +428,7 @@ impl EvaluationContext<'_, '_> {
         );
         for field in ["observation", "reason", "limits"] {
             ensure!(
-                !review.field::<String>(field)?.trim().is_empty(),
+                !review.field::<&str>(field)?.trim().is_empty(),
                 "missing review {field}"
             );
         }

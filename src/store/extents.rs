@@ -9,18 +9,15 @@ const INLINE_BYTES: usize = 512;
 
 pub(super) fn put(db: &Connection, id: Id, data: &[u8], access: Id) -> Result<ObjectAvailability> {
     let key = id.to_string();
-    let existing: Option<(String, bool)> = db
+    let existing: Option<(Id, bool)> = db
         .query_row(
             "SELECT access,data IS NULL FROM objects WHERE id=?",
             [&key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |row| row.try_into(),
         )
         .optional()?;
     if let Some((acl, withdrawn)) = existing {
-        ensure!(
-            acl == access.to_string(),
-            "conflicting access for immutable payload"
-        );
+        ensure!(acl == access, "conflicting access for immutable payload");
         if withdrawn {
             return Ok(ObjectAvailability::Withdrawn);
         }
@@ -28,7 +25,7 @@ pub(super) fn put(db: &Connection, id: Id, data: &[u8], access: Id) -> Result<Ob
     id.verify(data)?;
     db.execute(
         "INSERT OR IGNORE INTO objects VALUES(?,x'',?)",
-        params![key, access.to_string()],
+        params![key, access],
     )?;
     store(db, &key, data)?;
     db.prepare_cached("UPDATE objects SET data=x'' WHERE id=? AND length(data)>0")?
@@ -69,7 +66,7 @@ pub(super) fn get(db: &Connection, id: Id, length: usize) -> Result<Vec<u8>> {
     let mut q = db.prepare_cached(
         "SELECT ordinal,data FROM archive_extent_blocks WHERE id=? ORDER BY ordinal",
     )?;
-    let mut rows = q.query([id.to_string()])?;
+    let mut rows = q.query([id])?;
     let mut data = Vec::with_capacity(length);
     while let Some(row) = rows.next()? {
         let index: i64 = row.get(0)?;

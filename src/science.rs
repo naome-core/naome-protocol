@@ -2,35 +2,95 @@
 //! the declared relationships between reported values. Only an assessment also
 //! considers notices, the evidence horizon and other arguments.
 //!
-//! Use `Archive::document` or `nao put` for authoring. See the scientific
-//! assessment specification for the record and instruction vocabulary.
+//! Use `Archive::document` or `nao put` for authoring. Load the record and
+//! instruction vocabulary with [`crate::specification::resolve`] and `Some("science")`.
+// The decoder and CLI describe exactly the same wire vocabulary.
+macro_rules! vocabulary {
+    ($vis:vis enum $enum:ident, $key:literal, $list:ident; $($tag:literal => $kind:ident $fields:tt),* $(,)?) => {
+        #[derive(Deserialize)]
+        #[serde(tag = $key, deny_unknown_fields)]
+        $vis enum $enum { $(#[serde(rename = $tag)] $kind $fields,)* }
+        #[cfg(feature="cli")]
+        pub(crate) const $list:&[&str]=&[$($tag,)*];
+    };
+}
+
+mod comparison;
 mod definition;
 mod evaluator;
+mod evidence;
 mod number;
+mod policy;
+mod portable;
 mod program;
+mod proposal;
+mod relation;
+mod report;
+mod selector;
+mod source;
+mod synthesis;
 mod term;
 
+use crate::evaluation::{Receipt, Standing};
 use crate::{
     profile::{Document, Kind, RESEARCH_POLICY},
-    store::{Archive, InventoryBudgetExceeded, InventoryReadBudget},
+    store::{Archive, InventoryBudgetExceeded, ReadBudget},
     wire::{Id, Record},
 };
 use Problem::*;
 use anyhow::{Context, Result, bail, ensure};
-use definition::{Bindings, Type, label};
+pub(crate) use comparison::compare_study;
+#[cfg(feature = "cli")]
+pub(crate) use definition::DEFINITION_TYPES;
+pub(crate) use definition::label;
+use definition::{Bindings, Type};
+#[cfg(feature = "cli")]
+pub(crate) use evidence::OBSERVATIONS;
+pub(crate) use evidence::{Comparison, IntervalTest};
 pub use number::Fraction;
-use serde::Serialize;
+pub use policy::{MachineUse, Permissions, ScienceLimits, WasmGrant, WasmUse};
+#[cfg(feature = "cli")]
+pub(crate) use portable::{BLOCK as BINARY_BLOCK_BYTES, FUEL_PER_STEP, PAGE as WASM_PAGE_BYTES};
+#[cfg(feature = "cli")]
+pub(crate) use program::MACHINE_OPERATIONS;
+pub(crate) use proposal::generate_plans;
+pub use relation::RelationMatch;
+pub(crate) use relation::Relations;
+pub use report::Report;
+pub(crate) use selector::{Scope as SelectorScope, SelectorRule};
+use serde::{Deserialize, Serialize};
+pub use source::SourceRead;
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::Arc,
 };
+pub(crate) use synthesis::synthesize;
+pub use synthesis::{Judgment, Synthesis};
 
 pub const SCOPE: &str = "science-definition/1";
 pub const METHOD: &str = "defined-rule";
+pub const EVIDENCE_RULE_ROLE: &str = "evidence-rule";
+pub const REPORT_ROLE: &str = "report-rule";
 pub const RULE_ROLE: &str = "science-rule";
 pub const ADMISSION_ROLE: &str = "admit-definition";
+pub const ARGUMENT_ROLE: &str = "admit-argument";
+pub const MAPPING_ROLE: &str = "admit-mapping";
+pub const SELECTOR_ROLE: &str = "compare-selector";
+pub const RELATION_ROLE: &str = "use-relation";
+pub const EXECUTION_ROLE: &str = "admit-procedure";
+pub const MACHINE_ROLE: &str = "run-machine";
+pub const WASM_ROLE: &str = "run-wasm";
+pub const AUDITOR_ROLE: &str = "admit-auditor";
+pub const WASM_ABI: &str = "nao-wasm/1";
+pub const MAX_MODULE_BYTES: usize = 1024 * 1024;
+pub const MAX_VALUE_BYTES: usize = 4 * 1024 * 1024;
+pub const SYNTHESIS_ROLE: &str = "synthesis";
+pub const JUDGMENT_ROLE: &str = "judgment";
+pub const CLAIM_INPUT_ROLE: &str = "claim-input";
+pub const GOAL_TYPE_ROLE: &str = "goal-type";
 pub const GOAL_PREDICATE: &str = "derivable";
+pub(crate) const STUDY_ROLES: &[&str] = &["question", "plan", "context"];
 pub const MAX_DEPTH: usize = 16;
 pub const MAX_STEPS: usize = 256;
 pub const MAX_ITEMS: usize = 1024;
@@ -42,11 +102,15 @@ pub const MAX_RESULT_NODES: usize = 8192;
 pub const MAX_LINKS: usize = MAX_ITEMS + 3;
 
 impl Document {
-    pub(crate) fn definition_history(&self, edge: &crate::profile::Link) -> bool {
-        self.kind == Kind::Profile
-            && self.scope == SCOPE
-            && edge.role == "previous-version"
-            && edge.qualifier.is_empty()
+    /// A text note carries no operands. An observation or derivation used
+    /// as context must itself be an input of the calculation.
+    fn data_context(&self) -> bool {
+        matches!(self.kind, Kind::Occurrence | Kind::Derivation)
+            && !(self.fields.len() == 1
+                && self.text_field("note").is_some()
+                && self.inputs.iter().all(|edge| {
+                    !self.is_premise(edge) || matches!(edge.role.as_str(), "question" | "plan")
+                }))
     }
 
     pub(crate) fn science_rules(&self) -> impl Iterator<Item = &crate::profile::Link> {
@@ -60,97 +124,147 @@ impl Document {
     }
 }
 
-/// Stable reasons for an open calculation, also used by the CLI and open tasks.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Problem {
-    Invalid,
-    InvalidDefinition(Id),
-    Unavailable(Id),
-    Unadmitted(Id),
-    OutsideScope,
-    Incompatible,
-    Arithmetic,
-    Prerequisite,
-    NoCase(Id),
-    SourceMismatch(Id),
-    ConclusionMismatch,
-    Budget,
-    Depth,
-    Limit,
-}
-impl Problem {
-    pub fn code(self) -> &'static str {
-        match self {
-            Invalid => "invalid_science_record",
-            InvalidDefinition(_) => "invalid_science_definition",
-            Unavailable(_) => "science_input_unavailable",
-            Unadmitted(_) => "unadmitted_definition",
-            OutsideScope => "outside_science_scope",
-            Incompatible => "incompatible_science_types",
-            Arithmetic => "undefined_arithmetic",
-            Prerequisite => "unmet_prerequisite",
-            NoCase(_) => "no_matching_case",
-            SourceMismatch(_) => "source_bytes_mismatch",
-            ConclusionMismatch => "conclusion_mismatch",
-            Budget => "science_budget_exhausted",
-            Depth => "science_depth_limit",
-            Limit => "science_limit",
+// The input carried by each reason is part of the CLI and open-task contract.
+macro_rules! problems {
+    ($($plain:ident => $code:literal,)* ; $($bound:ident => $reason:literal,)*) => {
+        /// Stable reasons for an open calculation.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+        pub enum Problem {
+            $(#[error($code)] $plain,)*
+            $(#[error($reason)] $bound(Id),)*
         }
-    }
-    pub fn input(self) -> Option<Id> {
-        match self {
-            InvalidDefinition(id)
-            | Unavailable(id)
-            | Unadmitted(id)
-            | NoCase(id)
-            | SourceMismatch(id) => Some(id),
-            _ => None,
+        impl Problem {
+            #[cfg(feature = "cli")]
+            pub(crate) fn catalogue() -> serde_json::Value {
+                serde_json::json!({"without_input": [$($code,)*], "with_input": [$($reason,)*]})
+            }
+            pub fn code(self) -> &'static str {
+                match self {
+                    $(Self::$plain => $code,)*
+                    $(Self::$bound(_) => $reason,)*
+                }
+            }
+            pub fn input(self) -> Option<Id> {
+                match self {
+                    $(Self::$bound(id) => Some(id),)*
+                    _ => None,
+                }
+            }
         }
-    }
+    };
 }
-impl std::fmt::Display for Problem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.code())
-    }
-}
-impl std::error::Error for Problem {}
 
-/// Numbers are in the quantity's reference scale unless a unit was requested.
-/// Groups retain their record identity. Terms have structural equality and
-/// share immutable subtrees during evaluation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Value {
-    Number {
-        quantity: Id,
-        value: Fraction,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        unit: Option<Id>,
-    },
-    Symbol {
-        vocabulary: Id,
-        term: String,
-    },
-    Group {
-        schema: Id,
-        record: Id,
-    },
-    Term {
-        schema: Id,
-        constructor: String,
-        args: Arc<[Value]>,
-    },
-    Truth {
-        value: bool,
-    },
+problems! {
+    Invalid => "invalid_science_record",
+    SelectionMismatch => "synthesis_argument_mismatch",
+    JudgmentIncomplete => "judgment_evidence_incomplete",
+    TypedJudgment => "typed_judgment_has_no_standing",
+    Challenged => "synthesis_premise_challenged",
+    OutsideScope => "outside_science_scope",
+    Incompatible => "incompatible_science_types",
+    UnsupportedUnit => "unsupported_unit",
+    Arithmetic => "undefined_arithmetic",
+    Prerequisite => "unmet_prerequisite",
+    ConclusionMismatch => "conclusion_mismatch",
+    Budget => "science_budget_exhausted",
+    Depth => "science_depth_limit",
+    Limit => "science_limit",
+    ;
+    InvalidDefinition => "invalid_science_definition",
+    Unavailable => "science_input_unavailable",
+    Unadmitted => "unadmitted_definition",
+    UnadmittedArgument => "unadmitted_argument",
+    UncheckedArgument => "unchecked_argument_value",
+    UnadmittedMapping => "unadmitted_mapping",
+    UncheckedSource => "source_bytes_unchecked",
+    UnadmittedAuditor => "unadmitted_auditor",
+    AuditRequired => "source_audit_required",
+    AuditFailed => "source_audit_failed",
+    UnverifiedExecution => "execution_proof_required",
+    InvalidExecution => "invalid_execution_proof",
+    InvalidRange => "invalid_source_range",
+
+    InvalidProposals => "invalid_generated_plans",
+
+    ByteBudget => "source_byte_budget_exhausted",
+    UnapprovedMachine => "machine_not_authorized",
+    MachineLimit => "machine_transition_limit",
+    UnapprovedModule => "wasm_not_authorized",
+    InvalidModule => "invalid_wasm_module",
+    ModuleLimit => "wasm_fuel_exhausted",
+    ModuleMemory => "wasm_memory_limit",
+    ModuleTrap => "wasm_execution_trap",
+    ModuleOutput => "invalid_wasm_result",
+    InvalidEncoding => "invalid_typed_bytes",
+    NoCase => "no_matching_case",
+    SourceMismatch => "source_bytes_mismatch",
+    UnboundEvidence => "unbound_scientific_evidence",
 }
+
+crate::profile::unique_json::exact_enum! {
+    /// Numbers are in the quantity's reference scale unless a unit was requested.
+    /// Groups retain their record identity. Terms have structural equality and
+    /// share immutable subtrees during evaluation.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Value {
+        Number {
+            quantity: Id,
+            #[serde(deserialize_with = "Fraction::buffered")]
+            value: Fraction,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            unit: Option<Id>,
+        },
+        Symbol {
+            vocabulary: Id,
+            term: String,
+        },
+        Bytes {
+            schema: Id,
+            #[serde(rename = "hex", with = "portable::octets")]
+            data: Arc<[u8]>,
+        },
+        /// Canonical field bytes internally. The wire value is a JSON subtree.
+        Json {
+            schema: Id,
+            #[serde(rename = "value", with = "portable::json_data")]
+            data: Arc<[u8]>,
+        },
+        Group {
+            schema: Id,
+            record: Id,
+        },
+        Term {
+            schema: Id,
+            constructor: String,
+            args: Arc<[Value]>,
+        },
+        Unknown,
+        Truth {
+            value: bool,
+        },
+    }
+}
+
 impl Value {
+    /// A closed result can leave an evaluation without borrowing a group's
+    /// in-memory members. Unknown is never an observed training value.
+    pub(crate) fn closed(&self) -> bool {
+        match self {
+            Self::Unknown | Self::Group { .. } => false,
+            Self::Term { args, .. } => args.iter().all(Self::closed),
+            _ => true,
+        }
+    }
     fn kind(&self) -> Option<Id> {
         match self {
             Self::Number { quantity, .. } => Some(*quantity),
             Self::Symbol { vocabulary, .. } => Some(*vocabulary),
-            Self::Group { schema, .. } | Self::Term { schema, .. } => Some(*schema),
-            Self::Truth { .. } => None,
+            Self::Group { schema, .. }
+            | Self::Term { schema, .. }
+            | Self::Bytes { schema, .. }
+            | Self::Json { schema, .. } => Some(*schema),
+            Self::Truth { .. } | Self::Unknown => None,
         }
     }
     fn number(&self) -> Result<(Id, Fraction)> {
@@ -164,6 +278,15 @@ impl Value {
         };
         Ok((*quantity, *value))
     }
+    fn standing(&self) -> Result<Standing> {
+        Ok(match self {
+            Self::Unknown => Standing::Unresolved,
+            Self::Truth { value: true } => Standing::Supported,
+            Self::Truth { value: false } => Standing::Refuted,
+            _ => bail!(Incompatible),
+        })
+    }
+
     fn truth(&self) -> Result<bool> {
         let Self::Truth { value } = self else {
             bail!(Incompatible)
@@ -173,77 +296,144 @@ impl Value {
 }
 
 /// A reproducible calculation, separate from a claim's scientific standing.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Calculation {
     pub value: Value,
     pub definitions: BTreeSet<Id>,
     /// Admitted premises read while evaluating guards and selected results.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub assumptions: BTreeSet<Id>,
     pub derivations: BTreeMap<Id, Value>,
     /// Each pair identifies the citing occurrence and its original source.
     pub sources: BTreeSet<(Id, Id)>,
     /// Occurrences whose token expansion matched the complete cited blob.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub matched_source_bytes: BTreeSet<Id>,
+    /// Checked excerpts and source programs, keyed by occurrence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_reads: BTreeMap<Id, SourceRead>,
+    /// Verified external readback signatures by citing observation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub executions: BTreeMap<Id, Id>,
+    /// Recipient-approved recomputations that accepted each observed value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audits: BTreeMap<Id, BTreeSet<Id>>,
+    /// Explicit cross-study mappings and the exact records they imported.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mappings: BTreeMap<Id, Id>,
+    /// Transitions used across all invocations of each authorized machine.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub machines: BTreeMap<Id, MachineUse>,
+    /// Actual metered use of each portable program, including type validators.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wasm: BTreeMap<Id, WasmUse>,
     pub operations: usize,
 }
 
+impl Calculation {
+    /// Each recipient enforces its own ceilings. Compare the work actually
+    /// performed, including intermediate results and every source binding.
+    pub(crate) fn same_evidence(&self, checked: &Self) -> bool {
+        self.value == checked.value
+            && self.definitions == checked.definitions
+            && self.assumptions == checked.assumptions
+            && self.derivations == checked.derivations
+            && self.sources == checked.sources
+            && self.matched_source_bytes == checked.matched_source_bytes
+            && self.source_reads == checked.source_reads
+            && self.executions == checked.executions
+            && self.audits == checked.audits
+            && self.mappings == checked.mappings
+            && self.operations == checked.operations
+            && self.machines.len() == checked.machines.len()
+            && self.machines.iter().all(|(id, usage)| {
+                usage.transitions <= usage.limit
+                    && checked.machines.get(id).is_some_and(|other| {
+                        usage.calls == other.calls && usage.transitions == other.transitions
+                    })
+            })
+            && self.wasm.len() == checked.wasm.len()
+            && self.wasm.iter().all(|(id, usage)| {
+                usage.fuel <= usage.limit.fuel
+                    && usage.peak_pages <= usage.limit.pages
+                    && checked.wasm.get(id).is_some_and(|other| {
+                        usage.calls == other.calls
+                            && usage.fuel == other.fuel
+                            && usage.peak_pages == other.peak_pages
+                    })
+            })
+    }
+}
+
 type Documents = BTreeMap<Id, Document>;
+
+/// Every byte read passes through the caller's pinned, budgeted view.
+pub(crate) struct Inputs<'a> {
+    pub docs: &'a Documents,
+    pub read_blob: Option<&'a mut dyn FnMut(Id) -> Result<Vec<u8>>>,
+}
+
+// A projected series can supply different declared types to several parameters.
+enum Members<'a> {
+    Fields(definition::Named<'a>),
+    Items(Rc<[Value]>),
+}
 
 /// One independent evaluation. Admission and caches never survive a change
 /// of policy, horizon, subject or scope.
 struct Engine<'a> {
     docs: &'a Documents,
-    subject: &'a str,
-    scope: &'a str,
-    admitted: BTreeSet<Id>,
+    read_blob: Option<&'a mut dyn FnMut(Id) -> Result<Vec<u8>>>,
+    target: &'a Document,
+    grants: policy::Grants,
     types: BTreeMap<Id, Rc<Type>>,
+    definitions: BTreeSet<Id>,
+    mappings: BTreeMap<Id, Id>,
     assumptions: BTreeSet<Id>,
     values: BTreeMap<Id, Value>,
+    contexts: BTreeSet<Id>,
+    groups: BTreeMap<(Id, Id), Members<'a>>,
     sources: BTreeSet<(Id, Id)>,
     matched_source_bytes: BTreeSet<Id>,
+    source_reads: BTreeMap<Id, SourceRead>,
+    executions: BTreeMap<Id, Id>,
+    audits: BTreeMap<Id, BTreeSet<Id>>,
     budget: usize,
     operations: usize,
 }
 
 impl<'a> Engine<'a> {
     fn new(
-        docs: &'a Documents,
+        inputs: Inputs<'a>,
         policy: &Document,
         target: &'a Document,
         budget: usize,
     ) -> Result<Self> {
-        ensure!(
-            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-            Invalid
-        );
-        let mut admitted = BTreeSet::new();
-        for edge in policy.inputs.iter().filter(|e| e.role == ADMISSION_ROLE) {
-            ensure!(
-                edge.qualifier.is_empty()
-                    && edge.target.is_record()
-                    && admitted.insert(edge.target),
-                Invalid
-            );
-        }
         Ok(Self {
-            docs,
-            subject: &target.subject,
-            scope: &target.scope,
-            admitted,
+            docs: inputs.docs,
+            read_blob: inputs.read_blob,
+            target,
+            grants: policy::Grants::read(policy)?,
             types: BTreeMap::new(),
+            definitions: BTreeSet::new(),
+            mappings: BTreeMap::new(),
             assumptions: BTreeSet::new(),
             values: BTreeMap::new(),
+            contexts: BTreeSet::new(),
+            groups: BTreeMap::new(),
             sources: BTreeSet::new(),
             matched_source_bytes: BTreeSet::new(),
+            source_reads: BTreeMap::new(),
+            executions: BTreeMap::new(),
+            audits: BTreeMap::new(),
             budget,
             operations: 0,
         })
     }
 
     fn charge(&mut self, depth: usize) -> Result<()> {
-        ensure!(depth <= MAX_DEPTH, Depth);
+        ensure!(depth <= self.grants.limits.depth, Depth);
         self.spend(1)
     }
 
@@ -257,7 +447,69 @@ impl<'a> Engine<'a> {
         self.docs.get(&id).context(Unavailable(id))
     }
 
+    /// An original remains a required operand whether named by the
+    /// proposition, the argument or an intermediate observation.
+    fn require_originals(&mut self, source: &Document) -> Result<()> {
+        for edge in &source.inputs {
+            let selected = match source.kind {
+                Kind::Claim => matches!(
+                    edge.role.as_str(),
+                    "context" | "source-input" | "calibration"
+                ),
+                Kind::Argument => matches!(edge.role.as_str(), "context" | "source-input"),
+                _ => source.is_premise(edge) && edge.role != "calibration",
+            };
+            if selected && edge.target.is_record() {
+                self.spend(1)?;
+                let doc = self.document(edge.target)?;
+                if doc.data_context()
+                    || matches!(
+                        doc.kind,
+                        Kind::Calibration | Kind::Guarantee | Kind::Mapping
+                    )
+                {
+                    self.contexts.insert(edge.target);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn group_value(&mut self, schema: Id, record: Id, members: Members<'a>) -> Value {
+        self.groups.insert((schema, record), members);
+        Value::Group { schema, record }
+    }
+
     fn finish(self, value: Value) -> Result<Calculation> {
+        // A context may be bound later in the same calculation. Check after
+        // evaluating every parameter so that their order is immaterial.
+        for id in self.contexts {
+            ensure!(self.values.contains_key(&id), UnboundEvidence(id));
+        }
+        if self.grants.require_audit
+            && let Some(&(record, _)) = self
+                .sources
+                .iter()
+                .find(|(record, _)| !self.audits.contains_key(record))
+        {
+            bail!(AuditRequired(record))
+        }
+        if self.grants.require_execution
+            && let Some(&(record, _)) = self
+                .sources
+                .iter()
+                .find(|(record, _)| !self.executions.contains_key(record))
+        {
+            bail!(UnverifiedExecution(record));
+        }
+        if self.grants.require_source_bytes
+            && let Some(&(record, _)) = self.sources.iter().find(|(record, _)| {
+                !self.matched_source_bytes.contains(record)
+                    && !self.source_reads.contains_key(record)
+            })
+        {
+            bail!(UncheckedSource(record));
+        }
         let derivations: BTreeMap<_, _> = self
             .values
             .into_iter()
@@ -265,90 +517,189 @@ impl<'a> Engine<'a> {
             .collect();
         let mut remaining = MAX_RESULT_NODES;
         for result in derivations.values().chain([&value]) {
-            if matches!(result, Value::Term { .. }) {
-                result.count_nodes(0, &mut remaining)?;
+            if matches!(
+                result,
+                Value::Term { .. } | Value::Bytes { .. } | Value::Json { .. }
+            ) {
+                result.count_nodes(self.grants.limits.depth, &mut remaining)?;
             }
         }
         Ok(Calculation {
             value,
-            definitions: self.types.into_keys().collect(),
+            definitions: self.definitions,
+            mappings: self.mappings,
             assumptions: self.assumptions,
             derivations,
             sources: self.sources,
             matched_source_bytes: self.matched_source_bytes,
+            source_reads: self.source_reads,
+            executions: self.executions,
+            audits: self.audits,
+            wasm: self
+                .grants
+                .wasm
+                .into_iter()
+                .filter(|(_, usage)| usage.calls != 0)
+                .collect(),
+            machines: self
+                .grants
+                .machines
+                .into_iter()
+                .filter(|(_, usage)| usage.calls != 0)
+                .collect(),
             operations: self.operations,
+        })
+    }
+
+    fn study_bindings(&mut self, doc: &'a Document) -> Result<Bindings<'a>> {
+        let mut links = Bindings::new(doc)?;
+        self.bind_study(doc, &mut links)?;
+        Ok(links)
+    }
+
+    /// Study links are premises for access and notices, never program arguments.
+    fn bind_study(&mut self, doc: &Document, links: &mut Bindings<'_>) -> Result<()> {
+        for &role in STUDY_ROLES {
+            if !links.contains(role) {
+                continue;
+            }
+            let id = links.one(role)?;
+            ensure!(id.is_record(), Invalid);
+            self.spend(1)?;
+            let context = self.document(id)?;
+            let valid = match context.kind {
+                Kind::Question => role == "question" || role == "context",
+                Kind::Plan => role == "plan" || role == "context",
+                Kind::Occurrence | Kind::Derivation => role == "context",
+                _ => false,
+            };
+            ensure!(valid, Invalid);
+            ensure!(context.same_context(self.target), OutsideScope);
+            if context.data_context() {
+                self.contexts.insert(id);
+            }
+        }
+        self.bind_relations(doc, links)
+    }
+
+    fn symbol(&self, vocabulary: Id, term: &str) -> Result<Value> {
+        ensure!(
+            matches!(&*self.types[&vocabulary], Type::Vocabulary(terms) if terms.contains(term)),
+            Incompatible
+        );
+        Ok(Value::Symbol {
+            vocabulary,
+            term: term.to_owned(),
         })
     }
 
     fn data(&mut self, id: Id, depth: usize) -> Result<Value> {
         self.charge(depth)?;
+        // A previous import cannot authorize another path to the same value.
+        let doc = self.document(id)?;
+        ensure!(doc.same_context(self.target), OutsideScope);
         if let Some(value) = self.values.get(&id) {
             return Ok(value.clone());
         }
-        let doc = self.document(id)?;
-        ensure!(
-            doc.subject == self.subject && doc.scope == self.scope,
-            OutsideScope
-        );
-        let mut links = Bindings::new(doc)?;
+        let mut links = self.study_bindings(doc)?;
         let value = match doc.kind {
+            Kind::Mapping => self.mapped(id, doc, &mut links, depth + 1)?,
+            Kind::Derivation if links.contains("audit-source") => {
+                ensure!(doc.fields.is_empty(), Invalid);
+                self.audit(
+                    links.one("observation")?,
+                    links.one("audit-source")?,
+                    depth + 1,
+                )?
+            }
             Kind::Derivation => {
                 ensure!(doc.fields.is_empty(), Invalid);
                 let method = links.one("method")?;
                 let inputs = links.take("input");
-                let value = self.apply(method, inputs, depth + 1)?;
+                let definition = self.definition(method, depth + 1)?;
+                let value = self.apply_bound(definition.function()?, inputs, depth + 1)?;
                 ensure!(value.kind().is_some(), Incompatible);
                 value
             }
+            Kind::Occurrence if links.contains("interpret") => {
+                self.interpret_source(id, doc, &mut links, depth + 1)?
+            }
             Kind::Occurrence if links.contains("unit") => {
-                self.cite(id, doc, &mut links)?;
+                ensure!(doc.fields.len() == 1, Invalid);
+                self.cite(id, &mut links)?;
                 let unit = links.one("unit")?;
                 self.normalize(unit, doc.field("value").context(Invalid)?, depth + 1)?
             }
             Kind::Occurrence => {
                 let schema = links.one("type")?;
                 match &*self.definition(schema, depth + 1)? {
+                    kind if kind.accepts_bytes() => {
+                        ensure!(
+                            doc.fields
+                                .keys()
+                                .all(|k| matches!(k.as_str(), "byte_range" | "value")),
+                            Invalid
+                        );
+                        let source = self.cite(id, &mut links)?;
+                        let bytes = self.read_source(id, doc, source, None)?;
+                        ensure!(bytes.len() <= self.grants.limits.source_bytes, Limit);
+                        let bytes: Arc<[u8]> = bytes.into();
+                        let result = self.typed_bytes(schema, bytes.clone(), depth + 1)?;
+                        if bytes.len() == self.source_reads[&id].total_bytes
+                            && !matches!(&result,Value::Json {data,..} if *data!=bytes)
+                        {
+                            self.matched_source_bytes.insert(id);
+                        }
+                        if let Some(raw) = doc.fields.get("value") {
+                            let agrees = match &result {
+                                Value::Json { .. } => *raw == result.json_output()?,
+                                _ => raw.as_str() == Some(hex::encode(bytes).as_str()),
+                            };
+                            ensure!(agrees, SourceMismatch(id));
+                        }
+                        result
+                    }
                     Type::Datatype(datatype) => {
-                        let source = self.cite(id, doc, &mut links)?;
+                        let source = self.cite(id, &mut links)?;
+                        ensure!(
+                            doc.fields.len() == 1
+                                || (datatype.encoded()
+                                    && doc.fields.len() == 2
+                                    && doc.fields.contains_key("byte_range")),
+                            Invalid
+                        );
                         let term = doc.fields.get("value").context(Invalid)?;
                         let value =
                             self.observed_term(schema, term, links.take("input"), depth + 1)?;
                         if datatype.encoded() {
-                            self.match_source(id, source, &value)?;
+                            self.match_source(id, doc, source, &value)?;
                         }
                         value
                     }
-                    Type::Vocabulary(terms) => {
-                        self.cite(id, doc, &mut links)?;
-                        let term: String = doc.field("value").context(Invalid)?;
-                        ensure!(terms.contains(&term), Incompatible);
-                        Value::Symbol {
-                            vocabulary: schema,
-                            term,
-                        }
+                    Type::Vocabulary(_) => {
+                        ensure!(doc.fields.len() == 1, Invalid);
+                        self.cite(id, &mut links)?;
+                        self.symbol(schema, doc.field("value").context(Invalid)?)?
                     }
                     Type::Structure(fields) => {
                         ensure!(doc.fields.is_empty(), Invalid);
-                        for (name, kind) in fields {
-                            let child = links.named("field", name)?;
-                            ensure!(
-                                self.data(child, depth + 1)?.kind() == Some(*kind),
-                                Incompatible
-                            );
+                        let members = links.take("field");
+                        for (name, &kind) in fields {
+                            let child = *members.get(name.as_str()).context(Invalid)?;
+                            self.member(child, kind, depth + 1)?;
                         }
-                        Value::Group { schema, record: id }
+                        ensure!(members.len() == fields.len(), Invalid);
+                        self.group_value(schema, id, Members::Fields(members))
                     }
                     Type::Sequence(kind) => {
                         ensure!(doc.fields.is_empty(), Invalid);
                         let items = links.indexed("item")?;
                         ensure!(!items.is_empty(), Invalid);
-                        for item in items {
-                            ensure!(
-                                self.data(item, depth + 1)?.kind() == Some(*kind),
-                                Incompatible
-                            );
+                        for &item in &items {
+                            self.member(item, *kind, depth + 1)?;
                         }
-                        Value::Group { schema, record: id }
+                        let members = items.iter().map(|key| self.values[key].clone()).collect();
+                        self.group_value(schema, id, Members::Items(members))
                     }
                     _ => bail!(Incompatible),
                 }
@@ -356,17 +707,82 @@ impl<'a> Engine<'a> {
             _ => bail!(Invalid),
         };
         links.finish()?;
+        // A typed copy of another measurement must reproduce its normalized
+        // value. Express a transformation as a derivation on the original.
+        if doc.kind == Kind::Occurrence
+            && let Some(source) = doc.optional("source-input")?.filter(|id| id.is_record())
+        {
+            match self.document(source)?.kind {
+                Kind::Occurrence | Kind::Derivation | Kind::Mapping => {
+                    let original = self.data(source, depth + 1).map_err(|error| {
+                        if error.downcast_ref::<Problem>() == Some(&Invalid) {
+                            UnboundEvidence(source).into()
+                        } else {
+                            error
+                        }
+                    })?;
+                    ensure!(self.same(&value, &original)?, SourceMismatch(id));
+                }
+                Kind::Calibration | Kind::Guarantee => bail!(UnboundEvidence(source)),
+                _ => {}
+            }
+        }
         ensure!(self.values.len() < MAX_ITEMS, Limit);
         self.values.insert(id, value.clone());
         Ok(value)
     }
 
-    fn cite(&mut self, id: Id, doc: &Document, links: &mut Bindings<'_>) -> Result<Id> {
-        ensure!(doc.fields.len() == 1, Invalid);
+    fn member(&mut self, id: Id, kind: Id, depth: usize) -> Result<()> {
+        ensure!(self.data(id, depth)?.kind() == Some(kind), Incompatible);
+        Ok(())
+    }
+
+    fn cite(&mut self, id: Id, links: &mut Bindings<'_>) -> Result<Id> {
+        if links.contains("selector-profile") {
+            let pin = links.one("selector-profile")?;
+            let raw = self
+                .document(id)?
+                .inputs
+                .iter()
+                .find(|edge| edge.role == "source-input")
+                .context(Invalid)?;
+            ensure!(selector::cites_profile(&raw.qualifier, pin), Invalid);
+        }
         let source = links.source()?;
+        if links.contains("execution-proof") {
+            self.check_execution(id, source, links.one("execution-proof")?)?;
+        }
         self.sources.insert((id, source));
         Ok(source)
     }
+}
+
+/// Load a bounded graph without allowing a program to name an object
+/// outside its declared inputs. A missing grant is not a partial value.
+pub(crate) fn load_inputs(
+    horizon: &crate::store::InventoryReader<'_>,
+    roots: &[Id],
+    budget: usize,
+    bytes: &mut ReadBudget,
+) -> Result<Documents> {
+    ensure!(budget <= crate::evaluation::MAX_EVALUATION_STEPS, Limit);
+    let mut docs = Documents::new();
+    let walk = Archive::walk_inputs(roots, budget, crate::store::EVIDENCE_DEPTH, |id| {
+        let raw = horizon.resolve_bounded(id, bytes)?;
+        if !id.is_record() {
+            return Ok(vec![]);
+        }
+        let record = Record::decode(&raw)?;
+        docs.insert(id, Document::decode(&record)?);
+        Ok(record.inputs().collect())
+    })
+    .context(Limit)?;
+    ensure!(walk.step_budget.is_empty(), Budget);
+    ensure!(walk.depth_limit.is_empty(), Depth);
+    if let Some(&id) = walk.closure.frontier.keys().next() {
+        bail!(Unavailable(id))
+    }
+    Ok(docs)
 }
 
 impl Archive {
@@ -374,25 +790,8 @@ impl Archive {
     /// permissions, transitive admission or assertion of validity. For notice
     /// keys and other conditions use the ordinary research policy document.
     pub fn science_policy(&self, receiver: &str, definitions: &[Id], access: Id) -> Result<Id> {
-        let ids: BTreeSet<_> = definitions.iter().copied().collect();
-        ensure!(
-            label(receiver)
-                && ids.len() == definitions.len()
-                && ids.iter().all(|id| id.is_record()),
-            Invalid
-        );
-        let links = ids
-            .into_iter()
-            .map(|id| crate::profile::link(ADMISSION_ROLE, id))
-            .collect();
         self.document(
-            &Document::new(
-                Kind::Policy,
-                receiver,
-                RESEARCH_POLICY,
-                serde_json::json!({"keys":{}}),
-                links,
-            )?,
+            &Permissions::default().document(receiver, definitions)?,
             access,
         )
     }
@@ -410,7 +809,7 @@ impl Archive {
         self.with_read_view(|| {
             ensure!(budget <= crate::evaluation::MAX_EVALUATION_STEPS, Limit);
             let horizon = self.inventory_reader(head)?;
-            let mut bytes = InventoryReadBudget::new(crate::evaluation::default_byte_limit());
+            let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
             let policy = horizon.read_bounded(policy, &mut bytes).map_err(|e| {
                 if e.is::<InventoryBudgetExceeded>() {
                     Limit
@@ -420,25 +819,18 @@ impl Archive {
             })?;
             let mut roots = vec![input];
             roots.extend(unit);
-            let mut docs = Documents::new();
-            let walk = Self::walk_inputs(&roots, budget, 48, |id| {
-                let raw = horizon.resolve_bounded(id, &mut bytes)?;
-                if !id.is_record() {
-                    return Ok(vec![]);
-                }
-                let record = Record::decode(&raw)?;
-                // The walk also verifies the profile bytes and the access descriptor.
-                docs.insert(id, Document::decode(&record)?);
-                Ok(record.inputs().collect())
-            })
-            .context(Limit)?;
-            ensure!(walk.step_budget.is_empty(), Budget);
-            ensure!(walk.depth_limit.is_empty(), Depth);
-            if let Some(&id) = walk.closure.frontier.keys().next() {
-                bail!(Unavailable(id))
-            }
+            let docs = load_inputs(&horizon, &roots, budget, &mut bytes)?;
             let target = docs.get(&input).context(Invalid)?;
-            let mut engine = Engine::new(&docs, &policy, target, budget)?;
+            let mut read = |id| horizon.resolve_bounded(id, &mut bytes);
+            let mut engine = Engine::new(
+                Inputs {
+                    docs: &docs,
+                    read_blob: Some(&mut read),
+                },
+                &policy,
+                target,
+                budget,
+            )?;
             let value = engine.data(input, 0)?;
             let result = if let Some(unit) = unit {
                 engine.convert(value, unit)?
@@ -451,53 +843,224 @@ impl Archive {
 }
 
 /// Assessment already verified the evidence closure, access and notice search.
-pub(crate) fn evaluate(
-    docs: &Documents,
+pub(crate) fn evaluate<'a>(
+    inputs: Inputs<'a>,
     policy: &Document,
-    claim: &Document,
-    argument: &Document,
+    claim: &'a Document,
+    (argument, id): (&'a Document, Id),
+    corrections: &[Id],
+    receipt: &mut Receipt,
     budget: usize,
-) -> Result<(Calculation, bool)> {
-    let mut engine = Engine::new(docs, policy, claim, budget)?;
-    let rule = claim.one(RULE_ROLE).context(Invalid)?;
-    let predicate = claim
-        .fields
-        .get("predicate")
-        .and_then(|v| v.as_str())
-        .context(Invalid)?;
-    let goal = claim.fields.get("goal");
-    if predicate == GOAL_PREDICATE {
+) -> Result<(Calculation, Vec<Standing>)> {
+    let mut engine = Engine::new(inputs, policy, claim, budget)?;
+    let predicate = claim.text_field("predicate").context(Invalid)?;
+    let pinned = claim.has_science_rule();
+    let report = claim.optional(REPORT_ROLE).context(Invalid)?;
+    let application = claim.optional(EVIDENCE_RULE_ROLE).context(Invalid)?;
+    if !pinned && report.is_none() && application.is_none() {
         ensure!(
-            claim.fields.len() == 2 && goal.is_some_and(|v| v.is_array()),
-            Invalid
+            engine.grants.arguments.contains(&id),
+            UnadmittedArgument(id)
         );
-    } else {
+    }
+    let rule = argument.one(RULE_ROLE).context(Invalid)?;
+    if pinned {
+        ensure!(claim.one(RULE_ROLE).context(Invalid)? == rule, Invalid);
+    }
+    let goal = claim.fields.get("goal");
+    let mut schemas = claim.inputs.iter().filter(|e| e.role == GOAL_TYPE_ROLE);
+    let schema = schemas.next();
+    ensure!(
+        schemas.next().is_none() && schema.is_none_or(|e| e.qualifier.is_empty()),
+        Invalid
+    );
+    let definition = engine.definition(rule, 0)?;
+    let Type::Program(program) = &*definition else {
+        bail!(Incompatible)
+    };
+    if report.is_none() {
+        engine.require_originals(claim)?;
+        if program.predicate.is_some() {
+            engine.require_originals(argument)?;
+        }
+    }
+    if let Some(expected) = application {
         ensure!(
-            label(predicate) && goal.is_none() && claim.fields.values().all(|v| v.is_string()),
+            !pinned
+                && report.is_none()
+                && expected == rule
+                && program.predicate.is_some()
+                && claim
+                    .inputs
+                    .iter()
+                    .filter(|e| e.role == EVIDENCE_RULE_ROLE)
+                    .all(|e| e.qualifier.is_empty()),
             Invalid
         );
     }
-    ensure!(
-        argument.fields.iter().all(|(name, value)| {
-            matches!(name.as_str(), "method" | "origin") && value.as_str().is_some_and(label)
-        }),
-        Invalid
-    );
-    let mut bindings = Bindings::new(argument)?;
-    bindings.one("claim")?;
-    ensure!(bindings.one(RULE_ROLE)? == rule, Invalid);
-    let inputs = bindings.take("input");
-    bindings.finish()?;
-    let result = engine.apply(rule, inputs, 0)?;
-    let verdict = if let Some(goal) = goal {
-        let Value::Term { schema, .. } = &result else {
+    if argument.calibrated() || claim.score_only() {
+        ensure!(program.predicate.is_some() && report.is_none(), Invalid);
+    }
+    if predicate == GOAL_PREDICATE {
+        ensure!(
+            program.predicate.is_none()
+                && claim.fields.len() == 2
+                && goal.is_some_and(|v| v.is_array())
+                && (pinned || schema.is_some()),
+            Invalid
+        );
+    } else {
+        ensure!(
+            label(predicate) && schema.is_none() && goal.is_none(),
+            Invalid
+        );
+        match &program.predicate {
+            Some(rule) => ensure!(rule.name == predicate, Invalid),
+            None => ensure!(
+                report.is_some()
+                    || argument.roles(CLAIM_INPUT_ROLE).next().is_some()
+                    || claim.fields.values().all(|v| v.is_string()),
+                Invalid
+            ),
+        }
+    }
+    let mut reports = Vec::new();
+    let mut alternatives = Vec::new();
+    let result = if let Some(validator) = report {
+        ensure!(
+            validator == rule && !pinned && goal.is_none() && schema.is_none(),
+            Invalid
+        );
+        reports = engine.reports(program, argument, id)?;
+        Value::Truth { value: true }
+    } else if let Some(predicate) = &program.predicate {
+        ensure!(
+            argument
+                .inputs
+                .iter()
+                .filter(|e| e.role == RULE_ROLE || e.role == "claim")
+                .all(|e| e.qualifier.is_empty()),
+            Invalid
+        );
+        let mut common = None;
+        let mut used = Vec::new();
+        for (index, correction) in corrections
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(corrections.is_empty().then_some(None))
+            .enumerate()
+        {
+            let mut evidence = evidence::Evidence {
+                predicate,
+                argument,
+                id,
+                receipt,
+                correction,
+                initial: index == 0,
+                roles: BTreeSet::new(),
+                ranges: None,
+                score: None,
+                custody: policy.text_field("acquisition_basis") == Some("admitted-custody"),
+            };
+            let value = engine.run(program, &[], 0, Some(&mut evidence))?;
+            for original in std::mem::take(&mut engine.contexts) {
+                ensure!(
+                    engine.sources.contains(&(id, original)),
+                    UnboundEvidence(original)
+                );
+            }
+            let result = value.standing()?;
+            ensure!(!claim.score_only() || evidence.score.is_some(), Invalid);
+            // Every correction runs the same statically bound program, with
+            // the same operand roles. Reject even an alias of a checked record
+            // if it was supplied in an unused role.
+            if index == 0 && (argument.calibrated() || application.is_some()) {
+                // A claimant may pin a subset of the original operands. Each
+                // pin must actually participate, even for an unfamiliar role.
+                for edge in &claim.inputs {
+                    if !matches!(
+                        edge.role.as_str(),
+                        RULE_ROLE | EVIDENCE_RULE_ROLE | "question" | "plan"
+                    ) {
+                        ensure!(
+                            evidence.roles.contains(&edge.role)
+                                && engine.sources.contains(&(id, edge.target)),
+                            UnboundEvidence(edge.target)
+                        );
+                    }
+                }
+                for edge in &argument.inputs {
+                    if !matches!(edge.role.as_str(), RULE_ROLE | "claim") {
+                        ensure!(
+                            edge.qualifier.is_empty()
+                                && evidence.roles.contains(&edge.role)
+                                && engine.sources.contains(&(id, edge.target)),
+                            UnboundEvidence(edge.target)
+                        );
+                        used.push(edge.target);
+                    }
+                }
+            }
+            reports.extend(evidence.branch(&engine, result)?);
+            alternatives.push(result);
+            if common.as_ref().is_some_and(|v| *v != value) {
+                common = Some(Value::Unknown);
+            } else {
+                common = Some(value);
+            }
+        }
+        if argument.calibrated() {
+            receipt.check(
+                "scope and exposure",
+                crate::evaluation::Status::Pass,
+                "verified the original inputs at the declared event and mode",
+                &used,
+            );
+        }
+        common.context(Invalid)?
+    } else {
+        ensure!(
+            argument.fields.iter().all(|(name, value)| {
+                matches!(name.as_str(), "method" | "origin") && value.as_str().is_some_and(label)
+            }),
+            Invalid
+        );
+        let mut bindings = engine.study_bindings(argument)?;
+        let target = bindings.one("claim")?;
+        bindings.one(RULE_ROLE)?;
+        let mut inputs = bindings.take("input");
+        let mut propositions = bindings.take(CLAIM_INPUT_ROLE);
+        bindings.finish()?;
+        let mut args = Vec::new();
+        for (name, kind) in &program.signature.parameters {
+            if let Some(id) = propositions.remove(name.as_str()) {
+                ensure!(id == target, Invalid);
+                args.push(engine.json_input(*kind, &claim.fields)?);
+            } else {
+                args.push(engine.data(inputs.remove(name.as_str()).context(Invalid)?, 1)?);
+            }
+        }
+        ensure!(inputs.is_empty() && propositions.is_empty(), Invalid);
+        engine.run(program, &args, 0, None)?
+    };
+    if let Some(goal) = goal {
+        let Value::Term { schema: actual, .. } = &result else {
             bail!(Incompatible)
         };
-        let expected = engine.literal(*schema, goal)?;
+        ensure!(
+            schema.is_none_or(|expected| expected.target == *actual),
+            Incompatible
+        );
+        let expected = engine.literal(*actual, goal)?;
         ensure!(engine.same(&result, &expected)?, ConclusionMismatch);
-        true
-    } else {
-        result.truth()?
-    };
-    Ok((engine.finish(result)?, verdict))
+        alternatives.push(Standing::Supported);
+    } else if alternatives.is_empty()
+        && !(receipt.judgment.is_some() && result.closed() && result.kind().is_some())
+    {
+        alternatives.push(result.standing()?);
+    }
+    let calculation = engine.finish(result)?;
+    receipt.branches.extend(reports);
+    Ok((calculation, alternatives))
 }

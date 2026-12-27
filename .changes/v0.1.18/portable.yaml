@@ -1,0 +1,4 @@
+kind: change
+body: Supply a WebAssembly function as a scientific definition. Recipients can grant fuel and memory to each admitted module with science admit --wasm. Calculations report calls, fuel use and peak memory pages.
+custom:
+  area: Scientific definitions

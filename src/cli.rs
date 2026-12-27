@@ -3,15 +3,13 @@ mod error;
 mod projection;
 mod research;
 mod science;
-mod search;
 mod session;
 #[cfg(windows)]
 mod windows_key;
 pub use error::error_report;
-pub use search::{FindArguments, LocalSearch, PrepareSearchArguments, SearchRequest};
 
 use crate::{
-    evaluation, executor, fixture, kit, learning,
+    evaluation, fixture, kit,
     profile::{self, Document, Kind, PUBLIC, PublicKey},
     store::{Archive, Bundle},
     wire::{Id, MAX_BYTES, Record},
@@ -88,11 +86,39 @@ impl ConformanceLimits {
 #[derive(Subcommand)]
 pub enum ArchiveCommand {
     /// Append, replicate and review bounded archive changes.
-    Custody(custody::Arguments),
+    Custody(DeferredArgs<custody::Command>),
     /// Apply versioned definitions. Author data types, assumptions and evaluators with put.
+    /// Use defined-rule with a derivable goal for proofs and a Boolean rule for counterexamples.
+    /// Rules can compare recorded fields, count distinct identities, trace shared
+    /// parents and compare projected sequences on decimal or exact rational grids.
+    /// Use distinct with roles to check named difference inputs by record ID or key.
+    /// Link a question, plan or context directly to typed data and rule applications.
+    /// Admit the rule and any units by ID.
     Science(DeferredArgs<science::Arguments>),
-    /// Show protocol capabilities and the ranked search modes compiled into this binary. Semantic and hybrid search require a separately configured local model.
+    /// Verify a signed observation against a recipient-admitted plan and its artifacts.
+    /// Choose a policy that admits this plan, its procedure signer and its readback signer.
+    /// The signature identifies the readback attestation. A valid report can state
+    /// observed or not-executed. Inspect execution before using output.
+    VerifyExecution {
+        head: Id,
+        policy: Id,
+        plan: Id,
+        signature: Id,
+    },
+    /// Show protocol capabilities compiled into this binary.
     Capabilities,
+    /// Write the versioned specification index or select offline content.
+    Specification {
+        /// Return a named module from the index.
+        #[arg(long)]
+        module: Option<String>,
+        /// Merge the module and its prerequisites, or all modules if none was selected.
+        #[arg(long)]
+        resolve: bool,
+        /// Write an original resource by its index-relative path.
+        #[arg(long, conflicts_with_all = ["module", "resolve"])]
+        resource: Option<String>,
+    },
     /// Run all cases in an externally pinned bootstrap package.
     Kit {
         /// JSON kit file, or - for standard input.
@@ -144,26 +170,13 @@ pub enum ArchiveCommand {
         #[arg(long)]
         bytes: u64,
     },
-    /// Evaluate the finite-world expected reduction in decision loss for an observation.
-    Value {
-        /// JSON observation model file, or - for standard input. Result integers are decimal strings.
-        model: PathBuf,
-    },
-    /// Select an observational plan under an explicit objective and unit-specific ceilings.
-    /// The request must match the registered objective and loss unit. A selection_request_mismatch
-    /// identifies the field and prevents deposit. Each proposal in a valid request receives a score or reason.
-    Select {
+    /// Generate new plans without executing them. Supply question, generator, optional
+    /// named inputs, proposal limit and operation budget as JSON. The caller determines which plan to investigate.
+    Propose {
         head: Id,
+        policy: Id,
         /// JSON request file, or - for standard input.
         request: PathBuf,
-    },
-    /// Execute a registered local payload-verification attempt and deposit its signed readback.
-    Execute {
-        head: Id,
-        /// JSON request file, or - for standard input.
-        request: PathBuf,
-        public_key: PublicKey,
-        witness_key: PathBuf,
     },
     /// Deposit exact payload bytes and return their ID and local availability.
     Blob {
@@ -177,8 +190,7 @@ pub enum ArchiveCommand {
     Put {
         /// JSON document file, or - for standard input.
         file: PathBuf,
-        /// Set the envelope profile ID (see capabilities). An unpinned matching occurrence uses
-        /// the paired measurement profile. Other unpinned documents use the research profile.
+        /// Require the research profile ID reported by capabilities. All record kinds use it.
         #[arg(long)]
         profile: Option<Id>,
         /// Access descriptor ID. Defaults to public read and train access.
@@ -206,10 +218,10 @@ pub enum ArchiveCommand {
         #[arg(long, default_value = "read")]
         purpose: String,
     },
-    /// Inspect a question and its linked plans, selections, evidence, execution and closure records, claims and assessments.
+    /// Inspect a question and its linked plans, evidence, execution reports, claims and assessments.
     ///
     /// Readback attestations identify signatures valid under the named key. The recipient decides
-    /// which signers to trust. The view follows verified signatures on typed outcomes and calibration corrections
+    /// which signers to trust. The view follows verified signatures on reported observations and calibration corrections
     /// and notices targeting those signatures. Use assess to check their effect under a policy.
     /// Links preserve roles and qualifiers for visible records and verified evidence blobs
     /// checked within the budget. Chunk availability reports read access at this snapshot within the
@@ -243,21 +255,6 @@ pub enum ArchiveCommand {
         #[arg(long, default_value_t = 100)]
         budget: usize,
     },
-    /// Find authorized content by exact ID, words or meaning.
-    Find(DeferredArgs<FindArguments>),
-    /// Show or pin the active search snapshot.
-    SearchHead {
-        head: Option<Id>,
-        /// Follow the default snapshot. Returns null when no snapshot exists.
-        #[arg(long, conflicts_with = "head")]
-        clear: bool,
-    },
-    /// Prepare archive text, media and embeddings independently of a search.
-    PrepareSearch(DeferredArgs<PrepareSearchArguments>),
-    /// Reuse a local model for JSON-line find and prepare-search requests on stdin.
-    /// Invalid JSON or UTF-8 returns invalid_json for that line. A request over
-    /// 64 KiB including the newline ends the session with session_request_too_large on stderr.
-    SearchSession,
     /// Trace required input edges and the unresolved frontier.
     Explain {
         head: Id,
@@ -277,7 +274,17 @@ pub enum ArchiveCommand {
     /// The query accepts a step budget up to 100,000. The combined byte_limit for scans,
     /// origin lookups and source-permission checks defaults to 64 MiB and accepts up to 128 MiB.
     /// List each argument once, in evaluation order. Repeated IDs return duplicate_argument.
-    /// The evaluator applies that step budget to notice discovery and to each argument separately.
+    /// The evaluator applies that step budget separately to notice discovery, each argument
+    /// and the optional synthesis or primary judgment.
+    ///
+    /// To compute with original evidence, link the same admitted rule from the claim
+    /// (evidence-rule) and the defined-rule argument (science-rule). A calibration
+    /// operand selects all applicable replacements under the receiving policy.
+    /// Their evaluations share the argument budget. Use score_only on the claim
+    /// for a forecast without a scientific verdict. Inspect each branch's score
+    /// and condition separately from the claim result. The score instruction
+    /// provides no operand for a later step or prerequisite. Bind original
+    /// observations as inputs. A context link alone supplies no checked value.
     ///
     /// coverage_reasons groups record IDs by step_budget, byte_budget, unavailable_record,
     /// unavailable_input, depth_limit or unresolved_notice. A budget stop at unscanned_records_from
@@ -385,28 +392,25 @@ pub enum ArchiveCommand {
         #[arg(long, default_value_t = 10000)]
         budget: usize,
     },
-    /// Record a scoped adoption or rejection from a registered, independently witnessed paired trial.
-    Adopt {
+    /// Record comparison results from a registered, independently witnessed study.
+    /// Both the check and the metric bind typed sequences by the registered arm names.
+    Compare {
         head: Id,
         /// JSON request file, or - for standard input.
         request: PathBuf,
         controller_key: PublicKey,
-    },
-    /// Derive a claim, check or conditional label from an immutable receipt.
-    /// A blank check name or a check combined with --condition returns invalid_label_selector.
-    Label {
-        head: Id,
-        receipt: Id,
-        origin: String,
+        /// Recipient policy admitting the sealed study programs. Register a schedule
+        /// for exact per-task coverage and parents for verified successor comparisons.
         #[arg(long)]
-        check: Option<String>,
-        /// Evaluate the claim or select its score under this assumption or calibration notice.
-        #[arg(long)]
-        condition: Option<Id>,
+        policy: Id,
     },
-    /// Extract a dated, permission-checked training manifest.
-    /// Returns one row per requested example in input order. Rejected rows include a reason code.
-    Train {
+    /// Review receipt provenance, independence, timing and corrections without writing records.
+    /// Supply feature_cutoff, horizon, policy, independent_roles and cases. Each case names
+    /// features, receipt, origin, partition and optionally condition and origin_attestations.
+    /// Add forecast_plan to check controlled release and prior exposure. Defaults are current
+    /// standing and read purpose. Use historical to replay under present permissions, or
+    /// train and an optional project to check a reuse grant. Inspect rejection on each row.
+    Review {
         /// JSON request file, or - for standard input.
         request: PathBuf,
     },
@@ -435,26 +439,6 @@ pub enum ArchiveCommand {
         scope: String,
         public_key: PublicKey,
     },
-    /// Allocate this unit's capacity once in this archive. Sign the returned reservation_ledger
-    /// into each execution authority. Independent writable archives require disjoint allocations.
-    Resource { unit: String, capacity: u64 },
-    /// Reserve an attempt in the single writable ledger named by the signed authority.
-    Reserve {
-        head: Id,
-        /// JSON request file, or - for standard input.
-        request: PathBuf,
-        public_key: PublicKey,
-    },
-    /// Reconcile an ambiguous attempt against a signed occurrence witness.
-    Readback {
-        head: Id,
-        attempt: String,
-        occurrence: Id,
-        signature: Id,
-        public_key: PublicKey,
-    },
-    /// Revoke a local executor authority.
-    Revoke { authority: Id },
     /// Erase a payload and persist its local withdrawal marker.
     Withdraw { id: Id },
 }
@@ -492,12 +476,6 @@ fn signing_key(path: &Path) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&seed))
 }
 
-fn unix_time() -> Result<u64> {
-    Ok(std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs())
-}
-
 fn print<T: Serialize>(v: T) -> Result<()> {
     serde_json::to_writer_pretty(std::io::stdout().lock(), &v)?;
     println!();
@@ -529,44 +507,45 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
     let open = || Archive::open(&db_path);
     let reader = || Archive::open_for_read(&db_path);
     match command {
-        ArchiveCommand::Custody(args) => custody::run(&db_path, args.0),
+        ArchiveCommand::Custody(DeferredArgs(command)) => custody::run(&db_path, command),
         ArchiveCommand::Science(DeferredArgs(args)) => science::run(&db_path, args),
+        ArchiveCommand::VerifyExecution {
+            head,
+            policy,
+            plan,
+            signature,
+        } => print(reader()?.verify_execution(head, policy, plan, signature)?),
+        ArchiveCommand::Specification {
+            module,
+            resolve,
+            resource,
+        } => {
+            if resolve {
+                return print(crate::specification::resolve(module.as_deref())?);
+            }
+            let bytes = if let Some(name) = module {
+                crate::specification::module(&name).context("unknown specification module")?
+            } else if let Some(path) = resource {
+                crate::specification::resource(&path).context("unknown specification resource")?
+            } else {
+                crate::SPECIFICATION
+            };
+            Ok(std::io::stdout().lock().write_all(bytes)?)
+        }
         ArchiveCommand::Capabilities => print(json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","local-executor-reservations","custody-stream-tail-extension",crate::adoption::PAIRED_COUNT],
-            "compiled_search_modes": search::COMPILED_MODES,
-            "search_limits": search::limits(),
+            "specification": {"path":crate::SPECIFICATION_PATH, "id":Id::blob(crate::SPECIFICATION)},
+            "wire_limits": {"bytes":MAX_BYTES,"depth":crate::wire::MAX_DEPTH,"terms":crate::wire::MAX_TERMS},
+            "exchange": crate::store::exchange_capabilities(),
+            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","custody-stream-tail-extension",crate::comparison::DEFINED_STUDY],
             "kits": {"A":kit::pin()},
             "profile": Id::blob(profile::PROFILE),
-            "measurement_profile": Id::blob(profile::MEASUREMENT_PROFILE),
-            "selector_profiles": {
-                "table-rows": Id::blob(profile::TABLE_ROWS),
-                "instrument-time": Id::blob(profile::INSTRUMENT_TIME),
-            },
             "public": public,
             "receipt_evaluator": evaluation::EVALUATOR_ID,
-            "science": {
-                "scope": crate::science::SCOPE,
-                "method": crate::science::METHOD,
-                "rule_role": crate::science::RULE_ROLE,
-                "admission_role": crate::science::ADMISSION_ROLE,
-                "definition_types": [
-                    "base_dimension", "dimension", "quantity", "point", "unit", "vocabulary",
-                    "structure", "sequence", "method", "rule", "datatype", "assumption", "evaluator"
-                ],
-                "goal_predicate": crate::science::GOAL_PREDICATE,
-                "max_depth": crate::science::MAX_DEPTH,
-                "max_arity": crate::science::MAX_ARITY,
-                "max_program_steps": crate::science::MAX_STEPS,
-                "max_evaluator_cases": crate::science::MAX_STEPS,
-                "max_term_nodes": crate::science::MAX_ITEMS,
-                "max_result_nodes": crate::science::MAX_RESULT_NODES,
-                "max_token_bytes": crate::science::MAX_TOKEN_BYTES,
-                "max_items": crate::science::MAX_ITEMS,
-                "max_links": crate::science::MAX_LINKS,
-                "specification": "spec/kits/scientific-assessment.txt",
-            },
+            "science": science::capabilities(),
+            "science_problems": crate::science::Problem::catalogue(),
             "assessment_limits": {
+                "dependency_depth": crate::store::EVIDENCE_DEPTH,
                 "max_steps": evaluation::MAX_EVALUATION_STEPS,
                 "default_bytes": evaluation::default_byte_limit(),
                 "max_bytes": evaluation::MAX_EVALUATION_BYTE_LIMIT,
@@ -575,7 +554,8 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 "role": evaluation::notice_coverage::ROLE,
                 "scope": evaluation::notice_coverage::SCOPE,
             },
-            "argument_methods": evaluation::argument_methods().collect::<Vec<_>>(),
+            "argument_methods": evaluation::ARGUMENT_METHODS,
+            "argument_bindings": evaluation::Method::bindings(),
         })),
         ArchiveCommand::Kit { file, sha256 } => {
             let cases = kit::test(&load_json(&file, MAX_BYTES)?, &sha256)?;
@@ -641,9 +621,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             output(&path, &seed)?;
             print(PublicKey::from(key.verifying_key()))
         }
-        ArchiveCommand::Value { model } => {
-            print(input::<crate::investigation::ObservationModel>(&model)?.evaluate()?)
-        }
         ArchiveCommand::Capture(DeferredArgs(research::CaptureArguments {
             file,
             media,
@@ -687,30 +664,14 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 })?,
             )
         }
-        ArchiveCommand::Select { head, request } => {
-            let db = open()?;
-            print(db.select_at(head, &input(&request)?)?)
-        }
-        ArchiveCommand::Execute {
+        ArchiveCommand::Propose {
             head,
+            policy,
             request,
-            public_key,
-            witness_key,
-        } => {
-            let mut db = open()?;
-            print(db.execute_payload_check(
-                &db.head(head)?,
-                &input(&request)?,
-                &[public_key].into(),
-                &signing_key(&witness_key)?,
-                unix_time()?,
-            )?)
-        }
+        } => print(open()?.propose(head, policy, &input(&request)?)?),
         ArchiveCommand::Init => {
-            let db = open()?;
-            print(
-                json!({"profile":Id::blob(profile::PROFILE),"public":public,"reservation_ledger":db.reservation_ledger()?}),
-            )
+            open()?;
+            print(json!({"profile":Id::blob(profile::PROFILE),"public":public}))
         }
         ArchiveCommand::Status => {
             let path = std::path::absolute(&db_path)?;
@@ -776,12 +737,13 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         }
         ArchiveCommand::Question(DeferredArgs(research::QuestionArguments {
             trusted_readback_key,
+            policy,
             id,
             head,
             budget,
         })) => {
             let db = reader()?;
-            let mut view = db.question_at(head, id, budget)?;
+            let mut view = db.question_with_policy(head, id, budget, policy)?;
             if !trusted_readback_key.is_empty() {
                 view.assess_readback_signers(&trusted_readback_key.into_iter().collect());
             }
@@ -815,36 +777,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 after,
             )?)
         }
-        ArchiveCommand::Find(DeferredArgs(arguments)) => {
-            print(LocalSearch::default().find_path(&db_path, arguments)?)
-        }
-        ArchiveCommand::SearchHead { head, clear } => {
-            if clear {
-                if !db_path.try_exists()? {
-                    return print(None::<Id>);
-                }
-                let db = Archive::open_existing(&db_path)?;
-                db.set_search_head(None)?;
-                return print(
-                    db.default_search_id()?
-                        .map(|id| db.active_manifest_id(id))
-                        .transpose()?,
-                );
-            }
-            if let Some(head) = head {
-                Archive::open_existing(&db_path)?.set_search_head(Some(head))?;
-                return print(head);
-            }
-            print(reader()?.search_head_id(None)?)
-        }
-        ArchiveCommand::PrepareSearch(DeferredArgs(arguments)) => {
-            print(LocalSearch::default().prepare(&Archive::open_existing(&db_path)?, arguments)?)
-        }
-        ArchiveCommand::SearchSession => LocalSearch::default().serve_path(
-            &db_path,
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-        ),
         ArchiveCommand::Explain {
             head,
             id,
@@ -895,7 +827,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             }
             print(output)
         }
-        ArchiveCommand::AssessSession => research::assessment_session(
+        ArchiveCommand::AssessSession => session::serve(
             &Archive::open_existing(&db_path)?,
             std::io::stdin().lock(),
             std::io::stdout().lock(),
@@ -1069,28 +1001,19 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             policy,
             budget,
         } => print(reader()?.impact_head(head, notice, budget, policy)?),
-        ArchiveCommand::Adopt {
+        ArchiveCommand::Compare {
             head,
             request,
             controller_key,
+            policy,
         } => {
             let db = open()?;
-            print(db.adoption(&db.head(head)?, &input(&request)?, &[controller_key].into())?)
+            let snapshot = db.head(head)?;
+            let request = input(&request)?;
+            let trusted = [controller_key].into();
+            print(db.compare_with_policy(&snapshot, &request, &trusted, policy)?)
         }
-        ArchiveCommand::Label {
-            head,
-            receipt,
-            origin,
-            check,
-            condition,
-        } => {
-            let selector = learning::LabelSelector::from_parts(check.as_deref(), condition)?;
-            let db = open()?;
-            print(db.label(&db.head(head)?, receipt, &origin, selector)?)
-        }
-        ArchiveCommand::Train { request } => {
-            print(open()?.training_manifest(&input::<learning::TrainingRequest>(&request)?)?)
-        }
+        ArchiveCommand::Review { request } => print(reader()?.review_evidence(&input(&request)?)?),
         ArchiveCommand::Sign {
             head,
             id,
@@ -1119,10 +1042,10 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 profile::RESEARCH_POLICY,
                 &signing_key(&key)?,
             )?;
-            let signed = if role == "readback" {
+            let signed = if matches!(role.as_str(), "procedure" | "readback") {
                 crate::store::InventoryReader::materialized(&db, &snapshot).deposit_derived(
                     &attestation,
-                    &mut crate::store::ByteBudget::new(evaluation::default_byte_limit()),
+                    &mut crate::store::ReadBudget::new(evaluation::default_byte_limit()),
                     None,
                 )?
             } else {
@@ -1163,43 +1086,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             )?;
             print("pass")
         }
-        ArchiveCommand::Resource { unit, capacity } => {
-            let db = open()?;
-            db.resource(&unit, capacity)?;
-            print(
-                json!({"unit":unit,"capacity":capacity,"reservation_ledger":db.reservation_ledger()?}),
-            )
-        }
-        ArchiveCommand::Reserve {
-            head,
-            request,
-            public_key,
-        } => {
-            let mut db = open()?;
-            print(db.reserve(
-                &db.head(head)?,
-                &input::<executor::Request>(&request)?,
-                &[public_key].into(),
-                unix_time()?,
-            )?)
-        }
-        ArchiveCommand::Readback {
-            head,
-            attempt,
-            occurrence,
-            signature,
-            public_key,
-        } => {
-            let db = open()?;
-            print(db.reconcile_attempt(
-                &db.head(head)?,
-                &attempt,
-                occurrence,
-                signature,
-                &[public_key].into(),
-            )?)
-        }
-        ArchiveCommand::Revoke { authority } => open()?.revoke(authority),
         ArchiveCommand::Withdraw { id } => open()?.withdraw(id),
     }
 }

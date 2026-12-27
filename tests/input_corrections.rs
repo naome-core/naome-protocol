@@ -1,16 +1,19 @@
 #![cfg(feature = "cli")]
 
+pub mod support;
+use support::{assert_rejected, assert_standing, assert_verified};
+
 use anyhow::Result;
-use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
-    fixture::{fixture_key, put, sign},
-    learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
+    fixture::{self, fixture_key, put, sign},
     profile::{Kind, Link, PUBLIC, link},
+    review::{RejectionCode, ReviewStanding},
     store::Archive,
     wire::Id,
 };
 use serde_json::{Value, json};
+use support::{Cells, definition, named, review_case, review_request};
 
 const SUBJECT: &str = "threshold study";
 const SCOPE: &str = "source publisher";
@@ -23,6 +26,35 @@ struct Study<'a> {
 impl Study<'_> {
     fn record(&self, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
         put(self.archive, kind, SUBJECT, SCOPE, fields, links)
+    }
+
+    fn threshold(&self, threshold: i64) -> Result<Id> {
+        self.record(
+            Kind::Claim,
+            json!({"predicate":"raw-change-above","unit":"tick","threshold":threshold}),
+            vec![link("science-rule", fixture::difference(self.archive)?)],
+        )
+    }
+
+    fn policy(&self, fields: Value) -> Result<Id> {
+        put(
+            self.archive,
+            Kind::Policy,
+            SUBJECT,
+            "research-policy",
+            fields,
+            Cells::new(self.archive)?
+                .grants()
+                .into_iter()
+                .chain([link("admit-definition", fixture::difference(self.archive)?)])
+                .collect(),
+        )
+    }
+
+    fn correction_policy(&self, version: Id) -> Result<Id> {
+        let key = fixture::public_key(ISSUER);
+        self.policy(json!({"keys":{"data-origin":[key]},
+            "input_correction_keys":{SCOPE:{(version.to_string()):[key]}}}))
     }
 
     fn use_source(&self, version: Id, scope: &Value) -> Link {
@@ -41,28 +73,35 @@ impl Study<'_> {
         value: i64,
         audit: Vec<Link>,
     ) -> Result<Query> {
+        let mut citations = vec![];
+        if !version.qualifier.is_empty() {
+            let scope: Value = serde_json::from_str(&version.qualifier)?;
+            citations.push(link(
+                "selector-profile",
+                serde_json::from_value(scope["profile"].clone())?,
+            ));
+        }
+        citations.push(version);
         let reading = self.record(
             Kind::Occurrence,
             json!({"positions":[0, value],"unit":"tick"}),
-            vec![version],
+            citations,
         )?;
-        let mut premises = vec![link("claim", claim), link("reading", reading)];
+        let mut premises = vec![
+            link("claim", claim),
+            link("reading", reading),
+            link("science-rule", fixture::difference(self.archive)?),
+        ];
         premises.extend(audit);
         let argument = self.record(
             Kind::Argument,
-            json!({"method":"recorded-difference","origin":"synthetic"}),
+            json!({"method":"defined-rule","origin":"synthetic"}),
             premises,
         )?;
         sign(self.archive, argument, SCOPE, "data-origin", ISSUER)?;
         Ok(Query {
-            target: claim,
-            arguments: argument.into(),
-            policy,
-            budget: 1_000,
             byte_limit: 1_048_576,
-            previous_receipts: vec![],
-            required_notices: vec![],
-            current_at: None,
+            ..fixture::query(claim, policy, &[argument])?
         })
     }
 
@@ -70,7 +109,14 @@ impl Study<'_> {
         let notice = self.record(
             Kind::Notice,
             json!({"action":"correct-input","reason":"checked input revision","coverage":scope}),
-            vec![link("source-version", version), link("evidence", evidence)],
+            vec![
+                link("source-version", version),
+                link("evidence", evidence),
+                link(
+                    "selector-profile",
+                    serde_json::from_value(scope["profile"].clone())?,
+                ),
+            ],
         )?;
         let signature = sign(self.archive, notice, SCOPE, "input-correction", seed)?;
         Ok((notice, signature))
@@ -84,12 +130,13 @@ fn custody_routes_known_corrections_only_to_uses_of_their_declared_targets() -> 
     let study = Study { archive: &archive };
     let source = archive.blob(b"original table", Id::blob(PUBLIC))?.id;
     let evidence = archive.blob(b"comparison table", Id::blob(PUBLIC))?.id;
-    let scope = json!({"profile":"table-rows","selector":{"ranges":[[0,1]]}});
+    let cells = Cells::new(&archive)?;
+    let scope = cells.row(0);
     let reading = |id| {
         study.record(
             Kind::Occurrence,
             json!({}),
-            vec![study.use_source(id, &scope)],
+            vec![study.use_source(id, &scope), cells.pin()],
         )
     };
     let affected = reading(source)?;
@@ -186,11 +233,15 @@ fn mixed_notice_impact_keeps_explicit_targets_independent_of_calibration_limits(
     reading("axial", 7)?;
     let argument = study.record(
         Kind::Argument,
-        json!({"method":"recorded-difference"}),
-        vec![link("reading", other_mode), link("claim", target)],
+        json!({"method":"defined-rule"}),
+        vec![
+            link("reading", other_mode),
+            link("claim", target),
+            link("science-rule", fixture::difference(&archive)?),
+        ],
     )?;
-    let label = study.record(
-        Kind::Label,
+    let derivation = study.record(
+        Kind::Derivation,
         json!({"check":"arithmetic replay"}),
         vec![link("argument", argument)],
     )?;
@@ -210,7 +261,7 @@ fn mixed_notice_impact_keeps_explicit_targets_independent_of_calibration_limits(
         ]);
         if action != "withdraw" {
             expected.insert("argument".into(), [argument].into());
-            expected.insert("label".into(), [label].into());
+            expected.insert("derivation".into(), [derivation].into());
         }
         assert_eq!(impact.by_kind, expected, "{action}");
     }
@@ -226,22 +277,12 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
     let evidence = archive
         .blob(b"comparison identifies a wrong row", public)?
         .id;
-    let coverage = json!({"profile":"table-rows","selector":{"ranges":[[7,8]]}});
-    let key = hex::encode(fixture_key(ISSUER).verifying_key().to_bytes());
-    let claim = study.record(
-        Kind::Claim,
-        json!({"predicate":"raw-change-above","unit":"tick","threshold":200}),
-        vec![],
-    )?;
+    let cells = Cells::new(&archive)?;
+    let coverage = cells.row(7);
+    let key = naome_protocol::fixture::public_key(ISSUER);
+    let claim = study.threshold(200)?;
     let ordinary_policy = json!({"keys":{"notice":[key]}});
-    let policy = put(
-        &archive,
-        Kind::Policy,
-        SUBJECT,
-        "research-policy",
-        ordinary_policy.clone(),
-        vec![],
-    )?;
+    let policy = study.policy(ordinary_policy.clone())?;
     let mut query = study.query(
         claim,
         policy,
@@ -256,6 +297,7 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
             link("source-version", original),
             link("evidence", evidence),
             link("target", query.arguments[0]),
+            cells.pin(),
         ],
     )?;
     sign(&archive, notice, SCOPE, "notice", ISSUER)?;
@@ -272,14 +314,7 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
         if let Some(input_keys) = input_keys {
             policy["input_correction_keys"] = input_keys;
         }
-        query.policy = put(
-            &archive,
-            Kind::Policy,
-            SUBJECT,
-            "research-policy",
-            policy,
-            vec![],
-        )?;
+        query.policy = study.policy(policy)?;
         let head = archive.snapshot("recipient input correction policy", Default::default())?;
         let receipt = assess(&archive, &head, &query)?;
         let mut peer = Archive::memory()?;
@@ -305,37 +340,130 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
     Ok(())
 }
 
+// These two study definitions compare a correction span with one or two
+// ordered half-open spans. A repeated pattern variable requires the same axis.
+fn spans(db: &Archive, name: &str, axes: &[&str]) -> Result<(Id, Vec<Link>)> {
+    let dim = definition(db, name, json!({"type":"dimension","powers":[]}), vec![])?;
+    let q = definition(
+        db,
+        name,
+        json!({"type":"quantity"}),
+        vec![link("dimension", dim)],
+    )?;
+    let axis = definition(db, name, json!({"type":"vocabulary","terms":axes}), vec![])?;
+    let region = definition(
+        db,
+        name,
+        json!({"type":"datatype","constructors":{
+        "span":["axis","q","q"], "union":["axis","q","q","q","q"]}}),
+        vec![
+            named("component-type", "axis", axis),
+            named("component-type", "q", q),
+        ],
+    )?;
+    let mut defs = vec![dim, q, axis, region];
+    let mut links = vec![
+        named("parameter", "change", region),
+        named("parameter", "use", region),
+    ];
+    let mut cases = Vec::new();
+    for (tag, count) in [("span", 4), ("union", 6)] {
+        let args = &["a", "b", "x", "y", "u", "v"][..count];
+        let mut steps: Vec<_> = args
+            .iter()
+            .map(|name| json!({"op":"input","name":name}))
+            .collect();
+        let mut requires = Vec::new();
+        let mut op = |op: &str, left: usize, right: usize| {
+            let i = steps.len();
+            steps.push(json!({"op":op,"left":left,"right":right}));
+            i
+        };
+        requires.push(op("greater", 1, 0));
+        let mut hits = Vec::new();
+        for start in (2..count).step_by(2) {
+            requires.push(op("greater", start + 1, start));
+            if start > 2 {
+                let after = op("greater", start, start - 1);
+                let adjacent = op("equal", start, start - 1);
+                requires.push(op("or", after, adjacent));
+            }
+            let left = op("greater", 1, start);
+            let right = op("greater", start + 1, 0);
+            hits.push(op("and", left, right));
+        }
+        if let [a, b] = hits[..] {
+            op("or", a, b);
+        }
+        let rule = definition(
+            db,
+            name,
+            json!({"type":"rule","parameters":args,"steps":steps,"requires":requires}),
+            args.iter()
+                .map(|name| named("parameter", name, q))
+                .collect(),
+        )?;
+        defs.push(rule);
+        links.push(named("function", tag, rule));
+        let usage: Vec<_> = [tag, "axis"]
+            .into_iter()
+            .chain(args[2..].iter().copied())
+            .collect();
+        cases.push(json!({"when":[["span","axis","a","b"],usage],"then":{"call":tag,"args":args}}));
+    }
+    let method = definition(
+        db,
+        name,
+        json!({"type":"evaluator","parameters":["change","use"],"cases":cases}),
+        links,
+    )?;
+    defs.push(method);
+    let grants = defs
+        .into_iter()
+        .map(|id| link("admit-definition", id))
+        .chain([link("compare-selector", method)])
+        .collect();
+    Ok((method, grants))
+}
+
 #[test]
 fn profiles_share_correction_gates_and_preserve_historical_replay() -> Result<()> {
-    let rows = |ranges| json!({"profile":"table-rows","selector":{"ranges":ranges,"columns":["Tot_Srvcs"]}});
-    let ticks = |start, end, basis| {
-        json!({
-            "profile":"instrument-time",
-            "selector":{"start":start,"end":end,"mode":"axial","time_basis":basis}
-        })
-    };
-    for (changed, affected, outside, unknown) in [
+    for (label, axes, cases) in [
         (
-            rows(json!([[5775541, 5775542]])),
-            rows(json!([[10, 15], [5775540, 5775543]])),
-            rows(json!([[10, 15], [5775542, 5775544]])),
-            rows(json!([[5775544, 5775542]])),
+            "rows",
+            &["Tot_Srvcs"][..],
+            [
+                json!(["span", "Tot_Srvcs", 5775541, 5775542]),
+                json!(["union", "Tot_Srvcs", 10, 15, 5775540, 5775543]),
+                json!(["union", "Tot_Srvcs", 10, 15, 5775542, 5775544]),
+                json!(["span", "Tot_Srvcs", 5775544, 5775542]),
+            ],
         ),
         (
-            ticks(10, 20, "sample-clock-1"),
-            ticks(9, 11, "sample-clock-1"),
-            ticks(20, 30, "sample-clock-1"),
-            ticks(20, 30, "unrelated-clock"),
+            "axial events",
+            &["sample-clock-1", "unrelated-clock"][..],
+            [
+                json!(["span", "sample-clock-1", 10, 20]),
+                json!(["span", "sample-clock-1", 9, 11]),
+                json!(["span", "sample-clock-1", 20, 30]),
+                json!(["span", "unrelated-clock", 20, 30]),
+            ],
         ),
     ] {
-        run_profile(&changed, &affected, &outside, &unknown)?;
+        let archive = Archive::memory()?;
+        let (profile, grants) = spans(&archive, label, axes)?;
+        run_profile(
+            &archive,
+            grants,
+            cases.map(|selector| json!({"profile":profile,"selector":selector})),
+        )?;
     }
     Ok(())
 }
 
-fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Value) -> Result<()> {
-    let archive = Archive::memory()?;
-    let study = Study { archive: &archive };
+fn run_profile(archive: &Archive, mut grants: Vec<Link>, cases: [Value; 4]) -> Result<()> {
+    let [changed, affected, outside, unknown] = &cases;
+    let study = Study { archive };
     let public = Id::blob(PUBLIC);
     let old = archive.blob(b"immutable original series", public)?.id;
     let new = archive.blob(b"immutable revised series", public)?.id;
@@ -349,20 +477,18 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
             public,
         )?
         .id;
-    let key = hex::encode(fixture_key(ISSUER).verifying_key().to_bytes());
+    let key = fixture::public_key(ISSUER);
+    grants.push(link("admit-definition", fixture::difference(archive)?));
     let policy = put(
-        &archive,
+        archive,
         Kind::Policy,
         SUBJECT,
         "research-policy",
-        json!({"keys":{"data-origin":[key]},"input_correction_keys":{SCOPE:{(old.to_string()):[key]}}}),
-        vec![],
+        json!({
+        "keys":{"data-origin":[key]},"input_correction_keys":{SCOPE:{(old.to_string()):[key]}}}),
+        grants,
     )?;
-    let claim = study.record(
-        Kind::Claim,
-        json!({"predicate":"raw-change-above","unit":"tick","threshold":200}),
-        vec![],
-    )?;
+    let claim = study.threshold(200)?;
     let affected_query =
         study.query(claim, policy, study.use_source(old, affected), 220, vec![])?;
     let outside_query = study.query(claim, policy, study.use_source(old, outside), 250, vec![])?;
@@ -370,11 +496,11 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
     let unknown_query = study.query(claim, policy, study.use_source(old, unknown), 250, vec![])?;
     let original = archive.snapshot("as originally assessed", Default::default())?;
     let original_id = original.id()?;
-    let original_receipt = assess(&archive, &original, &affected_query)?;
+    let original_receipt = assess(archive, &original, &affected_query)?;
     assert_eq!(original_receipt.result, Some(Standing::Supported));
-    let historical = deposit_receipt(&archive, &original, &affected_query, &original_receipt)?;
+    let historical = deposit_receipt(archive, &original, &affected_query, &original_receipt)?;
     let before = archive.snapshot("original receipt", [original_id].into())?;
-    let label = archive.label(&before, historical, "synthetic", LabelSelector::Claim)?;
+    archive.verify_origin(&before, historical, "synthetic")?;
     let derived = study.record(
         Kind::Derivation,
         json!({"operation":"downstream review"}),
@@ -389,7 +515,7 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
     let (wrong_source, _) = study.notice(new, changed, evidence, ISSUER)?;
     let untrusted = archive.snapshot("untrusted reports", [before.id()?].into())?;
     for notice in [unauthorized, wrong_source] {
-        let result = assess(&archive, &untrusted, &affected_query)?;
+        let result = assess(archive, &untrusted, &affected_query)?;
         assert_eq!(result.result, Some(Standing::Supported));
         assert!(!result.applicable_notices.contains(&notice));
         assert_eq!(
@@ -403,7 +529,7 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
     let (missing, _) = study.notice(old, changed, absent_evidence, ISSUER)?;
     let missing_head =
         archive.snapshot("unavailable correction evidence", [untrusted.id()?].into())?;
-    let result = assess(&archive, &missing_head, &outside_query)?;
+    let result = assess(archive, &missing_head, &outside_query)?;
     assert_eq!(result.result, Some(Standing::Unresolved));
     assert!(
         result
@@ -424,7 +550,7 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
             coarse_derived,
             outside_query.arguments[0],
             unknown_query.arguments[0],
-            label,
+            historical,
         ]
         .into_iter()
         .chain(original.objects.iter().copied())
@@ -464,7 +590,7 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
     ] {
         let mut query = query.clone();
         query.required_notices = vec![admitted];
-        let receipt = assess(&archive, &amended_head, &query)?;
+        let receipt = assess(archive, &amended_head, &query)?;
         assert_eq!(
             receipt.result,
             Some(standing),
@@ -479,43 +605,25 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
         );
     }
     let exact_old = archive.head(original_id)?;
-    let replayed = assess(&archive, &exact_old, &affected_query)?;
+    let replayed = assess(archive, &exact_old, &affected_query)?;
     assert_eq!(
         serde_json::to_value(&replayed)?,
         serde_json::to_value(&original_receipt)?
     );
     assert_eq!(
-        deposit_receipt(&archive, &exact_old, &affected_query, &replayed)?,
+        deposit_receipt(archive, &exact_old, &affected_query, &replayed)?,
         historical
     );
-    let mut training = TrainingRequest {
-        feature_cutoff: original_id,
-        label_head: amended_head.id()?,
+    let mut review = review_request(
+        original_id,
+        amended_head.id()?,
         policy,
-        standing: LabelStanding::Current,
-        forecast_plan: None,
-        project: None,
-        examples: vec![Example {
-            features: vec![procedure],
-            label,
-            partition: "train".into(),
-        }],
-        independent_roles: Default::default(),
-        binary: true,
-    };
-    let current = archive.training_manifest(&training)?;
-    assert_eq!(
-        current.rows[0].rejection.as_ref().map(|r| r.code),
-        Some(RejectionCode::ReassessmentRequired)
+        vec![review_case(procedure, historical, "train")],
     );
-    training.standing = LabelStanding::Historical;
-    assert_eq!(
-        archive
-            .training_manifest(&training)?
-            .included()
-            .collect::<Vec<_>>(),
-        [label]
-    );
+    let current = archive.review_evidence(&review)?;
+    assert_rejected(&current.rows[0], RejectionCode::ReassessmentRequired);
+    review.standing = ReviewStanding::Historical;
+    assert_verified(archive, &review, &[historical])?;
 
     let revised = study.query(
         claim,
@@ -533,14 +641,14 @@ fn run_profile(changed: &Value, affected: &Value, outside: &Value, unknown: &Val
         [amended_head.id()?].into(),
         [revised.arguments[0], policy, authority].into(),
     )?;
-    let revised_receipt = assess(&archive, &revised_head, &revised)?;
+    let revised_receipt = assess(archive, &revised_head, &revised)?;
     assert_eq!(revised_receipt.result, Some(Standing::Refuted));
     assert!(
         [new, historical, admitted, procedure]
             .iter()
             .all(|id| revised_receipt.dependencies.contains(id))
     );
-    let revised_id = deposit_receipt(&archive, &revised_head, &revised, &revised_receipt)?;
+    let revised_id = deposit_receipt(archive, &revised_head, &revised, &revised_receipt)?;
     assert_ne!(revised_id, historical);
     Ok(())
 }
@@ -554,22 +662,10 @@ fn unrelated_raw_reading_setup() -> Result<(Archive, Query, Id, Id, Id, Value)> 
         .blob(b"unrelated provenance blob for raw reading B", public)?
         .id;
     let evidence = archive.blob(b"source A comparison", public)?.id;
-    let key = hex::encode(fixture_key(ISSUER).verifying_key().to_bytes());
-    let policy = put(
-        &archive,
-        Kind::Policy,
-        SUBJECT,
-        "research-policy",
-        json!({"keys":{"data-origin":[key]},"input_correction_keys":{SCOPE:{(old.to_string()):[key]}}}),
-        vec![],
-    )?;
-    let claim = study.record(
-        Kind::Claim,
-        json!({"predicate":"raw-change-above","unit":"tick","threshold":200}),
-        vec![],
-    )?;
+    let policy = study.correction_policy(old)?;
+    let claim = study.threshold(200)?;
     let query = study.query(claim, policy, link("dataset", unrelated), 220, vec![])?;
-    let coverage = json!({"profile":"table-rows","selector":{"ranges":[[1,2]]}});
+    let coverage = Cells::new(&archive)?.row(1);
     Ok((archive, query, old, unrelated, evidence, coverage))
 }
 
@@ -586,10 +682,7 @@ fn malformed_authorized_notice_cannot_block_unrelated_assessment() -> Result<()>
     )?;
     let before = archive.snapshot("original", Default::default())?;
     for candidate in [&query, &dependent] {
-        assert_eq!(
-            assess(&archive, &before, candidate)?.result,
-            Some(Standing::Supported)
-        );
+        assert_standing(&archive, &before, candidate, Standing::Supported)?;
     }
     let notice = study.record(
         Kind::Notice,
@@ -627,10 +720,7 @@ fn unrelated_valid_notice_does_not_require_raw_provenance() -> Result<()> {
     let study = Study { archive: &archive };
     archive.withdraw(unrelated)?;
     let before = archive.snapshot("after provenance withdrawal", Default::default())?;
-    assert_eq!(
-        assess(&archive, &before, &query)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(&archive, &before, &query, Standing::Supported)?;
     study.notice(old, &coverage, evidence, ISSUER)?;
     let after = archive.snapshot("after unrelated correction", [before.id()?].into())?;
     let result = assess(&archive, &after, &query)?;
@@ -645,7 +735,10 @@ fn missing_provenance_record_keeps_possible_correction_exposure_open() -> Result
     let derivation = study.record(
         Kind::Derivation,
         json!({"method":"calculated a summary"}),
-        vec![study.use_source(old, &coverage)],
+        vec![
+            study.use_source(old, &coverage),
+            Cells::new(&archive)?.pin(),
+        ],
     )?;
     let query = study.query(
         query.target,
@@ -684,7 +777,7 @@ fn missing_provenance_record_keeps_possible_correction_exposure_open() -> Result
 fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Result<()> {
     let (archive, mut query, source, _, evidence, coverage) = unrelated_raw_reading_setup()?;
     let study = Study { archive: &archive };
-    let used = json!({"profile":"table-rows","selector":{"ranges":[[4,5]]}});
+    let used = Cells::new(&archive)?.row(4);
     query = study.query(
         query.target,
         query.policy,
@@ -729,11 +822,42 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
     assert_eq!(limited.frontier.len(), 1);
     assert!(limited.frontier.iter().all(|id| id.is_record()));
     let next = *limited.frontier.first().unwrap();
-    let impact = archive.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?;
+    let routed = archive.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?;
+    assert!(
+        routed.unscanned.is_none()
+            && routed.outside_scope["argument"].contains(&query.arguments[0])
+    );
+    let mut peer = Archive::memory()?;
+    peer.import_trusted_bundle(&archive.export(&larger, "read")?)?;
+    let impact = peer.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?;
     assert_eq!(impact.snapshot, larger.id()?);
     assert_eq!(impact.unscanned.unwrap().next, next);
-    // The final record also occurs as an explicit dependency of a scanned record.
-    assert_eq!(impact.frontier, [next].into());
+    // ID order can change as the cited definitions change. Derive the
+    // missing premises of every prefix from the exchanged records.
+    let mut pending = std::collections::BTreeSet::new();
+    let mut reached = false;
+    for (n, &id) in larger
+        .objects
+        .iter()
+        .filter(|id| id.is_record())
+        .enumerate()
+    {
+        let partial = peer.impact_with_policy(&larger, notice, n, Some(query.policy))?;
+        assert_eq!(partial.unscanned.unwrap().next, id);
+        assert_eq!(partial.frontier, pending);
+        assert!(partial.correction_authority.is_none() && partial.outside_scope.is_empty());
+        reached |= pending.remove(&id);
+        let doc = peer.read(&larger, id, "read")?;
+        if doc.kind != Kind::Notice {
+            pending.extend(
+                doc.inputs
+                    .into_iter()
+                    .map(|link| link.target)
+                    .filter(|target| target.is_record() && *target > id),
+            );
+        }
+    }
+    assert!(reached && pending.is_empty());
     assert!(impact.outside_scope.is_empty());
     assert!(impact.correction_authority.is_none());
 
@@ -756,21 +880,30 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     let study = Study { archive: &a };
     let version = a.blob(b"input version", Id::blob(PUBLIC))?.id;
     let evidence = a.blob(b"source revision", Id::blob(PUBLIC))?.id;
-    let scope = json!({"profile":"table-rows","selector":{"ranges":[[1,3]],"columns":["x"]}});
+    let cells = Cells::new(&a)?;
+    let scope = cells.row(1);
+    let policy = study.correction_policy(version)?;
     let read = study.record(
         Kind::Occurrence,
         json!({}),
-        vec![study.use_source(version, &scope)],
+        vec![study.use_source(version, &scope), cells.pin()],
     )?;
     let (notice, _) = study.notice(version, &scope, evidence, ISSUER)?;
-    for n in 0..100 {
+    for n in 0..1100 {
         study.record(Kind::Claim, json!({"independent":n}), vec![])?;
     }
     let s = a.snapshot("bounded routing", Default::default())?;
     let mut offline = Archive::memory()?;
     offline.import_trusted_bundle(&a.export(&s, "read")?)?;
     assert!(offline.custody_head(s.id()?).is_err());
-    let expected = offline.impact(&s, notice, 1000)?;
+    let expected = offline.impact_with_policy(&s, notice, 2000, Some(policy))?;
+    assert!(a.impact(&s, notice, 16)?.needs_reassessment["occurrence"].contains(&read));
+    assert!(
+        offline
+            .impact_head(s.id()?, notice, 1000, Some(policy))?
+            .unscanned
+            .is_some()
+    );
     assert!(expected.by_kind["occurrence"].contains(&read));
     for budget in [0, 1, 16, 1000] {
         assert_eq!(
@@ -778,9 +911,14 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
             offline.impact(&s, notice, budget)?
         );
     }
-    let routed = a.impact_head(s.id()?, notice, 16, None)?;
-    assert_eq!(routed, expected);
-    assert_eq!(routed, a.impact(&s, notice, 16)?);
+    for budget in [16, 1000] {
+        let routed = a.impact_head(s.id()?, notice, budget, Some(policy))?;
+        assert_eq!(routed, expected);
+        assert_eq!(
+            routed,
+            a.impact_with_policy(&s, notice, budget, Some(policy))?
+        );
+    }
     assert!(offline.impact(&s, notice, 16)?.unscanned.is_some());
     Ok(())
 }
@@ -849,7 +987,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     opted_in.fields.get_mut("keys").unwrap()["notice-search-exclusion"] = json!([key]);
     query.policy = author.document(&opted_in, Id::blob(PUBLIC))?;
 
-    let outside = json!({"profile":"table-rows","selector":{"ranges":[[4,5]]}});
+    let outside = Cells::new(&author)?.row(4);
     let outside_query = study.query(
         query.target,
         query.policy,
@@ -1029,22 +1167,30 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
 
 #[test]
 fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() -> Result<()> {
-    use naome_protocol::profile::{INSTRUMENT_TIME, TABLE_ROWS};
     let archive = Archive::memory()?;
     let study = Study { archive: &archive };
     let public = Id::blob(PUBLIC);
     let source = archive.blob(b"source edition", public)?.id;
     let evidence = archive.blob(b"publisher amendment", public)?.id;
-    let rows = archive.blob(TABLE_ROWS, public)?.id;
-    let time = archive.blob(INSTRUMENT_TIME, public)?.id;
+    let (rows, mut grants) = spans(&archive, "edition", &["column"])?;
+    let (time, time_grants) = spans(&archive, "manuscript scan", &["local clock", "other clock"])?;
+    grants.extend(time_grants);
+    let policy = put(
+        &archive,
+        Kind::Policy,
+        SUBJECT,
+        "research-policy",
+        json!({"keys":{}}),
+        grants,
+    )?;
     let folio = archive
         .blob(
             b"Folio and column coordinates in the critical edition.",
             public,
         )?
         .id;
-    let range = |start, end| json!({"ranges":[[start,end]]});
-    let interval = |basis| json!({"time_basis":basis,"mode":"manuscript scan","start":1,"end":3});
+    let range = |start, end| json!(["span", "column", start, end]);
+    let interval = |basis| json!(["span", basis, 1, 3]);
     let citation = |definition: Id, selector: Value, binding: Option<Id>| {
         let scope = json!({"profile":definition,"selector":selector});
         let source_edge = study.use_source(source, &scope);
@@ -1089,6 +1235,7 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
             time_notice,
             custom_notice,
             misbound_notice,
+            policy,
         ]
         .into(),
     )?;
@@ -1099,25 +1246,27 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
         b"Folio and column coordinates in the critical edition."
     );
     for db in [&archive, &receiver] {
-        let impact = db.impact(&head, row_notice, 1000)?;
+        assert!(db.impact(&head, row_notice, 1000)?.outside_scope.is_empty());
+        let impact = db.impact_with_policy(&head, row_notice, 1000, Some(policy))?;
         assert_eq!(impact.by_kind["occurrence"], [row].into());
         assert_eq!(impact.outside_scope["occurrence"], [disjoint].into());
         assert_eq!(
             impact.needs_reassessment["occurrence"],
             [unbound, misbound, local, other, custom].into()
         );
-        let impact = db.impact(&head, time_notice, 1000)?;
+        let impact = db.impact_with_policy(&head, time_notice, 1000, Some(policy))?;
         assert_eq!(impact.by_kind["occurrence"], [local].into());
         assert!(impact.needs_reassessment["occurrence"].contains(&other));
         for notice in [custom_notice, misbound_notice] {
-            let impact = db.impact(&head, notice, 1000)?;
+            let impact = db.impact_with_policy(&head, notice, 1000, Some(policy))?;
             assert!(impact.by_kind.is_empty() && impact.outside_scope.is_empty());
             assert_eq!(impact.needs_reassessment["occurrence"].len(), 7);
         }
     }
 
-    receiver.withdraw(rows)?;
-    let impact = receiver.impact(&head, row_notice, 1000)?;
+    // A definition record is immutable. Withdraw its actual source material.
+    receiver.withdraw(receiver.read(&head, rows, "read")?.one("source-input")?)?;
+    let impact = receiver.impact_with_policy(&head, row_notice, 1000, Some(policy))?;
     assert!(impact.by_kind.is_empty() && impact.outside_scope.is_empty());
     assert!(impact.needs_reassessment["occurrence"].contains(&disjoint));
     Ok(())
@@ -1137,25 +1286,29 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
             public,
         )?
         .id;
-    let row = |n| json!({"profile":"table-rows","selector":{"ranges":[[n,n+1]]}});
-    let key = hex::encode(fixture_key(ISSUER).verifying_key().to_bytes());
+    let cells = Cells::new(&db)?;
+    let row = |n| cells.row(n);
+    let key = naome_protocol::fixture::public_key(ISSUER);
     let policy = put(
         &db,
         Kind::Policy,
         SUBJECT,
         "research-policy",
         json!({"keys":{"notice":[key]},"input_correction_keys":{SCOPE:{(table.to_string()):[key]}}}),
-        vec![],
+        cells
+            .grants()
+            .into_iter()
+            .chain([
+                link("admit-definition", fixture::count(&db)?),
+                link("admit-definition", fixture::difference(study.archive)?),
+            ])
+            .collect(),
     )?;
-    let claim = study.record(
-        Kind::Claim,
-        json!({"predicate":"raw-change-above","unit":"tick","threshold":100}),
-        vec![],
-    )?;
+    let claim = study.threshold(100)?;
     let count = study.record(
         Kind::Claim,
         json!({"predicate":"sample-reports","count":1}),
-        vec![],
+        vec![link("science-rule", fixture::count(&db)?)],
     )?;
     let mut cases = Vec::new();
     for kind in [Kind::Mapping, Kind::Derivation] {
@@ -1163,7 +1316,7 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
             let transform = study.record(
                 kind,
                 json!({"transform":"historical chart station to surveyed transect"}),
-                vec![study.use_source(table, &row(n))],
+                vec![study.use_source(table, &row(n)), cells.pin()],
             )?;
             let q = study.query(
                 claim,
@@ -1180,8 +1333,12 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
             )?;
             let count_arg = study.record(
                 Kind::Argument,
-                json!({"method":"sample-description"}),
-                vec![link("claim", count), link("response", station)],
+                json!({"method":"defined-rule"}),
+                vec![
+                    link("science-rule", fixture::count(&db)?),
+                    link("claim", count),
+                    link("response", station),
+                ],
             )?;
             let count_query = Query {
                 target: count,
@@ -1212,10 +1369,7 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     for (n, transform, query, count_query) in cases {
         let arg = query.arguments[0];
         let reading = peer.read(&after, arg, "read")?.one("reading")?;
-        assert_eq!(
-            assess(&db, &original, &query)?.result,
-            Some(Standing::Supported)
-        );
+        assert_standing(&db, &original, &query, Standing::Supported)?;
         let reassessed = assess(&peer, &after, &query)?;
         assert_eq!(reassessed.applicable_notices.contains(&notice), n == 0);
         assert_eq!(
@@ -1226,10 +1380,7 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
                 Standing::Supported
             })
         );
-        assert_eq!(
-            assess(&db, &original, &count_query)?.result,
-            Some(Standing::Supported)
-        );
+        assert_standing(&db, &original, &count_query, Standing::Supported)?;
         let withdrawn_count = assess(&peer, &withdrawn, &count_query)?;
         assert_eq!(withdrawn_count.result, Some(Standing::Unresolved));
         assert!(whole_table.by_kind["argument"].contains(&count_query.arguments[0]));
@@ -1246,6 +1397,143 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
                 class.values().any(|group| group.contains(&id)),
                 "row {n}: {id}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()> {
+    for input_correction in [false, true] {
+        let db = Archive::memory()?;
+        let study = Study { archive: &db };
+        let cells = Cells::new(&db)?;
+        let version = db.blob(b"two cells", Id::blob(PUBLIC))?.id;
+        let evidence = db.blob(b"publisher report", Id::blob(PUBLIC))?.id;
+        let claim = study.threshold(0)?;
+        let (notice, authority) = study.notice(version, &cells.row(1), evidence, ISSUER)?;
+        let original = db.snapshot("published definitions", Default::default())?;
+        let method = db.read(&original, cells.method, "read")?;
+        let kind = method.roles("parameter").next().unwrap();
+        let inputs = [
+            cells.method,
+            kind,
+            method.one("source-input")?,
+            db.read(&original, kind, "read")?.one("source-input")?,
+        ];
+        let key = fixture::public_key(ISSUER);
+        let authorities: std::collections::BTreeMap<_, _> = inputs
+            .iter()
+            .copied()
+            .chain([version])
+            .map(|id| (id, [&key]))
+            .collect();
+        let policy = study
+            .policy(json!({"keys":{"notice":[key]},"input_correction_keys":{SCOPE:authorities}}))?;
+        let q = study.query(
+            claim,
+            policy,
+            study.use_source(version, &cells.row(2)),
+            10,
+            vec![],
+        )?;
+        let reading = db
+            .read(
+                &db.snapshot("query", Default::default())?,
+                q.arguments[0],
+                "read",
+            )?
+            .one("reading")?;
+        for input in inputs {
+            let (action, reference, role) = if input_correction {
+                ("correct-input", "source-version", "input-correction")
+            } else {
+                ("withdraw", "target", "notice")
+            };
+            let challenge = study.record(
+                Kind::Notice,
+                json!({"action":action,"reason":"Incorrect published locator"}),
+                vec![link(reference, input), link("evidence", evidence)],
+            )?;
+            for seed in [42, ISSUER] {
+                let signature = sign(&db, challenge, SCOPE, role, seed)?;
+                let checked = db.selected_snapshot(
+                    "review of definitions",
+                    Default::default(),
+                    [authority, q.arguments[0], policy, signature].into(),
+                )?;
+                let mut peer = Archive::memory()?;
+                peer.import_trusted_bundle(&db.export(&checked, "read")?)?;
+                let routed = db.impact_head(checked.id()?, notice, 1000, Some(policy))?;
+                assert_eq!(
+                    routed,
+                    peer.impact_with_policy(&checked, notice, 1000, Some(policy))?
+                );
+                let trusted = seed == ISSUER;
+                let group = if trusted {
+                    &routed.needs_reassessment
+                } else {
+                    &routed.outside_scope
+                };
+                assert!(group["occurrence"].contains(&reading));
+                for store in [&db, &peer] {
+                    let result = assess(store, &checked, &q)?;
+                    assert_eq!(
+                        result.result,
+                        Some(if trusted {
+                            Standing::Unresolved
+                        } else {
+                            Standing::Supported
+                        })
+                    );
+                    assert!(result.checks.iter().any(|c| c.test == "selector admission"
+                        && c.inputs.contains(&notice)
+                        && c.status
+                            == if trusted {
+                                Status::Unknown
+                            } else {
+                                Status::Pass
+                            }));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_steps_for_all_uses_of_a_correction_share_one_bound() -> Result<()> {
+    let a = Archive::memory()?;
+    let study = Study { archive: &a };
+    let cells = Cells::new(&a)?;
+    let source = a.blob(b"original", Id::blob(PUBLIC))?.id;
+    let policy = study.correction_policy(source)?;
+    let report = a.blob(b"revised", Id::blob(PUBLIC))?.id;
+    let (notice, _) = study.notice(source, &cells.row(1), report, ISSUER)?;
+    for (row, bound) in [(0, 9), (2, 14)] {
+        study.record(
+            Kind::Occurrence,
+            json!({}),
+            vec![study.use_source(source, &cells.row(row)), cells.pin()],
+        )?;
+        let head = a.snapshot("cell use", Default::default())?;
+        let mut b = Archive::memory()?;
+        b.import_trusted_bundle(&a.export(&head, "read")?)?;
+        // Three definition requests and one reported correction. Each
+        // use takes one reported value, one call and three instructions.
+        for steps in [bound - 1, bound] {
+            let impact = a.impact_head(head.id()?, notice, steps, Some(policy))?;
+            assert_eq!(
+                impact,
+                b.impact_with_policy(&head, notice, steps, Some(policy))?
+            );
+            assert!(impact.unscanned.is_none() && impact.by_kind.is_empty());
+            assert_eq!(impact.needs_reassessment.is_empty(), steps == bound);
+            let uses = impact
+                .outside_scope
+                .get("occurrence")
+                .map_or(0, |group| group.len());
+            assert_eq!(uses, (steps - 4) / 5);
         }
     }
     Ok(())

@@ -1,4 +1,5 @@
-kind: change
-body: A derivable claim binds a formal goal to a checker. The checker must return that exact conclusion. The receipt identifies the assumptions used, and a different conclusion leaves the claim open.
+kind: upgrade
+body: The finite-set examples use admitted definitions. The question view displays the formal goal. Checkers reject calls to assessment predicates even in unselected cases. The methods least-zero and domain-inclusion no longer issue warrants.
 custom:
   area: Proofs
+  action: Use defined-rule with a derivable goal or a Boolean counterexample rule. Admit the checker and its dependencies separately. Refresh the conformance suite pin after inspecting the new packets.

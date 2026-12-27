@@ -4,26 +4,24 @@ use super::{
     Archive, Manifest, Packet, Pages, Witnesses,
     member::{committed_access, path},
 };
+use crate::store::scalar;
 use crate::{
     profile::{PUBLIC, READ_ONLY},
     store::{
+        InventoryReader,
         custody::{Head, MAX_INDEXED_EDGES, tree::Tree},
         extents, insert,
-        snapshot::{Snapshot, save_imported_head},
     },
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeSet,
-    io::{BufReader, Read},
-};
+use std::{collections::BTreeSet, io::Read};
 
-const PAGE_LIMIT: usize = 1024;
-const WIRE_BYTES: usize = 72 * 1024 * 1024;
-const FORMAT: &str = "naome-inventory-page";
+pub(super) const PAGE_LIMIT: usize = 1024;
+pub(super) const WIRE_BYTES: usize = 72 * 1024 * 1024;
+pub(super) const FORMAT: &str = "naome-inventory-page";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,7 +51,8 @@ pub struct ExchangeProgress {
 }
 
 /// A new range does not start at the pinned receiver's acknowledged position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[error("exchange page does not follow the acknowledged cursor")]
 pub struct ExchangeCursorMismatch {
     pub head: Id,
     /// Pass this value to export_exchange_page for this head. None requests the first page.
@@ -61,14 +60,6 @@ pub struct ExchangeCursorMismatch {
     /// The position declared by the rejected page, not a verified checkpoint.
     pub received_after: Option<Id>,
 }
-
-impl std::fmt::Display for ExchangeCursorMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("exchange page does not follow the acknowledged cursor")
-    }
-}
-
-impl std::error::Error for ExchangeCursorMismatch {}
 
 /// Durable checkpoint of a paged import.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -87,11 +78,8 @@ pub struct ExchangeImportStatus {
 }
 
 impl ExchangePage {
-    pub fn read(input: impl Read) -> Result<Self> {
-        let mut input = input.take(WIRE_BYTES as u64 + 1);
-        let page = serde_json::from_reader(BufReader::new(&mut input))?;
-        ensure!(input.limit() > 0, "exchange page byte limit");
-        Ok(page)
+    pub fn read(reader: impl Read) -> Result<Self> {
+        super::read_json(reader, WIRE_BYTES as u64, "exchange page byte limit")
     }
     pub fn progress(&self) -> ExchangeProgress {
         ExchangeProgress {
@@ -132,17 +120,14 @@ impl Archive {
              FROM archive_exchange_sessions s LEFT JOIN archive_exchange_usage u USING(head)
              WHERE s.head=?",
         )?;
-        let mut rows = query.query([head.to_string()])?;
+        let mut rows = query.query([head])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
         let examined = u64::try_from(row.get::<_, i64>(1)?)?;
         let supplied = u64::try_from(row.get::<_, i64>(2)?)?;
         Ok(Some(ExchangeImportStatus {
-            cursor: row
-                .get::<_, Option<String>>(0)?
-                .map(|id| id.parse())
-                .transpose()?,
+            cursor: row.get(0)?,
             examined,
             supplied,
             omitted: examined
@@ -216,14 +201,12 @@ impl Archive {
                     Ok(true)
                 },
             )?;
-            let mut access = Tree::new(&self.db);
+            let reader = InventoryReader::paged(self, m.clone());
             let mut used =
                 witness_bytes + packet_bytes + 32768 + serde_json::to_vec(&descriptor)?.len();
             let mut packets = Vec::new();
             for &id in &ids {
-                if let Ok((bytes, policy)) =
-                    self.resolve_inventory_member(&m, id, "read", false, &mut access)
-                {
+                if let Some((bytes, policy)) = reader.transfer_visited(id, "read") {
                     {
                         verify_access(&descriptor, id, policy, |key| {
                             if let Some(page) = pages.get(&key) {
@@ -236,13 +219,8 @@ impl Archive {
                             Ok(page)
                         })?;
                     }
-                    let packet = Packet {
-                        id,
-                        access: policy,
-                        hex: hex::encode(bytes),
-                    };
-                    self.collect_linked_pages(&packet, &mut pages, &mut used, WIRE_BYTES)?;
-                    packets.push(packet);
+                    self.collect_linked_pages(id, &bytes, &mut pages, &mut used, WIRE_BYTES)?;
+                    packets.push(Packet::new(id, policy, &bytes));
                 }
             }
             Ok(ExchangePage {
@@ -261,14 +239,13 @@ impl Archive {
     }
 
     fn imported_exchange_descriptor(&self, head: Id) -> Result<Option<Head>> {
-        let bytes: Option<Vec<u8>> = self
-            .db
-            .prepare_cached(
-                "SELECT descriptor FROM archive_exchange_sessions
+        let bytes: Option<Vec<u8>> = scalar(
+            &self.db,
+            "SELECT descriptor FROM archive_exchange_sessions
              WHERE head=? AND complete",
-            )?
-            .query_row([head.to_string()], |row| row.get(0))
-            .optional()?;
+            [head],
+        )
+        .optional()?;
         let descriptor: Option<Head> = bytes.as_deref().map(serde_json::from_slice).transpose()?;
         if let Some(descriptor) = &descriptor {
             ensure!(
@@ -289,8 +266,11 @@ impl Archive {
 
     pub(in crate::store) fn exchange_access_scope(&self, head: Id) -> Result<Option<Id>> {
         let scoped = self.native_requires_access_proof(head)?
-            || self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_exchange_sessions WHERE head=? AND complete)")?
-                   .query_row([head.to_string()], |row| row.get::<_, bool>(0))?;
+            || scalar::<bool>(
+                &self.db,
+                "SELECT EXISTS(SELECT 1 FROM archive_exchange_sessions WHERE head=? AND complete)",
+                [head],
+            )?;
         Ok(scoped.then_some(head))
     }
 
@@ -324,7 +304,6 @@ impl Archive {
                     if point_read && self.point_access(head, member)? == Some(access) {
                         return Ok(());
                     }
-                    // Keep the missing page identity for search-index retries.
                     return Err(error.context(crate::store::NotVisible(
                         "unavailable authenticated exchange access",
                     )));
@@ -336,24 +315,21 @@ impl Archive {
     }
 
     fn native_requires_access_proof(&self, head: Id) -> Result<bool> {
-        Ok(self
-            .db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM custody_heads INDEXED BY custody_restricted_heads
+        Ok(scalar(
+            &self.db,
+            "SELECT EXISTS(SELECT 1 FROM custody_heads INDEXED BY custody_restricted_heads
              WHERE id=? AND json_extract(CAST(data AS TEXT),'$.restricted')=1)",
-            )?
-            .query_row([head.to_string()], |row| row.get(0))?)
+            [head],
+        )?)
     }
 
     pub(in crate::store) fn point_access(&self, head: Id, member: Id) -> Result<Option<Id>> {
-        let access: Option<String> = self
-            .db
-            .prepare_cached("SELECT access FROM archive_point_access WHERE head=? AND member=?")?
-            .query_row(params![head.to_string(), member.to_string()], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        access.map(|id| id.parse()).transpose()
+        Ok(scalar(
+            &self.db,
+            "SELECT access FROM archive_point_access WHERE head=? AND member=?",
+            params![head, member],
+        )
+        .optional()?)
     }
 
     /// Verify the page at a head the caller obtained independently of the transfer.
@@ -393,15 +369,14 @@ impl Archive {
         page.manifest.verify(head)?;
         let key = head.to_string();
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let (cursor, seen, complete, prior_supplied): (Option<String>, i64, bool, i64) = tx
+        let (cursor, seen, complete, prior_supplied): (Option<Id>, i64, bool, i64) = tx
             .query_row(
                 "SELECT cursor,seen,complete,supplied FROM archive_exchange_sessions WHERE head=?",
                 [&key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |row| row.try_into(),
             )
             .optional()?
             .unwrap_or_default();
-        let cursor = cursor.map(|s| s.parse::<Id>()).transpose()?;
         let duplicate = complete || (cursor.is_some() && page.last <= cursor);
         ensure!(
             page.after == cursor || duplicate,
@@ -484,7 +459,7 @@ impl Archive {
                 let record_id = p.id.to_string();
                 for edge in record.edges {
                     staged_bytes += super::staging::ENTRY_BYTES
-                        * backlinks.execute(params![key, edge.target.to_string(), record_id])?;
+                        * backlinks.execute(params![key, edge.target, record_id])?;
                 }
             }
             witnesses.link(p.id, &bytes)?;
@@ -503,7 +478,7 @@ impl Archive {
             )?;
             let mut repaired = 0;
             for id in &indexed {
-                repaired += repair.execute(params![key, id.to_string()])?;
+                repaired += repair.execute(params![key, id])?;
             }
             if page.after.is_none()
                 && page.last == cursor
@@ -554,7 +529,7 @@ impl Archive {
                     .iter()
                     .filter(|id| id.is_record() && !indexed.contains(id))
                 {
-                    gaps += gap.execute(params![key, id.to_string()])?;
+                    gaps += gap.execute(params![key, id])?;
                 }
                 staged_bytes += gaps * super::staging::ENTRY_BYTES;
                 tx.execute(
@@ -572,8 +547,7 @@ impl Archive {
                 super::staging::publish_pages(&tx, &key)?;
                 let conflicts = publish_packets(&tx, &key)?;
                 supplied -= conflicts;
-                let snapshot = Snapshot::header(page.manifest.clone());
-                save_imported_head(&tx, head, &snapshot)?;
+                self.register_snapshot(&page.manifest, true)?;
                 access_changed = true;
             }
             tx.execute(
@@ -583,7 +557,7 @@ impl Archive {
                      supplied=excluded.supplied",
                 params![
                     key,
-                    page.last.map(|id| id.to_string()),
+                    page.last,
                     i64::try_from(total)?,
                     finished,
                     encoded_descriptor,
@@ -592,7 +566,6 @@ impl Archive {
             )?;
         }
         if access_changed {
-            crate::store::search_index::invalidate_access_scope(&tx, &key)?;
             self.suspend_release_on_exchange_access(head)?;
         }
         super::staging::account(
@@ -641,20 +614,19 @@ pub(super) fn verify_access(
 
 fn stage_packet(db: &Connection, head: &str, id: Id, access: Id, bytes: &[u8]) -> Result<bool> {
     let id = id.to_string();
-    let access = access.to_string();
     let added = db
         .prepare_cached("INSERT OR IGNORE INTO archive_exchange_staged VALUES(?,?,?)")?
         .execute(params![head, id, access])?
         != 0;
     if !added {
-        let same: bool = db
-            .prepare_cached("SELECT access=? FROM archive_exchange_staged WHERE head=? AND id=?")?
-            .query_row(params![access, head, id], |row| row.get(0))?;
+        let same: bool = scalar(
+            db,
+            "SELECT access=? FROM archive_exchange_staged WHERE head=? AND id=?",
+            params![access, head, id],
+        )?;
         ensure!(same, "conflicting packet in pending exchange");
     } else {
-        let admitted: bool = db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)")?
-            .query_row([&id], |row| row.get(0))?;
+        let admitted: bool = scalar(db, "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)", [&id])?;
         if !admitted {
             extents::store(db, &id, bytes)?;
         }
@@ -663,9 +635,11 @@ fn stage_packet(db: &Connection, head: &str, id: Id, access: Id, bytes: &[u8]) -
 }
 
 fn conflicts_with_local_access(db: &Connection, id: Id, access: Id) -> Result<bool> {
-    Ok(db
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE id=? AND access<>?)")?
-        .query_row([id.to_string(), access.to_string()], |row| row.get(0))?)
+    Ok(scalar(
+        db,
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE id=? AND access<>?)",
+        [id.to_string(), access.to_string()],
+    )?)
 }
 
 fn publish_packets(db: &Connection, head: &str) -> Result<i64> {

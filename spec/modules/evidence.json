@@ -1,0 +1,583 @@
+{
+  "generated": {
+    "capabilities": {
+      "argument_bindings": {
+        "certified-hull": {
+          "basis": "attested",
+          "operands": [
+            "projection"
+          ]
+        },
+        "defined-rule": {
+          "basis": "computed",
+          "operands": [
+            "science-rule",
+            "input",
+            "reading",
+            "outcome",
+            "claim-input"
+          ]
+        },
+        "delegated": {
+          "basis": "delegated",
+          "operands": [
+            "receipt"
+          ]
+        },
+        "reviewed-warrant": {
+          "basis": "reviewed",
+          "operands": [
+            "warrant-profile",
+            "review"
+          ]
+        },
+        "signed-tests": {
+          "basis": "attested",
+          "operands": [
+            "test"
+          ]
+        }
+      },
+      "argument_methods": [
+        "defined-rule",
+        "certified-hull",
+        "signed-tests",
+        "reviewed-warrant",
+        "delegated"
+      ],
+      "assessment_limits": {
+        "default_bytes": 67108864,
+        "dependency_depth": 48,
+        "max_bytes": 134217728,
+        "max_steps": 100000
+      },
+      "notice_coverage": {
+        "role": "notice-search-exclusion",
+        "scope": "notice-coverage"
+      }
+    }
+  },
+  "rules": {
+    "attestation": {
+      "notice": "For a Notice with a target edge into the argument's dependency closure, require matching scope, a surviving \"notice\" attestation and a nonempty reason. Actions \"withdraw\", \"challenge\" and \"replace\" open the affected warrant. A withdrawal may specify mode and a closed interval of signed integer events. A known mismatch on either excludes it. For a restriction on an entire Argument or its data-origin attestation, use the common mode and common event of all reading Occurrences, independently. With no readings use the Calibration mode and Argument event for a calibrated rule, otherwise the outcome Occurrences. Use the Projection for a certified hull and the Claim for delegation. A missing, out-of-context or conflicting coordinate remains unknown. For a reporting claim check a withdrawal on a bound outcome or its outcome attestation against that specific report, including through delegation. Check each matched target. Any applicable target makes the notice applicable. Otherwise require exclusion on every matched target to exclude the notice. Unknown applicability leaves the warrant open. Another surviving admitted signature on the same original can sustain a warrant. A scoped withdrawal against a report or signature follows the measured use.",
+      "signed_array": [
+        "REP-attestation",
+        "$target",
+        "$signer",
+        "$scope",
+        "$role",
+        "Ed25519",
+        "research-policy"
+      ],
+      "verify": "Bind the target by one signed-original edge. Substitute the exact ID string, signer (Attestation subject, 32-byte lowercase hex public key), scope and role into signed_array. Use compact UTF-8 research JSON. Require matching scope, role, scheme Ed25519, context research-policy and a strictly verified 64-byte signature in hex. Select trusted keys independently from the Policy keys map for the role unless a rule specifies a narrower map. The signature authenticates the statement, not the event."
+    },
+    "coverage_reasons": {
+      "byte_budget": "Records skipped for lack of bytes. Smaller records may still fit.",
+      "depth_limit": "Dependencies or programs beyond the nesting limit.",
+      "step_budget": "Unscanned records or unfinished dependencies at the step limit. For reviewed-alternatives include the Argument ID when alternatives x criteria > budget, even with a complete inventory. Also include an Argument ID when its program exhausts its budget or the Derivation ID when the interpretation exhausts its budget.",
+      "unavailable_input": "Unreadable query inputs or dependencies, including correction sources.",
+      "unavailable_record": "Absent, restricted or opaque notice-search candidates.",
+      "unresolved_notice": "Notices of uncertain applicability, including direct withdrawals and linked calibration notices even when required_notices is empty."
+    },
+    "query": {
+      "classification": "A signer inspects a recognised record outside these discovery classes. For an unavailable record at the same head accept only an admitted notice_coverage role and scope, with a signed-original record target. Include the signer witness in dependencies and map the ID to that signature in notice_search.classified_records. Inspect readable envelopes directly. Disable this exception for the whole query whenever foreign_calibration_keys is present, even if empty. Exclusion grants no other access or interpretation. Read Policy.fields.keys[generated.capabilities.notice_coverage.role]. Omit notice_search entirely and do not use classification signatures as exclusion witnesses whenever the key set is absent, empty or disabled by foreign_calibration_keys. The latter condition applies even if role keys are present. Attestations themselves remain members of the inventory. No independent classification dependency is added then.",
+      "diagnostics": "coverage_reasons maps each observed cause to an array of IDs. Omit empty groups. These diagnostics describe the current run, outside the receipt. A step_budget or byte_budget entry at unscanned_records_from covers the remaining suffix. Causes may coexist. Always check the horizon, frontier and open tasks.",
+      "freshness": "With current_at, require policy max_age and nonempty required_sources. For each authority require a readable notice-horizon Occurrence with that subject, time in [current_at - max_age,current_at], one inventory edge to a covered snapshot of that source and a horizon signature. Consider admitted withdrawals of the inventory, witness and signature. Another usable witness can suffice. Record each missing authority as a separate task, including notices that defeat the last witness. Without current_at report only as of the selected evidence. Visit required_sources in array order. For each, consider candidate IDs in ascending order. Require unsigned time, a linked canonical inventory whose source is the required name and whose objects are a subset of the horizon, and a valid horizon attestation in notice-horizon scope. Test withdrawals of occurrence and inventory together and select a surviving signature. Stop after the first success except to adjudicate required notices targeting otherwise eligible occurrences, inventories or signatures. Emit notice freshness with [occurrence,inventory,signature] on success. Discard failed alternatives then. When none survives retain the failed witness checks before the missing-authority task.",
+      "notice_scan": "Inspect the selected inventory in ID order under the step and byte limits. Include all Notices, Attestations, calibration-event-identity assessments and notice-horizon Occurrences. Unknown, unreadable and unexamined candidates leave coverage open unless excluded under rules.query.classification. Incomplete required coverage cannot establish a verdict. A missing premise may leave just its own argument open even at a complete horizon.",
+      "operands": "Each Argument names a method and has one claim edge to the target. Match subject and scope exactly. For each method operand role bound by the Claim, require the same set of (target ID, qualifier) pairs in the Argument. Use generated.capabilities.argument_bindings for the fixed roles. A program may select additional roles. An unknown method carries no warrant.",
+      "premises": "Check sizes, identity, authorization, subject and scope. Check every declared premise, including shared dependencies and independently located signatures. reading, outcome and outcome-input denote outcomes. correction, previous-result and previous-version are audit links. On native Assessments dependency, visible-notice, required-notice, previous-receipt and reassessed-from preserve receipt context. An audit link alone supplies no present premise. Keep dependencies reached by other active paths. Never use a cycle or repeated reference to justify itself.",
+      "required": "For each required notice establish applicability, or with an empty frontier establish exclusion of its withdrawal or input correction across all relevant uses, including calibration reports and the selected interpretation. Unknown required applicability leaves the horizon incomplete. Keep visible and applicable IDs separate.",
+      "selection": "Verify the selected snapshot, inventory and custody grants. Read only at that head. The recipient selects the query and a Policy with scope \"research-policy\". Use AssessmentQuery. Preserve the order of every list. The argument order is the evaluation order. Repetition within arguments, previous_receipts or required_notices invalidates the query, including on replay. Defaults are [], [] and null for previous_receipts, required_notices and current_at. current_at counts unsigned seconds."
+    },
+    "standing": {
+      "alternatives": "Both sides present, including contested evidence, give contested. A single side across all alternatives warrants that side. With unresolved alternatives, retain that single side as conditional_result only. With no side use unresolved. Never count branches left as diagnostics by a failed argument.",
+      "conditions": "For a selected condition replace the contributions of arguments containing that case by the corresponding admitted branch contributions, retaining all other arguments and unresolved conditions. Never infer unconditional coverage by pooling partial supports. A primary judgment cannot supply individual conditional standings.",
+      "gate": "An argument requires an applicable scientific warrant, completed required checks or justified exemptions, and surviving dependencies. A defeated argument supplies neither side. For each admitted branch record its own standing. Admitting the alternatives as exhaustive for a broader claim requires scientific justification.",
+      "precedence": [
+        {
+          "result": null,
+          "when": "Claim fields.score_only is true or a primary judgment is requested"
+        },
+        {
+          "result": "unresolved",
+          "when": "incomplete required horizon for an ordinary claim"
+        },
+        {
+          "result": "contested",
+          "when": "both sides occur, including conditional warrants"
+        },
+        {
+          "result": "supported",
+          "when": "some argument supports unconditionally"
+        },
+        {
+          "result": "refuted",
+          "when": "some argument refutes unconditionally"
+        },
+        {
+          "result": "unresolved",
+          "when": "otherwise"
+        }
+      ]
+    }
+  },
+  "schema": {
+    "$defs": {
+      "AssessmentCoverage": {
+        "additionalProperties": false,
+        "properties": {
+          "byte_budget": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "depth_limit": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "step_budget": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "unavailable_input": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "unavailable_record": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "unresolved_notice": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "AssessmentQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "budget": {
+            "$ref": "#/$defs/usize",
+            "maximum": 100000
+          },
+          "byte_limit": {
+            "$ref": "#/$defs/usize",
+            "default": 67108864,
+            "maximum": 134217728
+          },
+          "current_at": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/u64"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policy": {
+            "$ref": "#/$defs/Id"
+          },
+          "previous_receipts": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "required_notices": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "target": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "target",
+          "arguments",
+          "policy",
+          "budget"
+        ],
+        "type": "object"
+      },
+      "Check": {
+        "additionalProperties": false,
+        "properties": {
+          "basis": {
+            "type": "string"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/$defs/Status"
+          },
+          "test": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "test",
+          "status",
+          "basis",
+          "inputs"
+        ],
+        "type": "object"
+      },
+      "NoticeScanWork": {
+        "additionalProperties": false,
+        "properties": {
+          "decoded_record_bytes": {
+            "$ref": "#/$defs/usize"
+          },
+          "decoded_records": {
+            "$ref": "#/$defs/usize"
+          },
+          "reused_record_bytes": {
+            "$ref": "#/$defs/usize"
+          },
+          "reused_records": {
+            "$ref": "#/$defs/usize"
+          }
+        },
+        "required": [
+          "decoded_records",
+          "decoded_record_bytes",
+          "reused_records",
+          "reused_record_bytes"
+        ],
+        "type": "object"
+      },
+      "NoticeSearch": {
+        "additionalProperties": false,
+        "properties": {
+          "classified_records": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Id"
+                },
+                "propertyNames": {
+                  "$ref": "#/$defs/Id"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "unresolved_records": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "complete",
+          "unresolved_records"
+        ],
+        "type": "object"
+      },
+      "OpenTaskKey": {
+        "additionalProperties": false,
+        "properties": {
+          "argument": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "authority": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "code": {
+            "type": "string"
+          },
+          "condition": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "criterion": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "OpenTasks": {
+        "items": {
+          "$ref": "#/$defs/TaskEntry"
+        },
+        "type": "array"
+      },
+      "RecordCursor": {
+        "pattern": "^1:1:[0-9a-f]{64}/1:0:[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "SavedQuery": {
+        "$ref": "#/$defs/AssessmentQuery",
+        "required": [
+          "target",
+          "arguments",
+          "policy",
+          "budget",
+          "byte_limit",
+          "previous_receipts",
+          "required_notices",
+          "current_at"
+        ]
+      },
+      "SourceUse": {
+        "additionalProperties": false,
+        "properties": {
+          "record": {
+            "$ref": "#/$defs/Id"
+          },
+          "source": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "record",
+          "source"
+        ],
+        "type": "object"
+      },
+      "Standing": {
+        "oneOf": [
+          {
+            "const": "supported"
+          },
+          {
+            "const": "refuted"
+          },
+          {
+            "const": "unresolved"
+          },
+          {
+            "const": "contested"
+          }
+        ]
+      },
+      "Status": {
+        "oneOf": [
+          {
+            "const": "pass"
+          },
+          {
+            "const": "fail"
+          },
+          {
+            "const": "unknown"
+          },
+          {
+            "const": "not_applicable"
+          }
+        ]
+      },
+      "TaskEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "$ref": "#/$defs/OpenTaskKey"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "message"
+        ],
+        "type": "object"
+      },
+      "UnscannedRecords": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RecordCursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "next"
+        ],
+        "type": "object"
+      },
+      "WarrantBasis": {
+        "oneOf": [
+          {
+            "const": "computed"
+          },
+          {
+            "const": "reviewed"
+          },
+          {
+            "const": "attested"
+          },
+          {
+            "const": "delegated"
+          }
+        ]
+      },
+      "WarrantReview": {
+        "additionalProperties": false,
+        "properties": {
+          "argument": {
+            "$ref": "#/$defs/Id"
+          },
+          "condition": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "criterion": {
+            "type": "string"
+          },
+          "polarity": {
+            "type": "string"
+          },
+          "profile": {
+            "$ref": "#/$defs/Id"
+          },
+          "review": {
+            "$ref": "#/$defs/Id"
+          },
+          "signature": {
+            "$ref": "#/$defs/Id"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/$defs/Status"
+          }
+        },
+        "required": [
+          "argument",
+          "profile",
+          "criterion",
+          "review",
+          "signature",
+          "sources",
+          "status",
+          "polarity"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "vectors": {
+    "attestation": {
+      "access": "1:1:4f1d4ad15e92011997ed709942128761a50c9d4374a50421c279f8ce9b5abae0",
+      "document": {
+        "fields": {
+          "context": "research-policy",
+          "role": "assessor",
+          "scheme": "Ed25519",
+          "signature": "801b5c1468dea033aec51d3fab435eb101d5984ad6539c57f24582c5cac9e7ae691ddd00cb4edd769f00dc563aeb039ba04bd2cc8779943cf649c9ce48340601"
+        },
+        "inputs": [
+          {
+            "qualifier": "",
+            "role": "signed-original",
+            "target": "1:0:49fff8680fbb996e8eaa90e456d61da23e099a7a9ef6c25bda84bf4a26fbe08e"
+          }
+        ],
+        "kind": "attestation",
+        "scope": "transition-1",
+        "subject": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+      },
+      "id": "1:0:09e339921fc11e722e0de5296a406013ee7a1d70ab6e0b064620778fafab2cec"
+    }
+  }
+}

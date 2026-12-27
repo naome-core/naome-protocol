@@ -1,4 +1,6 @@
 #![cfg(feature = "cli")]
+pub mod support;
+
 use anyhow::Result;
 use naome_protocol::{
     profile::{PUBLIC, READ_ONLY},
@@ -51,7 +53,6 @@ fn a_full_parent_seals_only_new_catalog_rows_and_withdrawal_starts_a_new_cut() -
 
 #[test]
 fn cli_admits_and_transfers_a_large_single_logical_payload() -> Result<()> {
-    use std::process::Command;
     let dir = tempfile::tempdir()?;
     let origin = dir.path().join("lab.sqlite");
     let data = vec![13; 5 * 1024 * 1024 + 3];
@@ -63,18 +64,11 @@ fn cli_admits_and_transfers_a_large_single_logical_payload() -> Result<()> {
             "id":id,"access":Id::blob(PUBLIC),"file":"large.bin"
         }]))?,
     )?;
-    let out = Command::new(env!("CARGO_BIN_EXE_nao"))
-        .current_dir(dir.path())
-        .arg("--db")
-        .arg(&origin)
-        .args(["custody", "append", "lab", "members.json"])
-        .output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let admitted: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let admitted = support::run_json(
+        dir.path(),
+        &origin,
+        &["custody", "append", "lab", "members.json"],
+    )?;
     let head: Id = serde_json::from_value(admitted["head"].clone())?;
     let source = Archive::open(origin)?;
     source.custody_share(head, true)?;
@@ -110,21 +104,8 @@ fn continuation_reuses_a_unique_full_tip_and_refuses_ambiguity() -> Result<()> {
 
 #[test]
 fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> Result<()> {
-    use std::process::Command;
     let dir = tempfile::tempdir()?;
-    let run = |db: &str, args: &[&str]| -> Result<serde_json::Value> {
-        let out = Command::new(env!("CARGO_BIN_EXE_nao"))
-            .current_dir(dir.path())
-            .args(["--db", db])
-            .args(args)
-            .output()?;
-        anyhow::ensure!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(serde_json::from_slice(&out.stdout)?)
-    };
+    let run = |db: &str, args: &[&str]| support::run_json(dir.path(), db, args);
     let payload = b"stream descriptor";
     fs::write(dir.path().join("stream"), payload)?;
     let stream = Id::blob(payload);

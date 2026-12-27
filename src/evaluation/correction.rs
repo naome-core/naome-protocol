@@ -1,4 +1,17 @@
 use super::Method;
+
+impl Document {
+    pub(crate) fn calibrated(&self) -> bool {
+        matches!(self.argument_method(), Some(Method::DefinedRule))
+            && self.roles("calibration").next().is_some()
+    }
+
+    pub(crate) fn recorded_only(&self) -> bool {
+        self.argument_method() == Some(Method::DefinedRule)
+            && !self.calibrated()
+            && self.one("reading").is_ok()
+    }
+}
 use crate::{
     profile::{Document, Kind},
     wire::Id,
@@ -14,7 +27,7 @@ pub(crate) struct MeasurementUse<'a> {
 
 impl<'a> MeasurementUse<'a> {
     pub(crate) fn from_reading(reading: &'a Document) -> Self {
-        let mode = reading.fields.get("mode").and_then(|v| v.as_str());
+        let mode = reading.text_field("mode");
         Self {
             mode,
             event: reading.fields.get("event").and_then(|v| v.as_i64()),
@@ -22,12 +35,17 @@ impl<'a> MeasurementUse<'a> {
     }
 
     pub(super) fn from_claim(claim: &'a Document) -> Self {
-        match claim.builtin_predicate() {
-            Some(
-                "above" | "within" | "score-above" | "score-within" | "raw-change-above"
-                | "training-target",
-            ) => Self::from_reading(claim),
-            _ => Self::default(),
+        if claim.report_rule()
+            || claim
+                .roles(crate::science::EVIDENCE_RULE_ROLE)
+                .next()
+                .is_some()
+            || claim.fields.contains_key("compare")
+            || claim.builtin_predicate() == Some("raw-change-above")
+        {
+            Self::from_reading(claim)
+        } else {
+            Self::default()
         }
     }
 
@@ -36,63 +54,133 @@ impl<'a> MeasurementUse<'a> {
         calibration: Option<&'a Document>,
     ) -> Self {
         let mut coordinates = Self::from_reading(document);
-        // The simultaneous-bounds warrant takes its mode from the certificate.
-        if document.argument_method() == Some(Method::SimultaneousBounds) {
-            coordinates.mode = calibration.and_then(|doc| doc.fields.get("mode")?.as_str());
+        // A calibrated use takes its mode from the certificate.
+        if document.calibrated() {
+            coordinates.mode = calibration.and_then(|doc| doc.text_field("mode"));
         }
         coordinates
     }
 
-    pub(crate) fn coordinate_input(argument: &Document) -> Option<Id> {
-        match argument.argument_method()? {
-            Method::RecordedDifference => argument.one("reading").ok(),
-            Method::SimultaneousBounds => argument.roles("reading").next(),
-            Method::CertifiedHull => argument.one("projection").ok(),
-            Method::TypedOutcome => argument.one("outcome").ok(),
-            Method::Delegated => argument.one("claim").ok(),
+    pub(crate) fn coordinate_inputs(argument: &Document) -> impl Iterator<Item = (Id, Kind)> {
+        let binding = match argument.argument_method() {
+            Some(Method::DefinedRule) if argument.roles("reading").next().is_some() => {
+                Some(("reading", Kind::Occurrence))
+            }
+            Some(Method::DefinedRule) if argument.calibrated() => {
+                Some(("calibration", Kind::Calibration))
+            }
+            Some(Method::DefinedRule) => Some(("outcome", Kind::Occurrence)),
+            Some(Method::CertifiedHull) => Some(("projection", Kind::Projection)),
+            // Forwarding binds the same claim, not its original measurement.
+            Some(Method::Delegated) => Some(("claim", Kind::Claim)),
             _ => None,
-        }
+        };
+        binding
+            .filter(|&(role, kind)| kind == Kind::Occurrence || argument.one(role).is_ok())
+            .into_iter()
+            .flat_map(|(role, kind)| argument.roles(role).map(move |id| (id, kind)))
     }
 
-    pub(crate) fn for_argument(
-        argument: &Document,
-        lookup: impl FnOnce(Id) -> Option<&'a Document>,
-    ) -> Option<Self> {
-        let input = Self::coordinate_input(argument).and_then(lookup)?;
-        // Forwarding binds the same claim. A restriction on the original
-        // reading alone does not establish the scope of a new use.
-        match (argument.argument_method()?, input.kind) {
-            (Method::Delegated, Kind::Claim) => Some(Self::from_claim(input)),
-            (Method::CertifiedHull, Kind::Projection)
-            | (
-                Method::RecordedDifference | Method::SimultaneousBounds | Method::TypedOutcome,
-                Kind::Occurrence,
-            ) => Some(Self::from_reading(input)),
-            _ => None,
-        }
-    }
-
-    pub(super) fn measured(mode: &'a str, event: i64) -> Self {
-        Self {
-            mode: Some(mode),
-            event: Some(event),
-        }
-    }
-
-    pub(crate) fn matches_declared_coordinates(self, record: &Document) -> bool {
-        record.fields.get("mode").is_none_or(|value| {
-            value
-                .as_str()
-                .is_some_and(|mode| !mode.trim().is_empty() && self.mode == Some(mode))
-        }) && record.fields.get("event").is_none_or(|value| {
-            value
-                .as_i64()
-                .is_some_and(|event| self.event == Some(event))
+    pub(crate) fn measurements(
+        argument: &'a Document,
+        lookup: impl Fn(Id) -> Option<&'a Document>,
+    ) -> impl Iterator<Item = Self> {
+        Self::coordinate_inputs(argument).map(move |(id, kind)| {
+            let Some(input) = lookup(id).filter(|input| {
+                input.kind == kind
+                    && input.scope == argument.scope
+                    && (kind == Kind::Calibration || input.subject == argument.subject)
+            }) else {
+                return Self::default();
+            };
+            match kind {
+                Kind::Claim => Self::from_claim(input),
+                Kind::Calibration => Self::calibration_use(argument, Some(input)),
+                _ => Self::from_reading(input),
+            }
         })
     }
 
-    pub(crate) fn complete(self) -> bool {
-        self.mode.is_some() && self.event.is_some()
+    pub(crate) fn for_argument(
+        argument: &'a Document,
+        lookup: impl Fn(Id) -> Option<&'a Document>,
+    ) -> Option<Self> {
+        // Only a coordinate shared by every input can exclude a restriction
+        // on the whole use. The other coordinate may still be unknown.
+        Self::measurements(argument, lookup).reduce(|mut common, next| {
+            if common.mode != next.mode {
+                common.mode = None;
+            }
+            if common.event != next.event {
+                common.event = None;
+            }
+            common
+        })
+    }
+
+    /// Only outcomes explicitly bound to a reporting claim have their own
+    /// coordinates. The report and its signature denote the same event.
+    pub(crate) fn reports(
+        records: impl Iterator<Item = &'a Document>,
+        lookup: impl Fn(Id) -> Option<&'a Document>,
+    ) -> impl Fn(Id, Id) -> Option<Self> {
+        let mut reports = BTreeMap::new();
+        for argument in records {
+            if argument.argument_method() != Some(Method::DefinedRule) {
+                continue;
+            }
+            let Ok(claim) = argument.one("claim") else {
+                continue;
+            };
+            let Some(statement) = lookup(claim).filter(|c| c.report_rule()) else {
+                continue;
+            };
+            for id in argument.roles("outcome") {
+                if let Some(report) = lookup(id)
+                    && report.kind == Kind::Occurrence
+                    && report.same_context(statement)
+                {
+                    reports.insert((claim, id), Self::from_reading(report));
+                }
+            }
+        }
+        move |claim, target| {
+            let doc = lookup(target)?;
+            let id = if doc.kind == Kind::Attestation && doc.text_field("role") == Some("outcome") {
+                doc.one("signed-original").ok()?
+            } else {
+                target
+            };
+            reports.get(&(claim, id)).copied()
+        }
+    }
+
+    /// Notices can exclude a use on either known coordinate. A measured
+    /// result or a certified projection always requires both coordinates.
+    pub(crate) fn required(self) -> Result<(&'a str, i64)> {
+        Ok((
+            self.mode.context("missing or invalid measurement mode")?,
+            self.event.context("missing or invalid measurement event")?,
+        ))
+    }
+
+    pub(super) fn agrees_with(self, record: &Document) -> bool {
+        record
+            .fields
+            .get("mode")
+            .is_none_or(|v| v.as_str().is_some_and(|m| self.matches_mode(m)))
+            && record
+                .fields
+                .get("event")
+                .is_none_or(|v| v.as_i64().is_some_and(|e| self.event == Some(e)))
+    }
+
+    pub(crate) fn matches_declared_coordinates(self, record: &Document) -> bool {
+        self.agrees_with(record)
+            && record
+                .fields
+                .get("mode")
+                .is_none_or(|v| v.as_str().is_some_and(|m| !m.trim().is_empty()))
     }
 
     pub(crate) fn matches_mode(self, mode: &str) -> bool {
@@ -121,7 +209,7 @@ pub(crate) struct Notice<'a>(pub(crate) &'a Document);
 
 impl<'a> Notice<'a> {
     pub(crate) fn action(self) -> Option<&'a str> {
-        self.0.fields.get("action")?.as_str()
+        self.0.text_field("action")
     }
 
     pub(crate) fn in_scope(self, scope: &str) -> bool {
@@ -230,19 +318,32 @@ impl<'a> Notice<'a> {
     ) -> Result<Id> {
         let id = self.0.one("evidence")?;
         let report = read(id)?;
-        require_micrometres(self.0)?;
-        require_micrometres(report)?;
+        let unit = self.0.field::<&str>("unit")?;
+        let mut fields = self
+            .0
+            .fields
+            .iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "interval" | "mode" | "reason" | "action" | "unit"
+                )
+            })
+            .peekable();
         ensure!(
             report.kind == Kind::Occurrence
                 && report.scope == self.0.scope
-                && report.field::<i64>("bias")? == self.0.field::<i64>("bias")?,
+                && !unit.trim().is_empty()
+                && report.text_field("unit") == Some(unit)
+                && fields.peek().is_some()
+                && fields.all(|(k, v)| report.fields.get(k) == Some(v)),
             "notice evidence disagrees"
         );
         let reported: BTreeSet<_> = report.roles("calibration").collect();
         let limits = self.calibration_limits()?;
         if report.fields.contains_key("mode") {
             ensure!(
-                report.field::<String>("mode")? == limits.mode,
+                report.field::<&str>("mode")? == limits.mode,
                 "laboratory report does not cover the correction mode"
             );
         }
@@ -331,12 +432,7 @@ impl<'a> LinkedCalibrationNotice<'a> {
                 withdrawal: false,
             });
         }
-        if document
-            .fields
-            .get("action")
-            .and_then(serde_json::Value::as_str)
-            != Some("withdraw")
-        {
+        if document.text_field("action") != Some("withdraw") {
             return None;
         }
         Some(Self {
@@ -375,7 +471,7 @@ impl<'a> LinkedCalibrationNotice<'a> {
     ) -> Result<Option<Id>> {
         if self.withdrawal {
             ensure!(
-                !self.notice.0.field::<String>("reason")?.trim().is_empty(),
+                !self.notice.0.field::<&str>("reason")?.trim().is_empty(),
                 "missing notice reason"
             );
             Ok(None)
@@ -385,14 +481,6 @@ impl<'a> LinkedCalibrationNotice<'a> {
                 .map(Some)
         }
     }
-}
-
-pub(super) fn require_micrometres(doc: &Document) -> Result<()> {
-    ensure!(
-        doc.field::<String>("unit")? == "um",
-        "declared unit disagrees with the micrometre grid"
-    );
-    Ok(())
 }
 
 pub(crate) struct CalibrationLimits<'a> {
@@ -423,7 +511,8 @@ pub(crate) struct WithdrawalChecks {
     withdrawals: BTreeMap<Id, BTreeMap<Id, bool>>,
     // Keep diagnostics with the checked witnesses until the evaluator selects them.
     pub(super) unresolved_notices: BTreeSet<Id>,
-    calibration_report_corrections: BTreeSet<Id>,
+    // A report or interpretation can depend on a source outside every argument.
+    pub(super) other_corrections: BTreeSet<Id>,
 }
 
 impl WithdrawalChecks {
@@ -438,8 +527,7 @@ impl WithdrawalChecks {
                     .or_insert(excluded);
             }
         }
-        self.calibration_report_corrections
-            .extend(other.calibration_report_corrections);
+        self.other_corrections.extend(other.other_corrections);
     }
 
     pub(super) fn record_calibration(&mut self, notice: Id, calibration: Id, applies: bool) {
@@ -485,13 +573,5 @@ impl WithdrawalChecks {
             .and_then(|premises| premises.get(&target))
             .copied()
             .unwrap_or(false)
-    }
-
-    pub(super) fn record_calibration_report_correction(&mut self, notice: Id) {
-        self.calibration_report_corrections.insert(notice);
-    }
-
-    pub(super) fn reaches_calibration_report(&self, notice: Id) -> bool {
-        self.calibration_report_corrections.contains(&notice)
     }
 }
