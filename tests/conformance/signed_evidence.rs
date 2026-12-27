@@ -4,7 +4,7 @@ use naome_protocol::{
     evaluation::{Check, NoticeSearch, Receipt, Status},
     fixture,
     profile::{Kind, PUBLIC},
-    store::{Archive, Bundle},
+    store::Archive,
     wire::Id,
 };
 use serde_json::{Value, json};
@@ -372,10 +372,11 @@ fn another_admitted_editor_can_sign_the_same_judgement() -> Result<()> {
     let (suite, cases, mut key) = editable_case(dir.path(), name)?;
     let mut reports = run(&suite, &cases)?;
     let entry = reports.get_mut(name).unwrap();
-    let mut archive = Archive::memory()?;
-    archive.import_trusted_bundle(&Bundle::read(fs::File::open(
-        suite.join(&cases[name].packet),
-    )?)?)?;
+    let (archive, _) = Archive::open_verified(
+        suite.join(&cases[name].archive),
+        cases[name].head,
+        Default::default(),
+    )?;
     let r = &mut entry.receipt;
     let review = &mut r.argument_evidence[0].reviews[0];
     let scope = archive.read_head(entry.head, review.review, "read")?.scope;
@@ -405,14 +406,13 @@ fn another_admitted_editor_can_sign_the_same_judgement() -> Result<()> {
 }
 
 #[test]
-fn a_partial_packet_requires_the_adjudicated_classification_and_its_dependency() -> Result<()> {
+fn a_partial_archive_requires_the_adjudicated_classification_and_its_dependency() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let name = "finite-set-proof/restricted-theorem";
     let (suite, mut cases, mut key) = editable_case(dir.path(), name)?;
     let case = cases.get_mut(name).unwrap();
-    let path = suite.join(&case.packet);
-    let mut archive = Archive::memory()?;
-    let head = archive.import_trusted_bundle(&Bundle::read(fs::File::open(&path)?)?)?;
+    let head = case.head;
+    let (archive, _) = Archive::open_verified(suite.join(&case.archive), head, Default::default())?;
     let mut policy = archive.read_head(head, case.query.policy, "read")?;
     let signer = fixture::fixture_key(27);
     policy.fields.get_mut("keys").unwrap()["notice-search-exclusion"] =
@@ -429,10 +429,14 @@ fn a_partial_packet_requires_the_adjudicated_classification_and_its_dependency()
     let cut = archive.snapshot("complete", [head].into())?;
     let signature = archive.certify_notice_search_exclusion(&cut, hidden, &signer)?;
     let signed = archive.snapshot("signed", [cut.id()?].into())?;
-    let mut packet = archive.export(&signed, "read")?;
-    packet.packets.retain(|p| p.id != hidden);
-    fs::write(&path, serde_json::to_vec(&packet)?)?;
-
+    case.head = signed.id()?;
+    case.archive = "classified.nao".into();
+    archive.extract(
+        case.head,
+        suite.join(&case.archive),
+        &naome_protocol::store::Selection::Except([hidden].into()),
+        Default::default(),
+    )?;
     key[name]["head"] = json!(signed.id()?);
     key[name]["notice_classifications"] = json!({(hidden.to_string()):[signature]});
     let key: SuiteKey = serde_json::from_value(key)?;

@@ -1,12 +1,7 @@
 //! Authenticated archive admission, immutable laboratory lineages and indexed reads.
 use crate::store::scalar;
-mod frame;
-#[cfg(feature = "cli")]
-pub(super) use frame::MAX_HEADER as FRAME_HEADER_BYTES;
-mod replication;
 mod review;
 pub(super) mod tree;
-pub use replication::Pull;
 pub use review::{Federation, Review, ReviewOpenReason, ReviewOutcome};
 pub use tree::PageIo;
 
@@ -24,6 +19,14 @@ use tree::Tree;
 pub const BLOCK: usize = 256 * 1024;
 pub(super) const MAX_INDEXED_EDGES: usize = 4096;
 pub const MEMBERS: usize = 64;
+// Includes the largest set of logical parents, jump pointers, unresolved
+// references, positioned rows and an escaped source name.
+pub(super) const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
+
+/// Absence never authenticates an eventual deposit under the old horizon.
+pub(super) fn absent_policy() -> Id {
+    Id::blob(b"naome-review-withheld")
+}
 pub const BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,41 +122,80 @@ fn last_block(tree: &mut Tree<'_>, head: &Head, stream: Id) -> Result<Option<(u6
 }
 
 impl Archive {
-    /// Open an existing source for queries or frame export without performing schema or bootstrap writes.
-    pub fn custody_reader(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let db = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
-        let archive = Self { db };
-        archive.with_read_view(|| archive.check_schema())?;
-        Ok(archive)
-    }
-
     pub fn custody_head(&self, id: Id) -> Result<Head> {
         self.custody_head_if_present(id)?
             .context("unadmitted paged head")
     }
 
     pub(super) fn custody_head_if_present(&self, id: Id) -> Result<Option<Head>> {
-        self.custody_head_data(id)?
-            .map(|data| {
-                let h: Head = serde_json::from_slice(&data)?;
-                h.manifest()?.verify(id)?;
-                Ok(h)
-            })
-            .transpose()
+        self.descriptor(id, true)
     }
-    fn custody_head_data(&self, id: Id) -> Result<Option<Vec<u8>>> {
-        scalar(&self.db, "SELECT data FROM custody_heads WHERE id=?", [id])
-            .optional()
-            .map_err(Into::into)
+    pub(super) fn descriptor(&self, id: Id, rebuilt: bool) -> Result<Option<Head>> {
+        scalar::<Vec<u8>>(
+            &self.db,
+            "SELECT CASE WHEN length(data)<=?3 THEN data END
+             FROM custody_heads WHERE id=?1 AND (NOT ?2 OR rebuilt)",
+            params![id, rebuilt, MAX_DESCRIPTOR_BYTES as i64],
+        )
+        .optional()?
+        .map(|data| {
+            let h: Head = serde_json::from_slice(&data)?;
+            h.manifest()?.verify(id)?;
+            ensure!(
+                h.sequence > 0
+                    && (!h.bootstrap || !h.delta.is_empty())
+                    && h.delta.len() <= MEMBERS
+                    && h.delta.iter().all(|member| {
+                        !member.access.is_record()
+                            && (member.position.is_none()
+                                || (!member.absent && !member.id.is_record()))
+                    })
+                    && h.unresolved.len() <= MEMBERS
+                    && h.ancestors.len() == (u64::BITS - (h.sequence - 1).leading_zeros()) as usize
+                    && h.parent == h.ancestors.first().copied()
+                    && h.tree.blob_digest().is_some()
+                    && h.ancestors.iter().all(|i| i.blob_digest().is_some())
+                    && serde_json::to_vec(&h)? == data,
+                "invalid custody descriptor"
+            );
+            Ok(h)
+        })
+        .transpose()
     }
-    fn custody_head_bytes(&self, id: Id) -> Result<Vec<u8>> {
-        self.custody_head_data(id)?.context("unadmitted paged head")
+    /// Private local branch tips for crash recovery. Historical parents stay addressable.
+    pub fn custody_tips(&self, source: &str, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
+        ensure!((1..=1024).contains(&limit), "invalid tip page size");
+        let mut q = self.db.prepare(
+            "SELECT head FROM custody_tips WHERE source=? AND head>? ORDER BY head LIMIT ?",
+        )?;
+        q.query_and_then(
+            params![
+                source,
+                after.map(|v| v.to_string()).unwrap_or_default(),
+                limit as i64
+            ],
+            |r| Ok(r.get(0)?),
+        )?
+        .collect()
     }
-
+    fn jump(&self, id: Id, level: u32) -> Result<Option<Id>> {
+        Ok(scalar(
+            &self.db,
+            "SELECT ancestor FROM custody_jumps WHERE head=? AND level=?",
+            params![id, level],
+        )
+        .optional()?)
+    }
+    pub(super) fn custody_jumps(&self, mut ancestor: Option<Id>) -> Result<Vec<Id>> {
+        let mut jumps = Vec::new();
+        let mut level = 0;
+        while let Some(a) = ancestor {
+            jumps.push(a);
+            ancestor = self.jump(a, level)?;
+            level += 1;
+        }
+        Ok(jumps)
+    }
     /// Independently authored children of the same parent each retain an addressable head.
     pub fn custody_append(
         &self,
@@ -169,7 +211,7 @@ impl Archive {
             &parent.into_iter().collect(),
             parent.is_none(),
         )?;
-        self.register_snapshot(&self.custody_head(admission.head)?.manifest()?, false)?;
+        self.register_local(&self.custody_head(admission.head)?.manifest()?, parent)?;
         tx.commit()?;
         Ok(admission)
     }
@@ -181,18 +223,6 @@ impl Archive {
         items: &[Item],
         origins: &BTreeSet<Id>,
         bootstrap_members: bool,
-    ) -> Result<Admission> {
-        self.admit_custody_head(source, parent, items, origins, bootstrap_members, true)
-    }
-
-    fn admit_custody_head(
-        &self,
-        source: &str,
-        parent: Option<Id>,
-        items: &[Item],
-        origins: &BTreeSet<Id>,
-        bootstrap_members: bool,
-        track_tip: bool,
     ) -> Result<Admission> {
         ensure!(
             !source.is_empty()
@@ -222,9 +252,7 @@ impl Archive {
         let mut previous_tails = BTreeMap::new();
         let mut added = BTreeSet::new();
         let mut references = BTreeSet::new();
-        let mut pack = Vec::new();
-        let mut slots = Vec::new();
-        // The wire budget covers submitted bytes. Genesis derives its bootstrap locally.
+        // The batch budget covers submitted bytes. Genesis derives its bootstrap locally.
         let total: usize = items.iter().map(|item| item.bytes.len()).sum();
         ensure!(items.len() == 1 || total <= BATCH_BYTES, "paged byte limit");
         let mut edges = 0_usize;
@@ -262,6 +290,7 @@ impl Archive {
                     "absent member carries data"
                 );
                 let key = object(id);
+                let access = absent_policy();
                 if let Some(&old) = known.get(&key) {
                     ensure!(old == access, "conflicting access");
                     continue;
@@ -324,8 +353,11 @@ impl Archive {
                 changes.insert(format!("f/{id}/{access}"), access);
             }
             if let Some(record) = record {
-                // Large historical records remain readable. An unindexed edge leaves coverage open.
-                let index_edges = edges.saturating_add(record.edges.len()) <= MAX_INDEXED_EDGES;
+                // A proof page or an unresolved dependency can expose a relationship
+                // even without the record bytes. Only the two built-in grants guarantee
+                // universal reading before the policy itself has been admitted.
+                let index_edges = (access == public || access == read_only)
+                    && edges.saturating_add(record.edges.len()) <= MAX_INDEXED_EDGES;
                 if index_edges {
                     edges += record.edges.len();
                     match Document::decode(&record) {
@@ -360,23 +392,11 @@ impl Archive {
                 } else {
                     opaque += 1;
                 }
-                let exists: bool = scalar(
-                    &self.db,
-                    "SELECT EXISTS(SELECT 1 FROM custody_records WHERE id=?)",
-                    [id],
-                )?;
-                if !exists {
-                    slots.push((id, access, pack.len(), item.bytes.len()));
-                    pack.extend_from_slice(&item.bytes);
-                } else {
-                    super::point::promote(&self.db, &id.to_string())?;
-                }
-            } else {
-                ensure!(
-                    insert(&self.db, id, &item.bytes, access)? == ObjectAvailability::Available,
-                    "payload withdrawn"
-                );
             }
+            ensure!(
+                insert(&self.db, id, &item.bytes, access)? == ObjectAvailability::Available,
+                "payload withdrawn"
+            );
         }
         for &id in &added {
             if known.contains_key(&required(id)) {
@@ -401,23 +421,6 @@ impl Archive {
             }
             changes.insert(key, id);
         }
-        if !slots.is_empty() {
-            self.db
-                .execute("INSERT INTO custody_packs(data) VALUES(?)", [pack])?;
-            let segment = self.db.last_insert_rowid();
-            for (id, access, start, len) in slots {
-                let key = id.to_string();
-                let catalog = self.db.prepare_cached("INSERT INTO objects(id,data,access) VALUES(?,x'',?) ON CONFLICT(id) DO UPDATE SET data=x''
-                 WHERE objects.data IS NOT NULL AND objects.access=excluded.access")?
-                    .execute(params![key, access])?;
-                ensure!(catalog == 1, "conflicting custody for packed record");
-                super::point::promote(&self.db, &key)?;
-                self.db
-                    .prepare_cached("INSERT INTO custody_records VALUES(?,?,?,?,?)")?
-                    .execute(params![key, segment, start as i64, len as i64, access])?;
-                super::extents::remove(&self.db, &key)?;
-            }
-        }
         let members = added.iter().map(|id| (id.to_string(), *id)).collect();
         let inventory = tree.apply(previous.as_ref().map(|h| h.inventory), members)?;
         let count = previous.as_ref().map_or(0, |h| h.count) + added.len() as u64;
@@ -439,23 +442,18 @@ impl Archive {
             restricted,
         };
         let bytes = serde_json::to_vec(&head)?;
+        ensure!(
+            bytes.len() <= MAX_DESCRIPTOR_BYTES,
+            "oversized custody descriptor"
+        );
         let manifest = head.manifest()?;
         let id = manifest.id()?;
         if self.db.execute(
-            "INSERT OR IGNORE INTO custody_heads VALUES(?,?)",
+            "INSERT INTO custody_heads VALUES(?,?,1)
+             ON CONFLICT(id) DO UPDATE SET rebuilt=1 WHERE rebuilt=0",
             params![id, bytes],
         )? != 0
         {
-            if track_tip {
-                self.db
-                    .execute("INSERT INTO custody_tips VALUES(?,?)", params![source, id])?;
-                if let Some(p) = parent {
-                    self.db.execute(
-                        "DELETE FROM custody_tips WHERE source=? AND head=?",
-                        params![source, p],
-                    )?;
-                }
-            }
             for (level, ancestor) in head.ancestors.iter().enumerate() {
                 self.db
                     .prepare_cached("INSERT INTO custody_jumps VALUES(?,?,?)")?
@@ -500,6 +498,11 @@ impl Archive {
         ensure!(
             tree.get(policy_root, &object(access))? == Some(Id::blob(PUBLIC)),
             "missing access descriptor"
+        );
+        let pin = inventory.manifest()?.id()?;
+        ensure!(
+            !self.omitted(pin, id)? && !self.omitted(pin, access)?,
+            "withheld member"
         );
         self.check_access(access, |p| allows(p, purpose))?;
         let (data, actual) = self.custody_raw(id)?;

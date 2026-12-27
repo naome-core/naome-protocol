@@ -331,7 +331,7 @@ class Protocol:
         self.limits = self.caps["wire_limits"]
         self.profile = self.caps["profile"]
         self.public = self.caps["public"]
-        self.grants = {identifier(t.encode()): t.encode() for t in self.spec["rules"]["exchange"]["grants"]}
+        self.grants = {identifier(t.encode()): t.encode() for t in self.spec["rules"]["archive"]["grants"]}
         require(self.public in self.grants and self.profile == identifier(self.resources["kits/research-profile.txt"]),
                 "profile or public grant mismatch")
 
@@ -364,8 +364,8 @@ class Protocol:
         require(self.write(doc, grant) == data, "noncanonical record")
         return doc
 
-    def signed(self, target, signer, scope, role):
-        arguments = {"$target": target, "$signer": signer, "$scope": scope, "$role": role}
+    def signed(self, target, signer, scope, role, context="research-policy"):
+        arguments = {"$target": target, "$signer": signer, "$scope": scope, "$role": role, "research-policy": context}
         return compact([arguments.get(t, t) for t in self.spec["rules"]["attestation"]["signed_array"]])
 
     def attest(self, key, target, scope, role):
@@ -375,18 +375,18 @@ class Protocol:
                     fields=dict(role=role, scheme="Ed25519", context="research-policy", signature=sig.hex()),
                     inputs=[link("signed-original", target)])
 
-    def verify(self, doc, target, scope, role, keys):
+    def verify(self, doc, target, scope, role, keys, *, context="research-policy"):
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
         fields, signer = doc["fields"], doc["subject"]
         if not (doc["kind"] == "attestation" and signer in keys and doc["scope"] == scope
                 and fields.get("role") == role and fields.get("scheme") == "Ed25519"
-                and fields.get("context") == "research-policy" and targets(doc, "signed-original") == [target]):
+                and fields.get("context") == context and targets(doc, "signed-original") == [target]):
             return False
         try:
             key = Ed25519PublicKey.from_public_bytes(from_hex(signer))
-            key.verify(from_hex(fields["signature"]), self.signed(target, signer, scope, role))
+            key.verify(from_hex(fields["signature"]), self.signed(target, signer, scope, role, context))
             return True
         except (InvalidSignature, ValueError, TypeError, KeyError):
             return False

@@ -1,5 +1,5 @@
 kind: upgrade
-body: Archive open rejects earlier SQLite layouts including reservation tables and optional indexes. The original files remain unchanged.
+body: The working archive is now evidence.nao by default. Opening an earlier SQLite layout or an unrelated database fails without updating it. An existing evidence.sqlite disables implicit selection.
 custom:
   area: Storage
-  action: Create a new archive. Export compatible evidence from the original application before switching and verify it after import.
+  action: Keep old archives with their original reader. Create a fresh .nao file with --db or select an absolute path with NAO_ARCHIVE. Renaming an older file does not convert it.

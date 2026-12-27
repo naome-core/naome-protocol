@@ -93,8 +93,8 @@ fn decode_an_excerpt_compare_the_report_and_replay_on_a_second_peer() -> Result<
     let refused = study.query(rule, correct, study.policy(Some(parser))?)?;
     let view = study.db.snapshot("raw readings", Default::default())?;
     let head = view.id()?;
-    let mut receiver = Archive::memory()?;
-    receiver.import_trusted_bundle(&study.db.export(&view, "read")?)?;
+    let receiver = Archive::memory()?;
+    receiver.merge_head(&study.db, view.id()?)?;
     for db in [&study.db, &receiver] {
         let compute = |id| db.compute(head, strict, id, None, 1000);
         let calculated = compute(correct)?;
@@ -218,8 +218,8 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
         checked(&s.db, independent, &q, Standing::Refuted)?;
         let withdrawn = withdraw(raw)?;
         let after = s.db.snapshot("withdrawn", Default::default())?;
-        let mut peer = Archive::memory()?;
-        peer.import_trusted_bundle(&s.db.export(&after, "read")?)?;
+        let peer = Archive::memory()?;
+        peer.merge_head(&s.db, after.id()?)?;
         for db in [&s.db, &peer] {
             let report = checked(db, after.id()?, &q, Standing::Unresolved)?;
             assert!(report.applicable_notices.contains(&withdrawn));
@@ -329,8 +329,8 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
     let bad = s.query(rule, invalid, admitted)?;
     let view = s.db.snapshot("image comparison", Default::default())?;
     let head = view.id()?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&s.db.export(&view, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, view.id()?)?;
     for db in [&s.db, &peer] {
         let impact = db.impact_head(head, notice, 1000, Some(admitted))?;
         assert_eq!(impact.correction_authority, Some(signature));
@@ -448,8 +448,8 @@ fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -
     let change = correct(selector)?;
     let view = study.db.snapshot("byte offset", [prior].into())?;
     let head = view.id()?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&study.db.export(&view, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, view.id()?)?;
     for db in [&study.db, &peer] {
         let impact = db.impact_head(head, change, 1000, Some(policy))?;
         assert_eq!(impact.by_kind["occurrence"], [second].into());
@@ -600,8 +600,8 @@ fn check_whole_source(file: bool) -> Result<()> {
     let notice = correct(source)?;
     let copied = correct(reported)?;
     let view = study.db.snapshot("corrected", [before].into())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&study.db.export(&view, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, view.id()?)?;
     for db in [&study.db, &peer] {
         let head = view.id()?;
         assert!(
@@ -687,8 +687,8 @@ fn json_data_preserve_the_original_source_and_distinguish_exact_operands() -> Re
     let different = query(c)?;
     let view = study.db.snapshot("JSON readings", Default::default())?;
     let head = view.id()?;
-    let mut receiver = Archive::memory()?;
-    receiver.import_trusted_bundle(&study.db.export(&view, "read")?)?;
+    let receiver = Archive::memory()?;
+    receiver.merge_head(&study.db, view.id()?)?;
     for db in [&study.db, &receiver] {
         let read = |id| db.compute(head, policy, id, None, 100);
         let value = read(a)?;

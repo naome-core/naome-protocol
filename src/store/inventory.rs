@@ -1,5 +1,4 @@
-//! Public snapshot commitment. The custody proof can travel separately from its inventory.
-pub(super) mod witness;
+//! Snapshot commitment and authenticated inventory traversal.
 use crate::wire::Id;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -48,11 +47,11 @@ pub struct Manifest {
     pub custody: Id,
 }
 impl Manifest {
-    pub(super) const MAX_PACKET_BYTES: usize = 32 * 1024;
+    pub(super) const MAX_BYTES: usize = 32 * 1024;
 
     /// A disclosed blob can name a historical inventory only under its canonical head ID.
-    pub(super) fn from_packet(id: Id, bytes: &[u8]) -> Option<Self> {
-        if id.blob_digest().is_none() || bytes.len() > Self::MAX_PACKET_BYTES {
+    pub(super) fn from_blob(id: Id, bytes: &[u8]) -> Option<Self> {
+        if id.blob_digest().is_none() || bytes.len() > Self::MAX_BYTES {
             return None;
         }
         let manifest: Self = serde_json::from_slice(bytes).ok()?;
@@ -81,15 +80,34 @@ impl Manifest {
 
 pub use super::custody::tree::Page;
 use super::custody::tree::{self, Tree};
-use anyhow::Context;
-use rusqlite::{Connection, params};
-use std::collections::BTreeMap;
 
-pub type Pages = BTreeMap<Id, Page>;
+use rusqlite::{Connection, params};
 
 #[derive(thiserror::Error, Debug)]
 #[error("{0}")]
 pub(super) struct InvalidInventory(&'static str);
+
+fn check_leaf(page: &Page) -> Result<()> {
+    if let Page::Leaf(rows) = page {
+        ensure!(
+            rows.iter().all(|(key, value)| key == &value.to_string()),
+            InvalidInventory("invalid or repeated inventory member")
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn prove(
+    root: Id,
+    member: Id,
+    mut load: impl FnMut(Id) -> Result<std::rc::Rc<Page>>,
+) -> Result<Id> {
+    super::point::path(root, &member.to_string(), |id| {
+        let page = load(id)?;
+        check_leaf(&page)?;
+        Ok(page)
+    })
+}
 
 fn visit(
     id: Id,
@@ -115,12 +133,9 @@ fn visit(
         node.keys_in_interval(lower, upper),
         InvalidInventory("invalid inventory key bounds")
     );
+    check_leaf(&node)?;
     for (i, (key, value)) in entries.iter().enumerate() {
         if leaf {
-            ensure!(
-                key == &value.to_string(),
-                InvalidInventory("invalid or repeated inventory member")
-            );
             if after.is_none_or(|cursor| key.as_str() > cursor) && !member(*value)? {
                 return Ok(false);
             }
@@ -204,45 +219,7 @@ impl Manifest {
             member,
         )
     }
-    fn materialize(
-        &self,
-        mut load: impl FnMut(Id) -> Result<Page>,
-    ) -> Result<(BTreeSet<Id>, Pages)> {
-        let mut objects = BTreeSet::new();
-        let mut pages = Pages::new();
-        self.walk(
-            |id| {
-                let page = load(id)?;
-                pages.insert(id, page.clone());
-                Ok(page)
-            },
-            |id| {
-                objects.insert(id);
-                Ok(())
-            },
-        )?;
-        Ok((objects, pages))
-    }
-    pub(super) fn read(&self, db: &Connection) -> Result<(BTreeSet<Id>, Pages)> {
-        let mut tree = Tree::new(db);
-        self.materialize(|id| tree.read(id))
-    }
-    pub(super) fn witness(&self, pages: &Pages) -> Result<(BTreeSet<Id>, Pages)> {
-        self.materialize(|id| {
-            pages
-                .get(&id)
-                .cloned()
-                .context("missing inventory witness page")
-        })
-    }
 }
-pub(super) fn install(db: &Connection, pages: &Pages) -> Result<()> {
-    for (&id, page) in pages {
-        install_page(db, id, page)?;
-    }
-    Ok(())
-}
-
 pub(super) fn install_page(db: &Connection, id: Id, page: &Page) -> Result<()> {
     db.prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
         .execute(params![id, stored_page(id, page)?])?;
@@ -257,4 +234,17 @@ pub(super) fn stored_page(id: Id, page: &Page) -> Result<Vec<u8>> {
     );
     id.verify(&bytes)?;
     Ok(tree::encode_page(page, bytes))
+}
+
+#[test]
+fn a_point_checks_the_entire_visited_inventory_leaf() {
+    let mut ids = [Id::blob(b"first"), Id::blob(b"second")];
+    ids.sort();
+    let [a, b] = ids;
+    let read = |last| {
+        let page = Page::Leaf(vec![(a.to_string(), a), (b.to_string(), last)]);
+        prove(Id::blob(b"root"), a, |_| Ok(std::rc::Rc::new(page.clone())))
+    };
+    assert_eq!(read(b).unwrap(), a);
+    assert!(read(a).unwrap_err().is::<InvalidInventory>());
 }

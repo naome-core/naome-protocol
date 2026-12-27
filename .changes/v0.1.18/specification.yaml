@@ -1,5 +1,5 @@
 kind: upgrade
-body: The technical specification now indexes independently verifiable modules for encoding, exchange, evidence, science, corrections, assessment and conformance. The CLI and Rust API resolve their dependencies offline. The whitepaper explains the scientific model and worked examples.
+body: The technical specification now indexes independently verifiable modules for encoding, archives, evidence, science, corrections, assessment and conformance. The CLI and Rust API resolve their dependencies offline. The whitepaper explains the scientific model and worked examples.
 custom:
   area: Specification
-  action: Read spec/protocol.json or run nao specification for the index. Check its ID with nao capabilities. Use nao specification --resolve for the complete edition or add --module exchange to select exchange and its prerequisites. Replace links to the separate assessment manual and paper appendices.
+  action: Read spec/protocol.json or run nao specification for the index. Check its ID with nao capabilities. Use nao specification --resolve for the complete edition or add --module archive to select the archive rules and its prerequisites. Replace links to the separate assessment manual and paper appendices.

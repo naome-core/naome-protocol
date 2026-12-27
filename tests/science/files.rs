@@ -416,12 +416,9 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
     let after = study.db.snapshot("outside", [before].into())?;
     let inside = correct(4)?;
     let current = study.db.snapshot("inside", [after.id()?].into())?;
-    let mut peer = Archive::memory()?;
+    let peer = Archive::memory()?;
     for view in [&study.db.head(before)?, &after, &current] {
-        assert_eq!(
-            peer.import_trusted_bundle(&study.db.export(view, "read")?)?,
-            view.id()?
-        );
+        assert_eq!(peer.merge_head(&study.db, view.id()?)?, view.id()?);
     }
     let review = |db: &Archive, head, receipt, purpose, standing| -> Result<_> {
         let request: ReviewRequest = serde_json::from_value(json!({

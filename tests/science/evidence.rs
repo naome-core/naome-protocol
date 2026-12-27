@@ -555,8 +555,8 @@ fn an_unchecked_summary_cannot_substitute_for_original_evidence() -> Result<()> 
         ));
     }
     let head = s.db.snapshot("unbound original", Default::default())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&s.db.export(&head, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, head.id()?)?;
     for db in [&s.db, &peer] {
         for (original, q) in &queries {
             let r = checked(db, head.id()?, q, Standing::Unresolved)?;
@@ -795,9 +795,9 @@ fn the_recipient_runs_a_rule_for_each_admitted_replacement() -> Result<()> {
     )?;
     sign(&s.db, withdrawal, SCOPE, "notice", 6)?;
     let current = head(signed)?;
-    let mut peer = Archive::memory()?;
+    let peer = Archive::memory()?;
     for pinned in [original, untrusted, corrected, conflict, signed, current] {
-        peer.import_trusted_bundle(&s.db.export(&s.db.head(pinned)?, "read")?)?;
+        peer.merge_head(&s.db, pinned)?;
     }
     use Standing::*;
     for (db, policy) in [(&s.db, local), (&peer, reader)] {
@@ -1003,8 +1003,8 @@ fn asymmetric_ranges_and_a_forecast_are_independent_of_calibration() -> Result<(
     let weakened = qualified(null_guard, &[a, b])?;
     let view =
         s.db.snapshot("two independent limits", Default::default())?;
-    let mut peer = Archive::memory()?;
-    let head = peer.import_trusted_bundle(&s.db.export(&view, "read")?)?;
+    let peer = Archive::memory()?;
+    let head = peer.merge_head(&s.db, view.id()?)?;
     for db in [&s.db, &peer] {
         let r = checked(db, head, &ordinary, Standing::Supported)?;
         unresolved(db, head, &weakened, Problem::InvalidDefinition(null_guard))?;
@@ -1122,8 +1122,8 @@ fn copies_must_match_their_typed_original_after_unit_conversion() -> Result<()> 
     let incorrect = s.query(rule, bad, policy)?;
     let denied = s.query(rule, good, s.policy(Some(unit))?)?;
     let head = s.db.snapshot("two scales", Default::default())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&s.db.export(&head, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, head.id()?)?;
     for db in [&s.db, &peer] {
         let r = checked(db, head.id()?, &question, Standing::Refuted)?;
         assert_eq!(r.argument_evidence[0].sources.len(), 2);

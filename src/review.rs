@@ -659,8 +659,9 @@ impl Archive {
     /// Check existing receipts in one stable read view. No new records are issued.
     pub fn review_evidence(&self, request: &ReviewRequest) -> Result<Review> {
         self.with_read_view(|| {
-            let before = self.head(request.feature_cutoff)?;
             let after = self.head(request.horizon)?;
+            let before = crate::store::InventoryReader::materialized(self, &after)
+                .study_cut(request.feature_cutoff)?;
             ensure!(
                 before.objects.is_subset(&after.objects),
                 "feature cutoff outside outcome history"

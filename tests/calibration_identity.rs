@@ -82,7 +82,7 @@ impl Scenario {
         let export = sender.snapshot("North notices", [inspection.id()?].into())?;
 
         let public = Id::blob(PUBLIC);
-        let (mut archive, case) = support::seeded()?;
+        let (archive, case) = support::seeded()?;
         let seed = archive.head(case.s0)?;
         let mut policy = archive.read(&seed, case.policy, "read")?;
         policy.fields.get_mut("keys").context("keys")?["notice"] = json!([key(9)]);
@@ -144,7 +144,7 @@ impl Scenario {
         let local_archive = archive.snapshot("South measurement laboratory", Default::default())?;
         let local_inventory = archive.deposit_manifest(&local_archive)?;
         let before = archive.snapshot("South before the notice", [local_archive.id()?].into())?;
-        archive.import_trusted_bundle(&sender.export(&export, "read")?)?;
+        archive.merge_head(&sender, export.id()?)?;
         let imported = archive.snapshot("South with North evidence", [before.id()?].into())?;
         Ok(Self {
             archive,
@@ -430,22 +430,21 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
 }
 
 #[test]
-fn cli_assesses_and_traces_after_import_into_fresh_archive() -> Result<()> {
+fn cli_assesses_and_traces_after_merge_into_fresh_archive() -> Result<()> {
     let trial = Scenario::new()?;
     trial.confirm_local_execution()?;
     let head = trial.head()?;
     let directory = tempfile::tempdir()?;
-    let file = directory.path().join("bundle.json");
-    fs::write(
-        &file,
-        serde_json::to_vec(&trial.archive.export(&head, "read")?)?,
-    )?;
+    let file = directory.path().join("study.nao");
+    trial
+        .archive
+        .extract(head.id()?, &file, &Default::default(), Default::default())?;
     let query = directory.path().join("query.json");
     fs::write(&query, serde_json::to_vec(&trial.measured)?)?;
     let cmd = |args: &[&str]| -> Result<Value> {
         let output = Command::new(env!("CARGO_BIN_EXE_nao"))
             .arg("--db")
-            .arg(directory.path().join("recipient.sqlite"))
+            .arg(directory.path().join("recipient.nao"))
             .args(args)
             .output()?;
         assert!(
@@ -457,9 +456,10 @@ fn cli_assesses_and_traces_after_import_into_fresh_archive() -> Result<()> {
     };
     let head = head.id()?.to_string();
     cmd(&[
-        "import",
-        "--trust-sender",
-        file.to_str().context("bundle path")?,
+        "merge",
+        file.to_str().context("archive path")?,
+        "--expected-head",
+        &head,
     ])?;
     let assessment = cmd(&["assess", &head, query.to_str().context("query path")?])?;
     assert_eq!(assessment["receipt"]["result"], json!("refuted"));
@@ -653,11 +653,7 @@ fn delegated_corrections_report_missing_foreign_inputs() -> Result<()> {
     let notice = archive.document(&correction, public)?;
     fixture::sign(archive, notice, FOREIGN, "calibration", 1)?;
     let head = trial.head()?;
-    let mut partial = archive.export(&head, "read")?;
-    partial.packets.retain(|p| p.id != source);
-    partial.omitted.insert(source);
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&partial)?;
+    let peer = support::without(archive, &head, &[source])?;
     let (receipt, gaps) = assess_with_coverage(&peer, &head, &query)?;
     assert_eq!(receipt.frontier, [source].into());
     assert_eq!(gaps.unavailable_input, receipt.frontier);

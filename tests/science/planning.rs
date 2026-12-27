@@ -44,8 +44,8 @@ fn generate_experiments_from_observations_across_archives() -> Result<()> {
     };
     let snapshot = study.db.snapshot("generation", Default::default())?;
     let head = snapshot.id()?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&study.db.export(&snapshot, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, snapshot.id()?)?;
     let mut ids = Vec::new();
     for db in [&study.db, &peer] {
         assert_eq!(
@@ -90,8 +90,8 @@ fn generate_experiments_from_observations_across_archives() -> Result<()> {
         let revised = db.snapshot("derived plans", [plans.id()?].into())?;
         assert_eq!(db.read(&revised, id, "read")?, widened);
         assert!(db.read(&revised, id, "train").is_err());
-        let mut recipient = Archive::memory()?;
-        let imported = recipient.import_trusted_bundle(&db.export(&revised, "read")?)?;
+        let recipient = Archive::memory()?;
+        let imported = recipient.merge_head(db, revised.id()?)?;
         assert_eq!(recipient.read_head(imported, id, "read")?, widened);
         assert!(recipient.read_head(imported, id, "train").is_err());
         ids.push((generated, trace.fields));

@@ -17,8 +17,8 @@ IMPLEMENTATION = HERE / "independent"
 SPEC = ROOT / "spec/protocol.json"
 sys.path.insert(0, str(IMPLEMENTATION))
 from assessment import Horizon, replay
-from custody import Archive
-from exchange import Receiver, complete_transfer, receive_proof
+from archive import inspect
+from custody import entry
 from wire import Protocol, require
 
 
@@ -59,138 +59,104 @@ def invoke(nao, work, db, *args, data=None, reject=False):
     return json.loads(result.stdout) if result.stdout else None
 
 
-def transfer(kind, head, path):
-    return {
-        "bundle": ("import", path, "--trust-sender"),
-        "stream": ("import", path, "--stream", "--trust-sender"),
-        "page": ("import", path, "--expected-head", head),
-        "proof": ("import", path, "--member-head", head),
-        "frame": ("custody", "import-step", head, path),
-    }[kind]
+def member_args(members):
+    return [arg for key in members for arg in ("--member", key)]
 
 
-def exchange(p, study, work, call):
+def archives(p, study, work, call):
     head = study["head"]
-    for kind in ("bundle", "stream", "proof"):
-        result = call(kind, *transfer(kind, head, work / study[kind]))
-        require(result["head"] == head, kind)
-    for i, path in enumerate(study["pages"]):
-        args = transfer("page", head, work / path)
-        result = call("page", *args)
-        require(result["head"] == head and result["complete"] == (i + 1 == len(study["pages"])), path)
-        if i == 0 and not result["complete"]:
-            retry = call("page", *args)
-            require(retry["continuation"] == result["continuation"], "retry advanced the cursor")
-    for frame in study["frames"]:
-        result = call("frame", *transfer("frame", head, work / frame["path"]))
-        require(result["head"] == frame["head"], frame["path"])
-
-    # Reverse direction. The receiver uses its own indexes and page verifier.
-    call("frame", "custody", "share", head)
-    archive = Archive(p, study["source"])
-    for frame in study["frames"]:
-        path = work / (frame["path"] + ".back")
-        tail = ["--after", frame["cursor"]] if frame["cursor"] else []
-        call("frame", "custody", "export-step", head, path, *tail)
-        raw = path.read_bytes()
-        require(archive.receive(raw, head) == frame["head"], "independent frame import")
-        require(raw == (work / frame["path"]).read_bytes(), "non-identical delta")
-    for kind, option in (("bundle", "--trusted-bundle"), ("stream", "--stream")):
-        path = work / (study[kind] + ".back")
-        call("frame", "export", head, path, option)
-        doc = complete_transfer(p, path.read_bytes(), trusted=True, streaming=kind == "stream")
-        require(doc["head"] == head and {x["id"]: x for x in doc["packets"]} == archive.entries, kind)
-    path = work / (study["proof"] + ".back")
-    members = json.loads((work / study["proof"]).read_bytes())["members"]
-    call("frame", "export", head, path, *(arg for item in members for arg in ("--member", item)))
-    proved = receive_proof(p, path.read_bytes(), head)
-    require(all(proved[m] == archive.entries[m] for m in members), "member disclosure")
-    receiver = Receiver(p, head)
-    for i in range(len(archive.entries) + 1):
-        path = work / study["name"] / f"return-{i}"
-        tail = ["--after", receiver.after] if receiver.after else []
-        call("frame", "export", head, path, "--limit", "11", *tail)
-        receiver.accept(path.read_bytes())
-        if receiver.done:
-            break
-    require(receiver.done and receiver.packets == archive.entries, "page reconstruction")
-    return Horizon(archive)
+    directory = work / study["name"]
+    source = directory / "study.nao"
+    horizon = Horizon.from_file(p, source, head)
+    for label, ids in [("study", []), ("reading", study["members"])]:
+        path = directory / f"{label}.nao"
+        args = ["merge", path, "--expected-head", head, *member_args(ids)]
+        before = path.read_bytes()
+        admitted, = call(label, *args)
+        require(admitted["head"] == head and admitted["point_read"] == bool(ids), "wrong admission")
+        require(call(label, *args) == [admitted] and before == path.read_bytes(), "non-idempotent admission")
+        copied = directory / f"native-{label}.nao"
+        call("study", "extract", head, copied, *member_args(ids))
+        original = inspect(p, path, head, ids)
+        result = inspect(p, copied, head, ids)
+        require(result[:2] == original[:2], "different verified contents")
+    return horizon
 
 
 def assessments(p, study, work, call, horizon):
     head = study["head"]
     if partial := study.get("partial"):
-        imported = call("partial", *transfer("bundle", head, work / partial["path"]))
-        require(imported["head"] == head, "partial horizon")
+        imported, = call("partial", "merge", work / partial["path"], "--expected-head", head)
+        require(imported["head"] == head and partial["omitted"] in imported["gaps"], "partial horizon")
         for case in partial["cases"]:
             report = call("partial", "assess", head, "-", data=compact(case["query"]))
             require(report["receipt"] == case["receipt"], "notice classification")
             call("partial", "replay", report["id"], "--require-match")
     for case in study.get("rejections", []):
-        err = call("frame", "assess", head, "-", data=compact(case["query"]), reject=True)
+        err = call("study", "assess", head, "-", data=compact(case["query"]), reject=True)
         require(err["code"] == case["error"], "rejection code")
     for case in study["cases"]:
         label = case["name"]
         if previous := case["reassessed_from"]:
-            report = call("frame", "reassess", previous, "--head", head)
+            report = call("study", "reassess", previous, "--head", head)
         else:
-            report = call("frame", "assess", head, "-", data=compact(case["query"]))
+            report = call("study", "assess", head, "-", data=compact(case["query"]))
         require(report["receipt"] == case["receipt"] and report["id"] == case["id"], label)
-        result = call("frame", "replay", report["id"], "--require-match")
+        result = call("study", "replay", report["id"], "--require-match")
         require(result["matches"] and result["replayed"] == case["receipt"], label)
 
     if not study["cases"]:
         return
-    saved = call("frame", "snapshot", "receipts")
+    saved = call("study", "snapshot", "receipts")
     for i, case in enumerate(study["cases"]):
         path = work / study["name"] / f"receipt-{i}"
-        call("frame", "resolve", saved, case["id"], path)
+        call("study", "resolve", saved, case["id"], path)
         raw = path.read_bytes()
-        require(raw.hex() == case["hex"], f"receipt bytes: {case['name']}")
-        packet = dict(id=case["id"], access=case["access"], hex=raw.hex())
-        require(replay({head: horizon}, p, packet), f"independent replay: {case['name']}")
+        require(raw.hex() == case["receipt_hex"], f"receipt bytes: {case['name']}")
+        original = entry(raw, case["access"], 0)
+        require(replay({head: horizon}, p, original), f"independent replay: {case['name']}")
         if case["name"] == "exact-byte-limit":
             # Display equivalence is insufficient for a native transcript.
             doc = p.document(raw)
             doc["fields"]["original_transcript"]["open_tasks"][0]["message"] += "."
-            changed = call("frame", "put", "-", "--access", case["access"], data=compact(doc))
-            require(not call("frame", "replay", changed)["matches"], "modified task replayed")
+            changed = call("study", "put", "-", "--access", case["access"], data=compact(doc))
+            require(not call("study", "replay", changed)["matches"], "modified task replayed")
 
 
 def blind_suite(nao, work):
-    invoke(nao, work, "trial.db", "trial", "trial")
+    invoke(nao, work, "trial.nao", "trial", "trial")
     suite = work / "trial/conformance"
     catalogue = (suite / "cases.json").read_bytes()
     cases = json.loads(catalogue)
-    # Give the solver anonymous cases and only the corresponding input packets.
+    # Give the solver anonymous cases and only the corresponding pinned files.
     # No adjudications, expected receipts or archive handles cross this boundary.
     with tempfile.TemporaryDirectory() as blank:
         inputs = Path(blank)
         aliases = {str(i): key for i, key in enumerate(sorted(cases))}
-        packets = {}
+        digests = {}
         queries = {}
         for alias, key in aliases.items():
             case = cases[key]
-            name = case["packet"]
-            if name not in packets:
-                packet = (suite / name).read_bytes()
-                packets[name] = identifier(packet)
-                (inputs / packets[name][4:]).write_bytes(packet)
-            queries[alias] = dict(case, family="blind", packet=packets[name][4:])
+            name = case["archive"]
+            if name not in digests:
+                data = (suite / name).read_bytes()
+                digests[name] = identifier(data)
+                (inputs / (digests[name][4:] + ".nao")).write_bytes(data)
+            queries[alias] = dict(case, family="blind", archive=digests[name][4:] + ".nao")
         (inputs / "cases.json").write_bytes(compact(queries))
-        independent("solve.py", inputs, "--trusted-sender", "--cases", "cases.json",
-                    "--packets", ".", "--out", "submission.json")
+        independent("solve.py", inputs, "--cases", "cases.json",
+                    "--archives", ".", "--out", "submission.json")
         answers = json.loads((inputs / "submission.json").read_bytes())
         require(answers.keys() == aliases.keys(), "incomplete independent answer set")
     submitted = {key: answers[a] for a, key in aliases.items()}
     suite_id = identifier(compact([
         "REP-conformance-suite", identifier(catalogue), identifier((suite / "evidence.json").read_bytes()),
-        dict(sorted(packets.items())),
+        dict(sorted(digests.items())),
     ]))
-    grade = invoke(nao, work, "trial.db", "grade", suite, "-", "--expected-suite", suite_id,
+    grade = invoke(nao, work, "trial.nao", "grade", suite, "-", "--expected-suite", suite_id,
                    data=compact(submitted))
     require(grade["correct"] == grade["total"] == len(cases) > 0, "blind grade")
-    native = invoke(nao, work, "trial.db", "suite", suite)
+    native = invoke(nao, work, "trial.nao", "suite", suite)
     mismatches = [key for key, value in submitted.items()
                   if json.dumps(value, sort_keys=True) != json.dumps(native[key], sort_keys=True)]
     require(not mismatches, f"native transcripts differ: {mismatches}")
@@ -202,19 +168,23 @@ def verify(nao, work):
     independent("run.py", work, "--out", work)
     index = json.loads((work / "index.json").read_bytes())
     for case in index["invalid"]:
-        args = transfer(case["format"], case["head"], work / case["path"])
-        invoke(nao, work, "reject.db", *args, reject=True)
+        path = work / case["path"]
+        before = path.read_bytes()
+        invoke(nao, work, "reject.nao", "merge", path, "--expected-head", case["head"],
+               *member_args(case["members"]), reject=True)
+        require(path.read_bytes() == before and not (work / "reject.nao").exists(),
+                "invalid evidence changed a file")
     count = 0
     for study in index["studies"]:
         def call(db, *args, **kwargs):
-            return invoke(nao, work, f"{study['name']}-{db}.db", *args, **kwargs)
+            return invoke(nao, work, f"{study['name']}-{db}.nao", *args, **kwargs)
 
-        horizon = exchange(p, study, work, call)
+        horizon = archives(p, study, work, call)
         assessments(p, study, work, call, horizon)
         count += len(study["cases"]) + len(study.get("partial", {}).get("cases", []))
     require(count > 0 and index["invalid"], "empty interoperability corpus")
     print(f"Verified {len(index['studies'])} independent archives, {count} receipts and "
-          f"{len(index['invalid'])} malformed transfers")
+          f"{len(index['invalid'])} malformed archives")
     blind_suite(nao, work)
 
 

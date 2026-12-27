@@ -13,4 +13,4 @@ body:
     id: example
     attributes:
       label: Example and compatibility impact
-      description: A small example helps. Mention affected callers, existing records or exchange formats when relevant.
+      description: A small example helps. Mention affected callers, existing records or archives when relevant.

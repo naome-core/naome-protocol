@@ -135,8 +135,8 @@ fn two_independent_workers_one_question_and_replayable_typed_results() -> Result
         let rejected = s.query(rule, forged, policy)?;
         let missing = s.query(rule, unchecked, policy)?;
         let after = s.db.snapshot("signed reports", [h.id()?].into())?;
-        let mut peer = Archive::memory()?;
-        let head = peer.import_trusted_bundle(&s.db.export(&after, "read")?)?;
+        let peer = Archive::memory()?;
+        let head = peer.merge_head(&s.db, after.id()?)?;
         for db in [&peer, &s.db] {
             let proof = db.verify_execution(head, policy, plan, signature)?;
             assert_eq!(
@@ -393,8 +393,8 @@ fn an_admitted_signature_cannot_substitute_for_a_required_recomputation() -> Res
     let unchecked = s.query(rule, correct.1, policy)?;
     let snapshot = s.db.snapshot("results", [before.id()?].into())?;
     let head = snapshot.id()?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&s.db.export(&snapshot, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, snapshot.id()?)?;
     for db in [&s.db, &peer] {
         for signature in [correct.0, incorrect.0] {
             db.verify_execution(head, policy, plan, signature)?;

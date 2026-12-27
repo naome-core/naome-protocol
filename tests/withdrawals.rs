@@ -112,17 +112,14 @@ fn coverage_reports_missing_sources_of_a_calibration_correction() -> Result<()> 
     )?;
     fixture::sign(&archive, notice, SCOPE, "calibration", 1)?;
     let view = archive.snapshot("corrected", [case.published].into())?;
-    let mut partial = archive.export(&view, "read")?;
-    partial.packets.retain(|p| p.id != source);
-    partial.omitted.insert(source);
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&partial)?;
+    let peer = support::without(&archive, &view, &[source])?;
+
     let (receipt, gaps) = assess_with_coverage(&peer, &view, query)?;
     assert_eq!(receipt.result, Some(Standing::Unresolved));
     assert_eq!(receipt.frontier, [source].into());
     assert_eq!(gaps.unavailable_input, receipt.frontier);
     assert!(gaps.unavailable_record.is_empty());
-    peer.import_trusted_bundle(&archive.export(&view, "read")?)?;
+    peer.merge_head(&archive, view.id()?)?;
     let (receipt, gaps) = assess_with_coverage(&peer, &view, query)?;
     assert_eq!(receipt.result, Some(Standing::Refuted));
     assert_eq!(gaps, Default::default());
@@ -1208,10 +1205,12 @@ fn imported_feature_groups_check_each_use_of_a_shared_calibration() -> Result<()
     )?;
     let after = sender.snapshot("shared calibration withdrawal", [before.id()?].into())?;
 
-    let mut recipient = Archive::memory()?;
+    let recipient = Archive::memory()?;
     for snapshot in [&before, &after] {
-        let packet = sender.export(snapshot, "read")?;
-        assert_eq!(recipient.import_trusted_bundle(&packet)?, snapshot.id()?);
+        assert_eq!(
+            recipient.merge_head(&sender, snapshot.id()?)?,
+            snapshot.id()?
+        );
     }
     check_feature_withdrawal_rows(&recipient, &before, &after, query.policy, result, &features)
 }
@@ -1507,8 +1506,8 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
     assert_eq!(original.applicable_notices, [correction].into());
     fixture::sign(&archive, correction, SCOPE, "calibration", 2)?;
     let next = archive.snapshot("another witness", [before.id()?].into())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&archive.export(&next, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&archive, next.id()?)?;
     for db in [&archive, &peer] {
         let r = assess(db, &next, &query)?;
         assert_eq!(r.result, original.result, "{:?}", r.open_tasks);
@@ -1595,8 +1594,8 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
         originals.push((delegation, receipt, standing));
     }
     let signed = sender.snapshot("both scientific judgements", [horizon].into())?;
-    let mut recipient = Archive::memory()?;
-    recipient.import_trusted_bundle(&sender.export(&signed, "read")?)?;
+    let recipient = Archive::memory()?;
+    recipient.merge_head(&sender, signed.id()?)?;
     let raw_readback = assess(
         &recipient,
         &signed,

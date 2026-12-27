@@ -414,3 +414,25 @@ pub fn values(report: &naome_protocol::science::Report) -> Value {
             .collect(),
     )
 }
+
+/// Exercise gaps through a real file and a second independent admission.
+pub fn without(source: &Archive, view: &Snapshot, omissions: &[Id]) -> Result<Archive> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("partial.nao");
+    let selection = naome_protocol::store::Selection::Except(omissions.iter().copied().collect());
+    source.extract(view.id()?, &file, &selection, Default::default())?;
+    Ok(Archive::open_verified(file, view.id()?, Default::default())?.0)
+}
+
+pub fn training_omits(source: &Archive, view: &Snapshot, id: Id) -> Result<bool> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("training.nao");
+    source.extract(
+        view.id()?,
+        &path,
+        &naome_protocol::store::Selection::Training,
+        Default::default(),
+    )?;
+    let copy = Archive::open_for_read(path)?;
+    Ok(copy.resolve_head(view.id()?, id, "read").is_err())
+}

@@ -1,4 +1,4 @@
-//! Adjudicate signed evidence from the original packet, independently of any submission.
+//! Adjudicate signed evidence from the original archive, independently of any submission.
 use super::{ExpectedArgument, ExpectedEvidence, RequiredCheck};
 use crate::{
     evaluation::{Check, OpenTaskKey, ReadInventory, Receipt, Status, WarrantReview},

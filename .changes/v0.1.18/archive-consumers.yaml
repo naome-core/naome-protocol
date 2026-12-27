@@ -1,0 +1,5 @@
+kind: upgrade
+body: Projections write an independent .nao file. Conformance cases identify a .nao file and its evidence head. Suite identities bind the bytes of these files.
+custom:
+  area: Conformance
+  action: Use a new .nao output path for project. Regenerate case catalogues with archive and head fields and independently verify the new suite ID.

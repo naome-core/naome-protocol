@@ -97,7 +97,7 @@ fn argument(db: &Archive, claim: Id, profile: Id, reviews: &[Id]) -> Result<Id> 
 }
 
 fn cli(path: &Path, args: &[&str]) -> Result<Value> {
-    support::run_json(path, "trial.sqlite", args)
+    support::run_json(path, "trial.nao", args)
 }
 
 fn assess_cli(archive_dir: &Path, head: Id, q: &Query, explain: bool) -> Result<Value> {
@@ -115,7 +115,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
 {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let db = Archive::open(root.join("trial.sqlite"))?;
+    let db = Archive::open(root.join("trial.nao"))?;
     let calibration = fixture::seed(&db)?;
     let physical = assess_cli(root, calibration.s0, &calibration.queries[2], true)?;
     assert_eq!(physical["receipt"]["result"], "supported");
@@ -292,10 +292,10 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     let amended = db.snapshot("amended watch register", [initial].into())?;
     let after = amended.id()?.to_string();
     let reader_dir = tempfile::tempdir()?;
-    let mut reader = Archive::open(reader_dir.path().join("trial.sqlite"))?;
+    let reader = Archive::open(reader_dir.path().join("trial.nao"))?;
     let original_head = db.head(initial)?;
-    reader.import_trusted_bundle(&db.export(&original_head, "read")?)?;
-    reader.import_trusted_bundle(&db.export(&amended, "read")?)?;
+    reader.merge_head(&db, original_head.id()?)?;
+    reader.merge_head(&db, amended.id()?)?;
     assert_eq!(
         reader.resolve_head(initial, register, "read")?,
         b"date,event\n1 June,bridge opened\n"
@@ -522,7 +522,8 @@ fn grading_separates_a_missing_review_from_a_signed_open_judgement() -> Result<(
         "dating".into(),
         Case {
             family: "reading".into(),
-            packet: "register.json".into(),
+            archive: "register.nao".into(),
+            head,
             query: q.clone(),
         },
     )])?;
@@ -714,7 +715,7 @@ fn check_interpretations_after_exchange(
     (b, reason_b, second_status): (&str, &str, Status),
 ) -> Result<()> {
     let root = tempfile::tempdir()?;
-    let db = Archive::open(root.path().join("trial.sqlite"))?;
+    let db = Archive::open(root.path().join("trial.nao"))?;
     let public = Id::blob(PUBLIC);
     let source = db.blob(evidence.as_bytes(), public)?.id;
     let scope = "source interpretation";
@@ -803,8 +804,8 @@ fn check_interpretations_after_exchange(
         (&complete, vec![subset, full], full_result),
     ] {
         let peer = tempfile::tempdir()?;
-        let mut recipient = Archive::open(peer.path().join("trial.sqlite"))?;
-        recipient.import_trusted_bundle(&db.export(head, "read")?)?;
+        let recipient = Archive::open(peer.path().join("trial.nao"))?;
+        recipient.merge_head(&db, head.id()?)?;
         assert_eq!(
             recipient.read(head, second_review, "read").is_ok(),
             args.contains(&full)
@@ -958,7 +959,7 @@ fn reassessment_keeps_a_check_open_when_a_notice_blocks_its_argument() -> Result
 fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_receipts()
 -> Result<()> {
     let root = tempfile::tempdir()?;
-    let db = Archive::open(root.path().join("trial.sqlite"))?;
+    let db = Archive::open(root.path().join("trial.nao"))?;
     let public = Id::blob(PUBLIC);
     let ledger = db
         .blob(
@@ -1535,8 +1536,8 @@ fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Re
             let (forwarded, _) =
                 db.assess_and_deposit(signed, &query(claim, policy, &[wrapper])?)?;
             let assessed = db.snapshot("assessed", [signed].into())?;
-            let mut peer = Archive::memory()?;
-            peer.import_trusted_bundle(&db.export(&assessed, "read")?)?;
+            let peer = Archive::memory()?;
+            peer.merge_head(&db, assessed.id()?)?;
             let view = peer.head(assessed.id()?)?;
             let origins = peer.verify_origin(&view, forwarded, origin);
             if origin == "observed" {
@@ -1694,8 +1695,8 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
                 vec![link("claim", claim), link("receipt", signed)],
             )?;
             let later = db.snapshot("historical review shared", [head.id()?].into())?;
-            let mut peer = Archive::memory()?;
-            peer.import_trusted_bundle(&db.export(&later, "read")?)?;
+            let peer = Archive::memory()?;
+            peer.merge_head(&db, later.id()?)?;
             assert!(!peer.replay_assessment(&later, signed)?.matches);
             let received = assess(&peer, &later, &query(claim, policy, &[forwarded])?)?;
             assert_eq!(received.result, Some(Standing::Unresolved));
@@ -1706,8 +1707,8 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
                     .any(|s| s.contains("source witness"))
             );
         }
-        let mut peer = Archive::memory()?;
-        peer.import_trusted_bundle(&db.export(&cut, "read")?)?;
+        let peer = Archive::memory()?;
+        peer.merge_head(&db, cut.id()?)?;
         assert_eq!(peer.assess_and_deposit(cut.id()?, &q)?, (receipt, r));
     }
     Ok(())

@@ -67,14 +67,14 @@ fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
         ..req
     };
     assert_verified(&a, &req, &[])?;
-    assert!(a.export(&a.head(head)?, "train")?.omitted.contains(&sealed));
+    assert!(support::training_omits(&a, &a.head(head)?, sealed)?);
     Ok(())
 }
 
 #[test]
 fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("evidence.sqlite");
+    let path = dir.path().join("evidence.nao");
     let db = Archive::open(&path)?;
     let feature = db.blob(b"readable baseline", Id::blob(READ_ONLY))?.id;
     let trial = fixture::seed(&db)?;
@@ -193,8 +193,8 @@ fn origin_verification_replays_the_original_evidence_on_each_peer() -> Result<()
     let measured = sender.snapshot_id("measured", [trial.s0].into())?;
     let (receipt, _) = sender.assess_and_deposit(measured, &query)?;
     let publication = sender.snapshot("issued", [measured].into())?;
-    let mut receiver = Archive::memory()?;
-    let head = receiver.import_trusted_bundle(&sender.export(&publication, "read")?)?;
+    let receiver = Archive::memory()?;
+    let head = receiver.merge_head(&sender, publication.id()?)?;
     let mut witness_sets = BTreeSet::new();
     for peer in [&sender, &receiver] {
         let view = peer.head(head)?;
@@ -224,8 +224,8 @@ fn origin_verification_bounds_origin_discovery_on_local_and_imported_heads() -> 
     query.byte_limit = 224 * 1024;
     let (receipt, _) = source.assess_and_deposit(old, &query)?;
     let small = source.snapshot("assessed", [trial.published].into())?;
-    let mut unindexed = Archive::memory()?;
-    unindexed.import_trusted_bundle(&source.export(&small, "read")?)?;
+    let unindexed = Archive::memory()?;
+    unindexed.merge_head(&source, small.id()?)?;
     let expected = unindexed.verify_origin(&unindexed.head(small.id()?)?, receipt, "synthetic")?;
 
     for sequence in 0..48 {
@@ -246,8 +246,7 @@ fn origin_verification_bounds_origin_discovery_on_local_and_imported_heads() -> 
         expected
     );
 
-    let mut receiver = Archive::memory()?;
-    receiver.import_trusted_bundle(&source.export(&large, "read")?)?;
+    let receiver = support::without(&source, &large, &[Id::blob(READ_ONLY)])?;
     let received = receiver.head(head)?;
     let before = receiver.snapshot_id("origin lookup", [head].into())?;
     let error = receiver
@@ -259,8 +258,7 @@ fn origin_verification_bounds_origin_discovery_on_local_and_imported_heads() -> 
         before
     );
 
-    let page = source.export_exchange_page(head, None, 1024)?;
-    assert!(receiver.import_pinned_exchange_page(head, &page)?.complete);
+    receiver.merge_head(&source, head)?;
     assert_eq!(
         receiver.verify_origin(&received, receipt, "synthetic")?,
         expected
@@ -269,7 +267,7 @@ fn origin_verification_bounds_origin_discovery_on_local_and_imported_heads() -> 
 }
 
 #[test]
-fn origin_discovery_stops_within_budget_in_an_unindexed_bundle_without_notice_keys() -> Result<()> {
+fn origin_discovery_stops_within_budget_in_a_partial_archive_without_notice_keys() -> Result<()> {
     let (source, trial) = support::seeded()?;
     let original = source.head(trial.s0)?;
     let mut query = trial.queries[2].clone();
@@ -298,9 +296,9 @@ fn origin_discovery_stops_within_budget_in_an_unindexed_bundle_without_notice_ke
         }
     }
     assert!(observations > query.budget);
-    let mut peer = Archive::memory()?;
     let large = source.snapshot("expanded archive", [small.id()?].into())?;
-    let head = peer.import_trusted_bundle(&source.export(&large, "read")?)?;
+    let head = large.id()?;
+    let peer = support::without(&source, &large, &[Id::blob(READ_ONLY)])?;
     let expected = source.verify_origin(&small, receipt, "synthetic")?;
     let view = peer.head(head)?;
     assert_eq!(peer.verify_origin(&view, receipt, "synthetic")?, expected);
@@ -427,13 +425,8 @@ fn origin_budget_counts_only_candidates_examined_before_the_witness() -> Result<
             }
         }
         let head = source.snapshot("origin references", [trial.s0].into())?;
-        let mut receiver = Archive::memory()?;
-        let page = source.export_exchange_page(head.id()?, None, 1024)?;
-        assert!(
-            receiver
-                .import_pinned_exchange_page(head.id()?, &page)?
-                .complete
-        );
+        let receiver = Archive::memory()?;
+        receiver.merge_head(&source, head.id()?)?;
         for peer in [&source, &receiver] {
             let view = peer.head(head.id()?)?;
             let result = peer.verify_origin(&view, receipt, "synthetic");
@@ -726,8 +719,8 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
             outcome.fields.insert("rule".into(), json!("unknown"));
             let unknown_rule = a.document(&outcome, Id::blob(PUBLIC))?;
             let published = a.snapshot("trial decisions", [issued.id()?].into())?;
-            let mut receiver = Archive::memory()?;
-            receiver.import_trusted_bundle(&a.export(&published, "read")?)?;
+            let receiver = Archive::memory()?;
+            receiver.merge_head(&a, published.id()?)?;
             let admitted = [naome_protocol::profile::PublicKey::from(
                 fixture::fixture_key(21).verifying_key(),
             )]
@@ -818,7 +811,7 @@ fn review_rejects_duplicate_targets_false_origins_and_superseded_receipts() -> R
             .all(|row| row.rejection.as_ref().map(|r| r.code) == Some(RejectionCode::InvalidCase))
     );
 
-    let review = a.review_releases(&req)?;
+    let review = a.review_joint(&req, Default::default())?;
     let rows = review.review.rows;
     assert_eq!(rows[0].receipt, i.receipts[2]);
     assert!(rows[0].rejection.is_none());
@@ -1051,7 +1044,7 @@ fn check_outcome_cutoff(
     storage: OutcomeStorage,
 ) -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("archive.sqlite");
+    let path = dir.path().join("archive.nao");
     let archive = if matches!(storage, OutcomeStorage::Raw { .. }) {
         Archive::open(&path)?
     } else {
@@ -1178,7 +1171,7 @@ fn withdrawing_a_cutoff_copy_cannot_make_a_json_outcome_prospective() -> Result<
         ),
     ] {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("archive.sqlite");
+        let path = dir.path().join("archive.nao");
         let archive = Archive::open(&path)?;
         // The baseline stays readable so this isolates the effect of the missing outcome copy.
         let (mut request, earlier) = outcome_request(&archive, true, false, storage)?;
@@ -1513,10 +1506,10 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
         ),
     ];
     let setup = common.snapshot("common inputs", Default::default())?;
-    let shared = common.export(&setup, "read")?;
+    let shared = setup.id()?;
     for (name, source_grant, observation_grant, expected) in cases {
-        let mut sender = Archive::memory()?;
-        sender.import_trusted_bundle(&shared)?;
+        let sender = Archive::memory()?;
+        sender.merge_head(&common, shared)?;
         let source = sender.blob(name.as_bytes(), source_grant)?.id;
         let outcome = sender.document(
             &Document::new(
@@ -1542,8 +1535,8 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
             },
         )?;
         let published = sender.snapshot("publication", Default::default())?;
-        let mut receiver = Archive::memory()?;
-        let head = receiver.import_trusted_bundle(&sender.export(&published, "read")?)?;
+        let receiver = Archive::memory()?;
+        let head = receiver.merge_head(&sender, published.id()?)?;
         for peer in [&sender, &receiver] {
             let snapshot = peer.head(head)?;
             for id in [direct, forwarded] {
@@ -1645,8 +1638,8 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         });
     }
     let source = a.snapshot("typed source", [before].into())?;
-    let mut b = Archive::memory()?;
-    b.import_trusted_bundle(&a.export(&source, "read")?)?;
+    let b = Archive::memory()?;
+    b.merge_head(&a, source.id()?)?;
     let imported = b.head(source.id()?)?;
     let mut checks = vec![];
     for ((subject, _, _, expected), q) in cases.iter().zip(&queries) {
@@ -1721,7 +1714,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
             .count(),
         3
     );
-    assert!(b.export(&head, "train")?.omitted.contains(&restricted));
+    assert!(support::training_omits(&b, &head, restricted)?);
     let query = &queries[1];
     let original_argument = a.read(&source, query.arguments[0], "read")?;
     // Keep the signed interval fixed while changing the numerical proposition.
@@ -1987,8 +1980,8 @@ fn typed_outcomes_compare_exact_values_across_representations() -> Result<()> {
 }
 
 #[test]
-fn replica_review_admits_only_members_authorized_by_a_selected_source() -> Result<()> {
-    let mut archive = Archive::memory()?;
+fn joint_review_admits_only_members_authorized_by_a_selected_source() -> Result<()> {
+    let archive = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let policy = fixture::policy(&archive)?;
     let bytes = b"independent bytes with a conflicting access grant";
@@ -1996,33 +1989,38 @@ fn replica_review_admits_only_members_authorized_by_a_selected_source() -> Resul
     let source = Archive::memory()?;
     let member = source.blob(bytes, Id::blob(READ_ONLY))?.id;
     let remote = source.snapshot_id("peer custody", Default::default())?;
-    let full = source.export_exchange_page(remote, None, 64)?;
+    let full = Archive::memory()?;
+    full.merge_head(&source, remote)?;
     source.withdraw(member)?;
-    let omitted = source.export_exchange_page(remote, None, 64)?;
     assert_eq!(archive.blob(bytes, public)?.id, member);
-    assert!(
-        archive
-            .import_pinned_exchange_page(remote, &omitted)?
-            .complete
-    );
-    assert!(archive.release(remote).is_err());
-    assert!(archive.import_pinned_exchange_page(remote, &full)?.complete);
-    assert!(archive.releases()?.is_empty());
+    assert!(!archive.merge(&[(&source, remote)], Default::default())?[0].complete);
+    assert!(archive.merge_head(&full, remote).is_err());
+    assert!(archive.resolve_head(remote, member, "read").is_err());
 
     let mut request = ReviewRequest {
         purpose: Default::default(),
         ..review_request(local_cut, local_cut, policy, vec![])
     };
-    let withheld = archive.review_releases(&request)?.review_horizon;
-    assert_eq!(archive.review_releases(&request)?.review_horizon, withheld);
+    let withheld = archive
+        .review_joint(&request, Default::default())?
+        .review_horizon;
+    assert_eq!(
+        archive
+            .review_joint(&request, Default::default())?
+            .review_horizon,
+        withheld
+    );
     let view = archive.head(withheld)?;
     assert_eq!(view.parents, [local_cut].into());
-    assert!(!archive.has_observed_release(remote)?);
+    let union = archive.joint_snapshot([remote, local_cut].into())?;
+    assert!(archive.resolve_head(union, member, "read").is_err());
     assert!(!view.objects.contains(&member));
     assert!(archive.resolve_head(withheld, member, "read").is_err());
 
     request.horizon = archive.snapshot_id("independent custody", Default::default())?;
-    let admitted = archive.review_releases(&request)?.review_horizon;
+    let admitted = archive
+        .review_joint(&request, Default::default())?
+        .review_horizon;
     assert_ne!(admitted, withheld);
     assert_eq!(archive.resolve_head(admitted, member, "train")?, bytes);
     assert_eq!(archive.custody_resolve(admitted, member, "train")?, bytes);
@@ -2031,8 +2029,8 @@ fn replica_review_admits_only_members_authorized_by_a_selected_source() -> Resul
 }
 
 #[test]
-fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
-    use naome_protocol::store::sharing::MAX_MANIFEST_PARENTS;
+fn joint_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
+    use naome_protocol::store::MAX_MANIFEST_PARENTS;
     let a = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let policy = fixture::policy(&a)?;
@@ -2042,7 +2040,7 @@ fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
     for n in 0..MAX_MANIFEST_PARENTS {
         let member = a.blob(&n.to_be_bytes(), public)?.id;
         let release = a.selected_snapshot("peer", Default::default(), [member].into())?;
-        a.release(release.id()?)?;
+
         origins.insert(release.id()?);
         members.insert(member);
         if n == 0 {
@@ -2053,8 +2051,11 @@ fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
         purpose: Default::default(),
         ..review_request(local_cut.id()?, local_cut.id()?, policy, vec![])
     };
-    let horizon = a.review_releases(&request)?.review_horizon;
-    assert_eq!(a.review_releases(&request)?.review_horizon, horizon);
+    let horizon = a.review_joint(&request, origins.clone())?.review_horizon;
+    assert_eq!(
+        a.review_joint(&request, origins.clone())?.review_horizon,
+        horizon
+    );
     let view = a.head(horizon)?;
     assert_eq!(view.objects, members);
     let mut leaves = BTreeSet::new();
@@ -2069,6 +2070,50 @@ fn replica_review_preserves_all_origins_beyond_one_manifest() -> Result<()> {
         }
     }
     assert_eq!(leaves, origins);
+
+    // A third lab can follow all the grouping headers without gaining access
+    // to any individual laboratory's original horizon.
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("joint.nao");
+    a.extract(horizon, &path, &Default::default(), Default::default())?;
+    let (other, checked) = Archive::open_verified(&path, horizon, Default::default())?;
+    assert_eq!(checked.parents, view.parents);
+    let mut pending = vec![horizon];
+    let mut verified = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if id != horizon {
+            assert!(other.head(id).is_err());
+        }
+        if origins.contains(&id) {
+            verified.insert(id);
+        } else {
+            let header = other.snapshot_manifest(id)?;
+            assert_eq!(header.id()?, id);
+            pending.extend(header.parents);
+        }
+    }
+    assert_eq!(verified, origins);
+    // Both an equivalent, noncanonical header and an oversized row are
+    // invalid. Neither may be mistaken for an unavailable parent.
+    let foreign = rusqlite::Connection::open(&path)?;
+    let recipient = Archive::memory()?;
+    for sql in [
+        "UPDATE archive_groups SET manifest=CAST(manifest || ' ' AS BLOB)",
+        "UPDATE archive_groups SET manifest=zeroblob(65536)",
+    ] {
+        assert_eq!(foreign.execute(sql, [])?, 1);
+        assert!(
+            recipient
+                .merge_head(&Archive::open_for_read(&path)?, horizon)
+                .is_err()
+        );
+        assert!(recipient.head(horizon).is_err());
+        assert!(
+            view.parents
+                .iter()
+                .all(|&id| recipient.snapshot_manifest(id).is_err())
+        );
+    }
     Ok(())
 }
 
@@ -2420,8 +2465,8 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
         let logged = db.snapshot("assessment", [cut.id()?].into())?;
         db.verify_origin(&logged, receipt, "synthetic")?;
         let published = db.snapshot("outcome release", [logged.id()?].into())?;
-        let mut peer = Archive::memory()?;
-        peer.import_trusted_bundle(&db.export(&published, "read")?)?;
+        let peer = Archive::memory()?;
+        peer.merge_head(&db, published.id()?)?;
         assert!(peer.replay_assessment(&published, receipt)?.matches);
         if standing == Supported {
             let reports = r.outcomes(None)?.unwrap();
@@ -2467,7 +2512,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
             let historical = db.document(&old, Id::blob(PUBLIC))?;
             let delegated = forward_outcome(&db, subject, claim, historical)?;
             let later = db.snapshot("historical outcome", [published.id()?].into())?;
-            peer.import_trusted_bundle(&db.export(&later, "read")?)?;
+            peer.merge_head(&db, later.id()?)?;
             assert!(!peer.replay_assessment(&later, historical)?.matches);
             let forwarded = evaluation::assess(
                 &peer,
@@ -2577,9 +2622,9 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
         })
         .collect::<Result<Vec<_>>>()?;
     let horizon = db.snapshot("receipts", [evidence.id()?].into())?;
-    let mut peer = Archive::memory()?;
+    let peer = Archive::memory()?;
     for snapshot in [&db.head(cutoff)?, &db.head(after)?, &horizon] {
-        peer.import_trusted_bundle(&db.export(snapshot, "read")?)?;
+        peer.merge_head(&db, snapshot.id()?)?;
     }
     let expected: Vec<_> = cases.iter().map(|ex| ex.receipt).collect();
     let request = ReviewRequest {
@@ -2993,8 +3038,8 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
         assert!(r.outcomes(Some(id)).is_err());
     }
     let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("peer.sqlite");
-    let head = Archive::open(&path)?.import_trusted_bundle(&db.export(&published, "read")?)?;
+    let path = tmp.path().join("peer.nao");
+    let head = Archive::open(&path)?.merge_head(&db, published.id()?)?;
     let assess = |q: &Query| -> Result<Value> {
         std::fs::write(tmp.path().join("query.json"), serde_json::to_vec(q)?)?;
         support::run_json(
@@ -3018,7 +3063,7 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
             .iter()
             .any(|e| e.to_string().contains("unadmitted_definition"))
     );
-    let mut peer = Archive::open(&path)?;
+    let peer = Archive::open(&path)?;
     let enclosed = peer.snapshot("independent result", [head].into())?;
     for receipt in [id, next, checked] {
         assert!(peer.replay_assessment(&enclosed, receipt)?.matches);
@@ -3211,7 +3256,7 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
     // withdrawn first event. A target on its sibling is not a premise.
     for targets in [[missing, event], [event, missing], [signature, event]] {
         let (notice, horizon, impact) = withdraw(&targets, 1)?;
-        let imported = peer.import_trusted_bundle(&db.export(&horizon, "read")?)?;
+        let imported = peer.merge_head(&db, horizon.id()?)?;
         assert_eq!(
             support::run_json(
                 tmp.path(),

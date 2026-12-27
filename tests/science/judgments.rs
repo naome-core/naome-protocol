@@ -349,8 +349,8 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
         .assess_and_deposit(head, &query(target, vec![b, a], grant)?)?;
     assert_eq!(receipt.judgment, reverse.judgment);
     assert!(study.db.replay_local_assessment(id)?.matches);
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&study.db.export(&base, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, base.id()?)?;
     assert_eq!(peer.assess_and_deposit(head, &q)?.0, id);
     for invalid in [
         query(target, vec![a, forged], grant)?,
@@ -410,8 +410,8 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
         standing: ReviewStanding::Historical,
         purpose: Default::default(),
     };
-    let mut recipient = Archive::memory()?;
-    recipient.import_trusted_bundle(&study.db.export(&after, "read")?)?;
+    let recipient = Archive::memory()?;
+    recipient.merge_head(&study.db, after.id()?)?;
     for db in [&study.db, &recipient] {
         assert!(db.replay_assessment(&db.head(after.id()?)?, id)?.matches);
         let past = db.review_evidence(&request)?;

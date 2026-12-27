@@ -265,8 +265,8 @@ fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<(
     let (manifest_withdrawal, _) = retire(manifest)?;
     required.required_notices = vec![withdrawal, signature_withdrawal, manifest_withdrawal];
     let enclosed = archive.snapshot("reissued with required notices", [head].into())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&archive.export(&enclosed, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&archive, enclosed.id()?)?;
     let (id, receipt) = peer.assess_and_deposit(enclosed.id()?, &required)?;
     assert!(receipt.horizon_complete);
     assert_eq!(receipt.result, Some(Standing::Supported));
@@ -358,7 +358,7 @@ fn impact_at_a_head_reads_only_the_needed_inventory_pages() -> Result<()> {
     let page_reads = || -> Result<i32> {
         Ok(archive
             .db
-            .prepare_cached("SELECT data FROM custody_pages WHERE id=?")?
+            .prepare_cached("SELECT data FROM custody_pages WHERE id=? AND length(data)<=?")?
             .reset_status(rusqlite::StatementStatus::Run))
     };
     page_reads()?;

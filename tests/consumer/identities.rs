@@ -195,7 +195,7 @@ fn custody_review_matches_the_reference() -> Result<()> {
 }
 
 #[test]
-fn exact_numbers_keep_distinct_records_in_streams_and_values() -> Result<()> {
+fn exact_numbers_keep_distinct_records_in_archives_and_values() -> Result<()> {
     let a = Archive::memory()?;
     let p = Id::blob(PUBLIC);
     let mut ids = std::collections::BTreeSet::new();
@@ -223,10 +223,8 @@ fn exact_numbers_keep_distinct_records_in_streams_and_values() -> Result<()> {
         assert_eq!(Document::decode(&record)?, doc);
     }
     let head = a.snapshot("precision", Default::default())?;
-    let mut peer = Archive::memory()?;
-    let mut encoded = vec![];
-    a.export_stream(&head, "read", &mut encoded)?;
-    let received = peer.import_trusted_stream(encoded.as_slice())?;
+    let peer = Archive::memory()?;
+    let received = peer.merge_head(&a, head.id()?)?;
     for id in ids {
         assert_eq!(
             peer.document(&peer.read_head(received, id, "read")?, p)?,

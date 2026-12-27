@@ -28,10 +28,10 @@ fn offline_modules_resolve_their_own_references() {
         let section = specification::resolve(Some(name)).unwrap();
         references(&section["schema"], &section["schema"]);
     }
-    let exchange = specification::resolve(Some("exchange")).unwrap();
-    assert_eq!(exchange["rules"]["exchange"], spec["rules"]["exchange"]);
-    assert!(exchange["rules"].get("receipt").is_none());
-    assert!(exchange["schema"]["$defs"].get("Definition").is_none());
+    let archive = specification::resolve(Some("archive")).unwrap();
+    assert_eq!(archive["rules"]["archive"], spec["rules"]["archive"]);
+    assert!(archive["rules"].get("receipt").is_none());
+    assert!(archive["schema"]["$defs"].get("Definition").is_none());
     assert!(specification::resolve(Some("absent")).is_err());
 }
 
@@ -166,14 +166,16 @@ mod publication {
         }
         module!("encoding")["schema"]["$schema"] = schema["$schema"].clone();
         module!("encoding")["generated"]["kinds"] = json!(kinds);
-        module!("exchange")["generated"]["field_order"] = order;
+        module!("archive")["generated"]["field_order"] = order;
+        module!("archive")["generated"]["archive_schema"] =
+            json!(include_str!("../src/store/schema.sql"));
         module!("science")["generated"]["science_ceilings"] = json!(ScienceLimits::CEILINGS);
         let errors = transcript::catalogue(&module!("assessment")["rules"]["receipt"]);
         module!("assessment")["generated"]["assessment_errors"] = errors;
         for (key, value) in caps.as_object().unwrap() {
             let owner = match key.as_str() {
                 "public" | "kits" | "wire_limits" | "profile" => "encoding",
-                "exchange" => "exchange",
+                "archive" => "archive",
                 "science" | "science_problems" => "science",
                 "assessment_limits" | "notice_coverage" | "argument_bindings"
                 | "argument_methods" => "evidence",
@@ -187,25 +189,9 @@ mod publication {
                 | "PublicKey" | "u8" | "u32" | "u64" | "usize" | "i8" | "i64" | "i128" => {
                     "encoding"
                 }
-                "Page"
-                | "Pages"
-                | "Entry"
-                | "Member"
-                | "Head"
-                | "StreamPosition"
-                | "Manifest"
-                | "Packet"
-                | "WireBundle"
-                | "ExchangePage"
-                | "ExchangeProgress"
-                | "ExchangeCursorMismatch"
-                | "ExchangeImportStatus"
-                | "MemberProof"
-                | "Header"
-                | "Witness"
-                | "StreamRow"
-                | "ArchiveError"
-                | "Closure" => "exchange",
+                "Page" | "Entry" | "Member" | "Head" | "StreamPosition" | "Manifest"
+                | "ArchiveFailure" | "ArchiveInput" | "ArchiveLimits" | "ArchiveReport"
+                | "ArchiveError" | "Closure" => "archive",
                 "Status" | "Standing" | "AssessmentQuery" | "SavedQuery" | "AssessmentCoverage"
                 | "Check" | "NoticeSearch" | "NoticeScanWork" | "SourceUse" | "WarrantBasis"
                 | "RecordCursor" | "UnscannedRecords" | "WarrantReview" | "OpenTasks"

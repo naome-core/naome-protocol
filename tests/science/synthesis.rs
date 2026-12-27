@@ -180,8 +180,8 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         standing: ReviewStanding::Current,
         purpose: Default::default(),
     };
-    let mut peer = Archive::memory()?;
-    let head = peer.import_trusted_bundle(&study.db.export(&review, "read")?)?;
+    let peer = Archive::memory()?;
+    let head = peer.merge_head(&study.db, review.id()?)?;
     for db in [&peer, &study.db] {
         db.verify_origin(&db.head(head)?, receipt, "synthetic")?;
         let current = naome_protocol::evaluation::assess(db, &db.head(head)?, &query(policy)?)?;

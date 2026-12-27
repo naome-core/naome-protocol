@@ -93,10 +93,8 @@ fn shape(file: &str, ty: &Type) -> Value {
     match name.as_str() {
         "bool" => json!({"type":"boolean"}),
         "String" | "str" | "M" => json!({"type":"string"}),
-        // Concrete parameters of TaskEntry, the stream rows and suite submissions.
+        // Concrete parameters of TaskEntry and suite submissions.
         "Query" => reference("AssessmentQuery"),
-        "P" => reference("Page"),
-        "S" => reference("Manifest"),
         "Json" | "IgnoredAny" => json!(true),
         "Value" if path.segments.first().unwrap().ident == "serde_json" => json!(true),
         "Value" if file.starts_with("science") => reference("ScientificValue"),
@@ -368,7 +366,6 @@ pub fn generate(kinds: &BTreeMap<u64, Kind>, caps: &Value) -> (Value, Value) {
         "Hex":{"type":"string","pattern":"^([0-9a-f]{2})*$"},
         "Kind":{"enum":kinds.values().collect::<Vec<_>>()},
         "Fraction":{"oneOf":[{"type":"number"},{"type":"array","minItems":2,"items":false,"prefixItems":[reference("i128"),{"$ref":"#/$defs/i128","minimum":1}]}]},
-        "Pages":{"type":"object","propertyNames":reference("Id"),"additionalProperties":reference("Page")},
         "Entry":{"type":"array","prefixItems":[{"type":"string"},reference("Id")],"minItems":2,"items":false},
         "OpenTasks":{"type":"array","items":reference("TaskEntry")},
         "Costs":{"type":"object","additionalProperties":reference("u64")},
@@ -387,13 +384,10 @@ pub fn generate(kinds: &BTreeMap<u64, Kind>, caps: &Value) -> (Value, Value) {
         ("store/custody/tree", "Page"),
         ("store/custody", "Member Head Position"),
         ("store/inventory", "Manifest"),
-        ("store/exchange", "Packet WireBundle"),
         (
-            "store/exchange/page",
-            "ExchangePage ExchangeProgress ExchangeImportStatus ExchangeCursorMismatch",
+            "store/portable",
+            "ArchiveFailure ArchiveInput ArchiveLimits ArchiveReport",
         ),
-        ("store/exchange/member", "MemberProof"),
-        ("store/exchange/stream", "Header Witness StreamRow"),
         ("evaluation/query", "AssessmentQuery"),
         (
             "evaluation",
@@ -570,17 +564,15 @@ pub fn generate(kinds: &BTreeMap<u64, Kind>, caps: &Value) -> (Value, Value) {
         .unwrap()
         .extend([json!("suite_id"), json!("mode")]);
     defs["GradeReport"] = report;
-    let exchange = &caps["exchange"];
-    defs["Header"]["properties"]["format"] = json!({"const":exchange["stream"]["format"]});
-    defs["ExchangePage"]["properties"]["format"] = json!({"const":exchange["page"]["format"]});
-    defs["ExchangePage"]["properties"]["examined"]["maximum"] = exchange["page"]["members"].clone();
-    defs["MemberProof"]["properties"]["version"] = json!({"const":exchange["member"]["version"]});
-    let members = &mut defs["MemberProof"]["properties"]["members"];
-    members["minItems"] = json!(1);
-    members["maxItems"] = exchange["custody"]["members"].clone();
-    members["uniqueItems"] = json!(true);
-    defs["Manifest"]["properties"]["parents"]["maxItems"] = exchange["parents"].clone();
-    defs["Packet"]["properties"]["hex"] = reference("Hex");
+    let archive = &caps["archive"];
+    for (name, key) in [("Manifest", "parents"), ("Head", "origins")] {
+        defs[name]["properties"][key]["maxItems"] = archive["parents"].clone();
+    }
+    for key in ["delta", "unresolved"] {
+        defs["Head"]["properties"][key]["maxItems"] = archive["custody"]["members"].clone();
+    }
+    defs["ArchiveReport"]["properties"]["gaps"]["maxProperties"] =
+        archive["custody"]["members"].clone();
     defs["Access"]["properties"]["version"] = json!({"const":1});
     for (object, key) in [
         ("Document", "subject"),

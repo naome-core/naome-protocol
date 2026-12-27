@@ -1,6 +1,6 @@
 # NAOME Research Evidence Protocol
 
-NAOME Protocol records the evidence and assumptions behind scientific claims. A recipient can assess a claim against a specific archive snapshot and revisit that assessment when a premise changes. The Rust library and its command-line tool, `nao`, store and exchange content-addressed records.
+NAOME Protocol records the evidence and assumptions behind scientific claims. A recipient can assess a claim against a specific archive snapshot and revisit that assessment when a premise changes. The Rust library and its command-line tool, `nao`, use the same portable `.nao` file for local work, sharing and independent checks.
 
 ## Install
 
@@ -8,15 +8,22 @@ Download the archive and matching SHA-256 file for your platform from [Releases]
 
 ## Work in a local archive
 
-In an empty directory, create a text file named `reading.txt` containing the word `reading`. Capture it in a local archive and take a snapshot.
+In an empty directory, create a file named `reading.txt` containing the word `reading`. Capture it in `evidence.nao` and take a snapshot.
 
 ```sh
 nao capture reading.txt text/plain
 nao snapshot research
 ```
 
-Copy the snapshot ID from the second command and use it in `nao discover SNAPSHOT_ID --kind descriptor`. The result includes the descriptor ID returned by `capture`.
+Use the snapshot ID from the second command in place of `SNAPSHOT_ID`. Extract a fresh file for a second lab. The recipient checks the independently obtained ID, merges the evidence into a local archive and looks up the original descriptor.
 
-Set `NAO_ARCHIVE` to an absolute path to use the same archive from other directories. `nao status` shows the active archive and evidence awaiting a snapshot. After capturing more evidence, run `nao snapshot research --continue` to advance the full snapshot. Run `nao --help` to list commands or `nao COMMAND --help` for a command’s options.
+```sh
+nao extract SNAPSHOT_ID study.nao
+nao --db study.nao open SNAPSHOT_ID
+nao --db lab.nao merge study.nao --expected-head SNAPSHOT_ID
+nao --db lab.nao discover SNAPSHOT_ID --kind descriptor
+```
 
-The [specification index](spec/protocol.json) identifies the protocol modules, [CBOR bootstrap kit](spec/kits/A.json) and [exchange example](spec/examples/exchange.json). Run `nao specification --resolve` for the full edition or `nao specification --module exchange --resolve` for exchange and its prerequisites. Use `nao capabilities` for the index ID and supported operations. The [whitepaper](spec/research-evidence-protocol.pdf) explains the model, assumptions and worked examples.
+Select a working file with `--db` or set `NAO_ARCHIVE` to an absolute path. Use `nao --help` or `nao COMMAND --help` for options, including selective disclosure.
+
+The [specification index](spec/protocol.json) identifies the modules, reference vectors and [CBOR bootstrap kit](spec/kits/A.json). Run `nao specification --resolve` for the full edition or `nao specification --module archive --resolve` for the archive and its prerequisites. Use `nao capabilities` for the index ID and supported operations. The [whitepaper](spec/research-evidence-protocol.pdf) explains the model, assumptions and worked examples.

@@ -49,10 +49,10 @@ INVENTORY_ROOTS = {
 }
 PAYLOAD_BYTES = {128: 17298, 1024: 139178, 12800: 1755290}
 WORKLOADS = [
-    (["mixed"], [24]),
+    (["mixed"], [8]),
     (["history"], [512]),
     (["inventory"], list(INVENTORY_ROOTS)),
-    (["first", "point", "pull-first", "delta", "pull-delta"], list(PAYLOAD_BYTES)),
+    (["first", "point", "merge", "append"], list(PAYLOAD_BYTES)),
 ]
 
 
@@ -71,7 +71,7 @@ def deterministic_fields(data):
 
 
 def verify(report):
-    if report.get("archive_format") != "manifest" or report.get("qualification_version") != 3:
+    if report.get("archive_format") != ".nao" or report.get("qualification_version") != 4:
         raise ValueError("unsupported qualification report format")
     samples = report["samples"]
     by_trial = {}
@@ -93,10 +93,10 @@ def verify(report):
                     and result["delta_io"]["writes"] <= 2 * result["height"] + 1,
                     f"inventory delta exceeded tree bounds for {size}")
         elif phase == "point":
-            require(result["payload_bytes"] > 0 and result["point_json_bytes"] < 256 * 1024,
+            require(result["payload_bytes"] > 0 and result["point_bytes"] < 256 * 1024,
                     f"empty or oversized point disclosure for {size}")
             if size >= 1024:
-                require(result["point_json_bytes"] < result["full_json_bytes"],
+                require(result["point_bytes"] < result["archive_bytes"],
                         f"point disclosure did not reduce transfer for {size}")
         elif phase == "history":
             require(result["commits"] == 512 and result["records"] == 4096 and result["checked_heads"] == 9,
@@ -105,20 +105,17 @@ def verify(report):
                     "historical read amplification")
         elif phase == "mixed":
             require(result["writers"] == len(set(result["federated_tips"])) == 2, "missing writer tips")
-            require(result["batches"] == result["receiver_reopens"] == size, "missing receiver reopen")
+            require(result["merges"] == result["receiver_reopens"] == size, "missing receiver reopen")
             require(result["payload_bytes"] == 1595726 and result["queue_capacity"] == 2,
                     "unexpected mixed workload")
             require(result["duplicate_deliveries"] == 8 and result["review_standing"] == "review",
                     "unexpected retry or review outcome")
-        elif phase in {"first", "pull-first"}:
+        elif phase == "first":
             require(result["payload_bytes"] == PAYLOAD_BYTES[size], f"wrong initial payload for {key}")
-            if phase == "pull-first":
-                require(result["batches"] == size // 64, f"wrong batch count for {key}")
+        elif phase == "merge":
+            require(result["members"] == size + 3, f"missing members for {key}")
         else:
-            require(result["payload_bytes"] == 203, f"wrong delta payload for {key}")
-            if phase == "pull-delta":
-                require(result["batches"] == 1 and result["descriptor_bytes"] <= 32 * 1024,
-                        f"unexpected delta transfer for {size}")
+            require(result["payload_bytes"] == 203, f"wrong append payload for {key}")
         observed = deterministic_fields(result)
         reference = first.setdefault(key, observed)
         require(observed == reference, f"inconsistent results for {key} in repetition {repetition}")
@@ -151,7 +148,7 @@ def main():
                         row["repetition"] = trial
                         rows.append(row)
                         print(size, phase, row["process_ms"], flush=True)
-    report = {"qualification_version": 3, "archive_format": "manifest", "platform": platform.platform(), "build": "cargo test --lib --release --locked",
+    report = {"qualification_version": 4, "archive_format": ".nao", "platform": platform.platform(), "build": "cargo test --lib --release --locked",
               "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(),
               "samples": rows}
     verify(report)

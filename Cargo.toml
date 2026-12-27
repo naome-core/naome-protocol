@@ -15,14 +15,14 @@ readme = "README.md"
 include = [
     "src/**/*.rs", "src/**/*.sql",
     "spec/protocol.json", "spec/modules/*.json",
-    "spec/kits/A.json", "spec/kits/research-profile.txt", "spec/examples/exchange.json",
+    "spec/kits/A.json", "spec/kits/research-profile.txt",
     "spec/research-evidence-protocol.tex", "spec/research-evidence-protocol.pdf",
     "README.md", "LICENSE",
 ]
 
 [features]
 default = ["cli"]
-cli = ["dep:cap-fs-ext", "dep:cap-std", "dep:clap", "dep:getrandom", "dep:tempfile", "dep:rustix", "dep:windows-sys"]
+cli = ["rusqlite/serialize", "dep:cap-fs-ext", "dep:cap-std", "dep:clap", "dep:getrandom", "dep:rustix", "dep:windows-sys"]
 
 [[bin]]
 name = "nao"
@@ -42,13 +42,13 @@ hex = "0.4"
 miniz_oxide = "0.8.9"
 num-bigint = "0.4"
 num-rational = "0.4"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "limits"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 sha2 = "0.10"
 sqlite3-parser = "0.17"
 thiserror = "2"
-tempfile = { version = "3", optional = true }
+tempfile = "3"
 # Metering and deterministic evaluation are part of the portable method contract.
 wasmi = { version = "=2.0.3", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch", "extra-checks", "memory64", "simd"] }
 
@@ -63,5 +63,4 @@ windows-sys = { version = "0.61", optional = true, features = [
 
 [dev-dependencies]
 syn = { version = "2", features = ["full", "visit"] }
-tempfile = "3"
 wat = { version = "=1.228.0", default-features = false }

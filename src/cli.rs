@@ -11,7 +11,7 @@ pub use error::error_report;
 use crate::{
     evaluation, fixture, kit,
     profile::{self, Document, Kind, PUBLIC, PublicKey},
-    store::{Archive, Bundle},
+    store::{Archive, ArchiveLimits, Selection},
     wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, ensure};
@@ -21,7 +21,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
     fs::File,
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -48,9 +48,9 @@ pub struct ConformanceLimits {
     /// Maximum bytes per cases file, evidence key, or serialized submission, including whitespace.
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     max_bytes: usize,
-    /// Maximum total bytes of distinct referenced exchange packet files.
-    #[arg(long, default_value_t = crate::conformance::DEFAULT_PACKET_BYTES)]
-    max_packet_bytes: u64,
+    /// Maximum total bytes of distinct referenced archive files.
+    #[arg(long, default_value_t = crate::conformance::DEFAULT_ARCHIVE_BYTES)]
+    max_archive_bytes: u64,
 }
 
 impl ConformanceLimits {
@@ -85,7 +85,7 @@ impl ConformanceLimits {
 
 #[derive(Subcommand)]
 pub enum ArchiveCommand {
-    /// Append, replicate and review bounded archive changes.
+    /// Append measurements and review pinned laboratory lineages.
     Custody(DeferredArgs<custody::Command>),
     /// Apply versioned definitions. Author data types, assumptions and evaluators with put.
     /// Use defined-rule with a derivable goal for proofs and a Boolean rule for counterexamples.
@@ -127,7 +127,7 @@ pub enum ArchiveCommand {
     },
     /// Run the full synthetic two-archive trial in a fresh directory.
     Trial { directory: PathBuf },
-    /// Run public conformance queries in a clean archive per exchange file.
+    /// Run public conformance queries in a clean archive per pinned .nao file.
     Suite {
         directory: PathBuf,
         #[command(flatten)]
@@ -151,10 +151,6 @@ pub enum ArchiveCommand {
     Init,
     /// Show the active archive, full snapshot and count of deposited objects awaiting a snapshot.
     Status,
-    /// Register a complete, readable inventory in the local replica release catalog.
-    Publish { head: Id },
-    /// List the complete inventories available for replication.
-    Heads,
     /// Capture a complete file atomically. Use its descriptor for recover or as
     /// source-input with an optional byte_range on a scientific occurrence.
     Capture(DeferredArgs<research::CaptureArguments>),
@@ -211,6 +207,12 @@ pub enum ArchiveCommand {
         /// Select an object and its transitive inputs. Repeat for multiple roots.
         #[arg(long)]
         root: Vec<Id>,
+        /// Aggregate logical byte allowance for the selected contents and policies.
+        #[arg(long, requires = "root")]
+        max_bytes: Option<u64>,
+        /// Work allowance for selecting roots, policies and dependencies.
+        #[arg(long, requires = "root")]
+        max_steps: Option<u64>,
     },
     /// Inspect typed research fields at a fixed snapshot.
     Show {
@@ -314,63 +316,57 @@ pub enum ArchiveCommand {
     /// Re-evaluate a saved query at the given snapshot and save a linked successor receipt.
     /// Inherit each limit unless overridden. Returns coverage_reasons as in assess.
     Reassess(DeferredArgs<research::ReassessArguments>),
-    /// Export a verified exchange page by default. Continue with the returned cursor until complete.
-    Export {
+    /// Verify a .nao against an independently known snapshot, rebuilding evidence in isolation.
+    /// A complete inventory does not imply full scientific disclosure or signer admission.
+    Open {
         head: Id,
-        /// Disclose selected readable objects with shared membership and access proofs. Repeat for multiple IDs.
-        #[arg(long, conflicts_with_all = ["after", "limit", "stream"])]
+        /// Check only these read-only members and their required profiles and policies.
+        #[arg(long)]
         member: Vec<Id>,
-        #[arg(long)]
-        after: Option<Id>,
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Write a JSON bundle for recipients who trust the sender's blob access policies.
-        #[arg(long, conflicts_with_all = ["member", "stream"])]
-        trusted_bundle: bool,
-        /// Write the inventory once, followed by an ordered stream of packets.
-        #[arg(long, conflicts_with_all = ["after", "limit"])]
-        stream: bool,
+        #[command(flatten)]
+        limits: FileLimits,
+    },
+    /// Publish a fresh .nao at an exact pin. Inventory and source metadata remain visible.
+    Extract {
+        head: Id,
         output: PathBuf,
-        #[arg(long, default_value = "read")]
-        purpose: String,
+        /// Include roots, direct references to them, their inputs, signatures and notices.
+        #[arg(long,conflicts_with_all=["member","train"])]
+        root: Vec<Id>,
+        /// Omit specific records or payloads. Their identities remain in the pinned inventory.
+        #[arg(long,conflicts_with_all=["member","train","root"])]
+        omit: Vec<Id>,
+        /// Grant point reads only. The receiver must name the same pin and members.
+        #[arg(long, conflicts_with = "train")]
+        member: Vec<Id>,
+        /// Include only members with transferable training rights throughout their input closure.
+        #[arg(long)]
+        train: bool,
+        #[command(flatten)]
+        limits: FileLimits,
     },
-    /// Import an exchange file into the archive.
-    #[command(
-        long_about = "Import an exchange file into the archive.\n\nThe default verifies an exchange page against an independently obtained --expected-head. For JSON bundles and streams, --trust-sender explicitly accepts the sender's blob access policies."
-    )]
-    Import {
-        /// Exchange file, or - for standard input. Verified page imports return the cumulative receiver checkpoint.
-        file: PathBuf,
-        /// Independently obtained snapshot ID. Required for verified paged imports.
-        /// On exchange_cursor_mismatch request an export at the same head using
-        /// expected_after as --after. Omit --after when expected_after is null.
-        #[arg(long, conflicts_with_all = ["member_head", "trust_sender", "stream"])]
-        expected_head: Option<Id>,
-        /// Interpret a point disclosure against this independently obtained head.
-        #[arg(long, conflicts_with = "stream")]
-        member_head: Option<Id>,
-        /// Maximum stream input in bytes, including metadata (default 256 MiB).
-        #[arg(long, requires = "stream")]
-        max_bytes: Option<u64>,
-        /// Set the archive-wide limit for unfinished page imports on success (initially 256 MiB).
-        /// Charges include packets per transfer, witness pages, checkpoints and backlink entries.
-        #[arg(long, conflicts_with_all = ["trust_sender", "member_head", "stream"])]
-        max_staged_bytes: Option<u64>,
-        /// Explicitly trust sender-supplied blob access policies for a JSON bundle or stream.
-        #[arg(long, conflicts_with = "member_head")]
-        trust_sender: bool,
-        /// Read a stream from a trusted sender that supplies the blob access policies.
-        #[arg(long, requires = "trust_sender")]
-        stream: bool,
+    /// Merge pinned .nao archives in one transaction. Retry the same request after interruption.
+    /// Supply one independently known --expected-head per file in input order.
+    /// On source failure, source_index is zero-based and expected_head identifies the requested pin.
+    Merge {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long, required = true)]
+        expected_head: Vec<Id>,
+        /// Admit only these point reads from one source. No training or redistribution.
+        #[arg(long)]
+        member: Vec<Id>,
+        #[command(flatten)]
+        limits: FileLimits,
     },
-    /// Show the verified import checkpoint for a snapshot.
-    #[command(
-        long_about = "Show the verified import checkpoint for this snapshot, or null if none exists. Counts cover all acknowledged ranges. A completed import may still omit objects."
-    )]
-    ImportStatus { head: Id },
-    /// Cancel an unfinished paged import and reclaim its unshared staging data.
-    ImportCancel { head: Id },
-    /// Sign a minimal scoring-hull disclosure and write its packet to a new file.
+    /// Seal a shared horizon over exactly these local and merged snapshots.
+    Join {
+        #[arg(required = true)]
+        heads: Vec<Id>,
+        #[command(flatten)]
+        limits: FileLimits,
+    },
+    /// Sign a minimal scoring-hull disclosure and write a fresh .nao.
     /// Retry the same request and path after interruption. Writers coordinate through
     /// the empty .nao-project.lock file in the output directory.
     Project {
@@ -496,12 +492,22 @@ fn publish<T>(path: &Path, write: impl FnOnce(&mut File) -> Result<T>) -> Result
 fn output(path: &Path, data: &[u8]) -> Result<()> {
     publish(path, |f| Ok(f.write_all(data)?))
 }
-fn output_json(path: &Path, data: &impl Serialize) -> Result<()> {
-    publish(path, |file| {
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer(&mut writer, data)?;
-        Ok(writer.flush()?)
-    })
+#[derive(clap::Args)]
+pub struct FileLimits {
+    /// Aggregate logical byte allowance for objects, policies, descriptors and inventory pages.
+    #[arg(long,default_value_t=ArchiveLimits::default().bytes)]
+    max_bytes: u64,
+    /// Aggregate allowance for inventory, history and dependency work.
+    #[arg(long,default_value_t=ArchiveLimits::default().steps)]
+    max_steps: u64,
+}
+impl From<FileLimits> for ArchiveLimits {
+    fn from(v: FileLimits) -> Self {
+        Self {
+            bytes: v.max_bytes,
+            steps: v.max_steps,
+        }
+    }
 }
 pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
     let public = Id::blob(PUBLIC);
@@ -537,7 +543,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             "version": env!("CARGO_PKG_VERSION"),
             "specification": {"path":crate::SPECIFICATION_PATH, "id":Id::blob(crate::SPECIFICATION)},
             "wire_limits": {"bytes":MAX_BYTES,"depth":crate::wire::MAX_DEPTH,"terms":crate::wire::MAX_TERMS},
-            "exchange": crate::store::exchange_capabilities(),
+            "archive": crate::store::archive_capabilities(),
             "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","custody-stream-tail-extension",crate::comparison::DEFINED_STUDY],
             "kits": {"A":kit::pin()},
             "profile": Id::blob(profile::PROFILE),
@@ -576,7 +582,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 &cases,
                 limits.max_bytes,
                 &work,
-                limits.max_packet_bytes,
+                limits.max_archive_bytes,
             )?;
             Ok(std::io::stdout().lock().write_all(&report)?)
         }
@@ -595,7 +601,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 &cases,
                 cases_id,
                 evidence_id,
-                limits.max_packet_bytes,
+                limits.max_archive_bytes,
             )?;
             ensure!(
                 expected_suite.is_none_or(|id| id == suite_id),
@@ -683,11 +689,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             };
             print(json!({"path":path,"archive":state}))
         }
-        ArchiveCommand::Publish { head } => {
-            open()?.release(head)?;
-            print(head)
-        }
-        ArchiveCommand::Heads => print(reader()?.releases()?),
         ArchiveCommand::Blob { file, access } => {
             let bytes = load(&file, MAX_BYTES)?;
             print(open()?.blob(&bytes, access.unwrap_or(public))?)
@@ -717,6 +718,8 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             parent,
             root,
             continue_tip,
+            max_bytes,
+            max_steps,
         } => {
             let db = open()?;
             let parents = parent.into_iter().collect();
@@ -727,8 +730,17 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 if root.is_empty() {
                     db.snapshot_id(source, parents)?
                 } else {
-                    db.selected_snapshot(source, parents, root.into_iter().collect())?
-                        .id()?
+                    let defaults = ArchiveLimits::default();
+                    db.selected_snapshot_with_limits(
+                        source,
+                        parents,
+                        root.into_iter().collect(),
+                        ArchiveLimits {
+                            bytes: max_bytes.unwrap_or(defaults.bytes),
+                            steps: max_steps.unwrap_or(defaults.steps),
+                        },
+                    )?
+                    .id()?
                 }
             };
             print(head)
@@ -871,111 +883,89 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 evaluation::ReassessmentLimits { budget, byte_limit },
             )?)
         }
-        ArchiveCommand::Export {
+        ArchiveCommand::Open {
             head,
             member,
-            output: path,
-            purpose,
-            after,
-            limit,
-            stream,
-            trusted_bundle,
+            limits,
         } => {
-            let db = reader()?;
-            if member.is_empty() && !stream && !trusted_bundle {
-                ensure!(purpose == "read", "incremental pages require read purpose");
-                let limit = limit.unwrap_or(64);
-                let page = db.export_exchange_page(head, after, limit)?;
-                output_json(&path, &page)?;
-                return print(page.progress());
-            }
-            if !member.is_empty() {
-                ensure!(
-                    purpose == "read",
-                    "member proofs are read-purpose disclosures"
-                );
-                let proof = db.export_members(head, &member)?;
-                output_json(&path, &proof)?;
-                return print(json!({"head": head, "members": proof.requested()?}));
-            }
-            if stream {
-                let count = publish(&path, |file| {
-                    let mut output = BufWriter::new(file);
-                    let count = db.export_stream_head(head, &purpose, &mut output)?;
-                    output.flush()?;
-                    Ok(count)
-                })?;
-                return print(json!({"head":head,"continuation":null,"packets":count}));
-            }
-            let s = db.head(head)?;
-            let packet = if limit.is_some() || after.is_some() {
-                db.export_page(&s, &purpose, after, limit.unwrap_or(usize::MAX))?
+            if member.is_empty() {
+                print(Archive::open_verified(&db_path, head, limits.into())?.1)
             } else {
-                db.export(&s, &purpose)?
+                print(Archive::memory()?.merge_points(
+                    &reader()?,
+                    head,
+                    member.into_iter().collect(),
+                    limits.into(),
+                )?)
+            }
+        }
+        ArchiveCommand::Extract {
+            head,
+            output,
+            root,
+            omit,
+            member,
+            train,
+            limits,
+        } => {
+            let selection = if !root.is_empty() {
+                Selection::Roots(root.into_iter().collect())
+            } else if !omit.is_empty() {
+                Selection::Except(omit.into_iter().collect())
+            } else if !member.is_empty() {
+                Selection::Points(member.into_iter().collect())
+            } else if train {
+                Selection::Training
+            } else {
+                Selection::All
             };
-            output_json(&path, &packet)?;
-            print(
-                json!({"head":packet.head,"continuation":packet.continuation,"packets":packet.packets.len()}),
-            )
+            print(reader()?.extract(head, output, &selection, limits.into())?)
         }
-        ArchiveCommand::ImportStatus { head } => {
-            let db = reader()?;
-            db.with_read_view(|| {
-                let (charged_bytes, limit_bytes) = db.exchange_staging_budget()?;
-                print(json!({"head": head, "checkpoint": db.exchange_import_status(head)?,
-                             "staging": {"charged_bytes": charged_bytes, "limit_bytes": limit_bytes}}))
-            })
-        }
-        ArchiveCommand::ImportCancel { head } => {
-            let cancelled = db_path.try_exists()?
-                && Archive::open_existing(&db_path)?.cancel_exchange_import(head)?;
-            print(json!({"head": head, "cancelled": cancelled}))
-        }
-        ArchiveCommand::Import {
-            file,
-            stream,
-            max_bytes,
-            max_staged_bytes,
-            trust_sender,
-            member_head,
+        ArchiveCommand::Merge {
+            files,
             expected_head,
+            member,
+            limits,
         } => {
-            let limit = max_bytes.unwrap_or(256 * 1024 * 1024);
-            if stream && file != Path::new("-") {
-                ensure!(
-                    std::fs::metadata(&file)?.len() <= limit,
-                    "stream exceeds receiver byte limit"
-                );
-            }
-            let file = json_source(&file)?;
-            if !trust_sender && member_head.is_none() {
-                let head = expected_head.context(
-                    "verified import requires an independently obtained --expected-head",
-                )?;
-                let page = crate::store::ExchangePage::read(file)?;
-                ensure!(
-                    page.progress().head == head,
-                    "exchange page does not match expected head"
-                );
-                let mut db = open()?;
-                let progress =
-                    db.import_pinned_exchange_page_with_limit(head, &page, max_staged_bytes)?;
-                let mut report = serde_json::to_value(progress)?;
-                report["trust_basis"] = json!("pinned-custody");
-                return print(report);
-            }
-            let mut db = open()?;
-            if let Some(head) = member_head {
-                let ids = db.import_members(head, &crate::store::MemberProof::read(file)?)?;
-                print(json!({"head": head, "members": ids, "trust_basis": "pinned-member-proof"}))
-            } else if stream {
-                let head = db.import_trusted_stream_with_limit(BufReader::new(file), limit)?;
-                print(json!({"head":head,"trust_basis":"sender-supplied-blob-access"}))
+            ensure!(
+                files.len() == expected_head.len() && (member.is_empty() || files.len() == 1),
+                crate::store::ArchiveFailure::InvalidSelection
+            );
+            let sources = files
+                .iter()
+                .zip(&expected_head)
+                .enumerate()
+                .map(|(source_index, (path, &expected_head))| {
+                    Archive::open_for_read(path).context(crate::store::ArchiveInput {
+                        source_index,
+                        expected_head,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let inputs: Vec<_> = sources.iter().zip(expected_head).collect();
+            let merge = |db: &Archive| {
+                if member.is_empty() {
+                    db.merge(&inputs, limits.into())
+                } else {
+                    Ok(vec![db.merge_points(
+                        inputs[0].0,
+                        inputs[0].1,
+                        member.into_iter().collect(),
+                        limits.into(),
+                    )?])
+                }
+            };
+            let results = if db_path.try_exists()? {
+                merge(&Archive::open_existing(&db_path)?)?
             } else {
-                let head = db.import_trusted_bundle(&Bundle::read(file)?)?;
-                print(json!({"head":head,"trust_basis":"sender-supplied-blob-access"}))
-            }
+                Archive::fresh(&db_path, merge)?
+            };
+            print(results)
         }
+        ArchiveCommand::Join { heads, limits } => print(
+            Archive::open_existing(&db_path)?
+                .joint_snapshot_with_limits(heads.into_iter().collect(), limits.into())?,
+        ),
         ArchiveCommand::Project {
             head,
             receipt,
@@ -993,7 +983,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 access.unwrap_or_else(|| Id::blob(profile::READ_ONLY)),
             )?;
             print(
-                json!({"head":disclosure.packet.head,"queries":disclosure.queries,"private_mapping":disclosure.private_mapping}),
+                json!({"head":disclosure.head,"queries":disclosure.queries,"private_mapping":disclosure.private_mapping}),
             )
         }
         ArchiveCommand::Impact {

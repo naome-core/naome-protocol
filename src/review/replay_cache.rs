@@ -5,8 +5,14 @@ use anyhow::Result;
 use std::collections::VecDeque;
 
 const LIMIT: usize = 8 * 1024 * 1024;
+// Retain the checked inventory and all enclosing access scopes together.
+fn cost(cut: &Snapshot) -> usize {
+    (cut.objects.len() + cut.parents.len() + cut.inherited_access.len())
+        .saturating_mul(128)
+        .saturating_add(1024)
+}
 #[derive(Default)]
-pub(super) struct Cache(VecDeque<(Id, Box<[u8]>)>);
+pub(super) struct Cache(VecDeque<(Id, Snapshot, Box<[u8]>)>);
 impl Cache {
     pub(super) fn remember(
         &mut self,
@@ -14,32 +20,40 @@ impl Cache {
         cut: &Snapshot,
         inventory: &ReadInventory,
     ) -> Result<()> {
-        if cut.objects.len().saturating_mul(64) > LIMIT {
+        let size = cost(cut);
+        if size > LIMIT {
             return Ok(());
         }
         let mut buf = crate::wire::LimitedBuffer {
             bytes: Vec::new(),
-            limit: LIMIT,
+            limit: LIMIT - size,
             message: "replay cache capacity",
         };
-        if serde_json::to_writer(&mut buf, &(cut, &cut.inherited_access, inventory)).is_err() {
+        if serde_json::to_writer(&mut buf, inventory).is_err() {
             return Ok(());
         }
-        let mut total = self.0.iter().map(|(_, v)| v.len()).sum::<usize>() + buf.bytes.len();
+        let mut total = self
+            .0
+            .iter()
+            .map(|(_, c, v)| cost(c) + v.len())
+            .sum::<usize>()
+            + size
+            + buf.bytes.len();
         while total > LIMIT || self.0.len() >= 8 {
-            total -= self.0.pop_front().expect("nonempty replay cache").1.len();
+            let (_, c, v) = self.0.pop_front().expect("nonempty replay cache");
+            total -= cost(&c) + v.len();
         }
-        self.0.push_back((id, buf.bytes.into_boxed_slice()));
+        self.0
+            .push_back((id, cut.clone(), buf.bytes.into_boxed_slice()));
         Ok(())
     }
     pub(super) fn take(&mut self, id: Id) -> Result<Option<(Snapshot, ReadInventory)>> {
-        let Some(n) = self.0.iter().position(|(key, _)| *key == id) else {
+        let Some(n) = self.0.iter().position(|(key, ..)| *key == id) else {
             return Ok(None);
         };
-        let (_, bytes) = self.0.remove(n).expect("located horizon");
-        let (mut cut, scope, inventory): (Snapshot, _, _) = serde_json::from_slice(&bytes)?;
+        let (_, cut, bytes) = self.0.remove(n).expect("located horizon");
+        let inventory = serde_json::from_slice(&bytes)?;
         cut.manifest().verify(id)?;
-        cut.inherited_access = scope;
         Ok(Some((cut, inventory)))
     }
 }
@@ -62,14 +76,9 @@ mod tests {
         let published = source.snapshot_id("published cut", [historical_id].into())?;
         source.withdraw(id)?;
 
-        let mut recipient = Archive::memory()?;
+        let recipient = Archive::memory()?;
         recipient.blob(evidence, Id::blob(PUBLIC))?;
-        let page = source.export_exchange_page(published, None, 64)?;
-        assert!(
-            recipient
-                .import_pinned_exchange_page(published, &page)?
-                .complete
-        );
+        recipient.merge_head(&source, published)?;
         let selected = recipient.head(published)?;
         let historical = recipient.linked_snapshot(&selected, historical_id)?;
         assert!(recipient.resolve(&historical, id, "read").is_err());

@@ -7,8 +7,8 @@ fn assess_on_both(
     head: &Snapshot,
     query: &Query,
 ) -> Result<(Archive, Id, Receipt)> {
-    let mut peer = Archive::memory()?;
-    let imported = peer.import_trusted_bundle(&sender.export(head, "read")?)?;
+    let peer = Archive::memory()?;
+    let imported = peer.merge_head(sender, head.id()?)?;
     let (receipt, result) = sender.assess_and_deposit(head.id()?, query)?;
     assert!(result.horizon_complete && result.frontier.is_empty());
     let (peer_id, peer_result) = peer.assess_and_deposit(imported, query)?;
@@ -439,7 +439,8 @@ fn grading_accepts_only_the_adjudicated_notice_exclusion() -> Result<()> {
         "yarn".into(),
         Case {
             family: "metrology".into(),
-            packet: "yarn.json".into(),
+            archive: "yarn.nao".into(),
+            head: head.id()?,
             query: q.clone(),
         },
     )])?;

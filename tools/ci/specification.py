@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -56,22 +57,25 @@ def verify(nao, directory):
         elif validator.is_valid(value):
             raise ValueError(f"{name} accepts invalid input {value}")
 
-    def check_bundle(path):
-        raw = path.read_bytes()
-        bundle = json.loads(raw)
-        check("WireBundle", bundle)
-
-        def identity(item, data, kind="1"):
-            if item != identifier(data, kind):
-                raise ValueError(f"identity mismatch for {item} in {path}")
-
-        order = spec["generated"]["field_order"]["Manifest"]
-        identity(bundle["head"], compact({key: bundle["snapshot"][key] for key in order}))
-        for item, page in bundle.get("pages", {}).items():
-            identity(item, compact(page))
-        for packet in bundle["packets"]:
-            identity(packet["id"], bytes.fromhex(packet["hex"]), packet["id"].split(":")[1])
-        return identifier(raw)
+    def check_archive(path, head):
+        with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+            db.execute("PRAGMA trusted_schema = OFF")
+            application = spec["generated"]["capabilities"]["archive"]["application_id"]
+            if db.execute("PRAGMA application_id").fetchone() != (application,):
+                raise ValueError("wrong archive application ID")
+            manifest, = db.execute("SELECT manifest FROM heads WHERE id=?", (head,)).fetchone()
+            check("Manifest", json.loads(manifest))
+            if identifier(manifest) != head:
+                raise ValueError("manifest identity mismatch")
+            data, = db.execute("SELECT data FROM custody_heads WHERE id=?", (head,)).fetchone()
+            check("Head", json.loads(data))
+            if identifier(data) != json.loads(manifest)["custody"]:
+                raise ValueError("descriptor identity mismatch")
+            for key, raw in db.execute("SELECT id,data FROM objects WHERE data IS NOT NULL"):
+                if key != identifier(raw, key.split(":")[1]):
+                    raise ValueError(f"object identity mismatch in {path}")
+        db.close()
+        return identifier(path.read_bytes())
 
     rule = dict(predicate="confirmed", polarity="pro", required=["signal"],
                 scientific=["signal"], exemptions={}, role="reviewer")
@@ -92,7 +96,7 @@ def verify(nao, directory):
     for vector in spec["vectors"]["research"]:
         check("Document", json.loads(vector["input"]))
     check("Document", spec["vectors"]["attestation"]["document"])
-    for grant in spec["rules"]["exchange"]["grants"]:
+    for grant in spec["rules"]["archive"]["grants"]:
         check("Access", json.loads(grant))
     for example in spec["examples"].values():
         if isinstance(example, dict) and "type" in example:
@@ -158,10 +162,10 @@ def verify(nao, directory):
     cases = json.loads(catalogue)
     check("Cases", cases)
     check("SuiteKey", json.loads(evidence))
-    names = sorted({case["packet"] for case in cases.values()})
-    packets = {name: check_bundle(suite / name) for name in names}
+    pins = {case["archive"]: case["head"] for case in cases.values()}
+    archives = {name: check_archive(suite / name, pins[name]) for name in sorted(pins)}
     suite_id = identifier(compact([
-        "REP-conformance-suite", identifier(catalogue), identifier(evidence), packets
+        "REP-conformance-suite", identifier(catalogue), identifier(evidence), archives
     ]))
     submission = run("suite", suite)
     check("Submissions", json.loads(submission))
@@ -203,22 +207,26 @@ def verify(nao, directory):
     maximum = spec["generated"]["capabilities"]["assessment_limits"]["max_steps"]
     check("AssessmentQuery", dict(query, budget=maximum + 1), reject=True)
 
-    example = Path(__file__).resolve().parents[2] / "spec/examples/exchange.json"
-    check_bundle(example)
-    item = json.loads(run("blob", example))["id"]
-    head = json.loads(run("snapshot", "schema-check"))
-    check("ExchangeProgress", json.loads(run("export", head, "page")))
-    check("ExchangePage", json.loads((directory / "page").read_bytes()))
-    run("export", head, "proof", "--member", item)
-    proof = json.loads((directory / "proof").read_bytes())
-    check("MemberProof", proof)
-    check("MemberProof", dict(proof, version=proof["version"] - 1), reject=True)
-    run("export", head, "stream", "--stream")
-    rows = (directory / "stream").read_bytes().splitlines()
-    check("Header", json.loads(rows[0]))
-    for row in rows[1:]:
-        check("StreamRow", json.loads(row))
-    print(f"Verified schema against {len(cases)} graded cases, examples and exchange formats")
+    vector = spec["vectors"]["archive"]
+    text = directory / "reading.txt"
+    text.write_bytes(vector["text"].encode())
+    item = json.loads(run("blob", text))["id"]
+    head = json.loads(run("snapshot", vector["source"], "--root", item))
+    if item != vector["member"] or head != vector["head"]:
+        raise ValueError("archive reference vector mismatch")
+    desc = json.loads(run("custody", "head", head))
+    if (desc["inventory"] != vector["inventory"] or desc["tree"] != vector["tree"]
+            or identifier(compact(desc)) != vector["descriptor"]):
+        raise ValueError("unexpected tree or custody commitment")
+    for name, options in [("study.nao", []), ("point.nao", ["--member", item])]:
+        check("ArchiveReport", json.loads(run("extract", head, name, *options)))
+        report = json.loads(run("--db", name, "open", head, *options))
+        check("ArchiveReport", report)
+        check("ArchiveReport", dict(report, head="unknown"), reject=True)
+        merged, = json.loads(run("--db", "local-" + name, "merge", name, "--expected-head", head, *options))
+        if merged != report or merged["point_read"] != bool(options):
+            raise ValueError("pinned archive verification disagrees with merge")
+    print(f"Verified schema against {len(cases)} graded cases, a pinned archive and a point disclosure")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags, ffi};
 use sqlite3_parser::lexer::{Scanner, sql::Tokenizer};
-use std::sync::LazyLock;
+use std::{io::Read, path::Path, sync::LazyLock};
 
 pub(super) const APPLICATION_ID: u32 = u32::from_be_bytes(*b"NAOM");
 pub(super) const ARCHIVE: &str = include_str!("schema.sql");
@@ -55,10 +55,103 @@ fn same_definition(left: &str, right: &str) -> bool {
     }
 }
 
+pub(super) fn opening_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<super::ArchiveError>() {
+        error
+    } else {
+        error.context(super::ArchiveError::ArchiveReadFailed)
+    }
+}
+
+/// Never let SQLite adopt an unrelated file. A working archive can have
+/// a live rollback journal or one left by an interrupted local transaction.
+pub(super) fn check_neighbors(path: &Path, creating: bool) -> Result<()> {
+    use super::{ArchiveError::UnsupportedArchiveSchema, ArchiveFailure::OutputExists};
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let meta = match std::fs::symlink_metadata(&name) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(!creating, OutputExists);
+        ensure!(
+            suffix == "-journal" && meta.is_file(),
+            UnsupportedArchiveSchema
+        );
+        if meta.len() != 0 {
+            // SQLite leaves the first eight bytes zero until journal sync.
+            let mut prefix = [0; 8];
+            match std::fs::File::open(&name) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                file => file?.read_exact(&mut prefix)?,
+            }
+            ensure!(
+                prefix == [0; 8] || prefix == [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7],
+                UnsupportedArchiveSchema
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check the file format before SQLite reads the catalog. Even a read-only
+/// connection to a WAL database can create or change adjacent files.
+pub(super) fn existing(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    use super::ArchiveError::{ArchiveNotFound, ArchiveReadFailed, UnsupportedArchiveSchema};
+    let meta = path.metadata().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ArchiveNotFound
+        } else {
+            ArchiveReadFailed
+        }
+    })?;
+    ensure!(
+        meta.is_file() && meta.len() >= 100,
+        UnsupportedArchiveSchema
+    );
+    let resolved = path.canonicalize().map_err(|_| ArchiveReadFailed)?;
+    check_neighbors(&resolved, false).map_err(opening_error)?;
+    let db = Connection::open_with_flags(path, flags)
+        .map_err(|e| anyhow::Error::from(e).context(ArchiveReadFailed))?;
+    let mut header = [0u8; 20];
+    let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    // SAFETY: the live, unshared connection owns this main VFS handle until
+    // close. xRead writes at most header.len() bytes to the supplied buffer.
+    // Opening and closing a second file descriptor here can drop POSIX locks
+    // belonging to another connection to this same archive in this process.
+    unsafe {
+        let rc = ffi::sqlite3_file_control(
+            db.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_FILE_POINTER,
+            std::ptr::from_mut(&mut file).cast(),
+        );
+        ensure!(rc == ffi::SQLITE_OK && !file.is_null(), ArchiveReadFailed);
+        let read = (*file)
+            .pMethods
+            .as_ref()
+            .and_then(|vfs| vfs.xRead)
+            .ok_or(ArchiveReadFailed)?;
+        ensure!(
+            read(file, header.as_mut_ptr().cast(), header.len() as i32, 0) == ffi::SQLITE_OK,
+            ArchiveReadFailed
+        );
+    }
+    ensure!(
+        &header[..16] == b"SQLite format 3\0" && header[18..] == [1, 1],
+        UnsupportedArchiveSchema
+    );
+    super::Archive::configure(&db).map_err(opening_error)?;
+    Ok(db)
+}
+
 pub(super) fn check(db: &Connection) -> Result<()> {
     let owner: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
     ensure!(
-        owner == i64::from(APPLICATION_ID),
+        owner == i64::from(APPLICATION_ID)
+            && db.pragma_query_value(None, "encoding", |r| r.get::<_, String>(0))? == "UTF-8",
         super::ArchiveError::UnsupportedArchiveSchema
     );
     let actual = catalog(db)?;

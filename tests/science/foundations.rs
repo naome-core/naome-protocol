@@ -103,8 +103,8 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
         s.definitions.iter().copied().collect()
     );
 
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&s.db.export(&snapshot, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, snapshot.id()?)?;
     for omitted in [Some(pq), Some(detach), Some(check), None] {
         let selected = s.selected(omitted);
         let mut local = q.clone();
@@ -761,8 +761,8 @@ fn exact_decimal_and_wide_fraction_calculations_survive_exchange_and_replay() ->
     let query = s.query(rule, larger, p)?;
     let high = s.query(big_rule, larger, p)?;
     let head = s.db.snapshot("exact", Default::default())?;
-    let mut peer = Archive::memory()?;
-    let h = peer.import_trusted_bundle(&s.db.export(&head, "read")?)?;
+    let peer = Archive::memory()?;
+    let h = peer.merge_head(&s.db, head.id()?)?;
     assert_eq!(h, head.id()?);
     for a in [&s.db, &peer] {
         let compute = |id, target| a.compute(h, p, id, target, 1000);
@@ -810,8 +810,8 @@ fn an_offset_can_cancel_a_wide_intermediate_but_never_a_true_overflow() -> Resul
     let outside = s.number(unit, 3)?;
     let policy = s.policy(None)?;
     let head = s.db.snapshot("affine", Default::default())?;
-    let mut peer = Archive::memory()?;
-    let h = peer.import_trusted_bundle(&s.db.export(&head, "read")?)?;
+    let peer = Archive::memory()?;
+    let h = peer.merge_head(&s.db, head.id()?)?;
     for db in [&s.db, &peer] {
         let read = |id, target| db.compute(h, policy, id, target, 100);
         assert_eq!(
@@ -890,8 +890,8 @@ fn a_point_estimate_and_its_error_bound_do_not_substitute_for_an_exact_number() 
     .into_iter()
     .collect::<Result<Vec<_>>>()?;
     let head = s.db.snapshot("precision", Default::default())?;
-    let mut peer = Archive::memory()?;
-    let h = peer.import_trusted_bundle(&s.db.export(&head, "read")?)?;
+    let peer = Archive::memory()?;
+    let h = peer.merge_head(&s.db, head.id()?)?;
     for (query, expected) in cases {
         let original = checked(&s.db, h, &query, expected)?;
         assert_eq!(checked(&peer, h, &query, expected)?, original);

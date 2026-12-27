@@ -54,7 +54,7 @@ fn a_full_parent_seals_only_new_catalog_rows_and_withdrawal_starts_a_new_cut() -
 #[test]
 fn cli_admits_and_transfers_a_large_single_logical_payload() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let origin = dir.path().join("lab.sqlite");
+    let origin = dir.path().join("lab.nao");
     let data = vec![13; 5 * 1024 * 1024 + 3];
     let id = Id::blob(&data);
     fs::write(dir.path().join("large.bin"), &data)?;
@@ -71,11 +71,8 @@ fn cli_admits_and_transfers_a_large_single_logical_payload() -> Result<()> {
     )?;
     let head: Id = serde_json::from_value(admitted["head"].clone())?;
     let source = Archive::open(origin)?;
-    source.custody_share(head, true)?;
     let receiver = Archive::memory()?;
-    let transfer = receiver.custody_pull(&source, head, 1)?;
-    assert!(transfer.complete);
-    assert_eq!(transfer.payload_bytes, data.len());
+    receiver.merge_head(&source, head)?;
     assert_eq!(receiver.resolve_head(head, id, "read")?, data);
     Ok(())
 }
@@ -110,7 +107,7 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
     fs::write(dir.path().join("stream"), payload)?;
     let stream = Id::blob(payload);
     let root = run(
-        "a.sqlite",
+        "a.nao",
         &[
             "custody",
             "append",
@@ -129,7 +126,7 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         .collect();
     fs::write(dir.path().join("blocks"), &data)?;
     let captured = run(
-        "a.sqlite",
+        "a.nao",
         &[
             "custody",
             "capture",
@@ -141,7 +138,7 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         ],
     )?;
     let head = captured["head"].as_str().unwrap();
-    let db = Archive::open_for_read(dir.path().join("a.sqlite"))?;
+    let db = Archive::open_for_read(dir.path().join("a.nao"))?;
     let h = db.custody_head(head.parse()?)?;
     assert_eq!(h.parent, Some(parent.parse()?));
     assert_eq!(h.delta.len(), 16);
@@ -154,53 +151,44 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         db.custody_range(head.parse()?, stream, 0, data.len())?,
         data
     );
-    let exported = run(
-        "a.sqlite",
-        &[
-            "export",
-            head,
-            "proof.json",
-            "--member",
-            &stream.to_string(),
-        ],
-    )?;
-    assert_eq!(
-        exported,
-        serde_json::json!({"head": head, "members": [stream]})
-    );
-    let imported = run("b.sqlite", &["import", "proof.json", "--member-head", head])?;
-    assert_eq!(imported["members"], exported["members"]);
-    let b = Archive::open_for_read(dir.path().join("b.sqlite"))?;
     let block = h.delta[0].id.to_string();
     let stream_id = stream.to_string();
-    let exported = run(
-        "a.sqlite",
+    let sent = run(
+        "a.nao",
         &[
-            "export",
+            "extract",
             head,
-            "group.json",
+            "proof.nao",
             "--member",
             &stream_id,
             "--member",
             &block,
         ],
     )?;
-    let imported = run("b.sqlite", &["import", "group.json", "--member-head", head])?;
-    assert_eq!(imported["members"], exported["members"]);
-    assert_eq!(imported["trust_basis"], "pinned-member-proof");
-    let origin = Archive::open(dir.path().join("a.sqlite"))?;
-    origin.custody_share(head.parse()?, true)?;
-    let pull = run(
-        "c.sqlite",
-        &["custody", "pull", "a.sqlite", head, "--until-complete"],
+    assert_eq!(sent["point_read"], true);
+    let received = run(
+        "b.nao",
+        &[
+            "merge",
+            "proof.nao",
+            "--expected-head",
+            head,
+            "--member",
+            &stream_id,
+            "--member",
+            &block,
+        ],
     )?;
-    assert_eq!(pull["cursor"], head);
-    assert_eq!(pull["batches"], 2);
-    let repeat = run(
-        "c.sqlite",
-        &["custody", "pull", "a.sqlite", head, "--until-complete"],
-    )?;
-    assert_eq!(repeat["batches"], 0);
+    assert_eq!(received[0], sent);
+    let b = Archive::open_for_read(dir.path().join("b.nao"))?;
+    let merged = run("c.nao", &["merge", "a.nao", "--expected-head", head])?;
+    assert_eq!(merged[0]["complete"], true);
+    assert_eq!(
+        run("c.nao", &["merge", "a.nao", "--expected-head", head])?,
+        merged
+    );
+    let c = Archive::open_for_read(dir.path().join("c.nao"))?;
+    assert_eq!(c.custody_range(head.parse()?, stream, 0, data.len())?, data);
     assert_eq!(b.resolve_head(head.parse()?, stream, "read")?, payload);
     assert!(b.head(head.parse()?).is_err());
     Ok(())
@@ -290,7 +278,7 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
 #[test]
 fn continuation_follows_a_rebuilt_full_seal_but_rejects_a_real_fork() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let file = dir.path().join("archive.sqlite");
+    let file = dir.path().join("archive.nao");
     let a = Archive::open(&file)?;
     let public = Id::blob(PUBLIC);
     let removed = a.blob(b"removed", public)?.id;
@@ -315,14 +303,75 @@ fn continuation_follows_a_rebuilt_full_seal_but_rejects_a_real_fork() -> Result<
 #[test]
 fn old_layouts_are_rejected_without_modifying_the_archive() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("old.sqlite");
+    let path = directory.path().join("old.nao");
     Connection::open(&path)?.execute_batch(
         "CREATE TABLE objects(id TEXT PRIMARY KEY, data BLOB, access TEXT NOT NULL)",
     )?;
     let original = std::fs::read(&path)?;
     assert!(Archive::open(&path).is_err());
     assert!(Archive::open_for_read(&path).is_err());
-    assert!(Archive::custody_reader(&path).is_err());
+    assert!(Archive::open_verified(&path, Id::blob(b"pinned"), Default::default()).is_err());
     assert_eq!(std::fs::read(path)?, original);
+    Ok(())
+}
+
+#[test]
+fn rejected_files_neither_create_nor_consume_neighboring_journals() -> Result<()> {
+    use std::process::Command;
+    let dir = tempfile::tempdir()?;
+    let run = |db: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nao"))
+            .current_dir(dir.path())
+            .args(["--db", db])
+            .args(args)
+            .output()?;
+        assert!(!out.status.success());
+        let reply: serde_json::Value = serde_json::from_slice(&out.stderr)?;
+        assert!(reply["next_action"].is_string());
+        Ok::<_, anyhow::Error>(reply["code"].clone())
+    };
+    let wal = dir.path().join("log.nao");
+    let a = Archive::open(&wal)?;
+    let pin = a.snapshot_id("working", Default::default())?.to_string();
+    drop(a);
+    Connection::open(&wal)?.execute_batch("PRAGMA journal_mode=WAL")?;
+    let original = fs::read(&wal)?;
+    for args in [vec!["status"], vec!["init"], vec!["open", &pin]] {
+        assert_eq!(run("log.nao", &args)?, "unsupported_archive_schema");
+        assert_eq!(fs::read(&wal)?, original);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    }
+    assert_eq!(run("absent.nao", &["open", &pin])?, "archive_not_found");
+    assert!(!dir.path().join("absent.nao").exists());
+
+    let good = Archive::open(dir.path().join("source.nao"))?;
+    let head = good.snapshot_id("source", Default::default())?.to_string();
+    drop(good);
+    let source = fs::read(dir.path().join("source.nao"))?;
+    let truncated = dir.path().join("truncated.nao");
+    fs::write(&truncated, &source[..200])?;
+    for args in [vec!["status"], vec!["init"], vec!["open", &head]] {
+        assert_eq!(run("truncated.nao", &args)?, "archive_read_failed");
+        assert_eq!(fs::read(&truncated)?, &source[..200]);
+    }
+    for suffix in ["-wal", "-journal", "-shm"] {
+        let path = dir.path().join(format!("new.nao{suffix}"));
+        fs::write(&path, b"unrelated file")?;
+        assert_eq!(run("new.nao", &["init"])?, "output_exists");
+        assert_eq!(
+            run("source.nao", &["extract", &head, "new.nao"])?,
+            "output_exists"
+        );
+        assert_eq!(fs::read(&path)?, b"unrelated file");
+        assert!(!dir.path().join("new.nao").exists());
+        let neighbor = dir.path().join(format!("source.nao{suffix}"));
+        fs::rename(&path, &neighbor)?;
+        for args in [vec!["status"], vec!["init"], vec!["open", &head]] {
+            assert_eq!(run("source.nao", &args)?, "unsupported_archive_schema");
+            assert_eq!(fs::read(&neighbor)?, b"unrelated file");
+            assert_eq!(fs::read(dir.path().join("source.nao"))?, source);
+        }
+        fs::remove_file(neighbor)?;
+    }
     Ok(())
 }

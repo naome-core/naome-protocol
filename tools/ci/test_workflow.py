@@ -81,7 +81,7 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(workflow.plan(main, topic, "local")["base_commit"], self.base)
 
     def test_distribution_inputs_require_package_checks(self):
-        for path in ["spec/kits/A.json", "spec/protocol.json", "spec/modules/exchange.json",
+        for path in ["spec/kits/A.json", "spec/protocol.json", "spec/modules/archive.json",
                      "src/specification.rs", "README.md", ".github/workflows/ci.yml",
                      "tools/ci/package_release.py", "build.rs", "Cargo.lock", "rust-toolchain.toml"]:
             self.assertTrue(workflow.package_input(path), path)

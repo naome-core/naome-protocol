@@ -2,8 +2,8 @@
 
 from collections import defaultdict, deque
 
-from custody import manifest_id, packet, validate_packet
-from exchange import Paths, complete_transfer
+from custody import manifest_id, entry, validate_entry
+from archive import Paths, inspect
 from metrology import certified
 from science import Calculation, Problem, fraction
 from wire import address, compact, envelope, identifier, link, only, read, require, targets
@@ -36,14 +36,12 @@ class Horizon:
         for key, item in archive.entries.items():
             require(archive.index["o/" + key] == item["access"], "custody access")
         ids = sorted(k[2:] for k in archive.index if k.startswith("o/"))
-        self.load(archive.p, archive.cursor, ids, archive.entries.copy(), archive.pages.copy())
+        self.load(archive.p, archive.head, ids, archive.entries.copy(), archive.pages.copy())
 
     @classmethod
-    def from_bundle(cls, p, data, *, trusted):
-        bundle = complete_transfer(p, data, trusted=trusted)
-        ids = Paths(p, bundle["pages"]).complete(bundle["snapshot"])
+    def from_file(cls, p, path, head):
         state = cls.__new__(cls)
-        state.load(p, bundle["head"], ids, {v["id"]: v for v in bundle["packets"]}, bundle["pages"])
+        state.load(p, head, *inspect(p, path, head))
         return state
 
     def load(self, p, head, ids, entries, pages):
@@ -52,7 +50,7 @@ class Horizon:
         self.records = [k for k in self.inventory if k.startswith("1:0:")]
         self.raw, self.docs, self.grants = {}, {}, {}
         for key, item in self.entries.items():
-            self.raw[key] = validate_packet(self.p, item)
+            self.raw[key] = validate_entry(self.p, item)
         for key in {item["access"] for item in self.entries.values()}:
             if key not in self.raw or self.entries[key]["access"] != self.p.public:
                 continue
@@ -72,7 +70,7 @@ class Horizon:
                     pass
 
     def covers(self, key, authority):
-        if not self.readable(key) or len(self.raw[key]) > self.p.caps["exchange"]["manifest_bytes"]:
+        if not self.readable(key) or len(self.raw[key]) > self.p.caps["archive"]["manifest_bytes"]:
             return False
         try:
             snapshot = read(self.raw[key])
@@ -738,11 +736,11 @@ class Evaluation:
         doc = dict(kind="assessment", subject=self.claim["subject"], scope=self.claim["scope"],
                    fields=fields, inputs=edges)
         grant = self.rights(edges)
-        return packet(self.p.write(doc, grant), grant, 0)
+        return entry(self.p.write(doc, grant), grant, 0)
 
 
 def replay(horizons, p, original):
-    raw = validate_packet(p, original)
+    raw = validate_entry(p, original)
     doc = p.document(raw)
     require(doc["kind"] == "assessment" and doc["fields"]["evaluator"] == p.caps["receipt_evaluator"],
             "external assessment")

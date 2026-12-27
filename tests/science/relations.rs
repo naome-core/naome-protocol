@@ -81,8 +81,8 @@ fn one_relation_filters_navigation_binds_typed_data_and_tests_an_edge() -> Resul
     )?;
     let view = study.db.snapshot("directed links", Default::default())?;
     let head = view.id()?;
-    let mut other = Archive::memory()?;
-    other.import_trusted_bundle(&study.db.export(&view, "read")?)?;
+    let other = Archive::memory()?;
+    other.merge_head(&study.db, view.id()?)?;
     for db in [&study.db, &other] {
         let plain = db.question_at(Some(head), question, 1000)?;
         assert_eq!(plain.records.len(), 1);
@@ -211,8 +211,8 @@ fn independent_readings_of_the_same_role_and_linked_responses() -> Result<()> {
     .collect::<Result<Vec<_>>>()?;
     let snapshot = study.db.snapshot("reader", Default::default())?;
     let head = snapshot.id()?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&study.db.export(&snapshot, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, snapshot.id()?)?;
     for db in [&study.db, &peer] {
         let view = db.question_with_policy(Some(head), question, 1000, Some(policy))?;
         assert!(view.limited_coverage);
@@ -316,8 +316,8 @@ fn foreign_relation_endpoints_keep_their_own_withdrawals() -> Result<()> {
     }
     let challenge = withdraw(raw)?;
     let view = study.db.snapshot("withdrawal", [before].into())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&study.db.export(&view, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, view.id()?)?;
     for db in [&study.db, &peer] {
         for query in [&check, &typed] {
             let receipt = checked(db, view.id()?, query, Standing::Unresolved)?;

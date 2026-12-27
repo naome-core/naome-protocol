@@ -1,18 +1,11 @@
-//! Candidate reverse links for native custody and verified read exchange.
+//! Candidate reverse links for locally verified custody trees.
 use super::{Archive, InventoryReader};
-use crate::store::scalar;
 use crate::wire::Id;
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 
-enum Source {
-    Custody(Id),
-    Exchange(Id),
-}
-
 pub(crate) struct BacklinkIndex {
-    source: Source,
+    root: Id,
     pub(crate) complete: bool,
 }
 
@@ -34,39 +27,17 @@ impl BacklinkIndex {
         after: Option<Id>,
         limit: usize,
     ) -> Result<Vec<Id>> {
-        match self.source {
-            Source::Custody(root) => {
-                let mut found = Vec::new();
-                let prefix = format!("r/{target}/");
-                let after = after.map(|id| format!("{prefix}{id}"));
-                inventory.tree.borrow_mut().prefix_after(
-                    root,
-                    &prefix,
-                    after.as_deref(),
-                    limit,
-                    &mut found,
-                )?;
-                Ok(found)
-            }
-            Source::Exchange(head) => inventory
-                .tree
-                .borrow()
-                .db
-                .prepare_cached(
-                    "SELECT record FROM archive_exchange_backlinks
-                     WHERE head=? AND target=? AND record>? ORDER BY record LIMIT ?",
-                )?
-                .query_and_then(
-                    params![
-                        head,
-                        target,
-                        after.map(|id| id.to_string()).unwrap_or_default(),
-                        i64::try_from(limit)?
-                    ],
-                    |row| Ok(row.get(0)?),
-                )?
-                .collect(),
-        }
+        let mut found = Vec::new();
+        let prefix = format!("r/{target}/");
+        let after = after.map(|id| format!("{prefix}{id}"));
+        inventory.tree.borrow_mut().prefix_after(
+            self.root,
+            &prefix,
+            after.as_deref(),
+            limit,
+            &mut found,
+        )?;
+        Ok(found)
     }
 
     /// Merge sorted backlink lists, keeping one next record per target.
@@ -97,29 +68,12 @@ impl BacklinkIndex {
 
 impl Archive {
     pub(crate) fn backlink_index(&self, head: Id) -> Result<Option<BacklinkIndex>> {
-        if let Some(proof) = self.custody_head_if_present(head)? {
-            return Ok(Some(BacklinkIndex {
-                source: Source::Custody(proof.tree),
+        Ok(self
+            .custody_head_if_present(head)?
+            .map(|proof| BacklinkIndex {
+                root: proof.tree,
                 complete: proof.opaque == 0,
-            }));
-        }
-        // Pending sessions and membership-only exchanges cannot supply this index.
-        let coverage: Option<bool> = scalar(
-            &self.db,
-            "SELECT coalesce(b.seen=s.seen AND b.covered,0) FROM archive_exchange_sessions s
-             LEFT JOIN archive_exchange_backlink_state b ON b.head=s.head
-             WHERE s.head=? AND s.complete AND (
-                 b.head IS NOT NULL OR EXISTS(
-                     SELECT 1 FROM archive_exchange_backlinks l WHERE l.head=s.head
-                 )
-             )",
-            [head],
-        )
-        .optional()?;
-        Ok(coverage.map(|complete| BacklinkIndex {
-            source: Source::Exchange(head),
-            complete,
-        }))
+            }))
     }
 }
 

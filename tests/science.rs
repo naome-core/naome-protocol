@@ -205,8 +205,8 @@ fn same_symbol_and_new_quantity_checked_by_both_recipients() -> Result<()> {
     let refused = study.policy(Some(scaled))?;
     let mut q = study.query(rule, value, policy)?;
     let head = study.db.snapshot("derived", Default::default())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&study.db.export(&head, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, head.id()?)?;
     for db in [&study.db, &peer] {
         q.policy = policy;
         let report = checked(db, head.id()?, &q, Standing::Supported)?;

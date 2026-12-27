@@ -50,15 +50,6 @@ pub enum Command {
         #[arg(long)]
         access: Option<Id>,
     },
-    /// Export the next portable delta and its verified path to the selected tip.
-    ExportStep {
-        head: Id,
-        output: PathBuf,
-        #[arg(long)]
-        after: Option<Id>,
-    },
-    /// Atomically admit one portable delta for an independently pinned target.
-    ImportStep { head: Id, file: PathBuf },
     /// List private branch tips for one local source.
     Tips {
         source: String,
@@ -69,21 +60,12 @@ pub enum Command {
     },
     /// Inspect a locally retained structural review receipt.
     Receipt { id: Id },
-    /// Inspect the immutable tip descriptor and its bounded delta.
-    Head { head: Id },
-    /// Permit replication of this exact tip, including its verified ancestry.
-    Share { head: Id },
-    /// Retract local permission for further pulls of this tip.
-    Retract { head: Id },
-    /// Advance by a bounded number of verified deltas from a local custody file.
-    Pull {
-        origin: PathBuf,
+    /// Inspect a locally reconstructed custody descriptor.
+    Head {
         head: Id,
-        #[arg(long, default_value_t = 1)]
-        batches: usize,
-        /// Pull to this exact target, committing each batch and retaining a resumable cursor.
-        #[arg(long, conflicts_with = "batches")]
-        until_complete: bool,
+        /// Verify only the snapshot manifest, including intermediate parents of a joint view.
+        #[arg(long)]
+        manifest: bool,
     },
     /// Read exactly the selected byte range into a new file.
     Range {
@@ -221,15 +203,17 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
         let mut stores = Vec::new();
         let mut source_errors = BTreeMap::new();
         for loc in locators {
-            match Archive::custody_reader(&loc.db) {
-                Ok(db) => stores.push((db, loc.head)),
+            match Archive::open_verified(&loc.db, loc.head, Default::default()) {
+                Ok((db, _)) => stores.push((db, loc.head)),
                 Err(error) => {
                     let code = if let Some(condition) =
                         error.downcast_ref::<crate::store::ArchiveError>()
                     {
                         json!(condition)
-                    } else if matches!(loc.db.try_exists(), Ok(false)) {
-                        json!("archive_not_found")
+                    } else if let Some(reason) =
+                        error.downcast_ref::<crate::store::ArchiveFailure>()
+                    {
+                        json!(reason)
                     } else {
                         json!("archive_open_failed")
                     };
@@ -254,28 +238,11 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
         }
         return print(response);
     }
-    if let Command::Pull {
-        origin,
-        head,
-        batches,
-        until_complete,
-    } = command
-    {
-        ensure!(origin.is_file(), "missing origin archive");
-        let origin = Archive::custody_reader(origin)?;
-        let db = Archive::open(db_path)?;
-        return print(if until_complete {
-            db.custody_pull_until_complete(&origin, head)?
-        } else {
-            db.custody_pull(&origin, head, batches)?
-        });
-    }
     let db = match &command {
         Command::Head { .. }
         | Command::Receipt { .. }
         | Command::Tips { .. }
-        | Command::Range { .. }
-        | Command::ExportStep { .. } => Archive::custody_reader(db_path)?,
+        | Command::Range { .. } => Archive::open_for_read(db_path)?,
         _ => Archive::open(db_path)?,
     };
     match command {
@@ -348,16 +315,6 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             access,
             append_at,
         } => capture(&db, &source, parent, stream, &file, access, append_at),
-        Command::ExportStep {
-            head,
-            after,
-            output,
-        } => print(publish(&output, |f| {
-            db.custody_export_step(head, after, f)
-        })?),
-        Command::ImportStep { head, file } => {
-            print(db.custody_import_step(head, BufReader::new(File::open(file)?))?)
-        }
         Command::Tips {
             source,
             after,
@@ -366,10 +323,13 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
         Command::Receipt { id } => print(serde_json::from_slice::<serde_json::Value>(
             &db.custody_receipt(id)?,
         )?),
-        Command::Head { head } => print(db.custody_head(head)?),
-        Command::Share { head } => db.custody_share(head, true),
-        Command::Retract { head } => db.custody_share(head, false),
-        Command::Pull { .. } => unreachable!(),
+        Command::Head { head, manifest } => {
+            if manifest {
+                print(db.snapshot_manifest(head)?)
+            } else {
+                print(db.custody_head(head)?)
+            }
+        }
         Command::Range {
             head,
             stream,

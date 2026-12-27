@@ -22,39 +22,26 @@ PUBLISHED_PROFILES = {
 
 
 
-def transfer_paged(run, head, prefix, receiver, *, sender=None, limit=16):
+def admit_file(run, head, name, receiver, *selection, sender=None):
     origin = ["--db", sender] if sender else []
-    receive = ["--db", receiver, "import"]
-    pin = ["--expected-head", head]
-    cursor = None
-    for index in range(64):
-        page = f"{prefix}-{index}.json"
-        after = ["--after", cursor] if cursor else []
-        sent = run(*origin, "export", head, page, "--limit", str(limit), *after)
-        accepted = run(*receive, page, *pin)
-        checkpoint = accepted.pop("checkpoint")
-        if checkpoint != run("--db", receiver, "import-status", head)["checkpoint"]:
-            raise ValueError("import did not return the committed receiver checkpoint")
-        if accepted.pop("trust_basis") != "pinned-custody" or accepted != sent:
-            raise ValueError("receiver acknowledged a different exchange range")
-        if index == 1:
-            retry = run(*receive, f"{prefix}-0.json", *pin)
-            if (retry["checkpoint"] != checkpoint or retry["complete"] != accepted["complete"]
-                    or retry["continuation"] != accepted["continuation"]):
-                raise ValueError("repeated delivery changed the exchange checkpoint")
-        if accepted["complete"]:
-            return checkpoint
-        cursor = accepted["continuation"]
-    raise ValueError("paged transfer never completed")
+    report = run(*origin, "extract", head, name, *selection)
+    point = selection if "--member" in selection else ()
+    opened = run("--db", name, "open", head, *point)
+    merge = ["--db", receiver, "merge", name, "--expected-head", head, *point]
+    accepted, = run(*merge)
+    if (opened != accepted or accepted != run(*merge)[0] or report["head"] != head
+            or accepted["head"] != head or accepted["supplied"] != report["supplied"]):
+        raise ValueError("archive verification, admission and retry disagree")
+    return accepted
 
 
 def verify_research_handoff(run, invoke):
     study = run("trial", "research trial")
     fixture = study["fixture"]
-    origin = Path("research trial") / "east.sqlite"
-    receiver = "research receiver.sqlite"
+    origin = Path("research trial") / "east.nao"
+    receiver = "research receiver.nao"
     initial = fixture["published"]
-    transfer_paged(run, initial, "initial-research", receiver, sender=origin)
+    admit_file(run, initial, "initial-research.nao", receiver, sender=origin)
     receipt = fixture["receipts"][2]
     replay = ["--db", receiver, "replay", receipt, "--require-match"]
     historical = run(*replay, "--head", initial)
@@ -62,7 +49,7 @@ def verify_research_handoff(run, invoke):
         raise ValueError("received archive did not replay the historical receipt")
 
     current = run("--db", origin, "snapshot", "release correction review")
-    transfer_paged(run, current, "corrected-research", receiver, sender=origin)
+    admit_file(run, current, "corrected-research.nao", receiver, sender=origin)
     impact = run("--db", receiver, "impact", current, study["N"])
     affected = {item for ids in impact["by_kind"].values() for item in ids}
     if not set(fixture["receipts"]) <= affected:
@@ -137,8 +124,8 @@ def verify_readme_targets(read_packaged, cli=None):
             )
             if set(loaded) != required or resources.keys() != assets:
                 raise ValueError("specification dependencies differ from index")
-            if name == "exchange" and set(loaded) != {"encoding", "exchange"}:
-                raise ValueError("exchange requires unrelated modules")
+            if name == "archive" and set(loaded) != {"encoding", "archive"}:
+                raise ValueError("archive requires unrelated modules")
             options = ["--module", name] if name else []
             if cli and read(cli("--resolve", *options)) != document:
                 raise ValueError(f"offline resolution differs for {name or 'full edition'}")
@@ -195,36 +182,28 @@ def verify(nao, directory, version):
     (directory / "Messung µ.txt").write_bytes(reading)
     object_id = run("blob", "Messung µ.txt")["id"]
     head = run("snapshot", "release smoke", "--root", object_id)
-    for mode, export_options, import_options, trust in [
-        ("paged", [], ["--expected-head", head], "pinned-custody"),
-        ("json", ["--trusted-bundle"], ["--trust-sender"], "sender-supplied-blob-access"),
-        ("stream", ["--stream"], ["--stream", "--trust-sender"], "sender-supplied-blob-access"),
-    ]:
-        exchange = f"exchange.{mode}"
-        receiver = f"{mode} receiver.sqlite"
-        resolved = f"{mode} reading.txt"
-        run("export", head, exchange, *export_options)
-        imported = run("--db", receiver, "import", exchange, *import_options)
-        if imported["head"] != head or imported["trust_basis"] != trust:
-            raise ValueError(f"{mode} import reported the wrong head or trust basis")
+    for label, selection in [("study", ()), ("point", ("--member", object_id))]:
+        receiver = f"{label} receiver.nao"
+        checked = admit_file(run, head, f"{label}.nao", receiver, *selection)
+        if checked["point_read"] != bool(selection) or checked["complete"] == bool(selection):
+            raise ValueError("wrong archive scope")
+        resolved = f"{label} reading.txt"
         invoke("--db", receiver, "resolve", head, object_id, resolved, check=True)
         if (directory / resolved).read_bytes() != reading:
-            raise ValueError(f"{mode} exchange changed the payload")
+            raise ValueError("different reading after admission")
 
     retired = run("blob", "README.md")["id"]
-    transfer_head = run("snapshot", "paged release qualification", "--root", object_id, "--root", retired)
+    cut = run("snapshot", "selective release", "--root", object_id, "--root", retired)
     invoke("withdraw", retired, check=True)
-    checkpoint = transfer_paged(run, transfer_head, "transfer", "continued receiver.sqlite", limit=1)
-    if checkpoint["omitted"] != 1 or checkpoint["staged_bytes"] != 0:
-        raise ValueError("completed transfer did not account for the withdrawn object")
-    invoke("--db", "continued receiver.sqlite", "resolve", transfer_head, object_id,
-           "continued-reading.txt", check=True)
-    if (directory / "continued-reading.txt").read_bytes() != reading:
-        raise ValueError("continued transfer changed the available payload")
-    unavailable = invoke("--db", "continued receiver.sqlite", "resolve", transfer_head,
-                         retired, "withdrawn.txt", capture_output=True)
-    if unavailable.returncode == 0 or b"unavailable" not in unavailable.stderr:
-        raise ValueError("finished inventory incorrectly supplied withdrawn evidence")
+    view = admit_file(run, cut, "partial.nao", "reader.nao")
+    if view["omitted"] != 1 or view["complete"] or retired not in view["gaps"]:
+        raise ValueError("wrong accounting for a withdrawn member")
+    invoke("--db", "reader.nao", "resolve", cut, object_id, "visible.txt", check=True)
+    if (directory / "visible.txt").read_bytes() != reading:
+        raise ValueError("selection changed the available payload")
+    unavailable = invoke("--db", "reader.nao", "resolve", cut, retired, "withdrawn.txt", capture_output=True)
+    if unavailable.returncode == 0 or (directory / "withdrawn.txt").exists():
+        raise ValueError("withdrawn evidence became available")
 
     verify_research_handoff(run, invoke)
 
@@ -232,23 +211,18 @@ def verify(nao, directory, version):
     stream = run("blob", "stream.txt")["id"]
     manifest = [{"id": stream, "access": capabilities["public"], "file": "stream.txt"}]
     (directory / "members.json").write_text(json.dumps(manifest), encoding="utf-8")
-    origin = ["--db", "origin.sqlite", "custody"]
-    receiver = ["--db", "receiver.sqlite", "custody"]
+    origin = ["--db", "origin.nao", "custody"]
+    receiver = ["--db", "receiver.nao", "custody"]
     first = run(*origin, "append", "lab", "members.json")["head"]
     captured = run(*origin, "capture", "lab", stream, "Messung µ.txt", "--parent", first)
     tip = captured["head"]
-    invoke(*origin, "share", tip, check=True)
-    run(*origin, "export-step", tip, "first.frame")
-    imported = run(*receiver, "import-step", tip, "first.frame")
-    if imported["head"] != first:
-        raise ValueError("custody import admitted a different first head")
-    transfer = run(*receiver, "pull", "origin.sqlite", tip)
-    if not transfer["complete"] or transfer["batches"] != 1:
-        raise ValueError("custody pull did not finish in one remaining batch")
+    merged = admit_file(run, tip, "measurement.nao", "receiver.nao", sender="origin.nao")
+    if not merged["complete"] or run(*receiver, "head", tip)["parent"] != first:
+        raise ValueError("failed to reconstruct the laboratory history")
     invoke(*receiver, "range", tip, stream, "0", str(len(reading)), "range.bin", check=True)
     if (directory / "range.bin").read_bytes() != reading:
         raise ValueError("custody transfer changed the captured bytes")
-    (directory / "sources.json").write_text(json.dumps([{"head": tip, "db": "receiver.sqlite"}]))
+    (directory / "sources.json").write_text(json.dumps([{"head": tip, "db": "receiver.nao"}]))
     result = run(*receiver, "review", "sources.json", object_id, "--corrections", "--receipt")
     if result["report"]["standing"] != "outside":
         raise ValueError("custody review reported the wrong standing")
@@ -277,7 +251,7 @@ def verify(nao, directory, version):
         raise ValueError("group or other permissions on signing seed")
     if seed.stat().st_size != 32:
         raise ValueError("key generation did not write a 32-byte seed")
-    print(f"Verified {nao.name}: published profiles, archive exchange, custody transfer and review, and key generation")
+    print(f"Verified {nao.name}: published profiles, pinned archives, measurement history and review, and key generation")
 
 
 def cargo_target_directory():

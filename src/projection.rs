@@ -4,17 +4,16 @@ use crate::{
         Document, Kind, PROFILE, PUBLIC, PublicKey, READ_ONLY, RESEARCH_POLICY, attest, link,
     },
     science::Comparison,
-    store::{Archive, ArchiveError, Bundle, InventoryReader, ObjectAvailability, Snapshot},
+    store::{Archive, ArchiveError, InventoryReader, ObjectAvailability, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
-use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeSet;
 
-#[derive(Serialize)]
 pub struct Projection {
-    pub packet: Bundle,
+    pub archive: Archive,
+    pub head: Id,
     pub queries: Vec<Query>,
     pub private_mapping: Id,
 }
@@ -228,9 +227,9 @@ impl Archive {
             )?,
             private.id,
         )?;
-        let packet = archive.export(&projected, "read")?;
         Ok(Projection {
-            packet,
+            archive,
+            head: target_head,
             queries,
             private_mapping: mapping,
         })

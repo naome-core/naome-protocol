@@ -146,17 +146,9 @@ fn receiver_admits_verified_batches_preserves_forks_and_rechecks_grants() -> Res
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([left, right])
     );
-    assert!(b.custody_pull(&a, left, 1).is_err());
-    a.custody_share(left, true)?;
-    a.custody_share(right, true)?;
-    assert_eq!(b.custody_pull(&a, left, 1)?.cursor, first);
-    assert!(b.custody_head(left).is_err());
-    a.custody_share(left, false)?;
-    assert!(b.custody_pull(&a, left, 1).is_err());
-    a.custody_share(left, true)?;
-    assert!(b.custody_pull(&a, left, 1)?.complete);
-    assert_eq!(b.custody_pull(&a, left, 1)?.payload_bytes, 0);
-    assert!(b.custody_pull(&a, right, 1)?.complete);
+    b.merge(&[(&a, left), (&a, right)], Default::default())?;
+    b.merge_head(&a, left)?;
+    assert!(b.custody_tips(lab, None, 10)?.is_empty());
     assert_eq!(
         view(&[left, right])
             .review(&[(&b, left), (&b, right)], raw, 100)?
@@ -165,8 +157,8 @@ fn receiver_admits_verified_batches_preserves_forks_and_rechecks_grants() -> Res
         2
     );
     a.withdraw(raw)?;
-    assert!(b.custody_pull(&a, right, 1).is_err());
-    // The independent replica retains its own custody state.
+    assert!(!b.merge(&[(&a, right)], Default::default())?[0].complete);
+    // The independent archive retains its own custody state.
     assert_eq!(b.custody_resolve(right, raw, "read")?.len(), BLOCK);
     Ok(())
 }
@@ -207,7 +199,7 @@ fn raw_ranges_restrictions_and_failed_admissions() -> Result<()> {
     let hidden = Item::blob(br#"{"purposes":[],"version":1}"#.to_vec(), public());
     let denied = Item::blob(b"private".to_vec(), hidden.member.id);
     let restricted = a.custody_append("a", Some(head), &[hidden, denied])?.head;
-    assert!(a.custody_share(restricted, true).is_err());
+    assert!(!store()?.merge(&[(&a, restricted)], Default::default())?[0].complete);
     assert_eq!(
         view(&[restricted])
             .review(&[(&a, restricted)], id, 50)?
@@ -305,7 +297,7 @@ fn qualification_sample() -> Result<()> {
     let directory = PathBuf::from(env::var("NAOME_SAMPLE_DIR")?);
     let n: usize = env::var("NAOME_SAMPLE_SIZE")?.parse()?;
     let phase = env::var("NAOME_SAMPLE_PHASE")?;
-    let path = directory.join("lab.sqlite");
+    let path = directory.join("lab.nao");
     let a = Archive::open(&path)?;
     let started = Instant::now();
     let before = fs::metadata(&path)?.len();
@@ -356,60 +348,40 @@ fn qualification_sample() -> Result<()> {
                 parent = Some(receipt.head);
             }
             let head = parent.unwrap();
-            a.custody_share(head, true)?;
             fs::write(tip_file, head.to_string())?;
             json!({"head":head,"payload_bytes":payload,"io":io})
         }
         "point" => {
             let head: Id = fs::read_to_string(&tip_file)?.parse()?;
-            let id: Id =
-                a.db.query_row("SELECT min(id) FROM custody_records", [], |r| {
-                    r.get::<_, String>(0)
-                })?
-                .parse()?;
-            let full = a.export_page(&a.head(head)?, "read", None, 1)?;
-            assert_eq!(full.packets[0].id, id);
-            let full_bytes = serde_json::to_vec(&full)?.len();
-            let member = a.export_member(head, id)?;
-            let bytes = serde_json::to_vec(&member)?;
-            let proof = crate::store::MemberProof::read(bytes.as_slice())?;
-            let b = Archive::open(directory.join("point.sqlite"))?;
-            assert_eq!(b.import_member(head, &proof)?, id);
+            let id: Id = scalar(
+                &a.db,
+                "SELECT min(id) FROM objects WHERE id LIKE '1:0:%'",
+                [],
+            )?;
+            let cut = directory.join("point.nao");
+            a.extract(
+                head,
+                &cut,
+                &crate::store::Selection::Points([id].into()),
+                Default::default(),
+            )?;
+            let b = Archive::open_for_read(&cut)?;
             assert_eq!(
                 b.read_head(head, id, "read")?,
                 a.read_head(head, id, "read")?
             );
             assert!(b.head(head).is_err());
-            json!({"head":head,"member":id,"payload_bytes":full.packets[0].hex.len()/2,
-                "full_json_bytes":full_bytes,"point_json_bytes":bytes.len()})
+            json!({"head":head,"member":id,"payload_bytes":a.size(id)?,
+                "archive_bytes":fs::metadata(&path)?.len(),"point_bytes":fs::metadata(&cut)?.len()})
         }
-        "pull-first" | "pull-delta" => {
+        "merge" => {
             let head: Id = fs::read_to_string(tip_file)?.parse()?;
-            let dest = directory.join("receiver.sqlite");
-            let b = Archive::open(&dest)?;
-            let start_size = fs::metadata(&dest)?.len();
-            let mut send = PageIo::default();
-            let mut receive = PageIo::default();
-            let mut bytes = 0;
-            let mut desc = 0;
-            let mut batches = 0;
-            loop {
-                let next = b.custody_pull(&a, head, 16)?;
-                send += next.sender_io;
-                receive += next.receiver_io;
-                bytes += next.payload_bytes;
-                desc += next.descriptor_bytes;
-                batches += next.batches;
-                if next.complete {
-                    break;
-                }
-            }
-            let duplicate = b.custody_pull(&a, head, 1)?;
-            assert_eq!(duplicate.payload_bytes + duplicate.batches, 0);
-            json!({"batches":batches,"sender_io":send,"receiver_io":receive,"payload_bytes":bytes,
-                   "descriptor_bytes":desc,"receiver_growth":fs::metadata(dest)?.len()-start_size})
+            let b = Archive::open(directory.join("receiver.nao"))?;
+            b.merge_head(&a, head)?;
+            assert_eq!(b.head(head)?, a.head(head)?);
+            json!({"members":b.head(head)?.objects.len(),"head":head})
         }
-        "delta" => {
+        "append" => {
             let base: Id = fs::read_to_string(&tip_file)?.parse()?;
             let first = specimen(0, Kind::Occurrence, None);
             let next = specimen(u64::MAX, Kind::Claim, Some((first.member.id, "evidence")));
@@ -422,7 +394,6 @@ fn qualification_sample() -> Result<()> {
             let report =
                 view(&[receipt.head]).review(&[(&a, receipt.head)], first.member.id, 100)?;
             assert_eq!(report.dependents, BTreeSet::from([target]));
-            a.custody_share(receipt.head, true)?;
             fs::write(tip_file, receipt.head.to_string())?;
             json!({"payload_bytes":bytes.len(),"admit":receipt,"member_io":read_io,"reverse_io":report.io,
                    "receipt_bytes":report.receipt()?.len()})
@@ -523,7 +494,7 @@ fn mixed_bursts(directory: &std::path::Path) -> Result<serde_json::Value> {
         let dir = directory.to_owned();
         let ready = barrier.clone();
         writers.push(thread::spawn(move || -> Result<(u64, usize)> {
-            let a = Archive::open(dir.join(format!("lab-{lab}.sqlite")))?;
+            let a = Archive::open(dir.join(format!("lab-{lab}.nao")))?;
             let source = format!("lab-{lab}");
             let mut tip = None;
             let mut stalled = 0;
@@ -542,7 +513,6 @@ fn mixed_bursts(directory: &std::path::Path) -> Result<serde_json::Value> {
                 let head = a.custody_append(&source, tip, &members)?.head;
                 tip = Some(head);
                 if seq % 3 == 2 {
-                    a.custody_share(head, true)?;
                     match signal.try_send((lab, head)) {
                         Ok(()) => {}
                         Err(TrySendError::Full(msg)) => {
@@ -560,31 +530,30 @@ fn mixed_bursts(directory: &std::path::Path) -> Result<serde_json::Value> {
     let mut received = 0;
     let mut queue_full = 0;
     let mut writer_us = Vec::new();
-    let mut payload = 0;
-    let mut desc = 0;
+    let mut payload = 0_i64;
     let mut duplicates = 0;
     let mut largest = 0;
     let mut tips = BTreeMap::new();
     for (lab, head) in receive {
-        let origin = Archive::open(directory.join(format!("lab-{lab}.sqlite")))?;
-        let path = directory.join(format!("replica-{lab}.sqlite"));
-        loop {
-            let db = Archive::open(&path)?;
-            let next = db.custody_pull(&origin, head, 1)?;
-            received += next.batches;
-            payload += next.payload_bytes;
-            desc += next.descriptor_bytes;
-            largest = largest.max(next.payload_bytes);
-            // Close the receiver at each service boundary, including incomplete transfers.
-            drop(db);
-            thread::sleep(Duration::from_millis(3));
-            if next.complete {
-                break;
-            }
-        }
+        let origin = Archive::open(directory.join(format!("lab-{lab}.nao")))?;
+        let path = directory.join(format!("recipient-{lab}.nao"));
         let db = Archive::open(&path)?;
-        let duplicate = db.custody_pull(&origin, head, 1)?;
-        assert_eq!(duplicate.payload_bytes + duplicate.batches, 0);
+        let prior = db.archive_revision()?.0;
+        db.merge_head(&origin, head)?;
+        let bytes: i64 = scalar(
+            &db.db,
+            "SELECT coalesce(sum(length(data)),0) FROM objects WHERE NOT point_only AND serial>?",
+            [prior],
+        )?;
+        payload += bytes;
+        largest = largest.max(bytes);
+        received += 1;
+        drop(db);
+        thread::sleep(Duration::from_millis(3));
+        let db = Archive::open(&path)?;
+        let before = db.archive_revision()?;
+        db.merge_head(&origin, head)?;
+        assert_eq!(db.archive_revision()?, before);
         duplicates += 1;
         tips.insert(lab, head);
     }
@@ -593,9 +562,9 @@ fn mixed_bursts(directory: &std::path::Path) -> Result<serde_json::Value> {
         writer_us.push(time);
         queue_full += stalled;
     }
-    assert_eq!((received, duplicates, tips.len()), (24, 8, 2));
-    let a = Archive::open(directory.join("replica-0.sqlite"))?;
-    let b = Archive::open(directory.join("replica-1.sqlite"))?;
+    assert_eq!((received, duplicates, tips.len()), (8, 8, 2));
+    let a = Archive::open(directory.join("recipient-0.nao"))?;
+    let b = Archive::open(directory.join("recipient-1.nao"))?;
     let heads = [tips[&0], tips[&1]];
     let merged = view(&heads);
     let raw = a.custody_head(heads[0])?.delta[0].id;
@@ -604,53 +573,11 @@ fn mixed_bursts(directory: &std::path::Path) -> Result<serde_json::Value> {
     assert_eq!(report.dependents.len(), 2);
     let last = a.custody_range(heads[0], Id::blob(b"lab-0"), 11 * BLOCK as u64, 8)?;
     assert_eq!(last, 11_u64.to_be_bytes());
-    Ok(
-        json!({"writers":2,"batches":received,"announcements":8,"queue_capacity":2,
+    Ok(json!({"writers":2,"merges":received,"queue_capacity":2,
         "queue_full_events":queue_full,"writer_finish_us":writer_us,"service_pause_ms":3,
-        "receiver_reopens":received,"duplicate_deliveries":duplicates,"max_batch_payload":largest,
-        "payload_bytes":payload,"descriptor_bytes":desc,"elapsed_ms":start.elapsed().as_secs_f64()*1000.0,
-        "federated_tips":heads,"review_standing":serde_json::to_value(report.outcome)?["standing"]}),
-    )
-}
-
-#[test]
-fn portable_frames_verify_pinned_ancestry_and_rollback_partial_input() -> Result<()> {
-    let a = store()?;
-    let b = store()?;
-    let mut tips = Vec::new();
-    let mut parent = None;
-    for n in 0..9 {
-        let h = a
-            .custody_append(
-                "instrument-A",
-                parent,
-                &[specimen(n, Kind::Occurrence, None)],
-            )?
-            .head;
-        parent = Some(h);
-        tips.push(h);
-    }
-    let tip = tips[8];
-    a.custody_share(tip, true)?;
-    let mut after = None;
-    for next in tips {
-        let mut frame = Vec::new();
-        a.custody_export_step(tip, after, &mut frame)?;
-        assert!(
-            b.custody_import_step(tip, &frame[..frame.len() - 1])
-                .is_err()
-        );
-        assert!(b.custody_head(next).is_err());
-        assert!(
-            b.custody_import_step(Id::blob(b"a different pin"), frame.as_slice())
-                .is_err()
-        );
-        let result = b.custody_import_step(tip, frame.as_slice())?;
-        assert_eq!(next, result.head);
-        assert_eq!(b.custody_import_step(tip, frame.as_slice())?.head, next);
-        after = Some(next);
-    }
-    Ok(())
+        "receiver_reopens":received,"duplicate_deliveries":duplicates,"max_added_bytes":largest,
+        "payload_bytes":payload,"elapsed_ms":start.elapsed().as_secs_f64()*1000.0,
+        "federated_tips":heads,"review_standing":serde_json::to_value(report.outcome)?["standing"]}))
 }
 
 #[test]
@@ -660,31 +587,24 @@ fn a_pinned_but_incomplete_index_cannot_exclude_a_notice() -> Result<()> {
     let original = Item::blob(b"source version".to_vec(), public());
     let target = original.member.id;
     let base = a.custody_append("lab", None, &[original])?.head;
-    a.custody_share(base, true)?;
-    b.custody_pull(&a, base, 1)?;
+    b.merge_head(&a, base)?;
     let notice = specimen(7, Kind::Notice, Some((target, "source-version")));
-    let bytes = notice.bytes.clone();
     let notice_id = notice.member.id;
     let tip = a.custody_append("lab", Some(base), &[notice])?.head;
     let mut claimed = a.custody_head(tip)?;
     claimed.tree = a.custody_head(base)?.tree;
     let metadata = serde_json::to_vec(&claimed)?;
     let pin = claimed.manifest()?.id()?;
-    let mut frame = super::frame::MAGIC.to_vec();
-    for field in [&metadata, &bytes] {
-        frame.extend_from_slice(&(field.len() as u32).to_be_bytes());
-        frame.extend_from_slice(field);
-    }
-    assert_eq!(
-        b.custody_import_step(pin, frame.as_slice())
-            .err()
-            .unwrap()
-            .to_string(),
-        "derived inventory or coverage differs"
-    );
+    a.db.execute(
+        "INSERT INTO custody_heads VALUES(?,?,1)",
+        params![pin, metadata],
+    )?;
+    a.register_snapshot(&claimed.manifest()?, false)?;
+    assert!(b.merge_head(&a, pin).is_err());
     assert!(b.custody_head(pin).is_err());
     assert!(b.custody_raw(notice_id).is_err());
-    assert_eq!(b.custody_tips("lab", None, 10)?, vec![base]);
+    assert!(b.custody_tips("lab", None, 10)?.is_empty());
+    assert!(b.custody_head(base).is_ok());
     let unscoped = a
         .custody_append("lab", Some(base), &[specimen(8, Kind::Notice, None)])?
         .head;
@@ -765,151 +685,59 @@ fn independent_pages_preserve_roots_and_need_one_backing_read() -> Result<()> {
 }
 
 #[test]
-fn partial_point_disclosure_preserves_scope_and_live_withdrawal() -> Result<()> {
-    use crate::store::MemberProof;
-    let a = store()?;
-    let b = store()?;
-    let sample = specimen(7, Kind::Occurrence, None);
-    let id = sample.member.id;
-    let raw = Item::blob(vec![23; 512], Id::blob(READ_ONLY));
-    let raw_id = raw.member.id;
-    let head = a.custody_append("point", None, &[sample, raw])?.head;
-    let proof = a.export_member(head, id)?;
-    assert!(b.import_member(Id::blob(b"fork"), &proof).is_err());
-    let wire = serde_json::to_value(&proof)?;
-    for field in ["pages", "packets", "descriptor"] {
-        let mut corrupt = wire.clone();
-        match field {
-            "pages" => {
-                let pages = corrupt["pages"].as_object_mut().unwrap();
-                let key = pages.keys().next().unwrap().clone();
-                pages.remove(&key);
-            }
-            "packets" => {
-                corrupt["packets"][0]["hex"] = json!("00");
-            }
-            _ => {
-                corrupt["descriptor"]["source"] = json!("different lab");
-            }
-        }
-        let object: MemberProof = serde_json::from_value(corrupt)?;
-        assert!(b.import_member(head, &object).is_err());
-        assert!(b.raw(id)?.is_none());
-    }
-    assert_eq!(b.import_member(head, &proof)?, id);
-    assert_eq!(
-        a.read_head(head, id, "read")?,
-        b.read_head(head, id, "read")?
-    );
-    assert!(b.head(head).is_err());
-    assert!(b.resolve_head(head, id, "train").is_err());
-    assert!(b.resolve_head(head, raw_id, "read").is_err());
-    let raw_proof = a.export_member(head, raw_id)?;
-    b.import_member(head, &raw_proof)?;
-    b.withdraw(raw_id)?;
-    assert!(b.import_member(head, &raw_proof).is_err());
-    assert!(b.resolve_head(head, raw_id, "read").is_err());
-    a.withdraw(raw_id)?;
-    assert!(a.export_member(head, raw_id).is_err());
-    Ok(())
-}
-
-#[test]
-fn confirmed_grant_checks_only_later_withdrawals_and_competing_cursors_recover() -> Result<()> {
-    let a = store()?;
-    let b = store()?;
-    let root = Item::blob(b"shared payload".to_vec(), public());
-    let member = root.member.id;
-    let first = a.custody_append("origin", None, &[root])?.head;
-    let tx = a.db.unchecked_transaction()?;
-    for n in 0u32..1030 {
-        let id = a.blob(&n.to_le_bytes(), public())?.id;
-        tx.execute("UPDATE objects SET data=NULL WHERE id=?", [id.to_string()])?;
-    }
-    tx.commit()?;
-    let second = a
-        .custody_append("origin", Some(first), &[specimen(1, Kind::Claim, None)])?
-        .head;
-    let fork = a
-        .custody_append("origin", Some(first), &[specimen(2, Kind::Claim, None)])?
-        .head;
-    a.custody_share(second, true)?;
-    a.custody_share(fork, true)?;
-    assert_eq!(b.custody_pull(&a, second, 1)?.cursor, first);
-    assert!(b.custody_pull(&a, fork, 1)?.complete);
-    b.db.execute(
-        "UPDATE custody_pull_cursors SET cursor=? WHERE target=?",
-        params![fork.to_string(), second.to_string()],
-    )?;
-    assert!(b.custody_pull(&a, second, 1)?.complete);
-    a.withdraw(member)?;
-    assert!(b.custody_pull(&a, second, 1).is_err());
-    assert!(a.custody_share(second, true).is_err());
-    Ok(())
-}
-
-#[test]
-fn grouped_member_proof_commits_only_the_verified_union() -> Result<()> {
+fn private_mapping_links_do_not_enter_published_proofs() -> Result<()> {
+    use crate::{profile::link, store::Selection};
+    let dir = tempfile::tempdir()?;
     let origin = store()?;
-    let receiver = store()?;
-    let raw = Item::blob(b"group raw".to_vec(), public());
-    let raw_id = raw.member.id;
-    let records: Vec<_> = (0..16).map(|i| specimen(i, Kind::Claim, None)).collect();
-    let mut keys: Vec<_> = records.iter().map(|r| r.member.id).collect();
-    let head = origin.custody_append("group proof", None, &records)?.head;
-    let head = origin
-        .custody_append("group proof", Some(head), &[raw])?
-        .head;
-    let excluded = keys.pop().unwrap();
-    keys.push(raw_id);
-    let proof = origin.export_members(head, &keys)?;
-    keys.sort();
-    assert_eq!(proof.requested()?, keys);
-    assert!(origin.export_members(head, &[raw_id, raw_id]).is_err());
-    assert!(receiver.import_member(head, &proof).is_err());
-    let wire = serde_json::to_value(&proof)?;
-    for field in ["members", "pages", "packets"] {
-        let mut changed = wire.clone();
-        match field {
-            "members" => {
-                changed["members"].as_array_mut().unwrap().pop();
-            }
-            "pages" => {
-                let pages = changed["pages"].as_object_mut().unwrap();
-                let missing = pages.keys().next().unwrap().clone();
-                pages.remove(&missing);
-            }
-            _ => {
-                changed["packets"].as_array_mut().unwrap().pop();
-            }
-        }
-        assert!(
-            receiver
-                .import_members(head, &serde_json::from_value(changed)?)
-                .is_err()
-        );
-    }
-    let proof = crate::store::MemberProof::read(serde_json::to_vec(&proof)?.as_slice())?;
-    assert_eq!(receiver.import_members(head, &proof)?, keys);
-    assert!(receiver.head(head).is_err());
-    assert!(receiver.resolve_head(head, excluded, "read").is_err());
-    for id in &keys {
-        assert_eq!(
-            receiver.resolve_head(head, *id, "read")?,
-            origin.resolve_head(head, *id, "read")?
-        );
-    }
-    let other = store()?;
-    other.blob(b"group raw", public())?;
-    other.withdraw(raw_id)?;
-    assert!(other.import_members(head, &proof).is_err());
-    assert!(other.raw(keys[0])?.is_none());
+    let private = origin
+        .blob(br#"{"purposes":["custody"],"version":1}"#, public())?
+        .id;
+    let visible = origin.blob(b"approved summary", public())?.id;
+    let internal = Id::blob(b"identifier known only through the private mapping");
+    let mapping = origin.document(
+        &Document::new(
+            Kind::Mapping,
+            "custodian",
+            "local",
+            json!({}),
+            vec![link("source", internal), link("target", visible)],
+        )?,
+        private,
+    )?;
+    let head = origin.snapshot_id("working", Default::default())?;
     assert_eq!(
-        other
-            .db
-            .query_row("SELECT count(*) FROM archive_point_access", [], |r| r
-                .get::<_, i64>(0))?,
-        0
+        origin.read_head(head, mapping, "custody")?.one("source")?,
+        internal
     );
+    for (n, selection) in [
+        Selection::All,
+        Selection::Roots([visible].into()),
+        Selection::Points([visible].into()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("{n}.nao"));
+        origin.extract(head, &path, selection, Default::default())?;
+        let copy = Archive::open_for_read(&path)?;
+        assert!(copy.raw(mapping)?.is_none());
+        let descriptor = copy.descriptor(head, false)?.unwrap();
+        assert!(
+            !descriptor.unresolved.contains(&internal),
+            "disclosed a private endpoint"
+        );
+        let mut tree = Tree::new(&copy.db);
+        for id in copy
+            .db
+            .prepare("SELECT id FROM custody_pages")?
+            .query_map([], |row| row.get::<_, Id>(0))?
+        {
+            let page = tree.read(id?)?;
+            let proof = serde_json::to_string(&page)?;
+            assert!(!proof.contains(&internal.to_string()));
+            assert!(!proof.contains(&format!("f/{mapping}/{visible}")));
+            assert!(!proof.contains(&format!("r/{visible}/{mapping}")));
+        }
+    }
     Ok(())
 }

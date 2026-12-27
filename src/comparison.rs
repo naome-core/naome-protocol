@@ -220,7 +220,8 @@ impl Archive {
         policy: Id,
     ) -> Result<Id> {
         use TrialRejection::*;
-        let mut sealed = self.head(request.sealed_head)?;
+        let inventory = InventoryReader::materialized(self, view);
+        let sealed = inventory.study_cut(request.sealed_head)?;
         ensure!(
             sealed.objects.contains(&request.plan)
                 && sealed.objects.is_subset(&view.objects)
@@ -228,8 +229,6 @@ impl Archive {
                 && !sealed.objects.contains(&request.signature),
             InvalidPrecommitment
         );
-        let inventory = InventoryReader::materialized(self, view);
-        inventory.inherit_access_into(&mut sealed)?;
         let plan = self.read(&sealed, request.plan, "read")?;
         let report = self.read(view, request.observation, "read")?;
         ensure!(
@@ -416,10 +415,11 @@ impl Archive {
         held: &BTreeSet<Id>,
     ) -> Result<BTreeSet<String>> {
         use TrialRejection::*;
+        let reader = InventoryReader::materialized(self, sealed);
         let mut pending = Vec::new();
         let mut training = BTreeSet::new();
         for &id in arms.values() {
-            let item = self.read(sealed, id, "read")?;
+            let item = reader.read(id)?;
             let owner = match item.kind {
                 Kind::Model => {
                     pending.push(id);
@@ -431,7 +431,7 @@ impl Archive {
                     let responsible = item
                         .one("responsible")
                         .context(TrialControlNotIndependent)?;
-                    let key = self.resolve(sealed, responsible, "read")?;
+                    let key = reader.resolve(responsible)?.0;
                     std::str::from_utf8(&key)
                         .ok()
                         .and_then(|s| s.parse::<PublicKey>().ok())
@@ -450,7 +450,7 @@ impl Archive {
         let mut models = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if models.insert(id) {
-                let model = self.read(sealed, id, "read")?;
+                let model = reader.read(id)?;
                 ensure!(
                     model.kind == Kind::Model,
                     "invalid model ancestry at precommitment"
@@ -462,7 +462,7 @@ impl Archive {
                 );
                 for manifest in manifests {
                     ensure!(
-                        self.read(sealed, manifest, "read")?.kind == Kind::Manifest,
+                        reader.read(manifest)?.kind == Kind::Manifest,
                         "invalid training manifest in model ancestry"
                     );
                     training.insert(manifest);
@@ -471,7 +471,7 @@ impl Archive {
             }
         }
         let roots: Vec<_> = training.into_iter().collect();
-        let train = self.explain(sealed, &roots, "read", sealed.objects.len(), 48);
+        let train = reader.explain(&roots, "read", sealed.objects.len(), 48);
         ensure!(
             train.frontier.is_empty(),
             "unknown training lineage at precommitment"
@@ -481,14 +481,14 @@ impl Archive {
                 !train.visited.contains(&task),
                 "protected task in training lineage"
             );
-            let evidence = self.explain(sealed, &[task], "read", sealed.objects.len(), 48);
+            let evidence = reader.explain(&[task], "read", sealed.objects.len(), 48);
             ensure!(
                 evidence.frontier.is_empty(),
                 "unknown protected task lineage"
             );
             let mut found = BTreeSet::new();
             for id in evidence.visited.iter().filter(|id| id.is_record()) {
-                for edge in self.read(sealed, *id, "read")?.inputs {
+                for edge in reader.read(*id)?.inputs {
                     if roles.contains(&edge.role) {
                         ensure!(
                             !train.visited.contains(&edge.target),

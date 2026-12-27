@@ -57,7 +57,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(!root.join("evidence.sqlite").exists(), "{args:?}");
+        assert!(!root.join("evidence.nao").exists(), "{args:?}");
         Ok(output.stdout)
     };
     run(&["capabilities"])?;
@@ -73,7 +73,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
         .arg("init")
         .output()?;
     assert!(output.status.success());
-    assert!(root.join("evidence.sqlite").is_file());
+    assert!(root.join("evidence.nao").is_file());
     Ok(())
 }
 
@@ -131,7 +131,7 @@ fn projection_output_conflicts_leave_the_archive_and_destination_intact() -> Res
     let before = std::fs::read(&path)?;
     let key = dir.path().join("seed");
     std::fs::write(&key, fixture::fixture_key(3).to_bytes())?;
-    let target = dir.path().join("packet");
+    let target = dir.path().join("projection.nao");
     let project = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
             .arg("--db")
@@ -151,11 +151,15 @@ fn projection_output_conflicts_leave_the_archive_and_destination_intact() -> Res
     let output = project()?;
     assert_success(&output);
     let report: Value = serde_json::from_slice(&output.stdout)?;
-    let packet = serde_json::from_slice(&std::fs::read(target)?)?;
-    let mut recipient = Archive::memory()?;
-    assert_eq!(
-        json!(recipient.import_trusted_bundle(&packet)?),
-        report["head"]
+    let head = serde_json::from_value(report["head"].clone())?;
+    let (recipient, checked) = Archive::open_verified(&target, head, Default::default())?;
+    assert!(checked.complete);
+    assert_eq!(recipient.head(head)?.id()?, head);
+    let mapping = report["private_mapping"].as_str().unwrap();
+    assert!(
+        !std::fs::read(target)?
+            .windows(mapping.len())
+            .any(|w| w == mapping.as_bytes())
     );
     Ok(())
 }
@@ -205,8 +209,8 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
     let evidence = sender.snapshot_id("read-only argument", [trial.s0].into())?;
     let restricted_receipt = sender.assess_and_deposit(evidence, &restricted_query)?.0;
     let source = sender.snapshot("projection source", [trial.published].into())?;
-    let mut receiver = Archive::memory()?;
-    receiver.import_trusted_bundle(&sender.export(&source, "read")?)?;
+    let receiver = Archive::memory()?;
+    receiver.merge_head(&sender, source.id()?)?;
     for peer in [&sender, &receiver] {
         let view = peer.head(source.id()?)?;
         peer.project_hull(&view, restricted_receipt, &key)?;
@@ -229,8 +233,8 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
             } else {
                 peer.project_hull_with_access(&source, trial.receipts[0], &key, grant)?
             };
-            let mut isolated = Archive::memory()?;
-            let head = isolated.import_trusted_bundle(&disclosure.packet)?;
+            let isolated = Archive::memory()?;
+            let head = isolated.merge_head(&disclosure.archive, disclosure.head)?;
             let view = isolated.head(head)?;
             let q = &disclosure.queries[0];
             let argument = isolated.read(&view, q.arguments[0], "read")?;
@@ -384,8 +388,8 @@ fn wide_measurement_intervals_round_trip_through_exchange_and_replay() -> Result
         json!([260 - radius, 250 + radius])
     );
     let issued = db.snapshot("wide interval receipt", [evidence].into())?;
-    let mut receiver = Archive::memory()?;
-    let head = receiver.import_trusted_bundle(&db.export(&issued, "read")?)?;
+    let receiver = Archive::memory()?;
+    let head = receiver.merge_head(&db, issued.id()?)?;
     assert!(
         receiver
             .replay_assessment(&receiver.head(head)?, id)?
@@ -508,8 +512,8 @@ fn stability_and_error_guarantees_match_the_measured_event_and_mode() -> Result<
         let head = db.snapshot("scoped measurement premise", [case.s0].into())?;
         let (id, r) = db.assess_and_deposit(head.id()?, &q)?;
         let issued = db.snapshot("assessed observation", [head.id()?].into())?;
-        let mut peer = Archive::memory()?;
-        peer.import_trusted_bundle(&db.export(&issued, "read")?)?;
+        let peer = Archive::memory()?;
+        peer.merge_head(&db, issued.id()?)?;
         assert!(
             peer.replay_assessment(&peer.head(issued.id()?)?, id)?
                 .matches
@@ -536,8 +540,8 @@ fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Resul
     let mut release =
         source.project_hull(&source.head(trial.published)?, trial.receipts[0], &key)?;
     for _ in 0..2 {
-        let mut receiver = Archive::memory()?;
-        let head = receiver.import_trusted_bundle(&release.packet)?;
+        let receiver = Archive::memory()?;
+        let head = receiver.merge_head(&release.archive, release.head)?;
         let view = receiver.head(head)?;
         let q = &release.queries[0];
         let claim = receiver.read(&view, q.target, "read")?;
@@ -676,7 +680,7 @@ fn certified_hulls_require_matching_coordinates_and_disclosed_rules() -> Result<
 fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
     let dir = tempdir()?;
     let results = fixture::trial(dir.path())?;
-    let west = Archive::open(dir.path().join("west.sqlite"))?;
+    let west = Archive::open(dir.path().join("west.nao"))?;
     let s1 = west.head(serde_json::from_value(results["S1"].clone())?)?;
     let qs: Vec<Query> = serde_json::from_value(results["native_queries"].clone())?;
     let r = evaluation::assess(&west, &s1, &qs[2])?;
@@ -835,8 +839,8 @@ fn exclusive_calibrations_keep_conditional_verdicts_scoped_after_exchange() -> R
         let first = fixture::notice(&sender, case.calibration, bias_a, 1)?;
         let second = fixture::notice(&sender, case.calibration, bias_b, 2)?;
         let snapshot = sender.snapshot("rival calibrations", [case.published].into())?;
-        let mut recipient = Archive::memory()?;
-        recipient.import_trusted_bundle(&sender.export(&snapshot, "read")?)?;
+        let recipient = Archive::memory()?;
+        recipient.merge_head(&sender, snapshot.id()?)?;
         let q = &case.queries[2];
         let receipt = evaluation::assess(&recipient, &snapshot, q)?;
         assert_eq!(receipt.result, Some(expected));
@@ -1419,8 +1423,8 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
     let mixed = argument(&[p3, cousin, open_a])?;
     cases.push((mixed, Standing::Refuted));
     let head = author.snapshot("witnesses", Default::default())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&author.export(&head, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&author, head.id()?)?;
     for (arg, expected) in cases {
         let q: Query = fixture::query(claim, policy, &[arg])?;
         let receipt = evaluation::assess(&peer, &head, &q)?;
@@ -1595,7 +1599,7 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
     assert_standing(&a, &s, &q, Standing::Unresolved)?;
     q.arguments.push(complete)?;
     assert_standing(&a, &s, &q, Standing::Supported)?;
-    assert!(a.export(&s, "train")?.omitted.contains(&transcript));
+    assert!(support::training_omits(&a, &s, transcript)?);
     q.byte_limit = 8;
     assert!(!evaluation::assess(&a, &s, &q)?.frontier.is_empty());
     Ok(())
@@ -1656,9 +1660,11 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
         + prior_bytes
         + archive.resolve(&head, other, "read")?.len();
     let steps = query.budget * (1 + query.arguments.len()) + query.previous_receipts.len();
-    naome_protocol::conformance::save_json(
-        &dir.path().join("packet.json"),
-        &archive.export(&head, "read")?,
+    archive.extract(
+        head.id()?,
+        dir.path().join("trial.nao"),
+        &Default::default(),
+        Default::default(),
     )?;
     let run = |query: &Query, steps: usize, bytes| -> Result<_> {
         let query = Query {
@@ -1668,7 +1674,7 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
         std::fs::write(
             dir.path().join("cases.json"),
             serde_json::to_vec(&json!({
-                "sample": {"family":"metrology", "packet":"packet.json", "query":query}
+                "sample": {"family":"metrology", "archive":"trial.nao","head":head.id()?, "query":query}
             }))?,
         )?;
         Ok(Command::new(env!("CARGO_BIN_EXE_nao"))
@@ -1785,20 +1791,23 @@ fn library_grades_current_receipts_with_the_adjudicated_key() -> Result<()> {
 
 #[test]
 fn suite_library_exposes_the_receipt_and_its_query_context() -> Result<()> {
-    use naome_protocol::conformance::{Case, run, save_json};
+    use naome_protocol::conformance::{Case, run};
     let dir = tempdir()?;
     let (archive, seed) = support::seeded()?;
     let head = archive.head(seed.s0)?;
     let query = &seed.queries[2];
-    save_json(
-        &dir.path().join("sample.json"),
-        &archive.export(&head, "read")?,
+    archive.extract(
+        head.id()?,
+        dir.path().join("sample.nao"),
+        &Default::default(),
+        Default::default(),
     )?;
     let cases = [(
         "sample".into(),
         Case {
             family: "metrology".into(),
-            packet: "sample.json".into(),
+            archive: "sample.nao".into(),
+            head: head.id()?,
             query: query.clone(),
         },
     )]
@@ -1916,10 +1925,10 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         std::fs::write(path, bytes)?;
     }
     let suite_id = score["suite_id"].as_str().unwrap();
-    // Independent builds must export the same adjudicated key and packet bytes.
+    // Independent builds must export the same adjudicated key and archive bytes.
     assert_eq!(
         suite_id,
-        "1:1:db34b0f32fc68a7a29529a0e6fd6ae7fbeb208399ff8bd8d727fe33d283516dc"
+        "1:1:ee6821a897090f8b186f205a20e8dd9e50f9b032c41a53822bda382e7f2a4ec9"
     );
     let pinned_grade = || {
         grade_command(&cases, &submission)
@@ -1929,8 +1938,8 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
     assert!(pinned_grade()?.status.success());
     let all_cases: Value = serde_json::from_slice(&std::fs::read(cases.join("cases.json"))?)?;
     let case = &all_cases["source/above"];
-    let packet = case["packet"].as_str().unwrap();
-    for name in ["cases.json", "evidence.json", packet] {
+    let archive = case["archive"].as_str().unwrap();
+    for name in ["cases.json", "evidence.json", archive] {
         let file = cases.join(name);
         let original = std::fs::read(&file)?;
         let mut changed = original.clone();
@@ -1990,15 +1999,15 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         .as_object()
         .unwrap()
         .values()
-        .map(|c| c["packet"].as_str().unwrap())
+        .map(|c| c["archive"].as_str().unwrap())
         .collect();
-    let packet_bytes: u64 = files
+    let archive_bytes: u64 = files
         .iter()
         .map(|name| std::fs::metadata(cases.join(name)).unwrap().len())
         .sum();
-    for (budget, expected) in [(packet_bytes, true), (packet_bytes - 1, false)] {
+    for (budget, expected) in [(archive_bytes, true), (archive_bytes - 1, false)] {
         let output = grade_command(&cases, &submission)
-            .arg("--max-packet-bytes")
+            .arg("--max-archive-bytes")
             .arg(budget.to_string())
             .output()?;
         assert_eq!(output.status.success(), expected);
@@ -2006,7 +2015,7 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
             assert!(output.stdout.is_empty());
         }
     }
-    // Two cases share one packet. Each requests a scan and one argument, ten steps each.
+    // Two cases share one archive. Each requests a scan and one argument, ten steps each.
     let mut sample = case.clone();
     assert_eq!(sample["query"]["arguments"].as_array().unwrap().len(), 1);
     sample["query"]["budget"] = json!(10);
@@ -2164,7 +2173,8 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
         name.into(),
         Case {
             family: "reading".into(),
-            packet: "reading.json".into(),
+            archive: "reading.nao".into(),
+            head: head.id()?,
             query,
         },
     )]
@@ -2844,8 +2854,8 @@ fn signed_native_scientific_receipts_recheck_the_original_inputs() -> Result<()>
                 vec![link("receipt", prior), link("claim", claim)],
             )?;
             let latest = db.snapshot("signed historical assessment", [saved.id()?].into())?;
-            let mut peer = Archive::memory()?;
-            peer.import_trusted_bundle(&db.export(&latest, "read")?)?;
+            let peer = Archive::memory()?;
+            peer.merge_head(&db, latest.id()?)?;
             assert_eq!(
                 peer.replay_assessment(&latest, prior)?.matches,
                 current == historical
@@ -2898,28 +2908,13 @@ fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Res
     let current = a.snapshot("after", [initial.id()?].into())?;
     assert_standing(&a, &initial, &query, Standing::Supported)?;
     assert_standing(&a, &current, &query, Standing::Unresolved)?;
-    // Deliver every page except the signed notice's page, keeping the same head.
-    let mut mirror = Archive::memory()?;
-    let mut after = None;
-    let mut notice_page = None;
-    loop {
-        let page = a.export_page(&current, "read", after, 1)?;
-        after = page.continuation;
-        if page.packets.iter().any(|packet| packet.id == n) {
-            notice_page = Some(page);
-        } else {
-            mirror.import_trusted_bundle(&page)?;
-        }
-        if after.is_none() {
-            break;
-        }
-    }
+    let mirror = support::without(&a, &current, &[n])?;
     let imported = mirror.head(current.id()?)?;
     let partial = evaluation::assess(&mirror, &imported, &query)?;
     assert!(!partial.horizon_complete);
     assert_eq!(partial.frontier, [n].into());
     assert_eq!(partial.result, Some(Standing::Unresolved));
-    mirror.import_trusted_bundle(&notice_page.expect("exported notice"))?;
+    mirror.merge_head(&a, current.id()?)?;
     let complete = evaluation::assess(&mirror, &imported, &query)?;
     assert!(complete.horizon_complete && complete.frontier.is_empty());
     assert_eq!(complete.result, Some(Standing::Unresolved));
@@ -3035,7 +3030,6 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
     );
 
     let head = author.snapshot("classified evidence", [before.id()?].into())?;
-    let full = serde_json::to_value(author.export(&head, "read")?)?;
     let mut formal = fixture::query(formal.target, policy, &[formal.arguments[0]])?;
     let mut documentary = fixture::query(independence, policy, &[textual])?;
     formal.byte_limit = 1_000_000;
@@ -3050,13 +3044,8 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
             Standing::Supported,
         ),
     ] {
-        let mut bundle = full.clone();
-        bundle["packets"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|p| p["id"] != json!(missing));
-        let mut receiver = Archive::memory()?;
-        let received = receiver.import_trusted_bundle(&serde_json::from_value(bundle.clone())?)?;
+        let receiver = support::without(&author, &head, &[missing])?;
+        let received = receiver.head(head.id()?)?.id()?;
         assert_eq!(received, head.id()?);
         let pinned = receiver.head(received)?;
         receiver.verify_notice_search_exclusion(&pinned, missing, sig, &[key.parse()?].into())?;
@@ -3074,12 +3063,7 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
         assert!(dependent.horizon_complete);
         assert_eq!(dependent.frontier, [missing].into());
 
-        bundle["packets"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|p| p["id"] != json!(other_scope_notice));
-        let mut no_notice = Archive::memory()?;
-        no_notice.import_trusted_bundle(&serde_json::from_value(bundle)?)?;
+        let no_notice = support::without(&author, &head, &[missing, other_scope_notice])?;
         let unknown = evaluation::assess(&no_notice, &no_notice.head(received)?, complete)?;
         assert_eq!(unknown.result, Some(Standing::Unresolved));
         assert!(!unknown.horizon_complete);
@@ -3205,8 +3189,8 @@ fn single_rule_hulls_preserve_only_the_registered_score_at_the_recipient() -> Re
             denied.downcast_ref(),
             Some(&naome_protocol::store::ArchiveError::ProjectionMappingAccessWithdrawn)
         );
-        let mut recipient = Archive::memory()?;
-        let received = recipient.import_trusted_bundle(&disclosure.packet)?;
+        let recipient = Archive::memory()?;
+        let received = recipient.merge_head(&disclosure.archive, disclosure.head)?;
         let view = recipient.head(received)?;
         let [scoring, physical] = disclosure.queries.as_slice() else {
             panic!("expected two queries")

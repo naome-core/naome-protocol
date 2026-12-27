@@ -3,7 +3,7 @@
 import re
 from hashlib import sha256
 
-from exchange import complete_transfer
+from custody import Archive, entry, manifest
 from wire import (Limit, cbor, compact, decode, envelope, from_hex, identifier, only, payload, read,
                   recover_payload, require)
 
@@ -73,7 +73,15 @@ def verify(p):
     rejects(recover_payload, descriptor, lambda _: b"wrong bytes", 100)
     descriptor["inputs"][1]["qualifier"] = "01"
     rejects(recover_payload, descriptor, objects.get, 5)
-    complete_transfer(p, p.resources["examples/exchange.json"], trusted=True)
+    vector = p.spec["vectors"]["archive"]
+    archive = Archive(p, vector["source"])
+    reading = entry(vector["text"].encode(), vector["access"])
+    require(reading["id"] == vector["member"], "reading ID")
+    values = [entry(p.grants[p.public], p.public), reading]
+    archive.append(sorted(values, key=lambda it: it["id"]), bootstrap=False)
+    require(archive.head == vector["head"] and archive.tip["tree"] == vector["tree"]
+            and archive.tip["inventory"] == vector["inventory"]
+            and manifest(p, archive.tip)["custody"] == vector["descriptor"], "archive vector")
     for case in p.spec["vectors"]["research"]:
         doc = read(case["input"])
         grant = identifier(case["access"].encode())

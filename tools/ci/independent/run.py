@@ -1,12 +1,14 @@
 """Generate disposable artifacts and self-check the independent reader and writer."""
 
 import argparse
-from copy import deepcopy
+from contextlib import closing
+import shutil
+import sqlite3
 from pathlib import Path
 
 from assessment import Horizon, replay
-from custody import Archive, packet
-from exchange import Receiver, bundle, complete_transfer, proof, ranges, receive_proof, stream
+from custody import Archive, entry
+from archive import inspect, write
 from studies import (budget, calibrated, computed, disclosure, measurements, observations, portable, proof_trees,
                      reviewed, selected_rows, signed, survey)
 from vectors import rejects, verify, verify_modules
@@ -14,81 +16,56 @@ from wire import Protocol, compact, from_hex, identifier, link, require
 
 
 def export(archive, name, members, cases, root, index):
-    p, head = archive.p, archive.cursor
-    study = dict(name=name, source=archive.source, head=head, frames=[], pages=[], cases=cases)
+    p, head = archive.p, archive.head
+    study = dict(name=name, source=archive.source, head=head, members=sorted(members), cases=cases)
     index["studies"].append(study)
-    (root / name).mkdir(exist_ok=True)
-
-    def save(filename, data):
-        path = Path(name) / filename
-        (root / path).write_bytes(data)
-        return path.as_posix()
-
-    def reject(label, kind, data, check):
-        try:
-            check(data)
-        except ValueError:
-            index["invalid"].append(dict(name=f"{name}-{label}", format=kind, head=head,
-                                         path=save(f"invalid-{label}", data)))
-            return
-        raise AssertionError(f"accepted invalid {label}")
-
-    doc = bundle(archive)
-    encoded = compact(doc)
-    rows = stream(p, doc)
-    study["bundle"] = save("bundle.json", encoded)
-    study["stream"] = save("stream.jsonl", rows)
-    require(complete_transfer(p, encoded, trusted=True) == doc, "bundle round trip")
+    directory = root / name
+    directory.mkdir()
+    full = directory / "study.nao"
+    point = directory / "reading.nao"
+    write(full, archive)
+    write(point, archive, members=members)
+    horizon = Horizon.from_file(p, full, head)
+    require(horizon.entries == archive.entries, "reconstructed entries")
+    proved = inspect(p, point, head, members)[1]
+    require(set(members) <= proved.keys() and all(archive.entries[k] == v for k, v in proved.items()),
+            "point membership")
+    rejects(inspect, p, full, identifier(b"other pin"))
+    rejects(inspect, p, point, head)
     if cases:
-        horizon = Horizon.from_bundle(p, encoded, trusted=True)
         for case in cases:
-            original = {key: case[key] for key in ("id", "hex", "access")}
-            require(replay({head: horizon}, p, original), "bundle replay")
-        forged = p.document(from_hex(cases[0]["hex"]))
+            original = entry(from_hex(case["receipt_hex"]), case["access"], 0)
+            require(replay({head: horizon}, p, original), "archive replay")
+        forged = p.document(from_hex(cases[0]["receipt_hex"]))
         receipt = forged["fields"]["original_transcript"]
         receipt["horizon_complete"] = not receipt["horizon_complete"]
         grant = cases[0]["access"]
-        changed = packet(p.write(forged, grant), grant, 0)
+        changed = entry(p.write(forged, grant), grant, 0)
         require(not replay({head: horizon}, p, changed), "accepted altered receipt")
-    require(complete_transfer(p, rows, trusted=True, streaming=True) == doc, "stream round trip")
-    receiver = Receiver(p, head)
-    for i, page in enumerate(ranges(archive, 7)):
-        raw = compact(page)
-        study["pages"].append(save(f"page-{i}.json", raw))
-        require(receiver.accept(raw) == page["last"], "page acknowledgement")
-        require(receiver.accept(raw) == page["last"], "page retry")
-        if i == 0:
-            bad = dict(page, last=identifier(b"wrong cursor"))
-            reject("cursor", "page", compact(bad), Receiver(p, head).accept)
-    require(receiver.done and receiver.packets == archive.entries, "page completion")
-    point = proof(archive, members)
-    raw = compact(point)
-    study["proof"] = save("proof.json", raw)
-    require(set(members) <= receive_proof(p, raw, head).keys(), "point disclosure")
-    replica = Archive(p, archive.source)
-    for i, expected in enumerate(archive.history):
-        cursor = replica.cursor
-        frame = archive.frame(expected)
-        study["frames"].append(dict(cursor=cursor, head=expected, path=save(f"delta-{i}.naof", frame)))
-        if i == 0:
-            def attempt(data):
-                replica.receive(data, head)
-            reject("truncated", "frame", frame[:-1], attempt)
-            reject("trailing", "frame", frame + b"\0", attempt)
-            reject("mutation", "frame", frame[:-1] + bytes([frame[-1] ^ 1]), attempt)
-            require(replica.cursor is None and not replica.entries, "failed frame mutated receiver")
-        elif i == 1:
-            before = replica.entries.copy()
-            rejects(replica.receive, frame[:-1], head)
-            require(replica.cursor == cursor and replica.entries == before, "interrupted continuation")
-        require(replica.receive(frame, head) == expected, "frame head")
-    require(replica.entries == archive.entries and replica.index == archive.index, "replica state")
-    bad = deepcopy(doc)
-    bad["packets"][0]["hex"] += "00"
-    reject("packet", "bundle", compact(bad), lambda b: complete_transfer(p, b, trusted=True))
-    reject("unterminated", "stream", rows[:-5], lambda b: complete_transfer(p, b, trusted=True, streaming=True))
-    reject("missing-proof", "proof", compact(dict(point, packets=point["packets"][:-1])),
-           lambda b: receive_proof(p, b, head))
+
+    def reject(label, sql, *args, selected=()):
+        path = directory / (label + ".nao")
+        shutil.copyfile(point if selected else full, path)
+        with closing(sqlite3.connect(path)) as db, db:
+            require(db.execute(sql, args).rowcount == 1, "mutation did not change one row")
+        rejects(inspect, p, path, head, selected)
+        index["invalid"].append(dict(name=f"{name}-{label}", head=head,
+                                     path=path.relative_to(root).as_posix(), members=selected))
+
+    reject("wrong-bytes", "UPDATE objects SET data=x'00' WHERE id=?", members[0])
+    reject("wrong-grant", "UPDATE objects SET access=? WHERE id=?", identifier(b"other grant"), members[0])
+    reject("missing-proof", "DELETE FROM custody_pages WHERE id=?", archive.tip["tree"], selected=members)
+    reject("missing-inventory", "DELETE FROM custody_pages WHERE id=?", archive.tip["inventory"])
+    reject("missing-payload", "DELETE FROM objects WHERE id=?", members[0])
+    if archive.tip["parent"]:
+        reject("missing-predecessor", "DELETE FROM custody_heads WHERE id=?", archive.tip["parent"])
+    if name == "mixed":
+        parent, = archive.tip["origins"]
+        reject("wrong-group", "INSERT INTO archive_groups VALUES(?, ?)", parent, b"{}")
+        reject("oversized-group", "INSERT INTO archive_groups VALUES(?, zeroblob(?))",
+               parent, p.caps["archive"]["manifest_bytes"] + 1)
+        reject("oversized-header", "UPDATE heads SET manifest=zeroblob(?) WHERE id=?",
+               p.caps["archive"]["manifest_bytes"] + 1, head)
 
 
 def mixed(p, root, index):
@@ -98,12 +75,12 @@ def mixed(p, root, index):
     samples = []
     for i in range(6):
         grant = p.public if i % 2 == 0 else read_only
-        sources = [packet(f"{i},{j},{i * 13 + j}\n".encode(), grant) for j in range(6)]
+        sources = [entry(f"{i},{j},{i * 13 + j}\n".encode(), grant) for j in range(6)]
         links = [link("source-input", s["id"], f"row-{j}") for j, s in enumerate(sources)]
         if previous:
             links.append(link("previous-result", previous))
         doc = dict(kind="occurrence", subject="alpine weather", scope="daily", fields=dict(day=i), inputs=links)
-        record = packet(p.write(doc, grant), grant, 0)
+        record = entry(p.write(doc, grant), grant, 0)
         archive.append([sources[0], record, *sources[1:]])
         previous = record["id"]
         samples.append(previous)

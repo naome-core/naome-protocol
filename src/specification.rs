@@ -18,7 +18,7 @@ macro_rules! modules {
 }
 modules!(
     "encoding",
-    "exchange",
+    "archive",
     "evidence",
     "science",
     "corrections",
@@ -26,12 +26,11 @@ modules!(
     "conformance"
 );
 
-/// Retrieve the exact profile, kit or example via its index-relative path.
+/// Retrieve the exact profile or kit via its index-relative path.
 pub fn resource(path: &str) -> Option<&'static [u8]> {
     match path {
         "kits/A.json" => Some(include_bytes!("../spec/kits/A.json")),
         "kits/research-profile.txt" => Some(include_bytes!("../spec/kits/research-profile.txt")),
-        "examples/exchange.json" => Some(include_bytes!("../spec/examples/exchange.json")),
         _ => None,
     }
 }

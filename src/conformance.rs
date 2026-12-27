@@ -6,7 +6,7 @@ use crate::{
         Check, OpenTaskKey, Query, ReadInventory, Receipt, ReceiptBranch, SourceUse, Standing,
         Status, WarrantBasis, assess_with_inventory, validate_query,
     },
-    store::{Archive, Bundle, Snapshot},
+    store::{Archive, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -22,7 +22,8 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub struct Case {
     pub family: String,
-    pub packet: String,
+    pub archive: String,
+    pub head: Id,
     pub query: Query,
 }
 /// A conformance document keyed by case name. Duplicate names make an input ambiguous.
@@ -138,7 +139,7 @@ impl<'a> AdjudicatedCase<'a> {
     }
 }
 
-pub(crate) fn add_adjudicated_packet<'a>(
+pub(crate) fn add_adjudicated_archive<'a>(
     dir: &Path,
     family: &str,
     name: &str,
@@ -148,8 +149,13 @@ pub(crate) fn add_adjudicated_packet<'a>(
     (cases, key): (&mut Cases, &mut SuiteKey),
 ) -> Result<()> {
     let head = view.id()?;
-    let packet = format!("{name}.json");
-    save_json(&dir.join(&packet), &archive.export(view, "read")?)?;
+    let file = format!("{name}.nao");
+    archive.extract(
+        head,
+        dir.join(&file),
+        &Default::default(),
+        Default::default(),
+    )?;
     let inventory = ReadInventory::load(archive, view, false)?;
     for case in entries {
         let id = format!("{name}/{}", case.name);
@@ -158,7 +164,8 @@ pub(crate) fn add_adjudicated_packet<'a>(
             id.clone(),
             Case {
                 family: family.to_owned(),
-                packet: packet.clone(),
+                archive: file.clone(),
+                head,
                 query: case.query.clone(),
             },
         );
@@ -602,7 +609,7 @@ impl SuiteWork {
     }
 }
 
-pub(crate) const DEFAULT_PACKET_BYTES: u64 = 1 << 30;
+pub(crate) const DEFAULT_ARCHIVE_BYTES: u64 = 1 << 30;
 
 pub(crate) struct SuiteDirectory(cap_std::fs::Dir);
 
@@ -622,7 +629,7 @@ impl SuiteDirectory {
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)),
-            "invalid packet name"
+            "invalid archive name"
         );
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
@@ -646,19 +653,20 @@ impl SuiteDirectory {
     }
 }
 
-fn with_packet<T>(
+fn with_archive<T>(
     dir: &SuiteDirectory,
     name: &str,
     remaining: &mut u64,
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
-    let limit = (*remaining).min(Bundle::MAX_FILE_BYTES);
+    ensure!(name.ends_with(".nao"), "expected a .nao suite archive");
+    let limit = (*remaining).min(256 << 20);
     let mut reader = dir.file(name)?.take(limit + 1);
     let value = read(&mut reader);
     let consumed = limit + 1 - reader.limit();
     ensure!(
         consumed <= limit,
-        "exchange packet or aggregate packet byte limit exceeded"
+        "archive or aggregate archive byte limit exceeded"
     );
     *remaining -= consumed;
     value
@@ -669,21 +677,21 @@ pub(crate) fn suite_id(
     cases: &Cases,
     cases_id: Id,
     evidence_id: Id,
-    mut packet_budget: u64,
+    mut archive_budget: u64,
 ) -> Result<Id> {
-    let names: BTreeSet<_> = cases.values().map(|c| c.packet.as_str()).collect();
-    let mut packets = BTreeMap::new();
+    let names: BTreeSet<_> = cases.values().map(|c| c.archive.as_str()).collect();
+    let mut archives = BTreeMap::new();
     for name in names {
-        let digest = with_packet(dir, name, &mut packet_budget, |reader| {
+        let digest = with_archive(dir, name, &mut archive_budget, |reader| {
             Id::read_blob_id(reader)
         })?;
-        packets.insert(name, digest);
+        archives.insert(name, digest);
     }
     Ok(Id::blob(&serde_json::to_vec(&(
         "REP-conformance-suite",
         cases_id,
         evidence_id,
-        packets,
+        archives,
     ))?))
 }
 
@@ -693,7 +701,7 @@ pub fn run(dir: &Path, cases: &Cases) -> Result<Submissions> {
         &SuiteDirectory::open(dir)?,
         cases,
         &SuiteWork::default(),
-        DEFAULT_PACKET_BYTES,
+        DEFAULT_ARCHIVE_BYTES,
         |key, receipt| {
             results.insert(key.to_owned(), receipt);
             Ok(())
@@ -707,7 +715,7 @@ pub(crate) fn report(
     cases: &Cases,
     limit: usize,
     work: &SuiteWork,
-    packet_budget: u64,
+    archive_budget: u64,
 ) -> Result<Vec<u8>> {
     // Stage the report until the full suite and its size check have succeeded.
     let mut buf = crate::wire::LimitedBuffer {
@@ -717,7 +725,7 @@ pub(crate) fn report(
     };
     let mut serializer = serde_json::Serializer::pretty(&mut buf);
     let mut map = serializer.serialize_map(Some(cases.len()))?;
-    visit_cases(dir, cases, work, packet_budget, |key, receipt| {
+    visit_cases(dir, cases, work, archive_budget, |key, receipt| {
         Ok(map.serialize_entry(key, &receipt)?)
     })?;
     map.end()?;
@@ -729,31 +737,34 @@ fn visit_cases(
     dir: &SuiteDirectory,
     cases: &Cases,
     work: &SuiteWork,
-    mut packet_budget: u64,
+    mut archive_budget: u64,
     mut visit: impl FnMut(&str, CaseReceipt) -> Result<()>,
 ) -> Result<()> {
     let mut remaining = work.admit(cases)?;
-    let mut packets: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    let mut groups = BTreeMap::<&str, (Id, Vec<_>)>::new();
     for (key, case) in cases.iter() {
-        packets
-            .entry(&case.packet)
-            .or_default()
-            .push((key, &case.query));
+        let (head, queries) = groups
+            .entry(&case.archive)
+            .or_insert((case.head, Vec::new()));
+        ensure!(*head == case.head, "inconsistent suite archive pin");
+        queries.push((key, &case.query));
     }
-    for (name, queries) in packets {
-        let bundle = with_packet(dir, name, &mut packet_budget, |reader| Bundle::read(reader))?;
-        let mut archive = Archive::memory()?;
-        archive.import_trusted_bundle(&bundle)?;
-        // All queries for this packet read the same isolated archive and snapshot.
+    for (name, (head, queries)) in groups {
+        // Copy from the already opened non-symlink handle. SQLite must never
+        // reopen the user-supplied path or consume a neighboring journal.
+        let mut file = tempfile::NamedTempFile::new()?;
+        with_archive(dir, name, &mut archive_budget, |reader| {
+            Ok(std::io::copy(reader, &mut file)?)
+        })?;
+        let (archive, _) = Archive::open_verified(file.path(), head, Default::default())?;
+        let view = archive.head(head)?;
         let mut inventory = ReadInventory::default();
-        let head = bundle.snapshot.id()?;
-        // The catalogue names the policy. Only its packet reveals whether a
-        // synthesis is requested. Reserve its budget before evaluating the case.
+        // Reserve any additional synthesis work before evaluating the case.
         let mut policies = BTreeMap::new();
         for (key, query) in queries {
             let synthesis = policies.entry(query.policy).or_insert_with(|| {
                 archive
-                    .read(&bundle.snapshot, query.policy, "read")
+                    .read(&view, query.policy, "read")
                     .is_ok_and(|policy| {
                         policy
                             .roles(crate::science::SYNTHESIS_ROLE)
@@ -767,8 +778,7 @@ fn visit_cases(
                     .checked_sub(query.budget.max(1) as u64)
                     .context("suite exceeds --max-total-steps")?;
             }
-            let receipt =
-                assess_with_inventory(&archive, &bundle.snapshot, query, &mut inventory)?.receipt;
+            let receipt = assess_with_inventory(&archive, &view, query, &mut inventory)?.receipt;
             visit(
                 key,
                 CaseReceipt {

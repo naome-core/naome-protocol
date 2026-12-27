@@ -163,11 +163,16 @@ pub(super) fn project(
     output: &Path,
     access: Id,
 ) -> Result<crate::projection::Projection> {
+    ensure!(
+        output.extension().is_some_and(|ext| ext == "nao"),
+        crate::store::ArchiveFailure::InvalidOutput
+    );
     let transaction =
         rusqlite::Transaction::new_unchecked(&db.db, rusqlite::TransactionBehavior::Exclusive)?;
-    let disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, key, access)?;
-    let bytes = serde_json::to_vec(&disclosure.packet)?;
+    let mut disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, key, access)?;
+    let bytes = disclosure.archive.db.serialize(rusqlite::MAIN_DB)?;
     let destination = Destination::lock(output)?;
+    Archive::check_destination(output)?;
     if destination.already_published(output, &bytes)? {
         transaction.rollback()?;
         // Release the destination before reading SQLite again. Another writer can now own the DB.
@@ -179,6 +184,7 @@ pub(super) fn project(
     } else {
         destination.publish(output, &bytes, || Ok(transaction.commit()?))?;
     }
+    drop(bytes);
     Ok(disclosure)
 }
 
@@ -194,12 +200,12 @@ mod tests {
         let original = root.path().join("original");
         let moved = root.path().join("moved");
         fs::create_dir(&original)?;
-        let output = original.join("packet");
+        let output = original.join("projection.nao");
         let destination = Destination::lock(&output)?;
         fs::rename(&original, &moved)?;
         fs::create_dir(&original)?;
-        destination.publish(&output, b"packet", || Ok(()))?;
-        assert_eq!(fs::read(moved.join("packet"))?, b"packet");
+        destination.publish(&output, b"test", || Ok(()))?;
+        assert_eq!(fs::read(moved.join("projection.nao"))?, b"test");
         assert_eq!(fs::read_dir(original)?.count(), 0);
         Ok(())
     }
@@ -207,7 +213,7 @@ mod tests {
     #[test]
     fn publication_reports_contention_and_preserves_a_competing_file() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let output = directory.path().join("packet");
+        let output = directory.path().join("projection.nao");
         let destination = Destination::lock(&output)?;
         let conflict = Destination::lock(&output)
             .err()
@@ -215,7 +221,7 @@ mod tests {
         assert_eq!(error_report(&conflict)["code"], "projection_output_busy");
 
         let failed = destination
-            .publish(&output, b"packet", || {
+            .publish(&output, b"test", || {
                 // A writer outside nao can take the name even while we hold the lock.
                 Ok(fs::write(&output, b"other")?)
             })
@@ -238,17 +244,22 @@ mod tests {
             let db = Archive::open_existing(&root.join("source"))?;
             let head = env::var("NAO_TEST_PROJECT_HEAD")?.parse()?;
             let receipt = env::var("NAO_TEST_PROJECT_RECEIPT")?.parse()?;
-            let output = root.join("packet");
+            let output = root.join("projection.nao");
             let transaction = db.db.unchecked_transaction()?;
-            let disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, &key, access)?;
+            let mut disclosure =
+                db.prepare_hull_projection(&db.head(head)?, receipt, &key, access)?;
             let destination = Destination::lock(&output)?;
-            destination.publish(&output, &serde_json::to_vec(&disclosure.packet)?, || {
-                if env::var("NAO_TEST_PROJECT_BOUNDARY")? == "before" {
-                    std::process::exit(81);
-                }
-                transaction.commit()?;
-                std::process::exit(82);
-            })?;
+            destination.publish(
+                &output,
+                &disclosure.archive.db.serialize(rusqlite::MAIN_DB)?,
+                || {
+                    if env::var("NAO_TEST_PROJECT_BOUNDARY")? == "before" {
+                        std::process::exit(81);
+                    }
+                    transaction.commit()?;
+                    std::process::exit(82);
+                },
+            )?;
             anyhow::bail!("child survived its interruption")
         }
         let temp = tempfile::tempdir()?;
@@ -260,7 +271,7 @@ mod tests {
             let root = temp.path().join(boundary);
             fs::create_dir(&root)?;
             let db_path = root.join("source");
-            let output = root.join("packet");
+            let output = root.join("projection.nao");
             fs::copy(&seed, &db_path)?;
             let child = Command::new(env::current_exe()?)
                 .args([
@@ -301,18 +312,20 @@ mod tests {
                     access,
                 )
             };
-            let finished = retry()?;
+            let mut finished = retry()?;
             assert!(archive.raw(finished.private_mapping)?.is_some());
             let published = fs::read(&output)?;
-            assert_eq!(published, serde_json::to_vec(&finished.packet)?);
+            assert_eq!(
+                published,
+                finished.archive.db.serialize(rusqlite::MAIN_DB)?.to_vec()
+            );
             let final_count = archive.status()?.pending_objects;
             assert_eq!(retry()?.private_mapping, finished.private_mapping);
             assert_eq!(archive.status()?.pending_objects, final_count);
-            let packet: Bundle = serde_json::from_slice(&published)?;
-            assert_eq!(
-                Archive::memory()?.import_trusted_bundle(&packet)?,
-                finished.packet.head
-            );
+            let (reopened, report) =
+                Archive::open_verified(&output, finished.head, Default::default())?;
+            assert!(report.complete);
+            assert_eq!(reopened.head(finished.head)?.id()?, finished.head);
         }
         Ok(())
     }

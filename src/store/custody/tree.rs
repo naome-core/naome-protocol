@@ -90,19 +90,13 @@ impl<'a> Tree<'a> {
             order: VecDeque::new(),
         }
     }
-    fn backing(&mut self, id: Id, pending: Option<&str>) -> Result<Vec<u8>> {
-        let mut stored: Option<Vec<u8>> =
-            scalar(self.db, "SELECT data FROM custody_pages WHERE id=?", [id]).optional()?;
-        if stored.is_none()
-            && let Some(head) = pending
-        {
-            stored = scalar(
-                self.db,
-                "SELECT data FROM archive_exchange_staged_pages WHERE head=? AND id=?",
-                params![head, id],
-            )
-            .optional()?;
-        }
+    fn backing(&mut self, id: Id) -> Result<Vec<u8>> {
+        let stored: Option<Vec<u8>> = scalar(
+            self.db,
+            "SELECT data FROM custody_pages WHERE id=? AND length(data)<=?",
+            params![id, MAX_PAGE as i64],
+        )
+        .optional()?;
         let stored = stored.with_context(|| MissingPage(id))?;
         ensure!(stored.len() <= MAX_PAGE, "oversized backing page");
         self.io.backing_reads += 1;
@@ -115,14 +109,8 @@ impl<'a> Tree<'a> {
         }
     }
     pub(in crate::store) fn read(&mut self, id: Id) -> Result<Page> {
-        self.read_with_staged(id, None)
-    }
-    pub(in crate::store) fn read_with_staged(
-        &mut self,
-        id: Id,
-        pending: Option<&str>,
-    ) -> Result<Page> {
-        let stored = self.backing(id, pending)?;
+        ensure!(id.blob_digest().is_some(), "invalid tree page identity");
+        let stored = self.backing(id)?;
         let packed = packing::decode(&stored)?;
         let bytes = if let Some(page) = &packed {
             serde_json::to_vec(page)?
@@ -135,7 +123,14 @@ impl<'a> Tree<'a> {
         self.io.read_bytes += bytes.len() as u64;
         match packed {
             Some(page) => Ok(page),
-            None => Ok(serde_json::from_slice(&bytes)?),
+            None => {
+                let page: Page = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    serde_json::to_vec(&page)? == bytes,
+                    "noncanonical tree page"
+                );
+                Ok(page)
+            }
         }
     }
     fn save(&mut self, rows: Vec<Entry>, branch: bool) -> Result<Vec<Entry>> {

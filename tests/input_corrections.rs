@@ -397,8 +397,8 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
         query.policy = study.policy(policy)?;
         let head = archive.snapshot("recipient input correction policy", Default::default())?;
         let receipt = assess(&archive, &head, &query)?;
-        let mut peer = Archive::memory()?;
-        peer.import_trusted_bundle(&archive.export(&head, "read")?)?;
+        let peer = Archive::memory()?;
+        peer.merge_head(&archive, head.id()?)?;
         let expected_authority = (expected == Standing::Unresolved).then_some(signature);
         for db in [&archive, &peer] {
             let impact = db.impact_head(head.id()?, notice, query.budget, Some(query.policy))?;
@@ -843,7 +843,7 @@ fn missing_provenance_record_keeps_possible_correction_exposure_open() -> Result
     assert_eq!(original.result, Some(Standing::Supported));
 
     let (notice, _) = study.notice(old, &coverage, evidence, ISSUER)?;
-    let after = archive.snapshot("after input correction", [archive.save(&before)?].into())?;
+    let after = archive.snapshot("after input correction", [before.id()?].into())?;
     let mut members = after.objects.clone();
     assert!(members.remove(&derivation));
     let after = archive.seal_members(&after.source, after.parents.clone(), members)?;
@@ -912,8 +912,19 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
         routed.unscanned.is_none()
             && routed.outside_scope["argument"].contains(&query.arguments[0])
     );
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&archive.export(&larger, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&archive, larger.id()?)?;
+    assert_eq!(
+        peer.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?,
+        routed
+    );
+    // An incomplete disclosure cannot assume complete reverse links. Exercise every
+    // prefix of its unindexed scan without removing any scientific record.
+    let peer = support::without(
+        &archive,
+        &larger,
+        &[Id::blob(naome_protocol::profile::READ_ONLY)],
+    )?;
     let impact = peer.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?;
     assert_eq!(impact.snapshot, larger.id()?);
     assert_eq!(impact.unscanned.unwrap().next, next);
@@ -978,8 +989,9 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
         study.record(Kind::Claim, json!({"independent":n}), vec![])?;
     }
     let s = a.snapshot("bounded routing", Default::default())?;
-    let mut offline = Archive::memory()?;
-    offline.import_trusted_bundle(&a.export(&s, "read")?)?;
+    let offline = support::without(&a, &s, &[Id::blob(naome_protocol::profile::READ_ONLY)])?;
+    let rebuilt = Archive::memory()?;
+    rebuilt.merge_head(&a, s.id()?)?;
     assert!(offline.custody_head(s.id()?).is_err());
     let expected = offline.impact_with_policy(&s, notice, 2000, Some(policy))?;
     assert!(a.impact(&s, notice, 16)?.needs_reassessment["occurrence"].contains(&read));
@@ -999,6 +1011,10 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     for budget in [16, 1000] {
         let routed = a.impact_head(s.id()?, notice, budget, Some(policy))?;
         assert_eq!(routed, expected);
+        assert_eq!(
+            rebuilt.impact_head(s.id()?, notice, budget, Some(policy))?,
+            expected
+        );
         assert_eq!(
             routed,
             a.impact_with_policy(&s, notice, budget, Some(policy))?
@@ -1132,17 +1148,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
         [initial.id()?].into(),
         roots,
     )?;
-    let bundle = serde_json::to_value(author.export(&revised, "read")?)?;
-    let receive = |omissions: &[Id]| -> Result<Archive> {
-        let mut content = bundle.clone();
-        content["packets"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|packet| !omissions.iter().any(|id| packet["id"] == json!(id)));
-        let mut receiver = Archive::memory()?;
-        receiver.import_trusted_bundle(&serde_json::from_value(content)?)?;
-        Ok(receiver)
-    };
+    let receive = |omissions: &[Id]| support::without(&author, &revised, omissions);
     let receiver = receive(&[omitted])?;
     let pinned = receiver.head(revised.id()?)?;
     receiver.verify_notice_search_exclusion(
@@ -1324,8 +1330,8 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
         ]
         .into(),
     )?;
-    let mut receiver = Archive::memory()?;
-    receiver.import_trusted_bundle(&archive.export(&head, "read")?)?;
+    let receiver = Archive::memory()?;
+    receiver.merge_head(&archive, head.id()?)?;
     assert_eq!(
         receiver.resolve(&head, folio, "read")?,
         b"Folio and column coordinates in the critical edition."
@@ -1436,8 +1442,8 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     let original = db.snapshot("original chart", Default::default())?;
     let (notice, signature) = study.notice(table, &row(0), erratum, ISSUER)?;
     let after = db.snapshot("corrected chart", [original.id()?].into())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&db.export(&after, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&db, after.id()?)?;
     let impact = peer.impact_with_policy(&after, notice, 1000, Some(policy))?;
     assert_eq!(impact.correction_authority, Some(signature));
     assert!(impact.frontier.is_empty());
@@ -1449,7 +1455,7 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     )?;
     sign(&db, withdrawal, SCOPE, "notice", ISSUER)?;
     let withdrawn = db.snapshot("withdrawn chart", [after.id()?].into())?;
-    peer.import_trusted_bundle(&db.export(&withdrawn, "read")?)?;
+    peer.merge_head(&db, withdrawn.id()?)?;
     let whole_table = peer.impact_with_policy(&withdrawn, withdrawal, 1000, Some(policy))?;
     for (n, transform, query, count_query) in cases {
         let arg = query.arguments[0];
@@ -1547,8 +1553,8 @@ fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()>
                     Default::default(),
                     [authority, q.arguments[0], policy, signature].into(),
                 )?;
-                let mut peer = Archive::memory()?;
-                peer.import_trusted_bundle(&db.export(&checked, "read")?)?;
+                let peer = Archive::memory()?;
+                peer.merge_head(&db, checked.id()?)?;
                 let routed = db.impact_head(checked.id()?, notice, 1000, Some(policy))?;
                 assert_eq!(
                     routed,
@@ -1602,8 +1608,8 @@ fn the_steps_for_all_uses_of_a_correction_share_one_bound() -> Result<()> {
             vec![study.use_source(source, &cells.row(row)), cells.pin()],
         )?;
         let head = a.snapshot("cell use", Default::default())?;
-        let mut b = Archive::memory()?;
-        b.import_trusted_bundle(&a.export(&head, "read")?)?;
+        let b = Archive::memory()?;
+        b.merge_head(&a, head.id()?)?;
         // Three definition requests and one reported correction. Each
         // use takes one reported value, one call and three instructions.
         for steps in [bound - 1, bound] {

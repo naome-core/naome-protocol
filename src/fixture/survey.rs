@@ -1,7 +1,7 @@
 //! A synthetic household survey. Duplicate forms and blank responses have distinct effects.
 use super::{public_key, put, query, sign};
 use crate::{
-    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
+    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_archive},
     evaluation::{OpenTaskKey, Status, WarrantBasis},
     profile::{Kind, RESEARCH_POLICY, link},
     store::Archive,
@@ -112,7 +112,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
             ),
         ]
     };
-    add_adjudicated_packet(
+    add_adjudicated_archive(
         dir,
         "survey-research",
         "household-survey",

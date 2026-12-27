@@ -1,26 +1,30 @@
-"""Persistent REP indexes, inventory commitments and NAOF transfer."""
+"""Reconstruct immutable laboratory histories from their committed batches."""
 
 from bisect import bisect_right
-from io import BytesIO
 
-from wire import address, compact, envelope, from_hex, identifier, read, require
+from wire import address, compact, envelope, identifier, only, require
 
 
 RETIRED = "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df"
 
 
-def packet(raw, grant, kind=1):
-    return dict(id=identifier(raw, kind), access=grant, hex=raw.hex())
+def entry(raw, grant, kind=1):
+    return dict(id=identifier(raw, kind), access=grant, data=raw)
 
 
-def validate_packet(p, item):
-    p.validate("Packet", item)
-    key, grant, raw = item["id"], item["access"], from_hex(item["hex"])
-    require(len(raw) <= p.limits["bytes"] and grant.startswith("1:1:"), "packet bounds")
-    require(identifier(raw, int(key[2])) == key, "packet ID")
+def validate_entry(p, item):
+    p.validate("Id", item["id"])
+    p.validate("Id", item["access"])
+    key, grant, raw = item["id"], item["access"], item["data"]
+    require(len(raw) <= p.limits["bytes"] and grant.startswith("1:1:"), "entry bounds")
+    require(identifier(raw, int(key[2])) == key, "entry ID")
     if key.startswith("1:0:"):
-        _, profile, _, _, embedded, _ = envelope(raw, p.limits)
-        require(embedded == grant and profile != RETIRED, "packet envelope")
+        kind, profile, _, _, embedded, _ = envelope(raw, p.limits)
+        require(embedded == grant and profile != RETIRED, "entry envelope")
+        if profile == p.profile and kind == p.kinds["attestation"]:
+            doc = p.document(raw)
+            require(p.verify(doc, only(doc, "signed-original"), doc["scope"], doc["fields"]["role"],
+                             [doc["subject"]], context=doc["fields"]["context"]), "attestation signature")
     return raw
 
 
@@ -59,7 +63,7 @@ def manifest_id(p, obj):
 
 
 def pin(p, descriptor):
-    limits = p.caps["exchange"]["custody"]
+    limits = p.caps["archive"]["custody"]
     head = manifest(p, descriptor)
     require(descriptor["tree"].startswith("1:1:"), "custody root")
     require(descriptor["unresolved"] == sorted(descriptor["unresolved"]), "unresolved order")
@@ -118,33 +122,32 @@ def update(pages, root, changes, limits):
 
 
 class Archive:
-    """An in-memory writer and receiver. A failed transfer leaves the prior state intact."""
+    """Compute canonical tree identities independently of SQLite layout."""
 
     def __init__(self, p, source):
         self.p = p
         self.source = source
-        self.limits = p.caps["exchange"]
+        self.limits = p.caps["archive"]
         self.history = {}
-        self.contents = {}
         self.entries = {}
         self.pages = {}
         self.index = {}
-        self.cursor = None
+        self.head = None
 
     @property
     def tip(self):
-        return self.history[self.cursor]
+        return self.history[self.head]
 
-    def append(self, packets, *, origins=None, bootstrap=None, delta=None, expected=None):
+    def append(self, items, *, origins=None, bootstrap=None, delta=None, expected=None):
         p = self.p
-        prior = self.history.get(self.cursor, {})
+        prior = self.history.get(self.head, {})
         if origins is None:
-            origins = [self.cursor] if prior else []
+            origins = [self.head] if prior else []
         if bootstrap is None:
             bootstrap = not prior
         if delta is None:
-            delta = [dict(id=v["id"], access=v["access"], position=None) for v in packets]
-        bodies = [b"" if v is None else validate_packet(p, v) for v in packets]
+            delta = [dict(id=v["id"], access=v["access"], position=None) for v in items]
+        bodies = [b"" if v is None else validate_entry(p, v) for v in items]
         require(len(bodies) == len(delta) <= self.limits["custody"]["members"], "batch size")
         ceiling = p.limits["bytes"] if len(delta) == 1 else self.limits["custody"]["batch_bytes"]
         require(sum(map(len, bodies)) <= ceiling, "batch bytes")
@@ -156,7 +159,7 @@ class Archive:
                          for x in roots] + additions
         missing, opaque = prior.get("missing", 0), prior.get("opaque", 0)
         unresolved, restricted = set(prior.get("unresolved", [])), prior.get("restricted", False)
-        budget = self.limits["staging"]["indexed_edges"]
+        budget = self.limits["custody"]["indexed_edges"]
         entries, changes, inventory, referenced = {}, {}, {}, set()
 
         def known(key):
@@ -176,11 +179,11 @@ class Archive:
             key, access, pos = member["id"], member["access"], member.get("position")
             absent = member.get("absent", False)
             require(access.startswith("1:1:"), "access kind")
-            item = dict(id=key, access=access, hex=raw.hex())
+            item = dict(id=key, access=access, data=raw)
             if absent:
                 require(pos is None and not raw, "absent payload")
             else:
-                validate_packet(p, item)
+                validate_entry(p, item)
             if pos is not None:
                 size = self.limits["custody"]["block_bytes"]
                 require(key.startswith("1:1:") and 0 < len(raw) <= size, "block payload")
@@ -189,14 +192,14 @@ class Archive:
                 old = known(index)
                 if old and old != key:
                     previous = entries.get(old, self.entries.get(old))
-                    require(previous and previous["access"] == access and raw.hex().startswith(previous["hex"]),
+                    require(previous and previous["access"] == access and raw.startswith(previous["data"]),
                             "block extension")
                     require(known(f"b/{stream}/{block + 1:016x}") is None, "non-final extension")
                 changes[index] = key
                 arc(stream, key)
                 referenced.add(stream)
             existing = known("o/" + key)
-            bind("o/" + key, access)
+            bind("o/" + key, identifier(b"naome-review-withheld") if absent else access)
             if existing is not None:
                 continue
             inventory[key] = key
@@ -212,7 +215,7 @@ class Archive:
             if key.startswith("1:1:"):
                 continue
             _, profile, _, edges, _, _ = envelope(raw, p.limits)
-            if len(edges) > budget:
+            if access not in p.grants or len(edges) > budget:
                 opaque += 1
                 continue
             budget -= len(edges)
@@ -240,7 +243,7 @@ class Archive:
         for key in sorted(referenced):
             if known("o/" + key) is None and known("d/" + key) is None:
                 missing += 1
-                if len(unresolved) < 64:
+                if len(unresolved) < self.limits["custody"]["members"]:
                     unresolved.add(key)
             bind("d/" + key, key)
 
@@ -251,7 +254,7 @@ class Archive:
         ancestors = [history[-(1 << i)] for i in range(len(history).bit_length())]
         descriptor = dict(origins=sorted(origins), inventory=inventory_root,
                           count=prior.get("count", 0) + len(inventory), bootstrap=bootstrap,
-                          source=self.source, parent=self.cursor, ancestors=ancestors,
+                          source=self.source, parent=self.head, ancestors=ancestors,
                           sequence=len(history) + 1, tree=tree, delta=delta,
                           missing=missing, unresolved=sorted(unresolved), opaque=opaque, restricted=restricted)
         head = pin(p, descriptor)
@@ -260,76 +263,5 @@ class Archive:
         self.index.update(changes)
         self.entries.update(entries)
         self.history[head] = descriptor
-        self.contents[head] = bodies
-        self.cursor = head
+        self.head = head
         return head
-
-    def frame(self, head):
-        """Write one step to head, authenticating it against the current tip."""
-        data = bytearray(b"NAOF")
-
-        def emit(raw):
-            data.extend(len(raw).to_bytes(4, "big"))
-            data.extend(raw)
-
-        def header(key):
-            raw = canonical(self.p, "Head", self.history[key])
-            require(len(raw) <= self.limits["custody"]["frame_header_bytes"], "frame header bytes")
-            emit(raw)
-
-        header(head)
-        key = self.cursor
-        while key != head:
-            header(key)
-            d = self.history[key]["sequence"] - self.history[head]["sequence"]
-            key = self.history[key]["ancestors"][d.bit_length() - 1]
-        for raw in self.contents[head]:
-            emit(raw)
-        return bytes(data)
-
-    def receive(self, data, tip):
-        buf = BytesIO(data)
-        require(buf.read(4) == b"NAOF", "frame magic")
-
-        def field(maximum):
-            length = buf.read(4)
-            require(len(length) == 4, "field length")
-            n = int.from_bytes(length, "big")
-            require(n <= maximum, "field size")
-            raw = buf.read(n)
-            require(len(raw) == n, "truncated frame")
-            return raw
-
-        def header():
-            value = read(field(self.limits["custody"]["frame_header_bytes"]))
-            key = pin(self.p, value)
-            require(value["source"] == self.source, "source mismatch")
-            return key, value
-
-        head, desc = header()
-        require(desc.get("parent") == self.cursor, "cursor mismatch")
-        key, sequence, hops = tip, None, 0
-        while key != head:
-            hops += 1
-            require(hops <= 64, "ancestry depth")
-            witness, ancestor = header()
-            require(key == witness and sequence in (None, ancestor["sequence"]), "witness mismatch")
-            d = ancestor["sequence"] - desc["sequence"]
-            require(d > 0, "ancestry order")
-            index = d.bit_length() - 1
-            key = ancestor["ancestors"][index]
-            sequence = ancestor["sequence"] - (1 << index)
-        require(sequence in (None, desc["sequence"]), "ancestry sequence")
-        packets = []
-        remaining = self.p.limits["bytes"] if len(desc["delta"]) == 1 else self.limits["custody"]["batch_bytes"]
-        for member in desc["delta"]:
-            raw = field(remaining)
-            remaining -= len(raw)
-            if member.get("absent"):
-                require(not raw, "absent bytes")
-                packets.append(None)
-            else:
-                packets.append(dict(id=member["id"], access=member["access"], hex=raw.hex()))
-        require(not buf.read(1), "trailing frame data")
-        return self.append(packets, origins=desc["origins"], bootstrap=desc["bootstrap"],
-                           delta=desc["delta"], expected=head)

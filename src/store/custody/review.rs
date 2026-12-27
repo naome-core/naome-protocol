@@ -134,10 +134,10 @@ impl Archive {
         budget: usize,
     ) -> Result<usize> {
         // Custody is live: a pinned inventory alone does not prove continued availability.
-        let sql = "SELECT object FROM custody_withdrawal_log WHERE serial>coalesce((SELECT serial FROM custody_grant_checks WHERE head=?1),0) ORDER BY serial LIMIT ?2";
+        let sql =
+            "SELECT object FROM custody_withdrawal_log WHERE serial>0 ORDER BY serial LIMIT ?";
         let mut statement = self.db.prepare_cached(sql)?;
         let mut rows = statement.query(params![
-            h.manifest()?.id()?.to_string(),
             budget.saturating_add(1).min(i64::MAX as usize) as i64
         ])?;
         let mut checked = 0;
@@ -366,7 +366,7 @@ impl Review {
 }
 
 impl Archive {
-    /// Private custody metadata; excluded from member replication.
+    /// Private custody metadata; excluded from published archives.
     pub fn custody_save_receipt(&self, review: &Review) -> Result<Id> {
         let data = review.receipt()?;
         let id = Id::blob(&data);

@@ -1,22 +1,19 @@
 mod backlinks;
 mod derived_access;
-mod exchange;
+mod portable;
 #[cfg(feature = "cli")]
-pub(crate) use exchange::exchange_capabilities;
-mod extents;
+pub(crate) use portable::archive_capabilities;
+pub use portable::{ArchiveFailure, ArchiveInput, ArchiveLimits, ArchiveReport, Selection};
 mod inventory;
 mod point;
 
-pub use inventory::Manifest;
+pub use inventory::{MAX_MANIFEST_PARENTS, Manifest};
 pub mod custody;
 mod schema;
-pub mod sharing;
+mod union;
+pub use union::JointReview;
 mod snapshot;
 pub(crate) use backlinks::BacklinkIndex;
-pub use exchange::{
-    Bundle, ExchangeCursorMismatch, ExchangeImportStatus, ExchangePage, ExchangeProgress,
-    MemberProof, Packet,
-};
 pub use snapshot::{InventoryBudgetExceeded, Snapshot};
 pub(crate) use snapshot::{InventoryReader, ReadBudget};
 
@@ -27,7 +24,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use derived_access::AccessUse;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -131,6 +130,8 @@ pub struct Page {
 pub enum ArchiveError {
     #[error("unsupported archive schema")]
     UnsupportedArchiveSchema,
+    #[error("archive file not found")]
+    ArchiveNotFound,
     #[error("archive data could not be read or verified")]
     ArchiveReadFailed,
     #[error("unknown snapshot")]
@@ -151,8 +152,8 @@ pub enum ArchiveError {
     AmbiguousTip,
     #[error("scan cursor is outside the snapshot record inventory")]
     InvalidRecordCursor,
-    #[error("archive staging limit exceeded")]
-    StagingLimitExceeded,
+    #[error("choose the archive explicitly with --db or an absolute NAO_ARCHIVE path")]
+    AmbiguousArchivePath,
 }
 
 /// An object is unavailable under the requested access policy.
@@ -220,41 +221,65 @@ pub struct WorkingSnapshot {
 impl Archive {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if !path.exists() {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            if let Err(e) = opts.open(path)
-                && e.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(e.into());
-            }
+        if !path.try_exists()? {
+            Self::check_destination(path)?;
         }
-        Self::init(Connection::open(path)?, true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(path) {
+            Ok(_) => Self::init(Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Self::open_existing(path),
+            Err(e) => Err(e.into()),
+        }
     }
-    #[cfg(feature = "cli")]
     pub(crate) fn open_existing(path: &Path) -> Result<Self> {
-        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        Self::init(db, false)
+        Self::checked_file(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
     }
 
-    /// Open an existing archive with the current schema.
+    fn checked_file(path: &Path, flags: OpenFlags) -> Result<Self> {
+        let db = schema::existing(path, flags)?;
+        let archive = Self { db };
+        archive
+            .with_read_view(|| archive.check_schema())
+            .map_err(schema::opening_error)?;
+        Ok(archive)
+    }
+
+    /// Read a local working archive. For untrusted evidence use
+    /// [Self::open_verified] or pass this handle as a source to [Self::merge].
     pub fn open_for_read(path: impl AsRef<Path>) -> Result<Self> {
-        Self::custody_reader(path)
+        Self::checked_file(path.as_ref(), OpenFlags::SQLITE_OPEN_READ_ONLY)
     }
     pub fn memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?, true)
+        Self::init(Connection::open_in_memory()?)
     }
-    fn init(db: Connection, allow_create: bool) -> Result<Self> {
+    fn configure(db: &Connection) -> Result<()> {
         db.busy_timeout(Duration::from_secs(10))?;
+        db.pragma_update(None, "trusted_schema", false)?;
+        db.set_limit(
+            rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+            (MAX_BYTES + 65536) as i32,
+        )?;
+        let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        ensure!(
+            matches!(mode.as_str(), "delete" | "memory" | "persist"),
+            ArchiveError::UnsupportedArchiveSchema
+        );
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+        Ok(())
+    }
+    fn init(db: Connection) -> Result<Self> {
+        Self::configure(&db)?;
         // BEGIN IMMEDIATE allocates the first page even on a new database.
-        let empty = allow_create
-            && db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))? == 0;
+        let empty = db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))? == 0;
         let archive = Self { db };
         let tx = Transaction::new_unchecked(&archive.db, TransactionBehavior::Immediate)?;
         // A concurrent opener may have initialized the empty file before we took the lock.
@@ -326,17 +351,18 @@ impl Archive {
             tx.execute("UPDATE objects SET data=NULL WHERE id=?", [id])? == 1,
             "unknown payload"
         );
-        extents::remove(&tx, &id.to_string())?;
-        tx.execute("INSERT OR IGNORE INTO suspended_releases SELECT head FROM archive_release_members WHERE member=?",[id])?;
         tx.commit()?;
         Ok(())
     }
     pub(crate) fn size(&self, id: Id) -> Result<usize> {
         Ok(usize::try_from(
-            scalar::<i64>(&self.db, "SELECT CASE WHEN o.data IS NULL THEN 0 ELSE coalesce(r.length,e.length,length(o.data),0) END FROM objects o LEFT JOIN custody_records r ON o.id=r.id
-                   LEFT JOIN archive_extents e ON e.id=o.id WHERE o.id=?", [id])
-                .optional()?
-                .unwrap_or(0),
+            scalar::<i64>(
+                &self.db,
+                "SELECT coalesce(length(data),0) FROM objects WHERE id=?",
+                [id],
+            )
+            .optional()?
+            .unwrap_or(0),
         )?)
     }
     pub(crate) fn raw(&self, id: Id) -> Result<Option<(Vec<u8>, Id)>> {
@@ -347,27 +373,15 @@ impl Archive {
     }
 
     fn raw_catalog_bytes(&self, id: Id) -> Result<Option<(Vec<u8>, Id)>> {
-        let item: Option<(Vec<u8>, Id, Option<i64>)> = self
+        let item: Option<(Vec<u8>, Id)> = self
             .db
-            .prepare_cached(
-                "SELECT coalesce(e.inline_data, CASE WHEN r.id IS NULL THEN o.data ELSE substr(p.data,r.start+1,r.length) END),
-                        o.access, CASE WHEN e.inline_data IS NULL THEN e.length END
-                 FROM objects o LEFT JOIN custody_records r ON o.id=r.id
-                 LEFT JOIN custody_packs p ON p.id=r.pack LEFT JOIN archive_extents e ON e.id=o.id
-                 WHERE o.id=? AND o.data IS NOT NULL",
-            )?
+            .prepare_cached("SELECT data,access FROM objects WHERE id=? AND data IS NOT NULL")?
             .query_row([id], |row| row.try_into())
             .optional()?;
-        item.map(|(b, a, length)| {
-            let b = if let Some(n) = length {
-                extents::get(&self.db, id, usize::try_from(n)?)?
-            } else {
-                id.verify(&b)?;
-                b
-            };
-            Ok((b, a))
-        })
-        .transpose()
+        if let Some((bytes, _)) = &item {
+            id.verify(bytes)?;
+        }
+        Ok(item)
     }
     pub fn resolve(&self, s: &Snapshot, id: Id, purpose: &str) -> Result<Vec<u8>> {
         self.with_read_view(|| {
@@ -415,8 +429,17 @@ impl Archive {
         Ok(acl)
     }
     pub(crate) fn check_access(&self, acl: Id, allows: impl FnOnce(&[u8]) -> bool) -> Result<()> {
+        ensure!(
+            !self.point_only(acl)?,
+            NotVisible("policy requires a scoped read")
+        );
+        self.check_scoped_access(acl, allows)
+    }
+
+    // Only the pinned inventory path can authorize a point-disclosed policy.
+    fn check_scoped_access(&self, acl: Id, allows: impl FnOnce(&[u8]) -> bool) -> Result<()> {
         let (policy, parent) = self
-            .raw(acl)?
+            .raw_catalog_bytes(acl)?
             .context(NotVisible("unavailable access policy"))?;
         ensure!(
             !acl.is_record() && parent == Id::blob(PUBLIC) && allows(&policy),
@@ -484,13 +507,6 @@ impl Archive {
         );
         Ok((Document::decode(&r)?, r.profile))
     }
-    fn id_set(&self, sql: &str) -> Result<BTreeSet<Id>> {
-        self.db
-            .prepare(sql)?
-            .query_and_then([], |row| Ok(row.get(0)?))?
-            .collect()
-    }
-
     pub fn explain(
         &self,
         s: &Snapshot,
@@ -595,7 +611,9 @@ impl Archive {
                     result.visited.insert(id);
                     queue.extend(inputs.into_iter().map(|i| (i, d + 1)));
                 }
-                Err(e) if e.is::<InventoryBudgetExceeded>() => return Err(e),
+                Err(e) if e.is::<InventoryBudgetExceeded>() || e.is::<ArchiveFailure>() => {
+                    return Err(e);
+                }
                 Err(e) => {
                     result.frontier.insert(id, e.to_string());
                 }
@@ -679,51 +697,41 @@ pub enum ObjectAvailability {
 
 fn insert(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectAvailability> {
     in_transaction(db, TransactionBehavior::Immediate, || {
-        let available = insert_bytes(db, id, b, access)?;
-        if available == ObjectAvailability::Available {
-            point::promote(db, &id.to_string())?;
-        }
-        Ok(available)
+        insert_bytes(db, id, b, access, false)
     })
 }
 
 /// Both full admission and point disclosure own a transaction around this write.
-fn insert_bytes(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectAvailability> {
+fn insert_bytes(
+    db: &Connection,
+    id: Id,
+    b: &[u8],
+    access: Id,
+    point_only: bool,
+) -> Result<ObjectAvailability> {
     debug_assert!(!db.is_autocommit());
-    if id.is_record()
-        && scalar::<bool>(
-            db,
-            "SELECT EXISTS(SELECT 1 FROM custody_records WHERE id=? AND access=?)",
-            params![id, access],
-        )?
+    if db
+        .prepare_cached("INSERT OR IGNORE INTO objects(id,data,access,point_only) VALUES(?,?,?,?)")?
+        .execute(params![id, b, access, point_only])?
+        != 0
     {
         return Ok(ObjectAvailability::Available);
     }
-    if !id.is_record() && b.len() > custody::BLOCK {
-        return extents::put(db, id, b, access);
-    }
-    let key = id.to_string();
-
-    let added = db
+    let (same, withdrawn, scoped): (bool, bool, bool) = db
         .prepare_cached(
-            "INSERT OR IGNORE INTO objects
-             SELECT ?1,CASE WHEN EXISTS(SELECT 1 FROM archive_extents WHERE id=?1)
-                            THEN x'' ELSE ?2 END,?3",
+            "SELECT access=?2 AND (data IS NULL OR data=?3),data IS NULL,point_only FROM objects WHERE id=?1",
         )?
-        .execute(params![key, b, access])?;
-    if added != 0 {
-        return Ok(ObjectAvailability::Available);
-    }
-
-    let (same, withdrawn): (bool, bool) = db
-        .prepare_cached(
-            "SELECT access=?2 AND (data IS NULL OR data=?3 OR
-                     EXISTS(SELECT 1 FROM archive_extents WHERE id=?1)),data IS NULL
-             FROM objects WHERE id=?1",
-        )?
-        .query_row(params![key, access, b], |row| row.try_into())?;
+        .query_row(params![id, access, b], |row| row.try_into())?;
     if !same {
         bail!("conflicting access or bytes for immutable object {id}");
+    }
+    if scoped && !point_only && !withdrawn {
+        // Promotion is a new ordinary deposit, even if a full snapshot was
+        // sealed between the original point read and independent admission.
+        db.prepare_cached(
+            "UPDATE objects SET serial=(SELECT max(serial)+1 FROM objects),point_only=0 WHERE id=?",
+        )?
+        .execute([id])?;
     }
     Ok(if withdrawn {
         ObjectAvailability::Withdrawn

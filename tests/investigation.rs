@@ -41,13 +41,14 @@ fn failed_recovery(path: &Path, head: Id, descriptor: Id, budget: u64) -> Result
 #[test]
 fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
     let dir = tempdir()?;
-    let db = dir.path().join("archive.sqlite");
-    let mut archive = Archive::open(&db)?;
+    let db = dir.path().join("archive.nao");
+    let archive = Archive::open(&db)?;
     let public = Id::blob(PUBLIC);
     let retired = archive.blob(b"ret", public)?.id;
     let original =
         archive.selected_snapshot("original chunk", BTreeSet::new(), [retired].into())?;
-    let bundle = archive.export(&original, "read")?;
+    let saved = Archive::memory()?;
+    saved.merge_head(&archive, original.id()?)?;
     archive.withdraw(retired)?;
     let before = archive.snapshot("before capture", BTreeSet::new())?;
 
@@ -56,7 +57,7 @@ fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
         .unwrap_err();
     assert!(err.to_string().contains("locally withdrawn chunk"), "{err}");
     assert!(err.to_string().contains(&retired.to_string()));
-    archive.import_trusted_bundle(&bundle)?;
+    archive.merge_head(&saved, original.id()?)?;
     drop(archive);
 
     let archive = Archive::open(&db)?;
@@ -105,7 +106,7 @@ fn payload_readers_report_hash_mismatches_for_inline_and_block_storage() -> Resu
     use naome_protocol::store::custody::BLOCK;
 
     let dir = tempdir()?;
-    let path = dir.path().join("archive.sqlite");
+    let path = dir.path().join("archive.nao");
     let archive = Archive::open(&path)?;
     let storage = rusqlite::Connection::open(&path)?;
     for size in [4, BLOCK + 1] {
@@ -119,14 +120,10 @@ fn payload_readers_report_hash_mismatches_for_inline_and_block_storage() -> Resu
         let head = archive.snapshot("input", Default::default())?;
         // Simulate storage damage after capture, preserving the indexed length.
         let chunk = Id::blob(&bytes).to_string();
-        let changed = if size <= BLOCK {
-            storage.execute(
-                "UPDATE objects SET data=zeroblob(length(data)) WHERE id=?",
-                [&chunk],
-            )?
-        } else {
-            storage.execute("UPDATE archive_extent_blocks SET data=zeroblob(length(data)) WHERE id=? AND ordinal=0", [&chunk])?
-        };
+        let changed = storage.execute(
+            "UPDATE objects SET data=zeroblob(length(data)) WHERE id=?",
+            [&chunk],
+        )?;
         assert_eq!(changed, 1);
         let mut output = Vec::new();
         let error = archive
@@ -148,11 +145,11 @@ fn payload_readers_report_hash_mismatches_for_inline_and_block_storage() -> Resu
 }
 
 #[test]
-fn payload_length_is_checked_before_the_next_extent_is_read() -> Result<()> {
+fn payload_length_is_checked_before_the_next_chunk_is_read() -> Result<()> {
     use naome_protocol::payload::PayloadCheckOutcome;
 
     let dir = tempdir()?;
-    let path = dir.path().join("payload.sqlite");
+    let path = dir.path().join("payload.nao");
     let archive = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
     let chunk_size = naome_protocol::store::custody::BLOCK + 1;
@@ -167,11 +164,11 @@ fn payload_length_is_checked_before_the_next_extent_is_read() -> Result<()> {
     let shorter = archive.document(&document, public)?;
     let head = archive.snapshot("lengths", [before.id()?].into())?;
 
-    // A missing physical block makes a fetch observable while its length is still indexed.
+    // An invalid storage class makes a fetch observable without changing length.
     let db = rusqlite::Connection::open(&path)?;
     assert_eq!(
         db.execute(
-            "DELETE FROM archive_extent_blocks WHERE id=? AND ordinal=1",
+            "UPDATE objects SET data=CAST(data AS TEXT) WHERE id=?",
             [Id::blob(&last).to_string()]
         )?,
         1

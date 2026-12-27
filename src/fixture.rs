@@ -515,22 +515,22 @@ fn check_measurement(
 
 pub fn trial(directory: &Path) -> Result<Value> {
     std::fs::create_dir_all(directory)?;
-    let a_path = directory.join("east.sqlite");
-    let b_path = directory.join("west.sqlite");
-    let p_path = directory.join("projection.sqlite");
+    let a_path = directory.join("east.nao");
+    let b_path = directory.join("west.nao");
+    let p_path = directory.join("projection.nao");
     for path in [&a_path, &b_path, &p_path] {
         ensure!(!path.exists(), "trial requires fresh archive files")
     }
     let case_dir = directory.join("conformance");
     std::fs::create_dir(&case_dir)
         .with_context(|| format!("create fresh conformance directory {}", case_dir.display()))?;
-    let mut a = Archive::open(a_path)?;
-    let mut b = Archive::open(b_path)?;
-    let mut p = Archive::open(p_path)?;
+    let a = Archive::open(a_path)?;
+    let b = Archive::open(b_path)?;
+    let p = Archive::open(p_path)?;
     let i = seed(&a)?;
     let s0 = a.head(i.s0)?;
     let published = a.head(i.published)?;
-    b.import_trusted_bundle(&a.export(&published, "read")?)?;
+    b.merge_head(&a, published.id()?)?;
     let native_queries: Vec<_> = i
         .queries
         .iter()
@@ -561,7 +561,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
     )?;
     let n = notice(&a, i.calibration, 80, 1)?;
     let west = a.snapshot("West", [published.id()?].into())?;
-    b.import_trusted_bundle(&a.export(&west, "read")?)?;
+    b.merge_head(&a, west.id()?)?;
     let s1 = b.snapshot("reconciled-S1", [west.id()?, full0.id()?].into())?;
     let mut new_receipts = Vec::new();
     for (index, query) in native_queries.iter().enumerate() {
@@ -571,7 +571,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
     }
     let m = notice(&b, i.calibration, 10, 2)?;
     let s2 = b.snapshot("reconciled-S2", [s1.id()?].into())?;
-    a.import_trusted_bundle(&b.export(&s2, "read")?)?;
+    a.merge_head(&b, s2.id()?)?;
     let original_queries = &i.queries;
     for (archive, queries) in [(&a, original_queries), (&b, &native_queries)] {
         for (index, query) in queries.iter().enumerate() {
@@ -606,8 +606,8 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &[([220, 290], "pass")],
     )?;
     let disclosure = b.project_hull(&s2, new_receipts[0], &fixture_key(3))?;
-    p.import_trusted_bundle(&disclosure.packet)?;
-    let restricted = disclosure.packet.snapshot;
+    p.merge_head(&disclosure.archive, disclosure.head)?;
+    let restricted = p.head(disclosure.head)?;
     let qs = disclosure.queries;
     run(
         &p,
@@ -617,8 +617,8 @@ pub fn trial(directory: &Path) -> Result<Value> {
         &[([140, 210], "fail")],
     )?;
     use crate::conformance::{
-        AdjudicatedCase, Cases, MEASUREMENT_CASES, RequiredCheck, SuiteKey, add_adjudicated_packet,
-        save_json,
+        AdjudicatedCase, Cases, MEASUREMENT_CASES, RequiredCheck, SuiteKey,
+        add_adjudicated_archive, save_json,
     };
     let mut cases = Cases::new();
     let mut key = SuiteKey::default();
@@ -813,7 +813,7 @@ pub fn trial(directory: &Path) -> Result<Value> {
                 ),
             );
         }
-        add_adjudicated_packet(
+        add_adjudicated_archive(
             &case_dir,
             "metrology",
             name,

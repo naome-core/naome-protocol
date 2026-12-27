@@ -223,8 +223,8 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
         );
         assert_eq!(result.one("parent")?, parent);
         assert_eq!(result.one("policy")?, policy);
-        let mut peer = Archive::memory()?;
-        let head = peer.import_trusted_bundle(&study.db.export(&issued, "read")?)?;
+        let peer = Archive::memory()?;
+        let head = peer.merge_head(&study.db, issued.id()?)?;
         assert_eq!(
             peer.compare_with_policy(&peer.head(head)?, &request, &keys, policy)?,
             id
@@ -433,8 +433,8 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
         study.db.read(&issued, negative, "read")?.fields["result"],
         "unsettled"
     );
-    let mut recipient = Archive::memory()?;
-    let head = recipient.import_trusted_bundle(&study.db.export(&issued, "read")?)?;
+    let recipient = Archive::memory()?;
+    let head = recipient.merge_head(&study.db, issued.id()?)?;
     assert_eq!(
         recipient.compare_with_policy(&recipient.head(head)?, &good, &keys, grants)?,
         id
@@ -611,8 +611,8 @@ fn scheduled_successor_studies_count_regressions_and_check_lineage_beyond_1024()
     let trials = [trial(plans[0], 1024)?, trial(plans[1], 1025)?];
     let invalid = wrong.map(|plan| trial(plan, 4).unwrap());
     let current = study.db.snapshot("completed", [sealed_head].into())?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&study.db.export(&current, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, current.id()?)?;
     for db in [&study.db, &peer] {
         let view = db.head(current.id()?)?;
         let run = |request| db.compare_with_policy(&view, request, &keys, policy);

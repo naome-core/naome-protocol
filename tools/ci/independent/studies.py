@@ -5,7 +5,7 @@ from hashlib import sha256
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from assessment import ByteBudget, Evaluation, Horizon, replay
-from custody import Archive, canonical, manifest, packet
+from custody import Archive, canonical, manifest, entry
 from wire import compact, link, require
 
 
@@ -22,7 +22,7 @@ class Study:
         self.horizons = {}
 
     def add(self, raw, kind=1, grant=None):
-        item = packet(raw, grant or self.p.public, kind)
+        item = entry(raw, grant or self.p.public, kind)
         self.batch.append(item)
         return item["id"]
 
@@ -45,7 +45,7 @@ class Study:
         require(ev.receipt["result"] == result, f"unexpected standing in {name}")
         require(replay(self.horizons, self.p, item), f"failed replay of {name}")
         self.cases.append(dict(name=name, query=ev.query, receipt=ev.receipt, id=item["id"],
-                               hex=item["hex"], access=item["access"], reassessed_from=predecessor))
+                               receipt_hex=item["data"].hex(), access=item["access"], reassessed_from=predecessor))
         return item
 
     def sign(self, key, target, role):
@@ -140,7 +140,7 @@ def signed(p, root, index, export):
     export(s.archive, "signed", [positive, negative], s.cases, root, index)
 
     prior = manifest(p, s.archive.tip)
-    require(s.add(canonical(p, "Manifest", prior)) == s.archive.cursor, "historical manifest")
+    require(s.add(canonical(p, "Manifest", prior)) == s.archive.head, "historical manifest")
     s.batch.extend([first, source_free])
 
     def delegate(item):
@@ -605,7 +605,7 @@ def observations(p, root, index, export):
 
 
 def disclosure(p, root, index, export):
-    from exchange import bundle
+    from archive import write
 
     s = Study(p, "classified-inventory")
     classifier = fixture_key("classification")
@@ -620,10 +620,9 @@ def disclosure(p, root, index, export):
     s.commit()
     s.case("readable", [], "unresolved")
     export(s.archive, "classified", [s.claim], s.cases, root, index)
-    partial = bundle(s.archive)
-    partial["packets"] = [row for row in partial["packets"] if row["id"] != omitted]
-    data = compact(partial)
-    horizon = Horizon.from_bundle(p, data, trusted=True)
+    filename = "classified/partial.nao"
+    write(root / filename, s.archive, omit={omitted})
+    horizon = Horizon.from_file(p, root / filename, s.archive.head)
     partial_cases = []
     for policy, complete in [(s.policy, True), (disabled, False)]:
         evaluation = Evaluation(horizon, dict(target=s.claim, policy=policy, arguments=[], budget=100))
@@ -631,8 +630,6 @@ def disclosure(p, root, index, export):
         require(receipt["horizon_complete"] == complete and ("notice_search" in receipt) == complete,
                 "classification coverage")
         partial_cases.append(dict(query=evaluation.query, receipt=receipt))
-    filename = "classified/partial.json"
-    (root / filename).write_bytes(data)
     index["studies"][-1]["partial"] = dict(path=filename, omitted=omitted, cases=partial_cases)
 
 
@@ -779,7 +776,7 @@ def selected_rows(p, root, index, export):
     left, right = argument(1), argument(2)
     s.commit()
     inventory = s.add(canonical(p, "Manifest", manifest(p, s.archive.tip)))
-    require(inventory == s.archive.cursor, "authority horizon pin")
+    require(inventory == s.archive.head, "authority horizon pin")
     witness = s.document("occurrence", dict(time=1000), [link("inventory", inventory)],
                          scope="notice-horizon", subject=s.archive.source)
     s.add(p.write(p.attest(clock, witness, "notice-horizon", "horizon")), 0)

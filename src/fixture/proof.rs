@@ -1,7 +1,7 @@
 //! Two independent checks. Withdrawing the proof leaves the counterexample intact.
 use super::{public_key, put, query, sign, withdrawal_tasks};
 use crate::{
-    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_packet},
+    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_archive},
     evaluation::{OpenTaskKey, Query, Status, WarrantBasis},
     profile::{Kind, Link, PUBLIC, RESEARCH_POLICY, link},
     science::{ADMISSION_ROLE, METHOD, RULE_ROLE, SCOPE},
@@ -223,7 +223,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
         )],
         tasks,
     )?;
-    for (packet, head, case) in [
+    for (archive_name, head, case) in [
         ("finite-set-proof", &proved, initial),
         ("finite-set-proof-revised", &revised, withdrawn),
     ] {
@@ -239,10 +239,10 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
             vec![],
         )?
         .sources(input, [source]);
-        add_adjudicated_packet(
+        add_adjudicated_archive(
             dir,
             "mathematics",
-            packet,
+            archive_name,
             &db,
             head,
             [case, gap],

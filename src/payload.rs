@@ -383,7 +383,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("archive.sqlite");
+        let path = dir.path().join("archive.nao");
         let writer = Archive::open(&path)?;
         let descriptor = writer.capture(
             &b"firstlast"[..],

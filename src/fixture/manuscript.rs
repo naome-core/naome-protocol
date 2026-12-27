@@ -2,7 +2,7 @@
 use super::{public_key, put, query, sign, withdrawal_tasks};
 use crate::{
     conformance::{
-        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_packet,
+        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_archive,
     },
     evaluation::{OpenTaskKey, Query, Standing, Status, WarrantBasis},
     profile::{Kind, Link, PUBLIC, RESEARCH_POLICY, link},
@@ -374,7 +374,7 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 }
                 entries.push(case);
             }
-            add_adjudicated_packet(
+            add_adjudicated_archive(
                 dir,
                 "textual-scholarship",
                 &format!("{name}-{suffix}"),

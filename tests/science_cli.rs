@@ -15,7 +15,7 @@ struct Client<'a> {
 
 impl<'a> Client<'a> {
     fn pair(root: &'a Path) -> [Self; 2] {
-        ["sender.sqlite", "reader.sqlite"].map(|db| Self { root, db })
+        ["sender.nao", "reader.nao"].map(|db| Self { root, db })
     }
 
     fn replay(&self, issued: &str, report: &Value) -> Result<()> {
@@ -67,31 +67,13 @@ impl<'a> Client<'a> {
         self.run(args, Value::Null, true)
     }
     fn send(&self, reader: &Self, issued: &str, claim: &str) -> Result<()> {
-        let mut after = None::<String>;
-        loop {
-            let path = format!(
-                "{}-page-{}",
-                self.db,
-                after.as_deref().unwrap_or("first").replace(':', "-")
-            );
-            let mut args = vec!["export", issued, &path, "--limit", "8"];
-            if let Some(cursor) = &after {
-                args.extend(["--after", cursor]);
-            }
-            let page = self.call(&args)?;
-            let import = ["import", &path, "--expected-head", issued];
-            let first = reader.call(&import)?;
-            assert_eq!(reader.call(&import)?["checkpoint"], first["checkpoint"]);
-            if after.is_none() {
-                assert_eq!(first["complete"], false);
-                reader.run(&["show", issued, claim], Value::Null, false)?;
-            }
-            if page["complete"] == true {
-                assert_eq!(first["complete"], true);
-                break;
-            }
-            after = Some(page["continuation"].as_str().unwrap().to_owned());
-        }
+        let path = format!("{}-{}.nao", self.db, issued.replace(':', "-"));
+        self.call(&["extract", issued, &path])?;
+        let merge = ["merge", &path, "--expected-head", issued];
+        reader.run(&["show", issued, claim], Value::Null, false)?;
+        let first = reader.call(&merge)?;
+        assert_eq!(reader.call(&merge)?, first);
+        assert_eq!(first[0]["head"], issued);
         Ok(())
     }
 
@@ -741,16 +723,18 @@ fn the_recipient_selects_the_machine_and_replays_a_typed_comparison() -> Result<
     assert_eq!(calculation["machines"][&machine]["transitions"], 1);
     assert_eq!(result["receipt"]["synthesis"]["facts"]["x"], "supported");
 
-    // Both cases share the same packet and policy. Each requests a scan,
+    // Both cases share the same archive and policy. Each requests a scan,
     // one argument and a separate synthesis at 2,000 steps apiece.
     {
         let db = naome_protocol::store::Archive::open_for_read(root.join(sender.db))?;
         let snapshot = db.head(serde_json::from_value(head.clone())?)?;
-        naome_protocol::conformance::save_json(
-            &root.join("packet.json"),
-            &db.export(&snapshot, "read")?,
+        db.extract(
+            snapshot.id()?,
+            root.join("trial.nao"),
+            &Default::default(),
+            Default::default(),
         )?;
-        let case = json!({"family":"trace","packet":"packet.json","query":query});
+        let case = json!({"family":"trace","archive":"trial.nao","head":head,"query":query});
         std::fs::write(
             root.join("cases.json"),
             serde_json::to_vec(&json!({"a":case, "b":case}))?,
@@ -891,7 +875,7 @@ fn a_recipient_can_regenerate_a_theoretical_plan_without_an_action_catalog() -> 
 }
 
 #[test]
-fn independent_readers_recover_precise_differences_after_paged_exchange() -> Result<()> {
+fn independent_readers_recover_precise_differences_after_archive_merge() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let [author, peer] = Client::pair(dir.path());
     let owner = author.blob("owner", "laboratory")?;

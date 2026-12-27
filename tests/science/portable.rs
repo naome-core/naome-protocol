@@ -90,8 +90,8 @@ fn each_recipient_can_set_native_limits_within_its_work_budget() -> Result<()> {
     )?;
     let view = s.db.snapshot("resources", Default::default())?;
     let head = view.id()?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&s.db.export(&view, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, view.id()?)?;
     for db in [&s.db, &peer] {
         let compute = |policy, record| db.compute(head, policy, record, None, 10000);
         rejects(compute(default, total), Problem::InvalidDefinition(sum))?;
@@ -219,8 +219,8 @@ fn validators_and_decoders_travel_with_their_exact_types() -> Result<()> {
     q.budget = 5000;
     let view = s.db.snapshot("decoder", Default::default())?;
     let head = view.id()?;
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&s.db.export(&view, "read")?)?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, view.id()?)?;
     for db in [&s.db, &peer] {
         let compute = |p, input| db.compute(head, p, input, None, 5000);
         let c = compute(policy, good)?;
@@ -345,8 +345,8 @@ fn decoding_and_audit_follow_one_partition_of_the_exact_source_window() -> Resul
     )?;
     let file_query = study.query(rule, file_audit, q.policy)?;
     let view = study.db.snapshot("blocked inputs", Default::default())?;
-    let mut recipient = Archive::memory()?;
-    let head = recipient.import_trusted_bundle(&study.db.export(&view, "read")?)?;
+    let recipient = Archive::memory()?;
+    let head = recipient.merge_head(&study.db, view.id()?)?;
     for db in [&study.db, &recipient] {
         let run = |p, id| db.compute(head, p, id, None, 2000);
         let ok = run(policy, checked_read)?;

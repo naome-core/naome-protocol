@@ -94,7 +94,7 @@ fn identifier(value: &Value) -> &str {
 fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let archive = root.join("archive.sqlite");
+    let archive = root.join("archive.nao");
     let cli = Cli(&archive, root);
     let other = root.join("second session");
     fs::create_dir(&other)?;
@@ -109,7 +109,7 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     fs::write(other.join("reading.txt"), "revised measurement")?;
     let elsewhere = Cli(&archive, &other);
     let revised = elsewhere.run(&["capture", "reading.txt", "text/plain"])?;
-    assert!(!other.join("evidence.sqlite").exists());
+    assert!(!other.join("evidence.nao").exists());
     let before = fs::read(&archive)?;
     let status = elsewhere.run(&["status"])?;
     assert_eq!(
@@ -140,13 +140,13 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
         store.custody_head(identifier(&next).parse()?)?.parent,
         Some(identifier(&first).parse()?)
     );
-    let explicit = cli.run(&["--db", "other.sqlite", "status"])?;
+    let explicit = cli.run(&["--db", "other.nao", "status"])?;
     let explicit_path = Path::new(identifier(&explicit["path"]));
     assert_eq!(
         explicit_path.parent().unwrap().canonicalize()?,
         root.canonicalize()?
     );
-    assert_eq!(explicit_path.file_name().unwrap(), "other.sqlite");
+    assert_eq!(explicit_path.file_name().unwrap(), "other.nao");
     assert_eq!(explicit["archive"], Value::Null);
 
     fs::write(root.join("field.txt"), "independent field observation")?;
@@ -189,7 +189,7 @@ fn document(root: &Path, archive: &Path, value: Value) -> Result<Value> {
 fn question_view_exposes_the_recorded_question_when_no_title_is_present() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let db = root.join("research.sqlite");
+    let db = root.join("research.nao");
     let archive = Archive::open(&db)?;
     let mut cases = Vec::new();
     for (fields, expected) in [
@@ -218,11 +218,72 @@ fn question_view_exposes_the_recorded_question_when_no_title_is_present() -> Res
 }
 
 #[test]
-fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> {
+fn selected_and_joint_snapshots_charge_the_exact_closure_before_committing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("budget.nao");
+    let db = Archive::open(&path)?;
+    let a = db.blob(b"a", Id::blob(PUBLIC))?.id;
+    let b = db.blob(b"b", Id::blob(PUBLIC))?.id;
+    drop(db);
+    let cli = Cli(&path, dir.path());
+    let bounded = |args: &[&str], bytes: usize, steps: usize| -> Result<Id> {
+        let before = fs::read(&path)?;
+        for (limit, work, code) in [
+            (bytes - 1, steps, "byte_limit"),
+            (bytes, steps - 1, "step_limit"),
+        ] {
+            let options = [
+                "--max-bytes",
+                &limit.to_string(),
+                "--max-steps",
+                &work.to_string(),
+            ];
+            cli.reject(&[args, &options].concat(), code)?;
+            assert!(fs::read(&path)? == before);
+        }
+        let options = [
+            "--max-bytes",
+            &bytes.to_string(),
+            "--max-steps",
+            &steps.to_string(),
+        ];
+        Ok(serde_json::from_value(
+            cli.run(&[args, &options].concat())?,
+        )?)
+    };
+    // Each selection traverses the payload and its public, self-governing policy.
+    let left = bounded(
+        &["snapshot", "A", "--root", &a.to_string()],
+        1 + 3 * PUBLIC.len(),
+        6,
+    )?;
+    let right = bounded(
+        &["snapshot", "B", "--root", &b.to_string()],
+        1 + 3 * PUBLIC.len(),
+        6,
+    )?;
+    let db = Archive::open_for_read(&path)?;
+    let headers =
+        db.snapshot_manifest(left)?.bytes()?.len() + db.snapshot_manifest(right)?.bytes()?.len();
+    drop(db);
+    // Join scans both occurrences of the shared policy but admits its bytes once.
+    let joint = bounded(
+        &["join", &left.to_string(), &right.to_string()],
+        headers + 2 + 4 * PUBLIC.len(),
+        12,
+    )?;
+    let db = Archive::open_for_read(&path)?;
+    assert_eq!(db.head(joint)?.objects, [a, b, Id::blob(PUBLIC)].into());
+    assert_eq!(db.head(joint)?.parents, [left, right].into());
+    Ok(())
+}
+
+#[test]
+fn verified_merge_keeps_question_links_at_the_same_budget() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let sender = root.join("sender.sqlite");
-    let receiver = root.join("receiver.sqlite");
+    let sender = root.join("sender.nao");
+    let receiver = root.join("receiver.nao");
     let cli = Cli(&receiver, root);
     let archive = Archive::open(&sender)?;
     let deposit = |kind, fields, edges| {
@@ -269,75 +330,49 @@ fn verified_page_import_keeps_question_links_at_the_same_budget() -> Result<()> 
                 && entry["links"].as_array().unwrap().contains(&json!(source)))
     );
 
-    let mut cursor = None;
-    let mut supplied = 0;
-    for index in 0..16 {
-        let file = format!("part-{index}.json");
-        let mut export = vec!["export", &head, &file, "--limit", "8"];
-        if let Some(cursor) = &cursor {
-            export.extend(["--after", identifier(cursor)]);
+    let file = "published.nao";
+    let sent = Cli(&sender, root).run(&["extract", &head, file])?;
+    assert!(sent["complete"] == true);
+    cli.reject(&["merge", file], "invalid_arguments")?;
+    cli.reject(
+        &[
+            "merge",
+            file,
+            "--expected-head",
+            &Id::blob(b"elsewhere").to_string(),
+        ],
+        "pin_mismatch",
+    )?;
+    assert!(!receiver.exists());
+    let received = cli.run(&["merge", file, "--expected-head", &head])?;
+    assert_eq!(received[0], sent);
+    assert_eq!(cli.run(&args)?, expected);
+    // Both selections leave a gap. Together they restore the whole notebook
+    // and its verified reverse links without requiring the original file.
+    let combined = root.join("combined.nao");
+    let cli = Cli(&combined, root);
+    for (name, omit) in [
+        ("first.nao", plan.to_string()),
+        ("second.nao", question.clone()),
+    ] {
+        Cli(&sender, root).run(&["extract", &head, name, "--omit", &omit])?;
+        let report = cli.run(&["merge", name, "--expected-head", &head])?;
+        assert_eq!(report[0]["omitted"], 1);
+        if name == "first.nao" {
+            assert_eq!(cli.run(&args)?["limited_coverage"], true);
         }
-        let sent = Cli(&sender, root).run(&export)?;
-        if index == 0 {
-            for args in [
-                vec!["export", &head, "obsolete.json", "--paged"],
-                vec!["import", &file, "--expected-head", &head, "--paged"],
-            ] {
-                let obsolete = cli.invoke(&args)?;
-                assert!(!obsolete.status.success());
-                assert!(
-                    String::from_utf8_lossy(&obsolete.stderr)
-                        .contains("unexpected argument '--paged'")
-                );
-            }
-            let unpinned = cli.invoke(&["import", &file])?;
-            assert!(!unpinned.status.success());
-            assert!(String::from_utf8_lossy(&unpinned.stderr).contains("--expected-head"));
-            let wrong = Id::blob(b"another snapshot").to_string();
-            let substituted = cli.invoke(&["import", &file, "--expected-head", &wrong])?;
-            assert!(!substituted.status.success());
-            assert!(!receiver.exists());
-        }
-        let received = cli.run(&["import", &file, "--expected-head", &head])?;
-        assert_eq!(received["trust_basis"], "pinned-custody");
-        for key in ["head", "continuation", "complete", "packets"] {
-            assert_eq!(sent[key], received[key]);
-        }
-        if index == 1 {
-            let resumed = cli.run(&["import", "part-0.json", "--expected-head", &head])?;
-            assert_eq!(resumed["continuation"], received["continuation"]);
-            assert_eq!(resumed["checkpoint"], received["checkpoint"]);
-        }
-        supplied += received["packets"].as_u64().unwrap();
-        let before = fs::read(&receiver)?;
-        let status = cli.run(&["import-status", &head])?;
-        assert_eq!(fs::read(&receiver)?, before);
-        assert_eq!(status["head"], head);
-        assert!(status.get("sessions").is_none());
-        let checkpoint = &status["checkpoint"];
-        assert_eq!(received.get("checkpoint"), Some(checkpoint));
-        assert!(sent.get("checkpoint").is_none());
-
-        assert_eq!(checkpoint["examined"], supplied);
-        assert_eq!(checkpoint["supplied"], supplied);
-        assert_eq!(checkpoint["omitted"], 0);
-        assert_eq!(checkpoint["complete"], received["complete"]);
-        if received["complete"] == true {
-            assert_eq!(cli.run(&args)?, expected);
-            return Ok(());
-        }
-        assert!(!cli.invoke(&args)?.status.success());
-        assert_eq!(checkpoint["cursor"], received["continuation"]);
-        cursor = Some(received["continuation"].clone());
     }
-    anyhow::bail!("verified transfer did not complete")
+    assert_eq!(cli.run(&args)?, expected);
+    cli.run(&["merge", "first.nao", "--expected-head", &head])?;
+    assert_eq!(cli.run(&args)?, expected);
+    Ok(())
 }
 
 #[test]
 fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let archive = root.join("archive.sqlite");
+    let archive = root.join("archive.nao");
     let cli = Cli(&archive, root);
     let db = Archive::open(&archive)?;
     let [example, _] = fixture::proof::seed(&db)?;
@@ -525,7 +560,7 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
 fn question_distinguishes_unexamined_file_chunks_from_readable_chunks() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let archive = root.join("archive.sqlite");
+    let archive = root.join("archive.nao");
     let cli = Cli(&archive, root);
     fs::write(root.join("samples"), b"ABCDEFGH")?;
     let descriptor = cli.run(&["capture", "samples", "text/plain", "--chunk-size", "1"])?;
@@ -599,7 +634,7 @@ fn question_reports_a_known_missing_chunk_after_the_dependency_budget_is_spent()
 fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let archive = root.join("archive.sqlite");
+    let archive = root.join("archive.nao");
     let cli = Cli(&archive, root);
     let put = cli.records("instrument", "session");
     let question = put("question", json!({}), json!([]))?;
@@ -678,7 +713,7 @@ fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
 fn capture_keeps_a_public_payloads_link_to_read_only_research_read_only() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let path = root.join("archive.sqlite");
+    let path = root.join("archive.nao");
     let cli = Cli(&path, root);
     let archive = Archive::open(&path)?;
     let question = archive
@@ -737,7 +772,7 @@ fn capture_keeps_a_public_payloads_link_to_read_only_research_read_only() -> Res
 fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let path: PathBuf = root.join("archive.sqlite");
+    let path: PathBuf = root.join("archive.nao");
     let cli = Cli(&path, root);
     let archive = Archive::open(&path)?;
     let unrelated = archive.blob(b"unrelated observation", Id::blob(PUBLIC))?.id;
@@ -940,14 +975,8 @@ fn coverage_distinguishes_the_same_frontier_and_mixed_causes_without_changing_re
     assert!(replay.matches);
     assert_eq!(replay.coverage_reasons, complete.coverage_reasons);
 
-    let receive_without = |missing| -> Result<Archive> {
-        let mut bundle = archive.export(&horizon, "read")?;
-        bundle.packets.retain(|packet| packet.id != missing);
-        bundle.omitted.insert(missing);
-        let mut peer = Archive::memory()?;
-        peer.import_trusted_bundle(&bundle)?;
-        Ok(peer)
-    };
+    let receive_without =
+        |missing| -> Result<Archive> { support::without(&archive, &horizon, &[missing]) };
     let peer = receive_without(large)?;
     let sparse = peer.assess_and_deposit_report(head, &query)?;
     assert_eq!(sparse.receipt.frontier, complete.receipt.frontier);
@@ -1065,7 +1094,7 @@ fn coverage_keeps_argument_limits_separate_from_unavailable_inputs() -> Result<(
 fn reassessment_overrides_only_requested_limits_and_replays_every_generation() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let path = root.join("archive.sqlite");
+    let path = root.join("archive.nao");
     let cli = Cli(&path, root);
     let archive = Archive::open(&path)?;
     let case = fixture::seed(&archive)?;
@@ -1252,8 +1281,8 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
     let scan = record_bytes(&evidence.objects)?;
     let permissions = record_bytes(&graph.visited)? + PUBLIC.len();
     let exact = scan + permissions;
-    let mut receiver = Archive::memory()?;
-    receiver.import_trusted_bundle(&sender.export(&published, "read")?)?;
+    let receiver = Archive::memory()?;
+    receiver.merge_head(&sender, published.id()?)?;
     let mut receipts = std::collections::BTreeSet::new();
     for peer in [&sender, &receiver] {
         let evidence = peer.head(trial.s0)?;
@@ -1294,7 +1323,7 @@ fn assessment_charges_the_scan_and_grant_reads_to_one_byte_limit_on_both_peers()
 #[test]
 fn question_links_only_show_checked_readable_sources_within_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("archive.sqlite");
+    let path = dir.path().join("archive.nao");
     let archive = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
     let withheld = archive.blob(br#"{"purposes":[],"version":1}"#, public)?.id;
@@ -1354,7 +1383,7 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
     for captured in [false, true] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let path = root.join("archive.sqlite");
+        let path = root.join("archive.nao");
         let archive = Archive::open(&path)?;
         let put = scoped(&archive, "series", "lab");
         let question = put(Kind::Question, json!({}), vec![])?;
@@ -1488,7 +1517,7 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
 fn question_distinguishes_external_and_malformed_assessments_from_native_reports() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let path = root.join("question.sqlite");
+    let path = root.join("question.nao");
     let archive = Archive::open(&path)?;
     let put = scoped(&archive, "field survey", "study");
     let policy = fixture::put(
@@ -1590,7 +1619,7 @@ fn question_distinguishes_external_and_malformed_assessments_from_native_reports
 fn withdrawn_manifest_prevents_receipt_deposit_on_both_inventory_paths() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let path = root.join("archive.sqlite");
+    let path = root.join("archive.nao");
     let archive = Archive::open(&path)?;
     let case = fixture::seed(&archive)?;
     let snapshot = archive.head(case.s0)?;
@@ -1652,7 +1681,7 @@ fn repeated_query_references_fail_at_every_public_assessment_entry_point() -> Re
 fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let path = root.join("archive.sqlite");
+    let path = root.join("archive.nao");
     let cli = Cli(&path, root);
     let archive = Archive::open(&path)?;
     let case = fixture::seed(&archive)?;
@@ -1694,7 +1723,7 @@ fn failed_assess_leaves_no_pending_manifest_and_can_be_retried() -> Result<()> {
 fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let path = root.join("archive.sqlite");
+    let path = root.join("archive.nao");
     let cli = Cli(&path, root);
     let help = cli.invoke(&["assess", "--help"])?;
     assert!(help.status.success());
@@ -1759,7 +1788,7 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
 #[test]
 fn assessment_session_recovers_per_line_and_stops_at_the_byte_limit() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("sessions.sqlite");
+    let path = dir.path().join("sessions.nao");
     let cli = Cli(&path, dir.path());
     let archive = Archive::open(&path)?;
     let study = fixture::seed(&archive)?;
@@ -1808,7 +1837,7 @@ fn assessment_session_reuses_verified_records_at_new_heads_and_observes_withdraw
 
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let path = root.join("session.sqlite");
+    let path = root.join("session.nao");
     let archive = Archive::open(&path)?;
     let case = fixture::seed(&archive)?;
     let public = Id::blob(PUBLIC);
@@ -1911,7 +1940,7 @@ fn assessment_session_reuses_verified_records_at_new_heads_and_observes_withdraw
 fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let path = root.join("archive.sqlite");
+    let path = root.join("archive.nao");
     let cli = Cli(&path, root);
     let archive = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
@@ -2013,7 +2042,7 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
 fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let path = root.join("archive.sqlite");
+    let path = root.join("archive.nao");
     let archive = Archive::open(&path)?;
     let content = vec![0x48; 700_000];
     let descriptor = archive.capture(
@@ -2102,17 +2131,12 @@ fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
 #[test]
 fn a_detached_receipt_uses_its_verified_enclosing_snapshot() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("receipt recipient.sqlite");
+    let path = directory.path().join("receipt recipient.nao");
     let cli = Cli(&path, directory.path());
     let (source, case) = support::seeded()?;
     let receipt = case.receipts[0];
-    let mut receiver = Archive::open(&path)?;
-    let page = source.export_exchange_page(case.published, None, 1024)?;
-    assert!(
-        receiver
-            .import_pinned_exchange_page(case.published, &page)?
-            .complete
-    );
+    let receiver = Archive::open(&path)?;
+    receiver.merge_head(&source, case.published)?;
     assert!(receiver.replay_local_assessment(receipt).is_err());
     assert!(
         receiver
@@ -2121,17 +2145,12 @@ fn a_detached_receipt_uses_its_verified_enclosing_snapshot() -> Result<()> {
     );
     drop(receiver);
 
-    let narrow_path = directory.path().join("selected recipient.sqlite");
+    let narrow_path = directory.path().join("selected recipient.nao");
     let narrow = source
         .selected_snapshot("receipt inputs", Default::default(), [receipt].into())?
         .id()?;
-    let mut narrow_recipient = Archive::open(&narrow_path)?;
-    let only_inputs = source.export_exchange_page(narrow, None, 1024)?;
-    assert!(
-        narrow_recipient
-            .import_pinned_exchange_page(narrow, &only_inputs)?
-            .complete
-    );
+    let narrow_recipient = Archive::open(&narrow_path)?;
+    narrow_recipient.merge_head(&source, narrow)?;
     drop(narrow_recipient);
 
     let receipt = receipt.to_string();
@@ -2163,13 +2182,8 @@ fn a_detached_receipt_uses_its_verified_enclosing_snapshot() -> Result<()> {
     assert_eq!(selected["head"], json!(case.s0));
     assert_eq!(selected["matches"], true);
 
-    let mut receiver = Archive::open(&path)?;
-    let original = source.export_exchange_page(case.s0, None, 1024)?;
-    assert!(
-        receiver
-            .import_pinned_exchange_page(case.s0, &original)?
-            .complete
-    );
+    let receiver = Archive::open(&path)?;
+    receiver.merge_head(&source, case.s0)?;
     drop(receiver);
     assert_eq!(cli.run(&["replay", &receipt, "--require-match"])?, selected);
     Ok(())
@@ -2179,7 +2193,7 @@ fn a_detached_receipt_uses_its_verified_enclosing_snapshot() -> Result<()> {
 fn question_view_includes_the_measurement_trials_plan_linked_claims() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let root = temporary.path();
-    let path = root.join("archive.sqlite");
+    let path = root.join("archive.nao");
     let archive = Archive::open(&path)?;
     let case = fixture::seed(&archive)?;
     let head = case.published.to_string();
@@ -2204,10 +2218,10 @@ fn question_view_includes_the_measurement_trials_plan_linked_claims() -> Result<
 }
 
 #[test]
-fn blob_reports_withdrawal_for_inline_and_extent_payloads_after_reopen() -> Result<()> {
+fn blob_reports_withdrawal_for_small_and_large_payloads_after_reopen() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let path = root.join("archive.sqlite");
+    let path = root.join("archive.nao");
     let cli = Cli(&path, root);
     for size in [32, naome_protocol::store::custody::BLOCK + 1] {
         let data = vec![21; size];
@@ -2233,7 +2247,7 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
     use naome_protocol::store::custody::BLOCK;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let db = root.join("source.sqlite");
+    let db = root.join("source.nao");
     let cli = Cli(&db, root);
     fs::write(root.join("instrument"), b"axial gauge")?;
     let stream = cli.run(&["blob", "instrument"])?;
@@ -2307,25 +2321,15 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
         read.custody_range(final_head.parse()?, stream, (BLOCK - 1) as u64, 4)?,
         b"*xyz"
     );
-    assert!(
-        cli.invoke(&["custody", "share", final_head])?
-            .status
-            .success()
-    );
-    let receiver = root.join("receiver.sqlite");
-    Cli(&receiver, root).run(&[
-        "custody",
-        "pull",
-        "source.sqlite",
-        final_head,
-        "--until-complete",
-    ])?;
-    let replica = Archive::open_for_read(receiver)?;
+    cli.run(&["extract", final_head, "measurements.nao"])?;
+    let receiver = root.join("receiver.nao");
+    Cli(&receiver, root).run(&["merge", "measurements.nao", "--expected-head", final_head])?;
+    let peer = Archive::open_for_read(receiver)?;
     assert_eq!(
-        replica.custody_range(final_head.parse()?, stream, (BLOCK - 1) as u64, 4)?,
+        peer.custody_range(final_head.parse()?, stream, (BLOCK - 1) as u64, 4)?,
         b"*xyz"
     );
-    assert_eq!(replica.custody_stream_end(head.parse()?, stream)?, 3);
+    assert_eq!(peer.custody_stream_end(head.parse()?, stream)?, 3);
     Ok(())
 }
 
@@ -2333,7 +2337,7 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
 fn put_rejects_the_retired_profile_and_uses_one_layout_for_all_observations() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let db = root.join("observations.sqlite");
+    let db = root.join("observations.nao");
     let cli = Cli(&db, root);
     let caps = cli.run(&["capabilities"])?;
     let general = identifier(&caps["profile"]);
@@ -2351,15 +2355,15 @@ fn put_rejects_the_retired_profile_and_uses_one_layout_for_all_observations() ->
     assert!(put(measurement).is_err());
     assert_eq!(cli.run(&["put", "observation.json"])?, research);
     let head = cli.run(&["snapshot", "declared profiles"])?;
-    cli.run(&["export", identifier(&head), "observations.json"])?;
-    let recipient = root.join("recipient.sqlite");
+    cli.run(&["extract", identifier(&head), "published.nao"])?;
+    let recipient = root.join("recipient.nao");
     assert_eq!(
         Cli(&recipient, root).run(&[
-            "import",
-            "observations.json",
+            "merge",
+            "published.nao",
             "--expected-head",
             identifier(&head)
-        ])?["head"],
+        ])?[0]["head"],
         head
     );
     let doc = Cli(&recipient, root).run(&["show", identifier(&head), identifier(&research)])?;
@@ -2389,7 +2393,7 @@ fn put_rejects_the_retired_profile_and_uses_one_layout_for_all_observations() ->
 fn put_rejects_duplicate_keys_before_deposit_including_inside_arrays() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let db = root.join("study.sqlite");
+    let db = root.join("study.nao");
     let cli = Cli(&db, root);
     let write = |fields: &str| {
         fs::write(
@@ -2434,287 +2438,10 @@ fn put_rejects_duplicate_keys_before_deposit_including_inside_arrays() -> Result
 }
 
 #[test]
-fn json_import_accepts_only_manifests_the_archive_can_reopen() -> Result<()> {
-    use naome_protocol::store::Manifest;
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let path = root.join("recipient.db");
-    let cli = Cli(&path, root);
-    let bytes = include_bytes!("../spec/examples/exchange.json");
-    let mut bundle: Value = serde_json::from_slice(bytes)?;
-    let mut manifest: Manifest = serde_json::from_value(bundle["snapshot"].clone())?;
-    manifest.source.clear();
-    bundle["head"] = json!(manifest.id()?);
-    bundle["snapshot"] = json!(manifest);
-    fs::write(root.join("transfer.json"), serde_json::to_vec(&bundle)?)?;
-    let untrusted = cli.invoke(&["import", "transfer.json"])?;
-    assert!(!untrusted.status.success() && !path.exists());
-    assert!(String::from_utf8_lossy(&untrusted.stderr).contains("--expected-head"));
-    let refused = cli.invoke(&["import", "transfer.json", "--trust-sender"])?;
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid snapshot commitment"));
-    let payload = identifier(&bundle["packets"][1]["id"]);
-    let db = rusqlite::Connection::open(&path)?;
-    let admitted: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?)",
-        [payload],
-        |row| row.get(0),
-    )?;
-    assert!(!admitted);
-
-    fs::write(root.join("transfer.json"), bytes)?;
-    let accepted = cli.run(&["import", "transfer.json", "--trust-sender"])?;
-    assert_eq!(accepted["trust_basis"], "sender-supplied-blob-access");
-    let reader = Archive::open_for_read(path)?;
-    assert_eq!(
-        reader.head(identifier(&accepted["head"]).parse()?)?.source,
-        serde_json::from_slice::<Value>(bytes)?["snapshot"]["source"]
-            .as_str()
-            .unwrap()
-    );
-    Ok(())
-}
-
-#[test]
-fn import_reports_the_receivers_cursor_and_resumes_after_reopen() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let source = root.join("source");
-    let path = root.join("receiver");
-    let cli = Cli(&path, root);
-    let sender = Archive::open(&source)?;
-    for i in 0..6u8 {
-        sender.blob(&[i], Id::blob(PUBLIC))?;
-    }
-    let head = sender.snapshot_id("paged", Default::default())?.to_string();
-    let export = |name, after: &Value, limit| {
-        let mut args = vec!["export", &head, name, "--limit", limit];
-        if let Some(after) = after.as_str() {
-            args.extend(["--after", after]);
-        }
-        Cli(&source, root).run(&args)
-    };
-    let import = |name| cli.run(&["import", name, "--expected-head", &head]);
-    let status = || cli.run(&["import-status", &head]);
-    let mismatch = |name, expected: &Value, received: &Value| -> Result<Value> {
-        let before = status()?;
-        let failed = cli.invoke(&[
-            "import",
-            name,
-            "--expected-head",
-            &head,
-            "--max-staged-bytes",
-            "1",
-        ])?;
-        assert!(!failed.status.success() && failed.stdout.is_empty());
-        let error: Value = serde_json::from_slice(&failed.stderr)?;
-        assert_eq!(error["code"], "exchange_cursor_mismatch", "{error}");
-        assert_eq!(error["head"], head);
-        assert_eq!(error.get("expected_after"), Some(expected));
-        assert_eq!(error.get("received_after"), Some(received));
-        assert_eq!(
-            error["next_action"],
-            if expected.is_null() {
-                "request_first_page"
-            } else {
-                "request_page_after_cursor"
-            }
-        );
-        assert_eq!(status()?, before);
-        assert!(Archive::open_for_read(&path)?.head(head.parse()?).is_err());
-        Ok(error)
-    };
-    cli.run(&["init"])?;
-    let first = export("first", &Value::Null, "2")?;
-    let next = &first["continuation"];
-    let second = export("second", next, "2")?;
-    export("overlap", &Value::Null, "3")?;
-    export("tail", &second["continuation"], "1024")?;
-    mismatch("second", &Value::Null, next)?;
-    let acknowledged = import("first")?;
-    assert_eq!(acknowledged["continuation"], *next);
-    assert_eq!(import("first")?, acknowledged);
-    mismatch("tail", next, &second["continuation"])?;
-    let error = mismatch("overlap", next, &Value::Null)?;
-    export("resumed", &error["expected_after"], "2")?;
-    assert_eq!(import("resumed")?["continuation"], second["continuation"]);
-    assert_eq!(cli.run(&["import-cancel", &head])?["cancelled"], true);
-    mismatch("second", &Value::Null, next)?;
-    import("first")?;
-    import("second")?;
-    let complete = import("tail")?;
-    assert_eq!(complete["complete"], true);
-    assert_eq!(import("first")?["checkpoint"], complete["checkpoint"]);
-    assert_eq!(status()?["staging"]["charged_bytes"], 0);
-    let receiver = Archive::open_for_read(&path)?;
-    assert_eq!(
-        receiver.resolve_head(head.parse()?, Id::blob(&[5]), "read")?,
-        [5]
-    );
-    Ok(())
-}
-
-#[test]
-fn paged_import_quota_and_cancel_survive_reopen_and_protect_shared_bytes() -> Result<()> {
-    use std::collections::BTreeMap;
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let path = root.join("recipient.db");
-    let cli = Cli(&path, root);
-    let source = Archive::memory()?;
-    let public = Id::blob(PUBLIC);
-    let mut data = BTreeMap::new();
-    for n in 0..6u8 {
-        let bytes = vec![n; 1024];
-        data.insert(source.blob(&bytes, public)?.id, bytes);
-    }
-    let ids: Vec<_> = data.keys().copied().collect();
-    let first = source.seal_members(
-        "first",
-        Default::default(),
-        [public, ids[0], ids[1], ids[2], ids[5]].into(),
-    )?;
-    let second = source.seal_members(
-        "second",
-        Default::default(),
-        [public, ids[0], ids[3], ids[5]].into(),
-    )?;
-    let write_pages = |cut: &naome_protocol::store::Snapshot, name: &str| -> Result<String> {
-        let head = cut.id()?;
-        let start = source.export_exchange_page(head, None, cut.objects.len() - 1)?;
-        let end = source.export_exchange_page(head, start.progress().continuation, 16)?;
-        assert!(!start.progress().complete);
-        assert!(end.progress().complete);
-        fs::write(
-            root.join(format!("{name}-start")),
-            serde_json::to_vec(&start)?,
-        )?;
-        fs::write(root.join(format!("{name}-end")), serde_json::to_vec(&end)?)?;
-        Ok(head.to_string())
-    };
-    let a = write_pages(&first, "first")?;
-    let b = write_pages(&second, "second")?;
-    let status = |head: &str| cli.run(&["import-status", head]);
-    let import = |head: &str, file: &str, limit: Option<&str>| {
-        let mut args = vec!["import", file, "--expected-head", head];
-        if let Some(limit) = limit {
-            args.extend(["--max-staged-bytes", limit]);
-        }
-        cli.invoke(&args)
-    };
-    let concurrent = std::thread::scope(|scope| {
-        let first = scope.spawn(|| import(&a, "first-start", None));
-        let retry = scope.spawn(|| import(&a, "first-start", None));
-        [first.join().unwrap(), retry.join().unwrap()]
-    });
-    for output in concurrent {
-        let output = output?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let charge = status(&a)?["staging"]["charged_bytes"].as_u64().unwrap();
-    assert!(charge > 3 * 1024);
-    assert!(
-        import(&a, "first-start", Some(&charge.to_string()))?
-            .status
-            .success()
-    );
-    assert_eq!(status(&a)?["staging"]["charged_bytes"], charge);
-    let over = import(&b, "second-start", None)?;
-    assert!(!over.status.success());
-    let diagnostic: Value = serde_json::from_slice(&over.stderr)?;
-    assert_eq!(diagnostic["code"], "staging_limit_exceeded");
-    assert_eq!(status(&a)?["staging"]["charged_bytes"], charge);
-    assert_eq!(status(&b)?.get("checkpoint"), Some(&Value::Null));
-    assert!(
-        import(&b, "second-start", Some("1000000"))?
-            .status
-            .success()
-    );
-    Archive::open(&path)?.blob(&data[&ids[2]], public)?;
-    let second_charge = status(&b)?["checkpoint"]["staged_bytes"].as_u64().unwrap();
-
-    let cancel = |head: &str| cli.run(&["import-cancel", head]);
-    assert_eq!(cancel(&a)?["cancelled"], true);
-    assert_eq!(cancel(&a)?["cancelled"], false);
-    assert_eq!(status(&a)?.get("checkpoint"), Some(&Value::Null));
-    assert_eq!(status(&a)?["staging"]["charged_bytes"], second_charge);
-    let db = rusqlite::Connection::open(&path)?;
-    let retained = |id: Id| {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM archive_extents WHERE id=?1)
-             OR EXISTS(SELECT 1 FROM archive_extent_blocks WHERE id=?1)",
-            [id.to_string()],
-            |row| row.get::<_, bool>(0),
-        )
-    };
-    assert!(retained(ids[0])?);
-    assert!(!retained(ids[1])?);
-    assert!(retained(ids[2])?);
-    let archive = Archive::open(&path)?;
-    let local = archive.snapshot_id("local admission", Default::default())?;
-    assert_eq!(archive.resolve_head(local, ids[2], "read")?, data[&ids[2]]);
-    assert!(import(&b, "second-end", None)?.status.success());
-    assert!(cancel(&b).is_err());
-    assert_eq!(status(&b)?["staging"]["charged_bytes"], 0);
-    assert_eq!(
-        Archive::open_for_read(&path)?.resolve_head(second.id()?, ids[0], "read")?,
-        data[&ids[0]]
-    );
-
-    let previous = root.join("previous.db");
-    Cli(&previous, root).run(&["init"])?;
-    // The preceding release did not create the paged-import accounting schema.
-    rusqlite::Connection::open(&previous)?.execute_batch(
-        "DROP TABLE archive_exchange_staged_pages;
-         DROP TABLE archive_exchange_usage;
-         DROP TABLE archive_exchange_staging_limit;
-         DROP INDEX archive_exchange_staged_object;",
-    )?;
-    let bytes = fs::read(&previous)?;
-    for args in [
-        vec!["init"],
-        vec!["status"],
-        vec!["import-status", &a],
-        vec!["import", "first-start", "--expected-head", &a],
-        vec!["import-cancel", &a],
-    ] {
-        let rejected = Cli(&previous, root).invoke(&args)?;
-        assert!(!rejected.status.success());
-        let diagnostic: Value = serde_json::from_slice(&rejected.stderr)?;
-        assert_eq!(diagnostic["code"], "unsupported_archive_schema");
-        assert_eq!(fs::read(&previous)?, bytes);
-    }
-    Ok(())
-}
-
-#[test]
-fn import_cancel_preserves_a_missing_path_and_rejects_an_empty_file() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let path = root.join("archive.sqlite");
-    let cli = Cli(&path, root);
-    let head = Id::blob(b"import head").to_string();
-    let args = ["import-cancel", &head];
-    assert_eq!(cli.run(&args)?["cancelled"], false);
-    assert!(!path.exists());
-    fs::File::create_new(&path)?;
-    let rejected = cli.invoke(&args)?;
-    assert!(!rejected.status.success());
-    let diagnostic: Value = serde_json::from_slice(&rejected.stderr)?;
-    assert_eq!(diagnostic["code"], "unsupported_archive_schema");
-    assert!(fs::read(&path)?.is_empty());
-    Ok(())
-}
-
-#[test]
 fn archive_open_checks_object_definitions_and_rejects_retired_layouts() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let current = root.join("current.sqlite");
+    let current = root.join("current.nao");
     let cli = Cli(&current, root);
     cli.run(&["init"])?;
     let db = rusqlite::Connection::open(&current)?;
@@ -2724,38 +2451,41 @@ fn archive_open_checks_object_definitions_and_rejects_retired_layouts() -> Resul
     );
     db.pragma_update(None, "user_version", 42)?;
     db.execute_batch(
-        "DROP VIEW available_releases;
-         CREATE VIEW available_releases AS SELECT head FROM releases
-         -- Exclude withdrawn releases.
-         except /* set difference */ SELECT head FROM suspended_releases;",
+        "DROP INDEX archive_seals_lookup;
+         CREATE INDEX archive_seals_lookup ON archive_seals
+         -- Match the complete local revision.
+         (source,parents,high_water, /* erased */ withdrawal_serial);",
     )?;
     drop(db);
     cli.run(&["snapshot", "working"])?;
     let status = cli.run(&["status"])?;
     rusqlite::Connection::open(&current)?.execute_batch(
-        "DROP INDEX archive_exchange_staged_object;
-         CREATE INDEX archive_exchange_staged_object on archive_exchange_staged ( id, head );",
+        "DROP INDEX archive_seals_lookup;
+         CREATE INDEX archive_seals_lookup on archive_seals (source,parents,high_water,withdrawal_serial);",
     )?;
     assert_eq!(cli.run(&["status"])?, status);
     cli.run(&["init"])?;
 
     for change in [
-        "ALTER TABLE archive_exchange_usage ADD COLUMN obsolete TEXT",
+        "ALTER TABLE archive_omissions ADD COLUMN obsolete TEXT",
         "CREATE TABLE attempts(id TEXT PRIMARY KEY,request BLOB)",
-        "DROP TRIGGER archive_catalog_append",
+        "DROP TRIGGER custody_log_absence",
+        "CREATE TABLE archive_deposits(serial INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE archive_point_only(id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID",
         "CREATE TABLE reservation_ledger(singleton INTEGER PRIMARY KEY, id TEXT)",
-        "DROP VIEW available_releases; CREATE VIEW available_releases AS SELECT head FROM releases",
+        "CREATE TABLE archive_exchange_sessions(head TEXT PRIMARY KEY)",
         "CREATE TABLE rep_search_selection(singleton INTEGER PRIMARY KEY,head TEXT)",
-        "DROP INDEX archive_exchange_staged_object",
-        "DROP INDEX custody_restricted_heads;
-         CREATE INDEX custody_restricted_heads ON custody_heads(id)
-         WHERE json_extract(CAST(data AS TEXT),'$.restricted ')=1",
+        "DROP INDEX archive_seals_lookup",
+        "DROP TRIGGER archive_seal_index_parents;
+         CREATE TRIGGER archive_seal_index_parents AFTER INSERT ON archive_seals
+         BEGIN INSERT OR IGNORE INTO archive_seal_parents SELECT NEW.source,value FROM json_each(NEW.parents,'$ '); END",
+        "CREATE INDEX custody_restricted_heads ON custody_heads(id)",
         "CREATE TABLE rep_search_schema(version INTEGER PRIMARY KEY CHECK(version=8));
          INSERT INTO rep_search_schema VALUES(8)",
         "CREATE TABLE obsolete(value TEXT)",
         "PRAGMA application_id=0",
     ] {
-        let path = root.join("incompatible.sqlite");
+        let path = root.join("incompatible.nao");
         fs::copy(&current, &path)?;
         rusqlite::Connection::open(&path)?.execute_batch(change)?;
         let before = fs::read(&path)?;
@@ -2793,9 +2523,9 @@ fn research_handoffs_include_followups_to_followups_at_the_pinned_horizon() -> R
     ] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let source = root.join("source.sqlite");
+        let source = root.join("source.nao");
         let cli = Cli(&source, root);
-        let peer = root.join("peer.sqlite");
+        let peer = root.join("peer.nao");
         let put = |kind: &str, text: &str, inputs: Value| {
             document(
                 root,
@@ -2827,11 +2557,10 @@ fn research_handoffs_include_followups_to_followups_at_the_pinned_horizon() -> R
         fs::write(root.join("source.txt"), second)?;
         let followup = capture(identifier(&evidence["occurrence"]))?;
         let head = cli.run(&["snapshot", "--continue"])?;
-        for (cut, name, complete_chain) in
-            [(&old, "first.json", false), (&head, "second.json", true)]
+        for (cut, name, complete_chain) in [(&old, "first.nao", false), (&head, "second.nao", true)]
         {
-            cli.run(&["export", identifier(cut), name])?;
-            Cli(&peer, root).run(&["import", name, "--expected-head", identifier(cut)])?;
+            cli.run(&["extract", identifier(cut), name])?;
+            Cli(&peer, root).run(&["merge", name, "--expected-head", identifier(cut)])?;
             for db in [&source, &peer] {
                 let inspect = |budget| {
                     Cli(db, root).run(&[

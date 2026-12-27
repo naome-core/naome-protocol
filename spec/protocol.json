@@ -3,33 +3,42 @@
     "authority": "This edition and its pinned resources define the protocol. The paper is explanatory. The profile bytes are immutable. For this edition use generated.kinds for supported assignments and rules.research for canonical JSON. A historical label in the profile cannot authorize interpretation. No automatic migration or fallback.",
     "edition": "version is the package version. format identifies this specification layout. It adds no field to an archive or message.",
     "interfaces": "nao specification returns this index. Use --module NAME for a fragment, --resolve for the complete edition or both to resolve one module with its prerequisites. Use --resource PATH for original bytes from resources. The Rust API exposes specification::module, specification::resolve and specification::resource.",
-    "limits": "Use generated.capabilities for the native limits, method bindings, diagnostics and policy roles. max_items, max_links and related names refer to its science object. Numbers of bytes count octets. Science defaults are under science.default_limits and policy maxima under generated.science_ceilings. For portable methods use science.wasm. For transport use exchange. Interpret each bound as inclusive unless stated otherwise.",
+    "limits": "Use generated.capabilities for the native limits, method bindings, diagnostics and policy roles. max_items, max_links and related names refer to its science object. Numbers of bytes count octets. Science defaults are under science.default_limits and policy maxima under generated.science_ceilings. For portable methods use science.wasm. For .nao files use the archive object. Interpret each bound as inclusive unless stated otherwise.",
     "lookup": "Extract schema as a standalone JSON Schema document. Select a root by adding a local $ref, for example {\"$ref\":\"#/$defs/Document\"}. Use schema.$defs for fields and rules for their meaning. For a science Profile select Definition at fields.definition and Op at each step. Look up the corresponding type, op or test in rules.definitions, rules.instructions or rules.observations. For a Policy select Policy. SignedTestPolicy, SignedTestClaim, SignedTestArgument and SignedTestAssessment specialize the four documents in rules.signed_tests. SavedQuery is the canonical original_query, with all defaults materialized.",
     "name": "NAOME Research Evidence Protocol",
     "resolution": "Pin the exact protocol.json bytes independently. For a selected module visit requires recursively before the module, once per name. For the complete edition select all modules. Resolve path and listed resources relative to this index, confined to its directory. Reject missing names, cycles, duplicate object keys and mismatched SHA-256 or blob id. Hash exact bytes, including final newlines. Each module is a UTF-8 JSON object fragment of this edition. Starting from the index, merge objects recursively. A repeated key requires two objects, never replace arrays or scalar values. Resolve local schema references against the merged schema root. Ignore unselected metadata for loading. Every selected reference must resolve within this closure. All modules inherit format and version from this index.",
-    "resources": "Paths are relative to spec/. Verify exact bytes using sha256 before interpretation. id is the domain-separated blob ID. The kit contains its own vectors. examples/exchange.json is a complete trusted bundle. vectors are fixed examples, including exact UTF-8 input strings.",
+    "resources": "Paths are relative to spec/. Verify exact bytes using sha256 before interpretation. id is the domain-separated blob ID. The kit contains its own vectors. The vectors sections contain fixed examples, including exact UTF-8 input strings.",
     "scope": "Schemas describe structural forms for writers. Require the dependent constraints in rules as well, including edge cardinality, exact numeric representation, authority, canonical field order and budgets. Schema acceptance alone grants no admission. Property names are literal. Use arbitrary precision. Reject duplicate research keys before schema validation."
   },
   "format": "naome-protocol/1",
   "modules": {
+    "archive": {
+      "id": "1:1:9882579b68f696dd12857522e7c75d7487182b44147a6948031c2c010892226b",
+      "path": "modules/archive.json",
+      "requires": [
+        "encoding"
+      ],
+      "resources": [],
+      "sha256": "29c86ee5e3dce807ac6cdad680f7b92f92819be42a7025ae09255cf3f07bab8b"
+    },
     "assessment": {
-      "id": "1:1:60a216562d9303375c4c45c67edd935b7102db95bc6b33055c185da8c5a73083",
+      "id": "1:1:6b08c5d5f0e01d58d560518ddadf0a03bb1c6bf221f767cf39b6f1ee268b6fbb",
       "path": "modules/assessment.json",
       "requires": [
         "corrections",
-        "exchange"
+        "archive"
       ],
       "resources": [],
-      "sha256": "62df5250883b9546f7dcbb95b5b94c14de2597641d14d59aca0dcbea55905172"
+      "sha256": "bbb495e91793f1d2ddfc92f5e9142c36b5c06ca17d4a85053a4a6c05a8219db2"
     },
     "conformance": {
-      "id": "1:1:79266c93beed9facab120eb2dab6cd4996a8102037c14ca0ee507438e735a455",
+      "id": "1:1:4d0923d1da682722af6b62745aa741b05ef74f75910206b5b421b19c5c7ec3e2",
       "path": "modules/conformance.json",
       "requires": [
         "assessment"
       ],
       "resources": [],
-      "sha256": "b21dc1c3a74e77818c6f63cb334380eded816a9ed8c2b99a25d55b2e5fd295e8"
+      "sha256": "8ee6a844a1e11691a104be6fb78c514e270c631f7087b88e2ae4c67268a70f7e"
     },
     "corrections": {
       "id": "1:1:56b90333b8a081b7eca895182999c66e7e3c0198d1255eab35131c472e6d18d8",
@@ -59,32 +68,17 @@
       "resources": [],
       "sha256": "6c70736200e441b0af06131ac4b615d388a2dd190cfc3ccce81e3d6e1f7b38a5"
     },
-    "exchange": {
-      "id": "1:1:2542f65afdd7f166949fd1b36f36116626a0a5283094b479c233e7221348c1b4",
-      "path": "modules/exchange.json",
-      "requires": [
-        "encoding"
-      ],
-      "resources": [
-        "examples/exchange.json"
-      ],
-      "sha256": "c2ce98a504382ca969fbdec603f575394a35926b755eb8f2ab84422388645e12"
-    },
     "science": {
-      "id": "1:1:a31f66493a4a60a3f774683028b3c462bc771b1fa20fcb7eca014c8cc9880be3",
+      "id": "1:1:86a3cc3a241996b7284fba7a26785f6ecc0b253330e04c6896029513935a075e",
       "path": "modules/science.json",
       "requires": [
         "evidence"
       ],
       "resources": [],
-      "sha256": "4c39967a7420380303c256237a9b0dc5f7eff905cc32632250a4ee7afee146f3"
+      "sha256": "d3e9faeda35315b2b2779a046ac21f496efc4214d05c9812b3775a38670c894c"
     }
   },
   "resources": {
-    "examples/exchange.json": {
-      "id": "1:1:7b9bf8f16d6fea5a629605596794612732a3f32b3dd12bcdd6cf205019b8b8b9",
-      "sha256": "91d1a16c1ef7733f5896709c0817e9dd2056d69800658390e0761b6e8e9a3b82"
-    },
     "kits/A.json": {
       "id": "1:1:a729da6374cb63d4476cc0dda08d460e689f4e1ea295d49696f78580326afb7e",
       "sha256": "f87ef8993aa75c1a1a0f79590a6652409d01a523bf657a952d51c86f3811cacf"

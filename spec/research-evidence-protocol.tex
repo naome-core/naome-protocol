@@ -117,7 +117,7 @@ Suppose two research systems agree that a reading was recorded faithfully. One h
 
 A claim is a proposition about a subject in a stated scope. An argument offers evidence and assumptions for that proposition under an inference rule. Its warrant explains why that rule applies. A profile defines the vocabulary and tests. The recipient's policy determines which rules, evidence and authorities it admits. A snapshot identifies the archive view. The resulting receipt records the checks, dependencies, judgement and open questions.
 
-The protocol separates representing an investigation from assessing its conclusions. An archive can hold original sources, exploratory notes, proofs and competing interpretations. An assessment needs an applicable rule and the evidence or attestations that the recipient's policy requires. A recipient can preserve and forward an unfamiliar profile and leave its interpretation open. Evaluation applies to the requested claim or check under the named rule.
+A laboratory works in a portable \texttt{.nao} archive. It can select a study into a fresh archive of the same kind. An independently obtained snapshot identifier lets a recipient check which records belong to the study. The recipient verifies the contents before combining them with local evidence and chooses which methods to apply. An unfamiliar method can remain available for later interpretation.
 
 \topic{A model of assessment}
 An archive contains immutable records and original source bytes. A record can cite a particular version and locate a passage or a range within it. Directed links identify the premises of an inference. A signature is a separate assertion about a record. A new interpretation or a correction adds an assertion while leaving its subject available for inspection, subject to continuing access.
@@ -165,7 +165,7 @@ $L_2$ & The erratum defeats that warrant. The original conditional support remai
 \end{papertable}
 
 \topic{Withholding the watch register}
-Suppose a second archive receives the signed review and an inventory naming the watch register but lacks permission to inspect the register. A trusted custodian may certify that the withheld record cannot itself be a correction notice. A recipient who accepts this limited classification can finish a notice search and still lack a required source for the opening date. The independent evidence for authorisation remains usable.
+Suppose a second laboratory receives the signed review in an archive whose inventory identifies the watch register. The archive omits the register itself. A trusted custodian may certify that the withheld record cannot itself be a correction notice. A recipient who accepts this limited classification can finish a notice search and still lack a required source for the opening date. The independent evidence for authorisation remains usable.
 
 A recipient who has no basis for accepting that classification has a different problem. The unavailable record could contain a relevant notice. Requiring a complete notice search can leave both judgements open. Listing the unavailable source alone would obscure why the two recipients disagree.
 
@@ -222,7 +222,7 @@ The distinction between $H$ and $J$ is consequential when information is withhel
 
 \clearpage
 \papersection{Competing explanations of one measurement}
-The East archive holds $S_0$. West receives $N$. During a partition East can replay $S_0$. Suppose it has no signed West inventory witness within the policy's maximum age. A query requiring current West notices then leaves standing unresolved. A still-valid local witness covering the required inventory can satisfy that check offline. Once East receives $N$ and its grounds, both archives reproduce $S_1$ under the same policy and evidence view. East then receives a rival, $M$, assigning a $+10$ micrometre bias to the same $K$, mode and event interval. Until reconciliation, East has both notices and West has only $N$. Each notice binds its issuer, evidence and effective interval, which can precede publication.
+East can replay $S_0$ offline while West examines $N$. Suppose it has no signed West inventory witness within the policy's maximum age. A query requiring current West notices then leaves standing unresolved. A still-valid local witness covering the required inventory can satisfy that check offline. Once East verifies the archive containing $N$ and its grounds, both laboratories reproduce $S_1$ under the same policy and evidence view. East then receives a rival, $M$, assigning a $+10$ micrometre bias to the same $K$, mode and event interval. Until reconciliation, East has both notices and West has only $N$. Each notice binds its issuer, evidence and effective interval, which can precede publication.
 
 \begin{papertable}{Gauge intervals, scores and claim standing by archive view. Bounds are in micrometres. Notice $N$ subtracts 80 and $M$ subtracts 10. Within each branch the two scores agree and the two claims have the same standing.}{tab:gauge-views}{12}{F{0.12}M{0.145}M{0.145}M{0.145}M{0.145}M{0.115}E{0.185}}
 \tablehead{\textbf{View} & \textbf{Gauge A} & \textbf{Gauge B} & \textbf{Hull $H$} & \textbf{Joint $J$} & \textbf{Scores} & \textbf{Claims}}
@@ -234,7 +234,7 @@ $S_2$ & See $N,M$ & See $N,M$ & See $N,M$ & See $N,M$ & Varies & Contested \\
 \bottomrule
 \end{papertable}
 
-At the reconciled snapshot $S_2$, both archives admit the two accounts with equal standing. Table~\ref{tab:gauge-views} gives the result conditional on each notice. The overall result for each claim is \emph{contested}. Each receipt binds the evidence head, policy and the claim's measurement argument. It records both branches keyed by notice, the scope checks and the open question of which calibration applies. A decision for a particular use can select a branch and record the authority for that choice.
+A joint snapshot $S_2$ names both parent views. Suppose both laboratories admit the two accounts with equal standing. Table~\ref{tab:gauge-views} gives the result conditional on each notice. The overall result for each claim is \emph{contested}. Each receipt binds the evidence head, policy and the claim's measurement argument. It records both branches keyed by notice, the scope checks and the open question of which calibration applies. A decision for a particular use can select a branch and record the authority for that choice.
 
 As a separate variant, replace $N$ with a $+40$ micrometre correction, retaining $M$. Its joint bounds $[190,240]$ span the threshold. Only the $M$ branch establishes $C$. Overall $C$ is \emph{unresolved} under this two-branch argument. An additional argument that establishes $C$ across both cases can supply the missing warrant.
 
@@ -257,17 +257,17 @@ PROV-O describes relations among entities, activities and agents. FAIR identifie
 
 Micropublications connect scientific statements with arguments and supporting material. Assumption-based truth maintenance tracks the assumptions under which conclusions follow. NAOME shares the concern for explicit support. It also makes an incomplete search for notices, restricted disclosure and the recipient's choice of methods part of the assessment problem. \src{7,8}
 
-\topic{Limits of an exchange}
+\topic{Limits of disclosure}
 A method supplied as data still needs an interpreter, a resource allowance and review of its scientific adequacy. A failed computation can reflect an exhausted allowance. An apparently successful calculation can rely on a mislabelled sample. Signed reports of a physical action cannot distinguish two worlds that produce the same logs when the actuator fails in only one. Independent observation may be necessary.
 
-Confidentiality limits which tests can be repeated. Previously disclosed copies can outlive a withdrawal. Unrecorded common causes can invalidate a proposed comparison even if all declared inputs are disjoint. A method that performs well on a protected study has evidence for those conditions only.
+A proof of membership establishes inclusion in one inventory. It cannot establish that the laboratory disclosed every relevant result. Permission to inspect one item at one snapshot confers no right to train on it or pass it on. Disclosed copies may outlive a withdrawal. Unrecorded common causes can invalidate a proposed comparison even if all declared inputs are disjoint. A method that performs well on a protected study has evidence for those conditions only.
 
 \clearpage
 \papersection{Proposed independent evaluation}
 Can a second investigator recover the warrant, identify what remains open and continue the investigation after the sender disconnects? The following study separates agreement about record identity from agreement about the science.
 
 \topic{Design}
-Two teams would independently implement readers and writers from the technical specification and pinned examples. Before exchange, an adjudicator would fix held-out claims, evidence, allowed disclosures, policies, budgets and reference judgements. Each team would receive the other's material in a fresh archive. A comparison arm would receive the same permitted sources and provenance links without the structured assessments. Counterbalance order and use separate cases to limit learning across arms.
+Two teams would independently implement readers and writers from the technical specification and pinned examples. Before exchange, an adjudicator would fix held-out claims, evidence, allowed disclosures, policies, budgets and reference judgements. Each team would receive the other's archive and an independently authenticated snapshot identifier. A comparison arm would receive the same permitted sources and provenance links without the structured assessments. Counterbalance order and use separate cases to limit learning across arms.
 
 \topic{Cases and observations}
 For the bridge, vary access to the watch register and trust in its classification independently. Ask each team to identify the missing source, recover both readings and explain the effect of the erratum on each claim. For the gauges, supply the original readings, one correction, rival corrections and the hull alone in separate views. Include an unaffected event outside the correction interval. Ask each team to replay the first judgement after receiving the later evidence.
@@ -275,7 +275,7 @@ For the bridge, vary access to the watch register and trust in its classificatio
 Vary interruption, repeated delivery and resource limits separately from the evidence. Check whether each team distinguishes an incomplete search from evidence of absence. Include a new interpretation proposed after the readers were built. Have an independent specialist judge whether the chosen procedure actually addresses the question.
 
 \topic{Outcomes and interpretation}
-Predefine the primary measure as the proportion of cases with the correct conclusion, its required sources and all remaining obligations. Separately report false exclusions of affected uses, unnecessary reopenings, inappropriate disclosures, replay failures and work to resume an interrupted exchange. Report paired differences with uncertainty by case family. Treat shared errors against the independent key as failures even if both teams agree.
+Predefine the primary measure as the proportion of cases with the correct conclusion, its required sources and all remaining obligations. Separately report false exclusions of affected uses, unnecessary reopenings, inappropriate disclosures, replay failures and work to repeat an interrupted merge. Report paired differences with uncertainty by case family. Treat shared errors against the independent key as failures even if both teams agree.
 
 A subsequent study with separately held editions or instruments could test whether the recorded dependencies capture real practice. Synthetic agreement alone cannot establish that. The proposed contribution is a way for research systems to state why they reached a judgement, to isolate the assumptions that changed and to leave a successor enough evidence to challenge it.
 \clearpage

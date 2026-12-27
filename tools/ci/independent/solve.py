@@ -1,4 +1,4 @@
-"""Blind evaluation of packet collections. No adjudication key is read here."""
+"""Blind evaluation of archive collections. No adjudication key is read here."""
 
 import argparse
 import re
@@ -9,19 +9,20 @@ from assessment import Evaluation, Horizon
 from wire import Protocol, compact, read, require
 
 
-def solve(p, cases, packets, *, trusted):
+def solve(p, cases, archives):
     p.validate("Cases", cases)
     require(cases, "empty suite")
     groups = defaultdict(list)
     for name, row in cases.items():
-        require(name and re.fullmatch(r"[a-zA-Z0-9-][a-zA-Z0-9.-]*", row["packet"]), "case or packet name")
-        groups[row["packet"]].append((name, row["query"]))
+        require(name and re.fullmatch(r"[a-zA-Z0-9-][a-zA-Z0-9.-]*", row["archive"]), "case or archive name")
+        groups[row["archive"]].append((name, row["query"]))
     submissions, errors = {}, {}
     for filename, rows in groups.items():
-        path = packets / filename
-        require(not path.is_symlink() and path.is_file(), "not a regular packet file")
-        require(path.stat().st_size <= p.caps["exchange"]["bundle_bytes"], "bundle too large")
-        horizon = Horizon.from_bundle(p, path.read_bytes(), trusted=trusted)
+        path = archives / filename
+        require(not path.is_symlink() and path.is_file(), "not a regular archive file")
+        heads = {cases[name]["head"] for name, _ in rows}
+        require(len(heads) == 1, "conflicting archive pins")
+        horizon = Horizon.from_file(p, path, heads.pop())
         for name, query in rows:
             try:
                 ev = Evaluation(horizon, query)
@@ -38,13 +39,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("spec", "cases", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--packets", type=Path)
+    parser.add_argument("--archives", type=Path)
     parser.add_argument("--sha256")
-    parser.add_argument("--trusted-sender", action="store_true", required=True)
     args = parser.parse_args()
     p = Protocol(args.spec, args.sha256)
     cases = read(args.cases.read_bytes())
-    submissions, errors = solve(p, cases, args.packets or args.cases.parent, trusted=args.trusted_sender)
+    submissions, errors = solve(p, cases, args.archives or args.cases.parent)
     args.out.write_bytes(compact(submissions))
     print(compact(dict(submitted=len(submissions), errors=errors)).decode())
     if errors:
