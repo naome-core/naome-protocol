@@ -19,7 +19,7 @@ pub(crate) enum CorrectionImpact {
 }
 
 pub(crate) struct DependencyCorrection<'a> {
-    source: Id,
+    pub(super) source: Id,
     scope: Option<Scope>,
     rule: Option<Box<SelectorRule<'a>>>,
 }
@@ -109,7 +109,7 @@ impl<'a> DependencyCorrection<'a> {
         else {
             return;
         };
-        let Ok(keys) = policy.field::<super::RoleKeys>("keys") else {
+        let Ok(keys) = policy.role_keys() else {
             return;
         };
         if let Some(trusted) = keys.get("notice") {
@@ -378,13 +378,11 @@ impl<'a> DependencyCorrection<'a> {
     }
 }
 
-pub(crate) type CorrectionKeys = BTreeMap<String, BTreeMap<Id, BTreeSet<PublicKey>>>;
+pub(crate) type CorrectionKeys =
+    BTreeMap<String, BTreeMap<Id, crate::profile::unique_json::UniqueSet<PublicKey>>>;
 
 pub(crate) fn correction_keys(policy: &Document) -> Result<CorrectionKeys> {
-    match policy.fields.get("input_correction_keys") {
-        Some(_) => policy.field("input_correction_keys"),
-        None => Ok(BTreeMap::new()),
-    }
+    policy.field_or_default("input_correction_keys")
 }
 
 pub(super) fn correction_signature<'a>(
@@ -405,7 +403,7 @@ pub(super) fn correction_signature<'a>(
             &notice.scope,
             "input-correction",
             crate::profile::RESEARCH_POLICY,
-            trusted,
+            &trusted.0,
         )
         .is_ok()
         .then_some(signature)
@@ -416,8 +414,7 @@ pub(super) fn correction_signature<'a>(
 pub(super) struct ForwardedCorrections {
     pub(super) receipt: Id,
     authorities: BTreeSet<(Id, Id)>,
-    arguments: BTreeSet<Id>,
-    witnesses: BTreeSet<super::SourceUse>,
+    pub(super) transcript: super::Receipt,
 }
 
 impl ForwardedCorrections {
@@ -430,15 +427,17 @@ impl ForwardedCorrections {
         }
         let receipt = argument.one("receipt").ok()?;
         let document = view.doc(receipt, Kind::Assessment).ok()?;
+        if document.one("policy").ok() != Some(view.policy_id) {
+            return None;
+        }
+        view.signed(receipt, &document.scope, "assessor").ok()?;
         let transcript = super::replay::delegated_transcript(document).ok()??;
-        if document.one("policy").ok() != Some(view.policy_id)
-            || !transcript.horizon_complete
+        if !transcript.horizon_complete
             || transcript.argument_evidence.is_empty()
             || transcript.applicable_notices.is_empty()
         {
             return None;
         }
-        view.signed(receipt, &document.scope, "assessor").ok()?;
         let prior = view
             .evidence
             .horizon
@@ -463,12 +462,7 @@ impl ForwardedCorrections {
         Some(Self {
             receipt,
             authorities,
-            arguments: transcript
-                .argument_evidence
-                .iter()
-                .map(|p| p.argument)
-                .collect(),
-            witnesses: transcript.contributing_sources(),
+            transcript,
         })
     }
 
@@ -482,24 +476,14 @@ impl ForwardedCorrections {
         if !self.authorities.contains(&(entry.id, entry.signature)) {
             return Ok(false);
         }
-        // Additional premises retain their own correction exposure at the new horizon.
+        // A complete native report binds the exact arguments and witness pairs.
+        // Every other premise still needs checking at the new horizon.
         let impact =
             entry
                 .correction
                 .exposure_where(view, &[argument], premises, |owner, edge| {
-                    if owner != self.receipt {
-                        return true;
-                    }
-                    match edge.role.as_str() {
-                        "argument" => !self.arguments.contains(&edge.target),
-                        "source-witness" => !edge.qualifier.parse().is_ok_and(|source| {
-                            self.witnesses.contains(&super::SourceUse {
-                                record: edge.target,
-                                source,
-                            })
-                        }),
-                        _ => true,
-                    }
+                    owner != self.receipt
+                        || !matches!(edge.role.as_str(), "argument" | "source-witness")
                 })?;
         Ok(impact == CorrectionImpact::Outside)
     }

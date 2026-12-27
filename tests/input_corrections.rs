@@ -1,5 +1,3 @@
-#![cfg(feature = "cli")]
-
 pub mod support;
 use support::{assert_rejected, assert_standing, assert_verified};
 
@@ -1027,7 +1025,9 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
 #[test]
 fn compact_explanation_pages_can_match_notices_to_other_pages_dependencies() -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
-    let a = Archive::memory()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("evidence.nao");
+    let a = Archive::open(&path)?;
     let public = Id::blob(PUBLIC);
     let claim = a.blob(b"claim", public)?.id;
     let premise = a.blob(b"premise", public)?.id;
@@ -1041,12 +1041,43 @@ fn compact_explanation_pages_can_match_notices_to_other_pages_dependencies() -> 
     for n in 0..7 {
         first.record(Kind::Occurrence, json!({"index": n}), vec![])?;
     }
-    let second = Study { archive: &a };
-    let notice = second.record(Kind::Notice, json!({}), vec![link("target", premise)])?;
-    second.record(Kind::Notice, json!({}), vec![link("target", unrelated)])?;
+    let mut expected = BTreeSet::new();
+    for role in ["target", "calibration", "source-version"] {
+        expected.insert(first.record(Kind::Notice, json!({}), vec![link(role, premise)])?);
+    }
+    let citation = first.record(
+        Kind::Notice,
+        json!({}),
+        vec![
+            link("target", unrelated),
+            link("evidence", premise),
+            link("selector-profile", claim),
+        ],
+    )?;
     let snapshot = a.snapshot("study", Default::default())?;
     let full = a.argument_graph(&snapshot, claim, "read", 100, 48)?;
-    assert_eq!(full["candidate_notices"], json!([notice]));
+    assert_eq!(full["candidate_notices"], json!(expected));
+    assert_eq!(
+        full["notice_targets"][citation.to_string()],
+        json!([unrelated])
+    );
+    #[cfg(feature = "cli")]
+    {
+        let cli = support::run_json(
+            dir.path(),
+            &path,
+            &[
+                "explain",
+                &snapshot.id()?.to_string(),
+                &claim.to_string(),
+                "--budget",
+                "100",
+                "--depth",
+                "48",
+            ],
+        )?;
+        assert_eq!(cli, full);
+    }
     let mut visited = BTreeSet::<Id>::new();
     let mut links = BTreeMap::<Id, BTreeSet<Id>>::new();
     let mut after = None;

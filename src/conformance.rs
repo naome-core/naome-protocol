@@ -19,6 +19,7 @@ use std::{
 };
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Case {
     pub family: String,
     pub archive: String,
@@ -77,6 +78,7 @@ impl<T> From<BTreeMap<String, T>> for CaseMap<T> {
 pub type Cases = CaseMap<Case>;
 /// An independently specified observation in the checks for one submitted argument.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RequiredCheck {
     argument: Id,
     test: String,
@@ -104,8 +106,10 @@ struct ExpectedArgument {
     conditional_result: Option<Standing>,
     source_required: bool,
     /// Adjudicated citations. When citations are optional, a report may name any subset.
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     sources: BTreeSet<SourceUse>,
     /// Required scientific tests that passed without a citation.
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     uncited_required_tests: BTreeSet<String>,
     applicable_notices: Vec<ExpectedNotice>,
     reviews: Vec<ExpectedReview>,
@@ -117,9 +121,12 @@ struct ExpectedArgument {
 pub struct ExpectedEvidence {
     verdict: String,
     head: Id,
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     visible_notices: BTreeSet<Id>,
+    #[serde(deserialize_with = "crate::profile::unique_json::sets")]
     notice_classifications: BTreeMap<Id, BTreeSet<Id>>,
     checks: Vec<RequiredCheck>,
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     tasks: BTreeSet<OpenTaskKey>,
     arguments: Vec<ExpectedArgument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -507,6 +507,7 @@ impl Archive {
         );
         Ok((Document::decode(&r)?, r.profile))
     }
+    /// Resolve the graph under one read transaction, including all access checks.
     pub fn explain(
         &self,
         s: &Snapshot,
@@ -515,14 +516,7 @@ impl Archive {
         budget: usize,
         depth: usize,
     ) -> Closure {
-        self.dependency_walk(
-            roots,
-            budget,
-            depth,
-            |_, _| false,
-            |id| self.resolve(s, id, purpose),
-        )
-        .closure
+        InventoryReader::materialized(self, s).explain(roots, purpose, budget, depth)
     }
     pub(crate) fn explain_for_review(
         &self,
@@ -547,7 +541,7 @@ impl Archive {
         value_only: impl FnMut(Id, &Record) -> bool,
         resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> DependencyWalk {
-        self.walk_dependencies(roots, budget, depth, value_only, resolve)
+        self.with_read_view(|| self.walk_dependencies(roots, budget, depth, value_only, resolve))
             .unwrap_or_else(|error| DependencyWalk {
                 closure: Closure {
                     visited: BTreeSet::new(),
@@ -589,12 +583,18 @@ impl Archive {
     ) -> Result<DependencyWalk> {
         let mut walk = DependencyWalk::default();
         let result = &mut walk.closure;
-        let mut queue: VecDeque<_> = roots.iter().map(|id| (*id, 0)).collect();
+        // The first breadth-first encounter has minimum depth. Schedule it
+        // once even when many records share a source or a grant.
+        let mut scheduled = BTreeSet::new();
+        let mut first = |id: &Id| scheduled.insert(*id);
+        let mut queue: VecDeque<_> = roots
+            .iter()
+            .copied()
+            .filter(&mut first)
+            .map(|id| (id, 0))
+            .collect();
         let mut examined = 0;
         while let Some((id, d)) = queue.pop_front() {
-            if result.visited.contains(&id) || result.frontier.contains_key(&id) {
-                continue;
-            }
             if examined >= budget || d > depth {
                 if examined >= budget {
                     walk.step_budget.insert(id);
@@ -608,8 +608,7 @@ impl Archive {
             examined += 1;
             match inputs(id) {
                 Ok(inputs) => {
-                    result.visited.insert(id);
-                    queue.extend(inputs.into_iter().map(|i| (i, d + 1)));
+                    queue.extend(inputs.into_iter().filter(&mut first).map(|i| (i, d + 1)))
                 }
                 Err(e) if e.is::<InventoryBudgetExceeded>() || e.is::<ArchiveFailure>() => {
                     return Err(e);
@@ -619,6 +618,10 @@ impl Archive {
                 }
             }
         }
+        for id in result.frontier.keys() {
+            scheduled.remove(id);
+        }
+        result.visited = scheduled;
         Ok(walk)
     }
     #[allow(clippy::too_many_arguments)]

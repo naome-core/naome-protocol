@@ -2,44 +2,91 @@
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Serialize, Serializer};
 use serde_json::{Number, Value};
-use std::{collections::BTreeMap, fmt, marker::PhantomData};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+};
+
+/// Use on sets nested in document fields. Reject repeats before losing multiplicity.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "Vec<T>")]
+pub(crate) struct UniqueSet<T: Ord>(pub BTreeSet<T>);
+
+impl<T: Ord> TryFrom<Vec<T>> for UniqueSet<T> {
+    type Error = &'static str;
+
+    fn try_from(values: Vec<T>) -> Result<Self, Self::Error> {
+        let n = values.len();
+        let set = BTreeSet::from_iter(values);
+        (set.len() == n)
+            .then_some(Self(set))
+            .ok_or("duplicate set member")
+    }
+}
+
+pub(crate) fn set<'de, D: Deserializer<'de>, T: Ord + Deserialize<'de>>(
+    input: D,
+) -> Result<BTreeSet<T>, D::Error> {
+    UniqueSet::deserialize(input).map(|items| items.0)
+}
+
+pub(crate) fn sets<'de, D, K, T>(input: D) -> Result<BTreeMap<K, BTreeSet<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Ord + fmt::Debug + Deserialize<'de>,
+    T: Ord + Deserialize<'de>,
+{
+    let groups: BTreeMap<K, UniqueSet<T>> = named(input)?;
+    Ok(groups.into_iter().map(|(k, v)| (k, v.0)).collect())
+}
 
 pub(super) fn fields<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<BTreeMap<String, Value>, D::Error> {
-    input.deserialize_map(UniqueNames(JsonValue(false)))
+    input.deserialize_map(UniqueNames(JsonValue(false), PhantomData))
 }
 
-/// Decode named resources and case IDs before a map can overwrite an earlier entry.
-pub(crate) fn named<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+/// Decode names and record IDs before a map can overwrite an earlier entry.
+pub(crate) fn named<
+    'de,
+    D: Deserializer<'de>,
+    K: Ord + fmt::Debug + Deserialize<'de>,
+    V: Deserialize<'de>,
+>(
     input: D,
-) -> Result<BTreeMap<String, V>, D::Error> {
-    input.deserialize_map(UniqueNames(PhantomData::<V>))
+) -> Result<BTreeMap<K, V>, D::Error> {
+    input.deserialize_map(UniqueNames(PhantomData::<V>, PhantomData))
 }
 
-struct UniqueNames<S>(S);
+struct UniqueNames<S, K>(S, PhantomData<K>);
 
-impl<'de, S: Copy + DeserializeSeed<'de>> Visitor<'de> for UniqueNames<S> {
-    type Value = BTreeMap<String, S::Value>;
+impl<'de, S, K> Visitor<'de> for UniqueNames<S, K>
+where
+    S: Copy + DeserializeSeed<'de>,
+    K: Ord + fmt::Debug + Deserialize<'de>,
+{
+    type Value = BTreeMap<K, S::Value>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an object with unique keys")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let first = map.next_key::<String>()?;
+        let first = map.next_key::<K>()?;
         self.read(map, first)
     }
 }
 
-impl<S> UniqueNames<S> {
+impl<S, K> UniqueNames<S, K> {
     fn read<'de, M: MapAccess<'de>>(
         self,
         mut map: M,
-        mut next: Option<String>,
-    ) -> Result<BTreeMap<String, S::Value>, M::Error>
+        mut next: Option<K>,
+    ) -> Result<BTreeMap<K, S::Value>, M::Error>
     where
         S: Copy + DeserializeSeed<'de>,
+        K: Ord + fmt::Debug + Deserialize<'de>,
     {
         let mut fields = BTreeMap::new();
         while let Some(key) = next {
@@ -150,7 +197,10 @@ impl<'de> Visitor<'de> for JsonValue {
             None => None,
         };
         Ok(Value::Object(
-            UniqueNames(self).read(map, first)?.into_iter().collect(),
+            UniqueNames(self, PhantomData)
+                .read(map, first)?
+                .into_iter()
+                .collect(),
         ))
     }
 
@@ -313,7 +363,7 @@ impl<'de> Visitor<'de> for EnumFields {
         struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
         let first = map.next_key::<Name>()?.map(|Name(name)| name);
         let buffered = !matches!(first, Some(Cow::Borrowed(_)));
-        UniqueNames(JsonValue(buffered)).read(map, first.map(Cow::into_owned))
+        UniqueNames(JsonValue(buffered), PhantomData).read(map, first.map(Cow::into_owned))
     }
 }
 

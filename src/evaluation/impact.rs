@@ -29,116 +29,9 @@ impl Archive {
         policy: Option<Id>,
     ) -> Result<Impact> {
         self.with_read_view(|| {
-            if let Some(report) = self.indexed_input_impact(head, notice, budget, policy)? {
-                return Ok(report);
-            }
-            self.scan_impact(&self.inventory_reader(head)?, notice, budget, policy)
+            self.inventory_reader(head)?
+                .notice_impact(notice, budget, policy)
         })
-    }
-
-    fn indexed_input_impact(
-        &self,
-        head: Id,
-        notice: Id,
-        budget: usize,
-        policy: Option<Id>,
-    ) -> Result<Option<Impact>> {
-        let Ok(proof) = self.custody_head(head) else {
-            return Ok(None);
-        };
-        if !(1..=100_000).contains(&budget) {
-            return Ok(None);
-        }
-        let n = self.read_head(head, notice, "read")?;
-        if !DependencyCorrection::is_correction(&n) {
-            return Ok(None);
-        }
-        let source = n.one("source-version")?;
-        let federation = crate::store::custody::Federation::new([head].into())?;
-        let route = federation.review(&[(self, head)], source, budget)?;
-        if matches!(
-            route.outcome,
-            crate::store::custody::ReviewOutcome::Open { .. }
-        ) || !route.dependents.contains(&notice)
-        {
-            return Ok(None);
-        }
-        let horizon = self.inventory_reader(head)?;
-        let mut inventory = ReadInventory::default();
-        for id in route.dependents.iter().copied().filter(|id| id.is_record()) {
-            if !inventory.read(&horizon, id, true) {
-                return Ok(None);
-            }
-        }
-        let mut correction = DependencyCorrection::parse(&n, &horizon)?;
-        let authority = if let Some(id) = policy {
-            let policy = horizon.read(id)?;
-            ensure!(
-                policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-                "unsupported impact policy"
-            );
-            if let Some(inputs) = correction.selector_inputs(&horizon, &policy, budget) {
-                // Source backlinks alone omit challenges to a program and its
-                // inputs. Use the same complete custody cut for both searches.
-                let Some(mut extra) =
-                    horizon.notice_witnesses(proof.tree, &inputs, budget - inputs.len())?
-                else {
-                    return Ok(None);
-                };
-                extra.extend(&inputs);
-                if source.is_record() {
-                    extra.insert(source);
-                }
-                // Only an explicit range may narrow a whole-source read. A
-                // scalar citation needs its type to distinguish the two.
-                extra.extend(
-                    inventory
-                        .documents
-                        .values()
-                        .filter(|d| {
-                            d.kind == Kind::Occurrence
-                                && d.roles("source-input").any(|id| id == source)
-                        })
-                        .flat_map(|d| d.roles("type")),
-                );
-                if extra.len() > budget {
-                    return Ok(None);
-                }
-                for target in extra.into_iter().filter(|id| id.is_record()) {
-                    if !inventory.documents.contains_key(&target)
-                        && !inventory.read(&horizon, target, true)
-                    {
-                        return Ok(None);
-                    }
-                }
-                correction.bind_checked(
-                    &n,
-                    EvidenceView {
-                        horizon: &horizon,
-                        inventory: &inventory,
-                    },
-                    &policy,
-                    budget,
-                    &inputs,
-                    &ReadBudget::new(super::default_byte_limit()),
-                );
-            }
-            correction_signature(
-                &horizon,
-                &correction_keys(&policy)?,
-                notice,
-                &n,
-                inventory.attestations(notice),
-            )
-        } else {
-            None
-        };
-        let mut frontier = BTreeSet::new();
-        let docs = &inventory.documents;
-        let impacts = correction.trace_documents(docs, &mut frontier, |_| true);
-        Ok(Some(input_report(
-            head, notice, docs, impacts, frontier, None, authority,
-        )?))
     }
 
     pub fn impact(&self, s: &Snapshot, notice: Id, budget: usize) -> Result<Impact> {
@@ -155,27 +48,106 @@ impl Archive {
         policy: Option<Id>,
     ) -> Result<Impact> {
         self.with_read_view(|| {
-            if let Some(impact) = self.indexed_input_impact(s.id()?, notice, budget, policy)? {
-                Ok(impact)
-            } else {
-                self.scan_impact(
-                    &InventoryReader::materialized(self, s),
-                    notice,
-                    budget,
-                    policy,
-                )
-            }
+            InventoryReader::materialized(self, s).notice_impact(notice, budget, policy)
         })
     }
+}
 
-    fn scan_impact(
+/// Backlinks restrict the search only when custody proves complete coverage.
+/// The selector and its challenges must come from the same authorized view.
+struct IndexedInputs {
+    inventory: ReadInventory,
+    policy: Option<Document>,
+    selector: Option<BTreeSet<Id>>,
+}
+
+impl InventoryReader<'_> {
+    fn impact_policy(&self, id: Option<Id>) -> Result<Option<Document>> {
+        let Some(id) = id else { return Ok(None) };
+        let policy = self.read(id)?;
+        ensure!(
+            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
+            "unsupported impact policy"
+        );
+        Ok(Some(policy))
+    }
+
+    fn indexed_inputs(
         &self,
-        horizon: &InventoryReader<'_>,
         notice: Id,
+        correction: &DependencyCorrection<'_>,
         budget: usize,
         policy: Option<Id>,
-    ) -> Result<Impact> {
-        let n = horizon.read(notice)?;
+    ) -> Result<Option<IndexedInputs>> {
+        let head = self.id()?;
+        let Ok(proof) = self.archive.custody_head(head) else {
+            return Ok(None);
+        };
+        if !(1..=100_000).contains(&budget) {
+            return Ok(None);
+        }
+        let source = correction.source;
+        let federation = crate::store::custody::Federation::new([head].into())?;
+        let route = federation.review(&[(self.archive, head)], source, budget)?;
+        if matches!(
+            route.outcome,
+            crate::store::custody::ReviewOutcome::Open { .. }
+        ) || !route.dependents.contains(&notice)
+        {
+            return Ok(None);
+        }
+        let mut inventory = ReadInventory::default();
+        for id in route.dependents.iter().copied().filter(|id| id.is_record()) {
+            if !inventory.read(self, id, true) {
+                return Ok(None);
+            }
+        }
+        let policy = self.impact_policy(policy)?;
+        let selector = policy
+            .as_ref()
+            .and_then(|p| correction.selector_inputs(self, p, budget));
+        if let Some(inputs) = &selector {
+            // Source backlinks alone omit challenges to a program and its
+            // inputs. Use the same complete custody cut for both searches.
+            let Some(mut extra) =
+                self.notice_witnesses(proof.tree, inputs, budget - inputs.len())?
+            else {
+                return Ok(None);
+            };
+            extra.extend(inputs);
+            if source.is_record() {
+                extra.insert(source);
+            }
+            // Only an explicit range may narrow a whole-source read. A
+            // scalar citation needs its type to distinguish the two.
+            extra.extend(
+                inventory
+                    .documents
+                    .values()
+                    .filter(|d| {
+                        d.kind == Kind::Occurrence && d.roles("source-input").any(|id| id == source)
+                    })
+                    .flat_map(|d| d.roles("type")),
+            );
+            if extra.len() > budget {
+                return Ok(None);
+            }
+            for target in extra.into_iter().filter(|id| id.is_record()) {
+                if !inventory.documents.contains_key(&target) && !inventory.read(self, target, true)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(IndexedInputs {
+            inventory,
+            policy,
+            selector,
+        }))
+    }
+
+    fn notice_impact(&self, notice: Id, budget: usize, policy: Option<Id>) -> Result<Impact> {
+        let n = self.read(notice)?;
         ensure!(n.kind == Kind::Notice, "expected notice");
         let correction_notice = Notice(&n);
         let is_input = DependencyCorrection::is_correction(&n);
@@ -185,61 +157,78 @@ impl Archive {
             is_input || has_calibration || !targets.is_empty(),
             "missing notice target"
         );
-        let (inventory, mut frontier, unscanned) = ReadInventory::bounded(horizon, budget)?;
-        let mut input_correction = is_input
-            .then(|| DependencyCorrection::parse(&n, horizon))
+        let (inventory, mut frontier, unscanned);
+        let input = is_input
+            .then(|| DependencyCorrection::parse(&n, self))
             .transpose()?;
+        let candidates = if let Some(correction) = &input {
+            self.indexed_inputs(notice, correction, budget, policy)?
+        } else {
+            None
+        };
+        let indexed = candidates.is_some();
+        let (selected_policy, selector) = if let Some(inputs) = candidates {
+            inventory = inputs.inventory;
+            frontier = BTreeSet::new();
+            unscanned = None;
+            (inputs.policy, inputs.selector)
+        } else {
+            (inventory, frontier, unscanned) = ReadInventory::bounded(self, budget)?;
+            let policy =
+                policy.filter(|_| unscanned.is_none() && (frontier.is_empty() || is_input));
+            let policy = self.impact_policy(policy)?;
+            let selector = match (&input, &policy) {
+                (Some(c), Some(p)) if frontier.is_empty() => c.selector_inputs(self, p, budget),
+                _ => None,
+            };
+            (policy, selector)
+        };
         let docs = &inventory.documents;
         let evidence = EvidenceView {
-            horizon,
+            horizon: self,
             inventory: &inventory,
         };
-        let mut identities = CalibrationIdentities::default();
-        let mut correction_authority = None;
-        let mut selected_policy = None;
-        if let Some(policy_id) = policy
-            && unscanned.is_none()
-            && (frontier.is_empty() || input_correction.is_some())
-        {
-            let policy = horizon.read(policy_id)?;
-            ensure!(
-                policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-                "unsupported impact policy"
-            );
-            if let Some(correction) = &mut input_correction {
-                if frontier.is_empty() {
-                    correction.bind(
+        if let Some(mut correction) = input {
+            let authority = if let Some(policy) = &selected_policy {
+                if let Some(inputs) = selector {
+                    correction.bind_checked(
                         &n,
                         evidence,
-                        &policy,
+                        policy,
                         budget,
+                        &inputs,
                         &ReadBudget::new(super::default_byte_limit()),
                     );
                 }
-                correction_authority = correction_signature(
-                    horizon,
-                    &correction_keys(&policy)?,
+                correction_signature(
+                    self,
+                    &correction_keys(policy)?,
                     notice,
                     &n,
                     inventory.attestations(notice),
-                );
+                )
             } else {
-                identities = CalibrationIdentities::admit(&evidence, &policy, budget)?;
-                selected_policy = Some(policy);
-            }
-        }
-        if let Some(correction) = input_correction {
-            let impacts = correction.downstream(horizon, &inventory, &mut frontier);
+                None
+            };
+            let impacts = if indexed {
+                correction.trace_documents(docs, &mut frontier, |_| true)
+            } else {
+                correction.downstream(self, &inventory, &mut frontier)
+            };
             return input_report(
-                horizon.id()?,
+                self.id()?,
                 notice,
                 docs,
                 impacts,
                 frontier,
                 unscanned,
-                correction_authority,
+                authority,
             );
         }
+        let identities = match &selected_policy {
+            Some(policy) => CalibrationIdentities::admit(&evidence, policy, budget)?,
+            None => CalibrationIdentities::default(),
+        };
         // A mixed notice has two independent routes. Limits on a calibration use
         // do not narrow an explicit challenge, and a target cannot widen the calibration.
         let mut affected = BTreeSet::new();
@@ -294,7 +283,7 @@ impl Archive {
             )?);
         }
         Ok(Impact {
-            snapshot: horizon.id()?,
+            snapshot: self.id()?,
             unscanned,
             notice,
             by_kind: group_impact(docs, affected.iter())?,
@@ -314,6 +303,7 @@ fn attestation_uses(
     policy: Option<&Document>,
 ) -> Result<BTreeSet<Id>> {
     let mut witnesses = BTreeMap::<Id, BTreeSet<&str>>::new();
+    let mut authorities = None;
     for signature in targets.iter().filter_map(|id| docs.get(id)) {
         if signature.kind != Kind::Attestation || !notice.in_scope(&signature.scope) {
             continue;
@@ -339,8 +329,10 @@ fn attestation_uses(
             continue;
         };
         if let Some(policy) = policy {
-            let keys: BTreeMap<String, BTreeSet<crate::profile::PublicKey>> =
-                policy.field("keys")?;
+            let keys = match &authorities {
+                Some(keys) => keys,
+                None => authorities.insert(policy.role_keys()?),
+            };
             if !keys.get(role).is_some_and(|trusted| trusted.contains(&key)) {
                 continue;
             }

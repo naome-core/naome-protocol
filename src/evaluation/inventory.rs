@@ -394,7 +394,12 @@ impl Archive {
                     arguments.push(id);
                 }
                 Ok(doc) if doc.kind == Kind::Notice => {
-                    notices.insert(id, doc.inputs.into_iter().map(|edge| edge.target).collect());
+                    let endpoints = doc
+                        .inputs
+                        .iter()
+                        .filter(|edge| crate::profile::notice_endpoint(&edge.role))
+                        .map(|edge| edge.target);
+                    notices.insert(id, endpoints.collect());
                 }
                 Ok(_) => {}
                 Err(_) => {

@@ -82,6 +82,9 @@ pub struct Reassessment {
 }
 
 pub(crate) struct RebuiltReceipt {
+    pub(crate) query: Query,
+    head: Id,
+    predecessor: Option<Id>,
     pub(crate) receipt: Receipt,
     coverage_reasons: AssessmentCoverage,
     pub(crate) bytes_left: usize,
@@ -150,7 +153,7 @@ pub(crate) fn rebuild_receipt(
     store: &Archive,
     historical: &Snapshot,
     pinned_head: Id,
-    query: &Query,
+    query: Query,
     recorded: &Document,
     inventory: &mut ReadInventory,
 ) -> Result<RebuiltReceipt> {
@@ -158,8 +161,8 @@ pub(crate) fn rebuild_receipt(
         historical.id()? == pinned_head,
         "receipt horizon differs from the pinned head"
     );
-    recorded.structured_field::<Receipt>("original_transcript")?;
-    let assessment = assess_with_inventory(store, historical, query, inventory)?;
+    recorded.transcript()?;
+    let assessment = assess_with_inventory(store, historical, &query, inventory)?;
     let predecessor = recorded.optional("reassessed-from")?;
     let carried_open_tasks = if let Some(predecessor) = predecessor {
         let prior = store.read(historical, predecessor, "read")?;
@@ -167,7 +170,7 @@ pub(crate) fn rebuild_receipt(
             native_assessment_query(&prior)?.target == query.target,
             "reassessment predecessor covers another target"
         );
-        let original: Receipt = prior.structured_field("original_transcript")?;
+        let original = prior.transcript()?;
         assessment.unchecked_tasks(&reported_tasks(&prior, original.open_tasks)?)
     } else {
         OpenTasks::default()
@@ -182,13 +185,16 @@ pub(crate) fn rebuild_receipt(
     let document = receipt_document(
         &view,
         pinned_head,
-        query,
+        &query,
         &receipt,
         predecessor.map(|id| (id, &carried_open_tasks)),
     )?;
     let grant = view.access_for_derivative(&document, &mut read_budget, None)?;
     let identity = Id::record(&document.encode(Id::blob(&grant))?.encode());
     Ok(RebuiltReceipt {
+        query,
+        head: pinned_head,
+        predecessor,
         receipt,
         coverage_reasons,
         bytes_left: read_budget.remaining(),
@@ -211,74 +217,116 @@ pub(crate) fn native_assessment_query(document: &Document) -> Result<Query> {
     Ok(query)
 }
 
-/// A signed external verdict can carry just its standing. A native receipt binds all
-/// three native fields, including when a recipient uses its transcript by delegation.
-fn native_transcript(document: &Document) -> Result<Option<(Query, Receipt)>> {
-    if ["evaluator", "original_query", "original_transcript"]
-        .iter()
-        .all(|field| !document.fields.contains_key(*field))
-    {
-        return Ok(None);
-    }
-    let query = native_assessment_query(document)?;
-    let binds = |role, expected: &[Id]| {
-        document.roles(role).collect::<BTreeSet<_>>() == expected.iter().copied().collect()
-    };
-    ensure!(
-        document.one("claim")? == query.target
-            && document.one("policy")? == query.policy
-            && binds("argument", &query.arguments)
-            && binds("previous-receipt", &query.previous_receipts)
-            && binds("required-notice", &query.required_notices),
-        "native receipt query differs from its envelope; reassess"
-    );
-    let transcript: Receipt = document.structured_field("original_transcript")?;
-    transcript.validate_argument_ranges()?;
-    ensure!(
-        !transcript.horizon_complete || transcript.notice_scan_complete(),
-        "complete native horizon reports an incomplete notice scan"
-    );
-    let selected = transcript
-        .argument_evidence
-        .iter()
-        .map(|proof| proof.argument);
-    ensure!(
-        (!transcript.horizon_complete && transcript.argument_evidence.is_empty())
-            || selected.eq(query.arguments.iter().copied()),
-        "native receipt argument evidence differs from its query; reassess"
-    );
-    document.field::<&str>("predicate")?;
-    ensure!(
-        document.fields.get("score_only").is_none_or(|v| v == true),
-        "invalid receipt score request"
-    );
-    let expected = if let Some(judgment) = &transcript.judgment {
+pub(super) struct ReportedAssessment {
+    pub receipt: Receipt,
+    pub scope: AssessmentScope,
+    pub carried: Option<OpenTasks>,
+}
+
+impl ReportedAssessment {
+    /// Read the issuer's native report without evaluating its historical evidence.
+    pub fn read(document: &Document) -> Result<Option<Self>> {
+        // A signed external verdict can carry just its standing. Any native
+        // field commits the issuer to a complete, internally consistent report.
+        if ["evaluator", "original_query", "original_transcript"]
+            .iter()
+            .all(|field| !document.fields.contains_key(*field))
+        {
+            return Ok(None);
+        }
+        let query = native_assessment_query(document)?;
         ensure!(
-            transcript.synthesis.is_none()
-                && judgment
-                    .issued()
-                    .is_none_or(|value| transcript.horizon_complete
-                        && transcript.frontier.is_empty()
-                        && value.calculation.value.closed()
-                        && transcript.dependencies.contains(&value.derivation)),
-            "inconsistent primary judgment"
+            document.raw_field("original_query")? == &serde_json::to_value(&query)?,
+            "native receipt query differs from its envelope; reassess"
         );
-        None
-    } else if document.score_only() {
-        None
-    } else if transcript.horizon_complete {
-        Some(transcript.claim_standing(None)?)
-    } else {
-        Some(Standing::Unresolved)
-    };
-    ensure!(
-        transcript.result == expected && document.field::<Option<Standing>>("result")? == expected,
-        "native receipt verdict differs from its argument evidence; reassess"
-    );
-    Ok(Some((query, transcript)))
+        let transcript = document.transcript()?;
+        transcript.validate_argument_ranges()?;
+        ensure!(
+            !transcript.horizon_complete || transcript.notice_scan_complete(),
+            "complete native horizon reports an incomplete notice scan"
+        );
+        let selected = transcript
+            .argument_evidence
+            .iter()
+            .map(|proof| proof.argument);
+        ensure!(
+            (!transcript.horizon_complete && transcript.argument_evidence.is_empty())
+                || selected.eq(query.arguments.iter().copied()),
+            "native receipt argument evidence differs from its query; reassess"
+        );
+        document.field::<&str>("predicate")?;
+        ensure!(
+            document.fields.get("score_only").is_none_or(|v| v == true),
+            "invalid receipt score request"
+        );
+        let expected = if let Some(judgment) = &transcript.judgment {
+            ensure!(
+                transcript.synthesis.is_none()
+                    && judgment
+                        .issued()
+                        .is_none_or(|value| transcript.horizon_complete
+                            && transcript.frontier.is_empty()
+                            && value.calculation.value.closed()
+                            && transcript.dependencies.contains(&value.derivation)),
+                "inconsistent primary judgment"
+            );
+            None
+        } else if document.score_only() {
+            None
+        } else if transcript.horizon_complete {
+            Some(transcript.claim_standing(None)?)
+        } else {
+            Some(Standing::Unresolved)
+        };
+        ensure!(
+            transcript.result == expected
+                && document.field::<Option<Standing>>("result")? == expected,
+            "native receipt verdict differs from its argument evidence; reassess"
+        );
+        let head = document.one("snapshot")?;
+        let previous = document.optional("reassessed-from")?;
+        // A signed report can have other premises. They remain subject to
+        // access and correction checks, but cannot replace a receipt link.
+        let mut actual = document.inputs.iter().filter(|edge| {
+            matches!(
+                edge.role.as_str(),
+                "claim"
+                    | "policy"
+                    | "snapshot"
+                    | "argument"
+                    | "source-witness"
+                    | "dependency"
+                    | "visible-notice"
+                    | "previous-receipt"
+                    | "reassessed-from"
+                    | "required-notice"
+            )
+        });
+        ensure!(
+            super::receipt_links(head, &query, &transcript, previous)
+                .all(|link| actual.next() == Some(&link))
+                && actual.next().is_none(),
+            "native receipt links differ from the query or evidence; reassess"
+        );
+        ensure!(
+            previous.is_some() == document.fields.contains_key("carried_open_tasks"),
+            "invalid carried tasks"
+        );
+        Ok(Some(Self {
+            scope: AssessmentScope::new(head, &query, previous),
+            carried: carried_tasks(document, previous)?,
+            receipt: transcript,
+        }))
+    }
 }
 
 impl Document {
+    // The branch and value decoders already preserve exact numeric tokens.
+    // Read the surrounding receipt directly from the archived field tree.
+    fn transcript(&self) -> Result<Receipt> {
+        self.field("original_transcript")
+    }
+
     /// An assessment without a scientific result can forward checked scores.
     /// It never contributes to either side of an ordinary claim.
     pub(super) fn delegated_standing(&self) -> Result<Standing> {
@@ -292,7 +340,7 @@ impl Document {
 }
 
 pub(super) fn delegated_transcript(document: &Document) -> Result<Option<Receipt>> {
-    let report = native_transcript(document)?.map(|(_, receipt)| receipt);
+    let report = ReportedAssessment::read(document)?.map(|report| report.receipt);
     ensure!(
         report.as_ref().is_none_or(|r| r.judgment.is_none()),
         "typed judgment has no delegated standing"
@@ -307,51 +355,48 @@ pub(super) fn delegated_transcript(document: &Document) -> Result<Option<Receipt
     Ok(report)
 }
 
-pub(super) struct ReportedAssessment {
-    pub receipt: Receipt,
-    pub scope: AssessmentScope,
-    pub carried: Option<OpenTasks>,
-}
-
-impl ReportedAssessment {
-    /// Read the issuer's native report without evaluating its historical evidence.
-    pub fn read(document: &Document) -> Result<Option<Self>> {
-        let Some((query, receipt)) = native_transcript(document)? else {
-            return Ok(None);
-        };
-        let previous = document.optional("reassessed-from")?;
-        Ok(Some(Self {
-            scope: AssessmentScope::new(document.one("snapshot")?, &query, previous),
-            carried: carried_tasks(document, previous)?,
-            receipt,
-        }))
-    }
-}
-
 impl Archive {
+    // The local path uses the independently admitted horizon. An enclosing
+    // view also constrains every read by that view's grants.
+    fn rebuild_in_view(
+        &self,
+        mut view: Option<InventoryReader<'_>>,
+        id: Id,
+    ) -> Result<(Document, Snapshot, RebuiltReceipt)> {
+        debug_assert!(!self.db.is_autocommit());
+        let recorded = match view.as_mut() {
+            Some(view) => view.read(id)?,
+            None => self.read_with(id, |key| self.resolve_local(key))?,
+        };
+        let query = native_assessment_query(&recorded)?;
+        let head = recorded.one("snapshot")?;
+        let historical = match view.as_mut() {
+            Some(view) => view.receipt_horizon(head)?,
+            None => self.local_receipt_horizon(head)?,
+        };
+        let replay = rebuild_receipt(
+            self,
+            &historical,
+            head,
+            query,
+            &recorded,
+            &mut ReadInventory::default(),
+        )?;
+        Ok((recorded, historical, replay))
+    }
+
     /// Rebuild a source receipt in the selected custody view before issuing a derivative.
     pub(crate) fn verified_receipt(
         &self,
         view: &Snapshot,
         id: Id,
     ) -> Result<(Document, Snapshot, RebuiltReceipt)> {
-        let recorded = self.read(view, id, "read")?;
-        let query = native_assessment_query(&recorded)?;
-        let head = recorded.one("snapshot")?;
-        let historical = self.receipt_horizon(view, head)?;
-        let rebuilt = rebuild_receipt(
-            self,
-            &historical,
-            head,
-            &query,
-            &recorded,
-            &mut ReadInventory::default(),
-        )?;
+        let checked = self.rebuild_in_view(Some(InventoryReader::materialized(self, view)), id)?;
         ensure!(
-            rebuilt.identity == id,
+            checked.2.identity == id,
             "receipt fields or dependencies do not replay; reassessment required"
         );
-        Ok((recorded, historical, rebuilt))
+        Ok(checked)
     }
 
     /// Re-run the recorded evaluator with its saved limits on the original evidence horizon.
@@ -372,40 +417,16 @@ impl Archive {
         self.replay_receipt(None, id)
     }
 
-    fn replay_receipt(
-        &self,
-        mut view: Option<InventoryReader<'_>>,
-        id: Id,
-    ) -> Result<ReceiptReplay> {
+    fn replay_receipt(&self, view: Option<InventoryReader<'_>>, id: Id) -> Result<ReceiptReplay> {
         self.with_read_view(|| {
-            let recorded = match view.as_mut() {
-                Some(view) => view.read(id)?,
-                None => self.read_with(id, |key| self.resolve_local(key))?,
-            };
-            let query = native_assessment_query(&recorded)?;
-            let head = recorded.one("snapshot")?;
-            let historical = match view.as_mut() {
-                Some(view) => view.receipt_horizon(head)?,
-                None => self.local_receipt_horizon(head)?,
-            };
-            let replay = rebuild_receipt(
-                self,
-                &historical,
-                head,
-                &query,
-                &recorded,
-                &mut ReadInventory::default(),
-            )?;
+            let (recorded, _, replay) = self.rebuild_in_view(view, id)?;
+            let head = replay.head;
             Ok(ReceiptReplay {
                 id,
                 head,
                 evaluator: super::EVALUATOR_ID.into(),
                 verification: "historical-replay-only",
-                assessment_scope: AssessmentScope::new(
-                    head,
-                    &query,
-                    recorded.optional("reassessed-from")?,
-                ),
+                assessment_scope: AssessmentScope::new(head, &replay.query, replay.predecessor),
                 matches: replay.identity == id,
                 recorded_standing: recorded.field("result")?,
                 replayed: replay.receipt,
@@ -448,7 +469,7 @@ impl Archive {
         query.budget = limits.budget.unwrap_or(query.budget);
         query.byte_limit = limits.byte_limit.unwrap_or(query.byte_limit);
         super::validate_limits(query.budget, query.byte_limit)?;
-        let original: Receipt = recorded.structured_field("original_transcript")?;
+        let original = recorded.transcript()?;
         query
             .arguments
             .include(super::SelectedArguments::try_from(arguments.to_vec())?);

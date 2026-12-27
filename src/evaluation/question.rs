@@ -127,7 +127,7 @@ fn anchors(document: &Document, role: &str) -> bool {
                     && crate::science::STUDY_ROLES.contains(&role))
         }
         Kind::Assessment => matches!(role, "claim" | "argument"),
-        Kind::Notice => matches!(role, "target" | "calibration" | "source-version"),
+        Kind::Notice => crate::profile::notice_endpoint(role),
         Kind::Decision => matches!(role, "question" | "plan" | "claim" | "assessment"),
         Kind::Attestation => {
             role == "signed-original"

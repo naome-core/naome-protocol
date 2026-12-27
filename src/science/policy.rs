@@ -11,7 +11,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,7 +139,8 @@ pub struct Permissions {
     /// Follow this admitted relation definition in a question view. Repeatable.
     #[cfg_attr(feature = "cli", arg(long = "relation"))]
     pub relations: Vec<Id>,
-    /// Require every cited observation in a calculation to be checked against source bytes.
+    /// Require a whole-source byte match or a recorded read for every citation.
+    /// A read may cover an excerpt. Use --require-audit to also check each value.
     #[cfg_attr(feature = "cli", arg(long))]
     pub require_source_bytes: bool,
     /// Admit a Boolean checker for an audit-source derivation. Repeatable.
@@ -219,13 +223,14 @@ impl Permissions {
             links.push(grant);
         }
         ensure!(self.judgment.is_none() || self.synthesis.is_none(), Invalid);
-        if let Some(id) = self.judgment {
-            ensure!(id.is_record(), Invalid);
-            links.push(link(super::JUDGMENT_ROLE, id));
-        }
-        if let Some(id) = self.synthesis {
-            ensure!(id.is_record(), Invalid);
-            links.push(link(SYNTHESIS_ROLE, id));
+        for (role, selection) in [
+            (super::JUDGMENT_ROLE, self.judgment),
+            (SYNTHESIS_ROLE, self.synthesis),
+        ] {
+            if let Some(id) = selection {
+                ensure!(id.is_record(), Invalid);
+                links.push(link(role, id));
+            }
         }
         links.sort_by(|a, b| {
             (&a.role, a.target, &a.qualifier).cmp(&(&b.role, b.target, &b.qualifier))
@@ -234,14 +239,14 @@ impl Permissions {
         if self.limits != ScienceLimits::default() {
             fields["science_limits"] = serde_json::json!(self.limits);
         }
-        if self.require_source_bytes {
-            fields["require_source_bytes"] = true.into();
-        }
-        if self.require_audit {
-            fields["require_audit"] = true.into();
-        }
-        if self.require_execution {
-            fields["require_execution"] = true.into();
+        for (key, required) in [
+            ("require_source_bytes", self.require_source_bytes),
+            ("require_audit", self.require_audit),
+            ("require_execution", self.require_execution),
+        ] {
+            if required {
+                fields[key] = true.into();
+            }
         }
         for (role, trusted) in [
             ("procedure", &self.procedure_keys),
@@ -258,53 +263,43 @@ impl Permissions {
 }
 
 /// Read the same constraints for CLI-created and independently authored policies.
-/// Each calculation owns fresh machine counters.
+/// Only immutable permissions are shared. Usage belongs to a single calculation.
 #[derive(Default)]
-pub(super) struct Grants {
-    pub limits: ScienceLimits,
-    pub definitions: BTreeSet<Id>,
-    pub arguments: BTreeSet<Id>,
-    pub mappings: BTreeSet<Id>,
-    pub selectors: BTreeSet<Id>,
-    pub relations: BTreeSet<Id>,
-    pub require_source_bytes: bool,
-    pub auditors: BTreeSet<Id>,
-    pub require_audit: bool,
-    pub execution: ExecutionTrust,
-    pub require_execution: bool,
-    pub machines: BTreeMap<Id, MachineUse>,
-    pub wasm: BTreeMap<Id, WasmUse>,
+pub(crate) struct Grants {
+    pub(super) custody: bool,
+    pub(super) limits: ScienceLimits,
+    pub(super) definitions: BTreeSet<Id>,
+    pub(super) arguments: BTreeSet<Id>,
+    pub(super) mappings: BTreeSet<Id>,
+    pub(super) selectors: BTreeSet<Id>,
+    pub(super) relations: BTreeSet<Id>,
+    pub(super) require_source_bytes: bool,
+    pub(super) auditors: BTreeSet<Id>,
+    pub(super) require_audit: bool,
+    pub(super) execution: ExecutionTrust,
+    pub(super) require_execution: bool,
+    pub(super) machines: BTreeMap<Id, usize>,
+    pub(super) wasm: BTreeMap<Id, WasmGrant>,
 }
 
 impl Grants {
-    pub fn machine(&mut self, id: Id) -> Result<&mut MachineUse> {
-        self.machines
-            .get_mut(&id)
-            .context(super::Problem::UnapprovedMachine(id))
-    }
-
-    pub fn read(policy: &Document) -> Result<Self> {
-        ensure!(
-            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-            Invalid
-        );
+    pub(crate) fn read(policy: &Document) -> Result<Rc<Self>> {
+        let execution = ExecutionTrust::read(policy)?;
+        let limits: ScienceLimits = policy.field_or_default("science_limits").context(Invalid)?;
+        limits.check()?;
         let mut grants = Self {
-            execution: ExecutionTrust::read(policy)?,
+            custody: policy.text_field("acquisition_basis") == Some("admitted-custody"),
+            execution,
+            limits,
+            require_source_bytes: policy
+                .field_or_default("require_source_bytes")
+                .context(Invalid)?,
+            require_audit: policy.field_or_default("require_audit").context(Invalid)?,
+            require_execution: policy
+                .field_or_default("require_execution")
+                .context(Invalid)?,
             ..Self::default()
         };
-        if policy.fields.contains_key("science_limits") {
-            grants.limits = policy.field("science_limits").context(Invalid)?;
-            grants.limits.check()?;
-        }
-        if policy.fields.contains_key("require_source_bytes") {
-            grants.require_source_bytes = policy.field("require_source_bytes").context(Invalid)?;
-        }
-        if policy.fields.contains_key("require_audit") {
-            grants.require_audit = policy.field("require_audit").context(Invalid)?;
-        }
-        if policy.fields.contains_key("require_execution") {
-            grants.require_execution = policy.field("require_execution").context(Invalid)?;
-        }
         for edge in &policy.inputs {
             let id = edge.target;
             let ids = match edge.role.as_str() {
@@ -316,13 +311,7 @@ impl Grants {
                 super::AUDITOR_ROLE => &mut grants.auditors,
                 WASM_ROLE => {
                     let limit = WasmGrant::parse(&edge.qualifier)?;
-                    let usage = WasmUse {
-                        limit,
-                        calls: 0,
-                        fuel: 0,
-                        peak_pages: 0,
-                    };
-                    ensure!(grants.wasm.insert(id, usage).is_none(), Invalid);
+                    ensure!(grants.wasm.insert(id, limit).is_none(), Invalid);
                     continue;
                 }
                 MACHINE_ROLE => {
@@ -331,12 +320,7 @@ impl Grants {
                         limit <= MAX_EVALUATION_STEPS && edge.qualifier == limit.to_string(),
                         Invalid
                     );
-                    let usage = MachineUse {
-                        limit,
-                        calls: 0,
-                        transitions: 0,
-                    };
-                    ensure!(grants.machines.insert(id, usage).is_none(), Invalid);
+                    ensure!(grants.machines.insert(id, limit).is_none(), Invalid);
                     continue;
                 }
                 _ => continue,
@@ -347,16 +331,16 @@ impl Grants {
             );
         }
         ensure!(
-            grants.selectors.is_subset(&grants.definitions)
-                && grants.auditors.is_subset(&grants.definitions)
-                && grants.relations.is_subset(&grants.definitions)
-                && grants.wasm.keys().all(|id| grants.definitions.contains(id))
-                && grants
-                    .machines
-                    .keys()
-                    .all(|id| grants.definitions.contains(id)),
+            grants
+                .selectors
+                .iter()
+                .chain(&grants.auditors)
+                .chain(&grants.relations)
+                .chain(grants.wasm.keys())
+                .chain(grants.machines.keys())
+                .all(|id| grants.definitions.contains(id)),
             Invalid
         );
-        Ok(grants)
+        Ok(Rc::new(grants))
     }
 }

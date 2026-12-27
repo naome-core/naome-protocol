@@ -134,6 +134,7 @@ pub enum ArchiveCommand {
         limits: ConformanceLimits,
     },
     /// Compare submitted receipts with a suite's adjudicated evidence.
+    /// Use the published schema. Keep explicit null results and supply each set member once.
     Grade {
         /// Directory containing the cases and their expected evidence.
         directory: PathBuf,
@@ -257,6 +258,8 @@ pub enum ArchiveCommand {
         budget: usize,
     },
     /// Trace required input edges and the unresolved frontier.
+    /// Combine notice_targets across pages before matching against visited dependencies.
+    /// Candidate notices identify possible uses. Use assess to establish applicability.
     Explain {
         head: Id,
         id: Id,
@@ -400,7 +403,8 @@ pub enum ArchiveCommand {
         policy: Id,
     },
     /// Review receipt provenance, independence, timing and corrections without writing records.
-    /// Supply feature_cutoff, horizon, policy, independent_roles and cases. Each case names
+    /// Supply feature_cutoff, horizon, policy, independent_roles and cases.
+    /// List each independent role and each origin attestation per case once. Each case names
     /// features, receipt, origin, partition and optionally condition and origin_attestations.
     /// Add forecast_plan to check controlled release and prior exposure. Defaults are current
     /// standing and read purpose. Use historical to replay under present permissions, or

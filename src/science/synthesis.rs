@@ -4,7 +4,7 @@ use super::{
     Calculation, Document, Engine, Id, Inputs, Kind, MAX_ITEMS, Members, Problem::*, Type, Value,
     label,
 };
-use crate::evaluation::{ArgumentEvidence, Receipt, ReceiptBranch, Standing};
+use crate::evaluation::{ArgumentEvidence, Receipt, ReceiptBranch};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,9 +15,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 pub struct Synthesis {
     pub derivation: Id,
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub facts: BTreeMap<String, String>,
     /// Ordered projections over all selected arguments, by parameter name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub series: BTreeMap<String, Id>,
     pub calculation: Calculation,
 }
@@ -49,39 +51,93 @@ impl Judgment {
     }
 }
 
-impl ArgumentEvidence {
-    fn calculation<'a>(&self, receipt: &'a Receipt) -> Option<&'a Calculation> {
-        self.branches_in(receipt)
-            .ok()?
-            .iter()
-            .find_map(|branch| match branch {
-                ReceiptBranch::Calculation { calculation } => Some(calculation.as_ref()),
-                _ => None,
-            })
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Unary {
+    Standing,
+    Conditional,
+    Method,
+    Checked,
+    SourceBytes,
+    SourceHandling,
+    Execution,
+    Audit,
+    Cited,
+    Value,
+    Evidence,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Binary {
+    SharedSource,
+    SameCitations,
+    SharedDerivation,
+    SameAssumptions,
+    SharedAssumption,
+}
+
+fn operator<'a, T: Deserialize<'a>>(name: &'a str) -> Result<T> {
+    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
+        .context(Invalid)
+}
+
+fn yes(test: bool) -> &'static str {
+    if test { "yes" } else { "no" }
+}
+
+/// A calculation can precede a failed source check. Keep its transcript
+/// visible to diagnostic programs, but never project it as a checked value.
+struct Selected<'a> {
+    proof: &'a ArgumentEvidence,
+    calculation: Option<&'a Calculation>,
+    checked: bool,
+    sources: std::cell::OnceCell<BTreeSet<Id>>,
+}
+
+enum Fact<'a> {
+    Label(&'a str),
+    Calculated(Option<Id>),
+    Evidence,
+}
+
+impl<'a> Selected<'a> {
+    fn source_ids(&self) -> &BTreeSet<Id> {
+        self.sources
+            .get_or_init(|| self.proof.sources.iter().map(|s| s.source).collect())
     }
 
-    fn source_bytes(&self, receipt: &Receipt) -> &'static str {
-        match self.calculation(receipt) {
-            _ if self.sources.is_empty() => "unknown",
-            Some(c) if c.matched_source_bytes.len() == self.sources.len() => "all",
-            Some(c) if !c.matched_source_bytes.is_empty() => "partial",
-            _ => "unchecked",
+    fn compare(&self, op: Binary, other: &Self) -> &'static str {
+        use Binary::*;
+        let missing = self.proof.sources.is_empty() || other.proof.sources.is_empty();
+        match (op, self.calculation, other.calculation) {
+            (SharedSource | SameCitations, _, _) if missing => "unknown",
+            (SharedSource, _, _) => yes(!self.source_ids().is_disjoint(other.source_ids())),
+            (SameCitations, _, _) => yes(self.proof.sources == other.proof.sources),
+            (_, None, _) | (_, _, None) => "unknown",
+            (SameAssumptions, Some(a), Some(b)) => yes(a.assumptions == b.assumptions),
+            (SharedAssumption, Some(a), Some(b)) => yes(!a.assumptions.is_disjoint(&b.assumptions)),
+            (SharedDerivation, Some(a), Some(b)) => yes(a
+                .derivations
+                .keys()
+                .any(|id| b.derivations.contains_key(id))),
         }
     }
 
-    fn source_handling(&self, receipt: &Receipt) -> &'static str {
-        let Some(calculation) = self.calculation(receipt) else {
+    fn source_handling(&self) -> &'static str {
+        let Some(calculation) = self.calculation else {
             return "unknown";
         };
-        let mut methods = self.sources.iter().map(|source| {
+        let mut methods = self.proof.sources.iter().map(|source| {
             if calculation.matched_source_bytes.contains(&source.record) {
                 return "exact";
             }
             match calculation.source_reads.get(&source.record) {
                 Some(read) if read.interpreter.is_some() => "interpreted",
                 Some(read) if read.byte_range != [0, read.total_bytes] => "excerpt",
-                // An audit of a reported scalar can read the original blob
-                // without the value itself being a literal copy of the bytes.
+                // Reading the original during an audit does not make the reported scalar a copy.
                 _ => "reported",
             }
         });
@@ -94,149 +150,89 @@ impl ArgumentEvidence {
             "mixed"
         }
     }
-}
 
-fn yes(test: bool) -> &'static str {
-    if test { "yes" } else { "no" }
-}
-
-/// A calculation can precede a failed source check. Keep its transcript
-/// visible to diagnostic programs, but never project it as a checked value.
-#[derive(Clone, Copy)]
-struct Selection<'a> {
-    receipt: &'a Receipt,
-    checked: &'a BTreeSet<Id>,
-}
-
-fn project<'a>(
-    selection: Selection<'_>,
-    sources: &BTreeMap<Id, BTreeSet<Id>>,
-    operator: &str,
-    a: &'a ArgumentEvidence,
-    b: Option<&ArgumentEvidence>,
-) -> Result<&'a str> {
-    let receipt = selection.receipt;
-    Ok(match (operator, b) {
-        ("checked", None) => yes(selection.checked.contains(&a.argument)),
-        ("standing", None) => a.result.context(Invalid)?.as_str(),
-        ("conditional", None) => a.conditional_result.map(Standing::as_str).unwrap_or("none"),
-        ("method", None) => a.method.as_deref().context(Invalid)?,
-        ("source_bytes", None) => a.source_bytes(receipt),
-        ("source_handling", None) => a.source_handling(receipt),
-        ("execution" | "audit", None) => match a.calculation(receipt) {
-            Some(c) if !a.sources.is_empty() => {
-                let count = if operator == "audit" {
-                    c.audits.len()
-                } else {
-                    c.executions.len()
-                };
+    fn unary(&self, op: Unary) -> Result<Fact<'a>> {
+        use Unary::*;
+        let a = self.proof;
+        Ok(Fact::Label(match op {
+            Value => return Ok(Fact::Calculated(None)),
+            Evidence => return Ok(Fact::Evidence),
+            Checked => yes(self.checked),
+            Standing => a.result.context(Invalid)?.as_str(),
+            Conditional => a.conditional_result.map(|s| s.as_str()).unwrap_or("none"),
+            Method => a.method.as_deref().context(Invalid)?,
+            Cited => yes(!a.sources.is_empty()),
+            SourceHandling => self.source_handling(),
+            SourceBytes | Execution | Audit => {
+                let count = self.calculation.map(|c| match op {
+                    Execution => c.executions.len(),
+                    Audit => c.audits.len(),
+                    _ => c.matched_source_bytes.len(),
+                });
                 match count {
-                    0 => "unchecked",
-                    n if n == a.sources.len() => "all",
+                    _ if a.sources.is_empty() => "unknown",
+                    None if !matches!(op, SourceBytes) => "unknown",
+                    None | Some(0) => "unchecked",
+                    Some(n) if n == a.sources.len() => "all",
                     _ => "partial",
                 }
             }
-            _ => "unknown",
-        },
-        ("cited", None) => yes(!a.sources.is_empty()),
-        ("shared_source" | "same_citations", Some(b)) => {
-            if a.sources.is_empty() || b.sources.is_empty() {
-                "unknown"
-            } else if operator == "same_citations" {
-                yes(a.sources == b.sources)
-            } else {
-                // Source identity ignores the citing record only for this operator.
-                yes(!sources[&a.argument].is_disjoint(&sources[&b.argument]))
-            }
-        }
-        ("same_assumptions" | "shared_assumption" | "shared_derivation", Some(b)) => {
-            let (Some(left), Some(right)) = (a.calculation(receipt), b.calculation(receipt)) else {
-                return Ok("unknown");
-            };
-            match operator {
-                "same_assumptions" => yes(left.assumptions == right.assumptions),
-                "shared_derivation" => yes(left
-                    .derivations
-                    .keys()
-                    .any(|id| right.derivations.contains_key(id))),
-                _ => yes(!left.assumptions.is_disjoint(&right.assumptions)),
-            }
-        }
-        _ => bail!(Invalid),
-    })
+        }))
+    }
 }
 
 impl Engine<'_> {
-    /// Project the actual checked result or its evidence, without passing a
-    /// caller-supplied estimate through a nominal standing.
-    fn argument_value(
+    fn project(
         &mut self,
-        selection: Selection<'_>,
-        proof: &ArgumentEvidence,
-        operator: &str,
+        receipt: &Receipt,
+        argument: &Selected<'_>,
+        fact: Fact<'_>,
         schema: Id,
     ) -> Result<Value> {
-        let receipt = selection.receipt;
-        let checked = selection.checked.contains(&proof.argument);
-        if operator == "value" {
-            ensure!(checked, UncheckedArgument(proof.argument));
-            let value = &proof.calculation(receipt).context(SelectionMismatch)?.value;
-            ensure!(value.closed() && value.kind() == Some(schema), Incompatible);
-            self.spend(1)?;
-            return Ok(value.clone());
+        let proof = argument.proof;
+        match fact {
+            Fact::Label(tag) => self.literal(schema, &json!([tag])),
+            Fact::Calculated(metric) => {
+                ensure!(argument.checked, UncheckedArgument(proof.argument));
+                let calculation = argument.calculation.context(SelectionMismatch)?;
+                let value = if let Some(id) = metric {
+                    let value = calculation
+                        .derivations
+                        .get(&id)
+                        .context(SelectionMismatch)?;
+                    ensure!(self.document(id)?.same_context(self.target), OutsideScope);
+                    value
+                } else {
+                    &calculation.value
+                };
+                ensure!(value.closed() && value.kind() == Some(schema), Incompatible);
+                self.spend(1)?;
+                Ok(value.clone())
+            }
+            Fact::Evidence => {
+                let checks = receipt.checks.get(proof.checks.clone()).context(Invalid)?;
+                let branches = proof.branches_in(receipt)?;
+                // Rebase the slices to avoid revealing the order of the submitted arguments.
+                let mut local = serde_json::to_value(proof)?;
+                local["checks"] = json!(0..checks.len());
+                local["branches"] = json!(0..branches.len());
+                self.json_input(
+                    schema,
+                    json!({
+                        "claim": self.target.fields, "checked": argument.checked,
+                        "argument": local, "checks": checks, "branches": branches
+                    }),
+                )
+            }
         }
-        if operator == "evidence" {
-            let checks = receipt.checks.get(proof.checks.clone()).context(Invalid)?;
-            let branches = proof.branches_in(receipt)?;
-            // These slices belong to this argument. Offsets into the full
-            // receipt would reveal the order in which the caller listed proofs.
-            let mut argument = serde_json::to_value(proof)?;
-            argument["checks"] = json!(0..checks.len());
-            argument["branches"] = json!(0..branches.len());
-            return self.json_input(
-                schema,
-                json!({
-                    "claim": self.target.fields,
-                    "checked": checked,
-                    "argument": argument,
-                    "checks": checks,
-                    "branches": branches
-                }),
-            );
-        }
-        let tag = project(selection, &BTreeMap::new(), operator, proof, None)?;
-        self.literal(schema, &json!([tag]))
-    }
-
-    /// Recover a typed intermediate computed in this very assessment.
-    /// A similarly named value or an unrelated derivation is insufficient.
-    fn measure(
-        &mut self,
-        selection: Selection<'_>,
-        argument: &ArgumentEvidence,
-        id: Id,
-        kind: Id,
-    ) -> Result<Value> {
-        ensure!(
-            selection.checked.contains(&argument.argument),
-            UncheckedArgument(argument.argument)
-        );
-        let value = argument
-            .calculation(selection.receipt)
-            .and_then(|c| c.derivations.get(&id))
-            .context(SelectionMismatch)?;
-        ensure!(self.document(id)?.same_context(self.target), OutsideScope);
-        ensure!(value.kind() == Some(kind) && value.closed(), Incompatible);
-        self.spend(1)?;
-        Ok(value.clone())
     }
 
     fn series(
         &mut self,
         record: Id,
         schema: Id,
-        selection: Selection<'_>,
-        arguments: &BTreeMap<&str, &ArgumentEvidence>,
+        receipt: &Receipt,
+        arguments: &BTreeMap<&str, Selected<'_>>,
     ) -> Result<Value> {
         let Type::Sequence(item) = *self.types[&schema] else {
             bail!(Incompatible)
@@ -247,17 +243,17 @@ impl Engine<'_> {
             Invalid
         );
         ensure!(doc.same_context(self.target), OutsideScope);
-        let operator = doc.text_field("fact").context(Invalid)?;
+        let name = doc.text_field("fact").context(Invalid)?;
         let mut links = self.study_bindings(doc)?;
-        let mut values = Vec::with_capacity(arguments.len());
         self.spend(arguments.len())?;
-        for (&name, &argument) in arguments {
-            let value = if operator == "derived" {
-                self.measure(selection, argument, links.named("measure", name)?, item)?
-            } else {
-                self.argument_value(selection, argument, operator, item)?
+        let op = (name != "derived").then(|| operator(name)).transpose()?;
+        let mut values = Vec::with_capacity(arguments.len());
+        for (&name, argument) in arguments {
+            let fact = match op {
+                Some(op) => argument.unary(op)?,
+                None => Fact::Calculated(Some(links.named("measure", name)?)),
             };
-            values.push(value);
+            values.push(self.project(receipt, argument, fact, item)?);
         }
         links.finish()?;
         Ok(self.group_value(schema, record, Members::Items(values.into())))
@@ -268,15 +264,14 @@ impl Engine<'_> {
 /// silently change which argument is assigned to a program parameter.
 pub(crate) fn synthesize<'a>(
     inputs: Inputs<'a>,
-    policy: &Document,
+    grants: std::rc::Rc<super::Grants>,
     claim: &'a Document,
     derivation: Id,
     receipt: &Receipt,
     checked: &BTreeSet<Id>,
     budget: usize,
 ) -> Result<Synthesis> {
-    let assessed = Selection { receipt, checked };
-    let mut engine = Engine::new(inputs, policy, claim, budget)?;
+    let mut engine = Engine::new(inputs, grants, claim, budget);
     let document = engine.document(derivation)?;
     let all = document.fields.contains_key("all_arguments");
     ensure!(
@@ -330,22 +325,36 @@ pub(crate) fn synthesize<'a>(
         ensure!(label(name), Invalid);
         let proof = proofs.remove(&id).context(SelectionMismatch)?;
         engine.spend(1 + proof.sources.len() + proof.branches.len())?;
-        if let Some(c) = proof.calculation(receipt) {
+        let calculation = proof
+            .branches_in(receipt)?
+            .iter()
+            .find_map(|branch| match branch {
+                ReceiptBranch::Calculation { calculation } => Some(calculation.as_ref()),
+                _ => None,
+            });
+        if let Some(c) = calculation {
             engine
                 .spend(c.assumptions.len() + c.matched_source_bytes.len() + c.derivations.len())?;
         }
-        evidence.insert(name, proof);
+        evidence.insert(
+            name,
+            Selected {
+                proof,
+                calculation,
+                checked: checked.contains(&id),
+                sources: Default::default(),
+            },
+        );
     }
     let definition = engine.definition(method, 0)?;
     let program = definition.function()?;
     let mut args = Vec::new();
-    // This index also tracks which selected arguments the program actually uses.
-    let mut sources = BTreeMap::new();
+    let mut used = BTreeSet::new();
     let mut resolved = BTreeMap::new();
     let mut projections = BTreeMap::new();
     for (name, kind) in &program.signature.parameters {
         if let Some(record) = series.remove(name.as_str()) {
-            args.push(engine.series(record, *kind, assessed, &evidence)?);
+            args.push(engine.series(record, *kind, receipt, &evidence)?);
             projections.insert(name.clone(), record);
             continue;
         }
@@ -354,33 +363,33 @@ pub(crate) fn synthesize<'a>(
             args.push(engine.data(input, 1)?);
             continue;
         };
-        ensure!(matches!(selection.len(), 2 | 3), Invalid);
-        let mut read = |key: &str| -> Result<_> {
-            let &proof = evidence.get(key).context(Invalid)?;
-            sources
-                .entry(proof.argument)
-                .or_insert_with(|| proof.sources.iter().map(|s| s.source).collect());
-            Ok(proof)
+        let [op, left, rest @ ..] = selection.as_slice() else {
+            bail!(Invalid)
         };
-        let a = read(selection[1])?;
-        if let [op @ ("value" | "evidence"), _] = selection.as_slice() {
-            args.push(engine.argument_value(assessed, a, op, *kind)?);
-            resolved.insert(name.clone(), a.argument.to_string());
-            continue;
-        }
-        if let ["derived", _, metric] = selection.as_slice() {
-            let id = measures.remove(*metric).context(Invalid)?;
-            args.push(engine.measure(assessed, a, id, *kind)?);
-            resolved.insert(name.clone(), id.to_string());
-            continue;
-        }
-        let b = selection.get(2).copied().map(read).transpose()?;
-        let tag = project(assessed, &sources, selection[0], a, b)?;
-        args.push(engine.literal(*kind, &json!([tag]))?);
-        resolved.insert(name.clone(), tag.to_owned());
+        let mut read = |key: &str| -> Result<_> {
+            let argument = evidence.get(key).context(Invalid)?;
+            used.insert(argument.proof.argument);
+            Ok(argument)
+        };
+        let a = read(left)?;
+        let fact = match (*op, rest) {
+            (name, []) => a.unary(operator(name)?)?,
+            ("derived", [metric]) => {
+                Fact::Calculated(Some(measures.remove(*metric).context(Invalid)?))
+            }
+            (name, [right]) => Fact::Label(a.compare(operator(name)?, read(right)?)),
+            _ => bail!(Invalid),
+        };
+        let origin = match &fact {
+            Fact::Label(tag) => (*tag).to_owned(),
+            Fact::Calculated(Some(id)) => id.to_string(),
+            Fact::Calculated(None) | Fact::Evidence => a.proof.argument.to_string(),
+        };
+        args.push(engine.project(receipt, a, fact, *kind)?);
+        resolved.insert(name.clone(), origin);
     }
     ensure!(
-        !projections.is_empty() || sources.len() == evidence.len(),
+        !projections.is_empty() || used.len() == evidence.len(),
         SelectionMismatch
     );
     ensure!(

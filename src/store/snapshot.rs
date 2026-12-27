@@ -1059,6 +1059,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dependency_reads_share_one_view_across_a_concurrent_withdrawal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive.nao");
+        let writer = Archive::open(&path)?;
+        writer.db.busy_timeout(std::time::Duration::ZERO)?;
+        let public = Id::blob(PUBLIC);
+        let a = writer.blob(b"first", public)?.id;
+        let b = writer.blob(b"second", public)?.id;
+        let cut = writer.snapshot("both", Default::default())?;
+        let reader = Archive::open_for_read(&path)?;
+        let roots = [a, a, b];
+        let walk = reader.dependency_walk(
+            &roots,
+            2,
+            0,
+            |_, _| false,
+            |id| {
+                let bytes = reader.resolve(&cut, id, "read")?;
+                if id == a {
+                    let error = writer.withdraw(b).unwrap_err();
+                    assert_eq!(
+                        error
+                            .downcast_ref::<rusqlite::Error>()
+                            .unwrap()
+                            .sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseBusy)
+                    );
+                }
+                Ok(bytes)
+            },
+        );
+        assert_eq!(walk.closure.visited, [a, b].into());
+        assert!(walk.closure.frontier.is_empty());
+        writer.withdraw(b)?;
+        let later = reader.explain(&cut, &roots, "read", 2, 0);
+        assert_eq!(later.visited, [a].into());
+        assert!(later.frontier.contains_key(&b));
+        Ok(())
+    }
+
+    #[test]
     fn nested_deposits_and_seals_follow_the_outer_commit_or_rollback() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("archive.nao");

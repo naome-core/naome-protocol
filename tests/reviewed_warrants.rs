@@ -1,17 +1,16 @@
-#![cfg(feature = "cli")]
-
 pub mod support;
 use support::{Cells, scoped};
 
-use crate::support::fixture::{self, public_key, put, query, sign};
+use crate::support::fixture::{public_key, put, query, sign};
 use anyhow::Result;
 use naome_protocol::{
-    evaluation::{Query, Standing, Status, assess},
+    evaluation::{Standing, Status, assess},
     profile::{Document, Kind, Link, PUBLIC, link},
     store::Archive,
     wire::Id,
 };
 use serde_json::{Value, json};
+#[cfg(feature = "cli")]
 use std::{fs, path::Path};
 
 const SCOPE: &str = "bridge opening";
@@ -96,11 +95,18 @@ fn argument(db: &Archive, claim: Id, profile: Id, reviews: &[Id]) -> Result<Id> 
     record(db, Kind::Argument, json!({"method":METHOD}), edges)
 }
 
+#[cfg(feature = "cli")]
 fn cli(path: &Path, args: &[&str]) -> Result<Value> {
     support::run_json(path, "trial.nao", args)
 }
 
-fn assess_cli(archive_dir: &Path, head: Id, q: &Query, explain: bool) -> Result<Value> {
+#[cfg(feature = "cli")]
+fn assess_cli(
+    archive_dir: &Path,
+    head: Id,
+    q: &naome_protocol::evaluation::Query,
+    explain: bool,
+) -> Result<Value> {
     fs::write(archive_dir.join("q.json"), serde_json::to_vec(q)?)?;
     let head = head.to_string();
     let mut args = vec!["assess", &head, "q.json"];
@@ -110,13 +116,14 @@ fn assess_cli(archive_dir: &Path, head: Id, q: &Query, explain: bool) -> Result<
     cli(archive_dir, &args)
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_claims() -> Result<()>
 {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let db = Archive::open(root.join("trial.nao"))?;
-    let calibration = fixture::seed(&db)?;
+    let calibration = support::fixture::seed(&db)?;
     let physical = assess_cli(root, calibration.s0, &calibration.queries[2], true)?;
     assert_eq!(physical["receipt"]["result"], "supported");
     assert!(
@@ -479,6 +486,7 @@ fn alternative(condition: Id, polarity: &str) -> Link {
     edge
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn grading_separates_a_missing_review_from_a_signed_open_judgement() -> Result<()> {
     use naome_protocol::conformance::{Case, CaseReceipt, Cases, Submissions, SuiteKey, grade};
@@ -811,11 +819,17 @@ fn check_interpretations_after_exchange(
             args.contains(&full)
         );
         let q = query(claim, policy, &args)?;
-        let result = assess_cli(peer.path(), head.id()?, &q, true)?;
-        assert_eq!(result, assess_cli(root.path(), head.id()?, &q, true)?);
-        let details = &result["warrant_records"];
-        assert_eq!(details[first.to_string()]["fields"]["proposition"], a);
-        assert_eq!(details[second.to_string()]["fields"]["proposition"], b);
+        #[cfg(feature = "cli")]
+        let result = {
+            let result = assess_cli(peer.path(), head.id()?, &q, true)?;
+            assert_eq!(result, assess_cli(root.path(), head.id()?, &q, true)?);
+            let details = &result["warrant_records"];
+            assert_eq!(details[first.to_string()]["fields"]["proposition"], a);
+            assert_eq!(details[second.to_string()]["fields"]["proposition"], b);
+            result
+        };
+        #[cfg(not(feature = "cli"))]
+        let result = json!(recipient.assess_and_deposit_report(head.id()?, &q)?);
         let receipt = &result["receipt"];
         assert_eq!(receipt["result"], expected, "{receipt}");
         for proof in receipt["argument_evidence"].as_array().unwrap() {
@@ -955,6 +969,7 @@ fn reassessment_keeps_a_check_open_when_a_notice_blocks_its_argument() -> Result
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_receipts()
 -> Result<()> {
@@ -1674,12 +1689,10 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             let head = db.snapshot("recorded verdict", [cut.id()?].into())?;
             let mut old = db.read(&head, receipt, "read")?;
             let mut historical = json!(r);
-            for (review, source) in reviews.iter().zip([disturbed, primary]) {
-                old.inputs.push(Link {
-                    qualifier: source.to_string(),
-                    ..link("source-witness", *review)
-                });
-            }
+            historical["argument_evidence"][0]["sources"] = json!([
+                {"record":reviews[0],"source":disturbed},
+                {"record":reviews[1],"source":primary},
+            ]);
             for branch in historical["branches"].as_array_mut().unwrap() {
                 branch["result"] = json!("supported");
             }
@@ -1687,6 +1700,7 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             historical["result"] = json!("supported");
             old.fields.insert("original_transcript".into(), historical);
             old.fields.insert("result".into(), json!("supported"));
+            support::bind_witnesses(&mut old)?;
             let signed = db.document(&old, Id::blob(PUBLIC))?;
             sign(&db, signed, scope, "assessor", 4)?;
             let forwarded = rec(

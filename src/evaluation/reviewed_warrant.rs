@@ -15,6 +15,7 @@ pub(super) const METHOD: &str = "reviewed-warrant";
 
 /// Provenance of one signed judgement. The review retains the authored reasoning and locators.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WarrantReview {
     pub argument: Id,
     pub profile: Id,

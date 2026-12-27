@@ -118,7 +118,7 @@ impl ExecutionTrust {
             );
         }
         if !trust.plans.is_empty() {
-            let mut keys: BTreeMap<String, BTreeSet<PublicKey>> = policy.field("keys")?;
+            let mut keys = policy.role_keys()?;
             trust.investigators = keys.remove("procedure").unwrap_or_default();
             trust.workers = keys.remove("readback").unwrap_or_default();
         }

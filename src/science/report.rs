@@ -15,8 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 pub struct Report {
     pub occurrence: Id,
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub values: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::sets")]
     pub sources: BTreeMap<String, BTreeSet<Id>>,
 }
 
@@ -103,11 +105,12 @@ impl Engine<'_> {
             .transpose()?;
         let required = claim.report_sources();
         let witnesses = if claim.fields.contains_key("witnesses") {
-            let names = claim.field::<Vec<String>>("witnesses").context(Invalid)?;
-            let n = names.len();
-            let unique: BTreeSet<_> = names.into_iter().collect();
-            ensure!(n > 0 && n == unique.len(), Invalid);
-            Some(unique)
+            let names = claim
+                .field::<crate::profile::unique_json::UniqueSet<String>>("witnesses")
+                .context(Invalid)?
+                .0;
+            ensure!(!names.is_empty(), Invalid);
+            Some(names)
         } else {
             None
         };
@@ -127,10 +130,7 @@ impl Engine<'_> {
             // A report may cite several sources for the same value. All
             // other bindings obey the ordinary study and uniqueness rules.
             let mut links = Bindings::select(doc, |role| role != "source-input")?;
-            let condition = links
-                .contains("condition")
-                .then(|| links.one("condition"))
-                .transpose()?;
+            let condition = links.optional("condition")?;
             ensure!(
                 conditions.remove(&condition)
                     && links.one("type")? == schema

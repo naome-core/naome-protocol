@@ -34,9 +34,7 @@ impl Study {
         let mut links = vec![link("claim", claim), link("science-rule", rule)];
         links.extend(bindings);
         let arg = self.put(Kind::Argument, json!({"method":"defined-rule"}), links)?;
-        let query = serde_json::from_value(
-            json!({"target":claim,"arguments":[arg],"policy":self.policy(None)?,"budget":1000}),
-        )?;
+        let query = assessment(claim, self.policy(None)?, &[arg])?;
         let head = self.db.snapshot_id("reports", Default::default())?;
         let (id, receipt) = self.db.assess_and_deposit(head, &query)?;
         assert!(self.db.replay_local_assessment(id)?.matches);
@@ -344,7 +342,6 @@ fn identity_guards_reject_unrelated_ambiguous_or_malformed_selections() -> Resul
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn a_plan_only_reopens_the_argument_that_depends_on_it() -> Result<()> {
     use crate::support::fixture::sign;
@@ -547,12 +544,7 @@ fn an_unchecked_summary_cannot_substitute_for_original_evidence() -> Result<()> 
             vec![link("science-rule", rule), link(role, original)],
         )?;
         let argument = s.application(target, rule, copy)?;
-        queries.push((
-            original,
-            serde_json::from_value(json!({
-                "target":target,"policy":policy,"budget":512,"arguments":[argument]
-            }))?,
-        ));
+        queries.push((original, budgeted_query(target, policy, &[argument], 512)?));
     }
     let head = s.db.snapshot("unbound original", Default::default())?;
     let peer = Archive::memory()?;
@@ -677,7 +669,6 @@ fn named_differences_check_the_original_behind_each_record() -> Result<()> {
 }
 
 /// This rule, field name, unit and study are not part of the trial.
-#[cfg(feature = "cli")]
 #[test]
 fn the_recipient_runs_a_rule_for_each_admitted_replacement() -> Result<()> {
     use crate::support::fixture::{public_key, sign};
@@ -744,7 +735,7 @@ fn the_recipient_runs_a_rule_for_each_admitted_replacement() -> Result<()> {
         );
         s.db.document(&p, s.access)
     };
-    let query = |arg: Id, p| crate::support::fixture::query(claim, p, &[arg]);
+    let query = |arg: Id, p| assessment(claim, p, &[arg]);
     let grants = json!([public_key(1), public_key(2)]);
     let local = policy("issuer", grants.clone(), None)?;
     let reader = policy("recipient", grants.clone(), None)?;
@@ -979,9 +970,7 @@ fn asymmetric_ranges_and_a_forecast_are_independent_of_calibration() -> Result<(
                 link("sample", other),
             ],
         )?;
-        Ok::<_, anyhow::Error>(serde_json::from_value::<Query>(
-            json!({"target":target,"policy":policy,"budget":512,"arguments":[argument]}),
-        )?)
+        budgeted_query(target, policy, &[argument], 512)
     };
     let ordinary = query(b, false)?;
     let score = query(b, true)?;
@@ -1080,9 +1069,7 @@ fn an_operand_cannot_hide_a_calibration_or_supply_an_unread_alias() -> Result<()
             edges.push(link("control", sample));
         }
         let arg = s.put(Kind::Argument, json!({"method":"defined-rule"}), edges)?;
-        let q = serde_json::from_value(
-            json!({"target":target,"policy":policy,"budget":512,"arguments":[arg]}),
-        )?;
+        let q = budgeted_query(target, policy, &[arg], 512)?;
         let head = s.db.snapshot_id("binding", Default::default())?;
         if has_calibration || extra_role {
             unresolved(

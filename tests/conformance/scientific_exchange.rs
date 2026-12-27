@@ -674,7 +674,7 @@ fn a_new_signature_cannot_relabel_a_score_or_drop_its_evidence() -> Result<()> {
     let (db, case) = support::seeded()?;
     let head = db.head(case.published)?;
     let recorded = db.read(&head, case.receipts[0], "read")?;
-    for mutation in ["score", "value", "sources", "operations", "type"] {
+    for mutation in ["score", "value", "sources", "operations", "type", "rule"] {
         let mut changed = recorded.clone();
         let data = &mut changed.fields.get_mut("original_transcript").unwrap()["branches"];
         match mutation {
@@ -682,6 +682,7 @@ fn a_new_signature_cannot_relabel_a_score_or_drop_its_evidence() -> Result<()> {
             "value" => data[1]["calculation"]["value"]["value"] = json!(false),
             "sources" => changed.inputs.retain(|e| e.role != "source-witness"),
             "operations" => data[1]["calculation"]["operations"] = json!(1),
+            "rule" => changed.inputs.push(link("science-rule", case.calibration)),
             _ => {
                 changed.fields.remove("score_only");
             }

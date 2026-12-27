@@ -118,6 +118,78 @@ fn decode_an_excerpt_compare_the_report_and_replay_on_a_second_peer() -> Result<
 }
 
 #[test]
+fn a_common_scale_error_can_preserve_a_ratio_without_verifying_its_operands() -> Result<()> {
+    let mut study = Study::new()?;
+    let q = study.count()?;
+    let unit = study.unit(q, [1, 1])?;
+    let parse = study.digit(q, unit)?;
+    let divide = study.binary("divide", q, q, q)?;
+    let rule = study.above(q, unit, 3)?;
+    let pair = |n: u8| -> Result<_> {
+        let raw = study.db.blob(&[b'0' + n], study.access)?.id;
+        let value = |binding, fields| {
+            study.put(
+                Kind::Occurrence,
+                fields,
+                vec![link("source-input", raw), binding],
+            )
+        };
+        let wrong = json!({"value":[n,10]});
+        Ok((
+            value(link("unit", unit), wrong.clone())?,
+            value(link("interpret", parse), json!({}))?,
+            value(link("interpret", parse), wrong)?,
+        ))
+    };
+    let (a, x, wrong_x) = pair(7)?;
+    let (b, y, wrong_y) = pair(3)?;
+    let ratio = |a, b| study.derive(divide, &[("a", a), ("b", b)]);
+    let declared = ratio(a, b)?;
+    let decoded = ratio(x, y)?;
+    let reports = study.policy(None)?;
+    let reads = study.grants(Permissions {
+        require_source_bytes: true,
+        ..Default::default()
+    })?;
+    let reported = study.query(rule, declared, reports)?;
+    let checked_input = study.query(rule, decoded, reads)?;
+    let partial = study.query(rule, ratio(x, b)?, reads)?;
+    let view = study.db.snapshot("scale", Default::default())?;
+    let peer = Archive::memory()?;
+    let head = peer.merge_head(&study.db, view.id()?)?;
+    for db in [&study.db, &peer] {
+        let compute = |policy, id| db.compute(head, policy, id, None, 1000);
+        let claim = compute(reports, declared)?;
+        let observed = compute(reads, decoded)?;
+        assert_eq!(json!(claim.value)["value"], json!([7, 3]));
+        assert_eq!(claim.value, observed.value);
+        assert!(claim.source_reads.is_empty());
+        assert!(observed.matched_source_bytes.is_empty() && observed.audits.is_empty());
+        for (report, input, wrong) in [(a, x, wrong_x), (b, y, wrong_y)] {
+            assert_ne!(
+                compute(reports, report)?.value,
+                compute(reads, input)?.value
+            );
+            assert_eq!(observed.source_reads[&input].interpreter, Some(parse));
+            rejects(compute(reads, wrong), Problem::SourceMismatch(wrong))?;
+        }
+        for (query, expected) in [(&reported, claim), (&checked_input, observed)] {
+            let receipt = checked(db, head, query, Standing::Refuted)?;
+            let [naome_protocol::evaluation::ReceiptBranch::Calculation { calculation }] =
+                receipt.branches.as_slice()
+            else {
+                panic!("missing calculation")
+            };
+            assert_eq!(calculation.source_reads, expected.source_reads);
+            assert_eq!(calculation.sources, expected.sources);
+            assert_eq!(calculation.derivations, expected.derivations);
+        }
+        unresolved(db, head, &partial, Problem::UncheckedSource(b))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
     let mut s = Study::new()?;
     let qty = s.count()?;
@@ -170,7 +242,6 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
         ..Default::default()
     }
     .document("reviewer", &s.definitions)?;
-    #[cfg(feature = "cli")]
     let policy = {
         let mut policy = policy;
         policy.fields.insert(
@@ -198,7 +269,6 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
     rejects(compute(unapproved), Problem::UnadmittedMapping(unapproved))?;
     unresolved(&s.db, head, &direct, Problem::OutsideScope)?;
     checked(&s.db, head, &q, Standing::Refuted)?;
-    #[cfg(feature = "cli")]
     {
         use crate::support::fixture;
         let withdraw = |target| -> Result<_> {
@@ -229,7 +299,6 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Result<()> {
     use crate::support::fixture;
@@ -373,7 +442,6 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -> Result<()> {
     use crate::support::fixture;
@@ -471,14 +539,12 @@ fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn a_declared_region_cannot_narrow_a_whole_source_read() -> Result<()> {
     check_whole_source(false)?;
     check_whole_source(true)
 }
 
-#[cfg(feature = "cli")]
 fn check_whole_source(file: bool) -> Result<()> {
     use crate::support::fixture;
     let mut study = Study::new()?;

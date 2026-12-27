@@ -35,6 +35,7 @@ fn options(attrs: &[Attribute]) -> BTreeMap<String, String> {
                     "tag"
                         | "rename_all"
                         | "untagged"
+                        | "expecting"
                         | "deny_unknown_fields"
                         | "default"
                         | "skip"
@@ -156,9 +157,12 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
                 | "endpoints"
                 | "Fraction::buffered"
                 | "Fraction::optional"
+                | "classifications"
                 | "present_reports"
                 | "crate::profile::unique_json::buffered"
                 | "crate::profile::unique_json::named"
+                | "crate::profile::unique_json::set"
+                | "crate::profile::unique_json::sets"
                 | "crate::profile::unique_json::value",
             )
             | None => (),
@@ -281,33 +285,8 @@ fn variants(
 }
 
 fn policies(defs: &mut Value) {
-    // The evaluator decodes rules inside signed_tests. Extract that exact
-    // declaration without promoting a local decoding type to a public API.
-    let file = syn::parse_file(&std::fs::read_to_string("src/evaluation.rs").unwrap()).unwrap();
-    let rule = file
-        .items
-        .iter()
-        .find_map(|item| {
-            let Item::Impl(block) = item else { return None };
-            block.items.iter().find_map(|item| {
-                let syn::ImplItem::Fn(method) = item else {
-                    return None;
-                };
-                if method.sig.ident != "signed_tests" {
-                    return None;
-                }
-                method.block.stmts.iter().find_map(|stmt| match stmt {
-                    syn::Stmt::Item(Item::Struct(s)) if s.ident == "Rule" => Some(s),
-                    _ => None,
-                })
-            })
-        })
-        .unwrap();
-    assert!(options(&rule.attrs).contains_key("deny_unknown_fields"));
-    let mut body = object("evaluation", &rule.fields, false);
-    body["properties"]["polarity"]["enum"] = json!(["pro", "con"]);
-    body["properties"]["scientific"]["minItems"] = json!(1);
-    defs["SignedTestRule"] = body;
+    defs["SignedTestRule"]["properties"]["polarity"]["enum"] = json!(["pro", "con"]);
+    defs["SignedTestRule"]["properties"]["scientific"]["minItems"] = json!(1);
 
     // Policy fields are read lazily by different evaluators. A writer may
     // include extensions, but only the selected interfaces grant authority.
@@ -359,7 +338,12 @@ fn policies(defs: &mut Value) {
     }
 }
 
-pub fn generate(kinds: &BTreeMap<u64, Kind>, caps: &Value) -> (Value, Value) {
+pub fn generate(
+    kinds: &BTreeMap<u64, Kind>,
+    caps: &Value,
+    modules: &mut BTreeMap<String, Value>,
+) -> (Value, Value) {
+    let mut owners = BTreeMap::new();
     let mut defs = json!({
         "Id":{"type":"string","pattern":"^1:[01]:[0-9a-f]{64}$"},
         "PublicKey":{"type":"string","pattern":"^[0-9a-f]{64}$"},
@@ -370,73 +354,114 @@ pub fn generate(kinds: &BTreeMap<u64, Kind>, caps: &Value) -> (Value, Value) {
         "OpenTasks":{"type":"array","items":reference("TaskEntry")},
         "Costs":{"type":"object","additionalProperties":reference("u64")},
         "RecordCursor":{"type":"string","pattern":"^1:1:[0-9a-f]{64}/1:0:[0-9a-f]{64}$"},
-        "Diagnostic":{"type":"object","propertyNames":{"not":{"enum":["score","hull","physical","notice","condition","result","conditional_result","report","reports","training_target","training_targets","calculation"]}}},
+        "Diagnostic":{"type":"object","propertyNames":{"not":{"enum":evaluation::ReceiptBranch::RESERVED_FIELDS}}},
     });
     macro_rules! integers {
         ($($ty:ty),*) => { $(defs[stringify!($ty)] = json!({"type":"integer","minimum":<$ty>::MIN,"maximum":<$ty>::MAX});)* };
     }
     integers!(u8, u32, u64, usize, i8, i64, i128);
     let mut order = json!({});
-    for (file, selected) in [
-        ("profile", "Link Document TrainingGrant Access"),
-        ("store", "Closure ArchiveError UnscannedRecords"),
-        ("cli/projection", "ProjectionError"),
-        ("store/custody/tree", "Page"),
-        ("store/custody", "Member Head Position"),
-        ("store/inventory", "Manifest"),
+    // Each exported declaration has one source file and one public module.
+    for (owner, file, selected) in [
+        ("encoding", "profile", "Link Document TrainingGrant Access"),
+        ("archive", "store", "Closure ArchiveError"),
+        ("evidence", "store", "UnscannedRecords"),
+        ("assessment", "cli/projection", "ProjectionError"),
+        ("archive", "store/custody/tree", "Page"),
+        ("archive", "store/custody", "Member Head Position"),
+        ("archive", "store/inventory", "Manifest"),
         (
+            "archive",
             "store/portable",
             "ArchiveFailure ArchiveInput ArchiveLimits ArchiveReport",
         ),
-        ("evaluation/query", "AssessmentQuery"),
+        ("evidence", "evaluation/query", "AssessmentQuery"),
         (
+            "assessment",
             "evaluation",
-            "Status Standing Check Receipt NoticeSearch AssessmentCoverage AssessmentReport",
+            "SignedTestRule Receipt AssessmentReport",
         ),
-        ("evaluation/coverage_session", "NoticeScanWork"),
-        ("evaluation/open_tasks", "TaskEntry OpenTaskKey"),
         (
+            "evidence",
+            "evaluation",
+            "Status Standing Check NoticeSearch AssessmentCoverage",
+        ),
+        ("evidence", "evaluation/coverage_session", "NoticeScanWork"),
+        ("evidence", "evaluation/open_tasks", "TaskEntry OpenTaskKey"),
+        (
+            "evidence",
             "evaluation/argument_evidence",
-            "WarrantBasis SourceUse ArgumentEvidence",
+            "WarrantBasis SourceUse",
         ),
         (
+            "science",
+            "evaluation/argument_evidence",
+            "ArgumentEvidence",
+        ),
+        (
+            "assessment",
             "evaluation/replay",
             "AssessmentScope ReceiptReplay Reassessment",
         ),
         (
+            "assessment",
             "evaluation/question",
             "QuestionCoverageReason QuestionView AssessmentStatus QuestionRecord ReadStatus",
         ),
-        ("evaluation/impact", "Impact"),
-        ("evaluation/reviewed_warrant", "WarrantReview"),
-        ("science/report", "Report"),
-        ("evaluation/branch", "MeasurementInterval ReceiptBranch"),
+        ("corrections", "evaluation/impact", "Impact"),
+        ("evidence", "evaluation/reviewed_warrant", "WarrantReview"),
+        ("science", "science/report", "Report"),
         (
+            "assessment",
+            "evaluation/branch",
+            "MeasurementInterval ReceiptBranch",
+        ),
+        (
+            "science",
             "science/policy",
             "WasmGrant MachineUse WasmUse ScienceLimits",
         ),
-        ("science", "Value Calculation"),
-        ("science/source", "SourceRead"),
-        ("science/selector", "Scope"),
-        ("science/synthesis", "Synthesis Judgment"),
-        ("science/term", "Constructors"),
-        ("science/evaluator", "Equation Equations"),
-        ("science/relation", "Relation Operand RelationMatch"),
+        ("science", "science", "Value Calculation"),
+        ("science", "science/source", "SourceRead"),
+        ("corrections", "science/selector", "Scope"),
+        ("science", "science/synthesis", "Synthesis Judgment"),
+        ("science", "science/term", "Constructors"),
+        ("science", "science/evaluator", "Equation Equations"),
         (
+            "science",
+            "science/relation",
+            "Relation Operand RelationMatch",
+        ),
+        (
+            "science",
             "science/evidence",
             "EmbeddingTest Identities Comparison Boundary Position Projection Test RecordInput Ranges",
         ),
-        ("science/program", "Body Binary Op"),
-        ("science/definition", "Definition"),
-        ("execution", "ExecutionEvidence ReadbackAttestation Failure"),
-        ("investigation", "ProposalRequest GeneratedPlans"),
-        ("comparison", "Comparison Study Observation TrialRejection"),
-        ("conformance/witnesses", "ExpectedNotice ExpectedReview"),
+        ("science", "science/program", "Body Binary Op"),
+        ("science", "science/definition", "Definition"),
         (
+            "science",
+            "execution",
+            "ExecutionEvidence ReadbackAttestation Failure",
+        ),
+        ("science", "investigation", "ProposalRequest GeneratedPlans"),
+        (
+            "science",
+            "comparison",
+            "Comparison Study Observation TrialRejection",
+        ),
+        (
+            "conformance",
+            "conformance/witnesses",
+            "ExpectedNotice ExpectedReview",
+        ),
+        (
+            "conformance",
             "conformance",
             "Case RequiredCheck ExpectedArgument ExpectedEvidence CaseReceipt FamilyScore Grade",
         ),
         (
+            "science",
             "review",
             "ReviewRequest Case Purpose ReviewStanding Review ReviewRow Rejection RejectionCode",
         ),
@@ -468,43 +493,25 @@ pub fn generate(kinds: &BTreeMap<u64, Kind>, caps: &Value) -> (Value, Value) {
                         if let Fields::Unnamed(f) = &s.fields {
                             return Some(shape(file, &f.unnamed[0].ty));
                         }
-                        if matches!(ident, "Head" | "Manifest" | "Member" | "Position") {
-                            order[name] = json!(
-                                s.fields
-                                    .iter()
-                                    .map(|f| f.ident.as_ref().unwrap().to_string())
-                                    .collect::<Vec<_>>()
-                            );
-                        }
-                        let mut obj = object(file, &s.fields, attrs.contains_key("default"));
-                        // Canonical output retains null Options unless explicitly skipped.
-                        // An input query may omit defaults, a saved query never does.
-                        if matches!(
-                            name,
-                            "Receipt"
-                                | "ArgumentEvidence"
-                                | "Calculation"
-                                | "NoticeSearch"
-                                | "AssessmentQuery"
-                        ) {
-                            let mandatory = s
-                                .fields
+                        let names = || {
+                            s.fields
                                 .iter()
-                                .filter(|f| {
-                                    let attrs = options(&f.attrs);
-                                    !attrs.contains_key("skip_serializing_if")
-                                        && !attrs.contains_key("skip")
-                                })
                                 .map(|f| f.ident.as_ref().unwrap().to_string())
-                                .collect::<Vec<_>>();
-                            if name == "AssessmentQuery" {
+                                .collect::<Vec<_>>()
+                        };
+                        match (file, ident) {
+                            ("evaluation/query", "AssessmentQuery") => {
+                                // A stored query includes every default in declaration order.
                                 defs["SavedQuery"] =
-                                    json!({"$ref":"#/$defs/AssessmentQuery","required":mandatory});
-                            } else {
-                                obj["required"] = json!(mandatory);
+                                    json!({"$ref":"#/$defs/AssessmentQuery","required":names()});
                             }
+                            (
+                                "store/custody" | "store/inventory",
+                                "Head" | "Manifest" | "Member" | "Position",
+                            ) => order[name] = json!(names()),
+                            _ => {}
                         }
-                        Some(obj)
+                        Some(object(file, &s.fields, attrs.contains_key("default")))
                     }
                     Item::Enum(e) if e.ident == ident => {
                         let attrs = options(&e.attrs);
@@ -543,6 +550,7 @@ pub fn generate(kinds: &BTreeMap<u64, Kind>, caps: &Value) -> (Value, Value) {
                 body["properties"]["byte_limit"]["maximum"] =
                     json!(evaluation::MAX_EVALUATION_BYTE_LIMIT);
             }
+            owners.insert(name, owner);
             assert!(defs.get(name).is_none());
             defs[name] = body;
         }
@@ -597,6 +605,25 @@ pub fn generate(kinds: &BTreeMap<u64, Kind>, caps: &Value) -> (Value, Value) {
             caps["science"]["wasm"]["max_grant"][key].clone();
     }
     defs["WasmGrant"]["properties"]["pages"]["minimum"] = json!(1);
+    for (name, value) in defs.as_object().unwrap() {
+        let owner = match name.as_str() {
+            "Id" | "Hex" | "Kind" | "PublicKey" | "u8" | "u32" | "u64" | "usize" | "i8" | "i64"
+            | "i128" => "encoding",
+            "OpenTasks" | "RecordCursor" | "SavedQuery" => "evidence",
+            "Entry" => "archive",
+            "Policy"
+            | "PolicyFields"
+            | "Diagnostic"
+            | "SignedTestPolicy"
+            | "SignedTestClaim"
+            | "SignedTestArgument"
+            | "SignedTestAssessment" => "assessment",
+            "Costs" | "Fraction" => "science",
+            "Cases" | "SuiteKey" | "Submissions" | "GradeReport" => "conformance",
+            name => owners[name],
+        };
+        modules.get_mut(owner).unwrap()["schema"]["$defs"][name] = value.clone();
+    }
     (
         json!({"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":defs}),
         order,

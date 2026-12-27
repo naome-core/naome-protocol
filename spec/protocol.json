@@ -22,23 +22,23 @@
       "sha256": "29c86ee5e3dce807ac6cdad680f7b92f92819be42a7025ae09255cf3f07bab8b"
     },
     "assessment": {
-      "id": "1:1:a2fd5d0bd6853868e96f7b1e84ff1432d3f8b6572049ab4b97cba6f901ea338b",
+      "id": "1:1:98571b12769dc0b3de7f9c8e8d96fa16b0ac62acfa2929c395f50f02258932d5",
       "path": "modules/assessment.json",
       "requires": [
         "corrections",
         "archive"
       ],
       "resources": [],
-      "sha256": "091565da837d878e5b2da1fff0f28d3cd448585c20ce9e2324d32a273c8589d5"
+      "sha256": "cc3c1fae6e0277d371cffd8f976ddfa31d2d9092d181fca569499ddfb07affb1"
     },
     "conformance": {
-      "id": "1:1:4d0923d1da682722af6b62745aa741b05ef74f75910206b5b421b19c5c7ec3e2",
+      "id": "1:1:9cb5ca30b443612af0b8d12debc4c746f784da6aa2fa9edfde8d6aa329568205",
       "path": "modules/conformance.json",
       "requires": [
         "assessment"
       ],
       "resources": [],
-      "sha256": "8ee6a844a1e11691a104be6fb78c514e270c631f7087b88e2ae4c67268a70f7e"
+      "sha256": "bb95e506e602787dc8940b1ac739a60fc5b1d3d33786b0779b39a79d8ee569b6"
     },
     "corrections": {
       "id": "1:1:56b90333b8a081b7eca895182999c66e7e3c0198d1255eab35131c472e6d18d8",
@@ -50,32 +50,32 @@
       "sha256": "456d573674b215400b757a34638ee44b16bdac1317ed3c68a0e419a8a45559d3"
     },
     "encoding": {
-      "id": "1:1:bf807068efd14459268654fa02b69b55a65d97984e07ad0117052f5e22cb894a",
+      "id": "1:1:b533e80905b0b04efef765b9486a51401e06302b75f6c59492876a5738bde727",
       "path": "modules/encoding.json",
       "requires": [],
       "resources": [
         "kits/A.json",
         "kits/research-profile.txt"
       ],
-      "sha256": "6a6f6191764f461bbc30c01b66f1ec34229140cb15bc60e4135c0a600a7ac572"
+      "sha256": "5129ad2750123a4e9ce8cf63b1bda047ddbdec04ca518dde9aa16d98fc76df17"
     },
     "evidence": {
-      "id": "1:1:24cec99cc53abb69cafee9e6ad97eda06c6d142207ce143c7c03a9ccbc1c1167",
+      "id": "1:1:0437397a8b3958248cfc210fa7a088594caf6bb07af84afa2c0b12abef1e79f7",
       "path": "modules/evidence.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "6c70736200e441b0af06131ac4b615d388a2dd190cfc3ccce81e3d6e1f7b38a5"
+      "sha256": "327f45692809deafbc86b96e27b413ec51b69e3ec7cdc0313e73fb418f1cad48"
     },
     "science": {
-      "id": "1:1:85b3f2c5f0b5b90d2f7dcbd7ee551fcc5802bba4af5211bb169a1ed88d9b3668",
+      "id": "1:1:f80958cc45976aced0359cbc4f8e74230627039f6574dcbadcd824dd6897fa87",
       "path": "modules/science.json",
       "requires": [
         "evidence"
       ],
       "resources": [],
-      "sha256": "5df29600d48c8d503dd6126cd26e8924d949d352a32697fee83981483de1aa1d"
+      "sha256": "7191ee1dec51263f9063df664082e80aadc9a75f9b62f3e6b4c0c2469e59a81c"
     }
   },
   "resources": {

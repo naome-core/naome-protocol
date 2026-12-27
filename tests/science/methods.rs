@@ -57,9 +57,7 @@ impl Study {
 }
 
 fn query(target: Id, arguments: &[Id], policy: Id) -> Result<Query> {
-    Ok(serde_json::from_value(
-        json!({"target":target,"arguments":arguments,"policy":policy,"budget":10000}),
-    )?)
+    budgeted_query(target, policy, arguments, 10_000)
 }
 
 #[test]
@@ -76,30 +74,47 @@ fn interpretations_bind_the_selected_arguments_and_preserve_each_result() -> Res
     let replacement = study.application(claim, rule, study.number(unit, 5)?)?;
     let labels = study.datatype(json!({
         "supported":[],"refuted":[],"unresolved":[],"yes":[],"no":[],"none":[],
-        "unchecked":[],"revisit-threshold":[],"wait":[]
+        "unchecked":[],"reported":[],"defined-rule":[],"revisit-threshold":[],"wait":[]
     }))?;
-    let facts = json!({
-        "a":["standing","first"], "b":["standing","second"],
-        "cited":["cited","first"], "check":["source_bytes","first"],
-        "source":["shared_source","first","second"],
-        "citations":["same_citations","first","second"],
-        "estimate":["shared_derivation","first","second"],
-        "same":["same_assumptions","first","second"],
-        "common":["shared_assumption","first","second"],
-        "conditional":["conditional","first"]
-    });
-    let args = [
-        "a",
-        "b",
-        "cited",
-        "check",
-        "source",
-        "citations",
-        "estimate",
-        "same",
-        "common",
-        "conditional",
+    let cases = [
+        ("a", json!(["standing", "first"]), "supported"),
+        ("b", json!(["standing", "second"]), "refuted"),
+        ("cited", json!(["cited", "first"]), "yes"),
+        ("check", json!(["source_bytes", "first"]), "unchecked"),
+        ("source", json!(["shared_source", "first", "second"]), "yes"),
+        (
+            "citations",
+            json!(["same_citations", "first", "second"]),
+            "yes",
+        ),
+        (
+            "estimate",
+            json!(["shared_derivation", "first", "second"]),
+            "yes",
+        ),
+        (
+            "same",
+            json!(["same_assumptions", "first", "second"]),
+            "yes",
+        ),
+        (
+            "common",
+            json!(["shared_assumption", "first", "second"]),
+            "no",
+        ),
+        ("conditional", json!(["conditional", "first"]), "none"),
+        ("method", json!(["method", "first"]), "defined-rule"),
+        ("checked", json!(["checked", "first"]), "yes"),
+        ("handling", json!(["source_handling", "first"]), "reported"),
+        ("execution", json!(["execution", "first"]), "unchecked"),
+        ("audit", json!(["audit", "first"]), "unchecked"),
     ];
+    let args = cases.each_ref().map(|(name, _, _)| *name);
+    let when = cases.each_ref().map(|(_, _, label)| [*label]);
+    let facts: Value = cases
+        .iter()
+        .map(|(name, op, _)| (name.to_string(), op.clone()))
+        .collect();
     let mut params: Vec<_> = args
         .iter()
         .map(|name| named("parameter", name, labels))
@@ -107,9 +122,8 @@ fn interpretations_bind_the_selected_arguments_and_preserve_each_result() -> Res
     params.push(link("result-type", labels));
     let interpret = study.define(
         json!({"type":"evaluator","parameters":args,"cases":[
-            {"when":[["supported"],["refuted"],["yes"],["unchecked"],["yes"],["yes"],["yes"],
-                     ["yes"],["no"],["none"]],"then":["revisit-threshold"]},
-            {"when":["_","_","_","_","_","_","_","_","_","_"],"then":["wait"]}
+            {"when":when,"then":["revisit-threshold"]},
+            {"when":vec!["_";args.len()],"then":["wait"]}
         ]}),
         params,
     )?;
@@ -137,9 +151,9 @@ fn interpretations_bind_the_selected_arguments_and_preserve_each_result() -> Res
         assert_eq!(r.argument_evidence[0].argument, ids[0]);
         assert!(r.dependencies.contains(&plan));
         let report = r.synthesis.as_ref().unwrap();
-        assert_eq!(report.facts["estimate"], "yes");
-        assert_eq!(report.facts["citations"], "yes");
-        assert_eq!(report.facts["common"], "no");
+        for (name, _, expected) in &cases {
+            assert_eq!(report.facts[*name], *expected, "fact {name}");
+        }
         assert_eq!(
             serde_json::to_value(&report.calculation.value)?["constructor"],
             "revisit-threshold"
@@ -230,7 +244,6 @@ fn the_recipient_caps_total_transitions_across_calls_and_can_retry() -> Result<(
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation_cannot_hide_it()
 -> Result<()> {
@@ -366,7 +379,6 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> Result<()> {
     use crate::support::fixture::{fixture_key, sign};
@@ -406,11 +418,22 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
         .db
         .assess_and_deposit(head, &query(claim, &[a, b], issuer)?)?;
     assert_eq!(receipt.result, Some(Standing::Supported));
+    // Both arguments use the same permission. A fresh calculation gets
+    // the full transition allowance, even after an earlier failure.
+    assert_eq!(receipt.branches.len(), 2);
     let total: usize = receipt
         .branches
         .iter()
-        .map(|branch| match branch {
-            ReceiptBranch::Calculation { calculation } => calculation.operations,
+        .zip([100, 99])
+        .map(|(branch, expected)| match branch {
+            ReceiptBranch::Calculation { calculation } => {
+                let usage = &calculation.machines[&machine];
+                assert_eq!(
+                    (usage.calls, usage.transitions, usage.limit),
+                    (1, expected, 100)
+                );
+                calculation.operations
+            }
             _ => panic!("missing calculation"),
         })
         .sum();
@@ -424,6 +447,28 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
     let limited = policy("recipient", vec![a, b], 99)?;
     let partial = policy("recipient", vec![b], 100)?;
     let next = study.db.snapshot_id("signed", [head].into())?;
+    for pair in [[a, b], [b, a]] {
+        let r = checked(
+            &study.db,
+            next,
+            &query(claim, &pair, limited)?,
+            Standing::Supported,
+        )?;
+        assert_eq!(r.branches.len(), 1);
+        for proof in &r.argument_evidence {
+            let expected = if proof.argument == a {
+                Standing::Unresolved
+            } else {
+                Standing::Supported
+            };
+            assert_eq!(proof.result, Some(expected));
+        }
+        assert!(
+            r.open_tasks
+                .keys()
+                .any(|task| task.code == "machine_transition_limit" && task.argument == Some(a))
+        );
+    }
     for (selected, budget, expected) in [
         (full, total, None),
         (full, total - 1, Some("science_budget_exhausted")),

@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
-type Keys = BTreeMap<String, BTreeSet<PublicKey>>;
+use crate::profile::RoleKeys;
 
 impl EvidenceView<'_, '_> {
     fn calibration(&self, id: Id) -> Result<&Document> {
@@ -43,7 +43,7 @@ impl EvidenceView<'_, '_> {
 pub(crate) struct CalibrationIdentities {
     // Keyed by the format-equivalence representative of the foreign calibration.
     by_source: BTreeMap<Id, BTreeMap<String, BTreeMap<Id, IdentityStanding>>>,
-    foreign_keys: Keys,
+    foreign_keys: RoleKeys,
 }
 
 #[derive(Default)]
@@ -84,8 +84,8 @@ impl CalibrationIdentities {
         let Some(foreign_keys) = policy.fields.get("foreign_calibration_keys") else {
             return Ok(Self::default());
         };
-        let foreign_keys: Keys = serde_json::from_value(foreign_keys.clone())?;
-        let keys: Keys = policy.field("keys")?;
+        let foreign_keys: RoleKeys = crate::profile::unique_json::sets(foreign_keys)?;
+        let keys = policy.role_keys()?;
         let mut result = Self {
             foreign_keys,
             ..Self::default()
@@ -369,7 +369,7 @@ fn challenged(
     scopes: [&String; 2],
     endpoints: [Id; 2],
     inputs: &BTreeSet<Id>,
-    keys: &Keys,
+    keys: &RoleKeys,
 ) -> bool {
     let Some(trusted) = keys.get("notice") else {
         return false;
@@ -381,10 +381,9 @@ fn challenged(
                 notice.text_field("action"),
                 Some("withdraw" | "challenge" | "replace")
             )
-            && notice.roles("target").any(|target| {
-                let targets = BTreeSet::from([target]);
-                !endpoints.iter().any(|id| targets.contains(id)) && !targets.is_disjoint(inputs)
-            })
+            && notice
+                .roles("target")
+                .any(|target| !endpoints.contains(&target) && inputs.contains(&target))
             && view
                 .signature(id, &notice.scope, "notice", trusted)
                 .is_some()

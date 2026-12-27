@@ -27,10 +27,10 @@ pub(crate) fn compare_study(
             docs: &docs,
             reader: None,
         },
-        policy,
+        super::Grants::read(policy)?,
         plan,
         budget,
-    )?;
+    );
     let entry = engine.definition(check.unwrap_or(method), 0)?;
     let program = entry.function()?;
     // Irregular studies supply the complete canonical log to both programs.

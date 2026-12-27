@@ -85,18 +85,17 @@ impl Id {
         ensure!(actual == self, IdentityMismatch(self));
         Ok(())
     }
-    fn term(self) -> Term {
-        Term::Array(vec![
-            Term::Uint(self.suite.into()),
-            Term::Uint(self.class.into()),
-            Term::Bytes(self.digest.to_vec()),
-        ])
+    fn cbor(self, out: &mut Vec<u8>) {
+        header(4, 3, out);
+        header(0, self.suite.into(), out);
+        header(0, self.class.into(), out);
+        cbor_string(2, &self.digest, out);
     }
-    fn read(t: &Term) -> Result<Self> {
-        let [Term::Uint(s), Term::Uint(c), Term::Bytes(d)] = t.array()? else {
+    fn read(t: Term) -> Result<Self> {
+        let [Term::Uint(s), Term::Uint(c), Term::Bytes(d)] = t.fields("invalid reference")? else {
             bail!("invalid reference")
         };
-        Self::checked_reference(*s, *c, d)
+        Self::checked_reference(s, c, &d)
     }
     pub(crate) fn reference_parts(&self) -> (u8, u8, &[u8; 32]) {
         (self.suite, self.class, &self.digest)
@@ -165,12 +164,15 @@ pub enum Term {
     Array(Vec<Term>),
 }
 impl Term {
-    fn array(&self) -> Result<&[Term]> {
+    fn array(self) -> Result<Vec<Term>> {
         if let Self::Array(x) = self {
             Ok(x)
         } else {
             bail!("expected array")
         }
+    }
+    fn fields<const N: usize>(self, message: &'static str) -> Result<[Term; N]> {
+        self.array()?.try_into().ok().context(message)
     }
     fn uint(&self) -> Result<u64> {
         if let Self::Uint(x) = self {
@@ -195,14 +197,8 @@ impl Term {
     fn cbor(&self, out: &mut Vec<u8>) {
         match self {
             Self::Uint(n) => header(0, *n, out),
-            Self::Bytes(b) => {
-                header(2, b.len() as u64, out);
-                out.extend(b)
-            }
-            Self::Text(t) => {
-                header(3, t.len() as u64, out);
-                out.extend(t.as_bytes())
-            }
+            Self::Bytes(b) => cbor_string(2, b, out),
+            Self::Text(t) => cbor_string(3, t.as_bytes(), out),
             Self::Array(a) => {
                 header(4, a.len() as u64, out);
                 for t in a {
@@ -220,51 +216,62 @@ impl Term {
         ensure!(bytes.len() <= MAX_BYTES, "byte budget exhausted");
         let mut left = MAX_TERMS;
         let mut input = bytes;
-        let term = read_cbor(&mut input, 0, &mut left)?;
+        let mut canonical = true;
+        let term = read_cbor(&mut input, 0, &mut left, &mut canonical)?;
         ensure!(input.is_empty(), "trailing bytes");
-        ensure!(term.encode() == bytes, "noncanonical encoding");
+        ensure!(canonical, "noncanonical encoding");
         Ok(term)
     }
 }
-fn charge(depth: usize, left: &mut usize) -> Result<()> {
-    ensure!(depth <= MAX_DEPTH && *left > 0, "decoder budget exhausted");
-    *left -= 1;
-    Ok(())
+// In this definite-length subset the only variable representation of a
+// given term is the width of an integer or length. Share it in both directions.
+fn argument_code(n: u64) -> u8 {
+    match n {
+        0..=23 => n as u8,
+        24..=255 => 24,
+        256..=65535 => 25,
+        65536..=4294967295 => 26,
+        _ => 27,
+    }
+}
+fn argument_bytes(code: u8) -> usize {
+    1 << (code - 24)
 }
 fn header(major: u8, n: u64, out: &mut Vec<u8>) {
-    let tag = major << 5;
-    match n {
-        0..=23 => out.push(tag | n as u8),
-        24..=255 => out.extend([tag | 24, n as u8]),
-        256..=65535 => {
-            out.push(tag | 25);
-            out.extend((n as u16).to_be_bytes())
-        }
-        65536..=4294967295 => {
-            out.push(tag | 26);
-            out.extend((n as u32).to_be_bytes())
-        }
-        _ => {
-            out.push(tag | 27);
-            out.extend(n.to_be_bytes())
-        }
+    let code = argument_code(n);
+    out.push(major << 5 | code);
+    if code >= 24 {
+        out.extend_from_slice(&n.to_be_bytes()[8 - argument_bytes(code)..]);
     }
+}
+fn cbor_string(major: u8, bytes: &[u8], out: &mut Vec<u8>) {
+    header(major, bytes.len() as u64, out);
+    out.extend_from_slice(bytes);
 }
 fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let (a, b) = input.split_at_checked(n).context("truncated CBOR")?;
     *input = b;
     Ok(a)
 }
-fn read_cbor(input: &mut &[u8], depth: usize, left: &mut usize) -> Result<Term> {
-    charge(depth, left)?;
+fn read_cbor(
+    input: &mut &[u8],
+    depth: usize,
+    left: &mut usize,
+    canonical: &mut bool,
+) -> Result<Term> {
+    ensure!(depth <= MAX_DEPTH && *left > 0, "decoder budget exhausted");
+    *left -= 1;
     let tag = take(input, 1)?[0];
     let n = match tag & 31 {
         v @ 0..=23 => u64::from(v),
         v @ 24..=27 => {
             let mut buf = [0; 8];
-            let count = 1usize << (v - 24);
+            let count = argument_bytes(v);
             buf[8 - count..].copy_from_slice(take(input, count)?);
-            u64::from_be_bytes(buf)
+            let value = u64::from_be_bytes(buf);
+            // Defer this error until structural validation and trailing bytes.
+            *canonical &= v == argument_code(value);
+            value
         }
         _ => bail!("invalid length"),
     };
@@ -280,7 +287,7 @@ fn read_cbor(input: &mut &[u8], depth: usize, left: &mut usize) -> Result<Term> 
             ensure!(len <= *left, "decoder budget exhausted");
             Ok(Term::Array(
                 (0..len)
-                    .map(|_| read_cbor(input, depth + 1, left))
+                    .map(|_| read_cbor(input, depth + 1, left, canonical))
                     .collect::<Result<_>>()?,
             ))
         }
@@ -305,32 +312,27 @@ pub struct Record {
 }
 impl Record {
     pub fn encode(&self) -> Vec<u8> {
-        Term::Array(vec![
-            Term::Uint(self.kind),
-            self.profile.term(),
-            self.body.clone(),
-            Term::Array(
-                self.edges
-                    .iter()
-                    .map(|e| {
-                        Term::Array(vec![
-                            Term::Uint(e.role),
-                            e.target.term(),
-                            e.qualifier.clone(),
-                        ])
-                    })
-                    .collect(),
-            ),
-            self.access.term(),
-            Term::Array(self.critical.iter().map(|x| Term::Uint(*x)).collect()),
-        ])
-        .encode()
+        let mut out = Vec::new();
+        header(4, 6, &mut out);
+        header(0, self.kind, &mut out);
+        self.profile.cbor(&mut out);
+        self.body.cbor(&mut out);
+        header(4, self.edges.len() as u64, &mut out);
+        for edge in &self.edges {
+            header(4, 3, &mut out);
+            header(0, edge.role, &mut out);
+            edge.target.cbor(&mut out);
+            edge.qualifier.cbor(&mut out);
+        }
+        self.access.cbor(&mut out);
+        header(4, self.critical.len() as u64, &mut out);
+        for &extension in &self.critical {
+            header(0, extension, &mut out);
+        }
+        out
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let t = Term::decode(bytes)?;
-        let [kind, p, body, edges, a, x] = t.array()? else {
-            bail!("invalid envelope")
-        };
+        let [kind, p, body, edges, a, x] = Term::decode(bytes)?.fields("invalid envelope")?;
         let critical = x
             .array()?
             .iter()
@@ -342,22 +344,20 @@ impl Record {
         );
         let edges = edges
             .array()?
-            .iter()
+            .into_iter()
             .map(|t| {
-                let [k, r, q] = t.array()? else {
-                    bail!("invalid edge")
-                };
+                let [k, r, qualifier] = t.fields("invalid edge")?;
                 Ok(Edge {
                     role: k.uint()?,
                     target: Id::read(r)?,
-                    qualifier: q.clone(),
+                    qualifier,
                 })
             })
             .collect::<Result<_>>()?;
         Ok(Self {
             kind: kind.uint()?,
             profile: Id::read(p)?,
-            body: body.clone(),
+            body,
             edges,
             access: Id::read(a)?,
             critical,

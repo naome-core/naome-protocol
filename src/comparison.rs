@@ -441,7 +441,9 @@ impl Archive {
             };
             ensure!(owner != signer, TrialControlNotIndependent);
         }
-        let roles: BTreeSet<String> = plan.field("independent_roles")?;
+        let roles = plan
+            .field::<crate::profile::unique_json::UniqueSet<String>>("independent_roles")?
+            .0;
         ensure!(
             !roles.is_empty() && roles.iter().all(|role| !role.trim().is_empty()),
             "missing independence roles"

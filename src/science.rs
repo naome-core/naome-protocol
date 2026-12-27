@@ -50,6 +50,7 @@ pub(crate) use evidence::OBSERVATIONS;
 pub(crate) use evidence::{Comparison, IntervalTest};
 pub(crate) use inputs::{Read, walk_sources};
 pub use number::Fraction;
+pub(crate) use policy::Grants;
 pub use policy::{MachineUse, Permissions, ScienceLimits, WasmGrant, WasmUse};
 #[cfg(feature = "cli")]
 pub(crate) use portable::{BLOCK as BINARY_BLOCK_BYTES, FUEL_PER_STEP, PAGE as WASM_PAGE_BYTES};
@@ -68,6 +69,8 @@ use std::{
     sync::Arc,
 };
 pub(crate) use synthesis::synthesize;
+#[cfg(feature = "cli")]
+pub(crate) use synthesis::{Binary, Unary};
 pub use synthesis::{Judgment, Synthesis};
 
 pub const SCOPE: &str = "science-definition/1";
@@ -303,33 +306,45 @@ impl Value {
 #[serde(deny_unknown_fields)]
 pub struct Calculation {
     pub value: Value,
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub definitions: BTreeSet<Id>,
     /// Admitted premises read while evaluating guards and selected results.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub assumptions: BTreeSet<Id>,
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub derivations: BTreeMap<Id, Value>,
     /// Each pair identifies the citing occurrence and its original source.
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub sources: BTreeSet<(Id, Id)>,
     /// Occurrences whose bytes matched the complete source.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub matched_source_bytes: BTreeSet<Id>,
-    /// Checked excerpts and source programs, keyed by occurrence.
+    /// Actual byte windows and any interpreter used, keyed by occurrence.
+    /// The separate audits field identifies successful value checks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub source_reads: BTreeMap<Id, SourceRead>,
     /// Verified external readback signatures by citing observation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub executions: BTreeMap<Id, Id>,
     /// Recipient-approved recomputations that accepted each observed value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::sets")]
     pub audits: BTreeMap<Id, BTreeSet<Id>>,
     /// Explicit cross-study mappings and the exact records they imported.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub mappings: BTreeMap<Id, Id>,
     /// Transitions used across all invocations of each authorized machine.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub machines: BTreeMap<Id, MachineUse>,
     /// Actual metered use of each portable program, including type validators.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::named")]
     pub wasm: BTreeMap<Id, WasmUse>,
     pub operations: usize,
 }
@@ -389,7 +404,9 @@ struct Engine<'a> {
     docs: &'a Documents,
     reader: Option<&'a mut dyn source::SourceReader>,
     target: &'a Document,
-    grants: policy::Grants,
+    grants: Rc<Grants>,
+    machines: BTreeMap<Id, MachineUse>,
+    wasm: BTreeMap<Id, WasmUse>,
     types: BTreeMap<Id, Rc<Type>>,
     definitions: BTreeSet<Id>,
     mappings: BTreeMap<Id, Id>,
@@ -407,17 +424,14 @@ struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
-    fn new(
-        inputs: Inputs<'a>,
-        policy: &Document,
-        target: &'a Document,
-        budget: usize,
-    ) -> Result<Self> {
-        Ok(Self {
+    fn new(inputs: Inputs<'a>, grants: Rc<Grants>, target: &'a Document, budget: usize) -> Self {
+        Self {
             docs: inputs.docs,
             reader: inputs.reader,
             target,
-            grants: policy::Grants::read(policy)?,
+            grants,
+            machines: BTreeMap::new(),
+            wasm: BTreeMap::new(),
             types: BTreeMap::new(),
             definitions: BTreeSet::new(),
             mappings: BTreeMap::new(),
@@ -432,7 +446,7 @@ impl<'a> Engine<'a> {
             audits: BTreeMap::new(),
             budget,
             operations: 0,
-        })
+        }
     }
 
     fn charge(&mut self, depth: usize) -> Result<()> {
@@ -538,18 +552,8 @@ impl<'a> Engine<'a> {
             source_reads: self.source_reads,
             executions: self.executions,
             audits: self.audits,
-            wasm: self
-                .grants
-                .wasm
-                .into_iter()
-                .filter(|(_, usage)| usage.calls != 0)
-                .collect(),
-            machines: self
-                .grants
-                .machines
-                .into_iter()
-                .filter(|(_, usage)| usage.calls != 0)
-                .collect(),
+            wasm: self.wasm,
+            machines: self.machines,
             operations: self.operations,
         })
     }
@@ -563,10 +567,9 @@ impl<'a> Engine<'a> {
     /// Study links are premises for access and notices, never program arguments.
     fn bind_study(&mut self, doc: &Document, links: &mut Bindings<'_>) -> Result<()> {
         for &role in STUDY_ROLES {
-            if !links.contains(role) {
+            let Some(id) = links.optional(role)? else {
                 continue;
-            }
-            let id = links.one(role)?;
+            };
             ensure!(id.is_record(), Invalid);
             self.spend(1)?;
             let context = self.document(id)?;
@@ -620,7 +623,7 @@ impl<'a> Engine<'a> {
                 let method = links.one("method")?;
                 let inputs = links.take("input");
                 let definition = self.definition(method, depth + 1)?;
-                let value = self.apply_bound(definition.function()?, inputs, depth + 1)?;
+                let value = self.apply_bound(definition.function()?, inputs, None, depth + 1)?;
                 ensure!(value.kind().is_some(), Incompatible);
                 value
             }
@@ -698,10 +701,10 @@ impl<'a> Engine<'a> {
                         ensure!(doc.fields.is_empty(), Invalid);
                         let items = links.indexed("item")?;
                         ensure!(!items.is_empty(), Invalid);
-                        for &item in &items {
-                            self.member(item, *kind, depth + 1)?;
-                        }
-                        let members = items.iter().map(|key| self.values[key].clone()).collect();
+                        let members = items
+                            .into_iter()
+                            .map(|id| self.member(id, *kind, depth + 1))
+                            .collect::<Result<_>>()?;
                         self.group_value(schema, id, Members::Items(members))
                     }
                     _ => bail!(Incompatible),
@@ -735,25 +738,19 @@ impl<'a> Engine<'a> {
         Ok(value)
     }
 
-    fn member(&mut self, id: Id, kind: Id, depth: usize) -> Result<()> {
-        ensure!(self.data(id, depth)?.kind() == Some(kind), Incompatible);
-        Ok(())
+    fn member(&mut self, id: Id, kind: Id, depth: usize) -> Result<Value> {
+        let value = self.data(id, depth)?;
+        ensure!(value.kind() == Some(kind), Incompatible);
+        Ok(value)
     }
 
     fn cite(&mut self, id: Id, links: &mut Bindings<'_>) -> Result<Id> {
-        if links.contains("selector-profile") {
-            let pin = links.one("selector-profile")?;
-            let raw = self
-                .document(id)?
-                .inputs
-                .iter()
-                .find(|edge| edge.role == "source-input")
-                .context(Invalid)?;
-            ensure!(selector::cites_profile(&raw.qualifier, pin), Invalid);
+        let (selector, source) = links.source()?;
+        if let Some(pin) = links.optional("selector-profile")? {
+            ensure!(selector::cites_profile(selector, pin), Invalid);
         }
-        let source = links.source()?;
-        if links.contains("execution-proof") {
-            self.check_execution(id, source, links.one("execution-proof")?)?;
+        if let Some(proof) = links.optional("execution-proof")? {
+            self.check_execution(id, source, proof)?;
         }
         self.sources.insert((id, source));
         Ok(source)
@@ -828,42 +825,57 @@ impl Archive {
                     Unavailable(policy)
                 }
             })?;
-            let mut roots = vec![input];
-            roots.extend(unit);
-            let docs = load_inputs(&horizon, &roots, budget, &mut bytes)?;
-            let target = docs.get(&input).context(Invalid)?;
-            let mut read = (&horizon, &mut bytes);
-            let mut engine = Engine::new(
-                Inputs {
-                    docs: &docs,
-                    reader: Some(&mut read),
-                },
-                &policy,
-                target,
+            with_datum(
+                &horizon,
+                || Grants::read(&policy),
+                input,
+                unit,
                 budget,
-            )?;
-            let value = engine.data(input, 0)?;
-            let result = if let Some(unit) = unit {
-                engine.convert(value, unit)?
-            } else {
-                value
-            };
-            engine.finish(result)
+                &mut bytes,
+                |engine, result| engine.finish(result),
+            )
         })
     }
+}
+
+/// Standalone computation and byte selectors reproduce the same datum at
+/// the pinned horizon. Only the former requests a completed calculation.
+fn with_datum<T>(
+    horizon: &crate::store::InventoryReader<'_>,
+    grants: impl FnOnce() -> Result<Rc<Grants>>,
+    input: Id,
+    unit: Option<Id>,
+    budget: usize,
+    bytes: &mut ReadBudget,
+    finish: impl FnOnce(Engine<'_>, Value) -> Result<T>,
+) -> Result<T> {
+    let mut roots = vec![input];
+    roots.extend(unit);
+    let docs = load_inputs(horizon, &roots, budget, bytes)?;
+    let inputs = Inputs {
+        docs: &docs,
+        reader: Some(&mut (horizon, bytes)),
+    };
+    let target = docs.get(&input).context(Invalid)?;
+    let mut engine = Engine::new(inputs, grants()?, target, budget);
+    let mut value = engine.data(input, 0)?;
+    if let Some(unit) = unit {
+        value = engine.convert(value, unit)?;
+    }
+    finish(engine, value)
 }
 
 /// Assessment already verified the evidence closure, access and notice search.
 pub(crate) fn evaluate<'a>(
     inputs: Inputs<'a>,
-    policy: &Document,
+    grants: Rc<Grants>,
     claim: &'a Document,
     (argument, id): (&'a Document, Id),
     corrections: &[Id],
     receipt: &mut Receipt,
     budget: usize,
 ) -> Result<(Calculation, Vec<Standing>)> {
-    let mut engine = Engine::new(inputs, policy, claim, budget)?;
+    let mut engine = Engine::new(inputs, grants, claim, budget);
     let predicate = claim.text_field("predicate").context(Invalid)?;
     let pinned = claim.has_science_rule();
     let report = claim.optional(REPORT_ROLE).context(Invalid)?;
@@ -953,6 +965,7 @@ pub(crate) fn evaluate<'a>(
                 .all(|e| e.qualifier.is_empty()),
             Invalid
         );
+        let mut roles = BTreeMap::new();
         let mut common = None;
         let mut used = Vec::new();
         for (index, correction) in corrections
@@ -969,10 +982,10 @@ pub(crate) fn evaluate<'a>(
                 receipt,
                 correction,
                 initial: index == 0,
-                roles: BTreeSet::new(),
+                roles: &mut roles,
                 ranges: None,
                 score: None,
-                custody: policy.text_field("acquisition_basis") == Some("admitted-custody"),
+                custody: engine.grants.custody,
             };
             let value = engine.run(program, &[], 0, Some(&mut evidence))?;
             for original in std::mem::take(&mut engine.contexts) {
@@ -995,7 +1008,7 @@ pub(crate) fn evaluate<'a>(
                         RULE_ROLE | EVIDENCE_RULE_ROLE | "question" | "plan"
                     ) {
                         ensure!(
-                            evidence.roles.contains(&edge.role)
+                            evidence.roles.contains_key(&edge.role)
                                 && engine.sources.contains(&(id, edge.target)),
                             UnboundEvidence(edge.target)
                         );
@@ -1005,7 +1018,7 @@ pub(crate) fn evaluate<'a>(
                     if !matches!(edge.role.as_str(), RULE_ROLE | "claim") {
                         ensure!(
                             edge.qualifier.is_empty()
-                                && evidence.roles.contains(&edge.role)
+                                && evidence.roles.contains_key(&edge.role)
                                 && engine.sources.contains(&(id, edge.target)),
                             UnboundEvidence(edge.target)
                         );
@@ -1040,20 +1053,10 @@ pub(crate) fn evaluate<'a>(
         let mut bindings = engine.study_bindings(argument)?;
         let target = bindings.one("claim")?;
         bindings.one(RULE_ROLE)?;
-        let mut inputs = bindings.take("input");
-        let mut propositions = bindings.take(CLAIM_INPUT_ROLE);
+        let inputs = bindings.take("input");
+        let propositions = bindings.take(CLAIM_INPUT_ROLE);
         bindings.finish()?;
-        let mut args = Vec::new();
-        for (name, kind) in &program.signature.parameters {
-            if let Some(id) = propositions.remove(name.as_str()) {
-                ensure!(id == target, Invalid);
-                args.push(engine.json_input(*kind, &claim.fields)?);
-            } else {
-                args.push(engine.data(inputs.remove(name.as_str()).context(Invalid)?, 1)?);
-            }
-        }
-        ensure!(inputs.is_empty() && propositions.is_empty(), Invalid);
-        engine.run(program, &args, 0, None)?
+        engine.apply_bound(program, inputs, Some((target, propositions)), 0)?
     };
     if let Some(goal) = goal {
         let Value::Term { schema: actual, .. } = &result else {

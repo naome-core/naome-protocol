@@ -125,7 +125,8 @@ impl super::EvaluationContext<'_, '_> {
                 docs: &self.evidence.inventory.documents,
                 reader: Some(&mut (self.evidence.horizon, bytes)),
             },
-            &self.policy,
+            self.policy_part(&self.grants, science::Grants::read)?
+                .clone(),
             claim,
             (argument, proof.argument),
             &corrections,
@@ -239,7 +240,8 @@ impl super::EvaluationContext<'_, '_> {
                     docs: &self.evidence.inventory.documents,
                     reader: Some(&mut (self.evidence.horizon, &mut assessment.read_budget)),
                 },
-                &self.policy,
+                self.policy_part(&self.grants, science::Grants::read)?
+                    .clone(),
                 claim,
                 id,
                 out,

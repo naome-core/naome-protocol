@@ -364,17 +364,11 @@ impl Archive {
                         Ok(doc) if doc.kind == crate::profile::Kind::Notice => {
                             // Only exact endpoints have a complete index. Other notice forms keep
                             // negative statements open until a versioned evaluator handles them.
-                            let endpoints: Vec<_> = doc
+                            if !doc
                                 .inputs
                                 .iter()
-                                .filter(|l| {
-                                    matches!(
-                                        l.role.as_str(),
-                                        "source-version" | "target" | "calibration"
-                                    )
-                                })
-                                .collect();
-                            if endpoints.is_empty() {
+                                .any(|e| crate::profile::notice_endpoint(&e.role))
+                            {
                                 opaque += 1;
                             }
                             for link in &doc.inputs {

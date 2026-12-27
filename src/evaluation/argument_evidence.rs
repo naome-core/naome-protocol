@@ -136,20 +136,27 @@ pub(crate) fn check_operand(claim: &Document, argument: &Document, role: &str) -
 
 /// Read the citing record at the pinned head to recover the exact edge and its locator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceUse {
     pub record: Id,
     pub source: Id,
 }
 
 #[derive(PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArgumentEvidence {
     pub argument: Id,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub method: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub basis: Option<WarrantBasis>,
     pub source_required: bool,
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub sources: BTreeSet<SourceUse>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub uncited_required_tests: BTreeSet<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub result: Option<Standing>,
     /// A one-sided result reached only under a subset of the admitted alternatives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -882,6 +889,12 @@ impl EvaluationContext<'_, '_> {
         ensure!(
             receipt.same_context(claim)
                 && receipt.one("claim")? == argument.one("claim")?
+                && (!receipt.fields.contains_key("original_transcript")
+                    || receipt
+                        .inputs
+                        .iter()
+                        .filter(|link| link.role == crate::science::RULE_ROLE)
+                        .eq(claim.science_rules()))
                 && receipt.score_only() == claim.score_only()
                 && receipt.field::<&str>("predicate")? == claim.field::<&str>("predicate")?,
             "delegated receipt target mismatch"

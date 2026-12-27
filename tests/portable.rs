@@ -1,4 +1,3 @@
-#[cfg(feature = "cli")]
 pub mod support;
 use anyhow::Result;
 use naome_protocol::{
@@ -97,13 +96,50 @@ fn bootstrap_kit_and_published_record_identity() -> Result<()> {
     assert_eq!(bytes.len(), len);
     assert!(Id::record(&bytes).to_string().ends_with(digest));
     assert_eq!(Record::decode(&bytes)?, r);
-    for n in [0, 23, 24, 255, 256, 65535, 65536, u32::MAX as u64, u64::MAX] {
+    for n in [
+        0,
+        23,
+        24,
+        255,
+        256,
+        65535,
+        65536,
+        u32::MAX as u64,
+        1 << 32,
+        u64::MAX,
+    ] {
         let t = Term::Uint(n);
         assert_eq!(Term::decode(&t.encode())?, t);
     }
     let t = Term::Text("line\n\u{0001}ß😀\u{2028}".into());
     assert_eq!(Term::decode(&t.encode())?, t);
     Ok(())
+}
+
+#[test]
+fn nested_cbor_arguments_require_the_shortest_width() {
+    // Every supported major type can carry a non-minimal zero.
+    for major in [0, 2, 3, 4] {
+        for code in 24..=27 {
+            let mut bytes = vec![0x81, (major << 5) | code];
+            bytes.extend(vec![0; 1 << (code - 24)]);
+            assert_eq!(
+                Term::decode(&bytes).unwrap_err().to_string(),
+                "noncanonical encoding"
+            );
+            bytes.push(0);
+            assert_eq!(
+                Term::decode(&bytes).unwrap_err().to_string(),
+                "trailing bytes"
+            );
+        }
+    }
+    for (code, largest_shorter) in [(24, 23_u64), (25, 255), (26, 65535), (27, 4294967295)] {
+        let mut bytes = vec![code];
+        bytes.extend_from_slice(&largest_shorter.to_be_bytes()[8 - (1 << (code - 24))..]);
+        assert!(Term::decode(&bytes).is_err());
+        assert_eq!(Term::Uint(largest_shorter + 1).encode()[0], code);
+    }
 }
 
 #[test]
@@ -337,7 +373,6 @@ fn access_conflicts_and_bad_signatures_roll_back_the_whole_archive() -> Result<(
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn an_authentic_but_unadmitted_correction_does_not_change_the_judgment() -> Result<()> {
     use crate::support::fixture;

@@ -45,11 +45,15 @@ pub fn sign(store: &Archive, id: Id, scope: &str, role: &str, seed: u8) -> Resul
     )
 }
 pub fn query(claim: Id, policy: Id, arguments: &[Id]) -> Result<Query> {
+    budgeted_query(claim, policy, arguments, 1000)
+}
+
+pub fn budgeted_query(claim: Id, policy: Id, arguments: &[Id], budget: usize) -> Result<Query> {
     Ok(Query {
         target: claim,
         policy,
         arguments: arguments.to_vec().try_into()?,
-        budget: 1000,
+        budget,
         byte_limit: naome_protocol::evaluation::default_byte_limit(),
         previous_receipts: vec![],
         required_notices: vec![],

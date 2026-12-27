@@ -40,6 +40,12 @@ fn typed_and_constructed_documents_share_the_reference_bytes() -> Result<()> {
             let record = Record::decode(&a.resolve(&cut, id, "read")?)?;
             assert_eq!(record.body, Term::Bytes(expected.as_bytes().to_vec()));
             assert_eq!(a.read(&cut, id, "read")?.encode(public)?, record);
+            // A writer may accept other key orders and decimal spellings.
+            // The same JSON is not a canonical record body until normalized.
+            let mut alternate = record.clone();
+            alternate.body = Term::Bytes(format!(r#"["s","p",{fields}]"#).into_bytes());
+            assert_ne!(alternate, record);
+            assert!(Document::decode(&alternate).is_err());
             if doc.fields.contains_key("n") {
                 assert_eq!(
                     id.to_string(),
@@ -116,6 +122,21 @@ fn reserved_first_keys_are_literal_in_writes_reads_and_streams() -> Result<()> {
             let typed: Data = serde_json::from_slice(&bytes)?;
             assert_eq!(serde_json::to_value(&typed)?, expected);
             assert_eq!(serde_json::from_reader::<_, Data>(&bytes[..])?, typed);
+            let mut fields = serde_json::to_value(naome_protocol::evaluation::Receipt::default())?;
+            fields["branches"] = json!([
+                {"calculation":{"value":expected,"definitions":[],"derivations":{},"sources":[],"operations":1}},
+                {"hull":[i128::MIN,i128::MAX],"event":1,"mode":"m","score":"pass"}
+            ]);
+            let receipt = Document::new(
+                Kind::Assessment,
+                "s",
+                "p",
+                json!({"original_transcript":fields}),
+                vec![],
+            )?;
+            let key = "original_transcript";
+            let direct: naome_protocol::evaluation::Receipt = receipt.field(key)?;
+            assert_eq!(direct, receipt.structured_field(key)?);
             assert_eq!(serde_json::from_value::<Data>(expected)?, typed);
         }
         let duplicate = format!(r#"{{"outer":{{"{key}":1,"{key}":2}}}}"#);

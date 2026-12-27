@@ -272,29 +272,30 @@ pub struct RelationMatch {
 
 pub(crate) struct Relations<'a> {
     engine: Engine<'a>,
-    policy: &'a Document,
     by_role: BTreeMap<String, Vec<(Id, Rc<Type>)>>,
 }
 
 impl<'a> Relations<'a> {
     pub fn new(
         docs: &'a Documents,
-        policy: &'a Document,
+        policy: &Document,
         target: &'a Document,
         budget: usize,
     ) -> Result<Self> {
-        let mut engine = Engine::new(Inputs { docs, reader: None }, policy, target, budget)?;
+        let grants = super::Grants::read(policy)?;
+        let mut engine = Engine::new(
+            Inputs { docs, reader: None },
+            grants.clone(),
+            target,
+            budget,
+        );
         let mut by_role = BTreeMap::<_, Vec<_>>::new();
-        for id in engine.grants.relations.clone() {
+        for &id in &grants.relations {
             let definition = engine.definition(id, 0)?;
             let role = definition.relation()?.role.clone();
             by_role.entry(role).or_default().push((id, definition));
         }
-        Ok(Self {
-            engine,
-            policy,
-            by_role,
-        })
+        Ok(Self { engine, by_role })
     }
 
     pub fn follows(&self, role: &str) -> bool {
@@ -323,10 +324,10 @@ impl<'a> Relations<'a> {
                     docs: &docs,
                     reader: None,
                 },
-                self.policy,
+                engine.grants.clone(),
                 engine.target,
                 remaining,
-            )?;
+            );
             let result = reader.definition(id, 0);
             engine.spend(reader.operations)?;
             result?.unit()?;

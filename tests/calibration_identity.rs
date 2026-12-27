@@ -1,5 +1,3 @@
-#![cfg(feature = "cli")]
-
 pub mod support;
 use support::{assert_rejected, assert_standing, with_argument};
 
@@ -13,7 +11,7 @@ use naome_protocol::{
     wire::Id,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, process::Command};
+use std::collections::BTreeSet;
 use support::{review_case, review_request};
 
 const SUBJECT: &str = "bar-7";
@@ -429,8 +427,10 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn cli_assesses_and_traces_after_merge_into_fresh_archive() -> Result<()> {
+    use std::{fs, process::Command};
     let trial = Scenario::new()?;
     trial.confirm_local_execution()?;
     let head = trial.head()?;

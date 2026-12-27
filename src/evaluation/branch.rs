@@ -19,7 +19,7 @@ fn endpoints<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
 crate::profile::unique_json::exact_enum! {
     /// Scientific branches retain the field names committed in historical receipts.
     #[derive(Debug, PartialEq)]
-    #[serde(untagged, deny_unknown_fields)]
+    #[serde(untagged, deny_unknown_fields, expecting = "a valid scientific receipt branch")]
     pub enum ReceiptBranch {
         Measurement {
             #[serde(deserialize_with = "Option::deserialize")]
@@ -92,7 +92,8 @@ crate::profile::unique_json::exact_enum! {
 fn present_reports<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Option<BTreeSet<Report>>>, D::Error> {
-    Option::deserialize(d).map(Some)
+    Option::<crate::profile::unique_json::UniqueSet<Report>>::deserialize(d)
+        .map(|reports| Some(reports.map(|set| set.0)))
 }
 
 fn diagnostic<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
@@ -100,29 +101,32 @@ fn diagnostic<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     let fields = value
         .as_object()
         .ok_or_else(|| serde::de::Error::custom("expected a branch object"))?;
-    if fields.keys().any(|key| {
-        matches!(
-            key.as_str(),
-            "score"
-                | "hull"
-                | "physical"
-                | "notice"
-                | "condition"
-                | "result"
-                | "conditional_result"
-                | "report"
-                | "reports"
-                | "training_target"
-                | "training_targets"
-                | "calculation"
-        )
-    }) {
+    if fields
+        .keys()
+        .any(|key| ReceiptBranch::RESERVED_FIELDS.contains(&key.as_str()))
+    {
         return Err(serde::de::Error::custom("invalid scientific branch"));
     }
     Ok(value)
 }
 
 impl ReceiptBranch {
+    /// Diagnostic extensions cannot supply or impersonate structured results.
+    pub const RESERVED_FIELDS: &[&str] = &[
+        "score",
+        "hull",
+        "physical",
+        "notice",
+        "condition",
+        "result",
+        "conditional_result",
+        "report",
+        "reports",
+        "training_target",
+        "training_targets",
+        "calculation",
+    ];
+
     pub fn condition(&self) -> Option<Id> {
         match self {
             Self::Measurement { notice, .. } => *notice,

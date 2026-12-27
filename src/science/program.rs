@@ -228,13 +228,10 @@ impl Signature {
             engine.definition(kind, depth)?.data_type()?;
             parameters.push((name, kind));
         }
-        let output = if links.contains("result-type") {
-            let kind = links.one("result-type")?;
+        let output = links.optional("result-type")?;
+        if let Some(kind) = output {
             engine.definition(kind, depth)?.data_type()?;
-            Some(kind)
-        } else {
-            None
-        };
+        }
         Ok(Self { parameters, output })
     }
 
@@ -261,17 +258,18 @@ impl Signature {
 }
 
 impl Body {
+    fn observations(&self) -> impl Iterator<Item = &Test> {
+        self.steps.iter().filter_map(|op| match op {
+            Observe(test) => Some(test.as_ref()),
+            _ => None,
+        })
+    }
+
     pub(super) fn relation_roles(&self) -> impl Iterator<Item = &str> {
-        self.steps
-            .iter()
-            .filter_map(|op| {
-                if let Observe(test) = op
-                    && let Test::Related { from, to } = test.as_ref()
-                {
-                    Some([from.as_str(), to.as_str()])
-                } else {
-                    None
-                }
+        self.observations()
+            .flat_map(|test| match test {
+                Test::Related { from, to } => Some([from.as_str(), to.as_str()]),
+                _ => None,
             })
             .flatten()
     }
@@ -283,32 +281,27 @@ impl Body {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<Program> {
-        let Self {
-            predicate,
-            parameters,
-            steps,
-            requires,
-        } = self;
+        let limits = engine.grants.limits;
         ensure!(
-            (1..=engine.grants.limits.program_steps).contains(&steps.len())
-                && requires.len() <= engine.grants.limits.program_steps,
-            Invalid
-        );
-        ensure!(
-            parameters.len() <= engine.grants.limits.arity
+            (1..=limits.program_steps).contains(&self.steps.len())
+                && self.requires.len() <= limits.program_steps
+                && self.parameters.len() <= limits.arity
                 && method == links.contains("result-type"),
             Invalid
         );
-        if let Some(name) = &predicate {
-            ensure!(!method && label(name) && parameters.is_empty(), Invalid);
-            Test::validate(
-                steps.iter().filter_map(|op| match op {
-                    Observe(test) => Some(test.as_ref()),
-                    _ => None,
-                }),
-                engine.grants.limits.arity,
-            )?;
+        if let Some(name) = &self.predicate {
+            ensure!(
+                !method && label(name) && self.parameters.is_empty(),
+                Invalid
+            );
+            Test::validate(self.observations(), limits.arity)?;
         }
+        let Self {
+            predicate,
+            parameters,
+            mut steps,
+            requires,
+        } = self;
         // A step can use only earlier results. Resolve all references, including
         // those in unselected arms, before executing the first instruction.
         let mut used = Vec::with_capacity(steps.len());
@@ -318,115 +311,81 @@ impl Body {
             .map(|(i, name)| (name.as_str(), (i, false)))
             .collect::<BTreeMap<_, _>>();
         ensure!(positions.len() == parameters.len(), Invalid);
-        let mut imports = Vec::new();
-        let mut bound = Vec::with_capacity(steps.len());
         let mut score = None;
         let mut predicate = predicate.map(Predicate::new);
-        for mut op in steps {
+        for (index, op) in steps.iter_mut().enumerate() {
             let mut mark = |i: &usize| -> Result<()> {
                 ensure!(Some(*i) != score, Invalid);
                 *used.get_mut(*i).context(Invalid)? = true;
                 Ok(())
             };
-            match &mut op {
+            let current = predicate.as_deref_mut();
+            match op {
                 Input { name, position } => {
                     let (i, used) = positions.get_mut(name.as_str()).context(Invalid)?;
                     *used = true;
                     *position = *i;
                 }
-                Observe(test) => {
-                    ensure!(predicate.is_some(), Invalid);
-                    if matches!(test.as_ref(), Test::Related { .. }) {
-                        imports.push((bound.len(), "relation"));
-                    }
-                }
-                Read(input) => {
-                    input.bind(
-                        links,
-                        predicate.as_deref_mut().context(Invalid)?,
-                        engine,
-                        depth,
-                    )?;
-                    imports.push((bound.len(), "result-kind"));
-                }
+                Observe(_) => ensure!(current.is_some(), Invalid),
+                Read(input) => input.bind(links, current.context(Invalid)?, engine, depth)?,
                 Ranges(input) => {
-                    input.bind(
-                        links,
-                        predicate.as_deref_mut().context(Invalid)?,
-                        engine,
-                        depth,
-                    )?;
+                    input.bind(links, current.context(Invalid)?, engine, depth)?;
                     input.args.iter().try_for_each(&mut mark)?;
-                    imports.push((bound.len(), "result-kind"));
                 }
                 Score { input } => {
-                    ensure!(predicate.is_some() && score.is_none(), Invalid);
+                    ensure!(current.is_some() && score.is_none(), Invalid);
                     mark(input)?;
-                    score = Some(bound.len());
+                    score = Some(index);
                 }
                 Decide {
-                    when,
-                    support,
-                    refute,
-                } => {
-                    mark(when)?;
-                    mark(support)?;
-                    mark(refute)?;
+                    when: condition,
+                    support: yes,
+                    refute: no,
+                }
+                | Choose { condition, yes, no } => {
+                    mark(condition)?;
+                    mark(yes)?;
+                    mark(no)?;
                 }
                 Open { condition, yes, no } => {
                     ensure!(
-                        predicate.is_some() && label(yes) && no.as_deref().is_none_or(label),
+                        current.is_some() && label(yes) && no.as_deref().is_none_or(label),
                         Invalid
                     );
                     mark(condition)?;
                 }
-                Constant { .. } => imports.push((bound.len(), "unit")),
-                Symbol { .. } => imports.push((bound.len(), "vocabulary")),
+                Constant { .. } | Symbol { .. } => {}
                 Field { record, .. } => mark(record)?,
-                At { sequence, .. } => mark(sequence)?,
-                Length { sequence } => {
-                    mark(sequence)?;
-                    imports.push((bound.len(), "result-kind"));
-                }
+                At { sequence, .. } | Length { sequence } => mark(sequence)?,
                 IsInteger { input } | Not { input } => mark(input)?,
                 Add(pair) | Subtract(pair) | Multiply(pair) | Divide(pair) | Equal(pair)
                 | Greater(pair) | And(pair) | Or(pair) => {
                     mark(&pair.left)?;
                     mark(&pair.right)?;
-                    if matches!(op, Multiply(_) | Divide(_)) {
-                        imports.push((bound.len(), "result-kind"));
-                    }
                 }
-                Choose { condition, yes, no } => {
-                    mark(condition)?;
-                    mark(yes)?;
-                    mark(no)?;
+                Call { args } => {
+                    ensure!(args.len() <= limits.arity, Invalid);
+                    args.iter().try_for_each(mark)?;
                 }
-                Call { args } | Fold { args, .. } => {
-                    ensure!(args.len() <= engine.grants.limits.arity, Invalid);
-                    args.iter().try_for_each(&mut mark)?;
-                    if let Fold {
-                        sequence,
-                        initial,
-                        aligned,
-                        args,
-                    } = &op
-                    {
-                        ensure!(
-                            aligned.is_empty()
-                                || 2 + aligned.len() + args.len() <= engine.grants.limits.arity,
-                            Invalid
-                        );
-                        aligned.iter().try_for_each(&mut mark)?;
-                        mark(sequence)?;
-                        mark(initial)?;
-                    }
-                    imports.push((bound.len(), "function"));
+                Fold {
+                    sequence,
+                    initial,
+                    aligned,
+                    args,
+                } => {
+                    ensure!(
+                        args.len() <= limits.arity
+                            && (aligned.is_empty()
+                                || 2 + aligned.len() + args.len() <= limits.arity),
+                        Invalid
+                    );
+                    args.iter().chain(aligned.iter()).try_for_each(&mut mark)?;
+                    mark(sequence)?;
+                    mark(initial)?;
                 }
             }
             // The score is a separate output. It supplies no operand or premise.
             used.push(matches!(op, Score { .. }));
-            bound.push((op, None));
         }
         for &i in &requires {
             ensure!(Some(i) != score, Invalid);
@@ -442,10 +401,28 @@ impl Body {
         } else {
             Signature::bind(parameters, links, engine, depth)?
         };
-        for (index, role) in imports {
-            let id = links.named(role, &index.to_string())?;
-            engine.definition(id, depth)?;
-            bound[index].1 = Some(id);
+        // Indexed definitions are requested only after the signature, in
+        // instruction order. Keep the resolved ID beside its instruction.
+        let mut bound = Vec::with_capacity(steps.len());
+        for (index, op) in steps.into_iter().enumerate() {
+            let role = match &op {
+                Observe(test) if matches!(test.as_ref(), Test::Related { .. }) => Some("relation"),
+                Constant { .. } => Some("unit"),
+                Symbol { .. } => Some("vocabulary"),
+                Call { .. } | Fold { .. } => Some("function"),
+                Read(_) | Ranges(_) | Length { .. } | Multiply(_) | Divide(_) => {
+                    Some("result-kind")
+                }
+                _ => None,
+            };
+            let reference = if let Some(role) = role {
+                let id = links.named(role, &index.to_string())?;
+                engine.definition(id, depth)?;
+                Some(id)
+            } else {
+                None
+            };
+            bound.push((op, reference));
         }
         Ok(Program {
             signature,
@@ -459,18 +436,31 @@ impl Body {
 }
 
 impl Engine<'_> {
+    /// Bind each parameter once in signature order. Only an argument can
+    /// supply the proposition itself, and only under its exact target ID.
     pub(super) fn apply_bound(
         &mut self,
         program: &Program,
         mut inputs: Named<'_>,
+        mut claim: Option<(Id, Named<'_>)>,
         depth: usize,
     ) -> Result<Value> {
-        let mut args = Vec::new();
-        for (name, _) in &program.signature.parameters {
-            let id = inputs.remove(name.as_str()).context(Invalid)?;
-            args.push(self.data(id, depth + 1)?);
+        let mut args = Vec::with_capacity(program.signature.parameters.len());
+        for (name, kind) in &program.signature.parameters {
+            if let Some((target, fields)) = &mut claim
+                && let Some(id) = fields.remove(name.as_str())
+            {
+                ensure!(id == *target, Invalid);
+                args.push(self.json_input(*kind, &self.target.fields)?);
+            } else {
+                let id = inputs.remove(name.as_str()).context(Invalid)?;
+                args.push(self.data(id, depth + 1)?);
+            }
         }
-        ensure!(inputs.is_empty(), Invalid);
+        ensure!(
+            inputs.is_empty() && claim.is_none_or(|(_, fields)| fields.is_empty()),
+            Invalid
+        );
         self.run(program, &args, depth, None)
     }
 
@@ -494,7 +484,19 @@ impl Engine<'_> {
             Code::Cases { id, clauses } => Clause::evaluate(clauses, *id, self, args, depth)?,
             Code::Machine { id, operations } => {
                 let [initialize, halt, step, output] = *operations;
-                self.grants.machine(*id)?.calls += 1;
+                let limit = *self
+                    .grants
+                    .machines
+                    .get(id)
+                    .context(UnapprovedMachine(*id))?;
+                self.machines
+                    .entry(*id)
+                    .or_insert(super::MachineUse {
+                        limit,
+                        calls: 0,
+                        transitions: 0,
+                    })
+                    .calls += 1;
                 let mut state = self.call(initialize, args, depth + 1)?;
                 loop {
                     let input = std::slice::from_ref(&state);
@@ -502,7 +504,7 @@ impl Engine<'_> {
                         break self.call(output, input, depth + 1)?;
                     }
                     // Recursive invocations share the policy's transition allowance.
-                    let usage = self.grants.machine(*id)?;
+                    let usage = self.machines.get_mut(id).context(UnapprovedMachine(*id))?;
                     ensure!(usage.transitions < usage.limit, MachineLimit(*id));
                     usage.transitions += 1;
                     state = self.call(step, input, depth + 1)?;

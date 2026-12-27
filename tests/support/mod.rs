@@ -74,6 +74,30 @@ pub fn replace_input(doc: &mut Document, role: &str, id: Id) {
         .target = id;
 }
 
+/// Keep the signed links of a historical, single-argument verdict consistent
+/// with its reported sources so the recipient must check the actual warrant.
+pub fn bind_witnesses(receipt: &mut Document) -> Result<()> {
+    let arguments = receipt.fields["original_transcript"]["argument_evidence"]
+        .as_array()
+        .unwrap();
+    assert_eq!(arguments.len(), 1);
+    let sources: std::collections::BTreeSet<naome_protocol::evaluation::SourceUse> =
+        serde_json::from_value(arguments[0]["sources"].clone())?;
+    receipt.inputs.retain(|e| e.role != "source-witness");
+    let at = receipt
+        .inputs
+        .iter()
+        .position(|e| e.role == "dependency")
+        .unwrap();
+    receipt.inputs.splice(
+        at..at,
+        sources
+            .into_iter()
+            .map(|s| named("source-witness", &s.source.to_string(), s.record)),
+    );
+    Ok(())
+}
+
 pub fn with_argument(query: &Query, argument: Id) -> Query {
     Query {
         arguments: argument.into(),
@@ -82,6 +106,7 @@ pub fn with_argument(query: &Query, argument: Id) -> Query {
 }
 
 /// Commands with an explicit database and JSON on standard output.
+#[cfg(feature = "cli")]
 pub fn run_json(
     root: &std::path::Path,
     db: impl AsRef<std::ffi::OsStr>,

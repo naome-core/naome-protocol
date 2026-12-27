@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct ExpectedNotice {
     notice: Id,
     report: Option<Id>,
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     signatures: BTreeSet<Id>,
 }
 
@@ -24,6 +25,7 @@ pub(super) struct ExpectedReview {
     criterion: String,
     status: Status,
     polarity: String,
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     signatures: BTreeSet<Id>,
 }
 

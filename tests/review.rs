@@ -1,5 +1,3 @@
-#![cfg(feature = "cli")]
-
 pub mod support;
 use anyhow::Result;
 use support::{
@@ -71,6 +69,7 @@ fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -86,6 +85,24 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
         "cases": [{"features":[feature],"receipt":trial.receipts[2],
                    "origin":"synthetic","partition":"study"}]
     });
+    for pointer in ["/independent_roles", "/cases/0/origin_attestations"] {
+        let mut repeated = request.clone();
+        repeated["cases"][0]["origin_attestations"] = json!([feature]);
+        let set = repeated
+            .pointer_mut(pointer)
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        set.push(set[0].clone());
+        assert!(serde_json::from_value::<ReviewRequest>(repeated.clone()).is_err());
+        std::fs::write(
+            dir.path().join("request.json"),
+            serde_json::to_vec(&repeated)?,
+        )?;
+        let error = support::run_json(dir.path(), &path, &["review", "request.json"]).unwrap_err();
+        assert!(error.to_string().contains("duplicate set member"));
+        assert_eq!(std::fs::read(&path)?, before);
+    }
     for (purpose, rejection) in [(None, None), (Some("train"), Some("input_unavailable"))] {
         if let Some(value) = purpose {
             request["purpose"] = json!(value);
@@ -704,9 +721,20 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
             policy,
         );
         if let Some(field) = empty_field {
-            let report = naome_protocol::cli::error_report(&result.unwrap_err());
-            assert_eq!(report["code"], "invalid_comparison_plan");
-            assert_eq!(report["field"], field);
+            let error = result.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<naome_protocol::comparison::EmptyComparisonField>()
+                    .unwrap()
+                    .0,
+                field
+            );
+            #[cfg(feature = "cli")]
+            {
+                let report = naome_protocol::cli::error_report(&error);
+                assert_eq!(report["code"], "invalid_comparison_plan");
+                assert_eq!(report["field"], field);
+            }
         } else if exposures == 0 {
             let id = result?;
             let issued = a.snapshot("decision", [head.id()?].into())?;
@@ -1025,17 +1053,11 @@ fn outcome_request(
     Ok((request, exposed))
 }
 
+#[cfg(feature = "cli")]
 fn review_cli(path: &std::path::Path, request: &ReviewRequest) -> Result<serde_json::Value> {
-    let file = path.with_extension("json");
-    std::fs::write(&file, serde_json::to_vec(request)?)?;
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
-        .arg("--db")
-        .arg(path)
-        .arg("review")
-        .arg(file)
-        .output()?;
-    assert!(output.status.success(), "{output:?}");
-    Ok(serde_json::from_slice(&output.stdout)?)
+    let dir = path.parent().unwrap();
+    std::fs::write(dir.join("review.json"), serde_json::to_vec(request)?)?;
+    support::run_json(dir, path, &["review", "review.json"])
 }
 
 fn check_outcome_cutoff(
@@ -1052,6 +1074,7 @@ fn check_outcome_cutoff(
     };
     let (request, _) = outcome_request(&archive, early, use_outcome_feature, storage)?;
     let result = archive.review_evidence(&request)?;
+    #[cfg(feature = "cli")]
     if matches!(storage, OutcomeStorage::Raw { .. }) {
         assert_eq!(
             review_cli(&path, &request)?["rows"],
@@ -1198,6 +1221,7 @@ fn withdrawing_a_cutoff_copy_cannot_make_a_json_outcome_prospective() -> Result<
             request.standing = standing;
             let result = archive.review_evidence(&request)?;
             assert_rejected(&result.rows[0], expected);
+            #[cfg(feature = "cli")]
             assert_eq!(
                 review_cli(&path, &request)?["rows"],
                 serde_json::to_value(&result.rows)?
@@ -2505,10 +2529,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
                 json!([{"record":arg,"source":outcome}]);
             old.fields.insert("result".into(), json!("supported"));
             old.fields.insert("original_transcript".into(), historical);
-            old.inputs.push(naome_protocol::profile::Link {
-                qualifier: outcome.to_string(),
-                ..link("source-witness", arg)
-            });
+            support::bind_witnesses(&mut old)?;
             let historical = db.document(&old, Id::blob(PUBLIC))?;
             let delegated = forward_outcome(&db, subject, claim, historical)?;
             let later = db.snapshot("historical outcome", [published.id()?].into())?;
@@ -3040,6 +3061,13 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("peer.nao");
     let head = Archive::open(&path)?.merge_head(&db, published.id()?)?;
+    #[cfg(not(feature = "cli"))]
+    let assess = |q: &Query| -> Result<Value> {
+        Ok(json!(
+            Archive::open(&path)?.assess_and_deposit_report(head, q)?
+        ))
+    };
+    #[cfg(feature = "cli")]
     let assess = |q: &Query| -> Result<Value> {
         std::fs::write(tmp.path().join("query.json"), serde_json::to_vec(q)?)?;
         support::run_json(
@@ -3257,6 +3285,8 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
     for targets in [[missing, event], [event, missing], [signature, event]] {
         let (notice, horizon, impact) = withdraw(&targets, 1)?;
         let imported = peer.merge_head(&db, horizon.id()?)?;
+        assert_eq!(imported, horizon.id()?);
+        #[cfg(feature = "cli")]
         assert_eq!(
             support::run_json(
                 tmp.path(),

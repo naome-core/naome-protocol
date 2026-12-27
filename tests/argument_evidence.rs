@@ -1,5 +1,3 @@
-#![cfg(feature = "cli")]
-
 pub mod support;
 use crate::support::fixture::{public_key, put, query, sign};
 use anyhow::Result;
@@ -73,6 +71,193 @@ fn delegate(db: &Archive, target: Id, receipt: Id) -> Result<Id> {
         json!({"method":"delegated"}),
         vec![link("claim", target), link("receipt", receipt)],
     )
+}
+
+#[test]
+fn signed_rules_reject_duplicate_members_before_they_can_supply_a_warrant() -> Result<()> {
+    let db = Archive::memory()?;
+    let target = opening_date(&db)?;
+    let source = db.blob(b"original", Id::blob(PUBLIC))?.id;
+    let test = check(&db, target, "date", &[link("source-input", source)])?;
+    let arg = signed_argument(&db, target, &[test], &[])?;
+    let policy = policy(&db, json!(["opening-date"]), source, "opening-date")?;
+    let cut = db.snapshot("original", Default::default())?;
+    support::assert_standing(
+        &db,
+        &cut,
+        &query(target, policy, &[arg])?,
+        Standing::Supported,
+    )?;
+    let original = db.read(&cut, policy, "read")?;
+    for (field, path, diagnostic) in [
+        ("rules", "/date/required", "invalid rules"),
+        ("rules", "/date/scientific", "invalid rules"),
+        ("keys", "/archivist", "invalid keys"),
+        ("source_required_for", "", "invalid source_required_for"),
+        (
+            "input_correction_keys",
+            &format!("/{SCOPE}/{source}"),
+            "invalid input_correction_keys",
+        ),
+    ] {
+        let mut malformed = original.clone();
+        let entries = malformed
+            .fields
+            .get_mut(field)
+            .unwrap()
+            .pointer_mut(path)
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        entries.push(entries[0].clone());
+        let grant = db.document(&malformed, Id::blob(PUBLIC))?;
+        let head = db.snapshot_id("duplicates", Default::default())?;
+        let (id, receipt) = db.assess_and_deposit(head, &query(target, grant, &[arg])?)?;
+        assert_eq!(receipt.result, Some(Standing::Unresolved), "{field}{path}");
+        assert!(
+            receipt.checks.iter().any(|c| c.basis == diagnostic),
+            "{field}{path} {receipt:?}"
+        );
+        assert!(db.replay_local_assessment(id)?.matches);
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_native_links_must_match_the_recorded_query_and_evidence() -> Result<()> {
+    use naome_protocol::evaluation::{AssessmentStatus, assess};
+    let db = Archive::memory()?;
+    let question = record(&db, Kind::Question, json!({}), vec![])?;
+    let claim = record(
+        &db,
+        Kind::Claim,
+        json!({"predicate":"opening-date"}),
+        vec![link("question", question)],
+    )?;
+    let source = db.blob(b"original", Id::blob(PUBLIC))?.id;
+    let test = check(&db, claim, "date", &[link("source-input", source)])?;
+    let arg = signed_argument(&db, claim, &[test], &[])?;
+    let policy = policy(&db, json!([]), source, "opening-date")?;
+    let head = db.snapshot_id("historical", Default::default())?;
+    let (issued, _) = db.assess_and_deposit(head, &query(claim, policy, &[arg])?)?;
+    let original = db.read(&db.snapshot("issued", [head].into())?, issued, "read")?;
+    let mut cases = vec![];
+    for change in [
+        "none",
+        "annotation",
+        "swapped",
+        "extra-witness",
+        "tasks",
+        "argument",
+        "qualified",
+        "dependency",
+        "source-witness",
+        "query",
+    ] {
+        let mut d = original.clone();
+        match change {
+            "none" => {}
+            "annotation" => d.inputs.push(link("supporting-map", source)),
+            "swapped" => d.inputs.swap(0, 1),
+            "extra-witness" => {
+                d.inputs
+                    .push(support::named("source-witness", &source.to_string(), arg))
+            }
+            "tasks" => {
+                d.fields.insert("carried_open_tasks".into(), json!([]));
+            }
+            "argument" => d.inputs.push(Link {
+                qualifier: "again".into(),
+                ..link("argument", arg)
+            }),
+            "qualified" => d.inputs[1].qualifier = "other".into(),
+            "query" => {
+                d.fields
+                    .get_mut("original_query")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("current_at")
+                    .unwrap();
+            }
+            role => {
+                let n = d.inputs.len();
+                d.inputs.retain(|e| e.role != role);
+                assert!(d.inputs.len() < n);
+            }
+        }
+        let id = db.document(&d, Id::blob(PUBLIC))?;
+        cases.push((change, id, delegate(&db, claim, id)?));
+    }
+    let cut = db.snapshot_id("received", [head].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&db, cut)?;
+    let view = peer.head(cut)?;
+    let reports = peer.question_view(&view, question, 1000)?;
+    for (change, id, delegated) in cases {
+        assert_eq!(
+            peer.replay_assessment(&view, id)?.matches,
+            change == "none",
+            "{change}"
+        );
+        let forwarded = assess(&peer, &view, &query(claim, policy, &[delegated])?)?;
+        let status = reports
+            .records
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .assessment_status;
+        let (expected, kind) = match change {
+            "none" | "annotation" => (Standing::Supported, AssessmentStatus::Native),
+            _ => (Standing::Unresolved, AssessmentStatus::InvalidNative),
+        };
+        assert_eq!(forwarded.result, Some(expected), "{change}");
+        assert_eq!(status, Some(kind), "{change}");
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_observations_share_inputs_but_not_policy_authority() -> Result<()> {
+    let db = Archive::memory()?;
+    let read = json!({"op":"observe", "test":"all", "role":"entry", "field":"active","value":true});
+    let rule = crate::support::fixture::evidence_rule(
+        &db,
+        "open",
+        json!([read, read, {"op":"and","left":0,"right":1}]),
+    )?;
+    let input = record(&db, Kind::Occurrence, json!({"active":true}), vec![])?;
+    let pins = [link("science-rule", rule), link("entry", input)];
+    let claim = record(&db, Kind::Claim, json!({"predicate":"open"}), pins.to_vec())?;
+    let argument = record(
+        &db,
+        Kind::Argument,
+        json!({"method":"defined-rule"}),
+        [vec![link("claim", claim)], pins.to_vec()].concat(),
+    )?;
+    let mut baseline = None;
+    for fields in [
+        json!({}),
+        json!({"rules":false, "keys":{"unused":[public_key(1),public_key(1)]}}),
+    ] {
+        let policy = put(
+            &db,
+            Kind::Policy,
+            "recipient",
+            "research-policy",
+            fields,
+            vec![link("admit-definition", rule)],
+        )?;
+        let head = db.snapshot_id("rule", Default::default())?;
+        let (id, receipt) = db.assess_and_deposit(head, &query(claim, policy, &[argument])?)?;
+        assert_eq!(receipt.result, Some(Standing::Supported), "{receipt:?}");
+        assert!(db.replay_local_assessment(id)?.matches);
+        if let Some(expected) = &baseline {
+            assert_eq!(expected, &receipt.branches);
+        }
+        baseline = Some(receipt.branches);
+    }
+    Ok(())
 }
 
 #[test]

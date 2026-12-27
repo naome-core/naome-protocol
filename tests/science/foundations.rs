@@ -521,7 +521,6 @@ fn malformed_cases_and_type_substitutions_cannot_hide_behind_an_earlier_match() 
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn a_withdrawn_axiom_reopens_its_proof_but_not_its_historical_receipt() -> Result<()> {
     use crate::support::fixture::sign;
@@ -855,34 +854,72 @@ fn a_point_estimate_and_its_error_bound_do_not_substitute_for_an_exact_number() 
             named("function", "lower", lower),
         ],
     )?;
+    // Testing a lower bound is different from deciding the position of the
+    // unknown value. Decide only when the entire interval lies on one side.
+    let milli = s.define(
+        json!({"type":"unit","symbol":"mm","factor":[1,1000]}),
+        vec![link("quantity", q)],
+    )?;
+    let decide = s.define(
+        json!({"type":"rule","parameters":["p","r"],"steps":[
+            {"op":"input","name":"p"},{"op":"input","name":"r"},
+            {"op":"subtract","left":0,"right":1},{"op":"add","left":0,"right":1},
+            {"op":"constant","value":100},
+            {"op":"greater","left":2,"right":4},{"op":"greater","left":3,"right":4},
+            {"op":"not","input":6},{"op":"greater","left":2,"right":3},{"op":"not","input":8},
+            {"op":"decide","when":9,"support":5,"refute":7}
+        ]}),
+        vec![
+            named("parameter", "p", q),
+            named("parameter", "r", q),
+            named("unit", "4", unit),
+        ],
+    )?;
+    let bounded_rule = s.define(
+        json!({"type":"evaluator","parameters":["x"],"cases":[
+            {"when":[["estimate","p","r"]],"then":{"call":"decide","args":["p","r"]}}
+        ]}),
+        vec![
+            named("parameter", "x", estimate),
+            named("function", "decide", decide),
+        ],
+    )?;
     let policy = s.policy(None)?;
     let point = s.number(unit, 101)?;
-    let bounded = |r| {
+    let bounded = |center, radius| {
         s.put(
             Kind::Occurrence,
             json!({"value":["estimate","center","radius"]}),
             vec![
                 link("type", estimate),
                 link("source-input", s.source),
-                named("input", "center", point),
-                named("input", "radius", s.number(unit, r)?),
+                named("input", "center", center),
+                named("input", "radius", radius),
             ],
         )
     };
-    let wide = bounded(2)?;
+    let wide = bounded(point, s.number(unit, 2)?)?;
+    let rounded = |center, radius| bounded(s.number(unit, center)?, s.number(milli, radius)?);
     let cases = [
         (nominal, point, Standing::Supported),
         (nominal, wide, Standing::Unresolved),
         (conservative, point, Standing::Unresolved),
         (conservative, wide, Standing::Refuted),
-        (conservative, bounded(0)?, Standing::Supported),
-        (conservative, bounded(-1)?, Standing::Unresolved),
+        (conservative, rounded(101, 0)?, Standing::Supported),
+        (conservative, rounded(101, -1000)?, Standing::Unresolved),
+        (bounded_rule, wide, Standing::Unresolved),
+        (bounded_rule, rounded(101, 999)?, Standing::Supported),
+        (bounded_rule, rounded(101, 1000)?, Standing::Unresolved),
+        (bounded_rule, rounded(99, 1000)?, Standing::Refuted),
+        (bounded_rule, rounded(99, 1001)?, Standing::Unresolved),
     ]
     .map(|(rule, input, expected)| {
         let predicate = if rule == nominal {
             "reading above 100"
-        } else {
+        } else if rule == conservative {
             "lower bound above 100"
+        } else {
+            "underlying value above 100"
         };
         let query = s.submission(rule, json!({"predicate":predicate}), "x", input, policy)?;
         Ok((query, expected))

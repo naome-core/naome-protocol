@@ -1,5 +1,4 @@
 //! Rules and unit names are authored after compilation and travel as ordinary records.
-#[cfg(feature = "cli")]
 pub mod support;
 use anyhow::Result;
 use naome_protocol::{
@@ -13,13 +12,10 @@ use serde_json::{Value, json};
 
 const SCOPE: &str = "run 7";
 
-fn named(role: &str, name: &str, target: Id) -> Link {
-    Link {
-        role: role.into(),
-        qualifier: name.into(),
-        target,
-    }
-}
+use support::{
+    fixture::{budgeted_query, query as assessment},
+    named,
+};
 
 fn rejects(run: Result<Calculation>, expected: Problem) -> Result<()> {
     assert_eq!(run.unwrap_err().downcast::<Problem>()?, expected);
@@ -191,9 +187,7 @@ impl Study {
         let c = self.put(Kind::Claim, fields, vec![link("science-rule", rule)])?;
         inputs.splice(..0, [link("claim", c), link("science-rule", rule)]);
         let a = self.put(Kind::Argument, json!({"method":"defined-rule"}), inputs)?;
-        Ok(serde_json::from_value(
-            json!({"target":c,"arguments":[a],"policy":policy,"budget":1000}),
-        )?)
+        assessment(c, policy, &[a])
     }
 }
 
@@ -222,7 +216,6 @@ fn same_symbol_and_new_quantity_checked_by_both_recipients() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 impl Study {
     fn notice_policy(&self, omit: Option<Id>) -> Result<Id> {
         self.signed_policy(omit, "notice", 10)
@@ -248,7 +241,6 @@ impl Study {
     }
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Result<()> {
     use crate::support::fixture::sign;
@@ -569,7 +561,6 @@ fn invalid_or_unknown_programs_never_supply_a_warrant() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn the_rule_controls_the_claim_even_when_its_name_matches_a_builtin() -> Result<()> {
     use crate::support::fixture::sign;
@@ -597,9 +588,7 @@ fn the_rule_controls_the_claim_even_when_its_name_matches_a_builtin() -> Result<
         ],
     )?;
     let policy = study.signed_policy(None, "data-origin", 7)?;
-    let q: Query = serde_json::from_value(
-        json!({"target":claim,"arguments":[argument],"policy":policy,"budget":1000}),
-    )?;
+    let q: Query = assessment(claim, policy, &[argument])?;
     let cut = study.db.snapshot_id("data", Default::default())?;
     let (id, receipt) = study.db.assess_and_deposit(cut, &q)?;
     assert_eq!(
@@ -696,6 +685,9 @@ fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Resu
     let other = compare("equal")?;
     let a = study.number(unit, 4)?;
     let b = study.number(unit, 1)?;
+    let add = study.binary("add", qty, qty, qty)?;
+    let two = study.number(unit, 2)?;
+    let derived = study.derive(add, &[("a", two), ("b", two)])?;
     let wrong_scope = study.db.document(
         &Document::new(
             Kind::Occurrence,
@@ -729,6 +721,7 @@ fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Resu
         study.put(Kind::Argument, json!({"method":"defined-rule"}), links)
     };
     let correct = argument(claim, bindings(rule, a, b))?;
+    let alternate = argument(free, bindings(rule, derived, b))?;
     let mut duplicate = bindings(rule, a, b);
     duplicate.push(named("input", "a", b));
     let mut unused = bindings(rule, a, b);
@@ -738,23 +731,27 @@ fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Resu
     let cases = [
         (claim, argument(claim, bindings(other, a, b))?),
         (claim, argument(claim, bindings(rule, b, a))?),
+        (claim, argument(claim, bindings(rule, derived, b))?),
         (free, argument(free, duplicate)?),
         (free, argument(free, unused)?),
         (free, argument(free, missing)?),
         (free, argument(free, bindings(rule, a, wrong_scope))?),
     ];
     let head = study.db.snapshot_id("binding", Default::default())?;
-    for (target, arg) in cases.into_iter().chain([(claim, correct)]) {
-        let q = serde_json::from_value(
-            json!({"target":target,"arguments":[arg],"policy":policy,"budget":1000}),
-        )?;
-        let expected = if arg == correct {
+    let compute = |id| study.db.compute(head, policy, id, Some(unit), 1000);
+    assert_eq!(compute(a)?.value, compute(derived)?.value);
+    for (target, arg) in cases
+        .into_iter()
+        .chain([(claim, correct), (free, alternate)])
+    {
+        let q = assessment(target, policy, &[arg])?;
+        let expected = if arg == correct || arg == alternate {
             Standing::Supported
         } else {
             Standing::Unresolved
         };
         let report = checked(&study.db, head, &q, expected)?;
-        assert_eq!(report.branches.is_empty(), arg != correct);
+        assert_eq!(report.branches.is_empty(), expected == Standing::Unresolved);
     }
     Ok(())
 }
@@ -878,9 +875,7 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
         let policy = study
             .db
             .document(&grant.document("reader", &[rule])?, Id::blob(READ_ONLY))?;
-        let q = serde_json::from_value(
-            json!({"target":c,"arguments":[a],"policy":policy,"budget":1000}),
-        )?;
+        let q = assessment(c, policy, &[a])?;
         let head = study.db.snapshot_id("binding", Default::default())?;
         let (id, report) = study.db.assess_and_deposit(head, &q)?;
         assert!(study.db.replay_local_assessment(id)?.matches);

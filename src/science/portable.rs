@@ -171,7 +171,7 @@ impl Module {
     ) -> Result<Value> {
         let id = self.id;
         engine.charge(depth)?;
-        let grant = engine.grants.wasm[&id].limit;
+        let grant = engine.grants.wasm[&id];
         let mut input = Frames {
             module: id,
             data: Vec::new(),
@@ -182,11 +182,12 @@ impl Module {
             input.frame(engine, arg, engine.grants.limits.depth)?;
         }
         engine.spend(engine.budget - engine.operations - input.steps)?;
-        let usage = engine
-            .grants
-            .wasm
-            .get_mut(&id)
-            .context(UnapprovedModule(id))?;
+        let usage = engine.wasm.entry(id).or_insert(super::WasmUse {
+            limit: grant,
+            calls: 0,
+            fuel: 0,
+            peak_pages: 0,
+        });
         let remaining = grant.fuel - usage.fuel;
         let fuel = remaining.min((engine.budget - engine.operations) as u64 * FUEL_PER_STEP);
         let trap = |error: wasmi::Error| match error.as_trap_code() {

@@ -111,11 +111,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
     let selected = synthesis(low)?;
     let policy = register(selected)?;
     let wrong = register(synthesis(high)?)?;
-    let query = |policy| -> Result<Query> {
-        Ok(serde_json::from_value(
-            json!({"target":claim,"arguments":[b,a],"policy":policy,"budget":10000}),
-        )?)
-    };
+    let query = |policy| budgeted_query(claim, policy, &[b, a], 10_000);
     let original = study.db.snapshot_id("paired evidence", [cutoff].into())?;
     let bad = checked(&study.db, original, &query(wrong)?, Standing::Contested)?;
     assert!(bad.synthesis.is_none());
@@ -161,25 +157,13 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         access,
     )?;
     let review = study.db.snapshot("review", [horizon.id()?].into())?;
-    let row = |receipt| Case {
-        receipt,
-        origin: "synthetic".into(),
-        condition: None,
-        origin_attestations: Default::default(),
-        features: vec![feature],
-        partition: "train".into(),
-    };
-    let request = ReviewRequest {
-        feature_cutoff: cutoff,
-        horizon: review.id()?,
-        forecast_plan: None,
-        project: None,
+    let row = |receipt| support::review_case(feature, receipt, "train");
+    let request = support::review_request(
+        cutoff,
+        review.id()?,
         policy,
-        cases: vec![row(receipt), row(forged_id)],
-        independent_roles: Default::default(),
-        standing: ReviewStanding::Current,
-        purpose: Default::default(),
-    };
+        vec![row(receipt), row(forged_id)],
+    );
     let peer = Archive::memory()?;
     let head = peer.merge_head(&study.db, review.id()?)?;
     for db in [&peer, &study.db] {
@@ -365,9 +349,7 @@ fn a_series_can_include_more_arguments_than_a_program_has_parameters() -> Result
         synthesis: Some(aggregate),
         ..Default::default()
     })?;
-    let query = serde_json::from_value(
-        json!({"target":claim,"policy":policy,"arguments":arguments,"budget":10000}),
-    )?;
+    let query = budgeted_query(claim, policy, &arguments, 10_000)?;
     let head = s.db.snapshot_id("series", Default::default())?;
     let result = checked(&s.db, head, &query, Standing::Contested)?;
     assert_eq!(
@@ -430,9 +412,7 @@ fn one_fact_series_can_supply_two_independently_typed_parameters() -> Result<()>
         ..Default::default()
     })?;
     let head = study.db.snapshot_id("distinct types", Default::default())?;
-    let query = serde_json::from_value(
-        json!({"target":claim,"arguments":[argument],"policy":policy,"budget":1000}),
-    )?;
+    let query = assessment(claim, policy, &[argument])?;
     let receipt = checked(&study.db, head, &query, Standing::Supported)?;
     let result = receipt
         .synthesis

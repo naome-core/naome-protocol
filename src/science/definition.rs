@@ -17,7 +17,7 @@ use std::{
 };
 
 pub(crate) fn label(s: &str) -> bool {
-    s.len() <= 256 && !s.trim().is_empty() && !s.chars().any(char::is_control)
+    s.len() <= super::MAX_TOKEN_BYTES && !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
 
 pub(super) type Named<'a> = BTreeMap<&'a str, Id>;
@@ -57,10 +57,16 @@ impl<'a> Bindings<'a> {
     pub fn one(&mut self, role: &str) -> Result<Id> {
         self.named(role, "")
     }
-    pub fn source(&mut self) -> Result<Id> {
+    pub fn optional(&mut self, role: &str) -> Result<Option<Id>> {
+        self.0
+            .get_mut(role)
+            .map(|map| map.remove("").context(Invalid))
+            .transpose()
+    }
+    pub fn source(&mut self) -> Result<(&'a str, Id)> {
         let sources = self.take("source-input");
         ensure!(sources.len() == 1, Invalid);
-        sources.into_values().next().context(Invalid)
+        sources.into_iter().next().context(Invalid)
     }
     pub fn indexed(&mut self, role: &str) -> Result<Vec<Id>> {
         let map = self.take(role);
@@ -89,7 +95,10 @@ vocabulary! {
         #[serde(deserialize_with = "Fraction::buffered")]
         offset: Fraction,
     },
-    "vocabulary" => Vocabulary { terms: Vec<String> },
+    "vocabulary" => Vocabulary {
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        terms: BTreeSet<String>,
+    },
     "bytes" => Bytes {},
     "json" => Json {},
     "text" => Text { allow_empty: bool },
@@ -266,8 +275,8 @@ impl Engine<'_> {
         let mut links = Bindings::new(doc)?;
         links.source()?;
         links.one("responsible")?;
-        if links.contains("previous-version") {
-            let previous = self.document(links.one("previous-version")?)?;
+        if let Some(id) = links.optional("previous-version")? {
+            let previous = self.document(id)?;
             let old: &str = previous.field("version").context(Invalid)?;
             ensure!(
                 previous.kind == Kind::Profile
@@ -339,8 +348,6 @@ impl Engine<'_> {
                     (1..=MAX_ITEMS).contains(&n) && terms.iter().all(|s| label(s)),
                     Invalid
                 );
-                let terms = terms.into_iter().collect::<BTreeSet<_>>();
-                ensure!(terms.len() == n, Invalid);
                 Type::Vocabulary(terms)
             }
             Definition::Bytes {} => Type::Bytes,

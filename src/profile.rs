@@ -10,13 +10,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const PROFILE: &[u8] = include_bytes!("../spec/kits/research-profile.txt");
 
+static RESEARCH: std::sync::LazyLock<Id> = std::sync::LazyLock::new(|| Id::blob(PROFILE));
+
 pub(crate) fn supported_profile(id: Id) -> Option<&'static [u8]> {
-    static RESEARCH: std::sync::LazyLock<Id> = std::sync::LazyLock::new(|| Id::blob(PROFILE));
     (id == *RESEARCH).then_some(PROFILE)
 }
 
 pub const PUBLIC: &[u8] = br#"{"purposes":["read","train"],"version":1}"#;
 pub const READ_ONLY: &[u8] = br#"{"purposes":["read"],"version":1}"#;
+
+pub(crate) type RoleKeys = BTreeMap<String, BTreeSet<PublicKey>>;
 
 pub(crate) const RESEARCH_POLICY: &str = "research-policy";
 pub(crate) const CALIBRATION_EVENT_IDENTITY: &str = "calibration-event-identity";
@@ -101,6 +104,11 @@ pub(crate) fn audit_role(role: &str) -> bool {
     matches!(role, "correction" | "previous-result" | "previous-version")
 }
 
+/// Candidate endpoints for discovery. Admission and scope depend on the notice action.
+pub(crate) fn notice_endpoint(role: &str) -> bool {
+    matches!(role, "target" | "calibration" | "source-version")
+}
+
 impl Document {
     pub fn new(
         kind: Kind,
@@ -122,17 +130,12 @@ impl Document {
             inputs,
         })
     }
-    pub fn encode(&self, access: Id) -> Result<Record> {
+    fn checked_body(&self) -> Result<impl Serialize + '_> {
         ensure!(
             self.profile
                 .is_none_or(|id| supported_profile(id).is_some()),
             "unknown profile"
         );
-        let body = unique_json::canonical_bytes(serde_json::to_value((
-            &self.subject,
-            &self.scope,
-            &self.fields,
-        ))?)?;
         ensure!(
             !self.subject.is_empty() && !self.scope.is_empty(),
             "empty subject or scope"
@@ -144,9 +147,15 @@ impl Document {
                 "duplicate or empty role"
             );
         }
+        Ok((&self.subject, &self.scope, &self.fields))
+    }
+
+    pub fn encode(&self, access: Id) -> Result<Record> {
+        // Public fields can be edited directly after construction.
+        let body = unique_json::canonical_bytes(serde_json::to_value(self.checked_body()?)?)?;
         Ok(Record {
             kind: self.kind as u64,
-            profile: Id::blob(PROFILE),
+            profile: *RESEARCH,
             access,
             body: Term::Bytes(body),
             critical: vec![],
@@ -178,7 +187,7 @@ impl Document {
             #[serde(deserialize_with = "unique_json::fields")] BTreeMap<String, Value>,
         );
         let Body(subject, scope, fields) = serde_json::from_slice(bytes)?;
-        let mut inputs = Vec::new();
+        let mut inputs = Vec::with_capacity(r.edges.len());
         for e in &r.edges {
             ensure!(e.role == 1, "unknown input role");
             let Term::Array(a) = &e.qualifier else {
@@ -201,8 +210,11 @@ impl Document {
             fields,
             inputs,
         };
-        let encoded = d.encode(r.access)?;
-        ensure!(encoded == *r, "noncanonical research record");
+        // The envelope and edges are already checked. The unique field reader
+        // sorted nested keys and normalized numbers, including exact decimals.
+        let mut canonical = Vec::with_capacity(bytes.len());
+        serde_json::to_writer(&mut canonical, &d.checked_body()?)?;
+        ensure!(canonical == *bytes, "noncanonical research record");
         Ok(d)
     }
     pub(crate) fn dependency_role(&self, link: &Link) -> DependencyRole {
@@ -282,6 +294,10 @@ impl Document {
         self.subject == other.subject && self.scope == other.scope
     }
 
+    pub(crate) fn role_keys(&self) -> Result<RoleKeys> {
+        unique_json::sets(self.raw_field("keys")?).context("invalid keys")
+    }
+
     pub fn one(&self, role: &str) -> Result<Id> {
         self.optional(role)?
             .with_context(|| format!("missing {role}"))
@@ -304,6 +320,19 @@ impl Document {
     /// Keep exact number tokens at the boundary into nested tagged schemas.
     pub fn structured_field<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
         serde_json::from_reader(serde_json::to_vec(self.raw_field(key)?)?.as_slice())
+            .with_context(|| format!("invalid {key}"))
+    }
+
+    /// Only omission selects the default. A present null still needs a compatible type.
+    pub(crate) fn field_or_default<'a, T: serde::Deserialize<'a> + Default>(
+        &'a self,
+        key: &str,
+    ) -> Result<T> {
+        self.fields
+            .get(key)
+            .map(T::deserialize)
+            .transpose()
+            .map(Option::unwrap_or_default)
             .with_context(|| format!("invalid {key}"))
     }
 

@@ -10,7 +10,6 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use ed25519_dalek::SigningKey;
-use serde::Deserialize;
 use std::collections::BTreeSet;
 
 pub(crate) const SCOPE: &str = "notice-coverage";
@@ -64,7 +63,7 @@ pub(super) fn trusted_keys(policy: &Document) -> Result<Option<BTreeSet<PublicKe
         .fields
         .get("keys")
         .and_then(|keys| keys.get(ROLE))
-        .map(BTreeSet::<PublicKey>::deserialize)
+        .map(crate::profile::unique_json::set)
         .transpose()?;
     Ok(keys.filter(|keys| !keys.is_empty()))
 }

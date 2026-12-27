@@ -1,5 +1,3 @@
-#![cfg(feature = "cli")]
-
 pub mod support;
 use support::{
     assert_rejected, assert_standing, assert_verified, replace_input, scoped, with_argument,

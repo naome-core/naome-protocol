@@ -1014,12 +1014,7 @@ fn a_saved_one_sided_verdict_with_an_open_alternative_requires_reassessment() ->
     old.fields
         .insert("original_transcript".into(), json!(recorded));
     old.fields.insert("result".into(), json!(recorded.result));
-    old.inputs.retain(|edge| edge.role != "source-witness");
-    for source in &recorded.argument_evidence[0].sources {
-        let mut edge = link("source-witness", source.record);
-        edge.qualifier = source.source.to_string();
-        old.inputs.push(edge);
-    }
+    support::bind_witnesses(&mut old)?;
     let previous = archive.document(&old, Id::blob(PUBLIC))?;
     fixture::sign(&archive, previous, "transition-1", "assessor", 4)?;
     let delegated = put(
@@ -2293,6 +2288,51 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         .output()?;
     assert!(!rejected.status.success() && rejected.stdout.is_empty());
     let receipts: Value = serde_json::from_slice(&run.stdout)?;
+    let malformed = |submission_body: &Value| -> Result<()> {
+        let bytes = serde_json::to_vec(submission_body)?;
+        assert!(serde_json::from_slice::<Submissions>(&bytes).is_err());
+        std::fs::write(&submission, bytes)?;
+        let rejected = grade(&cases)?;
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
+            "invalid_json"
+        );
+        Ok(())
+    };
+    for path in [
+        "/dependencies",
+        "/argument_evidence/0/sources",
+        "/branches/1/calculation/definitions",
+        "/branches/1/calculation/sources",
+    ] {
+        let mut duplicate = receipts.clone();
+        let members = duplicate["corrected/above"]["receipt"]
+            .pointer_mut(path)
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        members.push(members[0].clone());
+        malformed(&duplicate)?;
+    }
+    for path in ["", "/argument_evidence/0"] {
+        let mut missing = receipts.clone();
+        let item = missing["corrected/score-above"]["receipt"]
+            .pointer_mut(path)
+            .unwrap();
+        assert_eq!(
+            item.as_object_mut().unwrap().remove("result"),
+            Some(Value::Null)
+        );
+        malformed(&missing)?;
+    }
+    for path in ["/checks/0", "/argument_evidence/0/sources/0"] {
+        let mut extended = receipts.clone();
+        extended["corrected/above"]["receipt"]
+            .pointer_mut(path)
+            .unwrap()["extra"] = json!(true);
+        malformed(&extended)?;
+    }
     let reading = "manuscript-s0/reading";
     let reversed = "manuscript-s0/reversed-reviews";
     let mut swapped = receipts.clone();

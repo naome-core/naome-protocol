@@ -2,7 +2,7 @@ use super::*;
 use ed25519_dalek::SigningKey;
 use naome_protocol::{
     profile::{PUBLIC, PublicKey, attest},
-    review::{Case, RejectionCode, ReviewRequest, ReviewStanding},
+    review::{RejectionCode, ReviewRequest, ReviewStanding},
     science::{Judgment, Permissions, WasmGrant},
 };
 
@@ -45,9 +45,7 @@ fn primary_evidence_is_framed_per_argument_independently_of_query_order() -> Res
     let head = study.db.snapshot_id("evidence", Default::default())?;
     let mut previous = None;
     for pair in [[a, b], [b, a]] {
-        let query = serde_json::from_value(json!({
-            "target":claim,"arguments":pair,"policy":policy,"budget":2000
-        }))?;
+        let query = budgeted_query(claim, policy, &pair, 2_000)?;
         let (id, receipt) = study.db.assess_and_deposit(head, &query)?;
         assert!(study.db.replay_local_assessment(id)?.matches);
         assert!(receipt.claim_standing(None).is_err());
@@ -153,9 +151,7 @@ fn rejected_calculations_can_be_diagnosed_but_cannot_supply_a_checked_result() -
         checked(
             &study.db,
             head,
-            &serde_json::from_value(json!({
-                "target":claim,"arguments":[arg],"policy":policy,"budget":2000
-            }))?,
+            &budgeted_query(claim, policy, &[arg], 2_000)?,
             standing,
         )
     };
@@ -284,18 +280,14 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
         ..Default::default()
     };
     assert!(mixed.document("reader", &study.definitions).is_err());
-    let query = |target, arguments: Vec<Id>, policy| -> Result<Query> {
-        Ok(serde_json::from_value(
-            json!({"target":target,"arguments":arguments,"policy":policy,"budget":5000}),
-        )?)
-    };
+    let query = |target, arguments: &[Id], policy| budgeted_query(target, policy, arguments, 5_000);
     let base = study.db.snapshot("interpretations", [cutoff].into())?;
     let head = base.id()?;
-    let q = query(target, vec![a, b], grant)?;
+    let q = query(target, &[a, b], grant)?;
     let absent = naome_protocol::evaluation::assess(
         &study.db,
         &base,
-        &query(Id::blob(b"absent target"), vec![a], grant)?,
+        &query(Id::blob(b"absent target"), &[a], grant)?,
     )?;
     assert_eq!(absent.result, None);
     assert!(matches!(absent.judgment, Some(Judgment::Open { .. })));
@@ -317,16 +309,18 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
             .all(|proof| proof.result.is_none())
     );
     let value = |r: &Receipt| {
-        json!(
-            r.judgment
-                .as_ref()
-                .unwrap()
-                .issued()
-                .unwrap()
-                .calculation
-                .value
-        )["hex"]
-            .clone()
+        let conclusion = &r.judgment.as_ref().unwrap().issued().unwrap().calculation;
+        assert_eq!(conclusion.wasm.len(), 1);
+        assert_eq!(conclusion.wasm[&judgment].calls, 1);
+        for branch in &r.branches {
+            let naome_protocol::evaluation::ReceiptBranch::Calculation { calculation } = branch
+            else {
+                panic!("missing interpretation")
+            };
+            assert_eq!(calculation.wasm.len(), 1);
+            assert_eq!(calculation.wasm[&rule].calls, 1);
+        }
+        json!(conclusion.value)["hex"].clone()
     };
     assert_eq!(
         value(&receipt),
@@ -338,23 +332,23 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     );
     let (_, one) = study
         .db
-        .assess_and_deposit(head, &query(target, vec![b], grant)?)?;
+        .assess_and_deposit(head, &query(target, &[b], grant)?)?;
     assert_eq!(value(&one), "0100000065");
     let (_, other) = study
         .db
-        .assess_and_deposit(head, &query(changed, vec![moved], grant)?)?;
+        .assess_and_deposit(head, &query(changed, &[moved], grant)?)?;
     assert_eq!(value(&other), "0100000064");
     let (_, reverse) = study
         .db
-        .assess_and_deposit(head, &query(target, vec![b, a], grant)?)?;
+        .assess_and_deposit(head, &query(target, &[b, a], grant)?)?;
     assert_eq!(receipt.judgment, reverse.judgment);
     assert!(study.db.replay_local_assessment(id)?.matches);
     let peer = Archive::memory()?;
     peer.merge_head(&study.db, base.id()?)?;
     assert_eq!(peer.assess_and_deposit(head, &q)?.0, id);
     for invalid in [
-        query(target, vec![a, forged], grant)?,
-        query(target, vec![a, b], denied)?,
+        query(target, &[a, forged], grant)?,
+        query(target, &[a, b], denied)?,
     ] {
         let (open, report) = study.db.assess_and_deposit(head, &invalid)?;
         assert_eq!(report.result, None);
@@ -367,7 +361,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     unresolved(
         &study.db,
         head,
-        &query(target, vec![a, b], ordinary)?,
+        &query(target, &[a, b], ordinary)?,
         Problem::Incompatible,
     )?;
     let issued = study.db.snapshot("issued", [head].into())?;
@@ -391,24 +385,10 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     assert_eq!(challenged.applicable_notices, [notice].into());
     assert_eq!(challenged, current);
     assert!(study.db.replay_local_assessment(reviewed)?.matches);
-    let row = |receipt| Case {
-        receipt,
-        origin: "synthetic".into(),
-        condition: None,
-        origin_attestations: Default::default(),
-        features: vec![feature],
-        partition: "train".into(),
-    };
+    let row = |receipt| support::review_case(feature, receipt, "train");
     let request = ReviewRequest {
-        feature_cutoff: cutoff,
-        horizon: after.id()?,
-        forecast_plan: None,
-        project: None,
-        policy: grant,
-        cases: vec![row(id), row(forged_id)],
-        independent_roles: Default::default(),
         standing: ReviewStanding::Historical,
-        purpose: Default::default(),
+        ..support::review_request(cutoff, after.id()?, grant, vec![row(id), row(forged_id)])
     };
     let recipient = Archive::memory()?;
     recipient.merge_head(&study.db, after.id()?)?;

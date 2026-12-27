@@ -61,10 +61,10 @@ impl<'a> SelectorRule<'a> {
                 docs: &view.inventory.documents,
                 reader: None,
             },
-            policy,
+            super::Grants::read(policy)?,
             notice,
             budget,
-        )?;
+        );
         ensure!(
             engine.grants.selectors.contains(&method),
             Unadmitted(method)
@@ -83,29 +83,24 @@ impl<'a> SelectorRule<'a> {
                 // A field on an arbitrary record cannot attest to a read.
                 // Recheck the occurrence at this exact cut, including on an
                 // indexed impact query whose backlinks omit its operands.
-                let policy = policy.clone();
+                let grants = engine.grants.clone();
                 let mut checked = BTreeMap::new();
                 let verify = move |id| {
                     let result = checked.entry(id).or_insert_with(|| {
-                        let docs =
-                            super::load_inputs(view.horizon, &[id], budget, &mut bytes).ok()?;
-                        let target = docs.get(&id)?;
-                        let mut reader = (view.horizon, &mut bytes);
-                        let mut check = Engine::new(
-                            Inputs {
-                                docs: &docs,
-                                reader: Some(&mut reader),
-                            },
-                            &policy,
-                            target,
+                        let range = |check: Engine<'_>, _| {
+                            ensure!(check.sources.contains(&(id, source)), Invalid);
+                            Ok(check.source_reads.get(&id).context(Invalid)?.byte_range)
+                        };
+                        super::with_datum(
+                            view.horizon,
+                            || Ok(grants.clone()),
+                            id,
+                            None,
                             budget,
+                            &mut bytes,
+                            range,
                         )
-                        .ok()?;
-                        check.data(id, 0).ok()?;
-                        check
-                            .sources
-                            .contains(&(id, source))
-                            .then_some(check.source_reads.get(&id)?.byte_range)
+                        .ok()
                     });
                     result.context(Invalid)
                 };

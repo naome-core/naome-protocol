@@ -18,6 +18,7 @@ pub struct OpenTaskKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub inputs: BTreeSet<Id>,
 }
 

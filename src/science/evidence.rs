@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// Bind the named imports once for the whole predicate. Individual reads
 /// and ranges still check and charge their definitions in instruction order.
@@ -37,7 +38,9 @@ pub(super) struct Evidence<'a> {
     pub correction: Option<Id>,
     pub custody: bool,
     pub initial: bool,
-    pub roles: BTreeSet<String>,
+    // The claim and argument are immutable across corrections. Only their
+    // role membership is shared, never an observation or its standing.
+    pub roles: &'a mut BTreeMap<String, Rc<BTreeSet<Id>>>,
     pub ranges: Option<Ranging>,
     pub score: Option<Status>,
 }
@@ -352,12 +355,14 @@ impl<'a> Engine<'a> {
 impl Evidence<'_> {
     // Validate the complete (target, qualifier) set before a particular
     // instruction selects a single link, a set, or an ordered series.
-    fn bind_role(&mut self, claim: &Document, role: &str) -> Result<()> {
-        if !self.roles.contains(role) {
-            check_operand(claim, self.argument, role).context(Invalid)?;
-            self.roles.insert(role.to_owned());
+    fn bind_role(&mut self, claim: &Document, role: &str) -> Result<Rc<BTreeSet<Id>>> {
+        if let Some(ids) = self.roles.get(role) {
+            return Ok(ids.clone());
         }
-        Ok(())
+        check_operand(claim, self.argument, role).context(Invalid)?;
+        let ids = Rc::new(self.argument.roles(role).collect());
+        self.roles.insert(role.to_owned(), Rc::clone(&ids));
+        Ok(ids)
     }
 
     pub(super) fn read(
@@ -463,10 +468,9 @@ impl Evidence<'_> {
         let claim = engine.target;
         let argument = self.argument;
         let argument_id = self.id;
-        let mut records = |role: &str| -> Result<BTreeSet<Id>> {
+        let mut records = |role: &str| {
             ensure!(operand(role), Invalid);
-            self.bind_role(claim, role)?;
-            Ok(argument.roles(role).collect())
+            self.bind_role(claim, role)
         };
         let mut single = |role: &str| -> Result<Id> {
             let ids = records(role)?;
@@ -565,7 +569,7 @@ impl Evidence<'_> {
                     Invalid
                 );
                 let mut all = true;
-                for id in items {
+                for &id in items.iter() {
                     let d = engine.occurrence(self.id, id)?;
                     self.check_origin(engine, d)?;
                     all &= d.fields.get(field) == Some(value);
@@ -583,13 +587,17 @@ impl Evidence<'_> {
                         for role in roles {
                             operands.insert(role, single(role)?);
                         }
-                        (operands.values().copied().collect(), key.as_ref(), None)
+                        (
+                            Rc::new(operands.values().copied().collect()),
+                            key.as_ref(),
+                            None,
+                        )
                     }
                 };
                 ensure!(!items.is_empty(), Invalid);
                 let mut known = BTreeSet::new();
                 let mut missing = Vec::new();
-                for &id in &items {
+                for &id in items.iter() {
                     let d = engine.occurrence(self.id, id)?;
                     engine.check_quotes(d)?;
                     let who = match subject {
@@ -641,7 +649,7 @@ impl Evidence<'_> {
                 let mut owners: BTreeMap<_, _> = roots.iter().map(|&id| (id, id)).collect();
                 let mut direct = BTreeSet::new();
                 let mut shared = None;
-                for &root in &roots {
+                for &root in roots.iter() {
                     let mut child = root;
                     let mut doc = engine.scoped_source(self.id, root, Kind::Derivation)?;
                     loop {
@@ -713,7 +721,7 @@ impl Evidence<'_> {
                 let witness = |trace: &[i64], x: u64, y: i128| json!({"trace":trace,"source_ticks":x,"target_ticks":y});
                 let mut cases = Vec::new();
                 let mut counter = None;
-                for id in records(&spec.samples)? {
+                for &id in records(&spec.samples)?.iter() {
                     let doc = engine.scoped_source(self.id, id, Kind::Occurrence)?;
                     engine.check_quotes(doc)?;
                     let trace = engine.trace(doc, &spec.field)?;

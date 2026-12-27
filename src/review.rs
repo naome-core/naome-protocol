@@ -11,7 +11,7 @@ use crate::{
         },
         rebuild_receipt,
     },
-    profile::{Document, Kind, PublicKey, RESEARCH_POLICY},
+    profile::{Document, Kind, RESEARCH_POLICY},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -29,6 +29,7 @@ pub struct Case {
     pub condition: Option<Id>,
     /// Optional exact witnesses. Otherwise find surviving signatures at the review horizon.
     #[serde(default)]
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub origin_attestations: BTreeSet<Id>,
     pub partition: String,
 }
@@ -46,6 +47,7 @@ pub struct ReviewRequest {
     #[serde(default)]
     pub project: Option<String>,
     pub cases: Vec<Case>,
+    #[serde(deserialize_with = "crate::profile::unique_json::set")]
     pub independent_roles: BTreeSet<String>,
     #[serde(default)]
     pub purpose: Purpose,
@@ -131,17 +133,17 @@ struct ValidatedCase {
 
 struct ReviewTrust {
     policy: Document,
-    keys: BTreeMap<String, BTreeSet<PublicKey>>,
+    keys: crate::profile::RoleKeys,
     correction_keys: CorrectionKeys,
     inventory: ReadInventory,
 }
 
-fn policy_keys(policy: &Document) -> Result<BTreeMap<String, BTreeSet<PublicKey>>> {
+fn policy_keys(policy: &Document) -> Result<crate::profile::RoleKeys> {
     ensure!(
         policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
         "unsupported review policy"
     );
-    policy.field("keys")
+    policy.role_keys()
 }
 
 impl ReviewTrust {
@@ -326,7 +328,7 @@ impl Reviewer<'_> {
             Rejection::new(RejectionCode::InvalidCase, "expected assessment")
         );
         let claim = receipt.one("claim")?;
-        let mut original = crate::evaluation::native_assessment_query(&receipt)?;
+        let original = crate::evaluation::native_assessment_query(&receipt)?;
         ensure!(
             original.policy == request.policy,
             Rejection::new(
@@ -361,7 +363,7 @@ impl Reviewer<'_> {
             store,
             historical,
             *historical_head,
-            &original,
+            original,
             &receipt,
             inventory,
         )?;
@@ -372,6 +374,7 @@ impl Reviewer<'_> {
                 "receipt fields or dependencies do not replay"
             )
         );
+        let mut original = rebuilt.query;
         let replay = rebuilt.receipt;
 
         if condition.is_some() {
@@ -644,14 +647,13 @@ impl Archive {
     pub fn verify_origin(&self, s: &Snapshot, receipt: Id, origin: &str) -> Result<BTreeSet<Id>> {
         self.with_read_view(|| {
             let (d, _, verified) = self.verified_receipt(s, receipt)?;
-            let query = crate::evaluation::native_assessment_query(&d)?;
             origin::attestations(
                 self,
                 s,
                 &d,
                 origin,
                 &mut crate::store::ReadBudget::new(verified.bytes_left),
-                query.budget,
+                verified.query.budget,
             )
         })
     }

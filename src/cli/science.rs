@@ -66,6 +66,7 @@ pub(super) fn run(path: &Path, args: Arguments) -> Result<()> {
 }
 
 pub(super) fn capabilities() -> serde_json::Value {
+    use clap::ValueEnum;
     let mut information = serde_json::json!({
         "scope": crate::science::SCOPE,
         "method": crate::science::METHOD,
@@ -111,10 +112,10 @@ pub(super) fn capabilities() -> serde_json::Value {
         "source_audit":{"role":"audit-source","policy_field":"require_audit",
             "parameters":["source","value"],"optional_execution_parameters":["proof","inputs"]},
         "synthesis_facts": {
-            "unary": ["standing", "conditional", "method", "checked", "source_bytes", "source_handling", "execution", "audit", "cited", "value", "evidence"],
+            "unary": crate::science::Unary::value_variants(),
             "derived": ["argument","measure"],
             "series":{"role":"series","order":"argument_label","all_arguments_order":"argument_id","maximum":crate::science::MAX_ITEMS},
-            "binary": ["shared_source", "same_citations", "shared_derivation", "same_assumptions", "shared_assumption"]
+            "binary": crate::science::Binary::value_variants()
         },
         "machine_operations": crate::science::MACHINE_OPERATIONS,
         "max_machine_transitions": crate::evaluation::MAX_EVALUATION_STEPS,

@@ -23,8 +23,8 @@ pub mod specification;
 pub mod store;
 pub mod wire;
 
-#[cfg(all(test, feature = "cli"))]
+#[cfg(test)]
 extern crate self as naome_protocol;
-#[cfg(all(test, feature = "cli"))]
+#[cfg(test)]
 #[path = "../tests/support/measurement.rs"]
 mod test_support;

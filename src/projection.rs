@@ -79,13 +79,13 @@ impl Archive {
         access: Id,
     ) -> Result<Projection> {
         debug_assert!(!self.db.is_autocommit());
-        let (r, horizon, replay) = self.verified_receipt(s, receipt)?;
+        let (_, horizon, replay) = self.verified_receipt(s, receipt)?;
         let verified = replay.receipt;
         ensure!(
             verified.horizon_complete && verified.argument_evidence.len() == 1,
             "projection needs one reproducible, complete measurement branch"
         );
-        let original: Query = r.field("original_query")?;
+        let original = replay.query;
         let c = self.read(&horizon, original.target, "read")?;
         let (mode, event, hull) = match verified.branches.as_slice() {
             [

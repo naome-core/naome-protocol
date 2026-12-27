@@ -148,8 +148,6 @@ mod publication {
             .iter()
             .map(|&kind| (kind as u64, kind))
             .collect::<BTreeMap<_, _>>();
-        let (schema, order) = schema::generate(&kinds, &caps);
-        references(&schema, &schema);
         let mut modules = BTreeMap::<String, Value>::new();
         for name in spec["modules"].as_object().unwrap().keys() {
             let raw = specification::module(name).unwrap();
@@ -159,6 +157,8 @@ mod publication {
             }
             modules.insert(name.clone(), section);
         }
+        let (schema, order) = schema::generate(&kinds, &caps, &mut modules);
+        references(&schema, &schema);
         macro_rules! module {
             ($name:expr) => {
                 modules.get_mut($name).unwrap()
@@ -182,48 +182,6 @@ mod publication {
                 _ => "assessment",
             };
             module!(owner)["generated"]["capabilities"][key] = value.clone();
-        }
-        for (key, value) in schema["$defs"].as_object().unwrap() {
-            let owner = match key.as_str() {
-                "Access" | "Document" | "Link" | "Kind" | "TrainingGrant" | "Id" | "Hex"
-                | "PublicKey" | "u8" | "u32" | "u64" | "usize" | "i8" | "i64" | "i128" => {
-                    "encoding"
-                }
-                "Page" | "Entry" | "Member" | "Head" | "StreamPosition" | "Manifest"
-                | "ArchiveFailure" | "ArchiveInput" | "ArchiveLimits" | "ArchiveReport"
-                | "ArchiveError" | "Closure" => "archive",
-                "Status" | "Standing" | "AssessmentQuery" | "SavedQuery" | "AssessmentCoverage"
-                | "Check" | "NoticeSearch" | "NoticeScanWork" | "SourceUse" | "WarrantBasis"
-                | "RecordCursor" | "UnscannedRecords" | "WarrantReview" | "OpenTasks"
-                | "TaskEntry" | "OpenTaskKey" => "evidence",
-                "Cases" | "SuiteKey" | "SuiteCase" | "Submissions" | "CaseReceipt"
-                | "ExpectedArgument" | "ExpectedEvidence" | "ExpectedNotice" | "ExpectedReview"
-                | "RequiredCheck" | "FamilyScore" | "Grade" | "GradeReport" => "conformance",
-                "Impact" | "SelectorScope" => "corrections",
-                "Receipt"
-                | "ReceiptBranch"
-                | "ReceiptReplay"
-                | "Reassessment"
-                | "AssessmentReport"
-                | "AssessmentScope"
-                | "Policy"
-                | "PolicyFields"
-                | "SignedTestRule"
-                | "SignedTestClaim"
-                | "SignedTestArgument"
-                | "SignedTestPolicy"
-                | "SignedTestAssessment"
-                | "MeasurementInterval"
-                | "Diagnostic"
-                | "ProjectionError"
-                | "QuestionCoverageReason"
-                | "QuestionView"
-                | "AssessmentStatus"
-                | "QuestionRecord"
-                | "ReadStatus" => "assessment",
-                _ => "science",
-            };
-            module!(owner)["schema"]["$defs"][key] = value.clone();
         }
         let mut files = BTreeMap::new();
         for (name, section) in modules {
@@ -307,6 +265,18 @@ mod publication {
         assert_eq!(methods, keys(&spec["rules"]["methods"]));
         let science = &caps["science"];
         let rules = &spec["rules"];
+        let facts = &science["synthesis_facts"];
+        let mut labels = keys(&rules["interpretation"]["facts"]);
+        labels.extend(["value".to_owned(), "evidence".to_owned()]);
+        for arity in ["unary", "binary"] {
+            for fact in facts[arity].as_array().unwrap() {
+                assert!(
+                    labels.remove(fact.as_str().unwrap()),
+                    "unexpected {arity} fact {fact}"
+                );
+            }
+        }
+        assert!(labels.is_empty(), "undiscoverable facts {labels:?}");
         for (advertised, meanings) in [
             (&science["definition_types"], &rules["definitions"]),
             (&science["observation_tests"], &rules["observations"]),

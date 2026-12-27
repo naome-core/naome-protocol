@@ -229,7 +229,6 @@ fn independent_readings_of_the_same_role_and_linked_responses() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 #[test]
 fn foreign_relation_endpoints_keep_their_own_withdrawals() -> Result<()> {
     use crate::support::fixture;

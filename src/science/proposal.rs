@@ -19,7 +19,12 @@ pub(crate) fn generate_plans<'a>(
         objective.is_none_or(|v| v.as_str().is_some_and(label)),
         Invalid
     );
-    let mut engine = Engine::new(inputs, policy, question, request.budget)?;
+    let mut engine = Engine::new(
+        inputs,
+        super::Grants::read(policy)?,
+        question,
+        request.budget,
+    );
     let definition = engine.definition(request.generator, 0)?;
     let program = definition.function()?;
     let [(first, schema), params @ ..] = program.signature.parameters.as_slice() else {
