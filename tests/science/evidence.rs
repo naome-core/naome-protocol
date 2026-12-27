@@ -347,7 +347,7 @@ fn identity_guards_reject_unrelated_ambiguous_or_malformed_selections() -> Resul
 #[cfg(feature = "cli")]
 #[test]
 fn a_plan_only_reopens_the_argument_that_depends_on_it() -> Result<()> {
-    use naome_protocol::fixture::sign;
+    use crate::support::fixture::sign;
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let add = s.binary("add", qty, qty, qty)?;
     let rule = s.above(qty, unit, 3)?;
@@ -680,7 +680,7 @@ fn named_differences_check_the_original_behind_each_record() -> Result<()> {
 #[cfg(feature = "cli")]
 #[test]
 fn the_recipient_runs_a_rule_for_each_admitted_replacement() -> Result<()> {
-    use naome_protocol::fixture::{public_key, sign};
+    use crate::support::fixture::{public_key, sign};
     let (mut s, _, unit) = Study::with_unit([1, 1])?;
     let rule = s.define(
         json!({"type":"rule","predicate":"margin","parameters":[],
@@ -744,7 +744,7 @@ fn the_recipient_runs_a_rule_for_each_admitted_replacement() -> Result<()> {
         );
         s.db.document(&p, s.access)
     };
-    let query = |arg: Id, p| naome_protocol::fixture::query(claim, p, &[arg]);
+    let query = |arg: Id, p| crate::support::fixture::query(claim, p, &[arg]);
     let grants = json!([public_key(1), public_key(2)]);
     let local = policy("issuer", grants.clone(), None)?;
     let reader = policy("recipient", grants.clone(), None)?;
@@ -814,7 +814,7 @@ fn the_recipient_runs_a_rule_for_each_admitted_replacement() -> Result<()> {
         unresolved(db, original, &query(bad, policy)?, Problem::Prerequisite)?;
         for q in [
             query(misleading, policy)?,
-            naome_protocol::fixture::query(claim_with_original, policy, &[omitted])?,
+            crate::support::fixture::query(claim_with_original, policy, &[omitted])?,
         ] {
             unresolved(db, original, &q, Problem::UnboundEvidence(unusable))?;
         }

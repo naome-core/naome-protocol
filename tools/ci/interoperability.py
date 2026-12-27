@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from specification import compact, identifier
+from study_inputs import blind_inputs, check_transcripts, generate
 
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +21,7 @@ from assessment import Horizon, replay
 from archive import inspect
 from custody import entry
 from wire import Protocol, require
+import freedom
 
 
 def independent(program, work, *args):
@@ -28,6 +30,8 @@ def independent(program, work, *args):
     with tempfile.TemporaryDirectory() as isolated:
         root = Path(isolated)
         for path in IMPLEMENTATION.glob("*.py"):
+            if program == "solve.py" and path.stem in {"run", "studies", "study_rules", "vectors"}:
+                continue
             (root / path.name).write_bytes(path.read_bytes())
         raw = SPEC.read_bytes()
         pin = hashlib.sha256(raw).hexdigest()
@@ -124,8 +128,8 @@ def assessments(p, study, work, call, horizon):
 
 
 def blind_suite(nao, work):
-    invoke(nao, work, "trial.nao", "trial", "trial")
-    suite = work / "trial/conformance"
+    generate(work / "studies")
+    suite = work / "studies/conformance"
     catalogue = (suite / "cases.json").read_bytes()
     cases = json.loads(catalogue)
     # Give the solver anonymous cases and only the corresponding pinned files.
@@ -153,10 +157,12 @@ def blind_suite(nao, work):
         "REP-conformance-suite", identifier(catalogue), identifier((suite / "evidence.json").read_bytes()),
         dict(sorted(digests.items())),
     ]))
-    grade = invoke(nao, work, "trial.nao", "grade", suite, "-", "--expected-suite", suite_id,
+    grade = invoke(nao, work, "unused.nao", "grade", suite, "-", "--expected-suite", suite_id,
                    data=compact(submitted))
     require(grade["correct"] == grade["total"] == len(cases) > 0, "blind grade")
-    native = invoke(nao, work, "trial.nao", "suite", suite)
+    with blind_inputs(suite) as blind:
+        native = invoke(nao, work, "unused.nao", "suite", blind)
+    check_transcripts(native)
     mismatches = [key for key, value in submitted.items()
                   if json.dumps(value, sort_keys=True) != json.dumps(native[key], sort_keys=True)]
     require(not mismatches, f"native transcripts differ: {mismatches}")
@@ -186,6 +192,7 @@ def verify(nao, work):
     print(f"Verified {len(index['studies'])} independent archives, {count} receipts and "
           f"{len(index['invalid'])} malformed archives")
     blind_suite(nao, work)
+    freedom.verify(p, nao, invoke)
 
 
 if __name__ == "__main__":

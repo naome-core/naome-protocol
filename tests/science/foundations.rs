@@ -524,7 +524,7 @@ fn malformed_cases_and_type_substitutions_cannot_hide_behind_an_earlier_match() 
 #[cfg(feature = "cli")]
 #[test]
 fn a_withdrawn_axiom_reopens_its_proof_but_not_its_historical_receipt() -> Result<()> {
-    use naome_protocol::fixture::sign;
+    use crate::support::fixture::sign;
     let mut s = Study::new()?;
     let formula = s.datatype(json!({"A":[],"B":[]}))?;
     let first = s.define(

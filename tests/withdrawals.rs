@@ -5,10 +5,10 @@ use support::{
     assert_rejected, assert_standing, assert_verified, replace_input, scoped, with_argument,
 };
 
+use crate::support::fixture::{self, Investigation, put};
 use anyhow::{Context, Result};
 use naome_protocol::{
     evaluation::{Query, Receipt, Standing, Status, assess, assess_with_coverage, deposit_receipt},
-    fixture::{self, Investigation, put},
     profile::{Kind, PUBLIC, link},
     review::{RejectionCode, ReviewRequest, ReviewStanding},
     store::{Archive, Snapshot},

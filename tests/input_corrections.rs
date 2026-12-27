@@ -3,10 +3,10 @@
 pub mod support;
 use support::{assert_rejected, assert_standing, assert_verified};
 
+use crate::support::fixture::{self, fixture_key, put, sign};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
-    fixture::{self, fixture_key, put, sign},
     profile::{Kind, Link, PUBLIC, link},
     review::{RejectionCode, ReviewStanding},
     store::Archive,
@@ -359,7 +359,7 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
         .id;
     let cells = Cells::new(&archive)?;
     let coverage = cells.row(7);
-    let key = naome_protocol::fixture::public_key(ISSUER);
+    let key = crate::support::fixture::public_key(ISSUER);
     let claim = study.threshold(200)?;
     let ordinary_policy = json!({"keys":{"notice":[key]}});
     let policy = study.policy(ordinary_policy.clone())?;
@@ -1379,7 +1379,7 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
         .id;
     let cells = Cells::new(&db)?;
     let row = |n| cells.row(n);
-    let key = naome_protocol::fixture::public_key(ISSUER);
+    let key = crate::support::fixture::public_key(ISSUER);
     let policy = put(
         &db,
         Kind::Policy,

@@ -1,4 +1,6 @@
 //! Rules and unit names are authored after compilation and travel as ordinary records.
+#[cfg(feature = "cli")]
+pub mod support;
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Query, Receipt, Standing, WarrantBasis},
@@ -227,7 +229,7 @@ impl Study {
     }
 
     fn signed_policy(&self, omit: Option<Id>, role: &str, seed: u8) -> Result<Id> {
-        let key = naome_protocol::fixture::public_key(seed);
+        let key = crate::support::fixture::public_key(seed);
         let links = self
             .selected(omit)
             .into_iter()
@@ -249,7 +251,7 @@ impl Study {
 #[cfg(feature = "cli")]
 #[test]
 fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Result<()> {
-    use naome_protocol::fixture::sign;
+    use crate::support::fixture::sign;
     let (mut study, quantity, base) = Study::with_unit([1, 1])?;
     let old = study.unit(quantity, [2, 1])?;
     let rule = study.above(quantity, base, 3)?;
@@ -570,7 +572,7 @@ fn invalid_or_unknown_programs_never_supply_a_warrant() -> Result<()> {
 #[cfg(feature = "cli")]
 #[test]
 fn the_rule_controls_the_claim_even_when_its_name_matches_a_builtin() -> Result<()> {
-    use naome_protocol::fixture::sign;
+    use crate::support::fixture::sign;
     let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let rule = study.above(qty, unit, 3)?;
     let value = study.number(unit, 4)?;

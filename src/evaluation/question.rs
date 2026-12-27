@@ -77,7 +77,7 @@ pub struct QuestionRecord {
     pub subject: String,
     pub scope: String,
     pub text: Option<String>,
-    /// The author's wording, kept separate from a structured count or rule label.
+    /// The author's wording, kept separate from a structured proposition or rule label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authored_text: Option<String>,
     /// Links to visible records and verified evidence blobs checked within the budget.
@@ -624,9 +624,8 @@ fn question_record(
         Some(report) => (Some(report.receipt), Some(report.scope), report.carried),
         None => (None, None, None),
     };
-    let predicate = document.builtin_predicate();
-    let proposition = match (document.kind, predicate) {
-        (Kind::Claim, _)
+    let proposition = match document.kind {
+        Kind::Claim
             if document.has_science_rule()
                 || document
                     .roles(crate::science::GOAL_TYPE_ROLE)
@@ -643,10 +642,20 @@ fn question_record(
                 _ => name.map(str::to_owned),
             }
         }
-        (Kind::Claim, Some("sample-reports")) => Some(document.field::<u64>("count").map_or_else(
-            |_| "Unrecognized respondent count proposition".into(),
-            |count| format!("The sample reports {count} distinct respondents."),
-        )),
+        Kind::Claim
+            if document.text_field("predicate").is_some()
+                && !document.report_rule()
+                && !document.fields.contains_key("compare") =>
+        {
+            // Keep the author's gloss separate from the actual operands, regardless
+            // of the vocabulary or discipline of the author.
+            let fields: BTreeMap<_, _> = document
+                .fields
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "proposition" | "statement" | "title"))
+                .collect();
+            (fields.len() > 1).then(|| serde_json::to_string(&fields).expect("JSON fields"))
+        }
         _ => None,
     };
     let authored_text = proposition.as_ref().and_then(|_| {
@@ -655,15 +664,12 @@ fn question_record(
             .find_map(|key| document.field(key).ok())
     });
     let text = proposition
-        .or_else(|| match (document.kind, predicate) {
-            (Kind::Claim, Some("raw-change-above")) => {
-                Some(super::science::RawChange::display_claim(&document))
-            }
-            (Kind::Claim, _) if document.report_rule() => Some(document.report_statement()),
-            (Kind::Claim, _) if document.fields.contains_key("compare") => {
+        .or_else(|| match document.kind {
+            Kind::Claim if document.report_rule() => Some(document.report_statement()),
+            Kind::Claim if document.fields.contains_key("compare") => {
                 Some(super::IntervalTest::display_claim(&document))
             }
-            (Kind::Occurrence, _)
+            Kind::Occurrence
                 if document.one("type").is_ok() && document.fields.contains_key("values") =>
             {
                 Some(document.report_statement())

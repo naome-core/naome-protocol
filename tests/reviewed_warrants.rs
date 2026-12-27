@@ -3,10 +3,10 @@
 pub mod support;
 use support::{Cells, scoped};
 
+use crate::support::fixture::{self, public_key, put, query, sign};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess},
-    fixture::{self, public_key, put, query, sign},
     profile::{Document, Kind, Link, PUBLIC, link},
     store::Archive,
     wire::Id,

@@ -234,7 +234,7 @@ fn the_recipient_caps_total_transitions_across_calls_and_can_retry() -> Result<(
 #[test]
 fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation_cannot_hide_it()
 -> Result<()> {
-    use naome_protocol::fixture::{fixture_key, sign};
+    use crate::support::fixture::{fixture_key, sign};
     let mut s = Study::new()?;
     let text =
         s.db.blob(
@@ -369,10 +369,8 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
 #[cfg(feature = "cli")]
 #[test]
 fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> Result<()> {
-    use naome_protocol::{
-        evaluation::ReceiptBranch,
-        fixture::{fixture_key, sign},
-    };
+    use crate::support::fixture::{fixture_key, sign};
+    use naome_protocol::evaluation::ReceiptBranch;
     let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let (identity, step, stop) = study.counter(qty, unit, 99)?;
     let machine = study.interpreter(qty, identity, step, stop)?;

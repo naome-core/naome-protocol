@@ -9,7 +9,7 @@ mod windows_key;
 pub use error::error_report;
 
 use crate::{
-    evaluation, fixture, kit,
+    evaluation, kit,
     profile::{self, Document, Kind, PUBLIC, PublicKey},
     store::{Archive, ArchiveLimits, Selection},
     wire::{Id, MAX_BYTES, Record},
@@ -125,8 +125,6 @@ pub enum ArchiveCommand {
         file: PathBuf,
         sha256: String,
     },
-    /// Run the full synthetic two-archive trial in a fresh directory.
-    Trial { directory: PathBuf },
     /// Run public conformance queries in a clean archive per pinned .nao file.
     Suite {
         directory: PathBuf,
@@ -616,7 +614,6 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             ensure!(grade.correct == grade.total, "conformance disagreement");
             Ok(())
         }
-        ArchiveCommand::Trial { directory } => print(fixture::trial(&directory)?),
         ArchiveCommand::Keygen { output: path } => {
             let mut seed = [0; 32];
             getrandom::fill(&mut seed)

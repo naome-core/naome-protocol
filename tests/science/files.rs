@@ -287,8 +287,8 @@ fn small_window_of_a_large_capture_charges_whole_overlapping_blocks_only() -> Re
 #[cfg(feature = "cli")]
 #[test]
 fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Result<()> {
+    use crate::support::fixture;
     use naome_protocol::{
-        fixture,
         profile::PUBLIC,
         review::{Purpose, RejectionCode, ReviewRequest, ReviewStanding},
     };

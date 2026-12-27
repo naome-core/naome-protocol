@@ -1,8 +1,8 @@
+use crate::support::fixture;
 use anyhow::Result;
 use naome_protocol::{
     conformance::{Cases, Submissions, SuiteKey, grade, run},
     evaluation::{Check, NoticeSearch, Receipt, Status},
-    fixture,
     profile::{Kind, PUBLIC},
     store::Archive,
     wire::Id,
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::fs;
 
 fn editable_case(root: &std::path::Path, name: &str) -> Result<(std::path::PathBuf, Cases, Value)> {
-    fixture::trial(root)?;
+    crate::corpus::generate(root)?;
     let suite = root.join("conformance");
     let mut cases: Cases = serde_json::from_slice(&fs::read(suite.join("cases.json"))?)?;
     cases.retain(|id, _| id == name);

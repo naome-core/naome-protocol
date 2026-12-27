@@ -162,29 +162,72 @@ fn phonetic_pitch_claims_display_and_verify_the_checked_direction() -> Result<()
         json!({"title":"Did the pitch rise or fall?"}),
         vec![],
     )?;
-    let reading = record(
-        Kind::Occurrence,
-        json!({"positions":[180,200],"unit":"Hz","gauge":"F0 tracker"}),
-        vec![],
+    // The author supplies the permitted wording with each recording. The
+    // recipient selects a rule that requires agreement with that exact text.
+    let rule = fixture::evidence_rule(
+        &db,
+        "raw-change-above",
+        json!([{
+            "op":"observe", "test":"difference", "field":"positions", "unit":"unit",
+            "matching":["gauge","event","mode","statement","threshold"],"compare":{"above":"threshold"}
+        }]),
     )?;
-    for (threshold, statement, expected) in [
-        (10, Some("The pitch fell by more than 10 Hz."), Unresolved),
-        (10, Some("The pitch rose by more than 10 Hz."), Supported),
+    for (threshold, long_form, statement, expected) in [
         (
             10,
+            false,
+            Some("The pitch fell by more than 10 Hz."),
+            Unresolved,
+        ),
+        (
+            10,
+            false,
+            Some("The pitch rose by more than 10 Hz."),
+            Supported,
+        ),
+        (
+            10,
+            true,
             Some("The final reading minus the initial reading exceeds 10 Hz."),
             Supported,
         ),
-        (25, Some("The pitch rose by more than 25 Hz."), Refuted),
-        (20, None, Refuted),
-        (10, Some("The pitch rose by more than 25 Hz."), Unresolved),
-        (10, Some("The pitch rose by more than 10 kHz."), Unresolved),
+        (
+            25,
+            false,
+            Some("The pitch rose by more than 25 Hz."),
+            Refuted,
+        ),
+        (20, false, None, Refuted),
         (
             10,
+            false,
+            Some("The pitch rose by more than 25 Hz."),
+            Unresolved,
+        ),
+        (
+            10,
+            false,
+            Some("The pitch rose by more than 10 kHz."),
+            Unresolved,
+        ),
+        (
+            10,
+            false,
             Some("The pressure rose by more than 10 Hz."),
             Unresolved,
         ),
     ] {
+        let authorized = if long_form {
+            format!("The final reading minus the initial reading exceeds {threshold} Hz.")
+        } else {
+            format!("The pitch rose by more than {threshold} Hz.")
+        };
+        let reading = record(
+            Kind::Occurrence,
+            json!({"positions":[180,200],"unit":"Hz","gauge":"F0 tracker",
+                "threshold":threshold, "statement":authorized}),
+            vec![],
+        )?;
         let mut fields = json!({"predicate":"raw-change-above","threshold":threshold,"unit":"Hz"});
         if let Some(text) = statement {
             fields["statement"] = json!(text);
@@ -198,7 +241,7 @@ fn phonetic_pitch_claims_display_and_verify_the_checked_direction() -> Result<()
             Kind::Argument,
             json!({"method":"defined-rule","origin":"synthetic"}),
             vec![
-                link("science-rule", fixture::difference(&db)?),
+                link("science-rule", rule),
                 link("claim", claim),
                 link("reading", reading),
             ],
@@ -214,11 +257,10 @@ fn phonetic_pitch_claims_display_and_verify_the_checked_direction() -> Result<()
         assert!(!view.limited_coverage);
         let shown = view.records.iter().find(|r| r.id == claim).unwrap();
         assert_eq!(
-            shown.text,
-            Some(format!(
-                "The final reading minus the initial reading exceeds {threshold} Hz."
-            ))
+            serde_json::from_str::<Value>(shown.text.as_deref().unwrap())?,
+            json!({"predicate":"raw-change-above","threshold":threshold,"unit":"Hz"})
         );
+        assert_eq!(shown.authored_text.as_deref(), statement);
         let displayed = view.records.iter().find(|r| r.id == id).unwrap();
         assert_eq!(displayed.reported_standing, Some(expected));
         assert!(

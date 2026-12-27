@@ -12,7 +12,9 @@ import sys
 import tempfile
 
 from jsonschema import Draft202012Validator
+from independent.study_rules import COUNT, WITNESSES
 from independent.wire import Protocol, resolve
+from study_inputs import blind_inputs, check_transcripts, generate
 
 
 def compact(value):
@@ -103,7 +105,8 @@ def verify(nao, directory):
             check("Definition", example)
         elif isinstance(example, dict) and "op" in example:
             check("Op", example)
-    for instruction in spec["examples"]["witnesses"]:
+    check("Definition", COUNT)
+    for instruction in WITNESSES:
         check("Op", instruction)
     frames = spec["examples"]["portable_frames"]
     parts = bytes.fromhex(frames["bytes"]), struct.pack("<qq", *frames["number"])
@@ -155,8 +158,8 @@ def verify(nao, directory):
                     or result["source_reads"] != {observation: expected}):
                 raise ValueError("source read differs from independent byte slice")
 
-    run("trial", "trial")
-    suite = directory / "trial/conformance"
+    generate(directory / "studies")
+    suite = directory / "studies/conformance"
     catalogue = (suite / "cases.json").read_bytes()
     evidence = (suite / "evidence.json").read_bytes()
     cases = json.loads(catalogue)
@@ -167,8 +170,10 @@ def verify(nao, directory):
     suite_id = identifier(compact([
         "REP-conformance-suite", identifier(catalogue), identifier(evidence), archives
     ]))
-    submission = run("suite", suite)
+    with blind_inputs(suite) as inputs:
+        submission = run("suite", inputs)
     check("Submissions", json.loads(submission))
+    check_transcripts(json.loads(submission))
     rules = spec["rules"]["receipt"]
     tasks = rules["task_templates"]
     codes = set(tasks).union(*(t.get("codes", []) for t in tasks.values()))

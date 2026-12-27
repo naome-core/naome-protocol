@@ -1,3 +1,5 @@
+#[cfg(feature = "cli")]
+pub mod support;
 use anyhow::Result;
 use naome_protocol::{
     kit,
@@ -338,10 +340,8 @@ fn access_conflicts_and_bad_signatures_roll_back_the_whole_archive() -> Result<(
 #[cfg(feature = "cli")]
 #[test]
 fn an_authentic_but_unadmitted_correction_does_not_change_the_judgment() -> Result<()> {
-    use naome_protocol::{
-        evaluation::{Standing, assess},
-        fixture,
-    };
+    use crate::support::fixture;
+    use naome_protocol::evaluation::{Standing, assess};
     let source = Archive::memory()?;
     let dest = Archive::memory()?;
     let case = fixture::seed(&source)?;

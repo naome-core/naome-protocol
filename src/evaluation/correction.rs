@@ -62,7 +62,7 @@ impl<'a> MeasurementUse<'a> {
                 .next()
                 .is_some()
             || claim.fields.contains_key("compare")
-            || claim.builtin_predicate() == Some("raw-change-above")
+            || claim.roles("reading").next().is_some()
         {
             Self::from_reading(claim)
         } else {

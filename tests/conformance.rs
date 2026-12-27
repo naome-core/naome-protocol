@@ -1,13 +1,16 @@
 #![cfg(feature = "cli")]
 
+#[path = "conformance/corpus/mod.rs"]
+mod corpus;
 pub mod support;
+
 use support::{assert_standing, replace_input, scoped, with_argument};
 
+use crate::support::fixture::{self, put};
 use anyhow::Result;
 use naome_protocol::{
     conformance::{Cases, Submissions, SuiteKey, grade, run},
     evaluation::{self, Query, Standing, Status},
-    fixture::{self, put},
     profile::{self, Document, Kind, PUBLIC, READ_ONLY, link},
     store::Archive,
     wire::Id,
@@ -22,6 +25,17 @@ mod manuscript;
 mod scientific_exchange;
 #[path = "conformance/signed_evidence.rs"]
 mod signed_evidence;
+
+#[test]
+#[ignore = "CI supplies an empty directory for independent consumers"]
+fn export_studies() -> Result<()> {
+    let dir =
+        std::path::PathBuf::from(std::env::var_os("NAO_TEST_STUDIES").expect("NAO_TEST_STUDIES"));
+    let study = corpus::generate(&dir)?;
+    let mut report = std::fs::File::create_new(dir.join("study.json"))?;
+    serde_json::to_writer(&mut report, &study)?;
+    Ok(())
+}
 
 #[test]
 fn help_uses_nao_with_an_exe_filename() -> Result<()> {
@@ -63,7 +77,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
     run(&["capabilities"])?;
     run(&["kit", "kit.json", &naome_protocol::kit::pin()])?;
     run(&["keygen", "seed"])?;
-    run(&["trial", "trial"])?;
+    corpus::generate(&root.join("trial"))?;
     let submission = run(&["suite", "trial/conformance"])?;
     std::fs::write(root.join("submission.json"), submission)?;
     run(&["grade", "trial/conformance", "submission.json"])?;
@@ -679,7 +693,7 @@ fn certified_hulls_require_matching_coordinates_and_disclosed_rules() -> Result<
 #[test]
 fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
     let dir = tempdir()?;
-    let results = fixture::trial(dir.path())?;
+    let results = crate::corpus::generate(dir.path())?;
     let west = Archive::open(dir.path().join("west.nao"))?;
     let s1 = west.head(serde_json::from_value(results["S1"].clone())?)?;
     let qs: Vec<Query> = serde_json::from_value(results["native_queries"].clone())?;
@@ -1077,7 +1091,7 @@ fn argument_case(
 fn restricted_proof_does_not_promote_the_theorem() -> Result<()> {
     use Standing::{Refuted, Unresolved};
     let db = Archive::memory()?;
-    let [theorem, mut extension] = fixture::proof::seed(&db)?;
+    let [theorem, mut extension] = crate::support::proof::seed(&db)?;
     let head = db.snapshot("example", Default::default())?;
     let read = |id| db.read(&head, id, "read");
     let mut argument = read(extension.arguments[0])?;
@@ -1119,7 +1133,7 @@ fn restricted_proof_does_not_promote_the_theorem() -> Result<()> {
 #[test]
 fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Result<()> {
     let db = Archive::memory()?;
-    let [mut q, _] = fixture::proof::seed(&db)?;
+    let [mut q, _] = crate::support::proof::seed(&db)?;
     let head = db.snapshot("example", Default::default())?;
     let read = |id| db.read(&head, id, "read");
     let claim = read(q.target)?;
@@ -1253,8 +1267,8 @@ fn a_survey_count_depends_on_the_possible_identities() -> Result<()> {
         let view = db.question_view(&head, question, 1000)?;
         let reviewed = view.records.iter().find(|r| r.id == target).unwrap();
         assert_eq!(
-            reviewed.text.as_deref(),
-            Some(format!("The sample reports {count} distinct respondents.").as_str())
+            serde_json::from_str::<Value>(reviewed.text.as_deref().unwrap())?,
+            json!({"predicate":"sample-reports","count":count})
         );
         assert_eq!(
             reviewed.authored_text.as_deref(),
@@ -1606,19 +1620,33 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
 }
 
 #[test]
-fn trial_rejects_an_existing_conformance_directory_before_creating_archives() -> Result<()> {
+fn retired_trial_is_rejected_without_writing_anything() -> Result<()> {
+    let root = tempdir()?;
+    for args in [["trial", "output"], ["trial", "--help"], ["help", "trial"]] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
+            .current_dir(root.path())
+            .args(args)
+            .output()?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr)?["code"],
+            "invalid_arguments"
+        );
+        assert!(output.stdout.is_empty());
+    }
+    assert!(root.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn generator_rejects_an_existing_conformance_directory_before_creating_archives() -> Result<()> {
     let directory = tempdir()?;
     let cases = directory.path().join("conformance");
     std::fs::create_dir(&cases)?;
     let marker = cases.join("existing.json");
     std::fs::write(&marker, b"existing result")?;
 
-    let trial = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
-        .arg("trial")
-        .arg(directory.path())
-        .output()?;
-    assert!(!trial.status.success());
-    let error = String::from_utf8(trial.stderr)?;
+    let error = corpus::generate(directory.path()).unwrap_err().to_string();
     assert!(error.contains("fresh conformance directory"), "{error}");
     assert_eq!(std::fs::read(&marker)?, b"existing result");
     let remaining = std::fs::read_dir(directory.path())?.collect::<std::io::Result<Vec<_>>>()?;
@@ -1714,7 +1742,7 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
 
 fn run_cases(names: &[&str]) -> Result<(Cases, SuiteKey, Submissions)> {
     let dir = tempdir()?;
-    fixture::trial(dir.path())?;
+    crate::corpus::generate(dir.path())?;
     let suite = dir.path().join("conformance");
     let mut cases: Cases = serde_json::from_slice(&std::fs::read(suite.join("cases.json"))?)?;
     let mut key: SuiteKey = serde_json::from_slice(&std::fs::read(suite.join("evidence.json"))?)?;
@@ -1863,7 +1891,7 @@ fn grade_command(cases: &std::path::Path, submission: &std::path::Path) -> std::
 fn trial_submission(
     root: &std::path::Path,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf, Vec<u8>)> {
-    fixture::trial(root)?;
+    crate::corpus::generate(root)?;
     let cases = root.join("conformance");
     let submission = root.join("submission.json");
     let run = suite_command(&cases).output()?;
@@ -2224,8 +2252,7 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     use std::process::Command;
     let dir = tempdir()?;
     let nao = env!("CARGO_BIN_EXE_nao");
-    let trial = Command::new(nao).arg("trial").arg(dir.path()).output()?;
-    assert_success(&trial);
+    corpus::generate(dir.path())?;
     let cases = dir.path().join("conformance");
     let run = suite_command(&cases).output()?;
     assert_success(&run);
@@ -2887,7 +2914,7 @@ fn signed_native_scientific_receipts_recheck_the_original_inputs() -> Result<()>
 #[test]
 fn withdrawals_leave_historic_proofs_and_unaffected_arguments_available() -> Result<()> {
     let a = Archive::memory()?;
-    let [mut query, _] = fixture::proof::seed(&a)?;
+    let [mut query, _] = crate::support::proof::seed(&a)?;
     let original = a.snapshot("first edition", Default::default())?;
     let mut second = a.read(&original, query.arguments[0], "read")?;
     let mut proof = a.read(&original, second.one("input")?, "read")?;
@@ -2965,7 +2992,7 @@ fn partial_notice_coverage_works_for_formal_and_documentary_evidence() -> Result
     let author = Archive::memory()?;
     let signer = fixture::fixture_key(24);
     let key = hex::encode(signer.verifying_key().to_bytes());
-    let [formal, _] = fixture::proof::seed(&author)?;
+    let [formal, _] = crate::support::proof::seed(&author)?;
     let example = author.snapshot("original proof", Default::default())?;
     let proof = author
         .read(&example, formal.arguments[0], "read")?

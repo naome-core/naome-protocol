@@ -175,7 +175,7 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
         let mut policy = policy;
         policy.fields.insert(
             "keys".into(),
-            json!({"notice":[naome_protocol::fixture::public_key(6)]}),
+            json!({"notice":[crate::support::fixture::public_key(6)]}),
         );
         policy
     };
@@ -200,7 +200,7 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
     checked(&s.db, head, &q, Standing::Refuted)?;
     #[cfg(feature = "cli")]
     {
-        use naome_protocol::fixture;
+        use crate::support::fixture;
         let withdraw = |target| -> Result<_> {
             let id = fixture::put(
                 &s.db,
@@ -232,7 +232,7 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
 #[cfg(feature = "cli")]
 #[test]
 fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Result<()> {
-    use naome_protocol::fixture;
+    use crate::support::fixture;
     let mut s = Study::new()?;
     let qty = s.count()?;
     let unit = s.unit(qty, [1, 1])?;
@@ -376,7 +376,7 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
 #[cfg(feature = "cli")]
 #[test]
 fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -> Result<()> {
-    use naome_protocol::fixture;
+    use crate::support::fixture;
     let mut study = Study::new()?;
     let count = study.count()?;
     let unit = study.unit(count, [1, 1])?;
@@ -480,7 +480,7 @@ fn a_declared_region_cannot_narrow_a_whole_source_read() -> Result<()> {
 
 #[cfg(feature = "cli")]
 fn check_whole_source(file: bool) -> Result<()> {
-    use naome_protocol::fixture;
+    use crate::support::fixture;
     let mut study = Study::new()?;
     let count = study.count()?;
     let unit = study.unit(count, [1, 1])?;

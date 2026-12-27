@@ -7,6 +7,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from assessment import ByteBudget, Evaluation, Horizon, replay
 from custody import Archive, canonical, manifest, entry
 from wire import compact, link, require
+from study_rules import COUNT, WITNESSES
 
 
 class Study:
@@ -420,9 +421,7 @@ def survey(p, root, index, export):
     s = Study(p, "survey-evidence")
     reference = s.add(b"Distinct response protocol.")
     owner = s.add(b"Independent survey group")
-    rule = dict(type="rule", parameters=[], predicate="sample-reports", steps=[
-        dict(op="observe", role="response", test="distinct", key="respondent", subject="population",
-             compare=dict(equal="count"))])
+    rule = COUNT
     definition = s.document("profile", dict(domain=s.scope, version="1", definition=rule),
                             [link("source-input", reference), link("responsible", owner)],
                             subject="respondent count", scope="science-definition/1")
@@ -489,7 +488,7 @@ def proof_trees(p, root, index, export):
     reversed_order = candidate(["apply", ["p"], ["pq"]])
     wrong_goal = candidate(["p"])
     # Even an unselected clause must be able to call its imports without evidence.
-    predicate = define("survey", examples["count"])
+    predicate = define("survey", COUNT)
     invalid = define("invalid checker", dict(type="evaluator", parameters=["proof"], cases=[
         {"when": [["p"]], "then": ["Q"]},
         {"when": ["_"], "guard": {"call": "survey", "args": []}, "then": ["P"]},
@@ -570,7 +569,7 @@ def observations(p, root, index, export):
     past = rule("past", [dict(op="observe", test="all", role="previous-result", field="complete", value=True)])
     historical = s.document("claim", dict(predicate="past"), [link("science-rule", past)])
     assess("historical-operand", historical, past, [link("previous-result", sample)], "unresolved")
-    ancestry = rule("independent", p.spec["examples"]["witnesses"])
+    ancestry = rule("independent", WITNESSES)
     claim = s.document("claim", dict(predicate="independent"), [link("science-rule", ancestry)])
     texts = [s.document("derivation", dict(label=i), [link("manuscript", parent)])
              for i, parent in enumerate((reading, reading, sample))]

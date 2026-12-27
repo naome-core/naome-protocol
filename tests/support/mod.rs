@@ -1,7 +1,10 @@
+pub mod fixture;
+mod measurement;
+pub mod proof;
 use anyhow::Result;
+use fixture::Investigation;
 use naome_protocol::{
     evaluation::{Query, Standing, assess},
-    fixture::{self, Investigation},
     profile::{Document, Kind, Link},
     review::{RejectionCode, ReviewRequest, ReviewRow},
     store::{Archive, Snapshot},

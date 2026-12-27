@@ -3,10 +3,10 @@
 pub mod support;
 use support::{assert_rejected, assert_standing, with_argument};
 
+use crate::support::fixture::{self, public_key as key, put};
 use anyhow::{Context, Result};
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
-    fixture::{self, public_key as key, put},
     profile::{Kind, Link, PUBLIC, link},
     review::{RejectionCode, ReviewRequest, ReviewStanding},
     store::{Archive, Snapshot},

@@ -1,8 +1,8 @@
 use super::{Standing, assess};
 use crate::{
-    fixture,
     profile::{Kind, PUBLIC, link},
     store::Archive,
+    test_support as fixture,
     wire::Id,
 };
 use anyhow::Result;

@@ -1,7 +1,7 @@
+use crate::corpus::manuscript::{self, Reviews};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Receipt, Standing, Status, assess},
-    fixture::manuscript::{self, Reviews},
     profile::Kind,
     store::{Archive, Snapshot},
     wire::Id,

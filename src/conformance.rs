@@ -6,16 +6,15 @@ use crate::{
         Check, OpenTaskKey, Query, ReadInventory, Receipt, ReceiptBranch, SourceUse, Standing,
         Status, WarrantBasis, assess_with_inventory, validate_query,
     },
-    store::{Archive, Snapshot},
+    store::Archive,
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
-    io::{BufWriter, Read, Write},
+    io::{Read, Write},
     path::Path,
 };
 
@@ -76,128 +75,9 @@ impl<T> From<BTreeMap<String, T>> for CaseMap<T> {
 }
 
 pub type Cases = CaseMap<Case>;
-pub fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
-    let file = File::create_new(path)?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, data)?;
-    writer.flush()?;
-    Ok(())
-}
-pub(crate) const MEASUREMENT_CASES: [&str; 4] = ["score-above", "score-within", "above", "within"];
-pub(crate) struct AdjudicatedCase<'a> {
-    pub name: &'a str,
-    pub query: &'a Query,
-    pub verdict: &'a str,
-    pub checks: Vec<RequiredCheck>,
-    pub tasks: Vec<OpenTaskKey>,
-    pub arguments: Vec<ExpectedArgument>,
-}
-
-impl<'a> AdjudicatedCase<'a> {
-    /// A single argument supplies the entire expected verdict. Check-only
-    /// cases have a score but no standing on the argument.
-    pub(crate) fn single(
-        name: &'a str,
-        query: &'a Query,
-        verdict: &'a str,
-        method: &str,
-        basis: WarrantBasis,
-        checks: Vec<RequiredCheck>,
-        tasks: Vec<OpenTaskKey>,
-    ) -> Result<Self> {
-        ensure!(
-            query.arguments.len() == 1,
-            "expected exactly one fixture argument"
-        );
-        let result = match verdict {
-            "pass" | "fail" | "fail+pass" => None,
-            _ => Some(Standing::deserialize(Value::from(verdict))?),
-        };
-        let expected = ExpectedArgument::new(query.arguments[0], method, basis, result);
-        Ok(Self {
-            name,
-            query,
-            verdict,
-            checks,
-            tasks,
-            arguments: vec![expected],
-        })
-    }
-
-    pub(crate) fn required_sources(
-        mut self,
-        record: Id,
-        sources: impl IntoIterator<Item = Id>,
-    ) -> Self {
-        self.arguments[0].source_required = true;
-        self.sources(record, sources)
-    }
-
-    pub(crate) fn sources(mut self, record: Id, sources: impl IntoIterator<Item = Id>) -> Self {
-        self.arguments[0].add_sources(record, sources);
-        self
-    }
-}
-
-pub(crate) fn add_adjudicated_archive<'a>(
-    dir: &Path,
-    family: &str,
-    name: &str,
-    archive: &Archive,
-    view: &Snapshot,
-    entries: impl IntoIterator<Item = AdjudicatedCase<'a>>,
-    (cases, key): (&mut Cases, &mut SuiteKey),
-) -> Result<()> {
-    let head = view.id()?;
-    let file = format!("{name}.nao");
-    archive.extract(
-        head,
-        dir.join(&file),
-        &Default::default(),
-        Default::default(),
-    )?;
-    let inventory = ReadInventory::load(archive, view, false)?;
-    for case in entries {
-        let id = format!("{name}/{}", case.name);
-        ensure!(!cases.contains_key(&id), "duplicate case ID: {id}");
-        cases.insert(
-            id.clone(),
-            Case {
-                family: family.to_owned(),
-                archive: file.clone(),
-                head,
-                query: case.query.clone(),
-            },
-        );
-        let mut arguments = case.arguments;
-        for argument in &mut arguments {
-            argument.bind_witnesses(archive, view, &inventory, case.query.policy, &case.checks)?;
-        }
-        key.insert(
-            id,
-            ExpectedEvidence {
-                verdict: case.verdict.to_owned(),
-                head,
-                visible_notices: inventory.notices.clone(),
-                notice_classifications: inventory.adjudicated_classifications(
-                    archive,
-                    view,
-                    case.query.policy,
-                )?,
-                checks: case.checks,
-                tasks: case.tasks.into_iter().collect(),
-                arguments,
-                synthesis: None,
-                judgment: None,
-            },
-        );
-    }
-    Ok(())
-}
-
 /// An independently specified observation in the checks for one submitted argument.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct RequiredCheck {
+struct RequiredCheck {
     argument: Id,
     test: String,
     status: Status,
@@ -208,48 +88,6 @@ pub(crate) struct RequiredCheck {
 }
 
 impl RequiredCheck {
-    pub(crate) fn new(
-        argument: Id,
-        test: impl Into<String>,
-        status: Status,
-        inputs: Vec<Id>,
-    ) -> Self {
-        Self {
-            argument,
-            test: test.into(),
-            status,
-            inputs,
-            branches: Vec::new(),
-        }
-    }
-
-    pub(crate) fn observation(
-        argument: Id,
-        rule: Id,
-        value: bool,
-        operations: usize,
-        sources: impl Iterator<Item = (Id, Id)>,
-        diagnostic: Value,
-    ) -> Result<Self> {
-        let sources = sources.collect::<BTreeSet<_>>();
-        let calculation = serde_json::json!({"value":{"type":"truth","value":value},"definitions":[rule],"sources":sources,"operations":operations,"derivations":{}});
-        Self::new(
-            argument,
-            crate::science::METHOD,
-            Status::Pass,
-            vec![argument, rule],
-        )
-        .with_branches(vec![
-            diagnostic,
-            serde_json::json!({"calculation":calculation}),
-        ])
-    }
-
-    pub(crate) fn with_branches(mut self, branches: Vec<Value>) -> Result<Self> {
-        self.branches = serde_json::from_value(Value::Array(branches))?;
-        Ok(self)
-    }
-
     fn concerns(&self, check: &Check) -> bool {
         check.test == self.test && self.inputs.iter().all(|id| check.inputs.contains(id))
     }
@@ -257,7 +95,7 @@ impl RequiredCheck {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ExpectedArgument {
+struct ExpectedArgument {
     id: Id,
     method: String,
     basis: WarrantBasis,
@@ -273,50 +111,15 @@ pub(crate) struct ExpectedArgument {
     reviews: Vec<ExpectedReview>,
 }
 
-impl ExpectedArgument {
-    pub(crate) fn new(id: Id, method: &str, basis: WarrantBasis, result: Option<Standing>) -> Self {
-        Self {
-            id,
-            method: method.into(),
-            basis,
-            result,
-            conditional_result: None,
-            source_required: false,
-            sources: BTreeSet::new(),
-            uncited_required_tests: BTreeSet::new(),
-            applicable_notices: Vec::new(),
-            reviews: Vec::new(),
-        }
-    }
-
-    pub(crate) fn with_required_sources(
-        mut self,
-        record: Id,
-        sources: impl IntoIterator<Item = Id>,
-    ) -> Self {
-        self.source_required = true;
-        self.add_sources(record, sources);
-        self
-    }
-
-    fn add_sources(&mut self, record: Id, sources: impl IntoIterator<Item = Id>) {
-        self.sources.extend(
-            sources
-                .into_iter()
-                .map(|source| SourceUse { record, source }),
-        );
-    }
-}
-
 /// The adjudicated expectations for one case in a suite key.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedEvidence {
     verdict: String,
-    pub(crate) head: Id,
+    head: Id,
     visible_notices: BTreeSet<Id>,
     notice_classifications: BTreeMap<Id, BTreeSet<Id>>,
-    pub(crate) checks: Vec<RequiredCheck>,
+    checks: Vec<RequiredCheck>,
     tasks: BTreeSet<OpenTaskKey>,
     arguments: Vec<ExpectedArgument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

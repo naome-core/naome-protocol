@@ -6,9 +6,9 @@ use support::{
     assert_rejected, assert_verified, review_case, review_request, scoped, with_argument,
 };
 
+use crate::support::fixture::{self, put};
 use naome_protocol::{
     evaluation::{self, Query, Standing},
-    fixture::{self, put},
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     review::{Case, RejectionCode, ReviewRequest},
     store::Archive,

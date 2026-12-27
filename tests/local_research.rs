@@ -3,13 +3,13 @@
 pub mod support;
 use support::{replace_input, scoped};
 
+use crate::support::fixture;
 use anyhow::{Result, ensure};
 use naome_protocol::{
     evaluation::{
         MAX_EVALUATION_BYTE_LIMIT, QuestionCoverageReason, ReadStatus, assess,
         assess_with_coverage, default_byte_limit, deposit_receipt,
     },
-    fixture,
     profile::{Document, Kind, PUBLIC, READ_ONLY, link},
     store::{Archive, ArchiveError},
     wire::Id,
@@ -375,7 +375,7 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     let archive = root.join("archive.nao");
     let cli = Cli(&archive, root);
     let db = Archive::open(&archive)?;
-    let [example, _] = fixture::proof::seed(&db)?;
+    let [example, _] = crate::support::proof::seed(&db)?;
     let base = db.snapshot("research", Default::default())?;
     let theorem = db.read(&base, example.target, "read")?;
     let mut submission = db.read(&base, example.arguments[0], "read")?;

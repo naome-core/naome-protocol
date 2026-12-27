@@ -13,13 +13,13 @@ import tempfile
 import tomllib
 
 from independent.wire import identifier, read, resolve
+from study_inputs import blind_inputs, check_transcripts, generate
 
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLISHED_PROFILES = {
     "profile": "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851",
 }
-
 
 
 def admit_file(run, head, name, receiver, *selection, sender=None):
@@ -35,10 +35,18 @@ def admit_file(run, head, name, receiver, *selection, sender=None):
     return accepted
 
 
-def verify_research_handoff(run, invoke):
-    study = run("trial", "research trial")
+def verify_research_handoff(run, invoke, inputs):
+    study = generate(inputs)
+    suite = inputs / "conformance"
+    with blind_inputs(suite) as blind:
+        submissions = run("suite", blind)
+    check_transcripts(submissions)
+    score = json.loads(invoke("grade", suite, "-", input=json.dumps(submissions).encode(),
+                              stdout=subprocess.PIPE, check=True).stdout)
+    if score["total"] != 37 or score["correct"] != 37:
+        raise ValueError("packaged grader disagrees with the external reference key")
     fixture = study["fixture"]
-    origin = Path("research trial") / "east.nao"
+    origin = inputs / "east.nao"
     receiver = "research receiver.nao"
     initial = fixture["published"]
     admit_file(run, initial, "initial-research.nao", receiver, sender=origin)
@@ -48,21 +56,35 @@ def verify_research_handoff(run, invoke):
     if not historical["matches"] or historical["head"] != fixture["s0"]:
         raise ValueError("received archive did not replay the historical receipt")
 
+    # Import the first correction separately from the later competing report.
+    corrected = study["S1"]
+    admit_file(run, corrected, "first-correction.nao", receiver, sender=inputs / "west.nao")
     current = run("--db", origin, "snapshot", "release correction review")
     admit_file(run, current, "corrected-research.nao", receiver, sender=origin)
     impact = run("--db", receiver, "impact", current, study["N"])
     affected = {item for ids in impact["by_kind"].values() for item in ids}
-    if not set(fixture["receipts"]) <= affected:
+    if not set(fixture["receipts"]) <= affected or fixture["control"] in affected:
         raise ValueError("received correction did not route original assessments")
     if run(*replay, "--head", current) != historical:
         raise ValueError("received correction changed historical replay")
 
     query = fixture["queries"][2]
+    measurement = invoke("--db", receiver, "assess", corrected, "-", input=json.dumps(study["native_queries"][2]).encode(),
+                         stdout=subprocess.PIPE, check=True)
+    revised = json.loads(measurement.stdout)
+    if (revised["id"] != study["corrected_receipts"][2] or revised["receipt"]["result"] != "refuted"
+            or revised["receipt"]["applicable_notices"] != [study["N"]]):
+        raise ValueError("the first correction did not reverse the measurement")
+    checked = run("--db", receiver, "replay", revised["id"], "--head", current, "--require-match")
+    if checked["head"] != corrected or checked["replayed"] != revised["receipt"]:
+        raise ValueError("a later competing correction changed the prior assessment")
     requests = "".join(json.dumps({"head": head, "query": query}) + "\n" for head in (initial, current))
     result = invoke("--db", receiver, "assess-session", input=requests, text=True,
                     stdout=subprocess.PIPE, check=True)
     first, second = [json.loads(line)["ok"] for line in result.stdout.splitlines()]
     if (first["receipt"]["result"] != "supported"
+            or second["receipt"]["result"] != "contested"
+            or set(second["receipt"]["applicable_notices"]) != {study["N"], study["M"]}
             or not second["receipt"]["horizon_complete"]
             or second["notice_scan_work"]["reused_records"] == 0):
         raise ValueError("packaged assessment session did not reuse the received evidence")
@@ -156,6 +178,12 @@ def verify(nao, directory, version):
         raise ValueError(f"unexpected packaged version or help: {version_line.strip()!r}, {usage!r}")
 
     capabilities = run("capabilities")
+    failure = invoke("trial", "retired", capture_output=True)
+    if (failure.returncode != 2 or failure.stdout or json.loads(failure.stderr)["code"] != "invalid_arguments"
+            or (directory / "retired").exists() or (directory / "evidence.nao").exists() or re.search(r"(?m)^ +trial\b", help_text)
+            or "trial" in json.dumps(capabilities).split('"')):
+        raise ValueError("packaged CLI exposes the retired study generator")
+    reject_study_code(nao.read_bytes())
     encoded = specification()
     expected = spec["generated"]["capabilities"]
     expected["version"] = spec["version"]
@@ -205,7 +233,8 @@ def verify(nao, directory, version):
     if unavailable.returncode == 0 or (directory / "withdrawn.txt").exists():
         raise ValueError("withdrawn evidence became available")
 
-    verify_research_handoff(run, invoke)
+    with tempfile.TemporaryDirectory() as external:
+        verify_research_handoff(run, invoke, Path(external))
 
     (directory / "stream.txt").write_bytes(b"instrument capture stream")
     stream = run("blob", "stream.txt")["id"]
@@ -251,7 +280,7 @@ def verify(nao, directory, version):
         raise ValueError("group or other permissions on signing seed")
     if seed.stat().st_size != 32:
         raise ValueError("key generation did not write a 32-byte seed")
-    print(f"Verified {nao.name}: published profiles, pinned archives, measurement history and review, and key generation")
+    print(f"Verified {nao.name}: profiles, pinned archives, 37 graded cases, correction impact, replay and key generation")
 
 
 def cargo_target_directory():
@@ -259,6 +288,36 @@ def cargo_target_directory():
         ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=ROOT
     )
     return Path(json.loads(metadata)["target_directory"])
+
+
+def reject_study_code(data):
+    for marker in (b"Trial investigators", b"fixture_key", b"Households on the survey roster",
+                   b"MS Alder", b"Least element of a finite set", b"sample-reports", b"raw-change-above",
+                   b"add_adjudicated_archive", b"pub mod fixture", b"ArchiveCommand::Trial",
+                   b"independent-custody", b"non-rider-coverage", b"restricted-theorem"):
+        if marker in data:
+            raise ValueError(f"release contains test material: {marker!r}")
+
+
+def check_source_package(package, name, version):
+    for member in package.getmembers():
+        relative = Path(member.name).relative_to(name)
+        if (relative.parts[0] in ("tests", "tools", "examples", "benches")
+                or relative.suffix == ".nao" or "fixture" in relative.parts or relative.name == "fixture.rs"):
+            raise ValueError(f"test input in crate: {relative}")
+        if relative.suffix in (".rs", ".toml", ".json", ".txt"):
+            with package.extractfile(member) as file:
+                reject_study_code(file.read())
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        package.extractall(root, filter="data")
+        source = root / name
+        subprocess.run(["cargo", "build", "--locked", "--no-default-features", "--lib",
+                        "--manifest-path", source / "Cargo.toml", "--target-dir", cargo_target_directory()],
+                       cwd=ROOT, check=True)
+        subprocess.run(["cargo", "install", "--locked", "--path", source, "--root", root,
+                        "--target-dir", cargo_target_directory()], cwd=ROOT, check=True)
+        verify(root / "bin" / ("nao.exe" if os.name == "nt" else "nao"), source, version)
 
 
 def source_package():
@@ -278,7 +337,8 @@ def source_package():
                 return member.read()
 
         verify_readme_targets(read_packaged)
-    output = ROOT / "target/source-distribution"
+        check_source_package(package, name, version)
+    output = cargo_target_directory() / "source-distribution"
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(archive, output)
     shutil.copy2(ROOT / "spec/research-evidence-protocol.pdf", output)
@@ -297,7 +357,7 @@ def package(target):
     name = "nao.exe" if os.name == "nt" else "nao"
     archive_format = "zip" if os.name == "nt" else "gztar"
     build_directory = cargo_target_directory() / os.environ.get("CARGO_BUILD_TARGET", "")
-    output = ROOT / "target/distribution"
+    output = cargo_target_directory() / "distribution"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nao-release-") as temporary:
         root = Path(temporary)
@@ -322,6 +382,14 @@ def package(target):
         else:
             shutil.unpack_archive(package_path, unpacked)
         nao = unpacked / name
+        files = {path.relative_to(unpacked).as_posix() for path in unpacked.rglob("*") if path.is_file()}
+        index = json.loads((ROOT / "spec/protocol.json").read_bytes())
+        allowed = {name, "README.md", "LICENSE", "spec/protocol.json",
+                   "spec/research-evidence-protocol.tex", "spec/research-evidence-protocol.pdf"}
+        allowed.update("spec/" + key for key in index["resources"])
+        allowed.update("spec/" + module["path"] for module in index["modules"].values())
+        if files != allowed:
+            raise ValueError(f"unexpected native contents: {files ^ allowed}")
         verify(nao, unpacked, version)
         with package_path.open("rb") as contents:
             digest = hashlib.file_digest(contents, "sha256").hexdigest()

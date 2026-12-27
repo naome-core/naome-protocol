@@ -692,10 +692,6 @@ impl EvaluationContext<'_, '_> {
                 "a pinned rule or formal goal requires a checked computation"
             );
         }
-        if predicate == Some("raw-change-above") {
-            super::science::RawChange::from_claim(claim)?
-                .check_statement(claim, |id| self.doc(id, Kind::Question))?;
-        }
         if claim.report_rule() {
             ensure!(
                 !claim.has_science_rule()

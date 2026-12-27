@@ -117,31 +117,6 @@ impl ReadInventory {
             .map(|&id| (id, &self.documents[&id]))
     }
 
-    #[cfg(feature = "cli")]
-    pub(crate) fn adjudicated_classifications(
-        &self,
-        archive: &Archive,
-        snapshot: &Snapshot,
-        policy: Id,
-    ) -> Result<BTreeMap<Id, BTreeSet<Id>>> {
-        let policy = archive.read(snapshot, policy, "read")?;
-        let Some(authority) = notice_coverage::trusted_keys(&policy)? else {
-            return Ok(BTreeMap::new());
-        };
-        let mut allowed = BTreeMap::new();
-        for (&id, &hidden) in &self.inspected {
-            if hidden && archive.readable(snapshot, id).is_err() {
-                let signatures: BTreeSet<_> = self.classifications(id, &authority).collect();
-                ensure!(
-                    !signatures.is_empty(),
-                    "missing notice classification for {id}"
-                );
-                allowed.insert(id, signatures);
-            }
-        }
-        Ok(allowed)
-    }
-
     fn classifications<'a>(
         &'a self,
         target: Id,

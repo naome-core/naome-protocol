@@ -1,15 +1,15 @@
 //! A synthetic critical edition with two readings of a single manuscript passage.
+use super::key::{AdjudicatedCase, ExpectedArgument, RequiredCheck, add_adjudicated_archive, task};
 use super::{public_key, put, query, sign, withdrawal_tasks};
-use crate::{
-    conformance::{
-        AdjudicatedCase, Cases, ExpectedArgument, RequiredCheck, SuiteKey, add_adjudicated_archive,
-    },
-    evaluation::{OpenTaskKey, Query, Standing, Status, WarrantBasis},
-    profile::{Kind, Link, PUBLIC, RESEARCH_POLICY, link},
+use crate::support::fixture::RESEARCH_POLICY;
+use anyhow::Result;
+use naome_protocol::{
+    conformance::{Cases, SuiteKey},
+    evaluation::{Query, Standing, Status, WarrantBasis},
+    profile::{Kind, Link, PUBLIC, link},
     store::{Archive, Snapshot},
     wire::Id,
 };
-use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
 
@@ -279,8 +279,8 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 vec![]
             };
             match want {
-                "contested" => tasks.push(OpenTaskKey::new("adjudicate-conflict", None, &[])),
-                "unresolved" => tasks.push(OpenTaskKey::new("establish-warrant", None, &[])),
+                "contested" => tasks.push(task("adjudicate-conflict", None, &[])),
+                "unresolved" => tasks.push(task("establish-warrant", None, &[])),
                 _ => {}
             }
             let reading = |name, query| -> Result<_> {

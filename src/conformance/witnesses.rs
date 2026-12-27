@@ -1,12 +1,9 @@
-//! Adjudicate signed evidence from the original archive, independently of any submission.
-use super::{ExpectedArgument, ExpectedEvidence, RequiredCheck};
+//! Match each submitted witness against the caller’s adjudicated evidence.
+use super::{ExpectedArgument, ExpectedEvidence};
 use crate::{
-    evaluation::{Check, OpenTaskKey, ReadInventory, Receipt, Status, WarrantReview},
-    profile::{PublicKey, RESEARCH_POLICY, verify_attestation},
-    store::{Archive, Snapshot},
+    evaluation::{Check, OpenTaskKey, Receipt, Status, WarrantReview},
     wire::Id,
 };
-use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,102 +28,6 @@ pub(super) struct ExpectedReview {
 }
 
 impl ExpectedArgument {
-    /// Fixture authors select the signed checks. Recover their witnesses from the
-    /// selected snapshot and policy without running the evaluator.
-    pub(super) fn bind_witnesses(
-        &mut self,
-        archive: &Archive,
-        view: &Snapshot,
-        inventory: &ReadInventory,
-        policy: Id,
-        checks: &[RequiredCheck],
-    ) -> Result<()> {
-        let read = |id| archive.read(view, id, "read");
-        let signatures = |id, scope: &str, role: &str| -> Result<BTreeSet<Id>> {
-            let keys: BTreeMap<String, BTreeSet<PublicKey>> = read(policy)?.field("keys")?;
-            let trusted = keys.get(role).context("missing adjudicated authority")?;
-            let admitted: BTreeSet<_> = inventory
-                .attestations(id)
-                .filter_map(|(signature, doc)| {
-                    verify_attestation(doc, id, scope, role, RESEARCH_POLICY, trusted)
-                        .is_ok()
-                        .then_some(signature)
-                })
-                .collect();
-            ensure!(
-                !admitted.is_empty(),
-                "missing adjudicated signature for {id}"
-            );
-            Ok(admitted)
-        };
-        for check in checks
-            .iter()
-            .filter(|c| c.argument == self.id && c.status == Status::Pass)
-        {
-            match (check.test.as_str(), check.inputs.as_slice()) {
-                ("notice authority", &[notice, report]) => {
-                    let original = read(notice)?;
-                    ensure!(
-                        original.one("evidence")? == report,
-                        "wrong calibration report"
-                    );
-                    self.applicable_notices.push(ExpectedNotice {
-                        notice,
-                        report: Some(report),
-                        signatures: signatures(notice, &original.scope, "calibration")?,
-                    });
-                }
-                ("scoped notice", &[notice]) => {
-                    self.applicable_notices.push(ExpectedNotice {
-                        notice,
-                        report: None,
-                        signatures: signatures(notice, &read(notice)?.scope, "notice")?,
-                    });
-                }
-                ("review signature", &[review]) => {
-                    let judgement = read(review)?;
-                    let profile = judgement.one("warrant-profile")?;
-                    let declaration = read(profile)?;
-                    let argument = read(self.id)?;
-                    ensure!(
-                        argument.one("warrant-profile")? == profile
-                            && argument.roles("review").any(|id| id == review),
-                        "review is outside its adjudicated argument"
-                    );
-                    let condition = judgement.roles("condition").next();
-                    let polarity = match condition {
-                        None => declaration.field("polarity")?,
-                        Some(id) => declaration
-                            .inputs
-                            .iter()
-                            .find(|edge| edge.role == "alternative" && edge.target == id)
-                            .context("missing adjudicated review condition")?
-                            .qualifier
-                            .clone(),
-                    };
-                    self.reviews.push(ExpectedReview {
-                        review,
-                        profile,
-                        condition,
-                        criterion: judgement.field("criterion")?,
-                        status: judgement.field("status")?,
-                        polarity,
-                        signatures: signatures(
-                            review,
-                            &judgement.scope,
-                            &declaration.field::<String>("reviewer_role")?,
-                        )?,
-                    });
-                }
-                ("notice authority" | "scoped notice" | "review signature", _) => {
-                    anyhow::bail!("invalid input list for {}", check.test)
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     fn matches_review(&self, expected: &ExpectedReview, actual: &WarrantReview) -> bool {
         let sources: BTreeSet<_> = self
             .sources

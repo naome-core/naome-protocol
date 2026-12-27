@@ -232,7 +232,7 @@ fn independent_readings_of_the_same_role_and_linked_responses() -> Result<()> {
 #[cfg(feature = "cli")]
 #[test]
 fn foreign_relation_endpoints_keep_their_own_withdrawals() -> Result<()> {
-    use naome_protocol::fixture;
+    use crate::support::fixture;
     let mut study = Study::new()?;
     let count = study.count()?;
     let unit = study.unit(count, [1, 1])?;

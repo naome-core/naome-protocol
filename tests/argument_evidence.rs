@@ -1,10 +1,10 @@
 #![cfg(feature = "cli")]
 
 pub mod support;
+use crate::support::fixture::{public_key, put, query, sign};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{SourceUse, Standing, WarrantBasis},
-    fixture::{public_key, put, query, sign},
     profile::{Kind, Link, PUBLIC, link},
     store::Archive,
     wire::Id,

@@ -55,7 +55,6 @@ fn run(args: Cli) -> Result<()> {
                     ArchiveCommand::Capabilities
                         | ArchiveCommand::Specification { .. }
                         | ArchiveCommand::Kit { .. }
-                        | ArchiveCommand::Trial { .. }
                         | ArchiveCommand::Suite { .. }
                         | ArchiveCommand::Grade { .. }
                         | ArchiveCommand::Keygen { .. }

@@ -9,6 +9,7 @@ pub(crate) mod dependency_correction;
 mod impact;
 mod inventory;
 #[cfg(all(test, feature = "cli"))]
+#[path = "../tests/internal/manifest.rs"]
 mod manifest_tests;
 mod measurement;
 pub(crate) mod notice_coverage;

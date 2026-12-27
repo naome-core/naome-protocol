@@ -1,12 +1,14 @@
 //! A synthetic household survey. Duplicate forms and blank responses have distinct effects.
+use super::key::{AdjudicatedCase, RequiredCheck, add_adjudicated_archive, task};
 use super::{public_key, put, query, sign};
-use crate::{
-    conformance::{AdjudicatedCase, Cases, RequiredCheck, SuiteKey, add_adjudicated_archive},
-    evaluation::{OpenTaskKey, Status, WarrantBasis},
-    profile::{Kind, RESEARCH_POLICY, link},
+use crate::support::fixture::RESEARCH_POLICY;
+use anyhow::Result;
+use naome_protocol::{
+    conformance::{Cases, SuiteKey},
+    evaluation::{Status, WarrantBasis},
+    profile::{Kind, link},
     store::Archive,
 };
-use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
 
@@ -154,9 +156,13 @@ pub(super) fn add_to_suite(dir: &Path, cases: &mut Cases, key: &mut SuiteKey) ->
                 WarrantBasis::Reviewed,
                 reviewed(roster.arguments[0], roster_review, Status::Unknown),
                 vec![
-                    OpenTaskKey::new("review-criterion", Some(roster.arguments[0]), &[profile])
-                        .criterion(None, "majority"),
-                    OpenTaskKey::new("establish-warrant", None, &[]),
+                    super::key::criterion(
+                        "review-criterion",
+                        roster.arguments[0],
+                        &[profile],
+                        "majority",
+                    ),
+                    task("establish-warrant", None, &[]),
                 ],
             )?
             .required_sources(roster_review, forms),
