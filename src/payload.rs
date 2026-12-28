@@ -13,7 +13,7 @@ use std::{
     io::{Read, Write},
 };
 
-const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";
+pub(crate) const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";
 pub(crate) const CAPTURED_EVIDENCE_SCOPE: &str = "captured-evidence";
 
 /// Compare the media type independently of spelling and parameters. The exact
@@ -31,30 +31,19 @@ pub(crate) fn json_media_type(media: &str) -> bool {
     media == "application/json" || media.ends_with("+json")
 }
 
-/// Result recorded by the native exact-byte check. Only `Verified` establishes a match.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Distinguish incomplete materialization from a malformed or inconsistent payload.
+#[derive(thiserror::Error, Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PayloadCheckOutcome {
-    Verified,
+    #[error("payload budget exhausted")]
     BudgetExhausted,
+    #[error("payload digest or length disagrees")]
     IntegrityMismatch,
+    #[error("invalid ordered-chunk descriptor")]
     InvalidDescriptor,
+    #[error("payload input unavailable")]
     InputUnavailable,
 }
-
-impl std::fmt::Display for PayloadCheckOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Verified => "payload verified",
-            Self::BudgetExhausted => "payload budget exhausted",
-            Self::IntegrityMismatch => "payload digest or length disagrees",
-            Self::InvalidDescriptor => "invalid ordered-chunk descriptor",
-            Self::InputUnavailable => "payload input unavailable",
-        })
-    }
-}
-
-impl std::error::Error for PayloadCheckOutcome {}
 
 pub(crate) fn input_error(error: anyhow::Error) -> anyhow::Error {
     let outcome = if error.is::<crate::wire::IdentityMismatch>() {
@@ -67,20 +56,12 @@ pub(crate) fn input_error(error: anyhow::Error) -> anyhow::Error {
 
 /// Retry information for file recovery, kept out of signed execution reports.
 #[cfg(feature = "cli")]
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub(crate) enum RecoveryDetail {
+    #[error("reading payload input {0}")]
     Input(Id),
+    #[error("payload requires {0} bytes")]
     RequiredBytes(u64),
-}
-
-#[cfg(feature = "cli")]
-impl std::fmt::Display for RecoveryDetail {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Input(id) => write!(f, "reading payload input {id}"),
-            Self::RequiredBytes(bytes) => write!(f, "payload requires {bytes} bytes"),
-        }
-    }
 }
 
 pub struct CaptureContext<'a> {
@@ -308,35 +289,39 @@ impl Document {
         json_media_type(&media_type(&self.subject))
     }
 
-    /// A reported observation has a result. Confirmed non-execution has none.
-    pub(crate) fn payload_check_result(&self, execution: &str) -> Result<Option<bool>> {
-        if execution == "not-executed" {
-            ensure!(
-                !self.fields.contains_key("payload_outcome")
-                    && self
-                        .fields
-                        .get("passed")
-                        .is_none_or(|value| value.as_bool() == Some(false)),
-                "non-execution cannot report a payload outcome or a successful check"
-            );
-            return Ok(None);
-        }
-        ensure!(execution == "observed", "invalid payload execution state");
-        let passed = self
-            .field::<bool>("passed")
-            .context("observed payload check requires a boolean passed result")?;
-        if self.fields.contains_key("payload_outcome") {
-            let outcome: PayloadCheckOutcome = self.field("payload_outcome")?;
-            ensure!(
-                passed == (outcome == PayloadCheckOutcome::Verified),
-                "payload outcome disagrees with passed"
-            );
-        }
-        Ok(Some(passed))
-    }
-
     pub(crate) fn is_chunk_descriptor(&self) -> bool {
         self.kind == Kind::Descriptor && self.scope == ORDERED_CHUNKS_SCOPE
+    }
+
+    pub(crate) fn payload_header(&self) -> Result<(u64, &str)> {
+        use PayloadCheckOutcome::InvalidDescriptor;
+        ensure!(
+            self.is_chunk_descriptor()
+                && self.text_field("algorithm") == Some("SHA-256")
+                && self.text_field("media") == Some(self.subject.as_str()),
+            InvalidDescriptor
+        );
+        let length: u64 = self.field("length").context(InvalidDescriptor)?;
+        let expected = self.text_field("sha256").context(InvalidDescriptor)?;
+        ensure!(
+            expected.len() == 64
+                && expected
+                    .bytes()
+                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+            InvalidDescriptor
+        );
+        Ok((length, expected))
+    }
+
+    /// The same canonical offsets govern full reconstruction and source windows.
+    pub(crate) fn chunk_at(edge: &crate::profile::Link, offset: u64) -> Result<Id> {
+        ensure!(
+            edge.role == "chunk"
+                && edge.qualifier == offset.to_string()
+                && !edge.target.is_record(),
+            PayloadCheckOutcome::InvalidDescriptor
+        );
+        Ok(edge.target)
     }
 
     pub(crate) fn materialize(
@@ -346,34 +331,12 @@ impl Document {
         mut resolve: impl FnMut(Id, u64) -> Result<Vec<u8>>,
     ) -> Result<u64> {
         use PayloadCheckOutcome::{BudgetExhausted, IntegrityMismatch, InvalidDescriptor};
-        ensure!(
-            self.is_chunk_descriptor()
-                && self.fields.get("algorithm").and_then(|v| v.as_str()) == Some("SHA-256")
-                && self.fields.get("media").and_then(|v| v.as_str()) == Some(self.subject.as_str()),
-            InvalidDescriptor
-        );
-        let length: u64 = self.field("length").context(InvalidDescriptor)?;
-        let expected = self
-            .fields
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .context(InvalidDescriptor)?;
-        ensure!(
-            expected.len() == 64
-                && expected
-                    .bytes()
-                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
-            InvalidDescriptor
-        );
+        let (length, expected) = self.payload_header()?;
         ensure!(length <= budget, BudgetExhausted);
         let mut digest = Sha256::new();
         let mut offset = 0u64;
         for e in &self.inputs {
-            ensure!(
-                e.role == "chunk" && e.qualifier == offset.to_string() && !e.target.is_record(),
-                InvalidDescriptor
-            );
-            let b = resolve(e.target, length - offset)?;
+            let b = resolve(Self::chunk_at(e, offset)?, length - offset)?;
             ensure!(!b.is_empty(), InvalidDescriptor);
             offset = offset
                 .checked_add(b.len() as u64)
@@ -420,7 +383,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("archive.sqlite");
+        let path = dir.path().join("archive.nao");
         let writer = Archive::open(&path)?;
         let descriptor = writer.capture(
             &b"firstlast"[..],

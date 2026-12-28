@@ -1,0 +1,4 @@
+kind: change
+body: A missing identity can leave a prerequisite or choice open. The receipt keeps the missing input and the calculation. An unknown condition selects neither task in an open instruction.
+custom:
+  area: Assessment

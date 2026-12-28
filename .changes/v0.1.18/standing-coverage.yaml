@@ -1,0 +1,4 @@
+kind: change
+body: Receipt claim standing remains unresolved when required coverage is incomplete. Unknown branch conditions are still rejected.
+custom:
+  area: Rust API

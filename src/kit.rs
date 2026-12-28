@@ -94,22 +94,27 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
         let b = get(&source)?;
         let ctx = get(&context)?;
         let want = get(&answer)?;
-        ensure!(
-            phase == "budget" || ctx == b"[]",
-            "unsupported vector context"
-        );
+        // A malformed test instruction is not an expected decoder failure.
+        let limit: usize = match phase.as_str() {
+            "budget" => serde_json::from_slice(ctx).context("invalid vector byte ceiling")?,
+            "term" | "record" | "interpretation" => {
+                ensure!(ctx == b"[]", "unsupported vector context");
+                usize::MAX
+            }
+            _ => bail!("unknown vector phase"),
+        };
         let outcome: Result<(&str, Vec<u8>)> = (|| {
             Ok(match phase.as_str() {
-                "term" => ("pass", serde_json::to_vec(&Term::decode(b)?.tagged())?),
+                "budget" if b.len() > limit => ("unknown", b"byte-limit".to_vec()),
+                "term" | "budget" => ("pass", serde_json::to_vec(&Term::decode(b)?.tagged())?),
                 "record" => {
                     Record::decode(b)?;
                     ("pass", Id::record(b).to_string().as_bytes()[4..].to_vec())
                 }
                 "interpretation" => {
                     let r = Record::decode(b)?;
-                    ensure!(ctx == b"[]", "unsupported interpretation context");
                     if supplied.contains(&r.profile)
-                        && crate::profile::supported_profile(r.profile).is_some()
+                        && r.profile == *crate::profile::PROFILE_ID
                         && r.critical.is_empty()
                     {
                         ("pass", b"known-profile".to_vec())
@@ -117,24 +122,9 @@ pub fn test(input: &[u8], pin: &str) -> Result<Vec<VectorResult>> {
                         ("unknown", b"missing-profile".to_vec())
                     }
                 }
-                "budget" => {
-                    let limit: usize = serde_json::from_slice(ctx)?;
-                    if b.len() > limit {
-                        ("unknown", b"byte-limit".to_vec())
-                    } else {
-                        ("pass", serde_json::to_vec(&Term::decode(b)?.tagged())?)
-                    }
-                }
-                _ => bail!("unknown vector phase"),
+                _ => unreachable!(),
             })
         })();
-        ensure!(
-            matches!(
-                phase.as_str(),
-                "term" | "record" | "interpretation" | "budget"
-            ),
-            "unknown phase"
-        );
         let (status, output) = match outcome {
             Ok(v) => v,
             Err(e) if e.to_string().contains("budget exhausted") => {

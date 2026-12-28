@@ -1,0 +1,5 @@
+kind: upgrade
+body: Receipt and conformance readers reject repeated set members, duplicate map keys, missing required nulls and unknown fields in closed objects. Reviews and study plans reject duplicate independence roles. Reviews also reject repeated origin attestations in a case.
+custom:
+  area: Evidence
+  action: Keep required nulls and submit distinct members for sets. Preserve ordered arrays, including any repeated observations.

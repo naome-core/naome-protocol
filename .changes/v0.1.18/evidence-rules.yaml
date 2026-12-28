@@ -1,0 +1,5 @@
+kind: upgrade
+body: Admitted rules can read original fields and compute bounds with two independently defined methods. Multiple readings can use the same unit definitions. Each interval calculation counts each observation ID once and keeps its own endpoints. The measurement branch records the last set of intervals, its unit and any calibration.
+custom:
+  area: Assessment
+  action: Replace simultaneous-bounds with a defined-rule argument. Link its science-rule as evidence-rule on the claim. Supply the original records and admit the rule, endpoint methods, types and units. Use compare for the registered criterion.

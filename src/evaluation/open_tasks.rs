@@ -4,21 +4,24 @@ use crate::wire::Id;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenTaskKey {
-    pub code: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub argument: Option<Id>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub condition: Option<Id>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub criterion: Option<String>,
-    /// Named issuer whose notice inventory must be current.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authority: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub inputs: BTreeSet<Id>,
+crate::profile::unique_json::json_object! {
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct OpenTaskKey {
+        pub code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub argument: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub condition: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub criterion: Option<String>,
+        /// Named issuer whose notice inventory must be current.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub authority: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub inputs: BTreeSet<Id>,
+    }
 }
 
 impl OpenTaskKey {
@@ -71,11 +74,13 @@ impl std::ops::Deref for OpenTasks {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TaskEntry<K, M> {
-    key: K,
-    message: M,
+crate::profile::unique_json::json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct TaskEntry<K, M> {
+        key: K,
+        message: M,
+    }
 }
 
 impl Serialize for OpenTasks {
@@ -118,7 +123,7 @@ impl Receipt {
         self.open_tasks = earlier;
     }
 
-    pub(super) fn open_named(&mut self, code: &str, inputs: &[Id], message: &str) {
+    pub(crate) fn open_named(&mut self, code: &str, inputs: &[Id], message: &str) {
         self.open(OpenTaskKey::new(code, None, inputs), message);
     }
 }

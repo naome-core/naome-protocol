@@ -1,146 +1,196 @@
 //! Admission provenance for payloads received only through a point disclosure.
-use super::Archive;
+use super::{
+    Archive, InventoryReader, NotVisible,
+    custody::{
+        Descriptor, Head,
+        tree::{self, Tree},
+    },
+    inventory::Page,
+};
+use crate::profile::{PUBLIC, allows};
+use crate::store::scalar;
 use crate::wire::Id;
-use anyhow::{Result, ensure};
-use rusqlite::{CachedStatement, Connection};
-
-pub(super) fn search_entry_check(db: &Connection) -> Result<Option<CachedStatement<'_>>> {
-    let has_points: bool = db
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_point_only)")?
-        .query_row([], |row| row.get(0))?;
-    if !has_points {
-        return Ok(None);
-    }
-    Ok(Some(db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM rep_search_sources s WHERE s.entry=?
-         AND EXISTS(SELECT 1 FROM archive_point_only p WHERE p.id=s.source))",
-    )?))
-}
-
-pub(super) fn mark_new(db: &Connection, id: Id) -> Result<()> {
-    db.prepare_cached(
-        "INSERT OR IGNORE INTO archive_point_only(id)
-         SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM objects WHERE id=?1)",
-    )?
-    .execute([id.to_string()])?;
-    Ok(())
-}
-
-pub(super) fn promote(db: &Connection, id: &str) -> Result<()> {
-    if db
-        .prepare_cached("DELETE FROM archive_point_only WHERE id=?")?
-        .execute([id])?
-        != 0
-    {
-        db.prepare_cached(
-            "INSERT INTO archive_deposits(serial,id)
-             VALUES((SELECT coalesce(max(serial),0)+1 FROM archive_deposits),?)
-             ON CONFLICT(id) DO UPDATE SET serial=excluded.serial",
-        )?
-        .execute([id])?;
-        if super::schema::search_installed(db)? {
-            db.execute("UPDATE rep_search_revision SET value=value+1", [])?;
-            db.prepare_cached("UPDATE rep_search_waiting SET ready=1 WHERE source=?")?
-                .execute([id])?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn promote_staged(db: &Connection, head: &str) -> Result<()> {
-    let has_points: bool = db
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_point_only)")?
-        .query_row([], |row| row.get(0))?;
-    if !has_points {
-        return Ok(());
-    }
-    let admitted = db.execute(
-        "WITH admitted AS MATERIALIZED (
-             SELECT q.id, (SELECT coalesce(max(serial),0) FROM archive_deposits)
-                          + row_number() OVER (ORDER BY q.id) AS serial
-             FROM archive_exchange_staged p JOIN archive_point_only q ON q.id=p.id
-             JOIN objects o ON o.id=p.id
-             WHERE p.head=?1 AND o.data IS NOT NULL
-         )
-         INSERT INTO archive_deposits(serial,id)
-         SELECT serial,id FROM admitted WHERE true
-         ON CONFLICT(id) DO UPDATE SET serial=excluded.serial",
-        [head],
-    )?;
-    if admitted == 0 {
-        return Ok(());
-    }
-    if super::schema::search_installed(db)? {
-        db.execute("UPDATE rep_search_revision SET value=value+1", [])?;
-        db.execute(
-            "UPDATE rep_search_waiting SET ready=1 WHERE source IN (
-                 SELECT q.id FROM archive_exchange_staged p JOIN archive_point_only q ON q.id=p.id
-                 JOIN objects o ON o.id=p.id WHERE p.head=? AND o.data IS NOT NULL
-             )",
-            [head],
-        )?;
-    }
-    db.execute(
-        "DELETE FROM archive_point_only WHERE id IN (
-             SELECT p.id FROM archive_exchange_staged p JOIN objects o ON o.id=p.id
-             WHERE p.head=? AND o.data IS NOT NULL
-         )",
-        [head],
-    )?;
-    Ok(())
-}
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, params};
+use std::collections::btree_map::Entry;
 
 impl Archive {
     pub(super) fn point_only(&self, id: Id) -> Result<bool> {
-        Ok(self
-            .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM archive_point_only WHERE id=?)")?
-            .query_row([id.to_string()], |row| row.get(0))?)
+        Ok(scalar(
+            &self.db,
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE point_only AND id=?)",
+            [id],
+        )?)
     }
 
-    pub(super) fn require_point_scope(&self, id: Id, access: Id, head: Option<Id>) -> Result<()> {
-        if self.point_only(id)? {
-            let head = head.ok_or(super::NotVisible(
-                "point disclosure requires independent admission for this use",
-            ))?;
+    pub(super) fn point_member(&self, head: Id, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
+        if let Some(proved) = self.point_access(head, id)?
+            && !self.registered_head(head)?
+        {
+            ensure!(purpose == "read", super::ArchiveFailure::PointScope);
+            let (bytes, access) = self
+                .raw_catalog_bytes(id)?
+                .context("unavailable point member")?;
+            ensure!(access == proved, "point access changed");
+            let descriptor = self
+                .descriptor(head, Descriptor::Header)?
+                .context("missing point descriptor")?;
+            Tree::new(&self.db).prove_member(&descriptor, id, access, |_, _| Ok(()))?;
+            self.check_scoped_access(access, |p| allows(p, purpose))?;
+            return Ok((bytes, access));
+        }
+        self.inventory_reader(head)?.resolve_for(id, purpose)
+    }
+
+    pub(super) fn point_access(&self, head: Id, member: Id) -> Result<Option<Id>> {
+        Ok(scalar(
+            &self.db,
+            "SELECT access FROM archive_point_access WHERE head=? AND member=?",
+            params![head, member],
+        )
+        .optional()?)
+    }
+
+    pub(super) fn omitted(&self, head: Id, member: Id) -> Result<bool> {
+        Ok(scalar(
+            &self.db,
+            "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=? AND member=?)",
+            params![head, member],
+        )?)
+    }
+
+    pub(super) fn has_omissions(&self, head: Id) -> Result<bool> {
+        Ok(scalar(
+            &self.db,
+            "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=?)",
+            [head],
+        )?)
+    }
+
+    pub(super) fn mark_supplied(&self, head: Id, member: Id) -> Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM archive_omissions WHERE head=? AND member=?")?
+            .execute(params![head, member])?;
+        Ok(())
+    }
+}
+
+impl InventoryReader<'_> {
+    /// A reconstructed batch already checked its available members. Sparse
+    /// views and enclosing horizons require an explicit membership proof.
+    pub(super) fn require_scope(
+        &self,
+        head: Id,
+        id: Id,
+        access: Id,
+        point_read: bool,
+        enclosing: bool,
+    ) -> Result<()> {
+        let db = &self.archive.db;
+        let scoped = scalar::<bool>(
+            db,
+            "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=?1 AND member IN (?2,?3,?4))
+             OR EXISTS(SELECT 1 FROM objects WHERE point_only AND id IN (?2,?3))",
+            params![head, id, access, Id::blob(PUBLIC)],
+        )?;
+        if scoped {
             ensure!(
-                self.point_access(head, id)? == Some(access),
-                super::NotVisible("point disclosure is outside this head")
+                point_read && self.archive.point_access(head, id)? == Some(access),
+                NotVisible("use outside disclosure scope")
+            );
+        }
+        let mut proofs = self.proofs.borrow_mut();
+        let proof = match proofs.entry(head) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(self.scope_proof(head, enclosing)?),
+        };
+        if let Some(descriptor) = proof {
+            self.tree
+                .borrow_mut()
+                .prove_member(descriptor, id, access, |_, _| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    fn scope_proof(&self, head: Id, enclosing: bool) -> Result<Option<Head>> {
+        // An explicitly absent member is both restricted and opaque. Check
+        // its committed binding even in a locally constructed inventory.
+        let direct = scalar::<bool>(
+            &self.archive.db,
+            "SELECT rebuilt AND NOT (json_extract(CAST(data AS TEXT),'$.restricted')
+                                   AND json_extract(CAST(data AS TEXT),'$.opaque')>0)
+             FROM custody_heads WHERE id=? AND rebuilt IN (0,1)",
+            [head],
+        )
+        .optional()?
+        .context(NotVisible("missing custody commitment"))?;
+        if direct && !enclosing {
+            return Ok(None);
+        }
+        let descriptor = self
+            .archive
+            .descriptor(head, Descriptor::Inventory)?
+            .context(NotVisible("missing custody descriptor"))?;
+        Ok(Some(descriptor))
+    }
+}
+
+impl Tree<'_> {
+    pub(super) fn prove_member(
+        &mut self,
+        h: &Head,
+        id: Id,
+        access: Id,
+        mut emit: impl FnMut(Id, &Page) -> Result<()>,
+    ) -> Result<()> {
+        let mut load = |page| {
+            let node = self.cached(page)?;
+            emit(page, &node)?;
+            Ok(node)
+        };
+        ensure!(
+            super::inventory::prove(h.inventory, id, &mut load)? == id
+                && path(h.tree, &format!("o/{id}"), &mut load)? == access,
+            NotVisible("object or policy differs from the custody commitment")
+        );
+        for grant in super::grant_chain(access) {
+            ensure!(
+                super::inventory::prove(h.inventory, grant, &mut load)? == grant
+                    && path(h.tree, &format!("o/{grant}"), &mut load)? == Id::blob(PUBLIC),
+                NotVisible("policy differs from the custody commitment")
             );
         }
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rusqlite::StatementStatus;
-
-    #[test]
-    fn checking_a_search_entry_does_not_walk_unrelated_points() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(
-            "CREATE TABLE archive_point_only(id TEXT PRIMARY KEY) WITHOUT ROWID;
-             CREATE TABLE rep_search_sources(source TEXT,entry INTEGER,PRIMARY KEY(source,entry)) WITHOUT ROWID;
-             CREATE INDEX rep_search_sources_entry ON rep_search_sources(entry);
-             INSERT INTO rep_search_sources VALUES('underlying source',1);
-             INSERT INTO archive_point_only VALUES('unrelated point');",
-        )?;
-        let mut scope = search_entry_check(&db)?.expect("point catalog is nonempty");
-        assert!(!scope.query_row([1], |row| row.get::<_, bool>(0))?);
-        let baseline = scope.reset_status(StatementStatus::VmStep);
-        db.execute_batch(
-            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<4096)
-             INSERT INTO archive_point_only SELECT 'point ' || n FROM ids;",
-        )?;
-        assert!(!scope.query_row([1], |row| row.get::<_, bool>(0))?);
-        assert_eq!(scope.reset_status(StatementStatus::VmStep), baseline);
-        db.execute(
-            "INSERT INTO archive_point_only VALUES('underlying source')",
-            [],
-        )?;
-        assert!(scope.query_row([1], |row| row.get::<_, bool>(0))?);
-        Ok(())
+/// Verify just the selected search path, including each inherited key interval.
+pub(super) fn path(
+    mut root: Id,
+    key: &str,
+    mut load: impl FnMut(Id) -> Result<std::rc::Rc<Page>>,
+) -> Result<Id> {
+    let (mut low, mut high) = (None::<String>, None::<String>);
+    for _ in 0..=tree::MAX_DEPTH {
+        let page = load(root)?;
+        // Tree::cached verifies the page ID and canonical encoding before caching.
+        let rows = page.entries();
+        ensure!(
+            (1..=tree::FANOUT).contains(&rows.len())
+                && page.keys_in_interval(low.as_deref(), high.as_deref()),
+            "invalid path interval"
+        );
+        let n = rows.partition_point(|(k, _)| k.as_str() <= key);
+        ensure!(n > 0, crate::store::NotVisible("key outside proven path"));
+        let (first, value) = &rows[n - 1];
+        if matches!(page.as_ref(), Page::Leaf(_)) {
+            ensure!(first == key, crate::store::NotVisible("missing proven key"));
+            return Ok(*value);
+        }
+        low = Some(first.clone());
+        if let Some((next, _)) = rows.get(n) {
+            high = Some(next.clone());
+        }
+        root = *value;
     }
+    anyhow::bail!("membership proof depth limit")
 }

@@ -1,0 +1,4 @@
+kind: change
+body: A method can return a well-typed unknown through calls and derivations. The calculation retains the executed operations and sources, including the signature lookup for a nested equation call deferred by an unknown argument.
+custom:
+  area: Science

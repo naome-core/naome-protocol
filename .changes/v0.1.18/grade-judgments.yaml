@@ -1,0 +1,4 @@
+kind: change
+body: The grader accepts the judgment verdict for an issued primary scientific judgment and checks its complete value against the answer key. Open judgments still use unknown.
+custom:
+  area: Conformance

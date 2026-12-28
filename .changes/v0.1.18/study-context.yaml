@@ -1,0 +1,4 @@
+kind: change
+body: Typed observations, signed reports, derivations and rule applications can link their own question, plan and context. Each study link costs one operation. Ambiguous links, a different study or an unchecked data context leave a report open. Withdrawing one plan reopens the arguments that used it.
+custom:
+  area: Assessment

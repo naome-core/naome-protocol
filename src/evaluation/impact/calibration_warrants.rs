@@ -54,11 +54,9 @@ impl<'a> CalibrationWarrants<'a> {
                 .get(&id)?
                 .iter()
                 .find(|(notice, _)| *notice == id)?;
-            let signer = crate::evaluation::correction::calibration_signer(
-                signature,
-                id,
-                &correction.scope,
-            )?;
+            let signer = signature
+                .attested_by(id, &correction.scope, "calibration", None)
+                .ok()?;
             Some((id, correction, Some(signer)))
         });
         for (id, correction, signer) in self
@@ -94,16 +92,20 @@ impl<'a> CalibrationWarrants<'a> {
             // Only a policy-admitted identity and correction may reach a different calibration.
             if let Some(key) = signer
                 && !identities
-                    .correction_keys(&correction.scope)
+                    .foreign_keys
+                    .get(&correction.scope)
                     .is_some_and(|trusted| trusted.contains(&key))
             {
                 continue;
             }
-            let candidates = identities
-                .recipients_for(cal)
-                .flat_map(|(recipient, _)| {
+            let Some(recipients) = identities.by_source.get(&cal) else {
+                continue;
+            };
+            let candidates = recipients
+                .values()
+                .flat_map(|proof| {
                     self.arguments
-                        .get(&recipient)
+                        .get(&proof.recipient)
                         .into_iter()
                         .flatten()
                         .copied()
@@ -118,7 +120,7 @@ impl<'a> CalibrationWarrants<'a> {
                 });
             users.extend(
                 identities
-                    .affected_uses(evidence, id, correction, candidates, budget)?
+                    .affected_uses(evidence, id, correction, candidates, budget, None)?
                     .collect_into(frontier),
             );
         }

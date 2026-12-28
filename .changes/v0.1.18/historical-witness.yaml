@@ -1,0 +1,4 @@
+kind: change
+body: A point read or an unreconstructed predecessor alone leaves a cited inventory missing. An independently supplied inventory can fill that gap. A damaged inventory witness still fails verification.
+custom:
+  area: Archive

@@ -1,0 +1,5 @@
+kind: upgrade
+body: The finite-set examples use admitted definitions. The question view displays the formal goal. Checkers reject calls to assessment predicates even in unselected cases. The methods least-zero and domain-inclusion no longer issue warrants.
+custom:
+  area: Proofs
+  action: Use defined-rule with a derivable goal or a Boolean counterexample rule. Admit the checker and its dependencies separately.

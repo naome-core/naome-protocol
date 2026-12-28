@@ -7,10 +7,6 @@ on:
         description: Optional full main commit SHA to qualify for distribution
         type: string
         required: false
-      model_search:
-        description: Run offline search qualification with EmbeddingGemma 2
-        type: boolean
-        default: true
       publish:
         description: Request approval to publish these packages after qualification (main only)
         type: boolean
@@ -31,7 +27,6 @@ jobs:
       - name: Validate main qualification request
         env:
           REQUESTED: ${{ inputs.publish }}
-          MODEL_SEARCH: ${{ inputs.model_search }}
           SOURCE: ${{ inputs.release_commit || github.sha }}
         run: |
           [[ "$GITHUB_REPOSITORY" == naome-core/naome-protocol && "$GITHUB_REF" == refs/heads/main ]] || {
@@ -39,8 +34,8 @@ jobs:
             exit 1
           }
           if [[ "$REQUESTED" == true ]]; then
-            [[ "$SOURCE" == "$GITHUB_SHA" && "$MODEL_SEARCH" == true ]] || {
-              echo 'Publication requires the dispatched main commit and full model qualification.' >&2
+            [[ "$SOURCE" == "$GITHUB_SHA" ]] || {
+              echo 'Publication requires the dispatched main commit.' >&2
               exit 1
             }
           fi
@@ -50,8 +45,7 @@ jobs:
     uses: ./.github/workflows/qualify.yml
     with:
       release_commit: ${{ inputs.release_commit || github.sha }}
-      prepare_candidate: ${{ (inputs.release_commit == '' || inputs.release_commit == github.sha) && inputs.model_search }}
-      model_search: ${{ inputs.model_search }}
+      prepare_candidate: ${{ inputs.release_commit == '' || inputs.release_commit == github.sha }}
 
   publish:
     needs: qualify

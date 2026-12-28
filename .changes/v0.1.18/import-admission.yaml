@@ -1,0 +1,5 @@
+kind: upgrade
+body: Calculations distinguish definitions inspected, premises read and imports left unadmitted. Recipients can check a proof without admitting unused functions or assumptions. Every call and premise read still requires admission.
+custom:
+  area: Scientific admission
+  action: Use science admit --require-all-imports to require admission even for unused imports.

@@ -42,11 +42,8 @@ def commit(ref):
 
 def package_input(path):
     # Rust changes still get Clippy and tests on every platform. Changes to
-    # native distribution, model integration, or unclassified paths also run packaging.
-    if path.startswith(("src/search/", "src/store/search_index/", "tests/search/")) or path in {
-        "src/search.rs", "src/store/search_index.rs", "src/cli.rs", "src/cli/search.rs",
-        "tests/fixtures/search-multilingual.jsonl", "tests/fixtures/search_audio_timeline.py", CUSTODY_TEST,
-    } or path.startswith("tests/search_"):
+    # native distribution or unclassified paths also run packaging.
+    if path in {"src/cli.rs", "src/specification.rs", CUSTODY_TEST}:
         return True
     return not (path in REGULAR_DOCS or path.startswith(("tests/", ".github/ISSUE_TEMPLATE/")) or
                 (path.startswith("src/") and path.endswith(".rs")))
@@ -55,7 +52,7 @@ def package_input(path):
 def plan(base, head, event, pr_number=None, pr_head=None):
     tested = commit(head)
     result = dict(event=event, tested_commit=tested, platforms=PLATFORMS,
-                  qualify_packages=False, qualify_model=False, prepare_candidate=False, reasons=[])
+                  qualify_packages=False, prepare_candidate=False, reasons=[])
     if event == "push":
         # Main push CI records platform results. Full Cargo CI owns distribution on main.
         return result
@@ -80,9 +77,7 @@ def plan(base, head, event, pr_number=None, pr_head=None):
         return tomllib.loads(output("git", "show", sha + ":Cargo.toml"))["package"]["version"]
     notes = any(p.startswith(".changes/") for p in paths)
     bumped = "Cargo.toml" in paths and package_version(base) != package_version(tested)
-    # Packaged docs and the custody history test need the package jobs without model inference.
-    model = notes or bumped or any(p not in {"README.md", "LICENSE", CUSTODY_TEST} and not p.startswith("spec/") for p in reasons)
-    result.update(base_commit=base, reasons=reasons, qualify_packages=bool(reasons), qualify_model=model,
+    result.update(base_commit=base, reasons=reasons, qualify_packages=bool(reasons),
                   prepare_candidate=notes or bumped)
     return result
 
@@ -126,7 +121,6 @@ def decide(pr, check, run, evidence, number):
     if run["conclusion"] != "success":
         return state("ci_unsuccessful", "inspect_ci_jobs")
     summary["qualify_packages"] = evidence["qualify_packages"]
-    summary["qualify_model"] = evidence["qualify_model"]
     summary["prepare_candidate"] = evidence["prepare_candidate"]
     if pr["isDraft"]:
         return state("draft_ci_passed", "review_changes")

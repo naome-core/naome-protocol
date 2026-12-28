@@ -1,26 +1,23 @@
-#![cfg(feature = "cli")]
+pub mod support;
+use support::{assert_rejected, assert_standing, with_argument};
 
+use crate::support::fixture::{self, public_key as key, put};
 use anyhow::{Context, Result};
-use naome_protocol::learning::LabelSelector;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
-    fixture::{self, put},
-    learning::{Example, LabelStanding, RejectionCode, TrainingRequest},
     profile::{Kind, Link, PUBLIC, link},
+    review::{RejectionCode, ReviewRequest, ReviewStanding},
     store::{Archive, Snapshot},
     wire::Id,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, process::Command};
+use std::collections::BTreeSet;
+use support::{review_case, review_request};
 
 const SUBJECT: &str = "bar-7";
 const LOCAL: &str = "transition-1";
 const FOREIGN: &str = "calibration-custodian-north";
 const TEST: &str = "calibration-event-identity";
-
-fn key(n: u8) -> String {
-    hex::encode(fixture::fixture_key(n).verifying_key().to_bytes())
-}
 
 fn record(
     archive: &Archive,
@@ -30,10 +27,6 @@ fn record(
     links: Vec<Link>,
 ) -> Result<Id> {
     put(archive, kind, SUBJECT, scope, fields, links)
-}
-
-fn manifest(archive: &Archive, snapshot: &Snapshot) -> Result<Id> {
-    archive.deposit_manifest(snapshot)
 }
 
 struct Scenario {
@@ -81,39 +74,35 @@ impl Scenario {
             vec![],
         )?;
         let inspection = sender.snapshot("North calibration laboratory", Default::default())?;
-        let source_inventory = manifest(&sender, &inspection)?;
+        let source_inventory = sender.deposit_manifest(&inspection)?;
         let correction = exportable_notice(&sender, source_calibration, 1, 80)?;
         let foreign_untrusted = exportable_notice(&sender, source_calibration, 2, 100)?;
         let export = sender.snapshot("North notices", [inspection.id()?].into())?;
 
         let public = Id::blob(PUBLIC);
-        let mut archive = Archive::memory()?;
-        let case = fixture::seed(&archive)?;
+        let (archive, case) = support::seeded()?;
         let seed = archive.head(case.s0)?;
         let mut policy = archive.read(&seed, case.policy, "read")?;
         policy.fields.get_mut("keys").context("keys")?["notice"] = json!([key(9)]);
-        policy.fields.get_mut("keys").context("keys")?["calibration-identity"] = json!([key(8)]);
+        policy.fields.get_mut("keys").context("keys")?["calibration-identity"] =
+            json!([key(8), key(6)]);
         policy
             .fields
             .insert("foreign_calibration_keys".into(), json!({FOREIGN:[key(1)]}));
         let policy = archive.document(&policy, public)?;
 
-        let local_original = record(
-            &archive,
-            Kind::Occurrence,
-            LOCAL,
-            json!({"asset_alias":"bench Q","local_minute":"13:42 +0200","standard":"M3",
-                   "configuration":"positive axial approach"}),
-            vec![],
-        )?;
-        let repeat_original = record(
-            &archive,
-            Kind::Occurrence,
-            LOCAL,
-            json!({"asset_alias":"bench Q","local_minute":"13:42 +0200","standard":"M3",
-                   "configuration":"negative axial approach"}),
-            vec![],
-        )?;
+        let local_record = |approach| {
+            record(
+                &archive,
+                Kind::Occurrence,
+                LOCAL,
+                json!({"asset_alias":"bench Q","local_minute":"13:42 +0200","standard":"M3",
+                   "configuration":approach}),
+                vec![],
+            )
+        };
+        let local_original = local_record("positive axial approach")?;
+        let repeat_original = local_record("negative axial approach")?;
         let mut local = archive.read(&seed, case.calibration, "read")?;
         local.fields.insert("event_time_basis".into(), json!(axis));
         local.inputs.push(link("original", local_original));
@@ -152,9 +141,9 @@ impl Scenario {
         let repeat = use_at(repeat_calibration, 1)?;
         fixture::sign(&archive, measured.arguments[0], LOCAL, "data-origin", 7)?;
         let local_archive = archive.snapshot("South measurement laboratory", Default::default())?;
-        let local_inventory = manifest(&archive, &local_archive)?;
+        let local_inventory = archive.deposit_manifest(&local_archive)?;
         let before = archive.snapshot("South before the notice", [local_archive.id()?].into())?;
-        archive.import_trusted_bundle(&sender.export(&export, "read")?)?;
+        archive.merge_head(&sender, export.id()?)?;
         let imported = archive.snapshot("South with North evidence", [before.id()?].into())?;
         Ok(Self {
             archive,
@@ -174,6 +163,17 @@ impl Scenario {
             outside,
             repeat,
         })
+    }
+
+    fn confirm_local_execution(&self) -> Result<Id> {
+        self.identity(
+            self.local_calibration,
+            self.local_original,
+            "execution",
+            "complete",
+            Status::Pass,
+            8,
+        )
     }
 
     fn identity(
@@ -217,6 +217,20 @@ impl Scenario {
             signer,
         )?;
         Ok(assessment)
+    }
+
+    fn withdraw_source(&self) -> Result<Id> {
+        let a = &self.archive;
+        let withdrawal = put(
+            a,
+            Kind::Notice,
+            "North withdrawal",
+            FOREIGN,
+            json!({"action":"withdraw","reason":"reference was out of tolerance","mode":"axial","interval":[1,1]}),
+            vec![link("target", self.source_calibration)],
+        )?;
+        fixture::sign(a, withdrawal, FOREIGN, "notice", 1)?;
+        Ok(withdrawal)
     }
 
     fn head(&self) -> Result<Snapshot> {
@@ -265,20 +279,10 @@ fn admitted_identity_changes_only_the_dependent_in_interval_use() -> Result<()> 
     assert_eq!(before.result, Some(Standing::Supported));
     let mut required = trial.measured.clone();
     required.required_notices = vec![trial.correction];
-    assert_eq!(
-        assess(a, &trial.imported, &required)?.result,
-        Some(Standing::Unresolved)
-    );
+    assert_standing(a, &trial.imported, &required, Standing::Unresolved)?;
     assert!(trial.impact(&trial.imported)?.is_empty());
 
-    let identity = trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
+    let identity = trial.confirm_local_execution()?;
     let after = trial.head()?;
     let current = assess(a, &after, &required)?;
     assert!(current.horizon_complete);
@@ -305,10 +309,7 @@ fn admitted_identity_changes_only_the_dependent_in_interval_use() -> Result<()> 
     assert!(repeat.applicable_notices.is_empty());
 
     required.required_notices = vec![trial.foreign_untrusted];
-    assert_eq!(
-        assess(a, &after, &required)?.result,
-        Some(Standing::Unresolved)
-    );
+    assert_standing(a, &after, &required, Standing::Unresolved)?;
     assert_eq!(
         serde_json::to_value(assess(a, &trial.before, &trial.measured)?)?,
         serde_json::to_value(before)?
@@ -341,14 +342,7 @@ fn incomplete_session_unauthorized_and_competing_assertions_leave_identity_open(
         assert!(result.applicable_notices.is_empty());
         assert!(trial.impact(&head)?.is_empty());
     }
-    trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
+    trial.confirm_local_execution()?;
     trial.identity(
         trial.repeat_calibration,
         trial.repeat_original,
@@ -358,10 +352,7 @@ fn incomplete_session_unauthorized_and_competing_assertions_leave_identity_open(
         8,
     )?;
     let head = trial.head()?;
-    assert_eq!(
-        assess(&trial.archive, &head, &query)?.result,
-        Some(Standing::Unresolved)
-    );
+    assert_standing(&trial.archive, &head, &query, Standing::Unresolved)?;
     assert!(trial.impact(&head)?.is_empty());
     Ok(())
 }
@@ -371,14 +362,7 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
 {
     let trial = Scenario::new()?;
     let a = &trial.archive;
-    let identity = trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
+    let identity = trial.confirm_local_execution()?;
     let before = trial.head()?;
     let mut query = trial.measured.clone();
     query.required_notices = vec![trial.correction];
@@ -390,12 +374,7 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
         a.read(&receipt_inventory, receipt_id, "read")?.fields["evaluator"],
         json!("rep-rust-rules")
     );
-    let label = a.label(
-        &receipt_inventory,
-        receipt_id,
-        "synthetic",
-        LabelSelector::Claim,
-    )?;
+    a.verify_origin(&receipt_inventory, receipt_id, "synthetic")?;
     let withdrawal = record(
         a,
         Kind::Notice,
@@ -413,62 +392,60 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
         serde_json::to_value(receipt)?
     );
 
-    let mut request = TrainingRequest {
-        feature_cutoff: trial.before.id()?,
-        forecast_plan: None,
-        label_head: after.id()?,
-        policy: query.policy,
-        standing: LabelStanding::Historical,
-        project: None,
-        examples: vec![Example {
-            features: vec![query.target],
-            label,
-            partition: "train".into(),
-        }],
-        independent_roles: Default::default(),
-        binary: true,
+    let mut request = ReviewRequest {
+        standing: ReviewStanding::Historical,
+        ..review_request(
+            trial.before.id()?,
+            after.id()?,
+            query.policy,
+            vec![review_case(query.target, receipt_id, "first")],
+        )
     };
-    let historical = a.training_manifest(&request)?;
+    let historical = a.review_evidence(&request)?;
     assert_eq!(
-        historical.included().collect::<Vec<_>>(),
-        [label],
+        historical
+            .rows
+            .iter()
+            .filter(|row| row.rejection.is_none())
+            .map(|row| row.receipt)
+            .collect::<Vec<_>>(),
+        [receipt_id],
         "{:?}",
         historical.rows
     );
-    request.standing = LabelStanding::Current;
-    let current = a.training_manifest(&request)?;
-    assert!(current.included().next().is_none());
-    assert_eq!(
-        current.rows[0].rejection.as_ref().map(|r| r.code),
-        Some(RejectionCode::ReassessmentRequired)
+    request.standing = ReviewStanding::Current;
+    let current = a.review_evidence(&request)?;
+    assert!(
+        current
+            .rows
+            .iter()
+            .filter(|row| row.rejection.is_none())
+            .map(|row| row.receipt)
+            .next()
+            .is_none()
     );
+    assert_rejected(&current.rows[0], RejectionCode::ReassessmentRequired);
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 #[test]
-fn cli_assesses_and_traces_after_import_into_fresh_archive() -> Result<()> {
+fn cli_assesses_and_traces_after_merge_into_fresh_archive() -> Result<()> {
+    use std::{fs, process::Command};
     let trial = Scenario::new()?;
-    trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
+    trial.confirm_local_execution()?;
     let head = trial.head()?;
     let directory = tempfile::tempdir()?;
-    let file = directory.path().join("bundle.json");
-    fs::write(
-        &file,
-        serde_json::to_vec(&trial.archive.export(&head, "read")?)?,
-    )?;
+    let file = directory.path().join("study.nao");
+    trial
+        .archive
+        .extract(head.id()?, &file, &Default::default(), Default::default())?;
     let query = directory.path().join("query.json");
     fs::write(&query, serde_json::to_vec(&trial.measured)?)?;
     let cmd = |args: &[&str]| -> Result<Value> {
         let output = Command::new(env!("CARGO_BIN_EXE_nao"))
             .arg("--db")
-            .arg(directory.path().join("recipient.sqlite"))
+            .arg(directory.path().join("recipient.nao"))
             .args(args)
             .output()?;
         assert!(
@@ -480,9 +457,10 @@ fn cli_assesses_and_traces_after_import_into_fresh_archive() -> Result<()> {
     };
     let head = head.id()?.to_string();
     cmd(&[
-        "import",
-        "--trust-sender",
-        file.to_str().context("bundle path")?,
+        "merge",
+        file.to_str().context("archive path")?,
+        "--expected-head",
+        &head,
     ])?;
     let assessment = cmd(&["assess", &head, query.to_str().context("query path")?])?;
     assert_eq!(assessment["receipt"]["result"], json!("refuted"));
@@ -504,14 +482,7 @@ fn cli_assesses_and_traces_after_import_into_fresh_archive() -> Result<()> {
 fn an_attestation_withdrawal_crosses_calibrations_only_for_an_admitted_signer() -> Result<()> {
     let trial = Scenario::new()?;
     let a = &trial.archive;
-    trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
+    trial.confirm_local_execution()?;
     for (signer, affected) in [(2, false), (1, true)] {
         let signature = fixture::sign(a, trial.correction, FOREIGN, "calibration", signer)?;
         let withdrawal = put(
@@ -556,14 +527,7 @@ fn coverage_reports_a_linked_correction_with_an_unknown_interval() -> Result<()>
     fixture::sign(a, notice, FOREIGN, "calibration", 1)?;
     let (_, unlinked) = assess_with_coverage(a, &trial.head()?, &trial.measured)?;
     assert!(unlinked.unresolved_notice.is_empty());
-    trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
+    trial.confirm_local_execution()?;
     let head = trial.head()?;
     let mut q = trial.measured.clone();
     assert!(q.required_notices.is_empty());
@@ -589,23 +553,8 @@ fn coverage_reports_a_linked_correction_with_an_unknown_interval() -> Result<()>
 fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<()> {
     let trial = Scenario::new()?;
     let a = &trial.archive;
-    let identity = trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
-    let withdrawal = put(
-        a,
-        Kind::Notice,
-        "North withdrawal",
-        FOREIGN,
-        json!({"action":"withdraw","reason":"reference was out of tolerance","mode":"axial","interval":[1,1]}),
-        vec![link("target", trial.source_calibration)],
-    )?;
-    fixture::sign(a, withdrawal, FOREIGN, "notice", 1)?;
+    let identity = trial.confirm_local_execution()?;
+    let withdrawal = trial.withdraw_source()?;
     let head = trial.head()?;
     let mut query = trial.measured.clone();
     query.required_notices = vec![withdrawal];
@@ -633,14 +582,7 @@ fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<
 #[test]
 fn a_signed_link_with_incompatible_time_axes_leaves_applicability_open() -> Result<()> {
     let trial = Scenario::with_recipient_axis("independent-local-counter")?;
-    trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
+    trial.confirm_local_execution()?;
     let head = trial.head()?;
     let mut query = trial.measured.clone();
     query.required_notices = vec![trial.correction];
@@ -652,31 +594,16 @@ fn a_signed_link_with_incompatible_time_axes_leaves_applicability_open() -> Resu
 }
 
 #[test]
-fn foreign_withdrawal_reaches_local_receipt_and_label() -> Result<()> {
+fn foreign_withdrawal_reaches_local_receipt() -> Result<()> {
     let trial = Scenario::new()?;
     let archive = &trial.archive;
     let historical = assess(archive, &trial.before, &trial.measured)?;
     assert_eq!(historical.result, Some(Standing::Supported));
     let receipt = deposit_receipt(archive, &trial.before, &trial.measured, &historical)?;
-    let label_horizon = archive.snapshot("deposited local result", [trial.before.id()?].into())?;
-    let label = archive.label(&label_horizon, receipt, "synthetic", LabelSelector::Claim)?;
-    trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
-    let withdrawal = put(
-        archive,
-        Kind::Notice,
-        "North withdrawal",
-        FOREIGN,
-        json!({"action":"withdraw","reason":"reference was out of tolerance","mode":"axial","interval":[1,1]}),
-        vec![link("target", trial.source_calibration)],
-    )?;
-    fixture::sign(archive, withdrawal, FOREIGN, "notice", 1)?;
+    let review_horizon = archive.snapshot("deposited local result", [trial.before.id()?].into())?;
+    archive.verify_origin(&review_horizon, receipt, "synthetic")?;
+    trial.confirm_local_execution()?;
+    let withdrawal = trial.withdraw_source()?;
     let head = trial.head()?;
     let mut query = trial.measured.clone();
     query.required_notices = vec![withdrawal];
@@ -690,12 +617,6 @@ fn foreign_withdrawal_reaches_local_receipt_and_label() -> Result<()> {
             .by_kind
             .get("assessment")
             .is_some_and(|ids| ids.contains(&receipt))
-    );
-    assert!(
-        impact
-            .by_kind
-            .get("label")
-            .is_some_and(|ids| ids.contains(&label))
     );
     Ok(())
 }
@@ -717,10 +638,128 @@ fn delegate(
         json!({"method":"delegated"}),
         vec![link("claim", query.target), link("receipt", receipt)],
     )?;
-    Ok(Query {
-        arguments: argument.into(),
-        ..query.clone()
-    })
+    Ok(with_argument(query, argument))
+}
+
+#[test]
+fn calibration_identity_uses_the_first_surviving_attestation() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    let assertion = trial.confirm_local_execution()?;
+    let mut signatures = [
+        fixture::sign(a, assertion, LOCAL, "calibration-identity", 8)?,
+        fixture::sign(a, assertion, LOCAL, "calibration-identity", 6)?,
+    ];
+    signatures.sort();
+    let mut q = trial.measured.clone();
+    q.required_notices.push(trial.correction);
+    let initial = trial.head()?;
+    for signature in signatures {
+        let head = trial.head()?;
+        let receipt = assess(a, &head, &q)?;
+        assert_eq!(receipt.result, Some(Standing::Refuted));
+        assert!(receipt.dependencies.contains(&signature));
+        assert_eq!(trial.impact(&head)?, [q.arguments[0]].into());
+        let notice = record(
+            a,
+            Kind::Notice,
+            LOCAL,
+            json!({"action":"withdraw","reason":"revoked signature"}),
+            vec![link("target", signature)],
+        )?;
+        fixture::sign(a, notice, LOCAL, "notice", 9)?;
+    }
+    assert_standing(a, &trial.head()?, &q, Standing::Unresolved)?;
+    assert!(trial.impact(&trial.head()?)?.is_empty());
+    assert_standing(a, &initial, &q, Standing::Refuted)
+}
+
+#[test]
+fn a_linked_correction_is_verified_on_each_delegation() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    trial.confirm_local_execution()?;
+    let mut q = trial.measured.clone();
+    q.required_notices = vec![trial.correction];
+    for _ in 0..2 {
+        q = delegate(a, &trial.head()?, &q, Standing::Refuted)?;
+        let result = assess(a, &trial.head()?, &q)?;
+        assert_eq!(
+            result.result,
+            Some(Standing::Refuted),
+            "{:?}",
+            result.checks
+        );
+        assert!(result.applicable_notices.contains(&trial.correction));
+    }
+    Ok(())
+}
+
+#[test]
+fn forwarding_requires_the_signed_foreign_correction_authority() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    trial.confirm_local_execution()?;
+    let mut q = delegate(a, &trial.head()?, &trial.measured, Standing::Refuted)?;
+    let first = fixture::sign(a, trial.correction, FOREIGN, "calibration", 1)?;
+    let mut policy = a.read(&trial.imported, q.policy, "read")?;
+    policy.fields.get_mut("foreign_calibration_keys").unwrap()[FOREIGN] = json!([key(3)]);
+    let second = fixture::sign(a, trial.correction, FOREIGN, "calibration", 3)?;
+    let recipient = a.document(&policy, Id::blob(PUBLIC))?;
+    let both = trial.head()?;
+    assert_standing(a, &both, &q, Standing::Refuted)?;
+    let withdrawal = record(
+        a,
+        Kind::Notice,
+        FOREIGN,
+        json!({"action":"withdraw","reason":"measurement withdrawn"}),
+        vec![link("target", first)],
+    )?;
+    fixture::sign(a, withdrawal, FOREIGN, "notice", 9)?;
+    let withdrawn = trial.head()?;
+    assert_standing(a, &withdrawn, &q, Standing::Unresolved)?;
+    q.policy = recipient;
+    assert_standing(a, &both, &q, Standing::Unresolved)?;
+    let direct = Query {
+        policy: recipient,
+        ..trial.measured.clone()
+    };
+    let corrected = assess(a, &withdrawn, &direct)?;
+    assert_eq!(corrected.result, Some(Standing::Refuted));
+    assert!(corrected.dependencies.contains(&second));
+    Ok(())
+}
+
+#[test]
+fn a_delegated_measurement_can_exclude_a_linked_correction() -> Result<()> {
+    let trial = Scenario::new()?;
+    trial.confirm_local_execution()?;
+    let mut outside = trial.outside.clone();
+    outside.required_notices.push(trial.correction);
+    let q = delegate(
+        &trial.archive,
+        &trial.head()?,
+        &outside,
+        Standing::Supported,
+    )?;
+    let result = assess(&trial.archive, &trial.head()?, &q)?;
+    assert!(result.horizon_complete, "{:?}", result.checks);
+    assert_eq!(result.result, Some(Standing::Supported));
+    assert!(result.applicable_notices.is_empty());
+    Ok(())
+}
+
+#[test]
+fn new_local_and_linked_corrections_both_reach_delegation() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    let forwarded = delegate(a, &trial.before, &trial.measured, Standing::Supported)?;
+    let local = fixture::notice(a, trial.local_calibration, 10, 1)?;
+    trial.confirm_local_execution()?;
+    let current = assess(a, &trial.head()?, &forwarded)?;
+    assert_eq!(current.result, Some(Standing::Unresolved));
+    assert_eq!(current.applicable_notices, [local, trial.correction].into());
+    Ok(())
 }
 
 #[test]
@@ -728,14 +767,7 @@ fn delegated_corrections_report_missing_foreign_inputs() -> Result<()> {
     let trial = Scenario::new()?;
     let archive = &trial.archive;
     let query = delegate(archive, &trial.before, &trial.measured, Standing::Supported)?;
-    trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
+    trial.confirm_local_execution()?;
     let public = Id::blob(PUBLIC);
     let source = archive.blob(b"foreign reference", public)?.id;
     let mut correction = archive.read(&trial.imported, trial.correction, "read")?;
@@ -743,11 +775,7 @@ fn delegated_corrections_report_missing_foreign_inputs() -> Result<()> {
     let notice = archive.document(&correction, public)?;
     fixture::sign(archive, notice, FOREIGN, "calibration", 1)?;
     let head = trial.head()?;
-    let mut partial = archive.export(&head, "read")?;
-    partial.packets.retain(|p| p.id != source);
-    partial.omitted.insert(source);
-    let mut peer = Archive::memory()?;
-    peer.import_trusted_bundle(&partial)?;
+    let peer = support::without(archive, &head, &[source])?;
     let (receipt, gaps) = assess_with_coverage(&peer, &head, &query)?;
     assert_eq!(receipt.frontier, [source].into());
     assert_eq!(gaps.unavailable_input, receipt.frontier);
@@ -766,19 +794,9 @@ fn delegation_reassesses_only_the_use_affected_by_a_linked_correction() -> Resul
     let affected = delegate(archive, &trial.before, &trial.measured, Standing::Supported)?;
     let outside = delegate(archive, &trial.before, &trial.outside, Standing::Supported)?;
     let before_identity = trial.head()?;
-    assert_eq!(
-        assess(archive, &before_identity, &affected)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(archive, &before_identity, &affected, Standing::Supported)?;
 
-    let identity = trial.identity(
-        trial.local_calibration,
-        trial.local_original,
-        "execution",
-        "complete",
-        Status::Pass,
-        8,
-    )?;
+    let identity = trial.confirm_local_execution()?;
     let head = trial.head()?;
     let corrected = assess(archive, &head, &trial.measured)?;
     assert_eq!(corrected.result, Some(Standing::Refuted));
@@ -789,20 +807,11 @@ fn delegation_reassesses_only_the_use_affected_by_a_linked_correction() -> Resul
     assert!(current.checks.iter().any(|check| {
         check.test == "delegated calibration applicability" && check.status == Status::Unknown
     }));
-    assert_eq!(
-        assess(archive, &head, &outside)?.result,
-        Some(Standing::Supported)
-    );
-    assert_eq!(
-        assess(archive, &before_identity, &affected)?.result,
-        Some(Standing::Supported)
-    );
+    assert_standing(archive, &head, &outside, Standing::Supported)?;
+    assert_standing(archive, &before_identity, &affected, Standing::Supported)?;
 
     let revised = delegate(archive, &head, &trial.measured, Standing::Refuted)?;
-    assert_eq!(
-        assess(archive, &trial.head()?, &revised)?.result,
-        Some(Standing::Refuted)
-    );
+    assert_standing(archive, &trial.head()?, &revised, Standing::Refuted)?;
     // A signed withdrawal of the link also invalidates a receipt that relied on it.
     let withdrawal = record(
         archive,
@@ -812,9 +821,6 @@ fn delegation_reassesses_only_the_use_affected_by_a_linked_correction() -> Resul
         vec![link("target", identity)],
     )?;
     fixture::sign(archive, withdrawal, LOCAL, "notice", 9)?;
-    assert_eq!(
-        assess(archive, &trial.head()?, &revised)?.result,
-        Some(Standing::Unresolved)
-    );
+    assert_standing(archive, &trial.head()?, &revised, Standing::Unresolved)?;
     Ok(())
 }

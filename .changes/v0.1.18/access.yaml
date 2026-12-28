@@ -1,0 +1,5 @@
+kind: upgrade
+body: The public descriptor grants read access only. A descriptor with a train purpose or training field grants nothing. The new research profile and public descriptor change record and snapshot IDs.
+custom:
+  area: Access
+  action: Preserve earlier archives separately. Deposit authorized evidence under current descriptors, renew signatures on changed records and reassess. Decide any further use outside the protocol.

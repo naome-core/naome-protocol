@@ -1,0 +1,4 @@
+kind: change
+body: Define the meaning and conditions of a link between two record kinds. Use question --policy to follow selected relations and the related observation test to check a particular link.
+custom:
+  area: Evidence

@@ -1,0 +1,5 @@
+kind: upgrade
+body: A rule can distinguish what an observation says from what its sources establish. A calibration withdrawal can leave a comparison of recorded values intact. Any use that depends on the calibration still needs it. A scoped withdrawal considers the observations read by the rule regardless of their operand names. Source corrections continue to follow the full provenance.
+custom:
+  area: Assessment
+  action: List the names of field-only operands in the predicate rule's recorded array. Leave operands that require their original evidence out of that array. Admit the updated definition by its new ID.

@@ -1,0 +1,4 @@
+kind: change
+body: A distinctness check rejects an operand list longer than the recipient's arity limit.
+custom:
+  area: Science

@@ -1,0 +1,5 @@
+kind: upgrade
+body: Admitted rules can count distinct identities, report missing records and open tasks for a declared gap in coverage.
+custom:
+  area: Assessment
+  action: Replace sample-description and survey-identification with defined-rule arguments. Select the records and identity field in a distinct test. Use all, present and open for coverage and comparison tasks.

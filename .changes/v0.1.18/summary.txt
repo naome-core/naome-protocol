@@ -1,0 +1,1 @@
+Agents can work in a .nao archive, share selected evidence and verify it independently. They can define data formats, executable scientific methods and judgments, propose studies and check signed observations at a chosen snapshot.

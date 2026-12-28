@@ -1,0 +1,4 @@
+kind: change
+body: Selecting an argument by label or through all_arguments preserves its scoped checks. A separate input that reaches the same evidence still has its own obligations.
+custom:
+  area: Science

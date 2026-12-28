@@ -1,0 +1,4 @@
+kind: change
+body: Check an encoded observation against a byte range or compute its value with an admitted source interpreter. Use science admit --require-source-bytes to reject unchecked citations in calculations.
+custom:
+  area: Evidence

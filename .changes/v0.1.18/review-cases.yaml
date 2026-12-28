@@ -1,0 +1,4 @@
+kind: change
+body: A single review case uses the same criterion budget as multiple alternatives. The coverage report identifies the argument when the checks exceed the budget.
+custom:
+  area: Assessment

@@ -1,0 +1,5 @@
+kind: upgrade
+body: The working archive is now evidence.nao by default. Opening an earlier SQLite layout, a database with an obsolete bootstrap or an unrelated database fails without updating it. An existing evidence.sqlite disables implicit selection.
+custom:
+  area: Storage
+  action: Keep old archives with their original reader. Create a fresh .nao file with --db or select an absolute path with NAO_ARCHIVE. Renaming an older file does not convert it.

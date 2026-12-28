@@ -1,7 +1,7 @@
+use crate::corpus::manuscript::{self, Reviews};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Receipt, Standing, Status, assess},
-    fixture::manuscript::{self, Reviews},
     profile::Kind,
     store::{Archive, Snapshot},
     wire::Id,
@@ -52,16 +52,16 @@ fn witnesses(db: &Archive, head: &Snapshot, receipt: &Receipt) -> Result<(Id, BT
 fn competing_manuscript_readings_survive_correction_exchange_and_replay() -> Result<()> {
     let author = Archive::memory()?;
     let edition = manuscript::seed(&author, Reviews::Both)?;
-    let mut reader = Archive::memory()?;
+    let reader = Archive::memory()?;
     let mut receipts = Vec::new();
     for (head, want) in [
         (&edition.original, Standing::Contested),
         (&edition.corrected, Standing::Supported),
     ] {
-        let packet = author.export(head, "read")?;
+        let imported = reader.merge_head(&author, head.id()?)?;
         let (sender_id, sender) = author.assess_and_deposit(head.id()?, &edition.query)?;
-        assert!(!packet.snapshot.objects.contains(&sender_id));
-        let imported = reader.import_trusted_bundle(&packet)?;
+        assert!(!reader.head(imported)?.objects.contains(&sender_id));
+
         let (reader_id, receipt) = reader.assess_and_deposit(imported, &edition.query)?;
         assert_eq!(reader_id, sender_id);
         assert_eq!(receipt, sender);
@@ -168,14 +168,14 @@ fn review_order_and_another_transcription_preserve_the_reading_and_its_single_wi
     for (variant, count) in [(Reviews::Both, 1), (Reviews::SecondTranscription, 2)] {
         let author = Archive::memory()?;
         let edition = manuscript::seed(&author, variant)?;
-        let mut reader = Archive::memory()?;
+        let reader = Archive::memory()?;
         let mut reversed = edition.query.clone();
         reversed.arguments.reverse();
         for (head, want) in [
             (&edition.original, Standing::Contested),
             (&edition.corrected, Standing::Supported),
         ] {
-            let imported = reader.import_trusted_bundle(&author.export(head, "read")?)?;
+            let imported = reader.merge_head(&author, head.id()?)?;
             let local = reader.head(imported)?;
             let original_order = assess(&reader, &local, &edition.query)?;
             let reverse_order = assess(&reader, &local, &reversed)?;
@@ -194,8 +194,8 @@ fn review_order_and_another_transcription_preserve_the_reading_and_its_single_wi
                 let result = assess(&reader, &local, check)?;
                 assert_eq!(result.result, Some(Standing::Refuted));
                 assert_eq!(
-                    json!(result.branches),
-                    json!([{"documents": 2, "distinct_source_records": 1}])
+                    json!(result.branches[0]),
+                    json!({"records":2,"parents":1,"shared":folio})
                 );
             }
         }
@@ -207,12 +207,12 @@ fn review_order_and_another_transcription_preserve_the_reading_and_its_single_wi
 fn the_erratum_alone_cannot_establish_the_positive_reading() -> Result<()> {
     let author = Archive::memory()?;
     let edition = manuscript::seed(&author, Reviews::ObjectionOnly)?;
-    let mut reader = Archive::memory()?;
+    let reader = Archive::memory()?;
     for (head, want) in [
         (&edition.original, Standing::Refuted),
         (&edition.corrected, Standing::Unresolved),
     ] {
-        let imported = reader.import_trusted_bundle(&author.export(head, "read")?)?;
+        let imported = reader.merge_head(&author, head.id()?)?;
         let receipt = reader.assess_and_deposit(imported, &edition.query)?.1;
         assert!(receipt.horizon_complete && receipt.frontier.is_empty());
         let reviews = reader.discover(

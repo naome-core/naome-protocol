@@ -1,0 +1,4 @@
+kind: change
+body: Help for compare describes both the canonical study input and scheduled arm sequences. Help for question also identifies undecided relations.
+custom:
+  area: CLI

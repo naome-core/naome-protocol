@@ -1,0 +1,5 @@
+kind: upgrade
+body: A numeric field in a relation costs one value node in addition to the unit lookup.
+custom:
+  area: Science
+  action: Recompute affected receipts and allow one additional operation per such field.

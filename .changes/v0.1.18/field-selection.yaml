@@ -1,0 +1,4 @@
+kind: change
+body: A field read accepts distinct qualifiers for the same record after checking the complete set of claim bindings. It still rejects multiple distinct records.
+custom:
+  area: Science

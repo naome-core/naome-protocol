@@ -2,44 +2,91 @@
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Serialize, Serializer};
 use serde_json::{Number, Value};
-use std::{collections::BTreeMap, fmt, marker::PhantomData};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    marker::PhantomData,
+};
+
+/// Use on sets nested in document fields. Reject repeats before losing multiplicity.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "Vec<T>")]
+pub(crate) struct UniqueSet<T: Ord>(pub BTreeSet<T>);
+
+impl<T: Ord> TryFrom<Vec<T>> for UniqueSet<T> {
+    type Error = &'static str;
+
+    fn try_from(values: Vec<T>) -> Result<Self, Self::Error> {
+        let n = values.len();
+        let set = BTreeSet::from_iter(values);
+        (set.len() == n)
+            .then_some(Self(set))
+            .ok_or("duplicate set member")
+    }
+}
+
+pub(crate) fn set<'de, D: Deserializer<'de>, T: Ord + Deserialize<'de>>(
+    input: D,
+) -> Result<BTreeSet<T>, D::Error> {
+    UniqueSet::deserialize(input).map(|items| items.0)
+}
+
+pub(crate) fn sets<'de, D, K, T>(input: D) -> Result<BTreeMap<K, BTreeSet<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Ord + fmt::Debug + Deserialize<'de>,
+    T: Ord + Deserialize<'de>,
+{
+    let groups: BTreeMap<K, UniqueSet<T>> = named(input)?;
+    Ok(groups.into_iter().map(|(k, v)| (k, v.0)).collect())
+}
 
 pub(super) fn fields<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<BTreeMap<String, Value>, D::Error> {
-    input.deserialize_map(UniqueNames(JsonValue))
+    input.deserialize_map(UniqueNames(JsonValue(false), PhantomData))
 }
 
-/// Decode named resources and case IDs before a map can overwrite an earlier entry.
-pub(crate) fn named<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+/// Decode names and record IDs before a map can overwrite an earlier entry.
+pub(crate) fn named<
+    'de,
+    D: Deserializer<'de>,
+    K: Ord + fmt::Debug + Deserialize<'de>,
+    V: Deserialize<'de>,
+>(
     input: D,
-) -> Result<BTreeMap<String, V>, D::Error> {
-    input.deserialize_map(UniqueNames(PhantomData::<V>))
+) -> Result<BTreeMap<K, V>, D::Error> {
+    input.deserialize_map(UniqueNames(PhantomData::<V>, PhantomData))
 }
 
-struct UniqueNames<S>(S);
+struct UniqueNames<S, K>(S, PhantomData<K>);
 
-impl<'de, S: Copy + DeserializeSeed<'de>> Visitor<'de> for UniqueNames<S> {
-    type Value = BTreeMap<String, S::Value>;
+impl<'de, S, K> Visitor<'de> for UniqueNames<S, K>
+where
+    S: Copy + DeserializeSeed<'de>,
+    K: Ord + fmt::Debug + Deserialize<'de>,
+{
+    type Value = BTreeMap<K, S::Value>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an object with unique keys")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let first = map.next_key::<String>()?;
+        let first = map.next_key::<K>()?;
         self.read(map, first)
     }
 }
 
-impl<S> UniqueNames<S> {
+impl<S, K> UniqueNames<S, K> {
     fn read<'de, M: MapAccess<'de>>(
         self,
         mut map: M,
-        mut next: Option<String>,
-    ) -> Result<BTreeMap<String, S::Value>, M::Error>
+        mut next: Option<K>,
+    ) -> Result<BTreeMap<K, S::Value>, M::Error>
     where
         S: Copy + DeserializeSeed<'de>,
+        K: Ord + fmt::Debug + Deserialize<'de>,
     {
         let mut fields = BTreeMap::new();
         while let Some(key) = next {
@@ -68,46 +115,64 @@ enum FirstKey {
     Number,
 }
 
-impl<'de> Deserialize<'de> for FirstKey {
-    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        struct Key;
-        impl<'de> Visitor<'de> for Key {
-            type Value = FirstKey;
+#[derive(Clone, Copy)]
+struct Key(bool);
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object key")
-            }
+impl<'de> DeserializeSeed<'de> for Key {
+    type Value = FirstKey;
+    fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<Self::Value, D::Error> {
+        input.deserialize_newtype_struct("JsonObjectKey", self)
+    }
+}
 
-            fn visit_newtype_struct<D: Deserializer<'de>>(
-                self,
-                key: D,
-            ) -> Result<FirstKey, D::Error> {
-                String::deserialize(key).map(FirstKey::Name)
-            }
+impl<'de> Visitor<'de> for Key {
+    type Value = FirstKey;
 
-            fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<FirstKey, E> {
-                match key {
-                    "$serde_json::private::Number" => Ok(FirstKey::Number),
-                    _ => Ok(FirstKey::Name(key.into())),
-                }
-            }
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object key")
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, key: D) -> Result<FirstKey, D::Error> {
+        if self.0 {
+            key.deserialize_bytes(Key(false))
+        } else {
+            String::deserialize(key).map(FirstKey::Name)
         }
-        input.deserialize_newtype_struct("JsonObjectKey", Key)
+    }
+
+    fn visit_bytes<E: de::Error>(self, key: &[u8]) -> Result<FirstKey, E> {
+        self.visit_str(std::str::from_utf8(key).map_err(E::custom)?)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, key: &'de str) -> Result<FirstKey, E> {
+        match key {
+            "$serde_json::private::Number" => Ok(FirstKey::Number),
+            _ => self.visit_str(key),
+        }
+    }
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<FirstKey, E> {
+        Ok(FirstKey::Name(key.into()))
     }
 }
 
 #[derive(Clone, Copy)]
-struct JsonValue;
+struct JsonValue(bool);
 
 pub(crate) fn value<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Error> {
-    input.deserialize_any(JsonValue)
+    input.deserialize_any(JsonValue(false))
+}
+
+/// A tagged enum buffers its fields before visiting them. With a reader,
+/// only the number marker is borrowed. All actual keys are owned.
+pub(crate) fn buffered<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Error> {
+    input.deserialize_any(JsonValue(true))
 }
 
 impl<'de> DeserializeSeed<'de> for JsonValue {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<Value, D::Error> {
-        value(input)
+        input.deserialize_any(self)
     }
 }
 
@@ -119,19 +184,23 @@ impl<'de> Visitor<'de> for JsonValue {
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
-        let first = match map.next_key::<FirstKey>()? {
+        let first = match map.next_key_seed(Key(self.0))? {
             Some(FirstKey::Number) => {
-                let number = map
+                let mut number: Number = map
                     .next_value::<String>()?
                     .parse()
                     .map_err(de::Error::custom)?;
-                return self.visit_f64(number);
+                canonical_number(&mut number).map_err(de::Error::custom)?;
+                return Ok(Value::Number(number));
             }
             Some(FirstKey::Name(name)) => Some(name),
             None => None,
         };
         Ok(Value::Object(
-            UniqueNames(self).read(map, first)?.into_iter().collect(),
+            UniqueNames(self, PhantomData)
+                .read(map, first)?
+                .into_iter()
+                .collect(),
         ))
     }
 
@@ -161,11 +230,11 @@ impl<'de> Visitor<'de> for JsonValue {
     }
 
     fn visit_i128<E: de::Error>(self, value: i128) -> Result<Value, E> {
-        self.visit_f64(value as f64)
+        Ok(value.into())
     }
 
     fn visit_u128<E: de::Error>(self, value: u128) -> Result<Value, E> {
-        self.visit_f64(value as f64)
+        Ok(value.into())
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
@@ -187,16 +256,80 @@ impl<'de> Visitor<'de> for JsonValue {
     }
 }
 
-/// Apply the research number grammar to both parsed and caller-built fields.
-/// Negative zero is a float even if an arbitrary-precision parser accepts it as i64.
+/// Return the unsigned significant digits and their power of ten. Never
+/// expand an exponent into a run of zeros sized by the submitted number.
+pub(crate) fn decimal_parts(n: &Number) -> serde_json::Result<(String, i64)> {
+    let magnitude = n.as_str().trim_start_matches('-');
+    let (mantissa, exponent) = magnitude.split_once(['e', 'E']).unwrap_or((magnitude, "0"));
+    let exponent = exponent.parse::<i32>().map_err(de::Error::custom)?;
+    let (whole, tail) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = [whole, tail].concat();
+    let significant = digits.trim_start_matches('0');
+    let trimmed = significant.trim_end_matches('0');
+    let power =
+        i64::from(exponent) - tail.len() as i64 + (significant.len() - trimmed.len()) as i64;
+    Ok((trimmed.to_owned(), power))
+}
+
+/// Preserve integer tokens and distinguish decimals from integers. Use the
+/// established display boundaries without converting the coefficient to binary64.
+fn canonical_number(n: &mut Number) -> serde_json::Result<()> {
+    let raw = n.as_str();
+    if raw != "-0" && !raw.contains(['.', 'e', 'E']) {
+        return Ok(());
+    }
+    let (digits, power) = decimal_parts(n)?;
+    let mut text = if raw.starts_with('-') {
+        String::from("-")
+    } else {
+        String::new()
+    };
+    if digits.is_empty() {
+        text.push_str("0.0");
+    } else {
+        let exponent = i32::try_from(power + digits.len() as i64 - 1).map_err(de::Error::custom)?;
+        if !(-5..=15).contains(&exponent) {
+            text.push_str(&digits[..1]);
+            if digits.len() > 1 {
+                text.push('.');
+                text.push_str(&digits[1..]);
+            }
+            text.push_str(&format!("e{exponent:+}"));
+        } else if exponent < 0 {
+            text.push_str("0.");
+            text.extend(std::iter::repeat_n('0', (-exponent - 1) as usize));
+            text.push_str(&digits);
+        } else {
+            let at = exponent as usize + 1;
+            if at >= digits.len() {
+                text.push_str(&digits);
+                text.extend(std::iter::repeat_n('0', at - digits.len()));
+                text.push_str(".0");
+            } else {
+                text.push_str(&digits[..at]);
+                text.push('.');
+                text.push_str(&digits[at..]);
+            }
+        }
+    }
+    if raw != text {
+        *n = text.parse()?;
+    }
+    Ok(())
+}
+
+/// Count containers, including empty ones. Text and scalar values consume no level.
+pub(crate) fn fits_depth(value: &Value, levels: usize) -> bool {
+    match value {
+        Value::Array(values) => levels > 0 && values.iter().all(|v| fits_depth(v, levels - 1)),
+        Value::Object(fields) => levels > 0 && fields.values().all(|v| fits_depth(v, levels - 1)),
+        _ => true,
+    }
+}
+
 pub(super) fn normalize(value: &mut Value) -> serde_json::Result<()> {
     match value {
-        Value::Number(n) if !n.is_u64() && n.as_i64().is_none_or(|i| i >= 0) => {
-            *n = n
-                .as_f64()
-                .and_then(Number::from_f64)
-                .ok_or_else(|| <serde_json::Error as de::Error>::custom("number out of range"))?;
-        }
+        Value::Number(n) => canonical_number(n)?,
         Value::Array(values) => values.iter_mut().try_for_each(normalize)?,
         Value::Object(fields) => {
             fields.sort_keys();
@@ -221,3 +354,90 @@ pub(crate) fn sorted_fields<T: Serialize, S: Serializer>(
     normalize(&mut fields).map_err(serde::ser::Error::custom)?;
     fields.serialize(serializer)
 }
+
+// A real key may be borrowed when decoding a slice or a borrowed Value.
+// Once buffered from an owned reader, only numeric markers can be borrowed.
+pub(crate) struct EnumFields;
+
+impl<'de> Visitor<'de> for EnumFields {
+    type Value = BTreeMap<String, Value>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a typed JSON object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        use std::borrow::Cow;
+        #[derive(serde::Deserialize)]
+        struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
+        let first = map.next_key::<Name>()?.map(|Name(name)| name);
+        let buffered = !matches!(first, Some(Cow::Borrowed(_)));
+        UniqueNames(JsonValue(buffered), PhantomData).read(map, first.map(Cow::into_owned))
+    }
+}
+
+// A derived struct also accepts a positional sequence. These interfaces
+// require named fields. Forward the map directly, preserving duplicate keys
+// and exact numbers for the existing field decoders.
+macro_rules! json_object {
+    ($(#[doc = $doc:expr])* #[derive($($derive:path),*)] $(#[cfg_attr($($cfg:tt)*)])?
+        #[serde(deny_unknown_fields $(, $defaults:ident)?)]
+        $vis:vis struct $name:ident $(<$($param:ident),+>)? { $($fields:tt)* }) => {
+        $(#[doc = $doc])*
+        #[derive($($derive),*)]
+        $(#[cfg_attr($($cfg)*)])?
+        #[serde(deny_unknown_fields $(, $defaults)?)]
+        $vis struct $name $(<$($param),+>)? { $($fields)* }
+
+        impl<'de $($(, $param: serde::Deserialize<'de>)+)?> serde::Deserialize<'de> for $name $(<$($param),+>)? {
+            fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+                struct Object<T>(std::marker::PhantomData<T>);
+                impl<'de $($(, $param: serde::Deserialize<'de>)+)?> serde::de::Visitor<'de> for Object<$name $(<$($param),+>)?> {
+                    type Value = $name $(<$($param),+>)?;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str(concat!("a ", stringify!($name), " object"))
+                    }
+                    fn visit_map<Fields: serde::de::MapAccess<'de>>(self, map: Fields) -> Result<Self::Value, Fields::Error> {
+                        type Target $(<$($param),+>)? = $name $(<$($param),+>)?;
+                        #[derive(serde::Deserialize)]
+                        $(#[cfg_attr($($cfg)*)])?
+                        // Defaults belong to the target, not to the remote decoder.
+                        #[serde(remote = "Target", deny_unknown_fields $(, $defaults, bound(deserialize = ""))?)]
+                        struct Decoder $(<$($param),+>)? { $($fields)* }
+                        Decoder::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    }
+                }
+                input.deserialize_map(Object(std::marker::PhantomData::<Self>))
+            }
+        }
+    };
+}
+pub(crate) use json_object;
+
+// Serde buffers tagged and untagged enums before it visits their fields.
+// Own the real JSON keys before buffering, including from borrowed inputs.
+// Keep the generated decoder private and derive both directions together.
+macro_rules! exact_enum {
+    ($(#[doc = $doc:expr])* #[derive($($derive:path),*)] #[serde($($options:tt)*)]
+        pub enum $name:ident { $($variants:tt)* }) => {
+        $(#[doc = $doc])*
+        #[derive($($derive),*, serde::Serialize)]
+        #[serde($($options)*)]
+        pub enum $name { $($variants)* }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+                use serde::de::Error;
+                type Target = $name;
+                #[derive(serde::Deserialize)]
+                #[serde(remote = "Target", $($options)*)]
+                enum Decoder { $($variants)* }
+                let object = input.deserialize_map($crate::profile::unique_json::EnumFields)?;
+                let bytes = serde_json::to_vec(&object).map_err(D::Error::custom)?;
+                Decoder::deserialize(&mut serde_json::Deserializer::from_reader(bytes.as_slice()))
+                    .map_err(D::Error::custom)
+            }
+        }
+    };
+}
+pub(crate) use exact_enum;

@@ -1,0 +1,4 @@
+kind: change
+body: Archive::explain checks all dependencies in one read transaction. A withdrawal that commits after that view is established takes effect on the next call, even at the same snapshot.
+custom:
+  area: Archive

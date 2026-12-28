@@ -1,15 +1,13 @@
 //! Authenticated archive admission, immutable laboratory lineages and indexed reads.
-mod frame;
-mod replication;
+use crate::store::scalar;
 mod review;
 pub(super) mod tree;
-pub use replication::Pull;
 pub use review::{Federation, Review, ReviewOpenReason, ReviewOutcome};
 pub use tree::PageIo;
 
-use super::{Archive, ObjectAvailability, insert, validate};
+use super::{Archive, ArchiveLimits, ObjectAvailability, insert, validate};
 use crate::{
-    profile::{Document, MEASUREMENT_PROFILE, PROFILE, PUBLIC, READ_ONLY, allows},
+    profile::{Document, PROFILE, PUBLIC, allows},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -21,13 +19,32 @@ use tree::Tree;
 pub const BLOCK: usize = 256 * 1024;
 pub(super) const MAX_INDEXED_EDGES: usize = 4096;
 pub const MEMBERS: usize = 64;
+// Includes the largest set of logical parents, jump pointers, unresolved
+// references, positioned rows and an escaped source name.
+pub(super) const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
+
+/// Absence never authenticates an eventual deposit under the old horizon.
+pub(super) fn absent_policy() -> Id {
+    Id::blob(b"naome-review-withheld")
+}
 pub const BATCH_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Position {
-    pub stream: Id,
-    pub block: u64,
+/// Local evidence for a descriptor, independent of the committed Head.
+/// A point path or a physical predecessor alone carries no full inventory.
+#[derive(Clone, Copy)]
+pub(super) enum Descriptor {
+    Header = -1,
+    Inventory = 0,
+    Rebuilt = 1,
+}
+
+crate::profile::unique_json::json_object! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Position {
+        pub stream: Id,
+        pub block: u64,
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,14 +61,19 @@ pub struct Item {
 }
 impl Item {
     pub fn blob(bytes: Vec<u8>, access: Id) -> Self {
+        Self::new(Id::blob(&bytes), access, Some(bytes))
+    }
+
+    /// Missing bytes and a present empty value have different commitments.
+    pub(crate) fn new(id: Id, access: Id, bytes: Option<Vec<u8>>) -> Self {
         Self {
             member: Member {
-                id: Id::blob(&bytes),
+                id,
                 access,
                 position: None,
-                absent: false,
+                absent: bytes.is_none(),
             },
-            bytes,
+            bytes: bytes.unwrap_or_default(),
         }
     }
 }
@@ -75,14 +97,20 @@ pub struct Head {
 }
 impl Head {
     pub fn manifest(&self) -> Result<super::Manifest> {
+        Ok(self.commitment()?.0)
+    }
+
+    pub(super) fn commitment(&self) -> Result<(super::Manifest, Vec<u8>)> {
         super::inventory::validate_parents(&self.origins)?;
-        Ok(super::Manifest {
+        let bytes = serde_json::to_vec(self)?;
+        let manifest = super::Manifest {
             source: self.source.clone(),
             parents: self.origins.clone(),
             inventory: self.inventory,
             count: self.count,
-            custody: Id::blob(&serde_json::to_vec(self)?),
-        })
+            custody: Id::blob(&bytes),
+        };
+        Ok((manifest, bytes))
     }
 }
 
@@ -102,6 +130,11 @@ fn required(id: Id) -> String {
 fn position(slot: &Position) -> String {
     format!("b/{}/{:016x}", slot.stream, slot.block)
 }
+fn dependency(changes: &mut BTreeMap<String, Id>, references: &mut BTreeSet<Id>, from: Id, to: Id) {
+    changes.insert(format!("r/{to}/{from}"), from);
+    changes.insert(format!("f/{from}/{to}"), to);
+    references.insert(to);
+}
 
 fn last_block(tree: &mut Tree<'_>, head: &Head, stream: Id) -> Result<Option<(u64, Id)>> {
     let prefix = format!("b/{stream}/");
@@ -116,43 +149,81 @@ fn last_block(tree: &mut Tree<'_>, head: &Head, stream: Id) -> Result<Option<(u6
 }
 
 impl Archive {
-    /// Open an existing source for queries or frame export without performing schema or bootstrap writes.
-    pub fn custody_reader(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let db = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
-        let archive = Self { db };
-        archive.with_read_view(|| archive.check_schema())?;
-        Ok(archive)
-    }
-
     pub fn custody_head(&self, id: Id) -> Result<Head> {
         self.custody_head_if_present(id)?
             .context("unadmitted paged head")
     }
 
     pub(super) fn custody_head_if_present(&self, id: Id) -> Result<Option<Head>> {
-        self.custody_head_data(id)?
-            .map(|data| {
-                let h: Head = serde_json::from_slice(&data)?;
-                h.manifest()?.verify(id)?;
-                Ok(h)
-            })
-            .transpose()
+        self.descriptor(id, Descriptor::Rebuilt)
     }
-    fn custody_head_data(&self, id: Id) -> Result<Option<Vec<u8>>> {
-        self.db
-            .prepare_cached("SELECT data FROM custody_heads WHERE id=?")?
-            .query_row([id.to_string()], |r| r.get(0))
-            .optional()
-            .map_err(Into::into)
+    pub(super) fn descriptor(&self, id: Id, minimum: Descriptor) -> Result<Option<Head>> {
+        scalar::<Vec<u8>>(
+            &self.db,
+            "SELECT CASE WHEN length(data)<=?3 THEN data END
+             FROM custody_heads WHERE id=?1 AND rebuilt BETWEEN ?2 AND 1",
+            params![id, minimum as i64, MAX_DESCRIPTOR_BYTES as i64],
+        )
+        .optional()?
+        .map(|data| {
+            let h: Head = serde_json::from_slice(&data)?;
+            let (manifest, canonical) = h.commitment()?;
+            manifest.verify(id)?;
+            ensure!(
+                h.sequence > 0
+                    && (!h.bootstrap || !h.delta.is_empty())
+                    && h.delta.len() <= MEMBERS
+                    && h.delta.iter().all(|member| {
+                        !member.access.is_record()
+                            && (member.position.is_none()
+                                || (!member.absent && !member.id.is_record()))
+                    })
+                    && h.unresolved.len() <= MEMBERS
+                    && h.ancestors.len() == (u64::BITS - (h.sequence - 1).leading_zeros()) as usize
+                    && h.parent == h.ancestors.first().copied()
+                    && h.tree.blob_digest().is_some()
+                    && h.ancestors.iter().all(|i| i.blob_digest().is_some())
+                    && canonical == data,
+                "invalid custody descriptor"
+            );
+            Ok(h)
+        })
+        .transpose()
     }
-    fn custody_head_bytes(&self, id: Id) -> Result<Vec<u8>> {
-        self.custody_head_data(id)?.context("unadmitted paged head")
+    /// Private local branch tips for crash recovery. Historical parents stay addressable.
+    pub fn custody_tips(&self, source: &str, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
+        ensure!((1..=1024).contains(&limit), "invalid tip page size");
+        let mut q = self.db.prepare(
+            "SELECT head FROM custody_tips WHERE source=? AND head>? ORDER BY head LIMIT ?",
+        )?;
+        q.query_and_then(
+            params![
+                source,
+                after.map(|v| v.to_string()).unwrap_or_default(),
+                limit as i64
+            ],
+            |r| Ok(r.get(0)?),
+        )?
+        .collect()
     }
-
+    fn jump(&self, id: Id, level: u32) -> Result<Option<Id>> {
+        Ok(scalar(
+            &self.db,
+            "SELECT ancestor FROM custody_jumps WHERE head=? AND level=?",
+            params![id, level],
+        )
+        .optional()?)
+    }
+    pub(super) fn custody_jumps(&self, mut ancestor: Option<Id>) -> Result<Vec<Id>> {
+        let mut jumps = Vec::new();
+        let mut level = 0;
+        while let Some(a) = ancestor {
+            jumps.push(a);
+            ancestor = self.jump(a, level)?;
+            level += 1;
+        }
+        Ok(jumps)
+    }
     /// Independently authored children of the same parent each retain an addressable head.
     pub fn custody_append(
         &self,
@@ -167,8 +238,20 @@ impl Archive {
             items,
             &parent.into_iter().collect(),
             parent.is_none(),
+            None,
         )?;
-        self.register_snapshot(&self.custody_head(admission.head)?.manifest()?, false)?;
+        self.register_local(
+            &self.custody_head(admission.head)?.manifest()?,
+            parent,
+            parent.is_none() && items.iter().all(|item| !item.member.absent),
+        )?;
+        // A local append supplies its own batch at the exact child pin.
+        // Neither the parent's omissions nor other inherited gaps are filled.
+        if self.has_omissions(admission.head)? {
+            for item in items.iter().filter(|item| !item.member.absent) {
+                self.mark_supplied(admission.head, item.member.id)?;
+            }
+        }
         tx.commit()?;
         Ok(admission)
     }
@@ -180,18 +263,7 @@ impl Archive {
         items: &[Item],
         origins: &BTreeSet<Id>,
         bootstrap_members: bool,
-    ) -> Result<Admission> {
-        self.admit_custody_head(source, parent, items, origins, bootstrap_members, true)
-    }
-
-    fn admit_custody_head(
-        &self,
-        source: &str,
-        parent: Option<Id>,
-        items: &[Item],
-        origins: &BTreeSet<Id>,
-        bootstrap_members: bool,
-        track_tip: bool,
+        mut replay: Option<(Id, &mut ArchiveLimits)>,
     ) -> Result<Admission> {
         ensure!(
             !source.is_empty()
@@ -221,16 +293,13 @@ impl Archive {
         let mut previous_tails = BTreeMap::new();
         let mut added = BTreeSet::new();
         let mut references = BTreeSet::new();
-        let mut pack = Vec::new();
-        let mut slots = Vec::new();
-        // The wire budget covers submitted bytes. Genesis derives its bootstrap locally.
+        // The batch budget covers submitted bytes. Genesis derives its bootstrap locally.
         let total: usize = items.iter().map(|item| item.bytes.len()).sum();
         ensure!(items.len() == 1 || total <= BATCH_BYTES, "paged byte limit");
         let mut edges = 0_usize;
         let public = Id::blob(PUBLIC);
-        let read_only = Id::blob(READ_ONLY);
         let bootstrap = if bootstrap_members {
-            [PUBLIC, READ_ONLY, PROFILE, MEASUREMENT_PROFILE]
+            [PUBLIC, PROFILE]
                 .into_iter()
                 .map(|b| Item::blob(b.to_vec(), public))
                 .collect()
@@ -255,34 +324,22 @@ impl Archive {
                 position: slot,
                 absent,
             } = item.member;
-            if absent {
+            let (access, record) = if absent {
                 ensure!(
                     item.bytes.is_empty() && slot.is_none(),
                     "absent member carries data"
                 );
-                let key = object(id);
-                if let Some(&old) = known.get(&key) {
-                    ensure!(old == access, "conflicting access");
-                    continue;
-                }
-                if let Some(old) = changes.insert(key, access) {
-                    ensure!(old == access, "conflicting access");
-                } else {
-                    added.insert(id);
-                    opaque += 1;
-                    restricted = true;
-                }
-                continue;
-            }
-            let record = validate(id, &item.bytes, access)?;
+                (absent_policy(), None)
+            } else {
+                (access, validate(id, &item.bytes, access)?)
+            };
             if let Some(ref slot) = slot {
                 ensure!(
                     !id.is_record() && !item.bytes.is_empty() && item.bytes.len() <= BLOCK,
                     "invalid raw block"
                 );
                 references.insert(slot.stream);
-                changes.insert(format!("r/{id}/{}", slot.stream), slot.stream);
-                changes.insert(format!("f/{}/{id}", slot.stream), id);
+                dependency(&mut changes, &mut references, slot.stream, id);
                 let key = position(slot);
                 if let Some(&old) = known.get(&key)
                     && old != id
@@ -293,7 +350,7 @@ impl Archive {
                         "only the final stream block can grow"
                     );
                     let (prefix, original_access) =
-                        self.read_member(&mut tree, parent, old, "read")?;
+                        self.read_bound_member(&mut tree, parent, old, "read", replay.as_mut())?;
                     ensure!(
                         access == original_access
                             && item.bytes.len() > prefix.len()
@@ -307,41 +364,44 @@ impl Archive {
                 }
             }
             let key = object(id);
-            if let Some(old) = changes.insert(key.clone(), access) {
-                ensure!(old == access, "conflicting access");
-                continue;
+            let mut prior = known.get(&key).copied();
+            // Repeated absences leave even the existing page path untouched.
+            if !absent || prior.is_none() {
+                prior = changes.insert(key, access).or(prior);
             }
-            if let Some(&old) = known.get(&key) {
+            if let Some(old) = prior {
                 ensure!(old == access, "conflicting access");
                 continue;
             }
             added.insert(id);
-            restricted |= access != public && access != read_only;
-            references.insert(access);
-            if access != id {
-                changes.insert(format!("r/{access}/{id}"), id);
-                changes.insert(format!("f/{id}/{access}"), access);
+            if absent {
+                opaque += 1;
+                restricted = true;
+                continue;
+            }
+            restricted |= access != public;
+            if access == id {
+                references.insert(access);
+            } else {
+                dependency(&mut changes, &mut references, id, access);
             }
             if let Some(record) = record {
-                // Large historical records remain readable. An unindexed edge leaves coverage open.
-                let index_edges = edges.saturating_add(record.edges.len()) <= MAX_INDEXED_EDGES;
+                // A proof page or an unresolved dependency can expose a relationship
+                // even without the record bytes. Only the public grant guarantees
+                // universal reading before the policy itself has been admitted.
+                let index_edges = access == public
+                    && edges.saturating_add(record.edges.len()) <= MAX_INDEXED_EDGES;
                 if index_edges {
                     edges += record.edges.len();
                     match Document::decode(&record) {
                         Ok(doc) if doc.kind == crate::profile::Kind::Notice => {
                             // Only exact endpoints have a complete index. Other notice forms keep
                             // negative statements open until a versioned evaluator handles them.
-                            let endpoints: Vec<_> = doc
+                            if !doc
                                 .inputs
                                 .iter()
-                                .filter(|l| {
-                                    matches!(
-                                        l.role.as_str(),
-                                        "source-version" | "target" | "calibration"
-                                    )
-                                })
-                                .collect();
-                            if endpoints.is_empty() {
+                                .any(|e| crate::profile::notice_endpoint(&e.role))
+                            {
                                 opaque += 1;
                             }
                             for link in &doc.inputs {
@@ -352,29 +412,16 @@ impl Archive {
                         _ => opaque += 1,
                     }
                     for dep in record.inputs() {
-                        changes.insert(format!("r/{dep}/{id}"), id);
-                        changes.insert(format!("f/{id}/{dep}"), dep);
-                        references.insert(dep);
+                        dependency(&mut changes, &mut references, id, dep);
                     }
                 } else {
                     opaque += 1;
                 }
-                let exists: bool = self
-                    .db
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM custody_records WHERE id=?)")?
-                    .query_row([id.to_string()], |r| r.get(0))?;
-                if !exists {
-                    slots.push((id, access, pack.len(), item.bytes.len()));
-                    pack.extend_from_slice(&item.bytes);
-                } else {
-                    super::point::promote(&self.db, &id.to_string())?;
-                }
-            } else {
-                ensure!(
-                    insert(&self.db, id, &item.bytes, access)? == ObjectAvailability::Available,
-                    "payload withdrawn"
-                );
             }
+            ensure!(
+                insert(&self.db, id, &item.bytes, access)? == ObjectAvailability::Available,
+                "payload withdrawn"
+            );
         }
         for &id in &added {
             if known.contains_key(&required(id)) {
@@ -399,29 +446,6 @@ impl Archive {
             }
             changes.insert(key, id);
         }
-        if !slots.is_empty() {
-            self.db
-                .execute("INSERT INTO custody_packs(data) VALUES(?)", [pack])?;
-            let segment = self.db.last_insert_rowid();
-            for (id, access, start, len) in slots {
-                let key = id.to_string();
-                let catalog = self.db.prepare_cached("INSERT INTO objects(id,data,access) VALUES(?,x'',?) ON CONFLICT(id) DO UPDATE SET data=x''
-                 WHERE objects.data IS NOT NULL AND objects.access=excluded.access")?
-                    .execute(params![key, access.to_string()])?;
-                ensure!(catalog == 1, "conflicting custody for packed record");
-                super::point::promote(&self.db, &key)?;
-                self.db
-                    .prepare_cached("INSERT INTO custody_records VALUES(?,?,?,?,?)")?
-                    .execute(params![
-                        key,
-                        segment,
-                        start as i64,
-                        len as i64,
-                        access.to_string()
-                    ])?;
-                super::extents::remove(&self.db, &key)?;
-            }
-        }
         let members = added.iter().map(|id| (id.to_string(), *id)).collect();
         let inventory = tree.apply(previous.as_ref().map(|h| h.inventory), members)?;
         let count = previous.as_ref().map_or(0, |h| h.count) + added.len() as u64;
@@ -442,30 +466,22 @@ impl Archive {
             opaque,
             restricted,
         };
-        let bytes = serde_json::to_vec(&head)?;
-        let manifest = head.manifest()?;
+        let (manifest, bytes) = head.commitment()?;
+        ensure!(
+            bytes.len() <= MAX_DESCRIPTOR_BYTES,
+            "oversized custody descriptor"
+        );
         let id = manifest.id()?;
         if self.db.execute(
-            "INSERT OR IGNORE INTO custody_heads VALUES(?,?)",
-            params![id.to_string(), bytes],
+            "INSERT INTO custody_heads VALUES(?,?,1)
+             ON CONFLICT(id) DO UPDATE SET rebuilt=1 WHERE rebuilt<1",
+            params![id, bytes],
         )? != 0
         {
-            if track_tip {
-                self.db.execute(
-                    "INSERT INTO custody_tips VALUES(?,?)",
-                    params![source, id.to_string()],
-                )?;
-                if let Some(p) = parent {
-                    self.db.execute(
-                        "DELETE FROM custody_tips WHERE source=? AND head=?",
-                        params![source, p.to_string()],
-                    )?;
-                }
-            }
             for (level, ancestor) in head.ancestors.iter().enumerate() {
                 self.db
                     .prepare_cached("INSERT INTO custody_jumps VALUES(?,?,?)")?
-                    .execute(params![id.to_string(), level as i64, ancestor.to_string()])?;
+                    .execute(params![id, level as i64, ancestor])?;
             }
         }
         Ok(Admission {
@@ -475,9 +491,6 @@ impl Archive {
         })
     }
 
-    fn custody_raw(&self, id: Id) -> Result<(Vec<u8>, Id)> {
-        self.raw(id)?.context("unavailable archive member")
-    }
     fn read_member(
         &self,
         tree: &mut Tree<'_>,
@@ -485,32 +498,42 @@ impl Archive {
         id: Id,
         purpose: &str,
     ) -> Result<(Vec<u8>, Id)> {
-        let (bytes, access) = self.read_member_under(tree, h, h.tree, id, purpose)?;
-        super::AccessUse::Purpose(purpose).check_sources(id, &bytes, || {
-            Ok(super::InventoryReader::paged(self, h.manifest()?))
-        })?;
-        Ok((bytes, access))
+        self.read_bound_member(tree, h, id, purpose, None)
     }
 
-    fn read_member_under(
+    fn read_bound_member(
         &self,
         tree: &mut Tree<'_>,
-        inventory: &Head,
-        policy_root: Id,
+        h: &Head,
         id: Id,
         purpose: &str,
+        replay: Option<&mut (Id, &mut ArchiveLimits)>,
     ) -> Result<(Vec<u8>, Id)> {
         let access = tree
-            .get(inventory.tree, &object(id))?
+            .get(h.tree, &object(id))?
             .context("outside inventory")?;
-        ensure!(
-            tree.get(policy_root, &object(access))? == Some(Id::blob(PUBLIC)),
-            "missing access descriptor"
-        );
+        // A complete reconstruction checks the parent's binding using bytes
+        // admitted at the selected head. It grants no reads at the parent.
+        let pin = if let Some((selected, limits)) = replay {
+            limits.charge(self.size(access)?)?;
+            limits.charge(self.size(id)?)?;
+            *selected
+        } else {
+            h.manifest()?.id()?
+        };
+        ensure!(!self.omitted(pin, id)?, "withheld member");
+        for grant in super::grant_chain(access) {
+            ensure!(
+                tree.get(h.tree, &object(grant))? == Some(Id::blob(PUBLIC))
+                    && !self.omitted(pin, grant)?,
+                "missing access descriptor"
+            );
+        }
         self.check_access(access, |p| allows(p, purpose))?;
-        let (data, actual) = self.custody_raw(id)?;
+        let (bytes, actual) = self.raw(id)?.context("unavailable archive member")?;
         ensure!(actual == access, "inconsistent custody descriptor");
-        Ok((data, access))
+        super::AccessUse::Purpose(purpose).check_derivative(id, &bytes)?;
+        Ok((bytes, access))
     }
     /// Read permission and policy of the stream descriptor used for new measurement blocks.
     pub fn custody_stream_access(&self, head: Id, stream: Id) -> Result<Id> {

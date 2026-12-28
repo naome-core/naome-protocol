@@ -1,0 +1,4 @@
+kind: change
+body: Assessment, reassessment and replay list uncertain input corrections in coverage_reasons.unresolved_notice even when the query did not require the notice. The coverage report stays outside the stored receipt.
+custom:
+  area: Assessment

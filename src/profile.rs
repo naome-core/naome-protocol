@@ -1,4 +1,3 @@
-mod measurement;
 mod public_key;
 pub use public_key::PublicKey;
 pub(crate) mod unique_json;
@@ -10,121 +9,118 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const PROFILE: &[u8] = include_bytes!("../spec/kits/research-profile.txt");
-pub const MEASUREMENT_PROFILE: &[u8] = include_bytes!("../spec/kits/measurement-profile.txt");
+/// Maximum nested arrays and objects readable by the research JSON decoder.
+pub const MAX_JSON_DEPTH: usize = 127;
 
-/// Published comparison rules for scoped source corrections.
-pub const TABLE_ROWS: &[u8] = include_bytes!("../spec/kits/table-rows.txt");
-pub const INSTRUMENT_TIME: &[u8] = include_bytes!("../spec/kits/instrument-time.txt");
+pub(crate) static PROFILE_ID: std::sync::LazyLock<Id> =
+    std::sync::LazyLock::new(|| Id::blob(PROFILE));
 
-pub(crate) fn supported_profile(id: Id) -> Option<&'static [u8]> {
-    static PROFILES: std::sync::LazyLock<[(Id, &[u8]); 2]> = std::sync::LazyLock::new(|| {
-        [
-            (Id::blob(PROFILE), PROFILE),
-            (Id::blob(MEASUREMENT_PROFILE), MEASUREMENT_PROFILE),
-        ]
-    });
-    PROFILES
-        .iter()
-        .find_map(|&(profile, bytes)| (profile == id).then_some(bytes))
-}
+pub const PUBLIC: &[u8] = br#"{"purposes":["read"],"version":1}"#;
 
-pub const PUBLIC: &[u8] = br#"{"purposes":["read","train"],"version":1}"#;
-pub const READ_ONLY: &[u8] = br#"{"purposes":["read"],"version":1}"#;
+pub(crate) type RoleKeys = BTreeMap<String, BTreeSet<PublicKey>>;
 
 pub(crate) const RESEARCH_POLICY: &str = "research-policy";
 pub(crate) const CALIBRATION_EVENT_IDENTITY: &str = "calibration-event-identity";
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
-#[repr(u64)]
-pub enum Kind {
-    Profile = 1,
-    Question,
-    Plan,
-    Occurrence,
-    Derivation,
-    Claim,
-    Argument,
-    Assessment,
-    Notice,
-    Decision,
-    Attestation,
-    Mapping,
-    Label,
-    Manifest,
-    Model,
-    Calibration,
-    Guarantee,
-    Projection,
-    Policy,
-    Authority,
-    Closure,
-    Selection,
-    Descriptor,
+pub(crate) const FRESHNESS_SCOPE: &str = "notice-horizon";
+
+// A new record kind needs both a stable wire number and an explicit rule
+// for including it in notice discovery before certifying any exclusion.
+macro_rules! record_kinds {
+    (|$doc:ident| $($kind:ident = $number:literal => $notice:expr,)*) => {
+        #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+        #[repr(u64)]
+        pub enum Kind { $($kind = $number,)* }
+
+        impl Document {
+            pub(crate) fn notice_kind(&self) -> Option<Kind> {
+                let $doc = self;
+                match self.kind { $(Kind::$kind => $notice,)* }.then_some(self.kind)
+            }
+        }
+
+        impl Kind {
+            pub fn decode(n: u64) -> Result<Self> {
+                match n {
+                    $($number => Ok(Self::$kind),)*
+                    _ => bail!("unknown kind"),
+                }
+            }
+        }
+    };
 }
-impl Kind {
-    pub fn decode(n: u64) -> Result<Self> {
-        const ALL: [Kind; 23] = [
-            Kind::Profile,
-            Kind::Question,
-            Kind::Plan,
-            Kind::Occurrence,
-            Kind::Derivation,
-            Kind::Claim,
-            Kind::Argument,
-            Kind::Assessment,
-            Kind::Notice,
-            Kind::Decision,
-            Kind::Attestation,
-            Kind::Mapping,
-            Kind::Label,
-            Kind::Manifest,
-            Kind::Model,
-            Kind::Calibration,
-            Kind::Guarantee,
-            Kind::Projection,
-            Kind::Policy,
-            Kind::Authority,
-            Kind::Closure,
-            Kind::Selection,
-            Kind::Descriptor,
-        ];
-        ALL.iter()
-            .copied()
-            .find(|k| *k as u64 == n)
-            .context("unknown kind")
+
+record_kinds! { |doc|
+    Profile = 1 => false,
+    Question = 2 => false,
+    Plan = 3 => false,
+    Occurrence = 4 => doc.scope == FRESHNESS_SCOPE,
+    Derivation = 5 => false,
+    Claim = 6 => false,
+    Argument = 7 => false,
+    Assessment = 8 => doc.text_field("test") == Some(CALIBRATION_EVENT_IDENTITY),
+    Notice = 9 => true,
+    Decision = 10 => false,
+    Attestation = 11 => true,
+    Mapping = 12 => false,
+    Manifest = 14 => false,
+    Calibration = 16 => false,
+    Guarantee = 17 => false,
+    Projection = 18 => false,
+    Policy = 19 => false,
+    Descriptor = 23 => false,
+}
+
+use unique_json::json_object;
+
+json_object! {
+    #[derive(Debug, Clone, Serialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Document {
+        /// Optional assertion of the research profile ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<Id>,
+        pub kind: Kind,
+        pub subject: String,
+        pub scope: String,
+        #[serde(deserialize_with = "unique_json::fields")]
+        pub fields: BTreeMap<String, Value>,
+        #[serde(default)]
+        pub inputs: Vec<Link>,
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Document {
-    /// An explicit envelope profile. An absent pin lets the writer select the default layout.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<Id>,
-    pub kind: Kind,
-    pub subject: String,
-    pub scope: String,
-    #[serde(deserialize_with = "unique_json::fields")]
-    pub fields: BTreeMap<String, Value>,
-    #[serde(default)]
-    pub inputs: Vec<Link>,
+json_object! {
+    #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Link {
+        pub role: String,
+        pub target: Id,
+        #[serde(default)]
+        pub qualifier: String,
+    }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Link {
-    pub role: String,
-    pub target: Id,
-    #[serde(default)]
-    pub qualifier: String,
-}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DependencyRole {
     Outcome,
     Evidence,
     Audit,
+    History,
     ReceiptContext,
+}
+
+/// Audit links do not participate in source-correction propagation. They
+/// cannot independently bind an observation in a scientific program.
+pub(crate) fn audit_role(role: &str) -> bool {
+    matches!(role, "correction" | "previous-result" | "previous-version")
+}
+
+/// Candidate endpoints for discovery. Admission and scope depend on the notice action.
+pub(crate) fn notice_endpoint(role: &str) -> bool {
+    matches!(role, "target" | "calibration" | "source-version")
 }
 
 impl Document {
@@ -148,45 +144,11 @@ impl Document {
             inputs,
         })
     }
-    pub fn encode(&self, access: Id) -> Result<Record> {
-        if let Some(profile) = self.profile {
-            return self.encode_with_profile(access, profile);
-        }
-        if let Some(fields) = self.measurement_fields() {
-            return self.envelope(MEASUREMENT_PROFILE, fields.encode(self), access);
-        }
-        self.encode_research(access)
-    }
-
-    /// Encode in the declared profile even if another profile accepts the same fields.
-    fn encode_with_profile(&self, access: Id, profile: Id) -> Result<Record> {
-        match supported_profile(profile) {
-            Some(PROFILE) => self.encode_research(access),
-            Some(MEASUREMENT_PROFILE) => {
-                let fields = self
-                    .measurement_fields()
-                    .context("invalid paired measurement")?;
-                self.envelope(MEASUREMENT_PROFILE, fields.encode(self), access)
-            }
-            _ => bail!("unknown profile"),
-        }
-    }
-
-    fn encode_research(&self, access: Id) -> Result<Record> {
-        let body = unique_json::canonical_bytes(serde_json::to_value((
-            &self.subject,
-            &self.scope,
-            &self.fields,
-        ))?)?;
-        self.envelope(PROFILE, Term::Bytes(body), access)
-    }
-    fn measurement_fields(&self) -> Option<measurement::Fields> {
-        if self.kind != Kind::Occurrence {
-            return None;
-        }
-        serde_json::from_value(serde_json::to_value(&self.fields).ok()?).ok()
-    }
-    fn envelope(&self, profile: &[u8], body: Term, access: Id) -> Result<Record> {
+    fn checked_body(&self) -> Result<impl Serialize + '_> {
+        ensure!(
+            self.profile.is_none_or(|id| id == *PROFILE_ID),
+            "unknown profile"
+        );
         ensure!(
             !self.subject.is_empty() && !self.scope.is_empty(),
             "empty subject or scope"
@@ -198,11 +160,24 @@ impl Document {
                 "duplicate or empty role"
             );
         }
+        Ok((&self.subject, &self.scope, &self.fields))
+    }
+
+    pub fn encode(&self, access: Id) -> Result<Record> {
+        // Public fields can be edited directly after construction.
+        // The body tuple and the fields object each occupy one level.
+        ensure!(
+            self.fields
+                .values()
+                .all(|v| unique_json::fits_depth(v, MAX_JSON_DEPTH - 2)),
+            "research JSON depth exceeded"
+        );
+        let body = unique_json::canonical_bytes(serde_json::to_value(self.checked_body()?)?)?;
         Ok(Record {
             kind: self.kind as u64,
-            profile: Id::blob(profile),
+            profile: *PROFILE_ID,
             access,
-            body,
+            body: Term::Bytes(body),
             critical: vec![],
             edges: self
                 .inputs
@@ -221,24 +196,18 @@ impl Document {
     pub fn decode(r: &Record) -> Result<Self> {
         ensure!(r.critical.is_empty(), "unknown critical extension");
         let kind = Kind::decode(r.kind)?;
-        let profile = supported_profile(r.profile).context("unknown profile")?;
-        let (subject, scope, fields) = if profile == PROFILE {
-            let Term::Bytes(bytes) = &r.body else {
-                bail!("invalid research body")
-            };
-            #[derive(Deserialize)]
-            struct Body(
-                String,
-                String,
-                #[serde(deserialize_with = "unique_json::fields")] BTreeMap<String, Value>,
-            );
-            let Body(subject, scope, fields) = serde_json::from_slice(bytes)?;
-            (subject, scope, fields)
-        } else {
-            ensure!(kind == Kind::Occurrence, "invalid measurement kind");
-            measurement::Fields::decode(&r.body)?
+        ensure!(r.profile == *PROFILE_ID, "unknown profile");
+        let Term::Bytes(bytes) = &r.body else {
+            bail!("invalid research body")
         };
-        let mut inputs = Vec::new();
+        #[derive(Deserialize)]
+        struct Body(
+            String,
+            String,
+            #[serde(deserialize_with = "unique_json::fields")] BTreeMap<String, Value>,
+        );
+        let Body(subject, scope, fields) = serde_json::from_slice(bytes)?;
+        let mut inputs = Vec::with_capacity(r.edges.len());
         for e in &r.edges {
             ensure!(e.role == 1, "unknown input role");
             let Term::Array(a) = &e.qualifier else {
@@ -253,7 +222,7 @@ impl Document {
                 qualifier: qualifier.clone(),
             });
         }
-        let mut d = Self {
+        let d = Self {
             profile: None,
             kind,
             subject,
@@ -261,27 +230,52 @@ impl Document {
             fields,
             inputs,
         };
-        let encoded = d.encode_with_profile(r.access, r.profile)?;
-        ensure!(encoded == *r, "noncanonical research record");
-        // Preserve the pin in a typed export when automatic re-import would choose another layout.
-        if profile == PROFILE && d.measurement_fields().is_some() {
-            d.profile = Some(r.profile);
-        }
+        // The envelope and edges are already checked. The unique field reader
+        // sorted nested keys and normalized numbers, including exact decimals.
+        let mut canonical = Vec::with_capacity(bytes.len());
+        serde_json::to_writer(&mut canonical, &d.checked_body()?)?;
+        ensure!(canonical == *bytes, "noncanonical research record");
         Ok(d)
     }
     pub(crate) fn dependency_role(&self, link: &Link) -> DependencyRole {
         match link.role.as_str() {
             "reading" | "outcome" | "outcome-input" => DependencyRole::Outcome,
-            "correction" | "previous-result" | "previous-version" => DependencyRole::Audit,
-            "dependency" | "visible-notice" | "required-notice" | "previous-receipt"
-            | "reassessed-from"
-                if self.kind == Kind::Assessment
-                    && self.fields.contains_key("original_transcript") =>
+            "previous-version"
+                if self.kind == Kind::Profile
+                    && self.scope == crate::science::SCOPE
+                    && link.qualifier.is_empty() =>
             {
-                DependencyRole::ReceiptContext
+                DependencyRole::History
+            }
+            role if audit_role(role) => DependencyRole::Audit,
+            role if self.kind == Kind::Assessment
+                && self.fields.contains_key("original_transcript") =>
+            {
+                match role {
+                    "visible-notice" | "previous-receipt" | "reassessed-from" => {
+                        DependencyRole::History
+                    }
+                    "dependency" | "required-notice" => DependencyRole::ReceiptContext,
+                    _ => DependencyRole::Evidence,
+                }
             }
             _ => DependencyRole::Evidence,
         }
+    }
+
+    /// Comparison history still constrains access. It cannot alone make a
+    /// previous use current. Keep recorded dependencies and required notices.
+    pub(crate) fn active_links(&self) -> impl Iterator<Item = &Link> {
+        self.inputs
+            .iter()
+            .filter(|edge| self.dependency_role(edge) != DependencyRole::History)
+    }
+
+    pub(crate) fn is_premise(&self, edge: &Link) -> bool {
+        matches!(
+            self.dependency_role(edge),
+            DependencyRole::Evidence | DependencyRole::Outcome
+        )
     }
 
     /// Follow scientific outcome inputs and the complete payload of a captured observation.
@@ -303,20 +297,79 @@ impl Document {
             .filter(move |l| l.role == role)
             .map(|l| l.target)
     }
+    pub(crate) fn text_field(&self, key: &str) -> Option<&str> {
+        self.fields.get(key)?.as_str()
+    }
+
+    /// Optional claim fields constrain a source only when they were declared.
+    pub(crate) fn agrees_on(&self, source: &Self, fields: &[impl AsRef<str>]) -> bool {
+        fields.iter().map(AsRef::as_ref).all(|key| {
+            self.fields
+                .get(key)
+                .is_none_or(|v| source.fields.get(key) == Some(v))
+        })
+    }
+
+    pub(crate) fn same_context(&self, other: &Self) -> bool {
+        self.subject == other.subject && self.scope == other.scope
+    }
+
+    pub(crate) fn role_keys(&self) -> Result<RoleKeys> {
+        unique_json::sets(self.raw_field("keys")?).context("invalid keys")
+    }
+
     pub fn one(&self, role: &str) -> Result<Id> {
+        self.optional(role)?
+            .with_context(|| format!("missing {role}"))
+    }
+
+    pub(crate) fn optional(&self, role: &str) -> Result<Option<Id>> {
         let mut r = self.roles(role);
-        let id = r.next().with_context(|| format!("missing {role}"))?;
+        let id = r.next();
         ensure!(r.next().is_none(), "ambiguous {role}");
         Ok(id)
     }
-    pub fn field<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
-        serde_json::from_value(
-            self.fields
-                .get(key)
-                .with_context(|| format!("missing {key}"))?
-                .clone(),
-        )
-        .with_context(|| format!("invalid {key}"))
+    /// A single optional binding with no selector or parameter name.
+    pub(crate) fn unqualified(&self, role: &str) -> Result<Option<Id>> {
+        let mut edges = self.inputs.iter().filter(|e| e.role == role);
+        let edge = edges.next();
+        ensure!(
+            edges.next().is_none() && edge.is_none_or(|e| e.qualifier.is_empty()),
+            "ambiguous {role}"
+        );
+        Ok(edge.map(|e| e.target))
+    }
+
+    /// Borrow an arbitrary JSON subtree without reinterpreting its object keys.
+    pub fn raw_field(&self, key: &str) -> Result<&Value> {
+        self.fields
+            .get(key)
+            .with_context(|| format!("missing {key}"))
+    }
+
+    /// Serde buffers tagged enums in a format that cannot carry i128.
+    /// Keep exact number tokens at the boundary into nested tagged schemas.
+    pub fn structured_field<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
+        serde_json::from_reader(serde_json::to_vec(self.raw_field(key)?)?.as_slice())
+            .with_context(|| format!("invalid {key}"))
+    }
+
+    /// Only omission selects the default. A present null still needs a compatible type.
+    pub(crate) fn field_or_default<'a, T: serde::Deserialize<'a> + Default>(
+        &'a self,
+        key: &str,
+    ) -> Result<T> {
+        self.fields
+            .get(key)
+            .map(T::deserialize)
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .with_context(|| format!("invalid {key}"))
+    }
+
+    /// Decode a typed field. For arbitrary JSON use [Self::raw_field].
+    pub fn field<'a, T: serde::Deserialize<'a>>(&'a self, key: &str) -> Result<T> {
+        T::deserialize(self.raw_field(key)?).with_context(|| format!("invalid {key}"))
     }
 }
 pub fn link(role: &str, target: Id) -> Link {
@@ -326,155 +379,61 @@ pub fn link(role: &str, target: Id) -> Link {
         qualifier: String::new(),
     }
 }
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Access {
-    version: u8,
-    purposes: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "decode_training_grant",
-        skip_serializing_if = "Option::is_none"
-    )]
-    training: Option<TrainingGrant>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct TrainingGrant {
-    project: String,
-    not_before: u64,
-    expires: u64,
+json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Access {
+        version: u8,
+        purposes: Vec<String>,
+    }
 }
 
 impl Access {
-    pub(crate) fn derived() -> Self {
-        Self {
-            version: 1,
-            purposes: vec!["read".into(), "train".into()],
-            training: None,
-        }
-    }
-
-    pub(crate) fn restrict_to(&mut self, bytes: &[u8]) -> Result<()> {
-        let source: Self = serde_json::from_slice(bytes)?;
-        ensure!(source.version == 1, "unknown source access policy");
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let policy: Self = serde_json::from_slice(bytes)?;
+        // A retired purpose invalidates the descriptor, including any
+        // accompanying grants. Never reinterpret it as a custom purpose.
         ensure!(
-            source.purposes.iter().any(|p| p == "read"),
-            "source is unavailable for reading"
+            policy.version == 1 && !policy.purposes.iter().any(|p| p == "train"),
+            "unsupported access descriptor"
         );
-        self.purposes.retain(|p| source.purposes.contains(p));
-        if let Some(grant) = source.training {
-            let active = self.training.get_or_insert_with(|| TrainingGrant {
-                project: grant.project.clone(),
-                not_before: grant.not_before,
-                expires: grant.expires,
-            });
-            active.not_before = active.not_before.max(grant.not_before);
-            active.expires = active.expires.min(grant.expires);
-            if active.project != grant.project
-                || active.project.is_empty()
-                || active.not_before >= active.expires
-            {
-                self.purposes.retain(|p| p != "train");
-            }
-        }
-        if !self.purposes.iter().any(|p| p == "train") {
-            self.training = None;
-        }
-        Ok(())
+        Ok(policy)
     }
 
     pub(crate) fn check_projection(requested: &[u8], sources: &[u8]) -> Result<()> {
-        let grant: Self = serde_json::from_slice(requested)?;
+        let grant = Self::parse(requested)?;
         ensure!(
-            grant
-                .purposes
-                .iter()
-                .all(|p| matches!(p.as_str(), "read" | "train")),
-            "unsupported projection purpose"
-        );
-        if let Some(rule) = &grant.training {
-            ensure!(
-                !rule.project.trim().is_empty()
-                    && rule.not_before < rule.expires
-                    && grant.purposes.iter().any(|p| p == "train"),
-                "invalid projection training grant"
-            );
-        }
-        let mut effective = Self::derived();
-        effective.restrict_to(requested)?;
-        let requested_rights = effective.bytes()?;
-        effective.restrict_to(sources)?;
-        ensure!(
-            effective.bytes()? == requested_rights,
+            !grant.purposes.is_empty()
+                && grant.purposes.iter().all(|p| p == "read")
+                && allows(sources, "read"),
             "projection grant exceeds source permissions"
         );
         Ok(())
     }
-
-    pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
-        // Match the sorted keys of the bootstrap grants and the research JSON grammar.
-        Ok(unique_json::canonical_bytes(serde_json::to_value(self)?)?)
-    }
-}
-
-fn decode_training_grant<'de, D: serde::Deserializer<'de>>(
-    decoder: D,
-) -> Result<Option<TrainingGrant>, D::Error> {
-    TrainingGrant::deserialize(decoder).map(Some)
-}
-
-pub(crate) struct TrainingAccess<'a> {
-    project: Option<&'a str>,
-    pub(crate) checked_at: u64,
-}
-
-impl<'a> TrainingAccess<'a> {
-    pub(crate) fn new(project: Option<&'a str>) -> Result<Self> {
-        ensure!(
-            project.is_none_or(|name| !name.trim().is_empty()),
-            "empty training project"
-        );
-        let checked_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        Ok(Self {
-            project,
-            checked_at,
-        })
-    }
-    pub(crate) fn allows(&self, bytes: &[u8]) -> bool {
-        permits_purpose(
-            bytes,
-            "train",
-            self.project.map(|project| (project, self.checked_at)),
-        )
-    }
 }
 
 pub fn allows(bytes: &[u8], purpose: &str) -> bool {
-    permits_purpose(bytes, purpose, None)
+    Access::parse(bytes).is_ok_and(|policy| policy.purposes.iter().any(|p| p == purpose))
 }
 
-fn permits_purpose(bytes: &[u8], purpose: &str, context: Option<(&str, u64)>) -> bool {
-    let Ok(access) = serde_json::from_slice::<Access>(bytes) else {
-        return false;
-    };
-    if access.version != 1 || !access.purposes.iter().any(|p| p == purpose) {
-        return false;
+/// Point disclosures authorize only an ordinary read. Evidence review
+/// requires a grant at the review cut, including for every payload block.
+#[derive(Clone, Copy)]
+pub(crate) enum AccessUse<'a> {
+    Purpose(&'a str),
+    ReviewRead,
+}
+
+impl AccessUse<'_> {
+    pub(crate) fn permits(self, bytes: &[u8]) -> bool {
+        allows(
+            bytes,
+            match self {
+                Self::Purpose(name) => name,
+                Self::ReviewRead => "read",
+            },
+        )
     }
-    if purpose != "train" {
-        return true;
-    }
-    access.training.is_none_or(|rule| {
-        context.is_some_and(|(project, now)| {
-            !rule.project.is_empty()
-                && rule.project == project
-                && rule.not_before <= now
-                && now < rule.expires
-        })
-    })
 }
 
 pub fn attest(
@@ -520,26 +479,57 @@ pub fn verify_attestation(
     context: &str,
     trusted: &BTreeSet<PublicKey>,
 ) -> Result<()> {
-    ensure!(
-        d.kind == Kind::Attestation && d.one("signed-original")? == target && d.scope == scope,
-        "wrong attestation target or scope"
-    );
-    let key = public_key::verifying_key(&d.subject)?;
-    ensure!(
-        !d.subject.bytes().any(|byte| byte.is_ascii_uppercase()),
-        "noncanonical attestation public key"
-    );
-    ensure!(
-        d.field::<String>("scheme")? == "Ed25519"
-            && d.field::<String>("role")? == role
-            && d.field::<String>("context")? == context
-            && trusted.contains(&key.into()),
-        "untrusted credential or context"
-    );
-    let sig = ed25519_dalek::Signature::from_slice(&hex::decode(d.field::<String>("signature")?)?)?;
-    key.verify_strict(
-        &signature_message(target, &d.subject, scope, role, context)?,
-        &sig,
-    )?;
-    Ok(())
+    d.verify_signature(target, scope, role, context, Some(trusted))
+        .map(drop)
+}
+
+impl Document {
+    /// Identify a genuine research attestation. Discovery can report its signer
+    /// without admitting it. Evaluation supplies the recipient's trusted keys.
+    pub(crate) fn attested_by(
+        &self,
+        target: Id,
+        scope: &str,
+        role: &str,
+        trusted: Option<&BTreeSet<PublicKey>>,
+    ) -> Result<PublicKey> {
+        self.verify_signature(target, scope, role, RESEARCH_POLICY, trusted)
+    }
+
+    pub(crate) fn verify_signature(
+        &self,
+        target: Id,
+        scope: &str,
+        role: &str,
+        context: &str,
+        trusted: Option<&BTreeSet<PublicKey>>,
+    ) -> Result<PublicKey> {
+        ensure!(
+            self.kind == Kind::Attestation
+                && self.one("signed-original")? == target
+                && self.scope == scope,
+            "wrong attestation target or scope"
+        );
+        let key = public_key::verifying_key(&self.subject)?;
+        ensure!(
+            !self.subject.bytes().any(|byte| byte.is_ascii_uppercase()),
+            "noncanonical attestation public key"
+        );
+        let signer = PublicKey::from(key);
+        ensure!(
+            self.field::<String>("scheme")? == "Ed25519"
+                && self.field::<String>("role")? == role
+                && self.field::<String>("context")? == context
+                && trusted.is_none_or(|keys| keys.contains(&signer)),
+            "untrusted credential or context"
+        );
+        let sig = ed25519_dalek::Signature::from_slice(&hex::decode(
+            self.field::<String>("signature")?,
+        )?)?;
+        key.verify_strict(
+            &signature_message(target, &self.subject, scope, role, context)?,
+            &sig,
+        )?;
+        Ok(signer)
+    }
 }

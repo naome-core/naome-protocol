@@ -12,90 +12,148 @@ import tarfile
 import tempfile
 import tomllib
 
+from independent.wire import identifier, read, resolve
+from study_inputs import blind_inputs, check_transcripts, generate
+
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLISHED_PROFILES = {
-    "profile": "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851",
-    "measurement_profile": "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df",
-}
-PUBLISHED_SELECTORS = {
-    "table-rows": "1:1:49a594498e3efaf7158afb0ed6c3b2914fa9cbc80cf7abff242f2e8fa840fb24",
-    "instrument-time": "1:1:bf1727a1ec0ff02dfa411f622a8fbb7945e3479a2569703c3e688c8b1f7ecaa8",
+    "profile": "1:1:48cbf2fa3d839164400f6baf3618033b5ab740a5a0d7a868a7ff347207b29546",
 }
 
 
-def transfer_paged(run, head, prefix, receiver, *, sender=None, limit=16):
+def admit_file(run, head, name, receiver, *selection, sender=None):
     origin = ["--db", sender] if sender else []
-    receive = ["--db", receiver, "import"]
-    pin = ["--expected-head", head]
-    cursor = None
-    for index in range(64):
-        page = f"{prefix}-{index}.json"
-        after = ["--after", cursor] if cursor else []
-        sent = run(*origin, "export", head, page, "--limit", str(limit), *after)
-        accepted = run(*receive, page, *pin)
-        checkpoint = accepted.pop("checkpoint")
-        if checkpoint != run("--db", receiver, "import-status", head)["checkpoint"]:
-            raise ValueError("import did not return the committed receiver checkpoint")
-        if accepted.pop("trust_basis") != "pinned-custody" or accepted != sent:
-            raise ValueError("receiver acknowledged a different exchange range")
-        if index == 1:
-            retry = run(*receive, f"{prefix}-0.json", *pin)
-            if (retry["checkpoint"] != checkpoint or retry["complete"] != accepted["complete"]
-                    or retry["continuation"] != accepted["continuation"]):
-                raise ValueError("repeated delivery changed the exchange checkpoint")
-        if accepted["complete"]:
-            return checkpoint
-        cursor = accepted["continuation"]
-    raise ValueError("paged transfer never completed")
+    report = run(*origin, "extract", head, name, *selection)
+    point = selection if "--member" in selection else ()
+    opened = run("--db", name, "open", head, *point)
+    merge = ["--db", receiver, "merge", name, "--expected-head", head, *point]
+    accepted, = run(*merge)
+    if (opened != accepted or accepted != run(*merge)[0] or report["head"] != head
+            or accepted["head"] != head or accepted["supplied"] != report["supplied"]):
+        raise ValueError("archive verification, admission and retry disagree")
+    return accepted
 
 
-def verify_research_handoff(run, invoke):
-    study = run("trial", "research trial")
+def verify_research_handoff(run, invoke, inputs):
+    study = generate(inputs)
+    suite = inputs / "conformance"
+    with blind_inputs(suite) as blind:
+        submissions = run("suite", blind)
+    check_transcripts(submissions)
+    score = json.loads(invoke("grade", suite, "-", input=json.dumps(submissions).encode(),
+                              stdout=subprocess.PIPE, check=True).stdout)
+    if score["total"] != 37 or score["correct"] != 37:
+        raise ValueError("packaged grader disagrees with the external reference key")
     fixture = study["fixture"]
-    origin = Path("research trial") / "east.sqlite"
-    receiver = "research receiver.sqlite"
+    origin = inputs / "east.nao"
+    receiver = "research receiver.nao"
     initial = fixture["published"]
-    transfer_paged(run, initial, "initial-research", receiver, sender=origin)
+    admit_file(run, initial, "initial-research.nao", receiver, sender=origin)
     receipt = fixture["receipts"][2]
     replay = ["--db", receiver, "replay", receipt, "--require-match"]
-    label = ["--db", receiver, "label", initial, receipt, "synthetic"]
     historical = run(*replay, "--head", initial)
     if not historical["matches"] or historical["head"] != fixture["s0"]:
         raise ValueError("received archive did not replay the historical receipt")
-    if run(*label) != fixture["labels"][2]:
-        raise ValueError("received archive derived a different historical label")
 
+    # Import the first correction separately from the later competing report.
+    corrected = study["S1"]
+    admit_file(run, corrected, "first-correction.nao", receiver, sender=inputs / "west.nao")
     current = run("--db", origin, "snapshot", "release correction review")
-    transfer_paged(run, current, "corrected-research", receiver, sender=origin)
+    admit_file(run, current, "corrected-research.nao", receiver, sender=origin)
     impact = run("--db", receiver, "impact", current, study["N"])
     affected = {item for ids in impact["by_kind"].values() for item in ids}
-    if not set(fixture["labels"]) <= affected:
-        raise ValueError("received correction did not route original labels")
-    if run(*replay, "--head", current) != historical or run(*label) != fixture["labels"][2]:
-        raise ValueError("received correction changed historical replay or label derivation")
+    if not set(fixture["receipts"]) <= affected or fixture["control"] in affected:
+        raise ValueError("received correction did not route original assessments")
+    if run(*replay, "--head", current) != historical:
+        raise ValueError("received correction changed historical replay")
 
     query = fixture["queries"][2]
+    measurement = invoke("--db", receiver, "assess", corrected, "-", input=json.dumps(study["native_queries"][2]).encode(),
+                         stdout=subprocess.PIPE, check=True)
+    revised = json.loads(measurement.stdout)
+    if (revised["id"] != study["corrected_receipts"][2] or revised["receipt"]["result"] != "refuted"
+            or revised["receipt"]["applicable_notices"] != [study["N"]]):
+        raise ValueError("the first correction did not reverse the measurement")
+    checked = run("--db", receiver, "replay", revised["id"], "--head", current, "--require-match")
+    if checked["head"] != corrected or checked["replayed"] != revised["receipt"]:
+        raise ValueError("a later competing correction changed the prior assessment")
     requests = "".join(json.dumps({"head": head, "query": query}) + "\n" for head in (initial, current))
     result = invoke("--db", receiver, "assess-session", input=requests, text=True,
                     stdout=subprocess.PIPE, check=True)
     first, second = [json.loads(line)["ok"] for line in result.stdout.splitlines()]
     if (first["receipt"]["result"] != "supported"
+            or second["receipt"]["result"] != "contested"
+            or set(second["receipt"]["applicable_notices"]) != {study["N"], study["M"]}
             or not second["receipt"]["horizon_complete"]
             or second["notice_scan_work"]["reused_records"] == 0):
         raise ValueError("packaged assessment session did not reuse the received evidence")
 
 
-def verify_readme_targets(read_packaged):
+def verify_readme_targets(read_packaged, cli=None):
     readme = (ROOT / "README.md").read_bytes()
-    paths = ["README.md", *dict.fromkeys(re.findall(r"\]\((spec/[^)]+)\)", readme.decode("utf-8")))]
-    for path in paths:
+    paths = set(re.findall(r"\]\((spec/[^)]+)\)", readme.decode("utf-8")))
+    if "spec/protocol.json" not in paths:
+        raise ValueError("README does not link the technical specification")
+    index = (ROOT / "spec/protocol.json").read_bytes()
+    spec = read(index)
+    with (ROOT / "Cargo.toml").open("rb") as manifest:
+        if spec["version"] != tomllib.load(manifest)["package"]["version"]:
+            raise ValueError("specification version differs from Cargo")
+    paths.update(("README.md", "spec/research-evidence-protocol.tex"))
+    names = spec["modules"]
+    pins = list(names.values()) + list(spec["resources"].values())
+    if len({pin["id"] for pin in pins}) != len(pins):
+        raise ValueError("duplicate specification identity")
+    selectors = {f"spec/{path}": ("--resource", path) for path in spec["resources"]}
+    for name, binding in names.items():
+        if binding["path"] != f"modules/{name}.json":
+            raise ValueError(f"incorrect module path for {name}")
+        selectors[f"spec/{binding['path']}"] = ("--module", name)
+    # Resolve exclusively from the files inside the actual archive. No fallback
+    # to the checkout or to the executable's embedded specification is allowed.
+    packaged = {}
+    for path in sorted(paths | selectors.keys()):
+        if not (ROOT / path).resolve().is_relative_to(ROOT) or "\\" in path or ".." in Path(path).parts:
+            raise ValueError(f"invalid documentation path: {path}")
         try:
             actual = read_packaged(path)
         except (FileNotFoundError, KeyError) as error:
             raise ValueError(f"missing release documentation: {path}") from error
         if actual != (ROOT / path).read_bytes():
             raise ValueError(f"altered release documentation: {path}")
+        if cli and path in selectors and cli(*selectors[path]) != actual:
+            raise ValueError(f"embedded bytes differ: {path}")
+        packaged[path] = actual
+    for name in [*names, None]:
+        pending = [name] if name else list(names)
+        required, assets = set(), set()
+        while pending:
+            module = pending.pop()
+            if module not in required:
+                required.add(module)
+                pending.extend(names[module]["requires"])
+                assets.update(names[module]["resources"])
+        files = assets | {names[item]["path"] for item in required}
+        with tempfile.TemporaryDirectory() as isolated:
+            root = Path(isolated)
+            for path in {"spec/protocol.json"} | {f"spec/{item}" for item in files}:
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(packaged[path])
+            document, resources, loaded = resolve(
+                root / "spec/protocol.json", name, hashlib.sha256(index).hexdigest()
+            )
+            if set(loaded) != required or resources.keys() != assets:
+                raise ValueError("specification dependencies differ from index")
+            if name == "archive" and set(loaded) != {"encoding", "archive"}:
+                raise ValueError("archive requires unrelated modules")
+            options = ["--module", name] if name else []
+            if cli and read(cli("--resolve", *options)) != document:
+                raise ValueError(f"offline resolution differs for {name or 'full edition'}")
+    if resources.keys() != spec["resources"].keys():
+        raise ValueError("unreferenced specification resource")
+    return document
 
 
 def verify(nao, directory, version):
@@ -108,7 +166,10 @@ def verify(nao, directory, version):
     def run(*args):
         return json.loads(invoke(*args, stdout=subprocess.PIPE, check=True).stdout)
 
-    verify_readme_targets(lambda path: (directory / path).read_bytes())
+    def specification(*args):
+        return invoke("specification", *args, stdout=subprocess.PIPE, check=True).stdout
+
+    spec = verify_readme_targets(lambda path: (directory / path).read_bytes(), specification)
 
     version_line = invoke("--version", stdout=subprocess.PIPE, text=True, check=True).stdout
     help_text = invoke("--help", stdout=subprocess.PIPE, text=True, check=True).stdout
@@ -117,76 +178,80 @@ def verify(nao, directory, version):
         raise ValueError(f"unexpected packaged version or help: {version_line.strip()!r}, {usage!r}")
 
     capabilities = run("capabilities")
+    failure = invoke("trial", "retired", capture_output=True)
+    if (failure.returncode != 2 or failure.stdout or json.loads(failure.stderr)["code"] != "invalid_arguments"
+            or (directory / "retired").exists() or (directory / "evidence.nao").exists() or re.search(r"(?m)^ +trial\b", help_text)
+            or "trial" in json.dumps(capabilities).split('"')):
+        raise ValueError("packaged CLI exposes the retired study generator")
+    reject_study_code(nao.read_bytes())
+    encoded = specification()
+    expected = spec["generated"]["capabilities"]
+    expected["version"] = spec["version"]
+    expected["specification"] = {
+        "path": "spec/protocol.json", "id": identifier(encoded),
+    }
+    expected["science"]["specification"] = "spec/protocol.json"
+    if encoded != (directory / "spec/protocol.json").read_bytes() or capabilities != expected:
+        raise ValueError("packaged CLI and technical specification differ")
     if capabilities["version"] != version:
         raise ValueError("packaged executable and source versions differ")
+    if "measurement_profile" in capabilities or (directory / "spec/kits/measurement-profile.txt").exists():
+        raise ValueError("packaged executable or specification retains a retired measurement profile")
     for name, expected in PUBLISHED_PROFILES.items():
         if capabilities[name] != expected:
             raise ValueError(f"packaged executable changed the published {name} identifier")
 
-    for name, expected in PUBLISHED_SELECTORS.items():
-        definition = (directory / "spec" / "kits" / f"{name}.txt").read_bytes()
-        actual = "1:1:" + hashlib.sha256(b"REP-blob\0" + definition).hexdigest()
-        if actual != expected or capabilities["selector_profiles"][name] != expected:
-            raise ValueError(f"packaged selector definition or binding changed for {name}")
+    if "selector_profiles" in capabilities or any(
+        (directory / "spec/kits" / name).exists() for name in ("instrument-time.txt", "table-rows.txt")
+    ):
+        raise ValueError("packaged release retains a built-in selector")
 
     reading = "Kalibrierung bei 80 µm\n".encode()
     (directory / "Messung µ.txt").write_bytes(reading)
     object_id = run("blob", "Messung µ.txt")["id"]
     head = run("snapshot", "release smoke", "--root", object_id)
-    for mode, export_options, import_options, trust in [
-        ("paged", [], ["--expected-head", head], "pinned-custody"),
-        ("json", ["--trusted-bundle"], ["--trust-sender"], "sender-supplied-blob-access"),
-        ("stream", ["--stream"], ["--stream", "--trust-sender"], "sender-supplied-blob-access"),
-    ]:
-        exchange = f"exchange.{mode}"
-        receiver = f"{mode} receiver.sqlite"
-        resolved = f"{mode} reading.txt"
-        run("export", head, exchange, *export_options)
-        imported = run("--db", receiver, "import", exchange, *import_options)
-        if imported["head"] != head or imported["trust_basis"] != trust:
-            raise ValueError(f"{mode} import reported the wrong head or trust basis")
+    for label, selection in [("study", ()), ("point", ("--member", object_id))]:
+        receiver = f"{label} receiver.nao"
+        checked = admit_file(run, head, f"{label}.nao", receiver, *selection)
+        if checked["point_read"] != bool(selection) or checked["complete"] == bool(selection):
+            raise ValueError("wrong archive scope")
+        resolved = f"{label} reading.txt"
         invoke("--db", receiver, "resolve", head, object_id, resolved, check=True)
         if (directory / resolved).read_bytes() != reading:
-            raise ValueError(f"{mode} exchange changed the payload")
+            raise ValueError("different reading after admission")
 
     retired = run("blob", "README.md")["id"]
-    transfer_head = run("snapshot", "paged release qualification", "--root", object_id, "--root", retired)
+    cut = run("snapshot", "selective release", "--root", object_id, "--root", retired)
     invoke("withdraw", retired, check=True)
-    checkpoint = transfer_paged(run, transfer_head, "transfer", "continued receiver.sqlite", limit=1)
-    if checkpoint["omitted"] != 1 or checkpoint["staged_bytes"] != 0:
-        raise ValueError("completed transfer did not account for the withdrawn object")
-    invoke("--db", "continued receiver.sqlite", "resolve", transfer_head, object_id,
-           "continued-reading.txt", check=True)
-    if (directory / "continued-reading.txt").read_bytes() != reading:
-        raise ValueError("continued transfer changed the available payload")
-    unavailable = invoke("--db", "continued receiver.sqlite", "resolve", transfer_head,
-                         retired, "withdrawn.txt", capture_output=True)
-    if unavailable.returncode == 0 or b"unavailable" not in unavailable.stderr:
-        raise ValueError("finished inventory incorrectly supplied withdrawn evidence")
+    view = admit_file(run, cut, "partial.nao", "reader.nao")
+    if view["omitted"] != 1 or view["complete"] or retired not in view["gaps"]:
+        raise ValueError("wrong accounting for a withdrawn member")
+    invoke("--db", "reader.nao", "resolve", cut, object_id, "visible.txt", check=True)
+    if (directory / "visible.txt").read_bytes() != reading:
+        raise ValueError("selection changed the available payload")
+    unavailable = invoke("--db", "reader.nao", "resolve", cut, retired, "withdrawn.txt", capture_output=True)
+    if unavailable.returncode == 0 or (directory / "withdrawn.txt").exists():
+        raise ValueError("withdrawn evidence became available")
 
-    verify_research_handoff(run, invoke)
+    with tempfile.TemporaryDirectory() as external:
+        verify_research_handoff(run, invoke, Path(external))
 
     (directory / "stream.txt").write_bytes(b"instrument capture stream")
     stream = run("blob", "stream.txt")["id"]
     manifest = [{"id": stream, "access": capabilities["public"], "file": "stream.txt"}]
     (directory / "members.json").write_text(json.dumps(manifest), encoding="utf-8")
-    origin = ["--db", "origin.sqlite", "custody"]
-    receiver = ["--db", "receiver.sqlite", "custody"]
+    origin = ["--db", "origin.nao", "custody"]
+    receiver = ["--db", "receiver.nao", "custody"]
     first = run(*origin, "append", "lab", "members.json")["head"]
     captured = run(*origin, "capture", "lab", stream, "Messung µ.txt", "--parent", first)
     tip = captured["head"]
-    invoke(*origin, "share", tip, check=True)
-    run(*origin, "export-step", tip, "first.frame")
-    imported = run(*receiver, "import-step", tip, "first.frame")
-    if imported["head"] != first:
-        raise ValueError("custody import admitted a different first head")
-    transfer = run(*receiver, "pull", "origin.sqlite", tip)
-    if not transfer["complete"] or transfer["batches"] != 1:
-        raise ValueError("custody pull did not finish in one remaining batch")
+    merged = admit_file(run, tip, "measurement.nao", "receiver.nao", sender="origin.nao")
+    if not merged["complete"] or run(*receiver, "head", tip)["parent"] != first:
+        raise ValueError("failed to reconstruct the laboratory history")
     invoke(*receiver, "range", tip, stream, "0", str(len(reading)), "range.bin", check=True)
     if (directory / "range.bin").read_bytes() != reading:
         raise ValueError("custody transfer changed the captured bytes")
-    (directory / "sources.json").write_text(json.dumps([{"head": tip, "db": "receiver.sqlite"}]))
+    (directory / "sources.json").write_text(json.dumps([{"head": tip, "db": "receiver.nao"}]))
     result = run(*receiver, "review", "sources.json", object_id, "--corrections", "--receipt")
     if result["report"]["standing"] != "outside":
         raise ValueError("custody review reported the wrong standing")
@@ -215,7 +280,7 @@ def verify(nao, directory, version):
         raise ValueError("group or other permissions on signing seed")
     if seed.stat().st_size != 32:
         raise ValueError("key generation did not write a 32-byte seed")
-    print(f"Verified {nao.name}: published profiles, archive exchange, custody transfer and review, and key generation")
+    print(f"Verified {nao.name}: profiles, pinned archives, 37 graded cases, correction impact, replay and key generation")
 
 
 def cargo_target_directory():
@@ -223,6 +288,39 @@ def cargo_target_directory():
         ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=ROOT
     )
     return Path(json.loads(metadata)["target_directory"])
+
+
+def reject_study_code(data):
+    for marker in (b"Trial investigators", b"fixture_key", b"Households on the survey roster",
+                   b"MS Alder", b"Least element of a finite set", b"sample-reports", b"raw-change-above",
+                   b"add_adjudicated_archive", b"pub mod fixture", b"ArchiveCommand::Trial",
+                   b"independent-custody", b"non-rider-coverage", b"restricted-theorem"):
+        if marker in data:
+            raise ValueError(f"release contains test material: {marker!r}")
+
+
+def check_source_package(package, name, version):
+    for member in package.getmembers():
+        relative = Path(member.name).relative_to(name)
+        if (relative.parts[0] in ("tests", "tools", "examples", "benches")
+                or relative.suffix == ".nao" or "fixture" in relative.parts or relative.name == "fixture.rs"):
+            raise ValueError(f"test input in crate: {relative}")
+        if relative.suffix in (".rs", ".toml", ".json", ".txt"):
+            with package.extractfile(member) as file:
+                reject_study_code(file.read())
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        package.extractall(root, filter="data")
+        source = root / name
+        subprocess.run(["cargo", "build", "--locked", "--no-default-features", "--lib",
+                        "--manifest-path", source / "Cargo.toml", "--target-dir", cargo_target_directory()],
+                       cwd=ROOT, check=True)
+        subprocess.run(["cargo", "test", "--lib", "--locked",
+                        "--manifest-path", source / "Cargo.toml", "--target-dir", cargo_target_directory()],
+                       cwd=ROOT, check=True)
+        subprocess.run(["cargo", "install", "--locked", "--path", source, "--root", root,
+                        "--target-dir", cargo_target_directory()], cwd=ROOT, check=True)
+        verify(root / "bin" / ("nao.exe" if os.name == "nt" else "nao"), source, version)
 
 
 def source_package():
@@ -242,14 +340,15 @@ def source_package():
                 return member.read()
 
         verify_readme_targets(read_packaged)
-    output = ROOT / "target/source-distribution"
+        check_source_package(package, name, version)
+    output = cargo_target_directory() / "source-distribution"
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(archive, output)
     shutil.copy2(ROOT / "spec/research-evidence-protocol.pdf", output)
     print(f"Staged {archive.name} from {commit}")
 
 
-def package(target, model):
+def package(target):
     rust_version = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True)
     host = next(line.removeprefix("host: ") for line in rust_version.splitlines()
                 if line.startswith("host: "))
@@ -261,14 +360,14 @@ def package(target, model):
     name = "nao.exe" if os.name == "nt" else "nao"
     archive_format = "zip" if os.name == "nt" else "gztar"
     build_directory = cargo_target_directory() / os.environ.get("CARGO_BUILD_TARGET", "")
-    output = ROOT / "target/distribution"
+    output = cargo_target_directory() / "distribution"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="nao-release-") as temporary:
         root = Path(temporary)
         staging = root / "staging"
         staging.mkdir()
         shutil.copy2(build_directory / "release" / name, staging)
-        for path in [ROOT / "LICENSE", ROOT / "README.md", *ROOT.glob("requirements-search*.txt")]:
+        for path in [ROOT / "LICENSE", ROOT / "README.md"]:
             shutil.copy2(path, staging)
         for pattern in metadata["include"]:
             if pattern.startswith("spec/"):
@@ -286,11 +385,15 @@ def package(target, model):
         else:
             shutil.unpack_archive(package_path, unpacked)
         nao = unpacked / name
+        files = {path.relative_to(unpacked).as_posix() for path in unpacked.rglob("*") if path.is_file()}
+        index = json.loads((ROOT / "spec/protocol.json").read_bytes())
+        allowed = {name, "README.md", "LICENSE", "spec/protocol.json",
+                   "spec/research-evidence-protocol.tex", "spec/research-evidence-protocol.pdf"}
+        allowed.update("spec/" + key for key in index["resources"])
+        allowed.update("spec/" + module["path"] for module in index["modules"].values())
+        if files != allowed:
+            raise ValueError(f"unexpected native contents: {files ^ allowed}")
         verify(nao, unpacked, version)
-        if model:
-            from search_qualification import qualify
-
-            qualify(nao)
         with package_path.open("rb") as contents:
             digest = hashlib.file_digest(contents, "sha256").hexdigest()
         (output / f"{package_path.name}.sha256").write_bytes(
@@ -305,9 +408,8 @@ if __name__ == "__main__":
     platform = parser.add_mutually_exclusive_group(required=True)
     platform.add_argument("target", nargs="?")
     platform.add_argument("--source", action="store_true")
-    parser.add_argument("--model", action="store_true")
     args = parser.parse_args()
     if args.source:
         source_package()
     else:
-        package(args.target, args.model)
+        package(args.target)

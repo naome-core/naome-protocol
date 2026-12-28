@@ -1,0 +1,4 @@
+kind: change
+body: A malformed budget in a bootstrap vector fails kit validation even when the expected answer is a decoding error.
+custom:
+  area: Conformance

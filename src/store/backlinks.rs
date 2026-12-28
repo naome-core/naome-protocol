@@ -1,17 +1,11 @@
-//! Candidate reverse links for native custody and verified read exchange.
+//! Candidate reverse links for locally verified custody trees.
 use super::{Archive, InventoryReader};
 use crate::wire::Id;
 use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 
-enum Source {
-    Custody(Id),
-    Exchange(Id),
-}
-
 pub(crate) struct BacklinkIndex {
-    source: Source,
+    root: Id,
     pub(crate) complete: bool,
 }
 
@@ -21,52 +15,13 @@ impl BacklinkIndex {
         &self,
         inventory: &InventoryReader<'_>,
         target: Id,
-        limit: usize,
-    ) -> Result<Vec<Id>> {
-        self.candidates_after(inventory, target, None, limit)
-    }
-
-    fn candidates_after(
-        &self,
-        inventory: &InventoryReader<'_>,
-        target: Id,
         after: Option<Id>,
         limit: usize,
     ) -> Result<Vec<Id>> {
-        match self.source {
-            Source::Custody(root) => {
-                let mut found = Vec::new();
-                let prefix = format!("r/{target}/");
-                let after = after.map(|id| format!("{prefix}{id}"));
-                inventory.tree.borrow_mut().prefix_after(
-                    root,
-                    &prefix,
-                    after.as_deref(),
-                    limit,
-                    &mut found,
-                )?;
-                Ok(found)
-            }
-            Source::Exchange(head) => inventory
-                .tree
-                .borrow()
-                .db
-                .prepare_cached(
-                    "SELECT record FROM archive_exchange_backlinks
-                     WHERE head=? AND target=? AND record>? ORDER BY record LIMIT ?",
-                )?
-                .query_map(
-                    params![
-                        head.to_string(),
-                        target.to_string(),
-                        after.map(|id| id.to_string()).unwrap_or_default(),
-                        i64::try_from(limit)?
-                    ],
-                    |row| row.get::<_, String>(0),
-                )?
-                .map(|row| row?.parse())
-                .collect(),
-        }
+        inventory
+            .tree
+            .borrow_mut()
+            .links(self.root, "r", target, after, limit)
     }
 
     /// Merge sorted backlink lists, keeping one next record per target.
@@ -80,7 +35,7 @@ impl BacklinkIndex {
         let mut after = None;
         let mut advance = move || -> Result<Option<Id>> {
             for target in targets.drain(..) {
-                if let Some(id) = self.candidates_after(inventory, target, after, 1)?.pop() {
+                if let Some(id) = self.candidates(inventory, target, after, 1)?.pop() {
                     next.entry(id).or_default().push(target);
                 }
             }
@@ -97,29 +52,38 @@ impl BacklinkIndex {
 
 impl Archive {
     pub(crate) fn backlink_index(&self, head: Id) -> Result<Option<BacklinkIndex>> {
-        if let Some(proof) = self.custody_head_if_present(head)? {
-            return Ok(Some(BacklinkIndex {
-                source: Source::Custody(proof.tree),
+        Ok(self
+            .custody_head_if_present(head)?
+            .map(|proof| BacklinkIndex {
+                root: proof.tree,
                 complete: proof.opaque == 0,
-            }));
+            }))
+    }
+}
+
+impl InventoryReader<'_> {
+    /// After a complete custody review, look up all notices citing the
+    /// supplied premises, followed by candidate signing records.
+    pub(crate) fn notice_witnesses(
+        &self,
+        root: Id,
+        inputs: &BTreeSet<Id>,
+        mut remaining: usize,
+    ) -> Result<Option<BTreeSet<Id>>> {
+        let mut witnesses = BTreeSet::new();
+        let mut queue = inputs.clone();
+        let mut tree = self.tree.borrow_mut();
+        for direction in ["c", "r"] {
+            let mut candidates = BTreeSet::new();
+            for id in queue {
+                let Some(ids) = tree.complete_links(root, direction, id, &mut remaining)? else {
+                    return Ok(None);
+                };
+                candidates.extend(ids);
+            }
+            queue = candidates;
+            witnesses.extend(&queue);
         }
-        // Pending sessions and membership-only exchanges cannot supply this index.
-        let coverage: Option<bool> = self
-            .db
-            .prepare_cached(
-                "SELECT coalesce(b.seen=s.seen AND b.covered,0) FROM archive_exchange_sessions s
-             LEFT JOIN archive_exchange_backlink_state b ON b.head=s.head
-             WHERE s.head=? AND s.complete AND (
-                 b.head IS NOT NULL OR EXISTS(
-                     SELECT 1 FROM archive_exchange_backlinks l WHERE l.head=s.head
-                 )
-             )",
-            )?
-            .query_row([head.to_string()], |row| row.get(0))
-            .optional()?;
-        Ok(coverage.map(|complete| BacklinkIndex {
-            source: Source::Exchange(head),
-            complete,
-        }))
+        Ok(Some(witnesses))
     }
 }

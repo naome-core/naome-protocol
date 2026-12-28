@@ -1,0 +1,4 @@
+kind: change
+body: A failed review can be graded separately from a missing review when the key identifies the attempted review and any verified signature. It still supplies no signed judgment.
+custom:
+  area: Conformance

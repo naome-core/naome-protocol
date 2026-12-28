@@ -1,0 +1,4 @@
+kind: change
+body: A mapping checks the type of an unknown input before deferring the calculation. This applies to the imported value and additional parameters.
+custom:
+  area: Science

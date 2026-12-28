@@ -1,0 +1,5 @@
+kind: upgrade
+body: An embedding rule selects the profile fields, unit links and boundary trace. The receipt reports both projected values for a verified counterexample and keeps exact decimal or rational conversions.
+custom:
+  area: Assessment
+  action: Replace unit-grid-map with a defined rule. Set frame, projection, limit and unit to the names used in the two profiles. Supply a probe such as ["low","high"] and a reduced target-to-source ratio for nondecimal scales.

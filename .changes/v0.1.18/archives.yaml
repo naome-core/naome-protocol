@@ -1,0 +1,5 @@
+kind: upgrade
+body: The CLI and Rust API use .nao archives for disclosure and reuse. Separate exchange formats, import sessions and replication commands have been removed. A failed merge leaves all input snapshots uncommitted.
+custom:
+  area: Archives
+  action: Use extract to create a fresh archive. Check independently obtained snapshot IDs with open and supply one --expected-head per input to merge. In Rust use Archive::open_for_read for local reads, including custody queries, and Archive::open_verified or merge for foreign evidence. Arrange delivery separately.

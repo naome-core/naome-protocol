@@ -1,0 +1,4 @@
+kind: change
+body: Readers and exports check the public root of a custom grant in the same pinned inventory. A missing grant withholds all dependent members.
+custom:
+  area: Archive

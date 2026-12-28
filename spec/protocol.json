@@ -1,0 +1,92 @@
+{
+  "contract": {
+    "authority": "This edition and its pinned resources define the protocol. The paper is explanatory. The profile bytes are immutable. For this edition use generated.kinds for supported assignments and rules.research for canonical JSON. A historical label in the profile cannot authorize interpretation. No automatic migration or fallback.",
+    "edition": "version is the package version. format identifies this specification layout. It adds no field to an archive or message.",
+    "interfaces": "nao specification returns this index. Use --module NAME for a fragment, --resolve for the complete edition or both to resolve one module with its prerequisites. Use --resource PATH for original bytes from resources. The Rust API exposes specification::module, specification::resolve and specification::resource.",
+    "limits": "Use generated.capabilities for the native limits, method bindings, diagnostics and policy roles. max_items, max_links and related names refer to its science object. Numbers of bytes count octets. Science defaults are under science.default_limits and policy maxima under generated.science_ceilings. For portable methods use science.wasm. For .nao files use the archive object. Interpret each bound as inclusive unless stated otherwise.",
+    "lookup": "Extract schema as a standalone JSON Schema document. Select a root by adding a local $ref, for example {\"$ref\":\"#/$defs/Document\"}. Use schema.$defs for fields and rules for their meaning. For a science Profile select Definition at fields.definition and Op at each step. Look up the corresponding type, op or test in rules.definitions, rules.instructions or rules.observations. For a Policy select Policy. SignedTestPolicy, SignedTestClaim, SignedTestArgument and SignedTestAssessment specialize the four documents in rules.signed_tests. SavedQuery is the canonical original_query, with all defaults materialized.",
+    "name": "NAOME Research Evidence Protocol",
+    "resolution": "Pin the exact protocol.json bytes independently. For a selected module visit requires recursively before the module, once per name. For the complete edition select all modules. Resolve path and listed resources relative to this index, confined to its directory. Reject missing names, cycles, duplicate object keys and mismatched SHA-256 or blob id. Hash exact bytes, including final newlines. Each module is a UTF-8 JSON object fragment of this edition. Starting from the index, merge objects recursively. A repeated key requires two objects, never replace arrays or scalar values. Resolve local schema references against the merged schema root. Ignore unselected metadata for loading. Every selected reference must resolve within this closure. All modules inherit format and version from this index.",
+    "resources": "Paths are relative to spec/. Verify exact bytes using sha256 before interpretation. id is the domain-separated blob ID. The kit contains its own vectors. The vectors sections contain fixed examples, including exact UTF-8 input strings.",
+    "scope": "Schemas describe structural forms for writers. Require the dependent constraints in rules as well, including edge cardinality, exact numeric representation, authority, canonical field order and budgets. Schema acceptance alone grants no admission. Property names are literal. Use arbitrary precision. Reject duplicate research keys before schema validation."
+  },
+  "format": "naome-protocol/1",
+  "modules": {
+    "archive": {
+      "id": "1:1:ee6330ec6503ef2181d465f637f1511568d1db43ed8ccd597afd504037491f8c",
+      "path": "modules/archive.json",
+      "requires": [
+        "encoding"
+      ],
+      "resources": [],
+      "sha256": "dbca71bedbdce9aec689e454227605906cc6a6fe20650a2081f8d3657136d648"
+    },
+    "assessment": {
+      "id": "1:1:0711684ff1dd94a8e402e061a144a20c552e2c94a234cdca98cf49cee0322cbe",
+      "path": "modules/assessment.json",
+      "requires": [
+        "corrections",
+        "archive"
+      ],
+      "resources": [],
+      "sha256": "36087ff04cb3fa7b78ce1eeacd5b894ddc350f128ae9e1b0edf59c2304ff5d9d"
+    },
+    "conformance": {
+      "id": "1:1:a23cf39584450370cfb7e34d8c4d02607867b5b5ebd6b6dc6b9dc190efed572e",
+      "path": "modules/conformance.json",
+      "requires": [
+        "assessment"
+      ],
+      "resources": [],
+      "sha256": "6d3d9e204319e698f6e02ab208da9582f7a414543c5a853a89c0547bb2abe91c"
+    },
+    "corrections": {
+      "id": "1:1:1529cde762bce5d212e33f8c1981850820e40268112a869d64a690720f3745ee",
+      "path": "modules/corrections.json",
+      "requires": [
+        "science"
+      ],
+      "resources": [],
+      "sha256": "8754605ece87ce5fae71b24b693da8f67b4d27eeedec0632022910adf251a533"
+    },
+    "encoding": {
+      "id": "1:1:d5edcea4c0206794d1125b0df652f1d4b8156e0af745c20857489f157cb7c1da",
+      "path": "modules/encoding.json",
+      "requires": [],
+      "resources": [
+        "kits/A.json",
+        "kits/research-profile.txt"
+      ],
+      "sha256": "d8479beeae4e80fe29ef1e63537ee9fa8ae16031ce7add6f0724c9f4158c787e"
+    },
+    "evidence": {
+      "id": "1:1:f41b05a65ce09e2dc8f03589ca05bad5af72c50fd64d2f24d27c66672b3c9d32",
+      "path": "modules/evidence.json",
+      "requires": [
+        "encoding"
+      ],
+      "resources": [],
+      "sha256": "5e2e947605e23211c5f43e2226cb6d6c43190de4be0a8c4e149b0a8331d5a0ac"
+    },
+    "science": {
+      "id": "1:1:2108871dbf7e247a8652426e333b57db98434a3de8b82d7296d549d2e0b66c3c",
+      "path": "modules/science.json",
+      "requires": [
+        "evidence"
+      ],
+      "resources": [],
+      "sha256": "fa4e82df9860d1c87fb886b55c73edce0da8059a695a86d69b8714767f1bf770"
+    }
+  },
+  "resources": {
+    "kits/A.json": {
+      "id": "1:1:175111b44a6bdbf7a33f21d8ddcd470a74cfa1298b03b524bb1ce515edb22583",
+      "sha256": "e4594a9d91d660f202e20757be86fa755781d536c10df08aff62ff35b985aa07"
+    },
+    "kits/research-profile.txt": {
+      "id": "1:1:48cbf2fa3d839164400f6baf3618033b5ab740a5a0d7a868a7ff347207b29546",
+      "sha256": "2b1250c3bfe08dc4255907f23420a0bfd85989dcd71f5b4f40da474599fcd93b"
+    }
+  },
+  "version": "0.1.18"
+}

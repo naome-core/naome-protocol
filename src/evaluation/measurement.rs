@@ -1,53 +1,37 @@
 use super::{
-    AssessmentCoverage, CALIBRATION_IDENTITY_CHECK, EvaluationContext, MeasurementInterval, Method,
-    Receipt, Standing, Status,
+    AssessmentCoverage, EvaluationContext, IntervalTest, Receipt, Status,
     correction::{
         LinkedCalibrationNotice, MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks,
-        require_micrometres,
     },
-    dependency_correction::DependencyCorrection,
+    dependency_correction::{CorrectionImpact, DependencyCorrection},
 };
-use crate::store::{Closure, Snapshot};
+use crate::store::Snapshot;
 use crate::{
-    profile::{DependencyRole, Document, Kind, PublicKey},
+    profile::{Document, Kind},
     wire::Id,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MeasurementCoordinates<'a> {
-    pub(crate) mode: &'a str,
-    pub(crate) event: i64,
-}
+const CALIBRATION_IDENTITY_CHECK: &str = "calibration event identity";
 
-impl<'a> MeasurementCoordinates<'a> {
-    pub(crate) fn parse(mode: Option<&'a Value>, event: Option<&Value>) -> Result<Self> {
-        Ok(Self {
-            mode: mode
-                .and_then(Value::as_str)
-                .context("missing or invalid measurement mode")?,
-            event: event
-                .and_then(Value::as_i64)
-                .context("missing or invalid measurement event")?,
-        })
-    }
-
-    pub(super) fn agrees_with(self, document: &Document) -> bool {
-        document
-            .fields
-            .get("mode")
-            .is_none_or(|v| v.as_str() == Some(self.mode))
-            && document
-                .fields
-                .get("event")
-                .is_none_or(|v| v.as_i64() == Some(self.event))
+impl Receipt {
+    fn calibration_identity(&mut self, notice: Id, signature: Id, identity: &BTreeSet<Id>) {
+        let mut inputs = vec![notice, signature];
+        inputs.extend(identity);
+        self.check(
+            CALIBRATION_IDENTITY_CHECK,
+            Status::Pass,
+            "admitted direct identity evidence under the recipient policy",
+            &inputs,
+        );
     }
 }
 
 #[derive(Default)]
 struct CalibrationDecisions {
+    linked: BTreeMap<Id, BTreeSet<Id>>,
     admitted: BTreeSet<(Id, Id, Id)>,
     excluded: BTreeSet<Id>,
 }
@@ -55,26 +39,34 @@ struct CalibrationDecisions {
 impl CalibrationDecisions {
     fn at_signed_horizon(transcript: Option<&Receipt>, original: &Snapshot) -> Self {
         let mut decisions = Self::default();
-        let Some(receipt) = transcript.filter(|t| t.horizon_complete) else {
+        let Some(receipt) = transcript else {
             return decisions;
         };
         for check in &receipt.checks {
-            if check.test != "notice authority"
+            let Some(id) = check.inputs.first() else {
+                continue;
+            };
+            let applied = receipt.applicable_notices.contains(id);
+            if check.test == CALIBRATION_IDENTITY_CHECK
+                && check.status == Status::Pass
+                && applied
+                && let Some(signature) = check.inputs.get(1)
+                && original.objects.contains(signature)
+            {
+                decisions.linked.entry(*id).or_default().insert(*signature);
+            }
+            if !receipt.horizon_complete
+                || check.test != "notice authority"
+                || !receipt.visible_notices.contains(id)
                 || !check.inputs.iter().all(|id| original.objects.contains(id))
             {
                 continue;
             }
             match (check.status, check.inputs.as_slice()) {
-                (Status::Pass, &[id, signature, report])
-                    if receipt.visible_notices.contains(&id)
-                        && receipt.applicable_notices.contains(&id) =>
-                {
+                (Status::Pass, &[id, signature, report]) if applied => {
                     decisions.admitted.insert((id, signature, report));
                 }
-                (Status::Fail, &[id])
-                    if receipt.visible_notices.contains(&id)
-                        && !receipt.applicable_notices.contains(&id) =>
-                {
+                (Status::Fail, &[id]) if !applied => {
                     decisions.excluded.insert(id);
                 }
                 _ => {}
@@ -91,26 +83,25 @@ impl EvaluationContext<'_, '_> {
         claim: &Document,
         signed_receipt: (Id, Option<&Receipt>),
         original: &Snapshot,
-        lineage: &Closure,
-        out: &mut Receipt,
-        withdrawals: &mut WithdrawalChecks,
+        lineage: &BTreeSet<Id>,
+        assessment: &mut super::Assessment,
     ) -> Result<bool> {
         let (receipt, transcript) = signed_receipt;
-        let keys: BTreeMap<String, BTreeSet<PublicKey>> = self.policy.field("keys")?;
+        let out = &mut assessment.receipt;
+        let withdrawals = &mut assessment.withdrawals;
+        let keys = self.role_keys()?;
         let empty = BTreeSet::new();
         let trusted = keys.get("calibration").unwrap_or(&empty);
-        let evidence = self.evidence_view();
+        let evidence = self.evidence;
         let decisions = CalibrationDecisions::at_signed_horizon(transcript, original);
         let mut pending = false;
         let mut uses = None;
-        for &id in &self.inventory.notices {
-            let doc = &self.inventory.documents[&id];
+        for &id in &self.evidence.inventory.notices {
+            let doc = &self.evidence.inventory.documents[&id];
             let notice = Notice(doc);
             if !notice.in_scope(&claim.scope)
                 || DependencyCorrection::is_correction(doc)
-                || !doc
-                    .roles("calibration")
-                    .any(|cal| lineage.visited.contains(&cal))
+                || !doc.roles("calibration").any(|cal| lineage.contains(&cal))
             {
                 continue;
             }
@@ -130,14 +121,14 @@ impl EvaluationContext<'_, '_> {
             }
             let uses = match &uses {
                 Some(uses) => uses,
-                None => uses.insert(self.delegated_calibration_uses(receipt, claim)?),
+                None => uses.insert(self.delegated_calibration_uses(receipt, claim, lineage)?),
             };
             let mut applicable_uses = Vec::new();
             for calibration in doc.roles("calibration") {
                 for coordinates in uses.get(&calibration).into_iter().flatten() {
                     let applies = notice.calibration_applies(&claim.scope, *coordinates)?;
                     if current.is_some() {
-                        withdrawals.record_calibration(id, calibration, applies);
+                        withdrawals.record_exclusion(id, calibration, !applies);
                     }
                     if applies {
                         applicable_uses.push((calibration, *coordinates));
@@ -174,6 +165,86 @@ impl EvaluationContext<'_, '_> {
             }
             pending = true;
         }
+        let linked = self.linked_calibration_requires_reassessment(
+            &decisions.linked,
+            receipt,
+            lineage,
+            assessment,
+        )?;
+        Ok(pending || linked)
+    }
+
+    fn linked_calibration_requires_reassessment(
+        &self,
+        applied: &BTreeMap<Id, BTreeSet<Id>>,
+        receipt: Id,
+        lineage: &BTreeSet<Id>,
+        assessment: &mut super::Assessment,
+    ) -> Result<bool> {
+        let out = &mut assessment.receipt;
+        let coverage = &mut assessment.coverage_reasons;
+        let evidence = self.evidence;
+        let inventory = evidence.inventory;
+        // Only measurement arguments in the delegated lineage establish actual use.
+        let arguments: Vec<_> = lineage
+            .iter()
+            .copied()
+            .filter(|id| {
+                inventory
+                    .documents
+                    .get(id)
+                    .is_some_and(|document| document.kind == Kind::Argument)
+            })
+            .collect();
+        let mut pending = false;
+        for &id in &inventory.notices {
+            let notice = &inventory.documents[&id];
+            if DependencyCorrection::is_correction(notice) {
+                continue;
+            }
+            let previous = applied.get(&id);
+            let mut uses = self.calibration_identities.affected_uses(
+                &evidence,
+                id,
+                notice,
+                arguments.iter().copied(),
+                evidence.horizon.member_count(),
+                previous,
+            )?;
+            if !uses.unknown.is_empty() {
+                coverage.unresolved_notice.insert(id);
+            }
+            coverage.include_premises(&uses.evidence);
+            let mut frontier = BTreeSet::new();
+            let witnesses = std::mem::take(&mut uses.witnesses);
+            let uses = uses.collect_into(&mut frontier);
+            let applies = !uses.is_empty();
+            let mut same_authority = true;
+            for (target, (signature, proof)) in witnesses {
+                out.calibration_identity(id, signature, &proof.inputs);
+                assessment.withdrawals.record_exclusion(
+                    id,
+                    target,
+                    !applies && frontier.is_empty(),
+                );
+                same_authority &= previous.is_some_and(|ids| ids.contains(&signature));
+            }
+            if applies {
+                out.applicable_notices.insert(id);
+            }
+            if !frontier.is_empty() || previous.is_some() != applies || (applies && !same_authority)
+            {
+                out.frontier.extend(frontier);
+                let mut inputs = vec![receipt, id];
+                inputs.extend(uses);
+                out.unknown(
+                    "delegated calibration applicability",
+                    "delegated receipt requires reassessment of a linked calibration notice",
+                    &inputs,
+                );
+                pending = true;
+            }
+        }
         Ok(pending)
     }
 
@@ -183,15 +254,15 @@ impl EvaluationContext<'_, '_> {
         &'a self,
         receipt: Id,
         claim: &'a Document,
+        lineage: &BTreeSet<Id>,
     ) -> Result<BTreeMap<Id, Vec<MeasurementUse<'a>>>> {
         let mut uses = BTreeMap::<_, Vec<_>>::new();
-        let mut seen = BTreeSet::new();
-        let mut pending = vec![receipt];
-        while let Some(id) = pending.pop() {
-            if !id.is_record() || !seen.insert(id) {
-                continue;
+        crate::store::reachable([receipt], |id, pending| {
+            if !id.is_record() || !lineage.contains(&id) {
+                return Ok(());
             }
             let doc = self
+                .evidence
                 .inventory
                 .documents
                 .get(&id)
@@ -200,51 +271,50 @@ impl EvaluationContext<'_, '_> {
                 Kind::Calibration => {
                     uses.entry(id)
                         .or_default()
-                        .push(MeasurementUse::from_claim(claim));
+                        .push(MeasurementUse::from_reading(claim));
                 }
-                Kind::Argument if doc.argument_method() == Some(Method::SimultaneousBounds) => {
+                Kind::Argument if doc.calibrated() => {
                     let cal_id = doc.one("calibration")?;
                     let calibration = self.doc(cal_id, Kind::Calibration)?;
-                    let MeasurementCoordinates { mode, event } = MeasurementCoordinates::parse(
-                        calibration.fields.get("mode"),
-                        doc.fields.get("event"),
-                    )?;
-                    uses.entry(cal_id)
-                        .or_default()
-                        .push(MeasurementUse::measured(mode, event));
+                    let coordinates = MeasurementUse::calibration_use(doc, Some(calibration));
+                    coordinates.required()?;
+                    uses.entry(cal_id).or_default().push(coordinates);
                 }
-                // A recorded difference uses the positions on the gauge record directly.
-                Kind::Argument if doc.argument_method() == Some(Method::RecordedDifference) => {}
                 Kind::Notice | Kind::Policy | Kind::Attestation => {}
                 _ => pending.extend(
                     doc.inputs
                         .iter()
-                        .filter(|edge| {
-                            matches!(
-                                doc.dependency_role(edge),
-                                DependencyRole::Evidence | DependencyRole::Outcome
-                            )
-                        })
+                        .filter(|edge| doc.is_premise(edge))
                         .map(|edge| edge.target),
                 ),
             }
-        }
+            Ok(())
+        })?;
         Ok(uses)
     }
 
     fn correction_warrant_intact(
         &self,
         [id, signature, report]: [Id; 3],
+        impacts: &mut Vec<CorrectionImpact>,
         measurement: MeasurementUse<'_>,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
         coverage: &mut AssessmentCoverage,
     ) -> Result<bool> {
+        out.check(
+            "notice authority",
+            Status::Pass,
+            "verified Ed25519 signature and matching laboratory evidence",
+            &[id, signature, report],
+        );
         // A correction is discovered at the notice horizon, outside the original argument.
         // Its warrant includes the laboratory evidence and the attestation actually used.
-        let walk = self
-            .horizon
-            .evidence_walk(&[id, signature], None, self.horizon.member_count());
+        let walk = self.evidence.horizon.evidence_walk(
+            &[id, signature],
+            self.evidence.horizon.member_count(),
+            |_, _| false,
+        );
         let premises = &walk.closure;
         out.frontier.extend(premises.frontier.keys());
         if !premises.frontier.is_empty() {
@@ -256,172 +326,134 @@ impl EvaluationContext<'_, '_> {
             );
             return Ok(false);
         }
-        let evidence_view = self.evidence_view();
-        let mut report_blocked = false;
-        for entry in &self.input_corrections {
-            let impact = entry
-                .correction
-                .exposure(&evidence_view, &[report], premises)?;
-            if entry.blocks_use(impact, report, premises, out) {
-                withdrawals.record_calibration_report_correction(entry.id);
-                report_blocked = true;
-            }
-        }
+        let report_blocked = self.corrections_block(report, premises, impacts, out, withdrawals)?;
         let report_challenged = self.challenged(
-            &self.inventory.documents[&id].scope,
+            &self.evidence.inventory.documents[&id].scope,
             &premises.visited,
-            measurement,
+            |_| [measurement],
             out,
             withdrawals,
         )?;
         Ok(!report_blocked && !report_challenged)
     }
 
-    fn calibration_witnesses(
-        &self,
-        id: Id,
-        notice: &Document,
-        first: Id,
-        alternatives: impl Iterator<Item = Id>,
-        measurement: MeasurementUse<'_>,
-    ) -> (Id, Vec<Id>) {
-        let mut alternatives = alternatives.peekable();
-        if alternatives.peek().is_none() {
-            return (first, Vec::new());
-        }
-        let Ok(report) = notice.one("evidence") else {
-            return (first, Vec::new());
-        };
-        // One intact witness suffices. If every path fails, the receipt needs
-        // the reasons for rejecting all the attestations that could support it.
-        let mut rejected = Vec::new();
-        for signature in std::iter::once(first).chain(alternatives) {
-            if matches!(
-                self.correction_warrant_intact(
-                    [id, signature, report],
-                    measurement,
-                    &mut Receipt::default(),
-                    &mut WithdrawalChecks::default(),
-                    &mut AssessmentCoverage::default()
-                ),
-                Ok(true)
-            ) {
-                return (signature, Vec::new());
-            }
-            if signature != first {
-                rejected.push(signature);
-            }
-        }
-        (first, rejected)
-    }
-
     fn applicable(
         &self,
         target: Id,
-        MeasurementCoordinates { mode, event }: MeasurementCoordinates<'_>,
+        measurement: MeasurementUse<'_>,
         scope: &str,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
         coverage: &mut AssessmentCoverage,
-    ) -> Result<Vec<(Id, i64)>> {
-        let measurement = MeasurementUse::measured(mode, event);
-        let evidence = self.evidence_view();
-        let keys = self
-            .policy
-            .field::<BTreeMap<String, BTreeSet<PublicKey>>>("keys");
-        let mut branches = BTreeMap::new();
+    ) -> Result<Vec<Id>> {
+        let direct_keys = self.trusted("calibration");
+        let mut branches = Vec::new();
         let mut correction_applies = false;
-        for &id in &self.inventory.notices {
-            let n = &self.inventory.documents[&id];
+        for &id in &self.evidence.inventory.notices {
+            let n = &self.evidence.inventory.documents[&id];
             out.visible_notices.insert(id);
             if DependencyCorrection::is_correction(n) {
                 continue;
             }
-            let direct = n.roles("calibration").any(|candidate| target == candidate);
-            let ((signature, alternatives), source_calibration) = if direct {
-                let notice = Notice(n);
-                let trusted = keys.as_ref().ok().and_then(|keys| keys.get("calibration"));
-                let mut signatures = trusted
-                    .into_iter()
-                    .flat_map(|keys| evidence.signatures(id, &n.scope, "calibration", keys));
-                let first = signatures.next();
-                if first.is_none() && notice.in_scope(scope) {
-                    let reason = match &keys {
-                        Err(error) => error.to_string(),
-                        Ok(_) if trusted.is_none() => "no admitted authority for role".into(),
-                        Ok(_) => "no admissible calibration signature".into(),
-                    };
-                    out.check("notice authority", Status::Fail, &reason, &[id]);
-                    continue;
-                }
-                let applies = notice.calibration_applies(scope, measurement)?;
-                if first.is_some() {
-                    withdrawals.record_calibration(id, target, applies);
-                }
-                if !applies {
-                    out.check(
-                        "notice applicability",
-                        Status::NotApplicable,
-                        "outside effective scope, mode or event interval",
-                        &[id],
-                    );
-                    continue;
-                }
-                let first = first.context("no admissible calibration signature")?;
-                (
-                    self.calibration_witnesses(id, n, first, signatures, measurement),
-                    target,
-                )
+            let notice = Notice(n);
+            let linked = if n.roles("calibration").any(|candidate| target == candidate) {
+                None
             } else {
-                let Some(linked_notice) = LinkedCalibrationNotice::parse(n) else {
+                let Some(other) = LinkedCalibrationNotice::parse(n) else {
                     continue;
                 };
-                let Some((_, identity)) = self
+                let Some(identity) = self
                     .calibration_identities
-                    .recipients_for(linked_notice.source)
-                    .find(|(recipient, proof)| {
-                        target == *recipient
-                            && proof.recipient_scope == scope
-                            && proof.source_scope == n.scope
-                            && proof.mode == mode
-                    })
+                    .by_source
+                    .get(&other.source)
+                    .and_then(|recipients| recipients.get(scope))
                 else {
                     continue;
                 };
-                let mut signatures = self
-                    .calibration_identities
-                    .correction_keys(&n.scope)
-                    .into_iter()
-                    .flat_map(|keys| {
-                        evidence.signatures(id, &n.scope, linked_notice.signature_role(), keys)
-                    });
-                let Some(first) = signatures.next() else {
-                    out.check(
-                        "notice authority",
-                        Status::Fail,
-                        "no admitted source calibration signature",
-                        &[id],
-                    );
+                if identity.recipient != target
+                    || identity.source_scope != n.scope
+                    || !measurement.matches_mode(&identity.mode)
+                {
                     continue;
+                }
+                Some((other, identity))
+            };
+            let (role, trusted) = match &linked {
+                Some((source, _)) => (
+                    source.signature_role(),
+                    self.calibration_identities.foreign_keys.get(&n.scope),
+                ),
+                None => ("calibration", direct_keys.as_ref().ok().copied()),
+            };
+            let mut signatures = trusted
+                .into_iter()
+                .flat_map(|keys| self.evidence.signatures(id, &n.scope, role, keys));
+            let first = signatures.next();
+            if first.is_none() && (linked.is_some() || notice.in_scope(scope)) {
+                let reason = match (&linked, &direct_keys) {
+                    (Some(_), _) => "no admitted source calibration signature".into(),
+                    (_, Err(error)) => error.to_string(),
+                    _ => "no admissible calibration signature".into(),
                 };
-                let applicability = linked_notice.applicability(measurement);
-                let (sig, alternatives) =
-                    if matches!(applicability, WithdrawalApplicability::Applies)
-                        && !linked_notice.withdrawal
-                    {
-                        self.calibration_witnesses(id, n, first, signatures, measurement)
-                    } else {
-                        (first, Vec::new())
-                    };
-                let mut inputs = vec![id, sig];
-                inputs.extend(&identity.inputs);
+                out.check("notice authority", Status::Fail, &reason, &[id]);
+                continue;
+            }
+            let applicability = if let Some((source, _)) = &linked {
+                source.applicability(measurement)
+            } else if notice.calibration_applies(scope, measurement)? {
+                WithdrawalApplicability::Applies
+            } else {
+                if first.is_some() {
+                    withdrawals.record_exclusion(id, target, true);
+                }
                 out.check(
-                    CALIBRATION_IDENTITY_CHECK,
-                    Status::Pass,
-                    "admitted direct identity evidence under the recipient policy",
-                    &inputs,
+                    "notice applicability",
+                    Status::NotApplicable,
+                    "outside effective scope, mode or event interval",
+                    &[id],
                 );
-                withdrawals.record(id, &[target], &applicability);
+                continue;
+            };
+            let first = first.context("no admissible calibration signature")?;
+            let mut impacts = Vec::new();
+            // The linked identity check must name the actual witness, even
+            // when the subsequent laboratory evidence check fails.
+            let mut alternatives = Vec::new();
+            let mut signatures = signatures.peekable();
+            let accepted = if matches!(applicability, WithdrawalApplicability::Applies)
+                && linked.as_ref().is_none_or(|(source, _)| !source.withdrawal)
+                && signatures.peek().is_some()
+                && let Ok(report) = n.one("evidence")
+            {
+                std::iter::once(first).chain(signatures).find_map(|sig| {
+                    let mut trace = Receipt::default();
+                    let mut uses = WithdrawalChecks::default();
+                    if matches!(
+                        self.correction_warrant_intact(
+                            [id, sig, report],
+                            &mut impacts,
+                            measurement,
+                            &mut trace,
+                            &mut uses,
+                            &mut AssessmentCoverage::default()
+                        ),
+                        Ok(true)
+                    ) {
+                        Some((sig, trace, uses))
+                    } else {
+                        if sig != first {
+                            alternatives.push(sig);
+                        }
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            withdrawals.record(id, target, &applicability);
+            let source_calibration = if let Some((source, identity)) = linked {
+                let signature = accepted.as_ref().map_or(first, |w| w.0);
+                out.calibration_identity(id, signature, &identity.inputs);
                 match applicability {
                     WithdrawalApplicability::Excluded => {
                         out.check(
@@ -433,45 +465,48 @@ impl EvaluationContext<'_, '_> {
                         continue;
                     }
                     WithdrawalApplicability::Unknown(error) => return Err(error),
-                    WithdrawalApplicability::Applies if linked_notice.withdrawal => {
-                        linked_notice
+                    WithdrawalApplicability::Applies if source.withdrawal => {
+                        source
                             .verify_evidence([measurement], |id| self.doc(id, Kind::Occurrence))?;
                         out.applicable_notices.insert(id);
                         out.check(
                             "notice authority",
                             Status::Pass,
                             "verified source calibration withdrawal",
-                            &[id, sig],
+                            &[id, signature],
                         );
                         bail!("linked calibration withdrawn for this use");
                     }
-                    WithdrawalApplicability::Applies => {}
+                    WithdrawalApplicability::Applies => source.source,
                 }
-                ((sig, alternatives), linked_notice.source)
+            } else {
+                target
             };
-            let report = Notice(n)
+            let report = notice
                 .calibration_evidence([(source_calibration, measurement)], |id| {
                     self.doc(id, Kind::Occurrence)
                 })?;
             out.applicable_notices.insert(id);
             correction_applies = true;
-            for sig in std::iter::once(signature).chain(alternatives) {
-                let inputs = [id, sig, report];
-                out.check(
-                    "notice authority",
-                    Status::Pass,
-                    "verified Ed25519 signature and matching laboratory evidence",
-                    &inputs,
-                );
-                if self.correction_warrant_intact(
-                    inputs,
-                    measurement,
-                    out,
-                    withdrawals,
-                    coverage,
-                )? {
-                    branches.insert(id, n.field("bias")?);
-                    break;
+            if let Some((_, trace, uses)) = accepted {
+                out.include_notices(trace);
+                withdrawals.merge(uses);
+                branches.push(id);
+            } else {
+                // A sole signer needs no selection. When all fail, preserve
+                // the complete diagnostics and coverage of every failed route.
+                for sig in std::iter::once(first).chain(alternatives) {
+                    if self.correction_warrant_intact(
+                        [id, sig, report],
+                        &mut impacts,
+                        measurement,
+                        out,
+                        withdrawals,
+                        coverage,
+                    )? {
+                        branches.push(id);
+                        break;
+                    }
                 }
             }
         }
@@ -479,257 +514,102 @@ impl EvaluationContext<'_, '_> {
             !correction_applies || !branches.is_empty(),
             "no applicable calibration correction retains its warrant"
         );
-        Ok(branches.into_iter().collect())
+        Ok(branches)
     }
-    pub(super) fn measurement(
+
+    /// Resolve corrections once, under the recipient's authority and at this
+    /// horizon. The program can observe a case, but cannot select one.
+    pub(super) fn calibration_cases(
         &self,
-        c: &Document,
-        a: &Document,
+        claim: &Document,
+        argument: &Document,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
         coverage: &mut AssessmentCoverage,
-    ) -> Result<Vec<Standing>> {
-        let plan = self.doc(a.one("plan")?, Kind::Plan)?;
-        require_micrometres(plan)?;
-        let witness = self.doc(a.one("release")?, Kind::Occurrence)?;
+    ) -> Result<Vec<Id>> {
+        let Some(id) = argument.optional("calibration")? else {
+            return Ok(Vec::new());
+        };
+        let original = self.doc(id, Kind::Calibration)?;
+        let coordinates = MeasurementUse::calibration_use(argument, Some(original));
+        let (_, event) = coordinates.required()?;
+        let [first, last] = original.field::<[i64; 2]>("interval")?;
         ensure!(
-            plan.subject == c.subject
-                && plan.scope == c.scope
-                && witness.subject == c.subject
-                && witness.scope == c.scope
-                && witness.one("plan")? == a.one("plan")?
-                && witness.field::<u64>("sealed")? < witness.field::<u64>("released")?
-                && witness.field::<bool>("concealed")?,
-            "plan or controlled release mismatch"
-        );
-        ensure!(
-            self.policy.field::<String>("acquisition_basis")? == "admitted-custody",
-            "no acquisition trust basis"
-        );
-        let permitted = [
-            "plan",
-            "release",
-            "calibration",
-            "guarantee",
-            "claim",
-            "reading",
-            "stability",
-        ];
-        ensure!(
-            a.inputs
-                .iter()
-                .all(|l| permitted.contains(&l.role.as_str()) && l.qualifier.is_empty()),
-            "unknown required measurement role or qualifier"
-        );
-        let pred: String = c.field("predicate")?;
-        let spec = Predicate::from_claim(c)?;
-        ensure!(
-            matches_registered_rules(c, plan),
-            "claim and registered rule differ"
-        );
-        let cal_id = a.one("calibration")?;
-        let cal = self.doc(cal_id, Kind::Calibration)?;
-        require_micrometres(cal)?;
-        let coordinates =
-            MeasurementCoordinates::parse(cal.fields.get("mode"), a.fields.get("event"))?;
-        ensure!(
-            coordinates.agrees_with(witness),
-            "controlled release outside the measured event or mode"
-        );
-        let MeasurementCoordinates { mode, event } = coordinates;
-        let [from, to]: [i64; 2] = cal.field("interval")?;
-        ensure!(
-            cal.scope == c.scope && from <= event && event <= to,
+            original.scope == claim.scope
+                && coordinates.agrees_with(original)
+                && coordinates.agrees_with(claim)
+                && coordinates.agrees_with(argument)
+                && (first..=last).contains(&event),
             "calibration out of scope"
         );
-        let g = self.doc(a.one("guarantee")?, Kind::Guarantee)?;
-        ensure!(
-            g.subject == c.subject
-                && g.scope == c.scope
-                && g.field::<String>("type")? == "simultaneous-absolute"
-                && g.one("calibration")? == cal_id,
-            "missing joint-bound warrant"
-        );
-        ensure!(
-            coordinates.agrees_with(g),
-            "error guarantee outside the measured event or mode"
-        );
-        let radius: i64 = g.field("radius")?;
-        ensure!(radius >= 0, "negative error bound");
-        let radius_um = match g.field::<String>("unit")?.as_str() {
-            "um" => i128::from(radius),
-            "mm" => i128::from(radius) * 1000,
-            unit => bail!("unsupported guarantee unit: {unit}"),
-        };
-        let mut changes = Vec::new();
-        let mut gauges = BTreeSet::new();
-        for id in a.roles("reading") {
-            let r = self.doc(id, Kind::Occurrence)?;
-            let gauge: String = r.field("gauge")?;
+        for edge in &argument.inputs {
+            ensure!(edge.qualifier.is_empty(), crate::science::Problem::Invalid);
+            if edge.role == "claim"
+                || edge.role == crate::science::RULE_ROLE
+                || edge.role == "calibration"
+            {
+                continue;
+            }
+            let doc = self
+                .evidence
+                .inventory
+                .documents
+                .get(&edge.target)
+                .context(crate::science::Problem::Unavailable(edge.target))?;
             ensure!(
-                r.subject == c.subject
-                    && r.scope == c.scope
-                    && r.one("calibration")? == cal_id
-                    && r.field::<String>("mode")? == mode
-                    && r.field::<i64>("event")? == event
-                    && r.field::<String>("unit")? == "um"
-                    && !gauge.trim().is_empty()
-                    && gauges.insert(gauge),
-                "incompatible or duplicated gauge"
+                doc.same_context(claim)
+                    && coordinates.agrees_with(doc)
+                    && doc.roles("calibration").all(|cal| cal == id),
+                crate::science::Problem::OutsideScope
             );
-            let [before, after]: [i64; 2] = r.field("positions")?;
-            changes.push(i128::from(after) - i128::from(before));
         }
-        ensure!(changes.len() >= 2, "missing gauge");
-        let stability = self.doc(a.one("stability")?, Kind::Occurrence)?;
+        let cases = self.applicable(id, coordinates, &claim.scope, out, withdrawals, coverage)?;
         ensure!(
-            stability.subject == c.subject
-                && stability.scope == c.scope
-                && stability.field::<bool>("stable")?,
-            "missing stability evidence"
+            cases.iter().all(
+                |notice| self.evidence.inventory.documents[notice].text_field("unit")
+                    == original.text_field("unit")
+            ),
+            "correction and original units disagree"
         );
-        out.check(
-            "acquisition policy",
-            Status::Pass,
-            "accepted local custody provenance under the pinned policy",
-            &[a.one("release")?],
-        );
-        out.check("scope and exposure",Status::Pass,"same displacement, shared calibration, simultaneous absolute guarantees and controlled release",&[cal_id,a.one("plan")?,a.one("release")?,a.one("guarantee")?,a.one("stability")?]);
-        let corrected =
-            self.applicable(cal_id, coordinates, &c.scope, out, withdrawals, coverage)?;
-        let mut biases: Vec<_> = corrected.into_iter().map(|(id, b)| (Some(id), b)).collect();
-        if biases.is_empty() {
-            biases.push((None, cal.field("bias")?))
-        }
-        let mut results = vec![];
-        for (notice, bias) in biases {
-            let mut intervals = vec![];
-            for &d in &changes {
-                let corrected = d - i128::from(bias);
-                intervals.push([corrected - radius_um, corrected + radius_um]);
-            }
-            let mut hull = intervals[0];
-            let mut joint = hull;
-            for &[l, h] in &intervals[1..] {
-                hull = [hull[0].min(l), hull[1].max(h)];
-                joint = [joint[0].max(l), joint[1].min(h)];
-            }
-            let score = spec.score(hull);
-            let standing = spec.claim(joint);
-            out.branches.push(super::ReceiptBranch::Measurement {
-                notice,
-                bias,
-                mode: mode.to_owned(),
-                event,
-                intervals: intervals.into_iter().map(MeasurementInterval).collect(),
-                hull: MeasurementInterval(hull),
-                joint: MeasurementInterval(joint),
-                score,
-                physical: standing,
-            });
-            out.check(
-                "arithmetic replay",
-                Status::Pass,
-                "integer micrometres; subtract differential bias once",
-                &a.roles("reading").collect::<Vec<_>>(),
-            );
-            if super::check_only(&pred) {
-                out.check(&pred, score, "frozen hull rule", &[a.one("plan")?]);
-            } else {
-                if joint[0] > joint[1] {
-                    out.unknown(
-                        "joint consistency",
-                        "incompatible guaranteed intervals",
-                        &[a.one("guarantee")?],
-                    );
-                }
-                results.push(standing)
-            }
-        }
-        Ok(results)
+        Ok(cases)
     }
 }
 
-/// A claim can omit unused scores. Every rule it names can be disclosed by project_hull.
-pub(super) fn matches_registered_rules(claim: &Document, source: &Document) -> bool {
-    ["threshold", "band"].iter().all(|field| {
-        claim
-            .fields
-            .get(*field)
-            .is_none_or(|value| source.fields.get(*field) == Some(value))
-    })
-}
-
-pub(super) enum Predicate {
-    Above(i64),
-    Within([i64; 2]),
-}
-impl Predicate {
-    pub(super) fn display_claim(claim: &Document) -> Option<String> {
-        let predicate = claim.fields.get("predicate")?.as_str()?;
-        if claim.kind != Kind::Claim
-            || !matches!(
-                predicate,
-                "above" | "within" | "score-above" | "score-within"
-            )
-        {
-            return None;
-        }
-        let Ok(rule) = Self::from_claim(claim) else {
-            return Some("Unrecognized measurement proposition".into());
+impl IntervalTest {
+    pub(super) fn display_claim(claim: &Document) -> String {
+        let Ok(rule) = claim
+            .field::<crate::science::Comparison>("compare")
+            .and_then(|c| c.resolve(claim))
+        else {
+            return "Unrecognized measurement proposition".into();
         };
-        let quantity = if super::check_only(predicate) {
+        let unit = claim.text_field("unit").unwrap_or("");
+        let quantity = if claim.score_only() {
             "The scoring hull"
         } else {
-            "The displacement"
+            "The measured value"
         };
-        let relation = match (super::check_only(predicate), rule) {
-            (true, Self::Above(t)) => format!("lies entirely above {t} µm"),
-            (false, Self::Above(t)) => format!("exceeds {t} µm"),
-            (_, Self::Within([a, b])) => format!("lies within [{a}, {b}] µm, inclusive"),
+        let relation = match (claim.score_only(), rule) {
+            (true, Self::Above(t)) => format!("lies entirely above {t} {unit}"),
+            (false, Self::Above(t)) => format!("exceeds {t} {unit}"),
+            (_, Self::Within([a, b])) => format!("lies within [{a}, {b}] {unit}, inclusive"),
         };
         let mut text = format!("{quantity} {relation}");
-        if let Some(mode) = claim.fields.get("mode").and_then(Value::as_str) {
+        if let Some(mode) = claim.text_field("mode") {
             text.push_str(&format!(" in {mode} mode"));
         }
         if let Some(event) = claim.fields.get("event").and_then(Value::as_i64) {
             text.push_str(&format!(" at event {event}"));
         }
         text.push('.');
-        Some(text)
+        text
     }
 
-    pub(super) fn from_claim(c: &Document) -> Result<Self> {
-        require_micrometres(c)?;
-        Ok(match c.field::<String>("predicate")?.as_str() {
-            "above" | "score-above" => Self::Above(c.field("threshold")?),
-            "within" | "score-within" => {
-                let [a, b] = c.field("band")?;
-                ensure!(a <= b, "reversed forecast band");
-                Self::Within([a, b])
-            }
-            _ => bail!("unknown measurement predicate"),
-        })
-    }
-    pub(super) fn score(&self, [l, h]: [i128; 2]) -> Status {
-        let pass = match self {
-            Self::Above(t) => l > i128::from(*t),
-            Self::Within([a, b]) => l >= i128::from(*a) && h <= i128::from(*b),
-        };
-        if pass { Status::Pass } else { Status::Fail }
-    }
-    fn claim(&self, interval: [i128; 2]) -> Standing {
-        let [l, h] = interval;
-        if l > h {
-            return Standing::Unresolved;
-        }
-        if self.score(interval) == Status::Pass {
-            return Standing::Supported;
-        }
-        match self {
-            Self::Above(t) if h <= i128::from(*t) => Standing::Refuted,
-            Self::Within([a, b]) if h < i128::from(*a) || l > i128::from(*b) => Standing::Refuted,
-            _ => Standing::Unresolved,
+    pub(super) fn score(&self, hull: [i128; 2]) -> Status {
+        if self.test(hull, true) == Some(true) {
+            Status::Pass
+        } else {
+            Status::Fail
         }
     }
 }

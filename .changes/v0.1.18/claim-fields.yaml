@@ -1,0 +1,4 @@
+kind: change
+body: An ordinary claim can carry an annotations object without passing it to a rule. Bind the claim with claim-input when a program needs its structured fields. A goal-type link may explicitly name the default goal field.
+custom:
+  area: Scientific claims

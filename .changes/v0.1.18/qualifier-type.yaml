@@ -1,0 +1,4 @@
+kind: change
+body: Binding a relation with a qualifier requires a vocabulary parameter. A generic JSON parameter cannot stand in for it.
+custom:
+  area: Science

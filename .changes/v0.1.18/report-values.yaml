@@ -1,0 +1,4 @@
+kind: change
+body: The text type checks JSON strings and can allow an empty string. The is_integer operation tests whether an exact quantity is integral in its reference unit.
+custom:
+  area: Definitions

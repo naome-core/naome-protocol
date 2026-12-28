@@ -1,0 +1,4 @@
+kind: change
+body: Current review checks withdrawals of a bound origin signature even when the same notice already applies to the signed argument.
+custom:
+  area: Review

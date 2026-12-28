@@ -1,0 +1,4 @@
+kind: change
+body: Use science admit --mapping to authorize a specific calculation across subjects or scopes. Assessments retain the original sources and check challenges in both studies.
+custom:
+  area: Calculation

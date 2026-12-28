@@ -1,0 +1,4 @@
+kind: change
+body: A local signed test can share a name with a protocol check. The grader still requires a separate witness for each visible notice it applies.
+custom:
+  area: Conformance

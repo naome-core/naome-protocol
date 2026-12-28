@@ -1,0 +1,5 @@
+kind: upgrade
+body: Policy readers reject repeated keys in one authority set, repeated names in a required or scientific test set and repeated entries in source_required_for. Different roles can still share a signer.
+custom:
+  area: Assessment
+  action: Remove duplicates within each set before submitting a policy. Reassess affected claims under the corrected policy.

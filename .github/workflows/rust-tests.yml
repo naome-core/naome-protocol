@@ -12,9 +12,6 @@ on:
       package_target:
         type: string
         default: ''
-      model_search:
-        type: boolean
-        default: false
       source_commit:
         type: string
         default: ''
@@ -37,7 +34,7 @@ jobs:
   tests:
     name: Full workspace
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: ${{ inputs.model_search && 60 || 30 }}
+    timeout-minutes: 30
     steps:
       - name: Check the release source input
         if: ${{ inputs.source_commit != '' }}
@@ -97,11 +94,10 @@ jobs:
             cargo test -p protocol-consumer --features "$features" --locked
           done
 
-      - name: Test the independent CLI and semantic search features
+      - name: Test the independent CLI feature
         if: ${{ inputs.profile == 'test' && inputs.runner == 'ubuntu-24.04' }}
         run: |
           cargo test --workspace --no-default-features --features cli --test conformance --locked
-          cargo test --workspace --no-default-features --features semantic-search --lib --test search_media --test search_multilingual --locked
 
       - name: Run protocol and conformance tests
         run: cargo test --workspace --profile "$NAOME_TEST_PROFILE" --all-features --all-targets --locked --no-fail-fast
@@ -126,6 +122,14 @@ jobs:
       - name: Build nao from locked dependencies
         run: cargo build --workspace --profile "$NAOME_TEST_PROFILE" --locked
 
+      - name: Validate the published schema against live exchanges and graded receipts
+        if: ${{ inputs.profile == 'test' && inputs.runner == 'ubuntu-24.04' }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/schema"
+          "$RUNNER_TEMP/schema/bin/python" -m pip install --only-binary=:all: --no-deps -r tools/ci/requirements-specification.txt
+          "$RUNNER_TEMP/schema/bin/python" tools/ci/specification.py target/debug/nao
+          "$RUNNER_TEMP/schema/bin/python" tools/ci/interoperability.py target/debug/nao
+
       - name: Set up Python for release verification
         if: ${{ inputs.package_target != '' }}
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -146,49 +150,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-      - name: Install the qualified inference runtime
-        if: ${{ inputs.model_search }}
-        run: |
-          # The pinned Pillow fix is a source archive. Build the image codecs
-          # used by the search worker and the font support for the PDF fixture.
-          case "$RUNNER_OS" in
-            Linux)
-              sudo apt-get update -qq
-              sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev libwebp-dev libtiff-dev libfreetype-dev
-              ;;
-            macOS)
-              HOMEBREW_NO_AUTO_UPDATE=1 brew install jpeg-turbo webp libtiff freetype
-              ;;
-            Windows)
-              vcpkg install --triplet x64-windows-static-md libjpeg-turbo zlib libwebp 'tiff[core,jpeg,zip]' 'freetype[core]'
-              export JPEG_ROOT="$VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md"
-              export ZLIB_ROOT="$JPEG_ROOT" WEBP_ROOT="$JPEG_ROOT" TIFF_ROOT="$JPEG_ROOT" FREETYPE_ROOT="$JPEG_ROOT"
-              # vcpkg builds zlib 1.4 as libzs.lib. Pillow looks for zlib.lib.
-              libs="$(cygpath -u "$JPEG_ROOT")/lib"
-              cp "$libs/libzs.lib" "$libs/zlib.lib"
-              # Static WebP needs the MSVC build of SharpYUV.
-              test -f "$libs/libsharpyuv.lib"
-              export LINK="$JPEG_ROOT\lib\libsharpyuv.lib"
-              ;;
-          esac
-          if [[ "$RUNNER_OS" != macOS ]]; then
-            python -m pip install --only-binary=:all: --no-deps --index-url https://download.pytorch.org/whl/cpu -r requirements-search-torch.txt
-          fi
-          python -m pip install -r requirements-search.txt
-          python -m pip check
-          python tools/ci/audit_search_runtime.py
-
       - name: Package and test the release download
         if: ${{ inputs.package_target != '' }}
         env:
           PACKAGE_TARGET: ${{ inputs.package_target }}
-          MODEL_SEARCH: ${{ inputs.model_search }}
-        run: |
-          args=()
-          if [[ "$MODEL_SEARCH" == true ]]; then
-            args+=(--model)
-          fi
-          python tools/ci/package_release.py "$PACKAGE_TARGET" "${args[@]}"
+        run: python tools/ci/package_release.py "$PACKAGE_TARGET"
 
       - name: Verify and stage the source package and whitepaper
         if: ${{ inputs.package_target == 'x86_64-unknown-linux-gnu' }}

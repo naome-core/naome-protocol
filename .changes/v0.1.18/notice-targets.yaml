@@ -1,0 +1,4 @@
+kind: change
+body: Explanation pages match notices by target, calibration and source-version links. Citing evidence or a selector alone no longer marks that record as a correction target.
+custom:
+  area: Evidence

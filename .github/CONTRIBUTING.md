@@ -11,7 +11,7 @@ Report suspected vulnerabilities through [private vulnerability reporting](https
 ## Sending a change
 
 1. Fork the repository, branch from current `main` and keep the change focused. Use English for repository content.
-2. Follow [the repository instructions](../AGENTS.md). Test the changed public Rust or CLI behavior with the pinned Rust toolchain and locked dependencies. Document compatibility effects when changing an archive or exchange format.
+2. Follow [the repository instructions](../AGENTS.md). Test the changed public Rust or CLI behavior with the pinned Rust toolchain and locked dependencies. Document compatibility effects when changing the archive format.
 3. Open a pull request to `main` with a short summary of the change and its purpose. Mention relevant issues and share test evidence in the PR discussion. Mark the PR ready when you want a maintainer review.
 4. The maintainer inspects proposed workflows and build inputs before allowing fork CI to run. This permission starts tests. Address review feedback and keep the branch up to date.
 

@@ -1,0 +1,4 @@
+kind: change
+body: A term observation accepts closed values alongside named inputs. An explicit binding still has to match the type of every slot that uses it.
+custom:
+  area: Science

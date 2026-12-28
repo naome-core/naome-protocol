@@ -1,0 +1,5 @@
+kind: upgrade
+body: Joint review now takes explicit parent snapshots. A receipt can still be replayed under its recorded horizon after newer corrections arrive.
+custom:
+  area: Review
+  action: Use join to seal a shared view or pass the additional heads to Archive::review_joint in place of review_releases.

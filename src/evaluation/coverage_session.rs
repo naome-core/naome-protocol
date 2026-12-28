@@ -1,6 +1,6 @@
 use super::{AssessmentReport, MAX_EVALUATION_BYTE_LIMIT, Query, ReadInventory, Receipt};
 use crate::{
-    profile::{Document, supported_profile},
+    profile::{Document, PROFILE, PROFILE_ID},
     store::{Archive, InventoryReader},
     wire::Id,
 };
@@ -54,18 +54,17 @@ impl<'a> AssessmentSession<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Binding {
-    profile: Id,
+struct CachedRecord {
     access: Id,
     bytes: usize,
+    // The active assessment owns the decoded record until commit.
+    document: Option<Document>,
 }
 
 #[derive(Default)]
 pub(super) struct CoverageCache {
-    records: BTreeMap<Id, (Binding, Document)>,
-    bindings: BTreeMap<Id, Binding>,
-    profiles: BTreeMap<Id, bool>,
+    records: BTreeMap<Id, CachedRecord>,
+    profile_verified: Option<bool>,
     work: NoticeScanWork,
     revision: Option<(i64, i64, i64)>,
 }
@@ -82,10 +81,12 @@ impl CoverageCache {
             epoch != withdrawn || (previous != data && deposits <= high_water)
         }) {
             self.records.clear();
+        } else {
+            // A rolled-back assessment never returned its borrowed records.
+            self.records.retain(|_, entry| entry.document.is_some());
         }
         self.revision = Some((data, deposits, withdrawn));
-        self.bindings.clear();
-        self.profiles.clear();
+        self.profile_verified = None;
         self.work = NoticeScanWork::default();
         Ok(())
     }
@@ -103,30 +104,30 @@ impl CoverageCache {
         id: Id,
         bytes: usize,
     ) -> Result<Document> {
-        if let Some((binding, document)) = self.records.remove(&id)
-            && binding.bytes == bytes
+        if let Some(entry) = self.records.get_mut(&id)
+            && let Some(document) = entry.document.take()
+            && entry.bytes == bytes
             && horizon
                 .readable(id)
-                .is_ok_and(|access| access == binding.access)
-            && *self.profiles.entry(binding.profile).or_insert_with(|| {
-                horizon.resolve(binding.profile).is_ok_and(|(raw, _)| {
-                    supported_profile(binding.profile).is_some_and(|profile| raw == profile)
-                })
+                .is_ok_and(|access| access == entry.access)
+            && *self.profile_verified.get_or_insert_with(|| {
+                horizon
+                    .resolve(*PROFILE_ID)
+                    .is_ok_and(|(raw, _)| raw == PROFILE)
             })
         {
-            self.bindings.insert(id, binding);
             self.work.reused_records += 1;
             self.work.reused_record_bytes += bytes;
             return Ok(document);
         }
 
-        let (document, profile, access) = horizon.read_with_binding(id)?;
-        self.bindings.insert(
+        let (document, access) = horizon.read_with_binding(id)?;
+        self.records.insert(
             id,
-            Binding {
-                profile,
+            CachedRecord {
                 access,
                 bytes,
+                document: None,
             },
         );
         self.work.decoded_records += 1;
@@ -135,16 +136,18 @@ impl CoverageCache {
     }
 
     pub(super) fn finish(&mut self, inventory: &mut ReadInventory) -> NoticeScanWork {
-        self.records.clear();
         let mut remaining = MAX_EVALUATION_BYTE_LIMIT;
-        for (id, binding) in std::mem::take(&mut self.bindings) {
-            if binding.bytes <= remaining
-                && let Some(document) = inventory.documents.remove(&id)
+        self.records.retain(|id, entry| {
+            if entry.document.is_none()
+                && entry.bytes <= remaining
+                && let Some(document) = inventory.documents.remove(id)
             {
-                remaining -= binding.bytes;
-                self.records.insert(id, (binding, document));
+                remaining -= entry.bytes;
+                entry.document = Some(document);
+                return true;
             }
-        }
+            false
+        });
         self.work
     }
 }

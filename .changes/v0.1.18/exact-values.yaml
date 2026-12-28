@@ -1,0 +1,5 @@
+kind: upgrade
+body: Research fields retain exact integer and decimal digits before hashing. Quantities accept exact JSON numbers and reduced signed 128-bit fractions. Calculations fail explicitly when the reduced result does not fit. The portable numeric interface retains its signed 64-bit limit.
+custom:
+  area: Scientific values
+  action: Read exact numeric tokens without binary floating-point conversion. Check IDs and signatures again for inputs that previously rounded. Express an approximate reading with a defined type that includes its uncertainty.

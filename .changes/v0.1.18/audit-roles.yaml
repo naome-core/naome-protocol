@@ -1,0 +1,5 @@
+kind: upgrade
+body: Rules reject correction, previous-result and previous-version as observation roles. A record linked only for audit cannot supply a current observation that escapes source corrections.
+custom:
+  area: Assessment
+  action: Use a separate operand role for current observations. Keep the audit link when the same record also documents history.

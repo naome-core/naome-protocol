@@ -1,0 +1,4 @@
+kind: change
+body: A later matching edge cannot override an exhausted calculation budget. A failed portable call still counts toward the shared fuel allowance and the recorded calls.
+custom:
+  area: Science

@@ -1,30 +1,19 @@
 //! Bounded custody commands for independently pinned lab lineages.
 use super::*;
-use crate::store::custody::{BATCH_BYTES, BLOCK, Federation, Item, MEMBERS, Member, Position};
+use crate::store::custody::{BATCH_BYTES, BLOCK, Federation, Item, MEMBERS, Position};
 use anyhow::Context;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-// Build this command group after the top-level builder returns, including in debug builds
-// on hosts with a 1 MiB main-thread stack.
-pub struct Arguments(pub Command);
-impl clap::Args for Arguments {
+// DeferredArgs constructs this command group outside the top-level parser's stack frame.
+impl clap::Args for Command {
     fn augment_args(cmd: clap::Command) -> clap::Command {
-        cmd.subcommand_required(true)
-            .defer(Command::augment_subcommands)
+        Self::augment_subcommands(cmd.subcommand_required(true))
     }
     fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
-        cmd.defer(Command::augment_subcommands_for_update)
+        Self::augment_subcommands_for_update(cmd)
     }
 }
-impl clap::FromArgMatches for Arguments {
-    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        Ok(Self(Command::from_arg_matches(matches)?))
-    }
-    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
-        self.0.update_from_arg_matches(matches)
-    }
-}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Admit up to 64 members from a JSON array of {id,access,position,file}.
@@ -60,15 +49,6 @@ pub enum Command {
         #[arg(long)]
         access: Option<Id>,
     },
-    /// Export the next portable delta and its verified path to the selected tip.
-    ExportStep {
-        head: Id,
-        output: PathBuf,
-        #[arg(long)]
-        after: Option<Id>,
-    },
-    /// Atomically admit one portable delta for an independently pinned target.
-    ImportStep { head: Id, file: PathBuf },
     /// List private branch tips for one local source.
     Tips {
         source: String,
@@ -79,21 +59,12 @@ pub enum Command {
     },
     /// Inspect a locally retained structural review receipt.
     Receipt { id: Id },
-    /// Inspect the immutable tip descriptor and its bounded delta.
-    Head { head: Id },
-    /// Permit replication of this exact tip, including its verified ancestry.
-    Share { head: Id },
-    /// Retract local permission for further pulls of this tip.
-    Retract { head: Id },
-    /// Advance by a bounded number of verified deltas from a local custody file.
-    Pull {
-        origin: PathBuf,
+    /// Inspect a locally reconstructed custody descriptor.
+    Head {
         head: Id,
-        #[arg(long, default_value_t = 1)]
-        batches: usize,
-        /// Pull to this exact target, committing each batch and retaining a resumable cursor.
-        #[arg(long, conflicts_with = "batches")]
-        until_complete: bool,
+        /// Verify only the snapshot manifest, including intermediate parents of a joint view.
+        #[arg(long)]
+        manifest: bool,
     },
     /// Read exactly the selected byte range into a new file.
     Range {
@@ -121,19 +92,23 @@ pub enum Command {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    id: Id,
-    access: Id,
-    position: Option<Position>,
-    file: PathBuf,
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        id: Id,
+        access: Id,
+        position: Option<Position>,
+        file: PathBuf,
+    }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Locator {
-    head: Id,
-    db: PathBuf,
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Locator {
+        head: Id,
+        db: PathBuf,
+    }
 }
 
 #[derive(Serialize)]
@@ -212,84 +187,61 @@ fn capture(
     }
 }
 pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
-    if let Command::Review {
-        sources,
-        corrections,
-        receipt,
-        target,
-        budget,
-    } = command
-    {
-        let locators: Vec<Locator> = serde_json::from_slice(&load_json(&sources, 64 * 1024)?)?;
-        ensure!(
-            (1..=64).contains(&locators.len()),
-            "invalid federation size"
-        );
-        let heads: BTreeSet<_> = locators.iter().map(|l| l.head).collect();
-        ensure!(heads.len() == locators.len(), "duplicate federation head");
-        let federation = Federation::new(heads)?;
-        let mut stores = Vec::new();
-        let mut source_errors = BTreeMap::new();
-        for loc in locators {
-            match Archive::custody_reader(&loc.db) {
-                Ok(db) => stores.push((db, loc.head)),
-                Err(error) => {
-                    let code = if let Some(condition) =
-                        error.downcast_ref::<crate::store::ArchiveError>()
-                    {
-                        json!(condition)
-                    } else if matches!(loc.db.try_exists(), Ok(false)) {
-                        json!("archive_not_found")
-                    } else {
-                        json!("archive_open_failed")
-                    };
-                    source_errors.insert(loc.head, code);
+    let reader = || Archive::open_for_read(db_path);
+    match command {
+        Command::Review {
+            sources,
+            corrections,
+            receipt,
+            target,
+            budget,
+        } => {
+            let locators: Vec<Locator> = serde_json::from_slice(&load_json(&sources, 64 * 1024)?)?;
+            ensure!(
+                (1..=64).contains(&locators.len()),
+                "invalid federation size"
+            );
+            let heads: BTreeSet<_> = locators.iter().map(|l| l.head).collect();
+            ensure!(heads.len() == locators.len(), "duplicate federation head");
+            let federation = Federation::new(heads)?;
+            let mut stores = Vec::new();
+            let mut source_errors = BTreeMap::new();
+            for loc in locators {
+                match Archive::open_verified(&loc.db, loc.head, Default::default()) {
+                    Ok((db, _)) => stores.push((db, loc.head)),
+                    Err(error) => {
+                        let code = if let Some(condition) =
+                            error.downcast_ref::<crate::store::ArchiveError>()
+                        {
+                            json!(condition)
+                        } else if let Some(reason) =
+                            error.downcast_ref::<crate::store::ArchiveFailure>()
+                        {
+                            json!(reason)
+                        } else {
+                            json!("archive_open_failed")
+                        };
+                        source_errors.insert(loc.head, code);
+                    }
                 }
             }
+            let pins: Vec<_> = stores.iter().map(|(a, id)| (a, *id)).collect();
+            let report = if corrections {
+                federation.corrections(&pins, target, budget)?
+            } else {
+                federation.review(&pins, target, budget)?
+            };
+            let response = ReviewResponse {
+                report: &report,
+                source_errors,
+            };
+            if receipt {
+                let db = Archive::open(db_path)?;
+                let receipt = db.custody_save_receipt(&report)?;
+                return print(json!({"receipt":receipt,"report":response}));
+            }
+            print(response)
         }
-        let pins: Vec<_> = stores.iter().map(|(a, id)| (a, *id)).collect();
-        let report = if corrections {
-            federation.corrections(&pins, target, budget)?
-        } else {
-            federation.review(&pins, target, budget)?
-        };
-        let response = ReviewResponse {
-            report: &report,
-            source_errors,
-        };
-        if receipt {
-            let db = Archive::open(db_path)?;
-            let receipt = db.custody_save_receipt(&report)?;
-            return print(json!({"receipt":receipt,"report":response}));
-        }
-        return print(response);
-    }
-    if let Command::Pull {
-        origin,
-        head,
-        batches,
-        until_complete,
-    } = command
-    {
-        ensure!(origin.is_file(), "missing origin archive");
-        let origin = Archive::custody_reader(origin)?;
-        let db = Archive::open(db_path)?;
-        return print(if until_complete {
-            db.custody_pull_until_complete(&origin, head)?
-        } else {
-            db.custody_pull(&origin, head, batches)?
-        });
-    }
-    let db = match &command {
-        Command::Head { .. }
-        | Command::Receipt { .. }
-        | Command::Tips { .. }
-        | Command::Range { .. }
-        | Command::ExportStep { .. } => Archive::custody_reader(db_path)?,
-        _ => Archive::open(db_path)?,
-    };
-    match command {
-        Command::Review { .. } => unreachable!(),
         Command::Append {
             source,
             parent,
@@ -299,6 +251,7 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             expected,
             access,
         } => {
+            let db = Archive::open(db_path)?;
             if let Some(path) = file {
                 let bytes = load(&path, MAX_BYTES)?;
                 let item = if record || expected.is_some_and(Id::is_record) {
@@ -307,15 +260,7 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
                         access.is_none_or(|a| a == record.access),
                         "record access mismatch"
                     );
-                    Item {
-                        member: Member {
-                            id: Id::record(&bytes),
-                            access: record.access,
-                            position: None,
-                            absent: false,
-                        },
-                        bytes,
-                    }
+                    Item::new(Id::record(&bytes), record.access, Some(bytes))
                 } else {
                     Item::blob(bytes, access.unwrap_or_else(|| Id::blob(PUBLIC)))
                 };
@@ -338,15 +283,9 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             for spec in specs {
                 let bytes = load(&directory.join(spec.file), remaining)?;
                 remaining -= bytes.len();
-                items.push(Item {
-                    member: Member {
-                        id: spec.id,
-                        access: spec.access,
-                        position: spec.position,
-                        absent: false,
-                    },
-                    bytes,
-                });
+                let mut item = Item::new(spec.id, spec.access, Some(bytes));
+                item.member.position = spec.position;
+                items.push(item);
             }
             print(db.custody_append(&source, parent, &items)?)
         }
@@ -357,35 +296,39 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             file,
             access,
             append_at,
-        } => capture(&db, &source, parent, stream, &file, access, append_at),
-        Command::ExportStep {
-            head,
-            after,
-            output,
-        } => print(publish(&output, |f| {
-            db.custody_export_step(head, after, f)
-        })?),
-        Command::ImportStep { head, file } => {
-            print(db.custody_import_step(head, BufReader::new(File::open(file)?))?)
-        }
+        } => capture(
+            &Archive::open(db_path)?,
+            &source,
+            parent,
+            stream,
+            &file,
+            access,
+            append_at,
+        ),
         Command::Tips {
             source,
             after,
             limit,
-        } => print(db.custody_tips(&source, after, limit)?),
+        } => print(reader()?.custody_tips(&source, after, limit)?),
         Command::Receipt { id } => print(serde_json::from_slice::<serde_json::Value>(
-            &db.custody_receipt(id)?,
+            &reader()?.custody_receipt(id)?,
         )?),
-        Command::Head { head } => print(db.custody_head(head)?),
-        Command::Share { head } => db.custody_share(head, true),
-        Command::Retract { head } => db.custody_share(head, false),
-        Command::Pull { .. } => unreachable!(),
+        Command::Head { head, manifest } => {
+            if manifest {
+                print(reader()?.snapshot_manifest(head)?)
+            } else {
+                print(reader()?.custody_head(head)?)
+            }
+        }
         Command::Range {
             head,
             stream,
             offset,
             length,
             output: path,
-        } => output(&path, &db.custody_range(head, stream, offset, length)?),
+        } => output(
+            &path,
+            &reader()?.custody_range(head, stream, offset, length)?,
+        ),
     }
 }

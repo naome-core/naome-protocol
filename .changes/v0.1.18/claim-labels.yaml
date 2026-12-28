@@ -1,0 +1,5 @@
+kind: upgrade
+body: Ordinary claim labels no longer select a built-in respondent count or an English wording check for a measurement. Question views separate structured operands from the author's wording.
+custom:
+  area: Assessment
+  action: Read the claim fields and the admitted rule to interpret a result. To require a particular statement, include it in the source and in the matching fields of the difference observation. Reassess claims that relied on automatic wording checks.

@@ -6,9 +6,6 @@ on:
       release_commit:
         type: string
         default: ''
-      model_search:
-        type: boolean
-        default: false
       prepare_candidate:
         type: boolean
         default: false
@@ -50,7 +47,6 @@ jobs:
       runner: ${{ matrix.runner }}
       profile: ${{ matrix.profile }}
       package_target: ${{ matrix.profile == 'release' && matrix.target || '' }}
-      model_search: ${{ matrix.profile == 'release' && inputs.model_search }}
       source_commit: ${{ inputs.release_commit || '' }}
 
   result:

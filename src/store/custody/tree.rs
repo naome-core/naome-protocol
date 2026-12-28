@@ -1,4 +1,5 @@
 //! Immutable B+ tree pages keyed by ASCII protocol keys. Admission batches are sorted once.
+use crate::store::scalar;
 use crate::wire::Id;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -14,16 +15,9 @@ pub(in crate::store) const MAX_DEPTH: usize = 32;
 pub(in crate::store) const MAX_PAGE: usize = 16 * 1024;
 type Entry = (String, Id);
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("missing inventory page {0}")]
 pub(in crate::store) struct MissingPage(pub Id);
-
-impl std::fmt::Display for MissingPage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "missing inventory page {}", self.0)
-    }
-}
-
-impl std::error::Error for MissingPage {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
@@ -36,6 +30,25 @@ impl Page {
         match self {
             Self::Leaf(rows) | Self::Branch(rows) => rows,
         }
+    }
+
+    /// Store a new or imported page under its canonical identity. Admission
+    /// checks the expected ID and charges logical bytes even on a duplicate.
+    pub(in crate::store) fn store(
+        &self,
+        db: &Connection,
+        check: impl FnOnce(Id, usize) -> Result<()>,
+    ) -> Result<(Id, usize, usize)> {
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(bytes.len() <= MAX_PAGE, "oversized inventory page");
+        let id = Id::blob(&bytes);
+        let size = bytes.len();
+        check(id, size)?;
+        let stored = encode_page(self, bytes);
+        let added = db
+            .prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
+            .execute(params![id, stored])?;
+        Ok((id, size, added * stored.len()))
     }
 
     /// The lower key names this subtree. The next sibling's key is exclusive.
@@ -65,7 +78,7 @@ pub struct PageIo {
 const COMPRESSED: u8 = 3;
 
 /// Physical encoding only. Inventory identity always commits the canonical JSON.
-pub(in crate::store) fn encode_page(page: &Page, bytes: Vec<u8>) -> Vec<u8> {
+fn encode_page(page: &Page, bytes: Vec<u8>) -> Vec<u8> {
     let bytes = packing::encode(page).unwrap_or(bytes);
     if bytes.len() >= 64 {
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1);
@@ -96,23 +109,13 @@ impl<'a> Tree<'a> {
             order: VecDeque::new(),
         }
     }
-    fn backing(&mut self, id: Id, pending: Option<&str>) -> Result<Vec<u8>> {
-        let mut stored: Option<Vec<u8>> = self
-            .db
-            .prepare_cached("SELECT data FROM custody_pages WHERE id=?")?
-            .query_row([id.to_string()], |row| row.get(0))
-            .optional()?;
-        if stored.is_none()
-            && let Some(head) = pending
-        {
-            stored = self
-                .db
-                .prepare_cached(
-                    "SELECT data FROM archive_exchange_staged_pages WHERE head=? AND id=?",
-                )?
-                .query_row(params![head, id.to_string()], |row| row.get(0))
-                .optional()?;
-        }
+    fn backing(&mut self, id: Id) -> Result<Vec<u8>> {
+        let stored: Option<Vec<u8>> = scalar(
+            self.db,
+            "SELECT data FROM custody_pages WHERE id=? AND length(data)<=?",
+            params![id, MAX_PAGE as i64],
+        )
+        .optional()?;
         let stored = stored.with_context(|| MissingPage(id))?;
         ensure!(stored.len() <= MAX_PAGE, "oversized backing page");
         self.io.backing_reads += 1;
@@ -125,14 +128,8 @@ impl<'a> Tree<'a> {
         }
     }
     pub(in crate::store) fn read(&mut self, id: Id) -> Result<Page> {
-        self.read_with_staged(id, None)
-    }
-    pub(in crate::store) fn read_with_staged(
-        &mut self,
-        id: Id,
-        pending: Option<&str>,
-    ) -> Result<Page> {
-        let stored = self.backing(id, pending)?;
+        ensure!(id.blob_digest().is_some(), "invalid tree page identity");
+        let stored = self.backing(id)?;
         let packed = packing::decode(&stored)?;
         let bytes = if let Some(page) = &packed {
             serde_json::to_vec(page)?
@@ -145,7 +142,14 @@ impl<'a> Tree<'a> {
         self.io.read_bytes += bytes.len() as u64;
         match packed {
             Some(page) => Ok(page),
-            None => Ok(serde_json::from_slice(&bytes)?),
+            None => {
+                let page: Page = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    serde_json::to_vec(&page)? == bytes,
+                    "noncanonical tree page"
+                );
+                Ok(page)
+            }
         }
     }
     fn save(&mut self, rows: Vec<Entry>, branch: bool) -> Result<Vec<Entry>> {
@@ -161,20 +165,11 @@ impl<'a> Tree<'a> {
             } else {
                 Page::Leaf(chunk)
             };
-            let bytes = serde_json::to_vec(&page)?;
-            ensure!(bytes.len() <= MAX_PAGE, "oversized inventory page");
-            let id = Id::blob(&bytes);
-            let logical_size = bytes.len();
-            let stored = encode_page(&page, bytes);
-            if self
-                .db
-                .prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
-                .execute(params![id.to_string(), stored])?
-                != 0
-            {
+            let (id, logical, written) = page.store(self.db, |_, _| Ok(()))?;
+            if written != 0 {
                 self.io.writes += 1;
-                self.io.backing_written_bytes += stored.len() as u64;
-                self.io.written_bytes += logical_size as u64;
+                self.io.backing_written_bytes += written as u64;
+                self.io.written_bytes += logical as u64;
             }
             result.push((first, id));
         }
@@ -195,12 +190,7 @@ impl<'a> Tree<'a> {
             if let Some(id) = root {
                 return Ok(id);
             }
-            let bytes = serde_json::to_vec(&Page::Leaf(Vec::new()))?;
-            let id = Id::blob(&bytes);
-            self.db.execute(
-                "INSERT OR IGNORE INTO custody_pages VALUES(?,?)",
-                params![id.to_string(), bytes],
-            )?;
+            let (id, _, _) = Page::Leaf(Vec::new()).store(self.db, |_, _| Ok(()))?;
             return Ok(id);
         }
         let keys: Vec<_> = changes.into_iter().collect();
@@ -274,7 +264,7 @@ impl<'a> Tree<'a> {
         Ok(page)
     }
 
-    /// Resolve sorted, possibly absent keys in one descent per matching child.
+    /// Sorted requests reuse the same immutable path cache as point reads.
     pub(super) fn lookup_many(
         &mut self,
         root: Option<Id>,
@@ -282,65 +272,31 @@ impl<'a> Tree<'a> {
     ) -> Result<BTreeMap<String, Id>> {
         let mut found = BTreeMap::new();
         if let Some(root) = root {
-            self.lookup_slice(root, &keys.into_iter().collect::<Vec<_>>(), 0, &mut found)?;
+            for key in keys {
+                if let Some(value) = self.get(root, &key)? {
+                    found.insert(key, value);
+                }
+            }
         }
         Ok(found)
     }
-    fn lookup_slice(
-        &mut self,
-        id: Id,
-        keys: &[String],
-        depth: usize,
-        found: &mut BTreeMap<String, Id>,
-    ) -> Result<()> {
-        ensure!(depth <= MAX_DEPTH, "tree depth limit");
-        if keys.is_empty() {
-            return Ok(());
-        }
-        match self.cached(id)?.as_ref() {
-            Page::Leaf(rows) => {
-                for key in keys {
-                    if let Ok(i) = rows.binary_search_by(|(k, _)| k.cmp(key)) {
-                        found.insert(key.clone(), rows[i].1);
-                    }
-                }
-            }
-            Page::Branch(rows) => {
-                for (i, (start, child)) in rows.iter().enumerate() {
-                    let lo = keys.partition_point(|k| k < start);
-                    let hi = rows
-                        .get(i + 1)
-                        .map_or(keys.len(), |(end, _)| keys.partition_point(|k| k < end));
-                    if lo < hi {
-                        self.lookup_slice(*child, &keys[lo..hi], depth + 1, found)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+    pub fn get(&mut self, root: Id, key: &str) -> Result<Option<Id>> {
+        Ok(self
+            .seek(root, key, |(found, value)| (found == key).then_some(*value))?
+            .flatten())
     }
-    pub fn get(&mut self, mut root: Id, key: &str) -> Result<Option<Id>> {
-        for _ in 0..=MAX_DEPTH {
-            match self.cached(root)?.as_ref() {
-                Page::Leaf(rows) => {
-                    return Ok(rows
-                        .binary_search_by(|(k, _)| k.as_str().cmp(key))
-                        .ok()
-                        .map(|i| rows[i].1));
-                }
-                Page::Branch(rows) => {
-                    let n = rows.partition_point(|(k, _)| k.as_str() <= key);
-                    if n == 0 {
-                        return Ok(None);
-                    }
-                    root = rows[n - 1].1;
-                }
-            }
-        }
-        anyhow::bail!("tree depth limit")
-    }
+
     /// Seek the greatest key at or below an inclusive upper bound.
-    pub(super) fn last_at_or_before(&mut self, mut root: Id, upper: &str) -> Result<Option<Entry>> {
+    pub(super) fn last_at_or_before(&mut self, root: Id, upper: &str) -> Result<Option<Entry>> {
+        self.seek(root, upper, Entry::clone)
+    }
+
+    fn seek<T>(
+        &mut self,
+        mut root: Id,
+        upper: &str,
+        select: impl FnOnce(&Entry) -> T,
+    ) -> Result<Option<T>> {
         for _ in 0..=MAX_DEPTH {
             let page = self.cached(root)?;
             let entries = page.entries();
@@ -349,25 +305,47 @@ impl<'a> Tree<'a> {
                 return Ok(None);
             };
             if matches!(page.as_ref(), Page::Leaf(_)) {
-                return Ok(Some(entry.clone()));
+                return Ok(Some(select(entry)));
             }
             root = entry.1;
         }
         anyhow::bail!("tree depth limit")
     }
 
-    pub fn prefix(
+    /// Forward, reverse and correction indexes all store IDs in ascending order.
+    pub(in crate::store) fn links(
         &mut self,
         root: Id,
-        prefix: &str,
+        direction: &str,
+        target: Id,
+        after: Option<Id>,
         limit: usize,
-        found: &mut Vec<Id>,
-    ) -> Result<()> {
-        self.prefix_after(root, prefix, None, limit, found)
+    ) -> Result<Vec<Id>> {
+        let prefix = format!("{direction}/{target}/");
+        let after = after.map(|id| format!("{prefix}{id}"));
+        let mut found = Vec::new();
+        self.prefix_after(root, &prefix, after.as_deref(), limit, &mut found)?;
+        Ok(found)
+    }
+
+    /// Charge every hit before deduplication. Never use a partial list as a proof.
+    pub(in crate::store) fn complete_links(
+        &mut self,
+        root: Id,
+        direction: &str,
+        target: Id,
+        remaining: &mut usize,
+    ) -> Result<Option<Vec<Id>>> {
+        let hits = self.links(root, direction, target, None, remaining.saturating_add(1))?;
+        let Some(left) = remaining.checked_sub(hits.len()) else {
+            return Ok(None);
+        };
+        *remaining = left;
+        Ok(Some(hits))
     }
 
     /// Scan a prefix in key order, resuming after an optional full key.
-    pub(in crate::store) fn prefix_after(
+    fn prefix_after(
         &mut self,
         root: Id,
         prefix: &str,

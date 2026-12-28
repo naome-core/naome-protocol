@@ -1,0 +1,4 @@
+kind: change
+body: A submission must match all four delegation flags in the evidence key. An omitted flag means false. Only delegated arguments may set one to true.
+custom:
+  area: Conformance

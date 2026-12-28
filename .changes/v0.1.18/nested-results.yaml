@@ -1,0 +1,4 @@
+kind: change
+body: An assessment leaves a calculation open with science_depth_limit when the combined nesting of terms and embedded JSON would prevent replay. The research record writer rejects bodies deeper than its reader accepts.
+custom:
+  area: Evidence replay

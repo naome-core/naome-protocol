@@ -1,132 +1,39 @@
-//! Adjudicate signed evidence from the original packet, independently of any submission.
-use super::{ExpectedArgument, ExpectedEvidence, RequiredCheck};
+//! Match each submitted witness against the caller’s adjudicated evidence.
+use super::{ExpectedArgument, ExpectedEvidence};
 use crate::{
-    evaluation::{Check, OpenTaskKey, ReadInventory, Receipt, Status, WarrantReview},
-    profile::{PublicKey, RESEARCH_POLICY, verify_attestation},
-    store::{Archive, Snapshot},
+    evaluation::{ArgumentEvidence, Check, Method, Receipt, Status, WarrantReview},
     wire::Id,
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ExpectedNotice {
-    notice: Id,
-    report: Option<Id>,
-    signatures: BTreeSet<Id>,
+crate::profile::unique_json::json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ExpectedNotice {
+        notice: Id,
+        report: Option<Id>,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        signatures: BTreeSet<Id>,
+    }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ExpectedReview {
-    review: Id,
-    profile: Id,
-    condition: Option<Id>,
-    criterion: String,
-    status: Status,
-    polarity: String,
-    signatures: BTreeSet<Id>,
+crate::profile::unique_json::json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ExpectedReview {
+        review: Id,
+        profile: Id,
+        condition: Option<Id>,
+        criterion: String,
+        status: Status,
+        polarity: String,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        signatures: BTreeSet<Id>,
+    }
 }
 
 impl ExpectedArgument {
-    /// Fixture authors select the signed checks. Recover their witnesses from the
-    /// selected snapshot and policy without running the evaluator.
-    pub(super) fn bind_witnesses(
-        &mut self,
-        archive: &Archive,
-        view: &Snapshot,
-        inventory: &ReadInventory,
-        policy: Id,
-        checks: &[RequiredCheck],
-    ) -> Result<()> {
-        let read = |id| archive.read(view, id, "read");
-        let signatures = |id, scope: &str, role: &str| -> Result<BTreeSet<Id>> {
-            let keys: BTreeMap<String, BTreeSet<PublicKey>> = read(policy)?.field("keys")?;
-            let trusted = keys.get(role).context("missing adjudicated authority")?;
-            let admitted: BTreeSet<_> = inventory
-                .attestations(id)
-                .filter_map(|(signature, doc)| {
-                    verify_attestation(doc, id, scope, role, RESEARCH_POLICY, trusted)
-                        .is_ok()
-                        .then_some(signature)
-                })
-                .collect();
-            ensure!(
-                !admitted.is_empty(),
-                "missing adjudicated signature for {id}"
-            );
-            Ok(admitted)
-        };
-        for check in checks
-            .iter()
-            .filter(|c| c.argument == self.id && c.status == Status::Pass)
-        {
-            match (check.test.as_str(), check.inputs.as_slice()) {
-                ("notice authority", &[notice, report]) => {
-                    let original = read(notice)?;
-                    ensure!(
-                        original.one("evidence")? == report,
-                        "wrong calibration report"
-                    );
-                    self.applicable_notices.push(ExpectedNotice {
-                        notice,
-                        report: Some(report),
-                        signatures: signatures(notice, &original.scope, "calibration")?,
-                    });
-                }
-                ("scoped notice", &[notice]) => {
-                    self.applicable_notices.push(ExpectedNotice {
-                        notice,
-                        report: None,
-                        signatures: signatures(notice, &read(notice)?.scope, "notice")?,
-                    });
-                }
-                ("review signature", &[review]) => {
-                    let judgement = read(review)?;
-                    let profile = judgement.one("warrant-profile")?;
-                    let declaration = read(profile)?;
-                    let argument = read(self.id)?;
-                    ensure!(
-                        argument.one("warrant-profile")? == profile
-                            && argument.roles("review").any(|id| id == review),
-                        "review is outside its adjudicated argument"
-                    );
-                    let condition = judgement.roles("condition").next();
-                    let polarity = match condition {
-                        None => declaration.field("polarity")?,
-                        Some(id) => declaration
-                            .inputs
-                            .iter()
-                            .find(|edge| edge.role == "alternative" && edge.target == id)
-                            .context("missing adjudicated review condition")?
-                            .qualifier
-                            .clone(),
-                    };
-                    self.reviews.push(ExpectedReview {
-                        review,
-                        profile,
-                        condition,
-                        criterion: judgement.field("criterion")?,
-                        status: judgement.field("status")?,
-                        polarity,
-                        signatures: signatures(
-                            review,
-                            &judgement.scope,
-                            &declaration.field::<String>("reviewer_role")?,
-                        )?,
-                    });
-                }
-                ("notice authority" | "scoped notice" | "review signature", _) => {
-                    anyhow::bail!("invalid input list for {}", check.test)
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     fn matches_review(&self, expected: &ExpectedReview, actual: &WarrantReview) -> bool {
         let sources: BTreeSet<_> = self
             .sources
@@ -206,7 +113,7 @@ fn criterion_test(profile: Id, condition: Option<Id>, name: &str) -> String {
 impl ExpectedArgument {
     fn review_checks(
         &self,
-        tasks: &BTreeSet<OpenTaskKey>,
+        key: &ExpectedEvidence,
         reviews: &[WarrantReview],
         checks: &mut [Option<&Check>],
     ) -> bool {
@@ -235,7 +142,8 @@ impl ExpectedArgument {
         }
         // The adjudicator's open tasks also bind criteria with no signed review.
         // A signed unknown already consumed its own check above.
-        for task in tasks
+        for task in key
+            .tasks
             .iter()
             .filter(|task| task.argument == Some(self.id) && task.code == "review-criterion")
         {
@@ -256,11 +164,39 @@ impl ExpectedArgument {
             }
             profiles.entry(profile).or_default().extend(task.condition);
             let criterion = criterion_test(profile, task.condition, name);
-            if !take_check(checks, Status::Unknown, |check| {
-                check.test == criterion
-                    && check.inputs == [self.id, task.condition.unwrap_or(profile)]
+            // An unverified submission is distinct from a missing one.
+            // Neither supplies a signed judgment. Require the exact attempted
+            // review and, if its signature passed, the exact signature as well.
+            let adjudicated = |test: &str, status, prefix: &[Id]| {
+                key.checks.iter().find(|c| {
+                    c.argument == self.id
+                        && c.test == test
+                        && c.status == status
+                        && c.inputs.len() == prefix.len() + 1
+                        && c.inputs.starts_with(prefix)
+                        && c.inputs[prefix.len()].is_record()
+                })
+            };
+            let missing = [self.id, task.condition.unwrap_or(profile)];
+            let attempt = adjudicated(&criterion, Status::Unknown, &[self.id, profile]);
+            let expected = attempt.map_or(missing.as_slice(), |c| c.inputs.as_slice());
+            if !take_check(checks, Status::Unknown, |c| {
+                c.test == criterion && c.inputs == expected
             }) {
                 return false;
+            }
+            if let Some(attempt) = attempt {
+                if self.reviews.iter().any(|r| r.review == attempt.inputs[2]) {
+                    return false;
+                }
+                if let Some(signature) =
+                    adjudicated("review signature", Status::Pass, &attempt.inputs)
+                    && !take_check(checks, Status::Pass, |c| {
+                        c.test == signature.test && c.inputs == signature.inputs
+                    })
+                {
+                    return false;
+                }
             }
         }
         profiles.into_iter().all(|(profile, conditions)| {
@@ -274,23 +210,23 @@ impl ExpectedArgument {
 }
 
 impl ExpectedEvidence {
-    pub(super) fn witness_failure(&self, receipt: &Receipt) -> Option<String> {
+    pub(super) fn witness_failure<'a>(
+        &self,
+        receipt: &Receipt,
+        pairs: impl Iterator<Item = (&'a ExpectedArgument, &'a ArgumentEvidence)>,
+    ) -> Option<String> {
         let reported = receipt
             .notice_search
             .as_ref()
             .and_then(|s| s.classified_records.as_ref());
         if reported.map_or(0, BTreeMap::len) != self.notice_classifications.len()
-            || self
-                .notice_classifications
-                .iter()
-                .any(|(target, signatures)| {
-                    !reported
-                        .and_then(|m| m.get(target))
-                        .is_some_and(|signature| {
-                            signatures.contains(signature)
-                                && receipt.dependencies.contains(signature)
-                        })
-                })
+            || !reported.into_iter().flatten().all(|(target, signature)| {
+                receipt.dependencies.contains(signature)
+                    && self
+                        .notice_classifications
+                        .get(target)
+                        .is_some_and(|s| s.contains(signature))
+            })
         {
             return Some("missing or unverified notice classification".into());
         }
@@ -310,20 +246,33 @@ impl ExpectedEvidence {
             .iter()
             .map(|check| witness_check(check).then_some(check))
             .collect();
-        for expected in &self.arguments {
-            let Some(arg) = receipt
-                .argument_evidence
-                .iter()
-                .find(|arg| arg.argument == expected.id)
-            else {
-                return Some(format!("missing argument {}", expected.id));
-            };
+        for (expected, arg) in pairs {
             let checks = &mut remaining[arg.checks.clone()];
+            // A locally named signed assessment can share a protocol test name.
+            // Only its adjudicated check can be local. Actual notices still
+            // need their own witnesses, even under a signed-test method.
+            let local = |inputs: &[Id]| {
+                Method::identify(&expected.method) == Method::SignedTests
+                    && inputs
+                        .first()
+                        .is_some_and(|id| !self.visible_notices.contains(id))
+            };
+            for entry in checks.iter_mut() {
+                entry.take_if(|check| {
+                    local(&check.inputs)
+                        && self.checks.iter().any(|required| {
+                            required.argument == expected.id
+                                && required.status == check.status
+                                && required.concerns(check)
+                        })
+                });
+            }
             // An exclusion is evidence about this argument only. Another argument
             // can still apply the same notice to a different measurement.
             for exclusion in self.checks.iter().filter(|check| {
                 check.argument == expected.id
                     && check.status == Status::NotApplicable
+                    && !local(&check.inputs)
                     && matches!(
                         check.test.as_str(),
                         "notice applicability" | "withdrawal applicability"
@@ -354,7 +303,7 @@ impl ExpectedEvidence {
                 .iter()
                 .flat_map(|review| &review.sources)
                 .any(|id| !receipt.dependencies.contains(id))
-                || !expected.review_checks(&self.tasks, &arg.reviews, checks)
+                || !expected.review_checks(self, &arg.reviews, checks)
             {
                 return Some(format!(
                     "wrong signed review evidence for argument {}",

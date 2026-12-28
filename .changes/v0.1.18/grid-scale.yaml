@@ -1,0 +1,4 @@
+kind: change
+body: Implicit decimal tick scales stop at 18 places. Larger exact ratios require the matching reduced fraction on the rule.
+custom:
+  area: Science

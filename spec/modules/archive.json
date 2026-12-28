@@ -1,0 +1,540 @@
+{
+  "generated": {
+    "archive_schema": "CREATE TABLE objects(\n    serial INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, access TEXT NOT NULL,\n    point_only INTEGER NOT NULL DEFAULT 0 CHECK(point_only IN (0,1)), data BLOB\n);\nCREATE TABLE heads(id TEXT PRIMARY KEY, manifest BLOB NOT NULL,local INTEGER NOT NULL);\nCREATE TABLE archive_groups(id TEXT PRIMARY KEY,manifest BLOB NOT NULL) WITHOUT ROWID;\nCREATE TABLE custody_pages(id TEXT PRIMARY KEY NOT NULL, data BLOB NOT NULL);\nCREATE TABLE custody_heads(id TEXT PRIMARY KEY, data BLOB NOT NULL,rebuilt INTEGER NOT NULL) WITHOUT ROWID;\nCREATE TABLE custody_jumps(head TEXT,level INTEGER,ancestor TEXT NOT NULL,PRIMARY KEY(head,level)) WITHOUT ROWID;\nCREATE TABLE custody_receipts(id TEXT PRIMARY KEY,data BLOB NOT NULL) WITHOUT ROWID;\nCREATE TABLE custody_tips(source TEXT,head TEXT,PRIMARY KEY(source,head)) WITHOUT ROWID;\nCREATE TABLE archive_seals(\n    id TEXT PRIMARY KEY,source TEXT NOT NULL,parents TEXT NOT NULL,\n    high_water INTEGER NOT NULL,withdrawal_serial INTEGER NOT NULL\n);\nCREATE INDEX archive_seals_lookup ON archive_seals(source,parents,high_water,withdrawal_serial);\nCREATE TABLE archive_seal_parents(source TEXT NOT NULL,parent TEXT NOT NULL,PRIMARY KEY(source,parent)) WITHOUT ROWID;\nCREATE TRIGGER archive_seal_index_parents AFTER INSERT ON archive_seals\nBEGIN INSERT OR IGNORE INTO archive_seal_parents SELECT NEW.source,value FROM json_each(NEW.parents); END;\nCREATE TABLE custody_withdrawal_log(serial INTEGER PRIMARY KEY,object TEXT UNIQUE NOT NULL);\nCREATE TRIGGER custody_log_withdrawal AFTER UPDATE OF data ON objects\nWHEN OLD.data IS NOT NULL AND NEW.data IS NULL\nBEGIN INSERT OR IGNORE INTO custody_withdrawal_log(object) VALUES(NEW.id); END;\nCREATE TRIGGER custody_log_absence AFTER INSERT ON objects WHEN NEW.data IS NULL\nBEGIN INSERT OR IGNORE INTO custody_withdrawal_log(object) VALUES(NEW.id); END;\nCREATE TABLE archive_point_access(head TEXT NOT NULL,member TEXT NOT NULL,access TEXT NOT NULL,issued INTEGER NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;\nCREATE TABLE archive_omissions(head TEXT NOT NULL,member TEXT NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;\n",
+    "capabilities": {
+      "archive": {
+        "application_id": 1312902989,
+        "custody": {
+          "batch_bytes": 4194304,
+          "block_bytes": 262144,
+          "indexed_edges": 4096,
+          "members": 64
+        },
+        "descriptor_bytes": 65536,
+        "format": ".nao",
+        "limits": {
+          "bytes": 1073741824,
+          "steps": 2000000
+        },
+        "manifest_bytes": 32768,
+        "parents": 64,
+        "retired_profiles": [
+          "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df",
+          "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851"
+        ],
+        "tree": {
+          "depth": 32,
+          "fanout": 32,
+          "node_bytes": 16384
+        }
+      }
+    },
+    "field_order": {
+      "Head": [
+        "origins",
+        "inventory",
+        "count",
+        "bootstrap",
+        "source",
+        "parent",
+        "ancestors",
+        "sequence",
+        "tree",
+        "delta",
+        "missing",
+        "unresolved",
+        "opaque",
+        "restricted"
+      ],
+      "Manifest": [
+        "source",
+        "parents",
+        "inventory",
+        "count",
+        "custody"
+      ],
+      "Member": [
+        "id",
+        "access",
+        "position",
+        "absent"
+      ],
+      "StreamPosition": [
+        "stream",
+        "block"
+      ]
+    }
+  },
+  "rules": {
+    "archive": {
+      "accounting": "ArchiveLimits applies across all inputs. One charge consumes one step and the stated logical bytes. Charge each selected descriptor, predecessor, linked descriptor and supplied group manifest by compact size, each verified inventory page by canonical size, and each custody search page by canonical size on a miss in a 64-page first-in-first-out cache per input shared with membership searches. For point reads charge each visited path page. Charge fetched object and grant bytes, including repeated reads and members reconstructed during batch replay. Charge one zero-byte step for each distinct parent checked for grouping in the non-point view and each inventory member in the selected or linked scan, external or internal record input or positioned stream reference inspected, explicitly excluded ID, selection graph visit and examined selection edge. Stop before committing a charge exceeding either remaining limit. For a new selected snapshot charge each distinct visited object and its grant by size, then one zero-byte step for each record input or blob grant reference. For joint snapshots charge each parent manifest by size and a zero-byte step per enumerated member. Unless a previous parent has supplied that member, charge the consulted grant and accepted content by size. Share this allowance across intermediate groups. Logical work omits SQLite overhead and does not measure memory or elapsed time.",
+      "admission": "Scan the complete ordered inventory and verify its count. At each member check the o/ path against Head.tree. In either tree choose the final child whose minimum is at most the sought key. Require the exact leaf binding and inherited key bounds. Verify each supplied object ID, size and canonical record. Its access must match both o/ and any record envelope. Reject any record whose profile is in generated.capabilities.archive.retired_profiles, including a record rewrapped under a current grant. Validate research Attestation signatures over their declared target, scope, role and context. This establishes no scientific authority. Require a readable policy blob and its public root at the same pin. Verify o/{policy} and o/{public} both equal the public grant ID. An omitted or absent grant anywhere on this chain withholds dependent bytes. Local bootstrap bytes do not establish membership. Enforce the recipient’s own admission policy when interpreting the records.",
+      "bootstrap": "Initialize a working database with the public grant in grants and kits/research-profile.txt as blobs under the public grant. On every open require both exact bodies under their expected IDs with the public binding and point_only false. Reject an earlier or incomplete bootstrap without changing the file. Catalog rows use canonical textual IDs and SQLite BLOB values for object, manifest, descriptor and page data. Foreign files are read-only inputs. Treat every row and every claimed decision as untrusted. Files may also contain local, unselected history. Read only the pinned view. Do not copy database pages, journal bytes, branch tips, receipts of local custody review, deposit order, seal state, derived indexes or authorization decisions.",
+      "commitment": "Hash compact JSON in generated.field_order for Manifest, Head (custody descriptor), Member and StreamPosition. Use sorted ID arrays for sets and null for absent Member.position and Head.parent. Omit Member.absent when false. Require a source of 1 through 256 UTF-8 bytes. Each parent, inventory and custody is a blob ID. Verify a parent kind even if its history is unavailable. The head is the manifest blob ID. Bind custody to the descriptor blob ID and match origins to parents and inventory, count and source to the manifest. Apply the same checks on historical reads. Verify every historical binding independently, including an explicit absence when the enclosing view supplies the member. For a historical link recognize a manifest blob only within archive.manifest_bytes and after its manifest verifies against its blob ID.",
+      "coverage": "Follow physical predecessors with matching source and decreasing sequence down to genesis. When each member is supplied or already admitted at this exact head, reconstruct both trees from the committed batches and compare each resulting head. Earlier evidence counts only if it is still available under the committed binding without using point access. Charge reconstruction even when it uses compatible earlier admissions. Only independently reconstructed indexes can support claims about matching or absent backlinks. With gaps, retain the proven inventory, verified access paths and explicit omissions. Scan records for reverse references and keep unavailable premises and possible notices open. Never infer absence of adverse evidence from a selection.",
+      "custody": {
+        "batch": "Use delta as the ordered list of members added by this local batch. Never regroup or sort it. For an explicit append start with bootstrap true and no origins, then use false and the physical parent as sole origin. Snapshot cuts can instead specify their logical origins and include each selected member explicitly with bootstrap false. With bootstrap true require a nonempty delta and implicitly process first the public grant then kits/research-profile.txt, both with the public grant as access and no positions. Exclude these two implicit members from submitted limits. An empty delta requires bootstrap false. Apply custody.members and custody.batch_bytes per batch, allowing one member up to wire_limits.bytes as a singleton.",
+        "coverage": "For each added ID previously present as d/, decrement missing and remove it from unresolved if there. For each distinct referenced ID in ascending order set d/ even if already present. If neither added now nor previously in o/ or d/, increment missing and add it to unresolved only if that set has fewer than custody.members IDs. Never refill from earlier omissions. Serialize unresolved in ID order. Add one inventory entry and increment count once per added ID. Apply both change maps, and require the reconstructed manifest ID to equal the pinned or committed predecessor ID at each step.",
+        "fields": "Use schema Head with generated.field_order. Hash the compact bytes in that order, including nested Member and StreamPosition. origins is a sorted set of logical Manifest parents, distinct from the optional physical parent (the preceding manifest ID for this tree). For the first delta use parent null, sequence 1, ancestors [], empty indexes, zero count, missing and opaque, false restricted and empty unresolved. Otherwise inherit the two roots, count and coverage state, keep the same source, increment sequence without wrapping and set ancestors[i] to the manifest ID 2^i physical steps back, starting with parent until no such step exists. Head.inventory and Head.tree are the new roots. Form Manifest from source, origins as parents, inventory, count and the blob ID of Head as custody. Its blob ID is the external pin.",
+        "index": {
+          "b/{stream}/{block}": "current block blob ID",
+          "c/{input}/{notice}": "notice record ID",
+          "d/{dependency}": "dependency ID",
+          "f/{dependent}/{dependency}": "dependency ID",
+          "o/{member}": "access ID",
+          "r/{dependency}/{dependent}": "dependent ID"
+        },
+        "keys": "Substitute full ID strings and the block index as exactly 16 lowercase hex digits without prefix. Use UTF-8 byte order for keys and numeric suite, class, then digest order for ID sets. Build one ordered change map per index. A dependency arc A to B inserts f/A/B, r/B/A and adds B to the reference set. The only allowed replacement of a different bound value is the block extension in stream_blocks. Reject conflicting bindings even within a delta.",
+        "objects": "Process entries in batch order. An absent member carries no position or payload. On first addition bind its o/ key to the blob ID of the exact UTF-8 string naome-review-withheld, count it as opaque and set restricted. This reserved binding never grants access. For a present member check the object and its grant. For a positioned member first require a nonempty blob up to block_bytes, add the dependency arc from stream to member, also reference the stream itself and bind b/. Then set o/. Count an ID as added only on first insertion into o/, including an absent ID. An existing o/ must have identical access. Skip subsequent steps for repeated or previously bound IDs. A new present member sets restricted if its access differs from the public grant. Reference its access and, unless self-bound, add the arc from member to access.",
+        "pages": "Perform one persistent update per delta per tree. A missing root starts as a leaf. With no changes keep the previous root or use the compact empty Leaf. At an existing Branch partition changes by the OLD next child's minimum, exclusive. The first child takes all smaller keys too. Recursively update only touched children. At a Leaf merge by key, preserving unchanged entries. Split the resulting rows locally: for n positive rows use g = ceil(n/fanout) groups and repeatedly take ceil(remaining rows / remaining groups) rows from the front. Hash each group as a Page of the same kind. Return its first key and blob ID. In the parent replace each changed child by its sequence of returned pairs, preserve sibling boundaries and apply the same local split to the new Branch rows. While multiple pairs remain at the root, group them as Branch pages by the same rule until a single root ID remains. Never rebalance untouched siblings. Apply the same rule to the inventory. Compression and storage bytes do not enter page IDs.",
+        "records": "For a newly added present record under a grant other than the public grant, increment opaque and skip record indexing. This prevents a proof page or unresolved list from revealing the endpoints of a private mapping. Other records consume their entire ordered edge count from archive.custody.indexed_edges, starting fresh for each delta. If insufficient, consume none, increment opaque and skip record indexing. Otherwise add arcs from record to each of profile, access and all edge targets, including for opaque records. Increment opaque once if research decoding fails, if the record is a Mapping or if a Notice has no source-version, target or calibration link. For every indexed and decoded Notice, even without those links, insert c/ for every input target. Preserve all prior bindings, including old stream dependencies.",
+        "stream_blocks": "Measurement block i starts at i times custody.block_bytes. Only the final block can extend under the original access binding, preserving the old bytes as a prefix and staying within the block length. Keep the parent binding and all previous measurement dependencies. For a local extension require read access at the parent. During complete reconstruction verify each prefix against its parent binding using the selected head’s authorized bytes. Charge the repeated grant and prefix reads under accounting. Keep omissions at other heads unchanged."
+      },
+      "file": "The only portable archive is a single SQLite 3 database with suffix .nao, UTF-8 text and application_id equal to generated.capabilities.archive.application_id. Use generated.archive_schema for all tables, indexes and triggers, including object admission order and withdrawal tracking. On each open compare all non-SQLite definitions by SQL tokens, ignoring layout, comments and ASCII case of bare identifiers and keywords. Reject extra, changed or absent definitions without altering the file. Ignore user_version. Never assume a layout from the filename. A closed file must be complete by itself. Use rollback journaling (SQLite header bytes 18 and 19 both equal to 1) and publish after commit and close. Reject an external log, including a neighboring WAL or shared-memory file, before SQLite can alter it. Only a working archive may use a SQLite rollback journal during a transaction or local recovery. A new destination must have no adjacent recovery files.",
+      "grants": [
+        "{\"purposes\":[\"read\"],\"version\":1}"
+      ],
+      "history": "A supplied manifest may carry a historical inventory. Report missing history for an absent descriptor or a descriptor alone. Otherwise verify its canonical descriptor, complete inventory and access paths. Reject missing or inconsistent pages of a supplied witness. A linked witness does not register a separate replay horizon. Check that the enclosing inventory covers the earlier one for replay. Enforce the intersection of historical and enclosing permissions, including in caches. Replaying a receipt directly needs its explicitly admitted original cut. Recompute at that cut under the current evaluator. Current joint review seals the exact union of explicitly chosen horizons. Use only permissions independently established by a selected parent. Preserve unavailable members as absent. Sort the parent IDs and group consecutive runs of at most archive.parents into intermediate joint cuts when necessary, carrying a final singleton unchanged. Retain the intermediate canonical manifests in archive_groups by their blob IDs. For a non-point view follow these headers recursively from its parents, verifying the ID and size of each supplied manifest. Their only purpose is tracing the original parents. A header grants no access, establishes no judgment and cannot serve as an independently admitted replay horizon. A parent without a header remains a reference.",
+      "merge": "The caller supplies one independent pin per input and chooses full or point admission. Use stable source read views and one destination transaction across all selected files. Commit only after every input verifies. On failure roll back all changes. Identify a failing source with ArchiveInput, giving the zero-based source_index and its expected_head alongside the error code and next_action. After interruption recover the SQLite transaction and repeat the same request. Repeating an admitted view cannot widen permissions. Newly supplied compatible evidence can fill gaps. Local working tips never advance on merge. Automatic synchronization, delivery and network operation are outside the protocol.",
+      "point": "The recipient chooses a point read explicitly and independently pins both the head and the requested member IDs. Accept one through custody.members distinct requested IDs. Check the descriptor and authenticate exact inventory and o/ paths for each ID, required profile, policy and the public root. Check the object, signature and policy as in admission. No entire inventory is necessary. A point file contains only those objects, their proofs and the bootstrap. It conveys no assertion about completeness. Record only read access under the exact head. Do not use the disclosed data to authorize other purposes, new horizons, derived rights or onward disclosure. A local independent grant remains separate.",
+      "report": "ArchiveReport describes the selected input. parents names its direct logical origins. supplied and omitted partition inventory. external_references counts cited record inputs and positioned stream references outside it, missing_histories counts unavailable linked descriptors. gaps samples up to custody.members distinct IDs. gaps_truncated signals further gaps. complete requires a full selection with every inventory member supplied, no missing historical descriptor and no external reference. It makes no claim of global completeness or scientific validity. Inspect next_action before use. used is the cost of this input. Return one report per input in order on merge.",
+      "scopes": "An archive_omissions row denies the member at that head even when identical bytes exist elsewhere. A true objects.point_only flag excludes a member from ordinary local use. Order local deposits by objects.serial. When independent admission promotes a point-only object, assign a new serial above all earlier deposits so a continued snapshot includes it. A withdrawal sets data to NULL and advances the local withdrawal log exactly once. Bind a full local seal to the highest ordinary deposit serial and the latest withdrawal serial. These local serials start at one and do not enter any portable identity. archive_point_access binds the head, member and grant. issued distinguishes an original point disclosure from a local read admission and cannot prove access. Verify each incoming point independently. Use foreign scope flags only to restrict use. Require independent admission to promote a point member, and a verified supply under a particular pin to fill an omission there. An independently supplied complete local seal can fill omissions only at the exact commitment it creates. An explicit local append at the same child commitment supplies only the present members of its own batch. Do not clear omissions for inherited members outside the batch or at the parent. An omitted member leaves coverage at that pin incomplete for joint review, even if a successor reconstructed its inventory index. Reject conflicts of content or access in the recipient. A local withdrawal survives later merges. Permissions constrain conforming readers. They cannot prevent a holder of plaintext from copying it.",
+      "selection": "A selected snapshot is a new commitment to the readable transitive closure of explicit roots, including their profiles and access descriptors. Extracting from an existing head keeps its commitment, source, full inventory and omissions. For root extraction include direct record references to the roots, the transitive inputs of selected records, signatures and notices including later responses to prior signatures or notices in that head. Include readable notices about omitted and external dependencies. Never traverse the private contents of a withheld record to expand a selection. An exclusion withholds the named member and all direct and indirect users of an excluded grant. Every custom grant depends on the public grant. A withheld or unreadable member supplies no bytes. Use a fresh database and install the new file without replacing an existing entry. Public metadata including IDs and source labels is visible. A private projection mapping remains only in the source.",
+      "storage": "For an independently known manifest ID read heads.manifest by id, or derive it from a complete custody predecessor after reconstructing it independently. Use custody_heads.rebuilt to distinguish a descriptor alone (-1), a verified inventory and access paths (0) and a reconstructed index (1). A point disclosure and an unreconstructed predecessor supply only a descriptor with respect to the full inventory. Retain the strongest evidence independently verified at each pin. A foreign flag alone never substitutes for verification or the manifest of a partial view. Read custody_heads.data at the same ID for Head and compare the two commitments. Require canonical compact bytes and archive.descriptor_bytes at most. Read tree nodes by id in custody_pages and member content and access in objects. NULL data means local withdrawal. An explicitly withheld member may have no row in objects. A referenced input outside the inventory is external. A missing object inside it with no explicit omission, withdrawal or committed absence invalidates admission.",
+      "storage_encoding": "A stored page is the compact JSON or its dictionary encoding. An optional single byte 03 followed by zlib data represents either encoding. Bound stored, decompressed and canonical sizes separately by archive.tree.node_bytes. Verify the blob ID over canonical JSON even after decoding. Dictionary bytes start with 04 for Leaf or 05 for Branch. Decode one to fanout entries up to end of input. Each starts with a one-byte key prefix. Zero denotes a bare ID, ASCII o or d precedes one ID and ASCII r, f or c precedes two. Join nonzero prefix and ID strings with / in order. Next decode the value ID. In each ID position a byte 00 or 01 gives class 0 or 1 in suite 1 followed by 32 digest bytes. Append that ID to a page-local list initially empty. A byte k at least 02 refers to list entry k minus two with zero-based indexing. Reject unknown prefixes, forward references and truncation.",
+      "tree": "Key each Page by its blob ID over compact JSON. Leaf and Branch hold strictly increasing pairs. Each branch key is the inclusive minimum of that child. The next sibling or inherited upper bound is exclusive. Check bounds at each descent. An inventory leaf maps each ID string to the same ID. Only a root leaf may be empty. Check count at exhaustion. In the custody tree o/ followed by the ID maps the member to its access ID. Apply archive.tree limits from depth zero."
+    }
+  },
+  "schema": {
+    "$defs": {
+      "ArchiveError": {
+        "oneOf": [
+          {
+            "const": "unsupported_archive_schema"
+          },
+          {
+            "const": "archive_not_found"
+          },
+          {
+            "const": "archive_read_failed"
+          },
+          {
+            "const": "unknown_snapshot"
+          },
+          {
+            "const": "receipt_horizon_not_admitted"
+          },
+          {
+            "const": "receipt_inventory_outside_view"
+          },
+          {
+            "const": "snapshot_manifest_withdrawn"
+          },
+          {
+            "const": "projection_mapping_access_withdrawn"
+          },
+          {
+            "const": "invalid_snapshot_parent"
+          },
+          {
+            "const": "no_full_tip"
+          },
+          {
+            "const": "ambiguous_tip"
+          },
+          {
+            "const": "invalid_record_cursor"
+          },
+          {
+            "const": "ambiguous_archive_path"
+          }
+        ]
+      },
+      "ArchiveFailure": {
+        "oneOf": [
+          {
+            "const": "byte_limit"
+          },
+          {
+            "const": "step_limit"
+          },
+          {
+            "const": "pin_mismatch"
+          },
+          {
+            "const": "invalid_selection"
+          },
+          {
+            "const": "point_scope"
+          },
+          {
+            "const": "invalid_evidence"
+          },
+          {
+            "const": "access_conflict"
+          },
+          {
+            "const": "output_exists"
+          },
+          {
+            "const": "invalid_output"
+          }
+        ]
+      },
+      "ArchiveInput": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_head": {
+            "$ref": "#/$defs/Id"
+          },
+          "source_index": {
+            "$ref": "#/$defs/usize"
+          }
+        },
+        "required": [
+          "source_index",
+          "expected_head"
+        ],
+        "type": "object"
+      },
+      "ArchiveLimits": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "$ref": "#/$defs/u64"
+          },
+          "steps": {
+            "$ref": "#/$defs/u64"
+          }
+        },
+        "required": [
+          "bytes",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "ArchiveReport": {
+        "additionalProperties": false,
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "external_references": {
+            "$ref": "#/$defs/u64"
+          },
+          "gaps": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "maxProperties": 64,
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "gaps_truncated": {
+            "type": "boolean"
+          },
+          "head": {
+            "$ref": "#/$defs/Id"
+          },
+          "inventory": {
+            "$ref": "#/$defs/u64"
+          },
+          "missing_histories": {
+            "$ref": "#/$defs/u64"
+          },
+          "next_action": {
+            "type": "string"
+          },
+          "omitted": {
+            "$ref": "#/$defs/u64"
+          },
+          "parents": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "point_read": {
+            "type": "boolean"
+          },
+          "supplied": {
+            "$ref": "#/$defs/u64"
+          },
+          "used": {
+            "$ref": "#/$defs/ArchiveLimits"
+          }
+        },
+        "required": [
+          "head",
+          "parents",
+          "inventory",
+          "supplied",
+          "omitted",
+          "external_references",
+          "missing_histories",
+          "gaps",
+          "point_read",
+          "complete",
+          "gaps_truncated",
+          "used",
+          "next_action"
+        ],
+        "type": "object"
+      },
+      "Closure": {
+        "additionalProperties": false,
+        "properties": {
+          "frontier": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "visited": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "visited",
+          "frontier"
+        ],
+        "type": "object"
+      },
+      "Entry": {
+        "items": false,
+        "minItems": 2,
+        "prefixItems": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/Id"
+          }
+        ],
+        "type": "array"
+      },
+      "Head": {
+        "additionalProperties": false,
+        "properties": {
+          "ancestors": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array"
+          },
+          "bootstrap": {
+            "type": "boolean"
+          },
+          "count": {
+            "$ref": "#/$defs/u64"
+          },
+          "delta": {
+            "items": {
+              "$ref": "#/$defs/Member"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "inventory": {
+            "$ref": "#/$defs/Id"
+          },
+          "missing": {
+            "$ref": "#/$defs/u64"
+          },
+          "opaque": {
+            "$ref": "#/$defs/u64"
+          },
+          "origins": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restricted": {
+            "type": "boolean"
+          },
+          "sequence": {
+            "$ref": "#/$defs/u64"
+          },
+          "source": {
+            "type": "string"
+          },
+          "tree": {
+            "$ref": "#/$defs/Id"
+          },
+          "unresolved": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "origins",
+          "inventory",
+          "count",
+          "bootstrap",
+          "source",
+          "ancestors",
+          "sequence",
+          "tree",
+          "delta",
+          "missing",
+          "unresolved",
+          "opaque",
+          "restricted"
+        ],
+        "type": "object"
+      },
+      "Manifest": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "$ref": "#/$defs/u64"
+          },
+          "custody": {
+            "$ref": "#/$defs/Id"
+          },
+          "inventory": {
+            "$ref": "#/$defs/Id"
+          },
+          "parents": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "source": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "parents",
+          "inventory",
+          "count",
+          "custody"
+        ],
+        "type": "object"
+      },
+      "Member": {
+        "additionalProperties": false,
+        "properties": {
+          "absent": {
+            "type": "boolean"
+          },
+          "access": {
+            "$ref": "#/$defs/Id"
+          },
+          "id": {
+            "$ref": "#/$defs/Id"
+          },
+          "position": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StreamPosition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "access"
+        ],
+        "type": "object"
+      },
+      "Page": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Leaf": {
+                "items": {
+                  "$ref": "#/$defs/Entry"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "Leaf"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Branch": {
+                "items": {
+                  "$ref": "#/$defs/Entry"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "Branch"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "StreamPosition": {
+        "additionalProperties": false,
+        "properties": {
+          "block": {
+            "$ref": "#/$defs/u64"
+          },
+          "stream": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "stream",
+          "block"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "vectors": {
+    "archive": {
+      "access": "1:1:a0eb62c0b60fb5b427d71e7346b2892f92615ed41a7d676fe6f5585a82753367",
+      "descriptor": "1:1:a1f66dffa2ee9ea8d37dbaca45c073535a1cae029bb5f87fa2d30e2020e65520",
+      "head": "1:1:5002e281cdb026568ed2186fc6ad47e855ecde00049afa9eb26f89cf5258c873",
+      "inventory": "1:1:01b448eb5da1667344096e888b7d4ebadd2d8051d96d029cbf8dde6b2e98721a",
+      "member": "1:1:df45f22d0d062f0da4d9649990a7f7c56c2ee1427e4618fc18abcc51293f9908",
+      "source": "laboratory",
+      "text": "21.5 degrees Celsius\n",
+      "tree": "1:1:0d25990c3c0e1f1817d92d5b653b475ced1e4ec8c07c08386bc48e3b5224a395"
+    }
+  }
+}

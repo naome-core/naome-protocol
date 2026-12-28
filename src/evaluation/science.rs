@@ -1,475 +1,435 @@
+use super::argument_evidence::CaseWarrant;
 use crate::{
-    evaluation::{ArgumentEvidence, Method, Receipt, Standing, Status},
-    profile::{Document, Kind},
+    evaluation::{ArgumentEvidence, Receipt, Status},
+    profile::Document,
+    science::{self, Interpretation, Judgment, Problem},
+    store::ReadBudget,
     wire::Id,
 };
-use anyhow::{Context, Result, bail, ensure};
-use serde_json::json;
+use anyhow::{Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The predicate compares the signed endpoint difference to a strict threshold.
-pub(super) struct RawChange {
-    threshold: i64,
-    unit: String,
-}
-
-impl RawChange {
-    pub(super) fn from_claim(claim: &Document) -> Result<Self> {
-        Ok(Self {
-            threshold: claim.field("threshold")?,
-            unit: claim.field("unit")?,
-        })
+impl Document {
+    pub(crate) fn score_only(&self) -> bool {
+        self.fields.get("score_only").is_some_and(|v| v == true)
     }
 
-    pub(super) fn display_claim(document: &Document) -> Option<String> {
-        if document.kind != Kind::Claim
-            || document.fields.get("predicate")?.as_str()? != "raw-change-above"
-        {
+    /// Predicate names only select a built-in interpretation without a rule binding.
+    pub(crate) fn builtin_predicate(&self) -> Option<&str> {
+        if self.has_science_rule() {
             return None;
         }
-        Some(Self::from_claim(document).map_or_else(
-            |_| "Unrecognized recorded change proposition".into(),
-            |change| change.statement(),
-        ))
+        self.text_field("predicate")
+    }
+}
+
+impl super::EvaluationContext<'_, '_> {
+    pub(super) fn imported_roots(&self, premises: &BTreeSet<Id>) -> BTreeMap<&str, Vec<Id>> {
+        let docs = &self.evidence.inventory.documents;
+        let mut roots = BTreeSet::new();
+        for doc in premises.iter().filter_map(|id| docs.get(id)) {
+            doc.study_imports(docs, &mut roots);
+        }
+        let mut by_scope = BTreeMap::<_, Vec<Id>>::new();
+        for id in roots {
+            if let Some(doc) = docs.get(&id)
+                && premises.contains(&id)
+            {
+                by_scope.entry(doc.scope.as_str()).or_default().push(id);
+            }
+        }
+        by_scope
     }
 
-    fn statement(&self) -> String {
-        format!(
-            "The final reading minus the initial reading exceeds {} {}.",
-            self.threshold, self.unit
-        )
-    }
-
-    /// A named rise can express the same comparison when the linked question names
-    /// that quantity. A negative threshold would also permit a fall.
-    pub(super) fn check_statement<'a>(
+    pub(super) fn imported_premises(
         &self,
-        claim: &Document,
-        read_question: impl FnOnce(Id) -> Result<&'a Document>,
+        premises: &BTreeSet<Id>,
+        roots: &[Id],
+        remaining: &mut usize,
+    ) -> Result<BTreeSet<Id>> {
+        let docs = &self.evidence.inventory.documents;
+        let walk =
+            crate::store::Archive::walk_inputs(roots, *remaining, self.argument_budget, |id| {
+                Ok(docs
+                    .get(&id)
+                    .into_iter()
+                    .flat_map(Document::active_links)
+                    .map(|edge| edge.target)
+                    .filter(|id| premises.contains(id))
+                    .collect())
+            })?;
+        ensure!(walk.closure.frontier.is_empty(), Problem::Budget);
+        *remaining -= walk.closure.visited.len();
+        Ok(walk.closure.visited)
+    }
+
+    fn check_calculation(
+        &self,
+        claim: Id,
+        calculation: &science::Calculation,
+        enclosing: usize,
     ) -> Result<()> {
-        if !claim.fields.contains_key("statement") {
-            return Ok(());
+        calculation.value.check_json_depth(enclosing)?;
+        for value in calculation.derivations.values() {
+            value.check_json_depth(enclosing + 1)?;
         }
-        let statement: String = claim.field("statement")?;
-        if statement == self.statement() {
-            return Ok(());
-        }
-        let question = read_question(claim.one("question")?)?;
-        let quantity = question
-            .fields
-            .get("title")
-            .and_then(|value| value.as_str())
-            .and_then(|title| {
-                title
-                    .strip_prefix("Did the ")?
-                    .strip_suffix(" rise or fall?")
-            });
         ensure!(
-            question.subject == claim.subject
-                && question.scope == claim.scope
-                && self.threshold >= 0
-                && quantity.is_some_and(|name| {
-                    !name.is_empty()
-                        && name.chars().all(char::is_alphabetic)
-                        && statement
-                            == format!(
-                                "The {name} rose by more than {} {}.",
-                                self.threshold, self.unit
-                            )
-                }),
-            "claim statement differs from the recorded change proposition"
+            calculation
+                .sources
+                .iter()
+                .all(|&(_, source)| source != claim && source != self.policy_id),
+            Problem::Invalid
         );
         Ok(())
     }
-}
 
-fn format_micrometres(value: i128) -> String {
-    let magnitude = value.unsigned_abs();
-    let sign = if value < 0 { "-" } else { "" };
-    format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
-}
+    pub(super) fn bind_rule<'a>(
+        &'a self,
+        claim: &'a Document,
+        argument: &'a Document,
+        id: Id,
+        budget: usize,
+    ) -> Result<science::BoundRule<'a>> {
+        science::bind_rule(
+            &self.evidence.inventory.documents,
+            self.policy_part(&self.grants, science::Grants::read)?
+                .clone(),
+            claim,
+            (argument, id),
+            budget,
+        )
+    }
 
-/// A manuscript reachable from two submitted witnesses establishes shared textual descent.
-fn source_independence<'a>(
-    claim: &Document,
-    argument: &Document,
-    argument_id: Id,
-    mut source: impl FnMut(Id, Id) -> Result<&'a Document>,
-    out: &mut Receipt,
-) -> Result<Standing> {
-    let witnesses: BTreeSet<_> = argument.roles("transcription").collect();
-    let mut owners: BTreeMap<_, _> = witnesses.iter().map(|&id| (id, id)).collect();
-    let mut immediate = BTreeSet::new();
-    let mut shared_immediate = false;
-    let mut shared = None;
-    for &witness in &witnesses {
-        let doc = source(argument_id, witness)?;
+    pub(super) fn defined_rule(
+        &self,
+        (claim, argument, binding): (&Document, &Document, Result<science::BoundRule<'_>>),
+        proof: &mut ArgumentEvidence,
+        out: &mut Receipt,
+        (withdrawals, coverage): (&mut super::WithdrawalChecks, &mut super::AssessmentCoverage),
+        bytes: &mut ReadBudget,
+        forwarded: Option<&mut usize>,
+    ) -> Result<(CaseWarrant, BTreeSet<Id>)> {
+        // Equating two calibration events requires its own authority.
         ensure!(
-            doc.kind == Kind::Derivation
-                && doc.subject == claim.subject
-                && doc.scope == claim.scope,
-            "wrong transcription scope"
+            claim.builtin_predicate() != Some(crate::profile::CALIBRATION_EVENT_IDENTITY),
+            Problem::Incompatible
         );
-        let mut child = witness;
-        let mut manuscript = doc;
-        loop {
-            let mut parents = manuscript.roles("manuscript");
-            let Some(parent) = parents.next() else {
-                if child == witness {
-                    out.unknown("manuscript descent", "missing manuscript", &[child]);
-                }
-                break;
-            };
-            // Locators on one exemplar identify passages within the same source.
-            if parents.any(|id| id != parent) {
-                let reason = if child == witness {
-                    "ambiguous manuscript"
-                } else {
-                    "earlier exemplar is ambiguous"
-                };
-                out.unknown("manuscript descent", reason, &[child]);
-                break;
-            }
-            let exemplar = source(child, parent)?;
-            if !matches!(exemplar.kind, Kind::Occurrence | Kind::Derivation) {
-                out.unknown(
-                    "manuscript descent",
-                    "the exemplar reference does not identify a manuscript occurrence or derivation",
-                    &[child, parent],
-                );
-                break;
-            }
-            if child == witness {
-                shared_immediate |= !immediate.insert(parent);
-            }
-            if let Some(owner) = owners.get(&parent) {
-                if *owner != witness {
-                    shared.get_or_insert(parent);
-                }
-                break;
-            }
-            owners.insert(parent, witness);
-            child = parent;
-            manuscript = exemplar;
-        }
-    }
-    ensure!(witnesses.len() >= 2, "need more witnesses");
-
-    let mut branch =
-        json!({"documents": witnesses.len(), "distinct_source_records": immediate.len()});
-    if let Some(id) = shared {
-        if !shared_immediate {
-            // The immediate-source counts alone do not show this intersection.
-            branch["shared_manuscript"] = json!(id);
-        }
-        out.branches.push(super::ReceiptBranch::Diagnostic(branch));
-        Ok(Standing::Refuted)
-    } else {
-        out.branches.push(super::ReceiptBranch::Diagnostic(branch));
-        out.open_named(
-            "independent-custody",
-            &[],
-            "independent custody and acquisition unknown",
-        );
-        Ok(Standing::Unresolved)
-    }
-}
-
-pub(super) fn display_sample_count(claim: &Document) -> Option<String> {
-    if claim.kind != Kind::Claim || claim.fields.get("predicate")?.as_str()? != "sample-reports" {
-        return None;
-    }
-    Some(claim.field::<u64>("count").map_or_else(
-        |_| "Unrecognized respondent count proposition".into(),
-        |count| format!("The sample reports {count} distinct respondents."),
-    ))
-}
-
-pub(super) fn evaluate<'a>(
-    method: Method,
-    c: &Document,
-    a: &Document,
-    finite_set: Option<super::finite_sets::Proposition>,
-    mut read: impl FnMut(Id) -> Result<&'a Document>,
-    out: &mut Receipt,
-    proof: &mut ArgumentEvidence,
-) -> Result<Standing> {
-    let pred: String = c.field("predicate")?;
-    let argument = proof.argument;
-    let mut source = |record, id| -> Result<&'a Document> {
-        let doc = read(id)?;
-        proof.cite(record, id);
-        Ok(doc)
-    };
-    let mut evidence = |role: &str, kind: Kind| -> Result<&'a Document> {
-        let d = source(argument, a.one(role)?)?;
-        ensure!(d.kind == kind, "wrong evidence kind");
-        Ok(d)
-    };
-    let conclusion = match (method, pred.as_str()) {
-        (Method::RecordedDifference, "raw-change-above") => {
-            let change = RawChange::from_claim(c)?;
-            let r = evidence("reading", Kind::Occurrence)?;
+        if claim.report_rule() {
             ensure!(
-                r.subject == c.subject
-                    && r.scope == c.scope
-                    && r.field::<String>("unit")? == change.unit,
-                "reading outside scope"
+                argument.roles("outcome").count() <= science::MAX_ITEMS,
+                Problem::Limit
             );
-            let [before, after]: [i64; 2] = r.field("positions")?;
-            let delta = i128::from(after) - i128::from(before);
-            out.branches.push(super::ReceiptBranch::Diagnostic(
-                json!({"raw_difference":delta.to_string()}),
-            ));
-            if delta > i128::from(change.threshold) {
-                Standing::Supported
-            } else {
-                Standing::Refuted
-            }
-        }
-        (Method::LeastZero, "least-element") => {
-            let theorem = evidence("proof", Kind::Derivation)?;
-            let conclusion = finite_set
-                .context("missing finite-set proposition")?
-                .check_proof(c, theorem)?;
-            out.branches.push(super::ReceiptBranch::Diagnostic(
-                json!({"conclusion": conclusion}),
-            ));
-            Standing::Supported
-        }
-        (Method::DomainInclusion, "covers-domain") => {
-            let narrow = evidence("restricted", Kind::Claim)?;
-            let conclusion = finite_set
-                .context("missing finite-set proposition")?
-                .check_domains(c, narrow)?;
-            let witness: Vec<u64> = a.field("witness")?;
-            ensure!(
-                !witness.is_empty() && !witness.contains(&0),
-                "invalid coverage counterexample"
-            );
-            out.branches.push(super::ReceiptBranch::Diagnostic(
-                json!({"counterexample":witness,"conclusion":conclusion}),
-            ));
-            Standing::Refuted
-        }
-        (Method::SourceIndependence, "independent-witnesses") => {
-            source_independence(c, a, argument, source, out)?
-        }
-        (Method::SampleDescription, "sample-reports")
-        | (Method::SurveyIdentification, "population-effect") => {
-            let mut units = BTreeSet::new();
-            let mut rider_only = true;
-            let responses: BTreeSet<_> = a.roles("response").collect();
-            ensure!(!responses.is_empty(), "empty sample");
-            let mut unidentified = Vec::new();
-            for &id in &responses {
-                let r = source(argument, id)?;
+            for id in argument.roles("outcome") {
+                let report = self.doc(id, crate::profile::Kind::Occurrence)?;
+                let coordinates = super::MeasurementUse::from_reading(report);
                 ensure!(
-                    r.kind == Kind::Occurrence
-                        && r.scope == c.scope
-                        && r.field::<String>("population")? == c.subject,
-                    "wrong population or study"
+                    coordinates.matches_declared_coordinates(claim),
+                    Problem::OutsideScope
                 );
-                rider_only &=
-                    r.fields.get("sampling_frame").and_then(|v| v.as_str()) == Some("route-riders");
-                match r.fields.get("respondent").and_then(|value| value.as_str()) {
-                    Some(identity) if !identity.trim().is_empty() => {
-                        units.insert(identity);
-                    }
-                    _ => unidentified.push(id),
-                }
-            }
-            if unidentified.is_empty() {
-                out.branches.push(super::ReceiptBranch::Diagnostic(
-                    json!({"unique_reported_units":units.len()}),
-                ));
-            } else {
-                out.unknown(
-                    "respondent identity",
-                    "respondent identity is unknown",
-                    &unidentified,
+                let signature = self.warrant_signature(
+                    id,
+                    &claim.scope,
+                    "outcome",
+                    coordinates,
+                    out,
+                    withdrawals,
+                )?;
+                out.check(
+                    "report authority",
+                    Status::Pass,
+                    "verified the signed observation",
+                    &[proof.argument, id, signature],
                 );
-                out.branches.push(super::ReceiptBranch::Diagnostic(
-                    json!({"response_records":responses.len(), "identified_units":units.len(),
-                    "unidentified_responses":unidentified.len()}),
-                ));
-            }
-            if pred == "sample-reports" {
-                let count = c.field::<u64>("count")?;
-                let known = units.len() as u64;
-                let possible = known..=known + unidentified.len() as u64;
-                if count < known
-                    || (!possible.contains(&count) && c.roles("response").next().is_some())
-                {
-                    // Identified respondents establish a lower bound. Only a bound sample establishes an upper bound.
-                    Standing::Refuted
-                } else if unidentified.is_empty() {
-                    ensure!(count == known, "claimed sample count disagrees");
-                    Standing::Supported
-                } else {
-                    Standing::Unresolved
-                }
-            } else {
-                if rider_only {
-                    out.open_named("non-rider-coverage", &[], "missing non-rider coverage");
-                } else {
-                    out.open_named(
-                        "population-coverage",
-                        &[],
-                        "population coverage not established",
-                    );
-                }
-                if a.roles("comparison").next().is_none() {
-                    out.open_named("causal-comparison", &[], "missing causal comparison");
-                } else {
-                    out.open_named(
-                        "causal-identification",
-                        &[],
-                        "comparison requires a causal identification warrant",
-                    );
-                }
-                Standing::Unresolved
             }
         }
-        (Method::UnitGridMap, "exact-translation") => {
-            let u = evidence("source-profile", Kind::Profile)?;
-            let m = evidence("target-profile", Kind::Profile)?;
-            ensure!(
-                u.subject == m.subject
-                    && u.scope == m.scope
-                    && u.subject == c.subject
-                    && c.scope == u.scope,
-                "profile target or frame mismatch"
-            );
-            let uf: String = u.field("functional")?;
-            let mf: String = m.field("functional")?;
-            let ud: u64 = u.field("max_um")?;
-            let md: u64 = m.field("max_um")?;
-            ensure!(
-                u.field::<String>("unit")? == "um"
-                    && m.field::<String>("unit")? == "mm"
-                    && u.field::<u64>("step_um")? == 1
-                    && m.field::<u64>("step_um")? == 1,
-                "unsupported grid"
-            );
-            let mut counter = None;
-            let mut cases = vec![];
-            for id in a.roles("trace") {
-                let d = source(argument, id)?;
-                ensure!(
-                    d.kind == Kind::Occurrence && d.scope == c.scope && d.subject == c.subject,
-                    "trace scope mismatch"
-                );
-                let trace: Vec<i64> = d.field("positions_um")?;
-                let eval = |f: &str| -> Result<i128> {
-                    let (end, start) = match f {
-                        "endpoint-change" => trace
-                            .last()
-                            .zip(trace.first())
-                            .context("invalid endpoint change")?,
-                        "peak-to-peak" => trace
-                            .iter()
-                            .max()
-                            .zip(trace.iter().min())
-                            .context("invalid excursion")?,
-                        _ => bail!("unrecognised quantity definition"),
-                    };
-                    Ok(i128::from(*end) - i128::from(*start))
-                };
-                let x = u64::try_from(eval(&uf)?).context("trace outside source domain")?;
-                let y = eval(&mf)?;
-                ensure!(x <= ud, "trace outside source domain");
-                let within_target_grid = (0..=i128::from(md)).contains(&y);
-                cases.push(json!({
-                    "source_um": x,
-                    "target_mm": format_micrometres(y),
-                    "within_target_grid": within_target_grid,
-                }));
-                if i128::from(x) != y || (uf != mf && !within_target_grid) {
-                    // Below i64::MIN the research profile needs a decimal string for an exact integer.
-                    let target = if y < i128::from(i64::MIN) {
-                        json!(y.to_string())
-                    } else {
-                        json!(y)
-                    };
-                    counter = Some(json!({"trace":trace,"source_um":x,"target_um":target}));
-                }
-            }
-            out.branches.push(super::ReceiptBranch::Diagnostic(
-                json!({"reference_cases":cases}),
-            ));
-            if counter.is_none()
-                && md < ud
-                && matches!(
-                    (uf.as_str(), mf.as_str()),
-                    ("endpoint-change", "peak-to-peak") | ("peak-to-peak", "endpoint-change")
-                )
-            {
-                // Both definitions return the rise on an increasing two-position trace.
-                // Shift its origin when the rise is larger than a signed position can hold.
-                let rise = md + 1;
-                let end = i128::from(rise).min(i128::from(i64::MAX));
-                counter = Some(json!({
-                    "basis": "declared-domain", "trace": [end - i128::from(rise), end],
-                    "source_um": rise, "target_um": rise
-                }));
-            }
-            if let Some(w) = counter {
-                out.branches.push(super::ReceiptBranch::Diagnostic(
-                    json!({"mapping":"counterexample","witness":w}),
-                ));
-                Standing::Refuted
-            } else if !matches!(uf.as_str(), "endpoint-change" | "peak-to-peak") || mf != uf {
-                out.open_named(
-                    "definition-equivalence",
-                    &[],
-                    "definitions do not establish equivalence",
-                );
-                Standing::Unresolved
-            } else if md < ud {
-                out.branches.push(super::ReceiptBranch::Diagnostic(
-                    json!({"mapping":"partial","domain_um":[0,md],"first_excluded_um":md+1}),
-                ));
-                Standing::Refuted
-            } else {
-                out.branches.push(super::ReceiptBranch::Diagnostic(json!({"mapping":"exact","domain_um":[0,ud],"inverse":"multiply millimetres by 1000 on the declared lattice"})));
-                Standing::Supported
-            }
+        let corrections = self.calibration_cases(claim, argument, out, withdrawals, coverage)?;
+        let (calculation, verdict, inspected_only) = science::evaluate(
+            binding?,
+            &mut (self.evidence.horizon, bytes),
+            &corrections,
+            out,
+        )?;
+        // Body, fields, transcript, branches, branch, calculation.
+        self.check_calculation(argument.one("claim")?, &calculation, 6)?;
+        for &(record, source) in &calculation.sources {
+            proof.cite(record, source);
         }
-        _ => bail!("unknown predicate or scientific evaluator"),
-    };
-    out.checks.push(crate::evaluation::Check {
-        test: proof.method.clone().context("missing method")?,
-        status: if conclusion == Standing::Unresolved {
-            Status::Unknown
+        if let Some(remaining) = forwarded {
+            *remaining -= calculation.operations;
+            ensure!(
+                !verdict.is_empty(),
+                "typed judgments require their own evaluation"
+            );
         } else {
-            Status::Pass
-        },
-        basis: "executed pinned research profile rule".into(),
-        inputs: a.inputs.iter().map(|i| i.target).collect(),
-    });
-    Ok(conclusion)
+            if verdict.is_empty() {
+                proof.result = None;
+            }
+            out.check(
+                science::METHOD,
+                if verdict.has_open() {
+                    Status::Unknown
+                } else {
+                    Status::Pass
+                },
+                "evaluated the admitted rule on reported inputs",
+                &[proof.argument, argument.one(science::RULE_ROLE)?],
+            );
+        }
+        out.branches.push(super::ReceiptBranch::Calculation {
+            calculation: Box::new(calculation),
+        });
+        Ok((verdict.alternatives(), inspected_only))
+    }
+
+    /// Interpretations can introduce their own premises. Resolve their notices
+    /// before deciding whether the query covers every required correction.
+    pub(super) fn check_interpretation(
+        &self,
+        slot: &Interpretation,
+        id: Id,
+        claim: &Document,
+        assessment: &mut super::Assessment,
+    ) -> bool {
+        let out = &mut assessment.receipt;
+        let run = (|| -> Result<_> {
+            if *slot == Interpretation::Judgment {
+                ensure!(
+                    out.notice_scan_complete()
+                        && out.frontier.is_empty()
+                        && assessment.checked_arguments.len() == out.argument_evidence.len(),
+                    Problem::JudgmentIncomplete
+                );
+            }
+            let (full, independent) = self.premise_walk(
+                id,
+                self.evidence.inventory.documents.get(&id),
+                None,
+                Some(&assessment.checked_arguments),
+            )?;
+            out.dependencies.extend(&full.closure.visited);
+            let walk = independent.as_ref().unwrap_or(&full);
+            if let Some(&missing) = walk.closure.frontier.keys().next() {
+                assessment.coverage_reasons.include_premises(walk);
+                if out.judgment.is_some() && *slot != Interpretation::Judgment {
+                    out.synthesis_frontier
+                        .insert(id, walk.closure.frontier.keys().copied().collect());
+                }
+                out.frontier.extend(walk.closure.frontier.keys());
+                bail!(Problem::Unavailable(missing));
+            }
+            let mut blocked = self.corrections_block(
+                id,
+                &walk.closure,
+                &mut Vec::new(),
+                out,
+                &mut assessment.withdrawals,
+            )?;
+            blocked |= self.challenged(
+                &claim.scope,
+                &walk.closure.visited,
+                |_| [Default::default()],
+                out,
+                &mut assessment.withdrawals,
+            )?;
+            ensure!(!blocked, Problem::Challenged);
+            Ok(())
+        })();
+        if let Err(error) = run {
+            assessment.interpretation_error(slot.role(), id, error);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn interpret_arguments(
+        &self,
+        (slot, id): (Interpretation, Id),
+        target: Id,
+        claim: &Document,
+        assessment: &mut super::Assessment,
+        remaining: &mut usize,
+    ) {
+        let out = &mut assessment.receipt;
+        let role = slot.role();
+        let mut available = *remaining;
+        let run = (|| -> Result<_> {
+            let interpretation = science::synthesize(
+                science::Inputs {
+                    docs: &self.evidence.inventory.documents,
+                    reader: Some(&mut (self.evidence.horizon, &mut assessment.read_budget)),
+                },
+                self.policy_part(&self.grants, science::Grants::read)?
+                    .clone(),
+                claim,
+                id,
+                out,
+                &assessment.checked_arguments,
+                (self.argument_budget, &mut available),
+            )?;
+            // Named judgments are nested one level deeper in the interpretations map.
+            let enclosing = 5 + usize::from(matches!(slot, Interpretation::Named(_)));
+            self.check_calculation(target, &interpretation.calculation, enclosing)?;
+            ensure!(
+                slot == Interpretation::Synthesis || interpretation.calculation.value.closed(),
+                Problem::JudgmentIncomplete
+            );
+            Ok(interpretation)
+        })();
+        match run {
+            Ok(value) => {
+                out.check(
+                    role,
+                    Status::Pass,
+                    "interpreted the selected arguments",
+                    &[id],
+                );
+                *remaining = available;
+                match slot {
+                    Interpretation::Judgment => {
+                        out.judgment = Some(Judgment::Issued(Box::new(value)))
+                    }
+                    Interpretation::Synthesis => out.synthesis = Some(value),
+                    Interpretation::Named(name) => {
+                        out.interpretations
+                            .insert(name, Judgment::Issued(Box::new(value)));
+                    }
+                }
+            }
+            Err(error) => assessment.interpretation_error(role, id, error),
+        }
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::format_micrometres;
+impl super::Assessment {
+    fn interpretation_error(&mut self, role: &str, id: Id, error: anyhow::Error) {
+        let reason = error
+            .downcast_ref::<Problem>()
+            .copied()
+            .unwrap_or(Problem::Invalid);
+        self.coverage_reasons.record_limit(id, reason);
+        let mut inputs = vec![id];
+        inputs.extend(reason.input().filter(|input| *input != id));
+        self.receipt.open(
+            super::OpenTaskKey::new(role, None, &inputs).criterion(None, reason.code()),
+            reason.code(),
+        );
+        self.receipt
+            .check(role, Status::Unknown, reason.code(), &inputs);
+    }
+}
 
-    #[test]
-    fn signed_millimetres_preserve_the_full_micrometre_range() {
-        for (value, expected) in [
-            (i64::MIN, "-9223372036854775.808"),
-            (-1001, "-1.001"),
-            (-1000, "-1.000"),
-            (-999, "-0.999"),
-            (-125, "-0.125"),
-            (-1, "-0.001"),
-            (0, "0.000"),
-            (1, "0.001"),
-            (1000, "1.000"),
-            (i64::MAX, "9223372036854775.807"),
-        ] {
-            assert_eq!(format_micrometres(i128::from(value)), expected);
+impl super::AssessmentCoverage {
+    fn record_limit(&mut self, input: Id, problem: Problem) {
+        match problem {
+            Problem::Budget => {
+                self.step_budget.insert(input);
+            }
+            Problem::Depth => {
+                self.depth_limit.insert(input);
+            }
+            Problem::ByteBudget(source) => {
+                self.byte_budget.insert(source);
+            }
+            _ => {}
         }
+    }
+}
+
+impl Receipt {
+    /// Validate the shape of an issuer's report. Only historical replay verifies
+    /// the selections, the actual frontier and every calculation against the archive.
+    pub(crate) fn validate_interpretations(&self) -> Result<()> {
+        let complete = |value: &science::Synthesis| {
+            self.horizon_complete && self.dependencies.contains(&value.derivation)
+        };
+        ensure!(
+            self.interpretations.len()
+                + usize::from(self.judgment.is_some())
+                + usize::from(self.synthesis.is_some())
+                <= science::MAX_ITEMS
+                && self.interpretations.keys().all(|name| science::label(name))
+                && self.synthesis.as_ref().is_none_or(complete)
+                && self
+                    .interpretations
+                    .values()
+                    .chain(&self.judgment)
+                    .filter_map(Judgment::issued)
+                    .all(|value| complete(value) && value.calculation.value.closed()),
+            "inconsistent scientific interpretation"
+        );
+        let mut secondary = BTreeSet::new();
+        for (id, gaps) in &self.synthesis_frontier {
+            ensure!(
+                self.judgment.is_some()
+                    && !gaps.is_empty()
+                    && gaps.is_subset(&self.frontier)
+                    && self
+                        .checks
+                        .iter()
+                        .any(|check| check.test == science::SYNTHESIS_ROLE
+                            && check.status == Status::Unknown
+                            && check.inputs.first() == Some(id)),
+                "inconsistent secondary frontier"
+            );
+            secondary.extend(gaps);
+        }
+        ensure!(
+            self.judgment.as_ref().and_then(Judgment::issued).is_none()
+                || self.frontier == secondary,
+            "inconsistent primary judgment"
+        );
+        Ok(())
+    }
+
+    /// Compare only closed results of the exact same type. Differences invite
+    /// inspection. Equality confers no additional standing or endorsement.
+    pub(super) fn compare_interpretations(&mut self) {
+        let mut groups = BTreeMap::new();
+        let issued = self
+            .judgment
+            .iter()
+            .chain(self.interpretations.values())
+            .filter_map(Judgment::issued);
+        for result in issued.chain(&self.synthesis) {
+            let value = &result.calculation.value;
+            if value.closed() {
+                let (first, ids, different) =
+                    groups
+                        .entry(value.kind())
+                        .or_insert((value, Vec::new(), false));
+                ids.push(result.derivation);
+                *different |= *first != value;
+            }
+        }
+        let differences: Vec<_> = groups
+            .into_values()
+            .filter_map(|(_, ids, different)| different.then_some(ids))
+            .collect();
+        for ids in differences {
+            self.open_named(
+                "compare-interpretations",
+                &ids,
+                "different results for the same output type",
+            );
+        }
+    }
+
+    pub(super) fn warrant_error(
+        &mut self,
+        argument: Id,
+        error: &anyhow::Error,
+        reasons: &mut super::AssessmentCoverage,
+    ) {
+        let Some(problem) = error.downcast_ref::<Problem>() else {
+            return self.unknown("argument warrant", &error.to_string(), &[argument]);
+        };
+        reasons.record_limit(argument, *problem);
+        self.open_named(problem.code(), problem.input().as_slice(), problem.code());
+        self.check(
+            "argument warrant",
+            Status::Unknown,
+            problem.code(),
+            &[argument],
+        );
     }
 }

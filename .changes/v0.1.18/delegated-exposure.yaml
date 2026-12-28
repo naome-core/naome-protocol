@@ -1,0 +1,4 @@
+kind: change
+body: Prospective review follows the signed arguments for a delegated claim even if the claim omits the measurement coordinates.
+custom:
+  area: Review

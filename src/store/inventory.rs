@@ -1,5 +1,4 @@
-//! Public snapshot commitment. The custody proof can travel separately from its inventory.
-pub(super) mod witness;
+//! Snapshot commitment and authenticated inventory traversal.
 use crate::wire::Id;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -48,11 +47,11 @@ pub struct Manifest {
     pub custody: Id,
 }
 impl Manifest {
-    pub(super) const MAX_PACKET_BYTES: usize = 32 * 1024;
+    pub(super) const MAX_BYTES: usize = 32 * 1024;
 
     /// A disclosed blob can name a historical inventory only under its canonical head ID.
-    pub(super) fn from_packet(id: Id, bytes: &[u8]) -> Option<Self> {
-        if id.blob_digest().is_none() || bytes.len() > Self::MAX_PACKET_BYTES {
+    pub(super) fn from_blob(id: Id, bytes: &[u8]) -> Option<Self> {
+        if id.blob_digest().is_none() || bytes.len() > Self::MAX_BYTES {
             return None;
         }
         let manifest: Self = serde_json::from_slice(bytes).ok()?;
@@ -81,22 +80,34 @@ impl Manifest {
 
 pub use super::custody::tree::Page;
 use super::custody::tree::{self, Tree};
-use anyhow::Context;
-use rusqlite::{Connection, params};
-use std::collections::BTreeMap;
 
-pub type Pages = BTreeMap<Id, Page>;
+use rusqlite::Connection;
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("{0}")]
 pub(super) struct InvalidInventory(&'static str);
 
-impl std::fmt::Display for InvalidInventory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+fn check_leaf(page: &Page) -> Result<()> {
+    if let Page::Leaf(rows) = page {
+        ensure!(
+            rows.iter().all(|(key, value)| key == &value.to_string()),
+            InvalidInventory("invalid or repeated inventory member")
+        );
     }
+    Ok(())
 }
 
-impl std::error::Error for InvalidInventory {}
+pub(super) fn prove(
+    root: Id,
+    member: Id,
+    mut load: impl FnMut(Id) -> Result<std::rc::Rc<Page>>,
+) -> Result<Id> {
+    super::point::path(root, &member.to_string(), |id| {
+        let page = load(id)?;
+        check_leaf(&page)?;
+        Ok(page)
+    })
+}
 
 fn visit(
     id: Id,
@@ -122,12 +133,9 @@ fn visit(
         node.keys_in_interval(lower, upper),
         InvalidInventory("invalid inventory key bounds")
     );
+    check_leaf(&node)?;
     for (i, (key, value)) in entries.iter().enumerate() {
         if leaf {
-            ensure!(
-                key == &value.to_string(),
-                InvalidInventory("invalid or repeated inventory member")
-            );
             if after.is_none_or(|cursor| key.as_str() > cursor) && !member(*value)? {
                 return Ok(false);
             }
@@ -147,48 +155,6 @@ fn visit(
     Ok(true)
 }
 impl Manifest {
-    /// Take a bounded page of records, stopping before the blob identifier range.
-    pub(super) fn record_page(
-        &self,
-        tree: &mut Tree<'_>,
-        after: Option<Id>,
-        limit: usize,
-    ) -> Result<Vec<Id>> {
-        let mut records = Vec::new();
-        if limit == 0 {
-            return Ok(records);
-        }
-        self.scan_records_after(tree, after, |id| {
-            records.push(id);
-            Ok(records.len() < limit)
-        })?;
-        Ok(records)
-    }
-
-    /// Visit only records. Return false if the visitor stops before consuming the range.
-    pub(super) fn scan_records_after(
-        &self,
-        tree: &mut Tree<'_>,
-        after: Option<Id>,
-        mut member: impl FnMut(Id) -> Result<bool>,
-    ) -> Result<bool> {
-        let mut finished = true;
-        if after.is_none_or(Id::is_record) {
-            self.scan_with(
-                after,
-                |id| Ok(tree.cached(id)?.as_ref().clone()),
-                |id| {
-                    if !id.is_record() {
-                        return Ok(false);
-                    }
-                    finished = member(id)?;
-                    Ok(finished)
-                },
-            )?;
-        }
-        Ok(finished)
-    }
-
     pub(in crate::store) fn scan_with(
         &self,
         after: Option<Id>,
@@ -207,24 +173,24 @@ impl Manifest {
         )
     }
 
-    pub(super) fn walk(
+    /// Tree::read authenticates the canonical bytes before either visitor sees a page.
+    /// A complete traversal additionally enforces the committed member count.
+    pub(super) fn pages(
         &self,
-        mut page: impl FnMut(Id) -> Result<Page>,
+        db: &Connection,
+        mut emit: impl FnMut(Id, &Page) -> Result<()>,
         mut member: impl FnMut(Id) -> Result<()>,
     ) -> Result<()> {
+        let mut tree = Tree::new(db);
         let mut count = 0u64;
-        visit(
-            self.inventory,
-            0,
+        self.scan_with(
             None,
-            None,
-            None,
-            &mut |id| {
-                let p = page(id)?;
-                id.verify(&serde_json::to_vec(&p)?)?;
-                Ok(p)
+            |id| {
+                let page = tree.read(id)?;
+                emit(id, &page)?;
+                Ok(page)
             },
-            &mut |id| {
+            |id| {
                 ensure!(
                     count < self.count,
                     InvalidInventory("inventory exceeds declared size")
@@ -240,56 +206,17 @@ impl Manifest {
         );
         Ok(())
     }
-    fn members(&self, page: impl FnMut(Id) -> Result<Page>) -> Result<BTreeSet<Id>> {
-        let mut ids = BTreeSet::new();
-        self.walk(page, |id| {
-            ids.insert(id);
-            Ok(())
-        })?;
-        Ok(ids)
-    }
-    pub(super) fn read(&self, db: &Connection) -> Result<(BTreeSet<Id>, Pages)> {
-        let mut tree = Tree::new(db);
-        let mut pages = Pages::new();
-        let objects = self.members(|id| {
-            let p = tree.read(id)?;
-            pages.insert(id, p.clone());
-            Ok(p)
-        })?;
-        Ok((objects, pages))
-    }
-    pub(super) fn witness(&self, pages: &Pages) -> Result<(BTreeSet<Id>, Pages)> {
-        let mut used = Pages::new();
-        let ids = self.members(|id| {
-            let p = pages
-                .get(&id)
-                .context("missing inventory witness page")?
-                .clone();
-            used.insert(id, p.clone());
-            Ok(p)
-        })?;
-        Ok((ids, used))
-    }
-}
-pub(super) fn install(db: &Connection, pages: &Pages) -> Result<()> {
-    for (&id, page) in pages {
-        install_page(db, id, page)?;
-    }
-    Ok(())
 }
 
-pub(super) fn install_page(db: &Connection, id: Id, page: &Page) -> Result<()> {
-    db.prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
-        .execute(params![id.to_string(), stored_page(id, page)?])?;
-    Ok(())
-}
-
-pub(super) fn stored_page(id: Id, page: &Page) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(page)?;
-    ensure!(
-        bytes.len() <= tree::MAX_PAGE && id.blob_digest().is_some(),
-        "invalid witness page"
-    );
-    id.verify(&bytes)?;
-    Ok(tree::encode_page(page, bytes))
+#[test]
+fn a_point_checks_the_entire_visited_inventory_leaf() {
+    let mut ids = [Id::blob(b"first"), Id::blob(b"second")];
+    ids.sort();
+    let [a, b] = ids;
+    let read = |last| {
+        let page = Page::Leaf(vec![(a.to_string(), a), (b.to_string(), last)]);
+        prove(Id::blob(b"root"), a, |_| Ok(std::rc::Rc::new(page.clone())))
+    };
+    assert_eq!(read(b).unwrap(), a);
+    assert!(read(a).unwrap_err().is::<InvalidInventory>());
 }

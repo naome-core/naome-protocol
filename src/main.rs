@@ -9,10 +9,10 @@ use std::{path::PathBuf, process::ExitCode};
     bin_name = "nao",
     version,
     about = "Store, exchange and evaluate immutable research evidence",
-    after_help = "Command failures report one JSON object with code and error on stderr. Search-session uses the same fields for command failures on stdout."
+    after_help = "Command failures report one JSON object with code and error on stderr. The assess-session command reports individual request failures on stdout."
 )]
 struct Cli {
-    /// Local archive path. Defaults to the absolute NAO_ARCHIVE path, or evidence.sqlite in this directory.
+    /// Local archive path. Defaults to the absolute NAO_ARCHIVE path, or evidence.nao here. Select --db explicitly if evidence.sqlite exists.
     #[arg(long, global = true)]
     db: Option<PathBuf>,
     #[command(subcommand)]
@@ -45,11 +45,27 @@ fn run(args: Cli) -> Result<()> {
                 let path = PathBuf::from(path);
                 ensure!(
                     path.is_absolute(),
-                    "NAO_ARCHIVE must be an absolute archive path"
+                    naome_protocol::store::ArchiveError::AmbiguousArchivePath
                 );
                 path
             }
-            None => PathBuf::from("evidence.sqlite"),
+            None => {
+                if !matches!(
+                    args.command,
+                    ArchiveCommand::Capabilities
+                        | ArchiveCommand::Specification { .. }
+                        | ArchiveCommand::Kit { .. }
+                        | ArchiveCommand::Suite { .. }
+                        | ArchiveCommand::Grade { .. }
+                        | ArchiveCommand::Keygen { .. }
+                ) {
+                    ensure!(
+                        !std::path::Path::new("evidence.sqlite").try_exists()?,
+                        naome_protocol::store::ArchiveError::AmbiguousArchivePath
+                    );
+                }
+                PathBuf::from("evidence.nao")
+            }
         },
     };
     cli::run(args.command, db)

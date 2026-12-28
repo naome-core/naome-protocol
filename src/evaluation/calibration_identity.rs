@@ -1,18 +1,16 @@
 //! Admission of evidence that two calibration records describe the same physical event.
 use super::{
-    Method, Status,
+    Status,
     correction::{LinkedCalibrationNotice, MeasurementUse, WithdrawalApplicability},
     inventory::EvidenceView,
 };
 use crate::{
-    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, PublicKey},
+    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, RoleKeys},
     store::DependencyWalk,
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
-
-type Keys = BTreeMap<String, BTreeSet<PublicKey>>;
 
 impl EvidenceView<'_, '_> {
     fn calibration(&self, id: Id) -> Result<&Document> {
@@ -29,7 +27,7 @@ impl EvidenceView<'_, '_> {
     }
 
     fn check_inventory(&self, head: Id, calibration: Id, original: Id) -> Result<String> {
-        let manifest = self.store.linked_snapshot_in(self.horizon, head)?;
+        let manifest = self.horizon.linked_snapshot(head)?;
         ensure!(
             manifest.objects.contains(&calibration) && manifest.objects.contains(&original),
             "calibration or original outside its asserted inventory"
@@ -41,9 +39,9 @@ impl EvidenceView<'_, '_> {
 
 #[derive(Default)]
 pub(crate) struct CalibrationIdentities {
-    // Keyed by the format-equivalence representative of the foreign calibration.
-    by_source: BTreeMap<Id, BTreeMap<String, BTreeMap<Id, IdentityStanding>>>,
-    foreign_keys: Keys,
+    // At most one admitted recipient per source calibration and recipient scope.
+    pub(super) by_source: BTreeMap<Id, BTreeMap<String, AdmittedIdentity>>,
+    pub(super) foreign_keys: RoleKeys,
 }
 
 #[derive(Default)]
@@ -53,21 +51,22 @@ struct IdentityStanding {
     pending: bool,
 }
 
-pub(crate) struct AdmittedIdentity {
+pub(super) struct AdmittedIdentity {
     pub source_scope: String,
-    pub recipient_scope: String,
+    pub recipient: Id,
     pub mode: String,
     pub inputs: BTreeSet<Id>,
 }
 
 #[derive(Default)]
-pub(super) struct LinkedUses {
+pub(super) struct LinkedUses<'a> {
+    pub(super) witnesses: BTreeMap<Id, (Id, &'a AdmittedIdentity)>,
     affected: BTreeSet<Id>,
     pub(super) unknown: BTreeSet<Id>,
     pub(super) evidence: DependencyWalk,
 }
 
-impl LinkedUses {
+impl LinkedUses<'_> {
     pub(super) fn collect_into(self, frontier: &mut BTreeSet<Id>) -> BTreeSet<Id> {
         frontier.extend(self.evidence.closure.frontier.into_keys());
         frontier.extend(self.unknown);
@@ -84,8 +83,8 @@ impl CalibrationIdentities {
         let Some(foreign_keys) = policy.fields.get("foreign_calibration_keys") else {
             return Ok(Self::default());
         };
-        let foreign_keys: Keys = serde_json::from_value(foreign_keys.clone())?;
-        let keys: Keys = policy.field("keys")?;
+        let foreign_keys: RoleKeys = crate::profile::unique_json::sets(foreign_keys)?;
+        let keys = policy.role_keys()?;
         let mut result = Self {
             foreign_keys,
             ..Self::default()
@@ -93,17 +92,10 @@ impl CalibrationIdentities {
         let Some(identity_keys) = keys.get("calibration-identity") else {
             return Ok(result);
         };
+        let mut decisions = BTreeMap::<_, BTreeMap<Id, IdentityStanding>>::new();
         for &check in evidence.inventory.identity_checks()? {
             let assertion = &evidence.inventory.documents[&check];
-            let Some(signature) = evidence.signature(
-                check,
-                &assertion.scope,
-                "calibration-identity",
-                identity_keys,
-            ) else {
-                continue;
-            };
-            let Ok((claim, source, recipient)) = endpoints(evidence, assertion) else {
+            let Some((claim, [source, recipient])) = endpoints(evidence, assertion) else {
                 continue;
             };
             let Ok(from) = evidence.calibration(source) else {
@@ -116,31 +108,41 @@ impl CalibrationIdentities {
             if to.as_ref().is_ok_and(|to| to.scope != assertion.scope) || source == recipient {
                 continue;
             }
-            let slot = result
-                .by_source
-                .entry(source)
-                .or_default()
-                .entry(assertion.scope.clone())
+            let scope = [&from.scope, &assertion.scope];
+            let endpoints = [source, recipient];
+            let Some(signature) = evidence
+                .signatures(
+                    check,
+                    &assertion.scope,
+                    "calibration-identity",
+                    identity_keys,
+                )
+                .find(|&signature| {
+                    !challenged(
+                        evidence,
+                        scope,
+                        endpoints,
+                        &[check, signature, claim].into(),
+                        &keys,
+                    )
+                })
+            else {
+                continue;
+            };
+            let slot = decisions
+                .entry((source, &assertion.scope))
                 .or_default()
                 .entry(recipient)
                 .or_default();
-            let scope = [&from.scope, &assertion.scope];
-            let endpoints = [source, recipient];
-            let declaration = [check, signature, assertion.one("claim")?].into();
-            if challenged(evidence, scope, endpoints, &declaration, &keys) {
-                continue;
-            }
             match assertion.field::<Status>("status") {
                 Ok(Status::Fail) => slot.conflict = true,
                 Ok(Status::Unknown) => slot.pending = true,
                 Ok(Status::Pass) => {
-                    match verify_check(evidence, check, signature, claim, assertion, budget) {
+                    match verify_check(evidence, [check, signature], endpoints, assertion, budget) {
                         Ok(proof)
                             if !challenged(evidence, scope, endpoints, &proof.inputs, &keys) =>
                         {
-                            if slot.support.is_none() {
-                                slot.support = Some(proof);
-                            }
+                            slot.support.get_or_insert(proof);
                         }
                         _ => slot.pending = true,
                     }
@@ -148,30 +150,25 @@ impl CalibrationIdentities {
                 _ => {}
             }
         }
+        for ((source, scope), targets) in decisions {
+            // A second supported endpoint always conflicts. A pending
+            // alternative blocks admission until it has been refuted.
+            let mut candidates = targets
+                .into_values()
+                .filter(|s| s.support.is_some() || s.pending && !s.conflict);
+            if let Some(selected) = candidates.next()
+                && !selected.conflict
+                && candidates.next().is_none()
+                && let Some(proof) = selected.support
+            {
+                result
+                    .by_source
+                    .entry(source)
+                    .or_default()
+                    .insert(scope.clone(), proof);
+            }
+        }
         Ok(result)
-    }
-
-    pub(crate) fn recipients_for(
-        &self,
-        source: Id,
-    ) -> impl Iterator<Item = (Id, &AdmittedIdentity)> {
-        self.by_source
-            .get(&source)
-            .into_iter()
-            .flat_map(BTreeMap::values)
-            .filter_map(|targets| {
-                let mut admitted = targets.iter().filter_map(|(&id, standing)| {
-                    standing.support.as_ref().map(|proof| (id, proof))
-                });
-                let selected = admitted.next()?;
-                // Simultaneous competing assertions in one recipient scope require adjudication.
-                (admitted.next().is_none()
-                    && !targets[&selected.0].conflict
-                    && !targets.iter().any(|(&id, candidate)| {
-                        id != selected.0 && candidate.pending && !candidate.conflict
-                    }))
-                .then_some(selected)
-            })
     }
 
     pub(super) fn affected_uses(
@@ -181,42 +178,46 @@ impl CalibrationIdentities {
         notice: &Document,
         candidates: impl IntoIterator<Item = Id>,
         budget: usize,
-    ) -> Result<LinkedUses> {
+        previous: Option<&BTreeSet<Id>>,
+    ) -> Result<LinkedUses<'_>> {
         let mut uses = LinkedUses::default();
         let Some(linked) = LinkedCalibrationNotice::parse(notice) else {
             return Ok(uses);
         };
-        let Some(signature) =
-            self.correction_signature(evidence, notice_id, &notice.scope, linked.signature_role())
-        else {
+        let Some(recipients) = self.by_source.get(&linked.source) else {
             return Ok(uses);
         };
-        let recipients: BTreeMap<_, _> = self
-            .recipients_for(linked.source)
-            .filter(|(_, proof)| proof.source_scope == notice.scope)
-            .collect();
-        if recipients.is_empty() {
+        let Some(signature) = self.foreign_keys.get(&notice.scope).and_then(|keys| {
+            let mut signatures =
+                evidence.signatures(notice_id, &notice.scope, linked.signature_role(), keys);
+            let first = signatures.next()?;
+            // Retain a still admitted witness from the signed decision.
+            previous
+                .and_then(|prior| {
+                    std::iter::once(first)
+                        .chain(signatures)
+                        .find(|sig| prior.contains(sig))
+                })
+                .or(Some(first))
+        }) else {
             return Ok(uses);
-        }
+        };
         let docs = &evidence.inventory.documents;
         let mut measurements = Vec::new();
         for id in candidates {
             let Some(document) = docs.get(&id) else {
                 continue;
             };
-            let Ok(calibration) = document.one("calibration") else {
+            let Some(proof) = recipients.get(&document.scope) else {
                 continue;
             };
-            let Some(proof) = recipients.get(&calibration) else {
-                continue;
-            };
-            if document.scope != proof.recipient_scope {
+            if proof.source_scope != notice.scope
+                || document.one("calibration").ok() != Some(proof.recipient)
+            {
                 continue;
             }
             let measurement = match document.kind {
-                Kind::Argument
-                    if document.argument_method() == Some(Method::SimultaneousBounds) =>
-                {
+                Kind::Argument if document.calibrated() => {
                     MeasurementUse::for_argument(document, |reading| docs.get(&reading))
                 }
                 Kind::Occurrence if document.fields.contains_key("gauge") => {
@@ -227,10 +228,13 @@ impl CalibrationIdentities {
             let Some(measurement) = measurement else {
                 continue;
             };
-            if !measurement.complete() {
-                uses.unknown.insert(id);
-            } else if !measurement.matches_mode(&proof.mode) {
+            let coordinates = measurement.required();
+            if matches!(coordinates, Ok((mode, _)) if mode != proof.mode) {
                 continue;
+            }
+            uses.witnesses.insert(proof.recipient, (signature, proof));
+            if coordinates.is_err() {
+                uses.unknown.insert(id);
             } else {
                 match linked.applicability(measurement) {
                     WithdrawalApplicability::Applies => {
@@ -252,81 +256,61 @@ impl CalibrationIdentities {
         })?;
         uses.evidence = evidence
             .horizon
-            .evidence_walk(&[notice_id, signature], None, budget);
+            .evidence_walk(&[notice_id, signature], budget, |_, _| false);
         if !uses.evidence.closure.frontier.is_empty() {
             uses.affected.clear();
         }
         Ok(uses)
     }
-
-    pub(super) fn correction_keys(&self, scope: &str) -> Option<&BTreeSet<PublicKey>> {
-        self.foreign_keys.get(scope)
-    }
-
-    pub(crate) fn correction_signature(
-        &self,
-        evidence: &EvidenceView<'_, '_>,
-        notice: Id,
-        scope: &str,
-        role: &str,
-    ) -> Option<Id> {
-        let keys = self.correction_keys(scope)?;
-        evidence.signature(notice, scope, role, keys)
-    }
 }
 
-fn endpoints<'a>(
-    view: &'a EvidenceView<'_, '_>,
-    assertion: &Document,
-) -> Result<(&'a Document, Id, Id)> {
-    let claim = view
-        .inventory
-        .documents
-        .get(&assertion.one("claim")?)
-        .context("identity claim unavailable")?;
-    ensure!(
-        claim.kind == Kind::Claim
-            && claim.field::<String>("predicate")? == CALIBRATION_EVENT_IDENTITY
-            && claim.field::<String>("granularity")? == "execution"
-            && claim.scope == assertion.scope
-            && claim.subject == assertion.subject,
-        "identity claim is outside the correction profile"
-    );
-    Ok((
-        claim,
-        claim.one("source-calibration")?,
-        claim.one("recipient-calibration")?,
+fn endpoints(view: &EvidenceView<'_, '_>, assertion: &Document) -> Option<(Id, [Id; 2])> {
+    let id = assertion.one("claim").ok()?;
+    let claim = view.inventory.documents.get(&id)?;
+    if claim.kind != Kind::Claim
+        || claim.builtin_predicate() != Some(CALIBRATION_EVENT_IDENTITY)
+        || claim.text_field("granularity") != Some("execution")
+        || !claim.same_context(assertion)
+    {
+        return None;
+    }
+    Some((
+        id,
+        [
+            claim.one("source-calibration").ok()?,
+            claim.one("recipient-calibration").ok()?,
+        ],
     ))
 }
 
 fn verify_check(
     view: &EvidenceView<'_, '_>,
-    check: Id,
-    signature: Id,
-    claim: &Document,
+    witnesses: [Id; 2],
+    [source, recipient]: [Id; 2],
     assertion: &Document,
     budget: usize,
 ) -> Result<AdmittedIdentity> {
     ensure!(
-        assertion.field::<String>("coverage")? == "complete"
-            && !assertion.field::<String>("basis")?.trim().is_empty(),
+        assertion.field::<&str>("coverage")? == "complete"
+            && !assertion.field::<&str>("basis")?.trim().is_empty(),
         "identity check lacks a reason or a closed search scope"
     );
-    let source = claim.one("source-calibration")?;
-    let recipient = claim.one("recipient-calibration")?;
     let from = view.calibration(source)?;
     let to = view.calibration(recipient)?;
     let mode: String = from.field("mode")?;
-    let time_basis: String = from.field("event_time_basis")?;
+    let time_basis: &str = from.field("event_time_basis")?;
     ensure!(
         !mode.is_empty()
             && !time_basis.is_empty()
-            && to.field::<String>("event_time_basis")? == time_basis
-            && to.field::<String>("mode")? == mode,
+            && to.field::<&str>("event_time_basis")? == time_basis
+            && to.field::<&str>("mode")? == mode,
         "calibration modes or time axes are incompatible"
     );
-    super::correction::require_micrometres(from)?;
-    super::correction::require_micrometres(to)?;
+    let unit = from.field::<&str>("unit")?;
+    ensure!(
+        !unit.trim().is_empty() && to.text_field("unit") == Some(unit),
+        "calibration units are incompatible"
+    );
     let source_original = assertion.one("source-evidence")?;
     let recipient_original = assertion.one("recipient-evidence")?;
     ensure!(
@@ -348,14 +332,14 @@ fn verify_check(
     );
     let proof = view
         .horizon
-        .explain(&[check, signature], "read", budget, 48);
+        .explain(&witnesses, "read", budget, crate::store::EVIDENCE_DEPTH);
     ensure!(
         proof.frontier.is_empty(),
         "identity has an unavailable dependency"
     );
     Ok(AdmittedIdentity {
         source_scope: from.scope.clone(),
-        recipient_scope: to.scope.clone(),
+        recipient,
         mode,
         inputs: proof.visited,
     })
@@ -366,27 +350,28 @@ fn challenged(
     scopes: [&String; 2],
     endpoints: [Id; 2],
     inputs: &BTreeSet<Id>,
-    keys: &Keys,
+    keys: &RoleKeys,
 ) -> bool {
     let Some(trusted) = keys.get("notice") else {
         return false;
     };
-    view.inventory.notices.iter().any(|&id| {
-        let notice = &view.inventory.documents[&id];
-        scopes.contains(&&notice.scope)
-            && matches!(
-                notice
-                    .fields
-                    .get("action")
-                    .and_then(serde_json::Value::as_str),
-                Some("withdraw" | "challenge" | "replace")
-            )
-            && notice.roles("target").any(|target| {
-                let targets = BTreeSet::from([target]);
-                !endpoints.iter().any(|id| targets.contains(id)) && !targets.is_disjoint(inputs)
-            })
-            && view
-                .signature(id, &notice.scope, "notice", trusted)
-                .is_some()
-    })
+    view.inventory
+        .matching_notices(inputs)
+        .any(|(id, targets)| {
+            let notice = &view.inventory.documents[&id];
+            scopes.contains(&&notice.scope)
+                && matches!(
+                    notice.text_field("action"),
+                    Some("withdraw" | "challenge" | "replace")
+                )
+                && targets.iter().any(|target| !endpoints.contains(target))
+                && !matches!(
+                    view.inventory.notice_signature(
+                        id,
+                        Some(trusted),
+                        super::MeasurementUse::default()
+                    ),
+                    Ok(None)
+                )
+        })
 }

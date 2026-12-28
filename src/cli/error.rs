@@ -1,16 +1,23 @@
 //! Machine-readable failures shared by command stderr and JSON-line sessions.
 use super::{projection, session};
-use crate::{evaluation, investigation, learning, store, wire::Id};
+use crate::{evaluation, store, wire::Id};
 use serde_json::{Value, json};
 
 /// Describe a command failure, retaining context independently of its typed fields.
 pub fn error_report(error: &anyhow::Error) -> Value {
     let mut report = fields(error);
+    if let Some(input) = error.downcast_ref::<store::ArchiveInput>() {
+        report["source_index"] = json!(input.source_index);
+        report["expected_head"] = json!(input.expected_head);
+    }
     report["error"] = json!(format!("{error:#}"));
     report
 }
 
 fn fields(error: &anyhow::Error) -> Value {
+    if let Some(problem) = error.downcast_ref::<crate::science::Problem>() {
+        return json!({"code":problem.code(),"input":problem.input()});
+    }
     if let Some(request) = error.downcast_ref::<RecoveryRequest>()
         && let Some(report) = request.fields(error)
     {
@@ -22,17 +29,14 @@ fn fields(error: &anyhow::Error) -> Value {
             "terminal": true,
         });
     }
-    if let Some(rejection) = error.downcast_ref::<crate::executor::ReservationRejection>() {
+    if let Some(failure) = error.downcast_ref::<crate::execution::Failure>() {
+        return json!(failure);
+    }
+    if let Some(field) = error.downcast_ref::<crate::comparison::EmptyComparisonField>() {
+        return json!({"code": "invalid_comparison_plan", "field": field.0});
+    }
+    if let Some(rejection) = error.downcast_ref::<crate::comparison::TrialRejection>() {
         return json!(rejection);
-    }
-    if let Some(condition) = error.downcast_ref::<investigation::SelectionInputsUnavailable>() {
-        return json!({"code": "selection_inputs_unavailable", "inputs": condition.inputs});
-    }
-    if let Some(field) = error.downcast_ref::<investigation::SelectionRequestMismatch>() {
-        return json!({"code": "selection_request_mismatch", "field": field});
-    }
-    if let Some(field) = error.downcast_ref::<crate::adoption::EmptyAdoptionField>() {
-        return json!({"code": "invalid_adoption_plan", "field": field.0});
     }
     if let Some(duplicate) = error.downcast_ref::<evaluation::DuplicateQueryReference>() {
         return json!({"code": "duplicate_query_reference", "field": duplicate.field, "id": duplicate.id});
@@ -46,29 +50,37 @@ fn fields(error: &anyhow::Error) -> Value {
             "requested": limit.requested, "maximum": limit.maximum,
         });
     }
-    if let Some(limit) = error.downcast_ref::<crate::search::SearchLimitExceeded>() {
-        let mut report = json!(limit);
-        report["code"] = json!("search_limit_exceeded");
-        return report;
-    }
-    if let Some(mismatch) = error.downcast_ref::<store::ExchangeCursorMismatch>() {
-        let mut report = json!(mismatch);
-        report["code"] = json!("exchange_cursor_mismatch");
-        report["next_action"] = json!(if mismatch.expected_after.is_some() {
-            "request_page_after_cursor"
-        } else {
-            "request_first_page"
-        });
-        return report;
+    if let Some(reason) = error.downcast_ref::<store::ArchiveFailure>() {
+        use store::ArchiveFailure::*;
+        let action = match reason {
+            StepLimit | ByteLimit => "increase_budget",
+            PinMismatch => "verify_source_pin",
+            AccessConflict => "resolve_access_conflict",
+            OutputExists | InvalidOutput => "choose_new_output",
+            InvalidEvidence => "verify_source_archive",
+            InvalidSelection => "check_archive_selection",
+            PointScope => "obtain_independent_access",
+        };
+        return json!({"code":reason,"next_action":action});
     }
     let code = if let Some(condition) = error.downcast_ref::<store::ArchiveError>() {
-        json!(condition)
+        use store::ArchiveError::*;
+        let action = match condition {
+            AmbiguousArchivePath | ArchiveNotFound => "select_archive_explicitly",
+            ArchiveReadFailed | UnsupportedArchiveSchema => "verify_source_archive",
+            UnknownSnapshot | InvalidSnapshotParent => "verify_source_pin",
+            ReceiptHorizonNotAdmitted | ReceiptInventoryOutsideView | SnapshotManifestWithdrawn => {
+                "obtain_missing_evidence"
+            }
+            ProjectionMappingAccessWithdrawn => "obtain_independent_access",
+            AmbiguousTip | NoFullTip => "select_snapshot_explicitly",
+            InvalidRecordCursor => "restart_record_scan",
+        };
+        return json!({"code":condition,"next_action":action});
     } else if error.is::<store::InventoryBudgetExceeded>() {
         json!("byte_budget_exhausted")
     } else if let Some(condition) = error.downcast_ref::<projection::ProjectionError>() {
         json!(condition)
-    } else if error.is::<learning::InvalidLabelSelector>() {
-        json!(learning::RejectionCode::InvalidLabelSelector)
     } else if error.is::<clap::Error>() {
         json!("invalid_arguments")
     } else if error
@@ -82,17 +94,12 @@ fn fields(error: &anyhow::Error) -> Value {
     json!({"code": code})
 }
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("recovering {descriptor} at {head}")]
 pub(super) struct RecoveryRequest {
     pub(super) head: Id,
     pub(super) descriptor: Id,
     pub(super) budget_bytes: u64,
-}
-
-impl std::fmt::Display for RecoveryRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "recovering {} at {}", self.descriptor, self.head)
-    }
 }
 
 impl RecoveryRequest {

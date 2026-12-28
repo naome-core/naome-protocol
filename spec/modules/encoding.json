@@ -1,0 +1,266 @@
+{
+  "generated": {
+    "capabilities": {
+      "kits": {
+        "A": "e4594a9d91d660f202e20757be86fa755781d536c10df08aff62ff35b985aa07"
+      },
+      "profile": "1:1:48cbf2fa3d839164400f6baf3618033b5ab740a5a0d7a868a7ff347207b29546",
+      "public": "1:1:a0eb62c0b60fb5b427d71e7346b2892f92615ed41a7d676fe6f5585a82753367",
+      "wire_limits": {
+        "bytes": 16777216,
+        "depth": 48,
+        "research_json_depth": 127,
+        "terms": 500000
+      }
+    },
+    "kinds": {
+      "1": "profile",
+      "10": "decision",
+      "11": "attestation",
+      "12": "mapping",
+      "14": "manifest",
+      "16": "calibration",
+      "17": "guarantee",
+      "18": "projection",
+      "19": "policy",
+      "2": "question",
+      "23": "descriptor",
+      "3": "plan",
+      "4": "occurrence",
+      "5": "derivation",
+      "6": "claim",
+      "7": "argument",
+      "8": "assessment",
+      "9": "notice"
+    }
+  },
+  "rules": {
+    "access": {
+      "coverage": "To exclude a dependency path, account for every eligible input at the base and each admitted change. Preserve source heads. Route a completed custody search with candidates as review and without candidates as outside. For an open search bind the reason into the routing receipt. budget_exhausted calls for more work and target_outside_view for a different inventory. Assess authority and applicability separately.",
+      "derivatives": "Derive at most read permission for an assessment, scientific calculation, comparison, proposal or signed report. Check every source independently. A missing grant cannot supply a value. A projection must request exactly read permission and its sources must permit it. Use the same descriptor for its claim, signature and disclosed range. A point disclosure cannot authorize a review or a new disclosure.",
+      "lookup": "Bind discovery and explanation to a head, access context, predicates and budget. Resolve each explanation in one read view, including availability and access checks. A later explanation checks current availability even at the same head. Return only permitted matches and preserve every disclosed edge label and qualifier. Distinguish a complete result, continuation and unresolved coverage. A record cursor is HEAD/RECORD and resumes after that record at the same head. Resolve by expected ID and purpose. A missing or withheld object cannot supply negative evidence.",
+      "purpose": "The custodian controls admission. Require an Access object with version 1 and the requested purpose. Reject the entire descriptor if it contains an unknown field or the retired purpose train. The public grant permits only read. Explicit custom purposes on original objects do not extend to their derivatives. Missing, invalid, unavailable or unknown access grants nothing. Verify the record, its profile and each dependency separately. A reader or discovery scan interpreting an authorized record may read the public research profile as syntax under read. This exception requires the exact public grant and a readable profile at the same horizon. A multi-source union permits an object for a purpose if some selected source permits that use. Availability can change without altering inventory membership. Withdrawal cannot recall copies already released."
+    },
+    "bootstrap": {
+      "admission": "Pin the kit SHA-256 independently. Read one compact UTF-8 JSON array beginning with REP-kit and A. Decode the sorted unique ASCII resource names (letters, digits, dot and hyphen) and lowercase hex bytes. Resolve the three named resources for the exact CBOR grammar, shortest-form decoder and suite registry. Require the research profile and public descriptor among the supplied resources. Reject unknown rules, duplicate or empty case names, missing resources and unrecognised phases.",
+      "case": [
+        "name",
+        "phase",
+        "source",
+        "context",
+        "status",
+        "answer"
+      ],
+      "cases": "Resolve source, context and answer by resource name. Require [] as context except for budget, which supplies an unsigned integer JSON byte ceiling. Reject invalid contexts before testing a decoder. They cannot witness a failed decode. Compare both status and exact output. Include successful term and record, invalid encoding, unknown interpretation and limited budget. An unavailable or unrecognised profile or any critical extension leaves interpretation unknown. Never infer a scientific warrant from a carrier pass.",
+      "envelope": "Use the bootstrap registry for domain-separated hashing. Interpret the six envelope entries as kind, profile, body, ordered edges, access and strictly increasing critical extension codes. Edge entries are role number, target and qualifier. The identifier string in Id is decimal suite, colon, decimal class, colon, lowercase digest. Read a single complete term under wire_limits, counting nodes and starting at depth zero. For scientific use require a recognised profile and no critical extensions. Preserve unknown envelopes as opaque bytes. A separate attestation cannot change the original identifier.",
+      "kit": [
+        "magic",
+        "edition",
+        "grammar_resource",
+        "rules_resource",
+        "registry_resource",
+        "cases",
+        "resources"
+      ],
+      "outputs": {
+        "budget": "byte-limit on exceeding the supplied byte ceiling. Otherwise apply the term rule.",
+        "interpretation": "known-profile on pass, missing-profile on unknown.",
+        "invalid": "fail with ASCII invalid. Decoder resource exhaustion is unknown with ASCII decoder-limit.",
+        "record": "ASCII lowercase hex digest alone, without the identifier prefix.",
+        "term": "Compact JSON. Encode an unsigned integer as [\"u\",decimal string], text as [\"t\",text], bytes as [\"b\",lowercase hex] and an array as [\"a\",...encoded elements]."
+      },
+      "resource": [
+        "name",
+        "hex"
+      ]
+    },
+    "research": {
+      "json": "Bound the nesting of the complete research body by wire_limits.research_json_depth. Count each array or object as one level, including the body array and the fields object. Scalars and strings take zero levels. Emit compact UTF-8 without BOM, whitespace between tokens or trailing newline. Preserve array and edge order. Sort unique decoded object names recursively by UTF-8 bytes. Quote with ASCII double quotes. Escape double quote and backslash as \\\" and \\\\. Use \\b, \\t, \\n, \\f, \\r for the five short controls and \\u00hh with lowercase hex for all remaining U+0000 through U+001F. Emit every other scalar literally including slash, with no Unicode normalization.",
+      "numbers": "Keep integer tokens exactly except -0. For -0, a decimal point or exponent, preserve sign, remove insignificant leading and trailing zeros, and adjust the power of ten exactly. Zero becomes 0.0 or -0.0. Require a signed 32-bit input exponent, including for zero. For nonzero decimals the normalized scientific exponent must also fit signed 32 bits. For exponent -5 through 15 inclusive use ordinary notation with .0 on integral decimals. Otherwise write one leading digit, optional fractional digits, e, explicit sign and unpadded exponent. Never round through a binary float. A decimal and an integer may denote the same quantity and identify different records.",
+      "payload": "An ordered-chunks Descriptor has a required media field equal to its subject, algorithm SHA-256, unsigned length and sha256 equal to the lowercase raw digest of the concatenation. Require only chunk edges in byte order to nonempty blobs with the running unsigned byte offset as canonical decimal qualifier, starting at zero. Check each ID, total length and digest within budget before accepting the result. A zero-length payload has no chunks. An Occurrence in captured-evidence links its payload as an outcome input.",
+      "profile": "Use kits/research-profile.txt for the ordered body, edge tuple and signed-original convention. This is the only supported research profile. In JSON require objects for Document and each Link. The optional profile in Document must equal its exact blob ID. Kinds 13, 15, 20, 21 and 22 are reserved. Keep all other numbers. A record with an unsupported kind may travel as opaque bytes.",
+      "validation": "Require nonempty subject, scope and edge roles. Omitted inputs default to [], omitted qualifiers to the empty string. Reject identical (role,target,qualifier) triples, ambiguous singleton roles and any byte difference on re-encoding. An ID in fields is literal even if it looks like an edge. Preserve original_query and original_transcript in translations. Link originals explicitly, retain their signatures and record the mapping and its losses. A translated claim needs independent authority."
+    }
+  },
+  "schema": {
+    "$defs": {
+      "Access": {
+        "additionalProperties": false,
+        "properties": {
+          "purposes": {
+            "items": {
+              "not": {
+                "const": "train"
+              },
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "version",
+          "purposes"
+        ],
+        "type": "object"
+      },
+      "Document": {
+        "additionalProperties": false,
+        "properties": {
+          "fields": {
+            "type": "object"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/Link"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "kind": {
+            "$ref": "#/$defs/Kind"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "subject": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "subject",
+          "scope",
+          "fields"
+        ],
+        "type": "object"
+      },
+      "Hex": {
+        "pattern": "^([0-9a-f]{2})*$",
+        "type": "string"
+      },
+      "Id": {
+        "pattern": "^1:[01]:[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "Kind": {
+        "enum": [
+          "profile",
+          "question",
+          "plan",
+          "occurrence",
+          "derivation",
+          "claim",
+          "argument",
+          "assessment",
+          "notice",
+          "decision",
+          "attestation",
+          "mapping",
+          "manifest",
+          "calibration",
+          "guarantee",
+          "projection",
+          "policy",
+          "descriptor"
+        ]
+      },
+      "Link": {
+        "additionalProperties": false,
+        "properties": {
+          "qualifier": {
+            "type": "string"
+          },
+          "role": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "role",
+          "target"
+        ],
+        "type": "object"
+      },
+      "PublicKey": {
+        "pattern": "^[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "i128": {
+        "maximum": 170141183460469231731687303715884105727,
+        "minimum": -170141183460469231731687303715884105728,
+        "type": "integer"
+      },
+      "i64": {
+        "maximum": 9223372036854775807,
+        "minimum": -9223372036854775808,
+        "type": "integer"
+      },
+      "i8": {
+        "maximum": 127,
+        "minimum": -128,
+        "type": "integer"
+      },
+      "u32": {
+        "maximum": 4294967295,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "u64": {
+        "maximum": 18446744073709551615,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "u8": {
+        "maximum": 255,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "usize": {
+        "maximum": 18446744073709551615,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
+  },
+  "vectors": {
+    "research": [
+      {
+        "access": "{\"purposes\":[\"read\"],\"version\":1}",
+        "body_hex": "5b22c3a9222c222f222c7b2271223a225c225c6e227d5d",
+        "id": "1:0:48f53585cdb5b0e76728263f0e03774b241128eedc7868ecea437d2a310cb2ad",
+        "input": "{\"kind\":\"claim\",\"subject\":\"é\",\"scope\":\"/\",\"fields\":{\"q\":\"\\\"\\n\"}}"
+      },
+      {
+        "access": "{\"purposes\":[\"read\"],\"version\":1}",
+        "body_hex": "5b2273222c2270222c7b226e223a302e30303030317d5d",
+        "id": "1:0:f35fef6b638a53f9bad80ef9a008ae72853d5cec6472d5a8a727b9977f95f475",
+        "input": "{\"kind\":\"occurrence\",\"subject\":\"s\",\"scope\":\"p\",\"fields\":{\"n\":1e-5}}"
+      },
+      {
+        "access": "{\"purposes\":[\"read\"],\"version\":1}",
+        "body_hex": "5b2273222c2270222c7b2261223a312e30303030303030303030303030303030312c2262223a31383434363734343037333730393535313631362c2263223a31652d367d5d",
+        "id": "1:0:196cdff8955cf81983d4def2772f20307561c595d0aa2f8ff448e1269b723e94",
+        "input": "{\"kind\":\"occurrence\",\"subject\":\"s\",\"scope\":\"p\",\"fields\":{\"c\":0.000001,\"b\":18446744073709551616,\"a\":1.000000000000000010}}"
+      }
+    ]
+  }
+}

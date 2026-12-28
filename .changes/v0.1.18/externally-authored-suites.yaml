@@ -1,0 +1,5 @@
+kind: upgrade
+body: The CLI no longer includes nao trial. The Rust fixture module and conformance::save_json test writer have been removed.
+custom:
+  area: Conformance
+  action: Supply cases.json and its .nao files to nao suite, then use nao grade with the evidence.json key and submitted receipts. Rust callers can serialize Cases with serde_json and use conformance::run and conformance::grade. To reproduce the reference cases from a source checkout, set NAO_TEST_STUDIES to a fresh directory and run cargo test --locked --test conformance export_studies -- --ignored --exact.

@@ -1,6 +1,7 @@
 //! A policy admits a profile by content ID. Each signed review explains one criterion.
 use super::{
-    ArgumentEvidence, Assessment, EvaluationContext, Method, Receipt, Standing, Status,
+    ArgumentEvidence, Assessment, CaseWarrant, EvaluationContext, Method, Receipt, Standing,
+    Status,
     correction::{MeasurementUse, WithdrawalChecks},
 };
 use crate::{
@@ -8,46 +9,49 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const METHOD: &str = "reviewed-warrant";
 
-/// Provenance of one signed judgement. The review retains the authored reasoning and locators.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct WarrantReview {
-    pub argument: Id,
-    pub profile: Id,
-    pub criterion: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub condition: Option<Id>,
-    pub review: Id,
-    pub signature: Id,
-    pub sources: Vec<Id>,
-    pub status: Status,
-    pub polarity: String,
+crate::profile::unique_json::json_object! {
+    /// Provenance of one signed judgement. The review retains the authored reasoning and locators.
+    #[derive(Debug, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct WarrantReview {
+        pub argument: Id,
+        pub profile: Id,
+        pub criterion: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub condition: Option<Id>,
+        pub review: Id,
+        pub signature: Id,
+        pub sources: Vec<Id>,
+        pub status: Status,
+        pub polarity: String,
+    }
 }
 
 /// The policy pins the cases with the profile, independently of the reviews submitted.
 struct ReviewCase<'a> {
-    polarity: String,
-    reviews: BTreeMap<String, (Id, &'a Document)>,
+    polarity: &'a str,
+    reviews: BTreeMap<&'a str, (Id, &'a Document)>,
 }
 
-impl ReviewCase<'_> {
-    fn new(polarity: &str) -> Result<Self> {
+impl<'a> ReviewCase<'a> {
+    fn new(polarity: &'a str) -> Result<Self> {
         ensure!(
             matches!(polarity, "pro" | "con"),
             "expected pro or con review polarity"
         );
         Ok(Self {
-            polarity: polarity.into(),
+            polarity,
             reviews: BTreeMap::new(),
         })
     }
 }
 
-fn declared_cases<'a>(profile: &Document) -> Result<BTreeMap<Option<Id>, ReviewCase<'a>>> {
+fn declared_cases(profile: &Document) -> Result<BTreeMap<Option<Id>, ReviewCase<'_>>> {
     let mut cases = BTreeMap::new();
     match profile.scope.as_str() {
         METHOD => {
@@ -55,10 +59,7 @@ fn declared_cases<'a>(profile: &Document) -> Result<BTreeMap<Option<Id>, ReviewC
                 profile.roles("alternative").next().is_none(),
                 "alternatives require a reviewed-alternatives profile"
             );
-            cases.insert(
-                None,
-                ReviewCase::new(&profile.field::<String>("polarity")?)?,
-            );
+            cases.insert(None, ReviewCase::new(profile.field::<&str>("polarity")?)?);
         }
         "reviewed-alternatives" => {
             ensure!(
@@ -145,7 +146,7 @@ impl Receipt {
         let mut pending = Vec::new();
         let mut collect = |transcript: &Receipt, pending: &mut Vec<Id>| {
             for proof in &transcript.argument_evidence {
-                let Some(branches) = transcript.branches.get(proof.branches.clone()) else {
+                let Ok(branches) = proof.branches_in(transcript) else {
                     continue;
                 };
                 if !branches
@@ -203,20 +204,20 @@ impl Receipt {
     }
 }
 
-struct ReviewCriteria {
+struct ReviewCriteria<'a> {
     profile: Id,
-    definitions: BTreeMap<String, String>,
-    reviewer_role: String,
+    definitions: BTreeMap<&'a str, &'a str>,
+    reviewer_role: &'a str,
 }
 
-impl ReviewCriteria {
-    fn from_profile(id: Id, profile: &Document, claim: &Document) -> Result<Self> {
-        let criteria: BTreeMap<String, String> = profile.field("criteria")?;
-        let reviewer_role: String = profile.field("reviewer_role")?;
-        let predicate: String = profile.field("predicate")?;
+impl<'a> ReviewCriteria<'a> {
+    fn from_profile(id: Id, profile: &'a Document, claim: &Document) -> Result<Self> {
+        let criteria: BTreeMap<&str, &str> = profile.field("criteria")?;
+        let reviewer_role: &str = profile.field("reviewer_role")?;
+        let predicate: &str = profile.field("predicate")?;
         ensure!(
             !predicate.trim().is_empty()
-                && predicate == claim.field::<String>("predicate")?
+                && predicate == claim.field::<&str>("predicate")?
                 && !reviewer_role.trim().is_empty()
                 && !criteria.is_empty()
                 && criteria
@@ -244,96 +245,70 @@ impl ReviewCriteria {
         let profile_id = self.profile;
         let argument_id = proof.argument;
         let mut accepted = true;
-        for name in self.definitions.keys() {
-            let criterion_check = match condition {
+        for &name in self.definitions.keys() {
+            let check = match condition {
                 Some(id) => format!("warrant criterion {profile_id}/{id}/{name}"),
                 None => format!("warrant criterion {profile_id}/{name}"),
             };
             let key =
                 super::OpenTaskKey::review_criterion(argument_id, profile_id, condition, name);
-            let Some(&(review_id, review)) = case.reviews.get(name) else {
-                let message = format!("missing review for {name}");
-                out.open(key, &message);
+            let submitted = case.reviews.get(name);
+            let verified = (|| -> Result<_> {
+                let &(id, review) =
+                    submitted.with_context(|| format!("missing review for {name}"))?;
+                let (status, signature) =
+                    view.verify_criterion_review(id, review, self.reviewer_role, out, withdrawals)?;
                 out.check(
-                    &criterion_check,
-                    Status::Unknown,
-                    &message,
-                    &[argument_id, condition.unwrap_or(profile_id)],
+                    "review signature",
+                    Status::Pass,
+                    "verified the review signature and role against the policy. The cited source versions are readable at this snapshot",
+                    &[argument_id, profile_id, id, signature],
                 );
-                accepted = false;
-                continue;
-            };
-            let verified = view.verify_criterion_review(
-                review_id,
-                review,
-                &self.reviewer_role,
-                out,
-                withdrawals,
-            );
-            let (status, signature) = match verified {
-                Ok(judgement) => judgement,
+                let sources = proof.signed_sources(id, review, view);
+                ensure!(
+                    !sources.is_empty(),
+                    "review requires a cited source distinct from its assumptions and context"
+                );
+                Ok(WarrantReview {
+                    argument: argument_id,
+                    profile: profile_id,
+                    criterion: name.into(),
+                    condition,
+                    review: id,
+                    signature,
+                    sources,
+                    status,
+                    polarity: case.polarity.into(),
+                })
+            })();
+            match verified {
+                Ok(review) => {
+                    let status = review.status;
+                    out.check(
+                        &check,
+                        status,
+                        "reviewer's signed scientific judgement",
+                        &[review.review],
+                    );
+                    proof.reviews.push(review);
+                    if status == Status::Unknown {
+                        out.open(key, &format!("review left criterion {name} open"));
+                    }
+                    accepted &= status == Status::Pass;
+                }
                 Err(error) => {
                     let message = error.to_string();
+                    let inputs: &[Id] = match submitted {
+                        Some((id, _)) => &[argument_id, profile_id, *id],
+                        None => &[argument_id, condition.unwrap_or(profile_id)],
+                    };
                     out.open(key, &message);
-                    out.check(
-                        &criterion_check,
-                        Status::Unknown,
-                        &message,
-                        &[argument_id, profile_id, review_id],
-                    );
+                    out.check(&check, Status::Unknown, &message, inputs);
                     accepted = false;
-                    continue;
                 }
-            };
-            out.check(
-                "review signature",
-                Status::Pass,
-                "verified the review signature and role against the policy. The cited source versions are readable at this snapshot",
-                &[argument_id, profile_id, review_id, signature],
-            );
-            let sources = proof.signed_sources(review_id, review, view);
-            if sources.is_empty() {
-                let message =
-                    "review requires a cited source distinct from its assumptions and context";
-                out.open(key, message);
-                out.check(
-                    &criterion_check,
-                    Status::Unknown,
-                    message,
-                    &[argument_id, profile_id, review_id],
-                );
-                accepted = false;
-                continue;
             }
-            out.check(
-                &criterion_check,
-                status,
-                "reviewer's signed scientific judgement",
-                &[review_id],
-            );
-            proof.reviews.push(WarrantReview {
-                argument: argument_id,
-                profile: profile_id,
-                criterion: name.clone(),
-                condition,
-                review: review_id,
-                signature,
-                sources,
-                status,
-                polarity: case.polarity.clone(),
-            });
-            if status == Status::Unknown {
-                out.open(key, &format!("review left criterion {name} open"));
-            }
-            accepted &= status == Status::Pass;
         }
-        if !accepted {
-            Standing::Unresolved
-        } else if case.polarity == "pro" {
-            Standing::Supported
-        } else {
-            Standing::Refuted
-        }
+        CaseWarrant::review(accepted, case.polarity).result
     }
 }
 
@@ -345,7 +320,7 @@ impl EvaluationContext<'_, '_> {
         proof: &mut ArgumentEvidence,
         assessment: &mut Assessment,
         pending_cases: &BTreeSet<Id>,
-    ) -> Result<Vec<Standing>> {
+    ) -> Result<CaseWarrant> {
         let argument_id = proof.argument;
         let profile_id = argument.one("warrant-profile")?;
         ensure!(
@@ -358,30 +333,25 @@ impl EvaluationContext<'_, '_> {
         let criteria = ReviewCriteria::from_profile(profile_id, profile, claim)?;
         let claim_id = argument.one("claim")?;
         let mut cases = declared_cases(profile)?;
-        if cases.len() > 1 && cases.len() > self.argument_budget / criteria.definitions.len() {
+        if cases.len() > self.argument_budget / criteria.definitions.len() {
             assessment.coverage_reasons.step_budget.insert(argument_id);
-            anyhow::bail!("alternative criterion checks exceed the argument budget");
+            anyhow::bail!("criterion checks exceed the argument budget");
         }
         for id in argument.roles("review") {
             let review = self.doc(id, Kind::Assessment)?;
-            let criterion: String = review.field("criterion")?;
+            let criterion: &str = review.field("criterion")?;
             ensure!(
-                review.subject == claim.subject
-                    && review.scope == claim.scope
+                review.same_context(claim)
                     && review.one("claim")? == claim_id
                     && review.one("warrant-profile")? == profile_id
                     && criteria.definitions.contains_key(&criterion),
                 "review does not match the claim, profile or criterion"
             );
-            let mut conditions = review.inputs.iter().filter(|edge| edge.role == "condition");
-            let condition = conditions.next();
-            ensure!(
-                conditions.next().is_none()
-                    && condition.is_none_or(|edge| edge.qualifier.is_empty()),
-                "ambiguous review condition"
-            );
+            let condition = review
+                .unqualified("condition")
+                .context("ambiguous review condition")?;
             let case = cases
-                .get_mut(&condition.map(|edge| edge.target))
+                .get_mut(&condition)
                 .context("review condition does not match the declared alternatives")?;
             ensure!(
                 case.reviews.insert(criterion, (id, review)).is_none(),
@@ -399,7 +369,7 @@ impl EvaluationContext<'_, '_> {
             "verified the policy's exact profile, claim predicate and review bindings",
             &bindings,
         );
-        let mut outcomes = Vec::with_capacity(cases.len());
+        let mut outcomes = super::Warrants::default();
         for (condition, case) in cases {
             let result = if condition.is_some_and(|id| pending_cases.contains(&id)) {
                 Standing::Unresolved
@@ -412,9 +382,9 @@ impl EvaluationContext<'_, '_> {
                     result,
                 });
             }
-            outcomes.push(result);
+            outcomes.include(result);
         }
-        Ok(outcomes)
+        Ok(outcomes.alternatives())
     }
 
     fn verify_criterion_review(
@@ -432,11 +402,11 @@ impl EvaluationContext<'_, '_> {
         );
         for field in ["observation", "reason", "limits"] {
             ensure!(
-                !review.field::<String>(field)?.trim().is_empty(),
+                !review.field::<&str>(field)?.trim().is_empty(),
                 "missing review {field}"
             );
         }
-        let assumptions: Vec<String> = review.field("assumptions")?;
+        let assumptions: Vec<&str> = review.field("assumptions")?;
         ensure!(
             assumptions.iter().all(|a| !a.trim().is_empty()),
             "empty review assumption"

@@ -1,0 +1,4 @@
+kind: change
+body: Extract can select records and linked notices or omit named members. Point disclosures allow reading only at the named snapshot. Verification reports gaps, resource use and the next action. Records under custom grants keep their links out of proof pages. Readers can scan admitted records when an index is incomplete.
+custom:
+  area: Disclosure

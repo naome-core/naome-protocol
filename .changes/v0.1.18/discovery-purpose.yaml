@@ -1,0 +1,4 @@
+kind: change
+body: Paged discovery and materialized reads now agree for records with a custom purpose and a public research profile. Both require access to the record and its profile.
+custom:
+  area: Rust library

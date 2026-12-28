@@ -38,7 +38,6 @@ jobs:
 
     outputs:
       qualify_packages: ${{ steps.plan.outputs.qualify_packages }}
-      qualify_model: ${{ steps.plan.outputs.qualify_model }}
       prepare_candidate: ${{ steps.plan.outputs.prepare_candidate }}
     steps:
       - name: Check out the tested commit and its history
@@ -61,7 +60,7 @@ jobs:
           python3 tools/ci/workflow.py plan --event "$GITHUB_EVENT_NAME" --base "$BASE" --head "$GITHUB_SHA" "${args[@]}" > "$RUNNER_TEMP/full-plan.json"
           cat "$RUNNER_TEMP/full-plan.json"
           jq -c 'del(.reasons)' "$RUNNER_TEMP/full-plan.json" > "$RUNNER_TEMP/ci-plan.json"
-          jq -r '"qualify_packages=\(.qualify_packages)","qualify_model=\(.qualify_model)","prepare_candidate=\(.prepare_candidate)"' "$RUNNER_TEMP/ci-plan.json" >> "$GITHUB_OUTPUT"
+          jq -r '"qualify_packages=\(.qualify_packages)","prepare_candidate=\(.prepare_candidate)"' "$RUNNER_TEMP/ci-plan.json" >> "$GITHUB_OUTPUT"
 
       - name: Retain the tested commit and selected checks
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -129,7 +128,6 @@ jobs:
     uses: ./.github/workflows/qualify.yml
     with:
       prepare_candidate: ${{ needs.quality.outputs.prepare_candidate == 'true' }}
-      model_search: ${{ needs.quality.outputs.qualify_model == 'true' }}
       reuse_platform_debug: true
 
   linux:

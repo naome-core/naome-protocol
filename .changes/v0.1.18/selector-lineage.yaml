@@ -1,0 +1,4 @@
+kind: change
+body: Selector checks and impact reports require access to prior definitions while excluding purely historical links from current challenges and input corrections.
+custom:
+  area: Corrections

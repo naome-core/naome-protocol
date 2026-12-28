@@ -1,0 +1,2236 @@
+{
+  "generated": {
+    "assessment_errors": [
+      "a disclosed forecast requires direct verification",
+      "a pinned rule or formal goal requires a checked computation",
+      "admitted input correction requires reassessment",
+      "alternatives require a reviewed-alternatives profile",
+      "ambiguous condition within one argument",
+      "ambiguous review condition",
+      "ambiguous test inputs",
+      "an alternative declares its own review polarity",
+      "an exclusive review needs at least two alternatives",
+      "argument targets a different claim",
+      "argument under an admitted notice",
+      "argument {role} differs from the claim",
+      "calibration dependency is unavailable",
+      "calibration out of scope",
+      "certified measurement event or mode differs from the claim",
+      "claim policy requires a source for this argument",
+      "correction and original units disagree",
+      "criterion checks exceed the argument budget",
+      "delegated aggregate lacks case attribution",
+      "delegated dependencies are incomplete",
+      "delegated inventory is unavailable",
+      "delegated receipt target mismatch",
+      "delegated source or witness unavailable at the signed horizon",
+      "delegated test scope mismatch",
+      "delegation evidence requires a delegated argument",
+      "duplicate criterion review",
+      "duplicate review alternative",
+      "empty certified hull",
+      "empty review assumption",
+      "empty source policy predicate",
+      "expected a record identifier",
+      "expected an input correction",
+      "expected pro or con review polarity",
+      "identity check retention budget exhausted",
+      "inapplicable warrant policy",
+      "incomplete signed report",
+      "inconsistent primary judgment",
+      "inconsistent scientific interpretation",
+      "inconsistent secondary frontier",
+      "invalid argument branch range",
+      "invalid argument check ranges",
+      "invalid calibration correction scope",
+      "invalid conditional warrant",
+      "invalid or inapplicable warrant profile",
+      "invalid score request",
+      "invalid source witness",
+      "invalid withdrawal mode",
+      "laboratory report does not cover the correction mode",
+      "laboratory report does not cover the measurement interval",
+      "laboratory report names a different calibration",
+      "linked calibration withdrawn for this use",
+      "missing conditional outcome",
+      "missing delegated conditional result",
+      "missing notice reason",
+      "missing or invalid measurement event",
+      "missing or invalid measurement mode",
+      "missing review for {name}",
+      "missing review {field}",
+      "missing selector input",
+      "missing signed forecast witness",
+      "missing signed report witness",
+      "missing, opaque or restricted record",
+      "need more witnesses",
+      "no acquisition trust basis",
+      "no admissible calibration signature",
+      "no admissible {role} signature",
+      "no admitted authority for role",
+      "no applicable calibration correction retains its warrant",
+      "no current authority named",
+      "notice evidence disagrees",
+      "notice exclusion contradicts the available record",
+      "notice horizon contains inaccessible or opaque records",
+      "notice search budget exhausted",
+      "overlapping argument branch ranges",
+      "plan or controlled release mismatch",
+      "positive page budget required",
+      "previous receipt covers another target",
+      "projection scope or scoring rule mismatch",
+      "query target is not a claim",
+      "reassess the recorded scientific warrant",
+      "reassess the value-specific claim with a signed observation",
+      "receipt lacks case attribution; reassess before selecting a condition",
+      "record can contribute directly to the notice search",
+      "record outside snapshot",
+      "recorded argument depends on a branch; reassess before reusing its verdict",
+      "recorded argument targets another claim; reassess",
+      "recorded calculation cites other sources",
+      "recorded delegated cases differ from the linked assessment; reassess",
+      "recorded warrant differs from the checked evidence; reassess",
+      "recorded warrant misidentifies the method or its basis",
+      "required notice applicability unknown",
+      "required warrant criterion cannot be exempted",
+      "reversed forecast band",
+      "reversed withdrawal interval",
+      "review condition does not match the declared alternatives",
+      "review does not match the claim, profile or criterion",
+      "review requires a cited source distinct from its assumptions and context",
+      "review requires a cited source version",
+      "score-only request cannot issue a judgment",
+      "source witness cites the claim or policy",
+      "source witness does not bind a source",
+      "source witness unavailable",
+      "supplied receipt differs from the evaluated evidence",
+      "trace outside source domain",
+      "typed judgments require their own evaluation",
+      "unattributed scientific branch",
+      "unavailable premise",
+      "unknown branch condition",
+      "unknown predicate or scientific evaluator",
+      "unknown recorded warrant; reassess",
+      "unrecognised notice action",
+      "unrecognised warrant",
+      "unsupported disclosed criterion",
+      "unsupported query policy",
+      "warrant profile not admitted by the selected policy",
+      "withdrawal needs a measurement event",
+      "withdrawal needs a measurement mode",
+      "wrong input kind",
+      "{error}"
+    ],
+    "capabilities": {
+      "capabilities": [
+        "carrier",
+        "archive-custody",
+        "profile-reader",
+        "evaluator",
+        "assessment-session",
+        "custody-stream-tail-extension",
+        "defined-study"
+      ],
+      "receipt_evaluator": "rep-rust-rules"
+    }
+  },
+  "rules": {
+    "accounting": {
+      "example": {
+        "conditions": "One readable Claim and one Policy only, records of 122 and 110 bytes, both using the 41-byte public grant. No arguments, notices, freshness or other reads. Bootstrap blobs are present.",
+        "minimum_byte_limit": 505,
+        "rights_bytes": 273,
+        "scan_bytes": 232,
+        "scan_steps": 2
+      },
+      "rights": "To deposit, start another FIFO traversal from every Assessment input except snapshot in receipt link order. Reset visited. Use the walk depth ceiling and max_steps, independent of the requested steps. For each distinct visited object resolve its access at the horizon, not from a point disclosure. Charge the access descriptor bytes once per distinct descriptor in this traversal. Require a blob bound to the public grant and intersect under rules.access. Additionally charge each visited record once by exact encoded length even on a scan cache hit. Do not charge blob payloads. These are new charges in addition to the scan. Use the public descriptor for a complete readable closure. On an unresolved frontier with only unavailable zero-length inventory records retry using read only and stop at classification signatures of the missing records after their profile and access. Reapply the same charges. Otherwise an incomplete closure yields the no-purpose grant. A byte overrun in a required rights check fails with byte_budget_exhausted before deposit.",
+      "scan": "Start at the smallest record ID. Each examined ID costs one step. If no step or byte remains, set unscanned_records_from to the first unexamined ID, insert that ID alone for the remaining suffix in frontier and record each exhausted limit. Charge the exact stored record length in octets, zero for absent bytes, without separately charging the profile or access here. If the record does not fit, spend no bytes for it, put it in byte_budget and frontier and continue. Include every readable Notice in visible_notices regardless of applicability. A failed research decode leaves a candidate hidden if the envelope is unavailable, has unknown profile, or is a Notice. Apply rules.query.classification only to unavailable records and only after a scan without budget gaps. Emit notice_search only with an active nonempty classification key set, including classified_records even when {}, sorted unresolved_records equal to frontier union remaining hidden IDs and complete exactly when that union is empty. Add remaining hidden IDs to frontier. Abort with query error 'notice horizon contains inaccessible or opaque records' if hidden IDs remain, else 'notice search budget exhausted' if frontier is nonempty.",
+      "steps": "For assessment the inventory entries counted by the profile are record IDs only (class 0). Never charge a step for a blob during notice discovery. Start separate counters at budget for the scan, each argument premise walk, each argument calculation and each selected interpretation. A lower policy ceiling still applies to its particular resource. Before work reject limits over generated.capabilities.assessment_limits.",
+      "walk": "Start a FIFO queue of (argument,0). At dequeue skip IDs already visited or in the frontier. If the step allowance is exhausted or depth exceeds assessment_limits.dependency_depth, add to frontier without charging a step. Else charge one step even for a missing object or a blob. Add each successfully resolved ID to visited. A record enqueues its profile, access, then edge targets in wire order at depth + 1. Blobs do not enqueue anything. Resolution failure adds the ID to frontier. This walk does not debit byte_limit. For scientific file inputs apply the deferred content checks in rules.sources.files. For a completed scientific or delegated walk, omit the unqualified previous-version of a scientific definition and the comparison history of a native Assessment from active premises. Follow any other current path to the same target. Keep the full graph for access checks. Use the stated independent counters for program costs in rules.resources. Apply rules.observation_binding.recorded to the visited graph per incoming use. Keep the provenance walk for dependencies and input corrections. A missing input on an active path stays in the frontier. The active walk cannot introduce unread objects or exceed the dependency depth limit. Recompute depths along active paths when a shorter historical path disappears. Carry binding costs into execution once per calculation."
+    },
+    "claims": [
+      "Use a Claim with a predicate label. A defined-rule Argument has one claim link, one science-rule link to its program and a named input per parameter unless rules.reports or an evidence rule supplies the operands. An optional origin label makes a declaration for the usual data-origin attestation. It has no effect on the calculation or access rights. If the Claim fixes any inputs, require the same complete set of bindings on that Argument. Otherwise arguments may offer different observations.",
+      "An ordinary predicate label does not select a measurement test or a prose template. Use the admitted rule to bind evidence, including matching fields if wording must agree with a source. The standing concerns the structured proposition. In a question view for a Claim with a predicate and no rule binding to science-rule, goal type, report validator or compare field, omit proposition, statement and title from the field map. If fields beyond predicate remain, display the compact JSON map in key order as text and retain the first authored string in the omitted field order as authored_text. Otherwise retain the ordinary text fallback.",
+      "For a method-independent proposition, omit science-rule, evidence-rule and report-rule on the Claim. Require a separate unqualified admit-argument edge in the selected Policy for each defined-rule Argument ID. The ID binds the exact target, method and observations. A missing grant yields unadmitted_argument. Admitting a program for reuse alone gives it no authority over a new proposition. A reviewed-warrant or signed-tests argument can address the same ordinary claim under its own admission rules. Keep each argument's checks, sources and result. Apply the usual standing rules to the complete selection. Only the unbound calibration-event-identity predicate is excluded from defined-rule by name.",
+      "To require one particular rule, bind it by an unqualified science-rule link on the Claim. Only a defined-rule argument with the same rule can then contribute. In this case the claim itself binds the application to the rule and no admit-argument edge is needed. A signature cannot replace a required computation.",
+      "A formal Claim supplies a predicate label and a closed goal under rules.values.closed. The label derivable requires a goal for defined-rule. The default field is goal. To use another field, specify its label as the qualifier of the single goal-type link and omit goal. Exclude predicate, score_only, statement, title and proposition as qualifiers. Select goal with an empty qualifier or the explicit label goal. The question view presents the goal as compact JSON in text and keeps the first string among proposition, statement and title in authored_text. Other fields remain part of the Claim identity and supply no formal premise.",
+      "For a selectable checker, require goal-type pointing to the exact type of the goal. A fixed checker can supply this type by its result signature. If both are present the types must agree. Require a value-returning function and a closed result with this type. Compare the computed result with the goal by typed equality. A match supports the formal proposition under the admitted rules and premises. A mismatch gives conclusion_mismatch. A Boolean verdict, unknown or group handle cannot establish a goal. A report, score request or assessment predicate cannot substitute for a proof.",
+      "For nonformal claims without a report-rule, omit goal and goal-type. An assessment rule can read the fields specified by its observation tests in rules.observations. For a program with named parameters, supply string Claim fields or bind the proposition itself. If it is unbound, also permit the descriptive annotations object for one operation. Apply the score request control in rules.receipt.score_request independently of this operand check. Reject other unbound structured fields to keep unchecked operands out of the proposition. To bind the proposition, replace an input link by claim-input with the parameter name as qualifier. Require its target to be the Argument's own Claim. Supply all Claim fields, including predicate, as JSON bytes (rules.portable) of the parameter's exact bytes, format or json type. For formal goals pass only predicate and the selected goal field under its original name. This permits nested fields. The program receives only the fields, without implicit access to records referenced by the Claim.",
+      "For a formal Claim and a defined-rule Argument to an ordinary function or report validator allow additional fields under rules.values.fields. On the Claim the two required fields are predicate and its goal field. On the Argument method and the optional origin label are controls. Charge additional Claim fields before processing the Argument and additional Argument fields before binding its inputs. Keep these fields out of the computation.",
+      "True supports and false refutes the proposition under that rule. Unknown supplies neither verdict. With a primary judgment (rules.interpretation) a program can also return a closed value of its own type. In that case the Argument has a null result and retains the actual contribution in its calculation. The recipient judges whether the rule tests the claim.",
+      "Check all evidence and notices under rules.query. A failed prerequisite, incompatible type, unknown instruction, unavailable input, missing admission or exhausted limit supplies neither result. Inspect the argument's open tasks. A successful calculation records the actual value, definition IDs, intermediate derivation values, source pairs and operation count. A term result carries type \"term\", schema, constructor and ordered args. When nonempty, assumptions lists the premise IDs read during execution and matched_source_bytes lists the Occurrence IDs whose bytes matched whole sources under rules.sources. These are distinct from the full definition set, which includes imports in unselected cases. Include premise reads in guards even if they return false. When nonempty, unadmitted_imports is the sorted difference of definitions and the issuing Policy's admitted definitions. The program and argument identify the inputs for replay.",
+      "An invalid_science_definition task identifies the definition with an unsupported or malformed body. An unadmitted_definition task identifies the exact definition needing local review. Neither blocks an unrelated calculation in the same archive.",
+      "When delegating a native verdict, recheck each contributing calculation under the recipient's grants. Compare the standing and source pairs. Require an original source-input witness on an Occurrence to match a citation from a rechecked calculation. Charge the distinct calculations to one shared verification budget in the delegated argument. Check unadmitted_imports against each issuer's Policy. Only assumptions never read and imported functions never called anywhere in the calculation may be absent. Count uses across both sides of every mapping, even when the recipient admits more definitions. Require an empty set for an issuer with require_all_imports. Require the recorded machine and module limits to equal that issuer's grants. Recheck actual use against the recipient's own limits."
+    ],
+    "diagnostics": {
+      "archive": "ArchiveError, ArchiveFailure and ProjectionError specify values of code. Use next_action to distinguish rechecking the file or pin, obtaining evidence, choosing a fresh output, increasing a budget and resolving a local conflict.",
+      "assessment": "For assessment_limit_exceeded compare requested against maximum for field. For duplicate_argument remove the repeated argument. For duplicate_query_reference inspect field and id. Use AssessmentCoverage for a partial run and ReceiptReplay or Reassessment for historical comparison.",
+      "evidence": "Use QuestionView.coverage_reasons for inquiry, Impact.frontier and unscanned for correction routing and ReviewRow.rejection for reuse. Never infer absence from an open search. In a QuestionView follow a readback backlink and its notices only after verifying the signature on the exact Occurrence in its scope and research-policy context. Report trust separately. A separately referenced premise can still be visible without a verified readback.",
+      "science": "Use generated.capabilities.science_problems. The with_input group identifies a specific record in input. The without_input group has null input. For procedure verification use ExecutionFailure, for comparisons use TrialRejection.",
+      "scope": "Inspect structured fields before using a partial result. The CLI adds a human-readable error to failure objects. Match code independently of that text. Omit the display string when applying the tagged failure schemas. A command failure and an unfinished scientific check have different meanings."
+    },
+    "methods": {
+      "certified-hull": "Require a single projection edge to a Projection with a surviving projection attestation. Require matching subject, scope, declared event and mode, a nonblank unit equal to Claim.unit and equality of each threshold or band present on the Claim. Decode its nonempty ordered hull and use Claim.compare as specified by rules.metrology. A physical claim stays unresolved without the joint warrant.",
+      "defined-rule": "Apply rules.claims, rules.definition_admission and the selected instruction and evidence rules. For a calibrated Argument use rules.metrology. Reject the obsolete simultaneous-bounds method. There is no implicit interval formula.",
+      "delegated": {
+        "admission": "Require identical Claim subject, scope, target ID, predicate and score-only status. Verify a surviving assessor attestation on the receipt ID in the Claim scope. Absence of ALL three listed fields selects an external assessment. Any one selects native checks. An external ordinary result can be supported, refuted, unresolved or contested. A signature attests that result without attesting the recipient policy. No policy or argument edge is required on an external assessment.",
+        "argument": {
+          "basis": "delegated",
+          "links": {
+            "claim": 1,
+            "receipt": 1
+          },
+          "method": "delegated"
+        },
+        "checks": "After signature and transcript admission emit delegated result with [argument,receipt,signature]. The signature itself adds no separate pass. Resolve the linked canonical snapshot manifest. Require its objects to be a subset of the receiving inventory, and require complete readable dependency closure from the receipt, then check calibration challenges before sources. Preserve completed checks on later failure.",
+        "computation": "Recompute each contributing defined-rule under the receiving grants and require a trailing Calculation on both sides. Compare all preceding branches exactly. Compare every Calculation field including intermediate values, evidence, citations and total operations. For machines and wasm require the same IDs and actual usage (calls, transitions or fuel and peak_pages). Require usage within the signed limits and enforce the recipient limits independently. These two sets of ceilings may differ. This exception is specific to checking a delegation. Native replay still compares the recorded transcript exactly.",
+        "external": {
+          "fields": {
+            "predicate": "Claim.predicate",
+            "result": "Standing"
+          },
+          "kind": "assessment",
+          "links": {
+            "claim": 1,
+            "snapshot": 1,
+            "source-input": "0..n",
+            "source-witness": "0..n"
+          },
+          "omit": [
+            "evaluator",
+            "original_query",
+            "original_transcript"
+          ]
+        },
+        "external_result": "With no native transcript emit no case branches. Set case_attribution_missing for a contested aggregate. Apply rules.receipt.source_policy after method success. With no citation and a required source, keep basis delegated, empty sources and the pass already emitted. Record the argument warrant failure with claim policy requires a source for this argument. Otherwise use the signed standing. The receiving Assessment emits the selected source-witness pairs under rules.receipt.witness_selection.",
+        "native": "For native evidence require the evaluator, the complete original_query including defaults, original_transcript, complete accountable ranges, correct aggregate and each contributing delegated warrant checked against its linked receipt. For delegation and question views derive the typed links through required-notice from rules.receipt.identity and require the exact sequence of those roles, targets and qualifiers. Require carried_open_tasks exactly when reassessed-from is present. Additional premises keep their access and correction checks. When delegating, require the science-rule links to match the Claim as well. Recheck measurement branches, actual uses and defined calculations under recipient authority. Reassess on a change of admitted calibration applicability or authority. Keep signed originals intact. Apply rules.receipt.source_witness to forwarded citations and conditions. Require a score-only target and receipt to agree on score_only. A delegated result is null exactly for a score-only receipt. Require a complete native transcript with at least one scored branch for a score-only receipt. Only defined-rule and delegated arguments may forward scores. Verify a disclosed projection directly. For each Score or Measurement in each original argument branch range append a Score in order. Preserve the original Score argument or use the argument owning the Measurement, copy condition (notice on Measurement) and score, use the Claim predicate as criterion, set result null and count no extra vote. Recheck computations and their sources even without a standing. A typed judgment has no delegated standing.",
+        "sources": "For a direct source-input on the signed Assessment use the signed citation filters of rules.receipt.source_policy and cite (receipt ID, source target). A bare source-input on the delegating Argument does not count. A source-witness edge on the Assessment binds (edge target record, source ID parsed from qualifier). Preserve this exact pair, without rebinding to the new Argument or wrapping receipt. Require a corresponding eligible source-input on an Assessment, projection operand on a certified-hull Argument, or citation in a rechecked computation. Exclude the Claim and evaluating Policy. Every source and every source-witness record must be readable in the signed inventory. Direct citations do not require the receipt itself there. Require all recomputed sources on a forecast to be witnessed."
+      },
+      "reviewed-warrant": {
+        "checks": {
+          "Assessment": "Each review edge targets an Assessment with one claim and one warrant-profile edge. Require nonblank observation, reason, limits and each entry in assumptions. The optional reading preserves the reviewer's text. Require a surviving signature under reviewer_role and a readable source-input distinct from the argument, claim, policy, snapshot, profile and all declared conditions.",
+          "Profile": "Require nonblank predicate, reviewer_role, criterion names and definitions. Scope reviewed-warrant forbids alternative edges. Scope reviewed-alternatives requires distinct condition IDs and forbids a profile-level polarity.",
+          "Result": "All criteria must pass for pro to support or con to refute. Otherwise the case stays unresolved. A defeated source affects every case that depends on it.",
+          "reviews": "Record argument, profile, criterion, review, signature, sources, status, polarity and condition when present."
+        },
+        "profile": "Policy and Argument link the same warrant-profile. Match predicate to Claim. Set reviewer_role and a nonempty criteria map. For reviewed-warrant scope specify polarity pro or con. For reviewed-alternatives use at least two alternative edges to distinct mutually exclusive assumptions, qualified pro or con. Justify coverage or restrict the claim. The case count times criterion count must fit budget.",
+        "review_errors": {
+          "blank": "missing review {field}",
+          "blank_assumption": "empty review assumption",
+          "no_source": "review requires a cited source version",
+          "not_applicable": "required warrant criterion cannot be exempted"
+        },
+        "submission": "For each criterion and case the Argument links a review Assessment matching the claim, subject, scope and profile. Bind criterion, status (pass, fail or unknown), observation, reason, assumptions array and limits. For alternatives require exactly one unqualified condition link to its assumption. Otherwise omit it. Reject duplicate reviews of a criterion in one case. A missing review leaves that case open. Preserve each alternative ID and result in the branch range. Empty citation qualifiers denote whole sources.",
+        "transcript": [
+          "Validate all supplied review bindings in review link order before the first profile check. Emit warrant profile / pass / verified the policy's exact profile, claim predicate and review bindings on [argument,profile,...sorted conditions]. For each condition in ID order, or once without condition, visit all criteria in UTF-8 order, continuing after a failure. A condition blocked by correction gives unresolved without visiting its criteria.",
+          "Name the criterion check 'warrant criterion {profile}/{condition}/{name}' or 'warrant criterion {profile}/{name}' with full IDs. A missing review gives unknown, basis 'missing review for {name}', inputs [argument,condition or profile]. A failed verification gives unknown with the error text on [argument,profile,review]. Each opens review-criterion with that same message. Neither gives a review entry.",
+          "Validate status, observation, reason, limits, assumptions, presence of source-input and signature in that order. On success emit review signature / pass / verified the review signature and role against the policy. The cited source versions are readable at this snapshot on [argument,profile,review,signature]. Then collect eligible source-input IDs. An empty list gives a failed verification as above with reason 'review requires a cited source distinct from its assumptions and context' after the signature check.",
+          "Otherwise emit the criterion check on [review] with the signed status and basis \"reviewer's signed scientific judgement\". Append WarrantReview with source IDs in link order and the case polarity. Omit absent condition everywhere. Only unknown opens the review-criterion task here with message 'review left criterion {name} open'. The case yields its declared side only if all statuses pass. Append a {condition,result} branch for each explicit alternative, none for a single unconditional case."
+        ]
+      },
+      "signed-tests": "The Argument rule selects a Policy rules entry with predicate, polarity (pro or con), required and nonempty scientific name sets, exemptions mapping tests to tests, and signer role. Match predicate to the Claim. Each test edge targets an Assessment for the same subject, scope, claim and rule with a distinct test, status and surviving signature under role. Require every required test to pass or be not_applicable with its named exemption passing. A required failure defeats the warrant. An absent, unknown or unexcused test remains open. Require at least one passing scientific test. Apply polarity and receipt source rules. Use rules.signed_tests for literal field names and emission order."
+    },
+    "metrology": {
+      "binding": "A defined-rule Argument with a calibration edge is calibrated. Require a predicate program and forbid a report validator. A Claim can bind the exact predicate program via one unqualified evidence-rule edge instead of science-rule. The former precludes a report validator. For either binding require the Argument science-rule to agree. A Claim with science-rule has no built-in interpretation. Copy unqualified science-rule links of the Claim onto the Assessment. Never copy or translate evidence-rule. Both score-only and calibrated applications require a predicate program and exclude report validators. Binding evidence-rule replaces per-argument admission.",
+      "coordinates": "Before executing a calibrated program require exactly one Calibration, its mode and a signed i64 Argument event inside the closed i64 Calibration interval. Require the Claim scope and agreement with every stated mode and event on the Calibration, Claim and Argument. Otherwise fail with calibration out of scope. Require all unqualified edges. Except claim, science-rule and calibration, require each target available with Claim context, agreeing coordinates and every calibration link targeting this same Calibration. Resolve corrections as below. Require each selected replacement unit equal to the original (correction and original units disagree).",
+      "corrections": [
+        "A direct Notice has one calibration edge to that Calibration and one evidence edge to a laboratory Occurrence. Require a nonblank unit, at least one replacement field, nonempty mode, a closed event interval and an admitted \"calibration\" attestation. Apply only within scope, mode and interval. For a foreign Calibration require the identity evidence in rules.calibration_identity.",
+        "The laboratory report must match the Notice's scope and unit. Exclude interval, mode, reason, action and unit from the replacement fields. Require exact equality with the laboratory report for EVERY remaining Notice field. Extra report fields are permitted. If present, its calibration edges must include the Calibration, its mode must match the Notice and its interval must cover the event (the whole Notice interval if the event is unknown). Check withdrawals of the Notice, report and signature. Another admitted signature can replace a withdrawn one. For each calibration notice in this evaluation of an argument, assess the report against each admitted input correction once. Reuse this exposure across its complete signature paths. Test withdrawals and availability separately on every candidate path. Retain a correction if any complete witness path survives. If no correction applies, use the original calibration. If corrections apply but none retains a warrant, leave the argument unresolved with error 'no applicable calibration correction retains its warrant'. Otherwise evaluate only the surviving corrections as alternatives under rules.standing. A lost warrant cannot invalidate a separate surviving correction or restore the original calibration."
+      ],
+      "evaluation": [
+        "An in-scope direct calibration Notice without a valid signature emits notice authority / fail with the role lookup error or no admissible calibration signature. For a direct correction outside the measured coordinates emit notice applicability / not_applicable. For each admitted applicable correction add the notice to applicable_notices and emit notice authority / pass for the verified laboratory report on [notice,signature,report]. Do not open an ordinary notice task for it. Apply rules.metrology.corrections after signature admission.",
+        "For certified-hull verify signature, context, unit and registered scores, then nonempty hull. Cite [argument,projection]. Append just the CertifiedHull branch. For a score-only Claim emit certified hull score with computed status. Otherwise emit physical warrant unknown and joint-bound-warrant as in the catalogue. Both checks use [projection,signature] and the task uses only projection. Never infer physical standing from the certified score."
+      ],
+      "execution": "Run the predicate program once per case selected by rules.metrology.corrections, in ascending notice ID order for corrections. Share the engine, operation meter and source set across runs. Reset ranges and score before each run. Each final truth gives one physical standing. Retain all standings for aggregation and use the common returned value for Calculation or unknown on disagreement. On the first run for a calibrated Argument or Claim binding evidence-rule require every Argument input except claim and science-rule to have empty qualifier, a role actually selected by read, ranges or an observation operand and a target cited from this Argument, otherwise unbound evidence even if the same target was read under another role. On that first run also require each Claim input other than science-rule, evidence-rule, question or plan to bind an actually read operand role and a cited target. For other predicate applications check every recorded operand and every outcome edge on the Argument against the selected roles and actual citations as well. For calibrated Arguments emit scope and exposure once with these targets in link order after all runs. Check operands against the original horizon throughout. Run the already bound entry program at depth zero with no new admission or lookup of the entry definition between cases. Spend again for each executed step and each source read even for an already cited source. The defined-rule check is unknown if any individual standing is unresolved and pass otherwise, even for opposing determinate standings and for score-only Claims. The verdict and check are distinct.",
+      "projection": "For hull disclosure require a replayed complete receipt with one argument. Accept one CertifiedHull branch alone, or a single Measurement with non-null calibration, event and mode followed by Calculation. In the latter case require a passing acquisition policy check on the single release ID and one plan matching all threshold, band and unit fields supplied by the Claim. Require a nonblank unit and at least one valid registered comparison in scores. Bind mode, event, unit, ordered hull and all supplied registered criteria in the signed Projection. Omit readings, guarantees, calibration and physical verdicts. Supply separate score_only and ordinary Claims for each disclosed comparison. Use the same disclosure grant on all records. The recipient separately admits the projection signer. Keep the mapping with source-inventory, target-inventory, source receipt and target projection private.",
+      "receipt": "A Claim with Boolean score_only true has null result and requires a score instruction in every predicate run. After each such run emit the forecast score check with recorded score and all plan IDs. Buffer the following branch per run and append the buffered branches on successful finish, before the defined-rule check and Calculation. Immediate diagnostic branches and checks retain execution order. With ranges emit Measurement with original calibration ID and mode, Argument event, Claim unit, correction ID as notice or null, final physical standing, intervals, hull, joint, and score (not_applicable if absent). Without calibration emit explicit null for calibration, event, mode and notice. Without ranges but with score emit Score with the Argument ID as argument, predicate as criterion, correction as condition, score, and result equal to null if score_only else the run standing. With neither, emit Review only for an active correction. Encode endpoints as signed 128-bit JSON integers.",
+      "scores": {
+        "above": "pass if hull.low > Claim.threshold (i64), else fail",
+        "compare": [
+          {
+            "above": "threshold"
+          },
+          {
+            "within": "band"
+          }
+        ],
+        "selection": "For certified-hull require the Claim field compare equal to one of these two exact objects. Resolve its named field on the Claim. Neither the predicate name nor the unit selects the criterion. Reject equal or another field as unsupported disclosed criterion.",
+        "within": "For Claim.band = [a,b] (i64 each, a <= b), pass if hull.low >= a and hull.high <= b, else fail"
+      }
+    },
+    "policy": {
+      "fields": "A Policy uses research-policy as scope. Interpret only the selected interfaces. Unknown fields never grant authority. keys maps literal role names to sets encoded as arrays of distinct lowercase hex Ed25519 public keys. Reject repeated members when reading any policy key set, required or scientific test set, or source_required_for. Independent roles and scopes may share the same key. A required keys lookup with absent or malformed map gives missing keys or invalid keys respectively. No key is trusted implicitly. Use rules.signed_tests for rules and source_required_for. Require nonblank predicates in source_required_for. Every optional science requirement defaults to false. See rules.resources.policy and rules.query.freshness.",
+      "links": "Each capability grants only its own role. Use the role strings in generated.capabilities.science. Definition, argument, mapping, selector, relation and auditor grants require unique record targets within the role and empty qualifiers. Selectors, relations, auditors, machines and Wasm programs also require independent definition grants. Apply the specific qualifier format for machines and Wasm. Preserve other policy inputs for the corresponding interfaces.",
+      "schema": "Use PolicyFields for all recognized fields. The writer schemas specify complete values for selected interfaces. At assessment apply the corresponding field rules only when consulted. An otherwise well-encoded Policy remains transportable even when an interface fails. In particular malformed rules give an argument error only when using signed-tests. Interpret foreign_calibration_keys by source scope, input_correction_keys by Notice scope then exact source ID, and keys by role string."
+    },
+    "receipt": {
+      "calculation": "After the observations and their diagnostic branches, on successful direct defined-rule evaluation copy Calculation.sources into the argument citations. Append a defined-rule check on [argument,rule] with basis 'evaluated the admitted rule on reported inputs' and status unknown for an unresolved verdict, pass otherwise (including refutation). Append a branch with only calculation. Always include value, sorted distinct definitions requested, derivations keyed only by evaluated Derivation ID, sorted sources as arrays [citing record,source] and operations. Omit all other empty collections and unused machine and module grants. Do not issue a check task merely for an unknown result. On a failed calculation omit this check and calculation branch and apply the science problem task. A forwarded calculation can supply citations but omits this final check and calculation branch. Encode a logical unknown as {\"type\":\"unknown\"}. An open instruction with a selected label issues its own task, and a final unresolved ordinary claim at a complete horizon still opens establish-warrant.",
+      "carry": "Union predecessor open_tasks with its carried_open_tasks, preferring current messages on duplicate keys. Drop keys in the new open_tasks and review-criterion keys represented in the new review evidence. Of the remainder carry each unexamined review-criterion, each notice-freshness whose authority was not verified fresh, each other argument task whose argument failed evaluation or the required source check, and each other global task unless the new horizon is complete and frontier empty. Preserve messages. During replay recompute this set.",
+      "catalogue": "Use checks by literal test name. In a template replace curly-braced names with the indicated string without escaping or case folding, then apply canonical JSON encoding. For inputs substitute the actual IDs in order, expanding a name prefixed with ... into zero or more IDs. Each row emits one Check. task identifies the associated task template when present. Apply the method rules to choose rows and repetitions. The catalogue is not a request to emit all rows. For ordinary errors use generated.assessment_errors and field_errors. Use the science_problems lists for typed failures. A test name drawn from a record is local to that invocation, even if it equals a built-in name.",
+      "charge": "Reject a supplied native transcript differing from the evaluation before deposit. Share byte_limit across the notice scan, bounded historical and scientific reads, and derivative rights checks in evaluation order. A cached scan costs the same logically as a cold scan. Physical reuse statistics and coverage_reasons are outside original_transcript. Apply rules.accounting.",
+      "checks": {
+        "acquisition policy": [
+          {
+            "basis": "accepted local custody provenance under the pinned policy",
+            "inputs": [
+              "release"
+            ],
+            "status": "pass"
+          }
+        ],
+        "argument alternatives": [
+          {
+            "basis": "the decisive branch requires a choice among admitted alternatives",
+            "inputs": [
+              "argument"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "argument evidence": [
+          {
+            "basis": "argument has missing or restricted inputs",
+            "inputs": [
+              "argument"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "argument warrant": [
+          {
+            "basis": "{argument error}",
+            "inputs": [
+              "argument"
+            ],
+            "status": "unknown",
+            "task": "check"
+          },
+          {
+            "basis": "{science problem}",
+            "inputs": [
+              "argument"
+            ],
+            "status": "unknown",
+            "task": "{science problem}"
+          }
+        ],
+        "arithmetic replay": [
+          {
+            "basis": "evaluated both interval endpoints for each observation",
+            "inputs": [
+              "...readings"
+            ],
+            "status": "pass"
+          }
+        ],
+        "calibration correction": [
+          {
+            "basis": "correction has missing or restricted inputs",
+            "inputs": [
+              "notice",
+              "report"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "calibration event identity": [
+          {
+            "basis": "admitted direct identity evidence under the recipient policy",
+            "inputs": [
+              "notice",
+              "signature",
+              "...sorted_identity_inputs"
+            ],
+            "status": "pass"
+          }
+        ],
+        "certified hull score": [
+          {
+            "basis": "verified scoped projection",
+            "inputs": [
+              "projection",
+              "signature"
+            ],
+            "status": "{score}"
+          }
+        ],
+        "defined-rule": [
+          {
+            "basis": "evaluated the admitted rule on reported inputs",
+            "inputs": [
+              "argument",
+              "rule"
+            ],
+            "status": "pass"
+          },
+          {
+            "basis": "evaluated the admitted rule on reported inputs",
+            "inputs": [
+              "argument",
+              "rule"
+            ],
+            "status": "unknown"
+          }
+        ],
+        "delegated calibration applicability": [
+          {
+            "basis": "delegated receipt requires reassessment of a linked calibration notice",
+            "inputs": [
+              "receipt",
+              "notice",
+              "...sorted_uses"
+            ],
+            "status": "unknown",
+            "task": "check"
+          },
+          {
+            "basis": "reassess with the calibration correction admitted by the recipient",
+            "inputs": [
+              "receipt",
+              "notice",
+              "signature"
+            ],
+            "status": "unknown",
+            "task": "check"
+          },
+          {
+            "basis": "reassess because the signed judgement lacks a matching calibration decision under the recipient policy",
+            "inputs": [
+              "receipt",
+              "notice"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "delegated report": [
+          {
+            "basis": "reassess the signed receipt to recover its missing observation",
+            "inputs": [
+              "receipt"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "delegated result": [
+          {
+            "basis": "accepted signed assessment under local role policy",
+            "inputs": [
+              "argument",
+              "receipt",
+              "signature"
+            ],
+            "status": "pass"
+          }
+        ],
+        "forecast score": [
+          {
+            "basis": "evaluated the registered criterion",
+            "inputs": [
+              "...plans"
+            ],
+            "status": "{score}"
+          }
+        ],
+        "input correction applicability": [
+          {
+            "basis": "signed assessment already evaluated this correction under the selected policy",
+            "inputs": [
+              "notice",
+              "signature",
+              "argument",
+              "receipt"
+            ],
+            "status": "pass"
+          },
+          {
+            "basis": "all query arguments exclude the corrected scope",
+            "inputs": [
+              "notice",
+              "signature"
+            ],
+            "status": "not_applicable"
+          },
+          {
+            "basis": "admitted notice overlaps a declared source dependency",
+            "inputs": [
+              "notice",
+              "signature",
+              "dependent"
+            ],
+            "status": "pass"
+          },
+          {
+            "basis": "declared input coverage cannot exclude this correction",
+            "inputs": [
+              "notice",
+              "signature",
+              "dependent"
+            ],
+            "status": "unknown",
+            "task": "check"
+          },
+          {
+            "basis": "admitted correction overlaps this review alternative",
+            "inputs": [
+              "notice",
+              "signature",
+              "argument",
+              "profile",
+              "condition"
+            ],
+            "status": "pass",
+            "task": "reassess-alternative"
+          },
+          {
+            "basis": "review alternative cannot exclude the corrected source scope",
+            "inputs": [
+              "notice",
+              "signature",
+              "argument",
+              "profile",
+              "condition"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "input correction authority": [
+          {
+            "basis": "verified signature for the exact source version and correction scope",
+            "inputs": [
+              "notice",
+              "signature"
+            ],
+            "status": "pass"
+          }
+        ],
+        "judgment": [
+          {
+            "basis": "interpreted the selected arguments",
+            "inputs": [
+              "derivation"
+            ],
+            "status": "pass"
+          },
+          {
+            "basis": "{science problem}",
+            "inputs": [
+              "derivation",
+              "...distinct_problem_input"
+            ],
+            "status": "unknown",
+            "task": "{interpretation role}"
+          }
+        ],
+        "notice applicability": [
+          {
+            "basis": "outside effective scope, mode or event interval",
+            "inputs": [
+              "notice"
+            ],
+            "status": "not_applicable"
+          },
+          {
+            "basis": "outside effective mode or event interval for the linked calibration",
+            "inputs": [
+              "notice",
+              "calibration"
+            ],
+            "status": "not_applicable"
+          }
+        ],
+        "notice authority": [
+          {
+            "basis": "no admitted challenge issuer",
+            "inputs": [
+              "notice"
+            ],
+            "status": "fail"
+          },
+          {
+            "basis": "both policies excluded the calibration notice for lack of an admitted signature",
+            "inputs": [
+              "notice"
+            ],
+            "status": "fail"
+          },
+          {
+            "basis": "no admitted source calibration signature",
+            "inputs": [
+              "notice"
+            ],
+            "status": "fail"
+          },
+          {
+            "basis": "missing keys",
+            "inputs": [
+              "notice"
+            ],
+            "status": "fail"
+          },
+          {
+            "basis": "invalid keys",
+            "inputs": [
+              "notice"
+            ],
+            "status": "fail"
+          },
+          {
+            "basis": "no admitted authority for role",
+            "inputs": [
+              "notice"
+            ],
+            "status": "fail"
+          },
+          {
+            "basis": "no admissible calibration signature",
+            "inputs": [
+              "notice"
+            ],
+            "status": "fail"
+          },
+          {
+            "basis": "recipient verified the calibration authority and evidence cited by the signed assessment",
+            "inputs": [
+              "notice",
+              "signature",
+              "report"
+            ],
+            "status": "pass"
+          },
+          {
+            "basis": "verified source calibration withdrawal",
+            "inputs": [
+              "notice",
+              "signature"
+            ],
+            "status": "pass"
+          },
+          {
+            "basis": "verified Ed25519 signature and matching laboratory evidence",
+            "inputs": [
+              "notice",
+              "signature",
+              "report"
+            ],
+            "status": "pass"
+          }
+        ],
+        "notice freshness": [
+          {
+            "basis": "signed, available authority inventory within permitted age",
+            "inputs": [
+              "occurrence",
+              "inventory",
+              "signature"
+            ],
+            "status": "pass"
+          }
+        ],
+        "notice freshness witness": [
+          {
+            "basis": "an admitted notice leaves this authority inventory without a fresh warrant",
+            "inputs": [
+              "occurrence",
+              "inventory",
+              "signature"
+            ],
+            "status": "fail"
+          }
+        ],
+        "physical warrant": [
+          {
+            "basis": "missing joint-bound warrant",
+            "inputs": [
+              "projection",
+              "signature"
+            ],
+            "status": "unknown",
+            "task": "joint-bound-warrant"
+          }
+        ],
+        "query completeness": [
+          {
+            "basis": "{query error}",
+            "inputs": [
+              "target",
+              "policy"
+            ],
+            "status": "unknown",
+            "task": "check"
+          },
+          {
+            "basis": "required notice authority unavailable or stale: {authority}",
+            "inputs": [
+              "target",
+              "policy"
+            ],
+            "status": "unknown",
+            "task": "notice-freshness"
+          }
+        ],
+        "report authority": [
+          {
+            "basis": "verified the signed observation",
+            "inputs": [
+              "argument",
+              "occurrence",
+              "signature"
+            ],
+            "status": "pass"
+          }
+        ],
+        "required freshness notice applicability": [
+          {
+            "basis": "notice addresses an otherwise eligible authority inventory",
+            "inputs": [
+              "...sorted_notice_and_eligible_witnesses"
+            ],
+            "status": "pass"
+          }
+        ],
+        "review signature": [
+          {
+            "basis": "verified the review signature and role against the policy. The cited source versions are readable at this snapshot",
+            "inputs": [
+              "argument",
+              "profile",
+              "review",
+              "signature"
+            ],
+            "status": "pass"
+          }
+        ],
+        "scientific warrant": [
+          {
+            "basis": "no applicable scientific test passed",
+            "inputs": [
+              "claim"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "scope and exposure": [
+          {
+            "basis": "verified the original inputs at the declared event and mode",
+            "inputs": [
+              "...operands"
+            ],
+            "status": "pass"
+          }
+        ],
+        "scoped notice": [
+          {
+            "basis": "{notice reason}",
+            "inputs": [
+              "notice",
+              "signature"
+            ],
+            "status": "pass",
+            "task": "notice-{action}"
+          }
+        ],
+        "selector admission": [
+          {
+            "basis": "admitted correction comparison",
+            "inputs": [
+              "notice",
+              "profile"
+            ],
+            "status": "pass"
+          },
+          {
+            "basis": "comparison unavailable or not admitted",
+            "inputs": [
+              "notice",
+              "profile"
+            ],
+            "status": "unknown"
+          }
+        ],
+        "synthesis": [
+          {
+            "basis": "interpreted the selected arguments",
+            "inputs": [
+              "derivation"
+            ],
+            "status": "pass"
+          },
+          {
+            "basis": "{science problem}",
+            "inputs": [
+              "derivation",
+              "...distinct_problem_input"
+            ],
+            "status": "unknown",
+            "task": "{interpretation role}"
+          }
+        ],
+        "warrant criterion {profile}/{condition}/{name}": [
+          {
+            "basis": "missing review for {name}",
+            "inputs": [
+              "argument",
+              "condition"
+            ],
+            "status": "unknown",
+            "task": "review-criterion"
+          },
+          {
+            "basis": "{review error}",
+            "inputs": [
+              "argument",
+              "profile",
+              "review"
+            ],
+            "status": "unknown",
+            "task": "review-criterion"
+          },
+          {
+            "basis": "reviewer's signed scientific judgement",
+            "inputs": [
+              "review"
+            ],
+            "status": "{signed status}"
+          }
+        ],
+        "warrant criterion {profile}/{name}": [
+          {
+            "basis": "missing review for {name}",
+            "inputs": [
+              "argument",
+              "profile"
+            ],
+            "status": "unknown",
+            "task": "review-criterion"
+          },
+          {
+            "basis": "{review error}",
+            "inputs": [
+              "argument",
+              "profile",
+              "review"
+            ],
+            "status": "unknown",
+            "task": "review-criterion"
+          },
+          {
+            "basis": "reviewer's signed scientific judgement",
+            "inputs": [
+              "review"
+            ],
+            "status": "{signed status}"
+          }
+        ],
+        "warrant profile": [
+          {
+            "basis": "verified the policy's exact profile, claim predicate and review bindings",
+            "inputs": [
+              "argument",
+              "profile",
+              "...sorted_conditions"
+            ],
+            "status": "pass"
+          }
+        ],
+        "withdrawal applicability": [
+          {
+            "basis": "measurement outside the withdrawn mode or event interval",
+            "inputs": [
+              "notice",
+              "signature",
+              "...matched_targets"
+            ],
+            "status": "not_applicable"
+          },
+          {
+            "basis": "{withdrawal error}",
+            "inputs": [
+              "notice",
+              "signature",
+              "...matched_targets"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "{identity field}": [
+          {
+            "basis": "missing identity",
+            "inputs": [
+              "...missing_records"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "{parent role}": [
+          {
+            "basis": "missing parent",
+            "inputs": [
+              "child"
+            ],
+            "status": "unknown",
+            "task": "check"
+          },
+          {
+            "basis": "ambiguous parent",
+            "inputs": [
+              "child"
+            ],
+            "status": "unknown",
+            "task": "check"
+          },
+          {
+            "basis": "invalid parent",
+            "inputs": [
+              "child",
+              "parent"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "{required test}": [
+          {
+            "basis": "required check or exemption outstanding",
+            "inputs": [
+              "claim"
+            ],
+            "status": "unknown",
+            "task": "check"
+          }
+        ],
+        "{signed test}": [
+          {
+            "basis": "accepted signed check under pinned warrant policy",
+            "inputs": [
+              "assessment",
+              "signature"
+            ],
+            "status": "{signed status}"
+          }
+        ]
+      },
+      "early_exit": "A scan failure stops before the first argument. Keep argument_evidence and branches empty even for a nonempty selection, retain all argument links on the Assessment, and leave the initial result and horizon_complete unchanged. Add only the unknown query completeness check and its check task to the scan state. Do not aggregate or emit establish-warrant. Initialize primary and named selections under rules.interpretation.",
+      "edge_order": [
+        "claim",
+        "policy",
+        "snapshot",
+        "argument",
+        "source-witness",
+        "dependency",
+        "visible-notice",
+        "previous-receipt",
+        "reassessed-from",
+        "required-notice",
+        "science-rule"
+      ],
+      "encoding": {
+        "argument": "Create ArgumentEvidence in argument order, with argument ID, literal method string or null when unavailable, basis from generated.capabilities.argument_bindings or null, source_required Boolean, sources sorted distinct {record,source} pairs, result initially unresolved (null for score-only), and checks and branches as {start,end} zero-based half-open ranges. Even empty ranges start at the current array length. Retain checks, citations and diagnostic branches on failure. Omit absent conditional_result, empty reviews and uncited_required_tests, and flags equal to false. Only use a conditional or unconditional result after the warrant and source checks succeed.",
+        "query": "For original_query include all eight members of AssessmentQuery, including default lists, explicit null current_at and the default byte_limit where applicable. Use the submitted order. On reassessment also put carried_open_tasks in the Assessment fields even when empty. Use the resulting complete receipt as original_transcript. No other fields are present unless specified. Both original_query and original_transcript are nested objects, never JSON strings. Encode all fields together using rules.research.",
+        "receipt": "Start with checks, branches, argument_evidence and open_tasks as empty arrays, horizon_complete false, and result unresolved (null for score-only or primary judgment). Include dependencies, visible_notices, applicable_notices and frontier even when empty. Sort all sets by ascending ID or UTF-8 bytes without duplicates. Omit absent synthesis, judgment, notice_search and unscanned_records_from. Keep every Check in emission order, including repeated checks, with literal test, status, basis and ordered inputs. Every emitted check adds all its inputs to dependencies. A check with status unknown only creates a task where explicitly specified.",
+        "unknown": "Emit an unknown check with the given test, reason as basis and stated input list, plus task code check, criterion equal to test, inputs equal to the input set and message equal to the basis. Apply tasks to normalize the key. An ordinary argument error uses test argument warrant, inputs [argument]. An overall query error stops evaluation and emits unknown query completeness on [target,policy]. Preserve the earlier transcript and the initial unresolved or null result when the horizon has not been established."
+      },
+      "field_errors": "For a required field missing from fields use 'missing {field}', for malformed content 'invalid {field}'. For a required single link use 'missing {role}' for absence and 'ambiguous {role}' for multiple links. A missing record during method lookup gives 'missing, opaque or restricted record' and a mismatched kind 'wrong input kind'. Error messages used as basis or task message exclude any outer punctuation.",
+      "freshness_failure": "For each named authority without a fresh witness, append rejected checks and their dependencies, then a query completeness check, status unknown, inputs [target,policy] and basis equal to the expanded notice-freshness message. Open only notice-freshness for that check. A missing max_age or required_sources field gives a query error 'missing {field}'. An empty list gives 'no current authority named'.",
+      "identity": "Deposit an Assessment of the claim subject and scope. Store predicate, result, evaluator from receipt_evaluator, original_query with defaults and original_transcript in fields. For unreadable context use opaque target, unresolved interpretation and uninterpreted respectively. Use edge_order. Sort argument, dependency and visible-notice IDs independently. Keep previous and required lists in query order and the matching science-rule links of the claim. Sort contributing source-witness pairs by record then source ID, targeting the citing record with source ID as qualifier. Other standard links are unqualified. Bind the actual grants. Historical IDs in literals never redirect references. Copy result directly from the Receipt. Keep JSON null in both places for a score-only Claim or a primary judgment. The calculation of a formal goal retains the complete closed ScientificValue with its exact type and contents. Only the argument's result records supported on equality. A mismatch gives conclusion_mismatch and no calculation branch.",
+      "notices": "Visit the visible Notice IDs in increasing order for the reachable target links, retaining matched targets in link order. Visit signatures by ascending ID. Choose the first surviving signature with exact authority. Discard effects of rejected alternatives if another succeeds. For an in-scope ordinary notice without an admitted signature emit notice authority / fail / no admitted challenge issuer on [notice] and continue. An excluded withdrawal emits withdrawal applicability / not_applicable / measurement outside the withdrawn mode or event interval on [notice,signature,...matched targets]. An applicable notice adds its ID to applicable_notices, emits scoped notice / pass with the literal reason on [notice,signature] and opens notice-{action}. Only these checks and dependencies select signatures. Mere visibility adds no dependency.",
+      "order": [
+        "Read policy and target, require a research-policy Policy and a Claim and decode any source_required_for. Only then add target and policy IDs to dependencies. Run the notice scan first. Read previous_receipts in query order requiring Assessments of this exact claim. Resolve calibration identities and corrections. Emit input correction authority for each admitted input correction and selector admission if applicable.",
+        "For each argument add visited evidence to dependencies. Record frontier and emit unknown argument evidence with reason 'argument has missing or restricted inputs' and inputs [argument] on an unfinished premise walk, then finish the argument. Otherwise check the context, input corrections, ordinary notices and only then the method, operand bindings, warrant and required citations. An applicable ordinary challenge prevents dispatch and gives the argument error 'argument under an admitted notice'. A failed source_policy check gives 'claim policy requires a source for this argument'. For a conditional result emit unknown argument alternatives with reason 'the decisive branch requires a choice among admitted alternatives' and inputs [argument]. Finish the ranges and normalize argument tasks before starting the next argument.",
+        "Check the premises of each selected interpretation, including all corrections and withdrawals. Emit any whole-query input correction exclusions. Check freshness then required notices. If requirements fail emit the query error 'required notice applicability unknown'. If freshness is incomplete leave the horizon open. Otherwise set horizon_complete true and aggregate under rules.standing. For ordinary claims emit establish-warrant when unresolved or adjudicate-conflict when contested. With a primary judgment and other selections also emit adjudicate-conflict for competing admissible argument sides under rules.standing, without assigning a claim standing. Finally execute and compare interpretations under rules.interpretation. No extra successful completeness or signature check is emitted for ordinary signed-tests."
+      ],
+      "reassessment": "Read the immediate predecessor as a member of the new horizon. Refuse reassessment if unavailable there. Inherit the saved query, append newly selected argument IDs in caller order skipping already selected IDs, and override current_at, budget or byte_limit only as requested. Keep previous_receipts unchanged. Link reassessed-from to the predecessor. It counts for rights, including its transitive inputs. Only the newly issued snapshot link is excluded at the root of this traversal. Use the new head for the successor's snapshot link and its replay. The predecessor retains the old head. Never rewrite an earlier result.",
+      "replay": "Always evaluate with the current evaluator against the saved horizon, query and limits under enclosing access constraints. Rebuild the native identity, including comparison with the immediate predecessor, and report a mismatch explicitly. The evaluator identifier does not pin a build. Preserve the producing revision independently for reproducibility. A question view distinguishes external assessments, readable native reports and malformed native reports. It preserves authored assertions lacking a rendering, associated signatures and relevant notices.",
+      "score_request": "A Claim is score-only exactly when fields.score_only is Boolean true. Omission or false gives an ordinary Claim, independent of predicate spelling. Allow false on report Claims and ordinary parameterized rules without treating it as an unbound operand or charging an annotation. Preserve the field when the program receives the full Claim. Reject a present non-Boolean with invalid score request and reject a score request with a primary judgment. Copy score_only:true to the Assessment fields only for score-only Claims. Otherwise omit this key. Reject any other stored value on replay. A delegated receipt must agree with the Claim on score-only status.",
+      "source_policy": "After every normally returning warrant, even one that yielded no standing because a required test failed or remained open, check the source requirement. A method error skips this extra check. For a predicate listed in source_required_for require both a nonempty sources set and empty uncited_required_tests. Otherwise emit the ordinary argument error 'claim policy requires a source for this argument' after all method checks. For signed-tests record only sources of passing scientific tests. For signed tests and reviews take source-input in link order excluding the current argument and policy, targets of claim, policy, snapshot, warrant-profile and condition links and alternatives of every cited profile. Require those profiles to be readable. Deduplicate and sort only when combining into ArgumentEvidence.sources.",
+      "source_witness": "Check each witness binding and availability at the signed horizon. Export sources for both sides of a contested result. A policy allowing source-free attestations may accept a signed aggregate without witnesses. When required, missing sources leave the delegation unresolved. Carry each forwarded condition result with conditional_result or null. Preserve missing attribution and require reassessment before conditional reuse.",
+      "structure": "Keep one ArgumentEvidence per submitted argument in query order. Each checks and branches range is half-open and within bounds. A true unconditional_delegated_conflict, case_attribution_missing, qualitative_only or report_cases_checked flag requires both the delegated method and the delegated basis. Check ranges are disjoint in order with gaps for receipt-wide checks. Branch ranges partition all branches exactly once. Attribute sources by both citing record and source, following the original edge for its locator. No citation on a neighbouring argument can satisfy another. Keep incomplete evidence explicit.",
+      "task_templates": {
+        "adjudicate-conflict": {
+          "message": "adjudicate competing admissible accounts"
+        },
+        "check": {
+          "criterion": "test",
+          "inputs": "check input set",
+          "message": "basis"
+        },
+        "compare-interpretations": {
+          "inputs": "all derivations of the differing type",
+          "message": "different results for the same output type",
+          "trigger": "distinct closed outputs for the same type"
+        },
+        "definition-equivalence": {
+          "message": "different projections"
+        },
+        "establish-warrant": {
+          "message": "no decisive admitted argument"
+        },
+        "joint-bound-warrant": {
+          "inputs": [
+            "projection"
+          ],
+          "message": "missing joint-bound warrant"
+        },
+        "notice-freshness": {
+          "authority": "source",
+          "inputs": [
+            "target",
+            "policy"
+          ],
+          "message": "required notice authority unavailable or stale: {authority}"
+        },
+        "notice-{action}": {
+          "codes": [
+            "notice-withdraw",
+            "notice-challenge",
+            "notice-replace"
+          ],
+          "inputs": [
+            "notice"
+          ],
+          "message": "{action} requires a fresh warrant for the affected argument",
+          "trigger": "For action withdraw, challenge or replace use the matching code and substitute its suffix into the message."
+        },
+        "reassess-alternative": {
+          "condition": "affected condition",
+          "inputs": [
+            "notice",
+            "profile"
+          ],
+          "message": "reassess the indicated review alternatives"
+        },
+        "review-criterion": {
+          "condition": "if present",
+          "criterion": "name",
+          "inputs": [
+            "profile"
+          ],
+          "invalid": "the review failure reason",
+          "missing": "missing review for {name}",
+          "unknown": "review left criterion {name} open"
+        },
+        "{interpretation role}": {
+          "codes": [
+            "synthesis",
+            "judgment"
+          ],
+          "criterion": "problem code",
+          "inputs": "derivation and any distinct problem input",
+          "message": "problem code",
+          "trigger": "failed judgment or synthesis, including a named interpretation"
+        },
+        "{open label}": {
+          "codes_from": "Op.open.yes or Op.open.no",
+          "message": "selected label",
+          "trigger": "open instruction"
+        },
+        "{science problem}": {
+          "codes_from": "generated.capabilities.science_problems",
+          "inputs": "problem input when present",
+          "message": "problem code",
+          "trigger": "argument warrant failure caused by a science problem. Emit a Check named argument warrant, status unknown, basis the code and inputs [argument] instead of opening a generic check task."
+        }
+      },
+      "tasks": "Sort by code, argument, condition, criterion, authority and sorted input ID sequence, lexicographically with absent before present. Use UTF-8 byte order for text. For an argument-local task always set argument, remove that ID from inputs, and then deduplicate. Retain the first message for equal keys. Omit absent dimensions and empty inputs. Reject duplicate keys when reading. A task in a native transcript has exactly its specified message. Only display copies and conformance grading can translate it. An argument task needs a check of that argument and a criterion needs an outcome to close. Keep outstanding predecessor tasks that could not be revisited in carried_open_tasks on reassessment. A global task has no argument. Omit all dimensions not assigned by its template or argument context. For failed review alternatives with an open comparison, emit both check and reassess-alternative. An unknown signed review issues review-criterion. No check task is implied by a signed status alone.",
+      "witness_selection": "Select source-witness links only after aggregation. Keep all citations in the argument transcript, even if not selected. Skip any argument without sources or with uncited_required_tests. For a null result without a judgment select all remaining arguments whose own branch range contains at least one Score, Measurement or CertifiedHull branch. Include their sources even if the score failed. This rule does not require physical standing. For a primary judgment or unresolved ordinary claim without a unique conditional side select none. For one conditional side include only arguments with that conditional_result. For supported or refuted include matching and contested arguments. For contested use each argument's conditional_result if present, otherwise its result, ignoring unresolved and null. Include the union only if these source-backed sides together establish contested. Deduplicate selected pairs and apply edge_order."
+    },
+    "signed_tests": {
+      "documents": "Use scope research-policy for the Policy. In its fields object keys maps each role to an array of lowercase hex public keys. rules maps each rule name to an object containing exactly predicate, polarity, required, scientific, exemptions and role. Use strings for predicate, polarity and role. Use arrays of distinct strings for required and scientific. exemptions maps strings to strings and must be present even when empty. source_required_for is an optional array of predicate strings. A Claim has fields.predicate. On Argument use fields.method = signed-tests and fields.rule = the rule name, one claim link and test links to the Assessments. Each such Assessment has fields.rule, fields.test and fields.status, one claim link and any source-input links. All these records except the Policy use the Claim subject and scope. Use the role from the rule for the signature.",
+      "failure": "Use argument errors 'missing rules' for absent rules, 'invalid rules' for an invalid rule map, 'unrecognised warrant' for an absent rule name, 'inapplicable warrant policy' for a predicate mismatch, empty scientific set or invalid polarity, 'delegated test scope mismatch' for wrong context, claim or rule, 'ambiguous test inputs' for a repeated test name, 'no admitted authority for role' for an absent role in a valid keys map, or 'no admissible {role} signature' if no candidate survives.",
+      "order": "Visit test links in document order. For each verified signed test append Check with test and status copied from the Assessment, basis 'accepted signed check under pinned warrant policy' and inputs [assessment ID, signature ID]. Record the test name in uncited_required_tests if it is passing, scientific, required and without an eligible citation. Then visit required names in UTF-8 order. A failure returns no contribution immediately. For each incomplete test emit unknown named by that test with reason 'required check or exemption outstanding' and inputs [claim ID]. If no scientific test passed, emit unknown 'scientific warrant' with reason 'no applicable scientific test passed' and inputs [claim ID]. Use the ordinary aggregate. Unknown is incomplete and does not short circuit. Thus a single unknown required scientific test without an alternative produces its signed Check, one unknown for the requirement and one unknown for scientific warrant, in that order. Only the latter two issue check tasks. A failing required test short circuits the required-name loop, including the final scientific warrant check."
+    }
+  },
+  "schema": {
+    "$defs": {
+      "AssessmentReport": {
+        "additionalProperties": false,
+        "properties": {
+          "assessment_scope": {
+            "$ref": "#/$defs/AssessmentScope"
+          },
+          "coverage_reasons": {
+            "$ref": "#/$defs/AssessmentCoverage"
+          },
+          "id": {
+            "$ref": "#/$defs/Id"
+          },
+          "notice_scan_work": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NoticeScanWork"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "receipt": {
+            "$ref": "#/$defs/Receipt"
+          }
+        },
+        "required": [
+          "id",
+          "receipt",
+          "assessment_scope",
+          "coverage_reasons"
+        ],
+        "type": "object"
+      },
+      "AssessmentScope": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "$ref": "#/$defs/usize"
+          },
+          "byte_limit": {
+            "$ref": "#/$defs/usize"
+          },
+          "evidence_head": {
+            "$ref": "#/$defs/Id"
+          },
+          "freshness_at": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/u64"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policy": {
+            "$ref": "#/$defs/Id"
+          },
+          "reassessed_from": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "selected_arguments": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "target": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "evidence_head",
+          "target",
+          "policy",
+          "selected_arguments",
+          "budget",
+          "byte_limit"
+        ],
+        "type": "object"
+      },
+      "AssessmentStatus": {
+        "oneOf": [
+          {
+            "const": "external"
+          },
+          {
+            "const": "native"
+          },
+          {
+            "const": "invalid_native"
+          }
+        ]
+      },
+      "Diagnostic": {
+        "propertyNames": {
+          "not": {
+            "enum": [
+              "score",
+              "hull",
+              "physical",
+              "notice",
+              "condition",
+              "result",
+              "conditional_result",
+              "report",
+              "reports",
+              "training_target",
+              "training_targets",
+              "calculation"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "MeasurementInterval": {
+        "items": {
+          "$ref": "#/$defs/i128"
+        },
+        "maxItems": 2,
+        "minItems": 2,
+        "type": "array"
+      },
+      "Policy": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/Document"
+          },
+          {
+            "properties": {
+              "fields": {
+                "$ref": "#/$defs/PolicyFields"
+              },
+              "kind": {
+                "const": "policy"
+              },
+              "scope": {
+                "const": "research-policy"
+              }
+            }
+          }
+        ]
+      },
+      "PolicyFields": {
+        "properties": {
+          "acquisition_basis": {
+            "const": "admitted-custody"
+          },
+          "foreign_calibration_keys": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/$defs/PublicKey"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "type": "object"
+          },
+          "input_correction_keys": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "items": {
+                  "$ref": "#/$defs/PublicKey"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "propertyNames": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": "object"
+            },
+            "type": "object"
+          },
+          "keys": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/$defs/PublicKey"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "type": "object"
+          },
+          "max_age": {
+            "$ref": "#/$defs/u64"
+          },
+          "require_all_imports": {
+            "default": false,
+            "type": "boolean"
+          },
+          "require_audit": {
+            "default": false,
+            "type": "boolean"
+          },
+          "require_execution": {
+            "default": false,
+            "type": "boolean"
+          },
+          "require_source_bytes": {
+            "default": false,
+            "type": "boolean"
+          },
+          "required_sources": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "rules": {
+            "additionalProperties": {
+              "$ref": "#/$defs/SignedTestRule"
+            },
+            "type": "object"
+          },
+          "science_limits": {
+            "$ref": "#/$defs/ScienceLimits"
+          },
+          "source_required_for": {
+            "items": {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "type": "object"
+      },
+      "ProjectionError": {
+        "oneOf": [
+          {
+            "const": "projection_output_busy"
+          },
+          {
+            "const": "projection_output_exists"
+          },
+          {
+            "const": "projection_publication_pending"
+          }
+        ]
+      },
+      "QuestionCoverageReason": {
+        "oneOf": [
+          {
+            "const": "candidate_budget"
+          },
+          {
+            "const": "record_budget"
+          },
+          {
+            "const": "dependency_budget"
+          },
+          {
+            "const": "byte_budget"
+          },
+          {
+            "const": "unavailable_record"
+          },
+          {
+            "const": "unavailable_input"
+          },
+          {
+            "const": "relation_unknown"
+          }
+        ]
+      },
+      "QuestionRecord": {
+        "additionalProperties": false,
+        "properties": {
+          "assessment_scope": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AssessmentScope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "assessment_status": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/AssessmentStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "authored_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "carried_open_tasks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OpenTasks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "chunk_availability": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ReadStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "execution_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "$ref": "#/$defs/Id"
+          },
+          "interpretations": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Judgment"
+            },
+            "type": "object"
+          },
+          "judgment": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Judgment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/Kind"
+          },
+          "links": {
+            "items": {
+              "$ref": "#/$defs/Link"
+            },
+            "type": "array"
+          },
+          "open_checks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "open_tasks": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/OpenTasks"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "readback_attestations": {
+            "items": {
+              "$ref": "#/$defs/ReadbackAttestation"
+            },
+            "type": "array"
+          },
+          "reported_standing": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Standing"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scope": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "synthesis": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Synthesis"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "visible_reassessments": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "subject",
+          "scope",
+          "links",
+          "open_checks"
+        ],
+        "type": "object"
+      },
+      "QuestionView": {
+        "additionalProperties": false,
+        "properties": {
+          "coverage_reasons": {
+            "items": {
+              "$ref": "#/$defs/QuestionCoverageReason"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "head": {
+            "$ref": "#/$defs/Id"
+          },
+          "limited_coverage": {
+            "type": "boolean"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "question": {
+            "$ref": "#/$defs/Id"
+          },
+          "records": {
+            "items": {
+              "$ref": "#/$defs/QuestionRecord"
+            },
+            "type": "array"
+          },
+          "relations": {
+            "items": {
+              "$ref": "#/$defs/RelationMatch"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "unavailable_inputs": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "unscanned_records_from": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "head",
+          "question",
+          "records",
+          "unavailable_inputs",
+          "limited_coverage",
+          "coverage_reasons"
+        ],
+        "type": "object"
+      },
+      "ReadStatus": {
+        "oneOf": [
+          {
+            "const": "readable"
+          },
+          {
+            "const": "unexamined"
+          },
+          {
+            "const": "unavailable"
+          }
+        ]
+      },
+      "Reassessment": {
+        "additionalProperties": false,
+        "properties": {
+          "assessment_scope": {
+            "$ref": "#/$defs/AssessmentScope"
+          },
+          "carried_open_tasks": {
+            "$ref": "#/$defs/OpenTasks"
+          },
+          "cleared_open_tasks": {
+            "$ref": "#/$defs/OpenTasks"
+          },
+          "coverage_reasons": {
+            "$ref": "#/$defs/AssessmentCoverage"
+          },
+          "head": {
+            "$ref": "#/$defs/Id"
+          },
+          "id": {
+            "$ref": "#/$defs/Id"
+          },
+          "new_open_tasks": {
+            "$ref": "#/$defs/OpenTasks"
+          },
+          "previous": {
+            "$ref": "#/$defs/Id"
+          },
+          "previous_head": {
+            "$ref": "#/$defs/Id"
+          },
+          "previous_standing": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Standing"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "receipt": {
+            "$ref": "#/$defs/Receipt"
+          }
+        },
+        "required": [
+          "previous",
+          "assessment_scope",
+          "previous_head",
+          "head",
+          "id",
+          "receipt",
+          "coverage_reasons",
+          "carried_open_tasks",
+          "new_open_tasks",
+          "cleared_open_tasks"
+        ],
+        "type": "object"
+      },
+      "Receipt": {
+        "additionalProperties": false,
+        "properties": {
+          "applicable_notices": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "argument_evidence": {
+            "items": {
+              "$ref": "#/$defs/ArgumentEvidence"
+            },
+            "type": "array"
+          },
+          "branches": {
+            "items": {
+              "$ref": "#/$defs/ReceiptBranch"
+            },
+            "type": "array"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/$defs/Check"
+            },
+            "type": "array"
+          },
+          "dependencies": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "frontier": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "horizon_complete": {
+            "type": "boolean"
+          },
+          "interpretations": {
+            "additionalProperties": {
+              "$ref": "#/$defs/Judgment"
+            },
+            "type": "object"
+          },
+          "judgment": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Judgment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notice_search": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NoticeSearch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "open_tasks": {
+            "$ref": "#/$defs/OpenTasks"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Standing"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "synthesis": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Synthesis"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "synthesis_frontier": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
+          "unscanned_records_from": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "visible_notices": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "checks",
+          "result",
+          "horizon_complete",
+          "branches",
+          "argument_evidence",
+          "open_tasks",
+          "dependencies",
+          "visible_notices",
+          "applicable_notices",
+          "frontier"
+        ],
+        "type": "object"
+      },
+      "ReceiptBranch": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "calibration": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Id"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "event": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/i64"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "hull": {
+                "$ref": "#/$defs/MeasurementInterval"
+              },
+              "intervals": {
+                "items": {
+                  "$ref": "#/$defs/MeasurementInterval"
+                },
+                "type": "array"
+              },
+              "joint": {
+                "$ref": "#/$defs/MeasurementInterval"
+              },
+              "mode": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "notice": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Id"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "physical": {
+                "$ref": "#/$defs/Standing"
+              },
+              "score": {
+                "$ref": "#/$defs/Status"
+              },
+              "unit": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "calibration",
+              "event",
+              "hull",
+              "intervals",
+              "joint",
+              "mode",
+              "notice",
+              "physical",
+              "score",
+              "unit"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "argument": {
+                "$ref": "#/$defs/Id"
+              },
+              "condition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Id"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "criterion": {
+                "type": "string"
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Standing"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "score": {
+                "$ref": "#/$defs/Status"
+              }
+            },
+            "required": [
+              "argument",
+              "condition",
+              "criterion",
+              "result",
+              "score"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "event": {
+                "$ref": "#/$defs/i64"
+              },
+              "hull": {
+                "$ref": "#/$defs/MeasurementInterval"
+              },
+              "mode": {
+                "type": "string"
+              },
+              "score": {
+                "$ref": "#/$defs/Status"
+              }
+            },
+            "required": [
+              "event",
+              "hull",
+              "mode",
+              "score"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "$ref": "#/$defs/Id"
+              },
+              "result": {
+                "$ref": "#/$defs/Standing"
+              }
+            },
+            "required": [
+              "condition",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "$ref": "#/$defs/Id"
+              },
+              "conditional_result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Standing"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reports": {
+                "anyOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "$ref": "#/$defs/Report"
+                        },
+                        "type": "array",
+                        "uniqueItems": true
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "result": {
+                "$ref": "#/$defs/Standing"
+              }
+            },
+            "required": [
+              "condition",
+              "conditional_result",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "condition": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Id"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "report": {
+                "$ref": "#/$defs/Report"
+              }
+            },
+            "required": [
+              "report"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              }
+            },
+            "required": [
+              "calculation"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/Diagnostic"
+          }
+        ]
+      },
+      "ReceiptReplay": {
+        "additionalProperties": false,
+        "properties": {
+          "assessment_scope": {
+            "$ref": "#/$defs/AssessmentScope"
+          },
+          "carried_open_tasks": {
+            "$ref": "#/$defs/OpenTasks"
+          },
+          "coverage_reasons": {
+            "$ref": "#/$defs/AssessmentCoverage"
+          },
+          "evaluator": {
+            "type": "string"
+          },
+          "head": {
+            "$ref": "#/$defs/Id"
+          },
+          "id": {
+            "$ref": "#/$defs/Id"
+          },
+          "matches": {
+            "type": "boolean"
+          },
+          "recorded_standing": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Standing"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replayed": {
+            "$ref": "#/$defs/Receipt"
+          },
+          "verification": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "head",
+          "evaluator",
+          "matches",
+          "verification",
+          "assessment_scope",
+          "replayed",
+          "coverage_reasons"
+        ],
+        "type": "object"
+      },
+      "SignedTestArgument": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/Document"
+          },
+          {
+            "properties": {
+              "fields": {
+                "properties": {
+                  "method": {
+                    "const": "signed-tests"
+                  },
+                  "rule": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "method",
+                  "rule"
+                ]
+              },
+              "kind": {
+                "const": "argument"
+              }
+            }
+          }
+        ]
+      },
+      "SignedTestAssessment": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/Document"
+          },
+          {
+            "properties": {
+              "fields": {
+                "properties": {
+                  "rule": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "$ref": "#/$defs/Status"
+                  },
+                  "test": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "rule",
+                  "status",
+                  "test"
+                ]
+              },
+              "kind": {
+                "const": "assessment"
+              }
+            }
+          }
+        ]
+      },
+      "SignedTestClaim": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/Document"
+          },
+          {
+            "properties": {
+              "fields": {
+                "properties": {
+                  "predicate": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "predicate"
+                ]
+              },
+              "kind": {
+                "const": "claim"
+              }
+            }
+          }
+        ]
+      },
+      "SignedTestPolicy": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/Policy"
+          },
+          {
+            "properties": {
+              "fields": {
+                "properties": {
+                  "rules": {
+                    "minProperties": 1
+                  }
+                },
+                "required": [
+                  "rules",
+                  "keys"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "SignedTestRule": {
+        "additionalProperties": false,
+        "properties": {
+          "exemptions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "polarity": {
+            "enum": [
+              "pro",
+              "con"
+            ],
+            "type": "string"
+          },
+          "predicate": {
+            "type": "string"
+          },
+          "required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "role": {
+            "type": "string"
+          },
+          "scientific": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "predicate",
+          "polarity",
+          "required",
+          "scientific",
+          "exemptions",
+          "role"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

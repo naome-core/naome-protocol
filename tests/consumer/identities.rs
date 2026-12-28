@@ -23,7 +23,7 @@ fn typed_and_constructed_documents_share_the_reference_bytes() -> Result<()> {
         (r#"{"n":1e-5}"#, r#"["s","p",{"n":0.00001}]"#),
         (
             r#"{"z":[-0,1.00,6.0200e23,18446744073709551616],"a":{"y":1e-6,"x":18446744073709551615}}"#,
-            r#"["s","p",{"a":{"x":18446744073709551615,"y":1e-6},"z":[-0.0,1.0,6.02e+23,1.8446744073709552e+19]}]"#,
+            r#"["s","p",{"a":{"x":18446744073709551615,"y":1e-6},"z":[-0.0,1.0,6.02e+23,18446744073709551616]}]"#,
         ),
     ] {
         let typed: Document = serde_json::from_str(&raw(fields))?;
@@ -40,10 +40,16 @@ fn typed_and_constructed_documents_share_the_reference_bytes() -> Result<()> {
             let record = Record::decode(&a.resolve(&cut, id, "read")?)?;
             assert_eq!(record.body, Term::Bytes(expected.as_bytes().to_vec()));
             assert_eq!(a.read(&cut, id, "read")?.encode(public)?, record);
+            // A writer may accept other key orders and decimal spellings.
+            // The same JSON is not a canonical record body until normalized.
+            let mut alternate = record.clone();
+            alternate.body = Term::Bytes(format!(r#"["s","p",{fields}]"#).into_bytes());
+            assert_ne!(alternate, record);
+            assert!(Document::decode(&alternate).is_err());
             if doc.fields.contains_key("n") {
                 assert_eq!(
                     id.to_string(),
-                    "1:0:1df9505b55f279bee5913b5b5ed0080e2f562b5f0c0c55388292365c7f55dc53"
+                    "1:0:f35fef6b638a53f9bad80ef9a008ae72853d5cec6472d5a8a727b9977f95f475"
                 );
             }
         }
@@ -55,8 +61,12 @@ fn typed_and_constructed_documents_share_the_reference_bytes() -> Result<()> {
 fn nested_receipt_fields_have_fixed_bytes() -> Result<()> {
     for (input, expected) in [
         (
-            r#"{"training_target":{"ticks":1,"unit":"mm","scale":0,"kind":"quantity"}}"#,
-            r#"{"training_target":{"kind":"quantity","scale":0,"ticks":1,"unit":"mm"}}"#,
+            r#"{"calculation":{"value":{"value":true,"type":"truth"},"operations":3,"sources":[],"definitions":[],"derivations":{}}}"#,
+            r#"{"calculation":{"definitions":[],"derivations":{},"operations":3,"sources":[],"value":{"type":"truth","value":true}}}"#,
+        ),
+        (
+            r#"{"report":{"values":{"x":{"value":[1,1],"type":"number","quantity":"1:0:2222222222222222222222222222222222222222222222222222222222222222"}},"occurrence":"1:0:1111111111111111111111111111111111111111111111111111111111111111"}}"#,
+            r#"{"report":{"occurrence":"1:0:1111111111111111111111111111111111111111111111111111111111111111","values":{"x":{"quantity":"1:0:2222222222222222222222222222222222222222222222222222222222222222","type":"number","value":[1,1]}}}}"#,
         ),
         (
             r#"{"z":[{"y":0,"a":1}],"a":"report"}"#,
@@ -103,6 +113,32 @@ fn reserved_first_keys_are_literal_in_writes_reads_and_streams() -> Result<()> {
         );
         assert_eq!(doc.fields[key], "1.25");
         assert_eq!(doc.fields["nested"][0][key], false);
+        let json = json!({"type":"json", "schema":public, "value":fields});
+        let nested =
+            json!({"type":"term","schema":public,"constructor":"annotation","args":[json]});
+        for expected in [json, nested] {
+            type Data = naome_protocol::science::Value;
+            let bytes = serde_json::to_vec(&expected)?;
+            let typed: Data = serde_json::from_slice(&bytes)?;
+            assert_eq!(serde_json::to_value(&typed)?, expected);
+            assert_eq!(serde_json::from_reader::<_, Data>(&bytes[..])?, typed);
+            let mut fields = serde_json::to_value(naome_protocol::evaluation::Receipt::default())?;
+            fields["branches"] = json!([
+                {"calculation":{"value":expected,"definitions":[],"derivations":{},"sources":[],"operations":1}},
+                {"hull":[i128::MIN,i128::MAX],"event":1,"mode":"m","score":"pass"}
+            ]);
+            let receipt = Document::new(
+                Kind::Assessment,
+                "s",
+                "p",
+                json!({"original_transcript":fields}),
+                vec![],
+            )?;
+            let key = "original_transcript";
+            let direct: naome_protocol::evaluation::Receipt = receipt.field(key)?;
+            assert_eq!(direct, receipt.structured_field(key)?);
+            assert_eq!(serde_json::from_value::<Data>(expected)?, typed);
+        }
         let duplicate = format!(r#"{{"outer":{{"{key}":1,"{key}":2}}}}"#);
         assert!(serde_json::from_str::<Document>(&raw(&duplicate)).is_err());
     }
@@ -111,9 +147,9 @@ fn reserved_first_keys_are_literal_in_writes_reads_and_streams() -> Result<()> {
 
 #[test]
 fn overflow_is_rejected_even_for_mutable_fields() -> Result<()> {
-    let input = raw(r#"{"n":[1e400]}"#);
+    let input = raw(r#"{"n":[1e2147483648]}"#);
     assert!(serde_json::from_str::<Document>(&input).is_err());
-    if let Ok(overflow) = serde_json::from_str::<Value>("1e400") {
+    if let Ok(overflow) = serde_json::from_str::<Value>("1e2147483648") {
         let mut doc: Document = serde_json::from_str(&raw("{}"))?;
         doc.fields.insert("x".into(), overflow);
         let a = Archive::memory()?;
@@ -158,7 +194,7 @@ fn public_grant_and_receipt_replay_match_the_reference() -> Result<()> {
     );
     assert_eq!(
         receipt.to_string(),
-        "1:0:246138941e3a7f1822c50af70942c42281c96317e19703bbab5d8106bfdbaa0d"
+        "1:0:7a27feee7a37763b4eede6625694ea8edf42c77a2104f9e575cf726b00c38848"
     );
     assert!(a.replay_local_assessment(receipt)?.matches);
     Ok(())
@@ -174,7 +210,47 @@ fn custody_review_matches_the_reference() -> Result<()> {
     let id = a.custody_save_receipt(&review)?;
     assert_eq!(
         id.to_string(),
-        "1:1:65079fe237d25ca760691ab91772f37cebad1b84ab6a6f6814bed6aac0c1ff1d"
+        "1:1:aa948d9e1dc5d1c5641f4c3a5f365a52715c250a7c9eef2a586e1fce6183bc02"
     );
+    Ok(())
+}
+
+#[test]
+fn exact_numbers_keep_distinct_records_in_archives_and_values() -> Result<()> {
+    let a = Archive::memory()?;
+    let p = Id::blob(PUBLIC);
+    let mut ids = std::collections::BTreeSet::new();
+    for token in [
+        "18446744073709551616",
+        "18446744073709551617",
+        "-9223372036854775809",
+        "-9223372036854775810",
+        "0.10000000000000000000000000000000001",
+        "0.10000000000000000000000000000000002",
+        "1e-400",
+        "0.0",
+        "1e+400",
+        "340282366920938463463374607431768211456",
+    ] {
+        let input = raw(&format!(r#"{{"x":[{token}]}}"#));
+        let doc: Document = serde_json::from_reader(input.as_bytes())?;
+        let from_value: Document = serde_json::from_value(serde_json::from_str(&input)?)?;
+        assert_eq!(doc, from_value);
+        let id = a.document(&doc, p)?;
+        assert!(ids.insert(id));
+        let record = doc.encode(p)?;
+        let expected = format!(r#"["s","p",{{"x":[{token}]}}]"#);
+        assert_eq!(record.body, Term::Bytes(expected.into_bytes()));
+        assert_eq!(Document::decode(&record)?, doc);
+    }
+    let head = a.snapshot("precision", Default::default())?;
+    let peer = Archive::memory()?;
+    let received = peer.merge_head(&a, head.id()?)?;
+    for id in ids {
+        assert_eq!(
+            peer.document(&peer.read_head(received, id, "read")?, p)?,
+            id
+        );
+    }
     Ok(())
 }

@@ -1,0 +1,133 @@
+{
+  "rules": {
+    "calibration_identity": [
+      "Only a direct execution identity crosses scopes. Bind distinct source-calibration and recipient-calibration edges on a calibration-event-identity Claim with granularity execution. Require an Assessment of the same subject and recipient scope with claim edge, test calibration-event-identity, status pass, nonblank basis and coverage complete, signed by an admitted calibration-identity key. Separately admit the foreign signer for the role and source scope in foreign_calibration_keys.",
+      "Match nonempty mode and event_time_basis and require identical nonblank unit strings. source-evidence and recipient-evidence identify distinct readable originals different from either Calibration. source-inventory and recipient-inventory must name different archive sources each including its endpoint and original. Check the full identity dependency closure and challenges in either scope. A name match or a session alone cannot link individual executions.",
+      "Require one supported recipient per foreign calibration and recipient scope. Exclude challenged declarations, conflicting failures and unresolved rival candidates. Select the first surviving identity signature in ID order. Retain the identity evidence in the receipt. At each delegation check both local and linked decisions. Retain the foreign notice signature from the signed decision if still admitted. A change of applicability or loss of the authority for an applied notice requires reassessment. Keep the identity check for an excluded use as well. Apply the original foreign correction or withdrawal only to the compatible local use within its effective interval. Preserve earlier horizons. Physical discrimination of repeated calibrations and completeness of the search remain evidentiary assumptions."
+    ],
+    "correction": {
+      "example": {
+        "coverage": {
+          "profile": "<program record ID>",
+          "selector": [
+            7,
+            8
+          ]
+        },
+        "qualifier": "{\"profile\":\"<program record ID>\",\"selector\":[7,8]}"
+      },
+      "impact": "Identify the snapshot. Report unresolved objects in frontier and unscanned as null or the first unseen record and preceding cursor. Include reverse uses of selected signatures, even when obtained by lookup. Carry a withdrawal across studies along an explicit import of an affected mapping source or relation endpoint. Local coordinates cannot exclude the imported use. A search result routes review. It does not itself revoke a warrant.",
+      "notice": "Use action correct-input, one source-version edge and one evidence edge. Admit the input-correction signature for the notice scope against input_correction_keys[scope][source ID]. To compare regions require readable source and evidence and no calibration edge. A Notice coverage object and a source-input text qualifier containing that JSON use the same {profile,selector} shape. A missing or malformed locator cannot establish disjointness.",
+      "profiles": "Only admitted programs can establish disjointness. A short name or blob ID is insufficient. Require matching readable program record IDs and unqualified selector-profile links in the notice and citing record. Apply rules.selectors.",
+      "propagation": "For the exact immutable version propagate affected and open uses through active premises, derivations and mappings. Any demonstrated overlap means affected, otherwise unresolved applicability means open. Only complete exclusion gives outside. Distinguish shared premises from a correction confined to one alternative. An audit reading the entire source adds that dependency at the audit. An admitted correction with an unresolved comparison cannot be dropped. A signed reassessment under the same policy may establish previous handling only after checking authority at its signed horizon and tracing new premises.",
+      "receipt": [
+        "For each admitted correct-input in Notice ID order select the first valid input-correction signature in ID order. Emit input correction authority / pass / verified signature for the exact source version and correction scope on [notice,signature]. Only a bound coverage locator gives selector admission on [notice,profile], with pass / admitted correction comparison if usable, else unknown / comparison unavailable or not admitted. No task for that check.",
+        "Trace each argument separately before dispatch. Ignore outgoing Notice links and inactive premises. A direct reference to the source with no comparable locator, use of the whole byte source, or inconclusive comparison is open. An admitted positive comparison is affected. Negative is outside. Combine as affected over open over outside. No reference in a complete closure is outside.",
+        "For affected emit input correction applicability / pass / admitted notice overlaps a declared source dependency on [notice,signature,argument] and add this notice to applicable_notices. For open emit unknown input correction applicability / declared input coverage cannot exclude this correction with these same inputs and a check task, without adding the notice to applicable_notices. In either case process the remaining corrections, then emit the argument error 'admitted input correction requires reassessment' before any warrant or citation. No notice-{action} task for input correction.",
+        "For outside skip this argument. Also check each admitted correction against active premises of the selected interpretation, using the Derivation ID in place of the argument ID. Check withdrawals even if a correction blocks the interpretation. After all arguments, if each of at least one excludes this correction and neither a calibration report nor the interpretation has an open or affected use, emit input correction applicability / not_applicable / all query arguments exclude the corrected scope on [notice,signature]. For an already handled signed forwarding or review alternative use the corresponding checks and tasks in the receipt catalogue."
+      ]
+    },
+    "selectors": {
+      "authority": "In addition to admitting the definitions, the recipient authorizes the program with an unqualified compare-selector link. Require a Boolean program under the correction scope. Decode the correction selector as the first operand. There are two forms.",
+      "binding": "A source-input qualifier and a correct-input Notice's coverage may each contain {\"profile\":\"<program ID>\",\"selector\":<reported value>}. Both records must link that exact program by selector-profile. For typed data bind it once, unqualified.",
+      "byte_range": "Supply three parameters. Require an Occurrence with explicit byte_range under rules.sources and a null use selector. Reproduce the typed read under the recipient policy at this horizon. Require its source pair to cite the corrected version. Use the actual start and exclusive end as the last two operands in the same dimensionless linear quantity. Bytes alone establish no time, frame or pixel coordinates.",
+      "declared_use": "Supply two parameters of the same type. Supply the use selector as the second operand. A program can destructure two rectangles, require positive widths and heights and test strict intersection on both axes.",
+      "exclusion": "For an explicit byte_range only the byte range form can establish disjointness. A separate declaration of the region leaves applicability open. A declaration also cannot exclude a correction when an interpreter, typed byte value or audit uses the whole source, a token expansion must match it in full or a typed copy requires the complete value of its source record. The program and its assumptions determine the meaning of the offsets.",
+      "outcome": "True indicates overlap. Only a successful false result establishes disjointness. Missing or different profiles, malformed operands, challenged procedures, incomplete dependencies, missing grants and failed or exhausted computations leave applicability open. Share the step and machine allowances across comparisons for one correction. Impact routing is advisory unless the recipient admits the correction authority. Assessment and current evidence review still require that authority for a correction to block use.",
+      "verification": "For each comparison program bound to a correction, cache the read result or failure by Occurrence ID. On first use check the occurrence graph and evaluate the datum with fresh traversal and calculation step limits as for standalone computation. This only establishes the read. The warrant still checks audits and other policy conditions. Debit verification reads to the shared assessment byte limit. Impact uses assessment_limits.default_bytes and a separate review comparison uses the original query byte limit. A missing proof leaves the comparison open."
+    }
+  },
+  "schema": {
+    "$defs": {
+      "Impact": {
+        "additionalProperties": false,
+        "properties": {
+          "by_kind": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "type": "object"
+          },
+          "correction_authority": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "frontier": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "needs_reassessment": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "type": "object"
+          },
+          "notice": {
+            "$ref": "#/$defs/Id"
+          },
+          "outside_scope": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/$defs/Id"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "$ref": "#/$defs/Id"
+          },
+          "unscanned": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/UnscannedRecords"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "snapshot",
+          "notice",
+          "by_kind",
+          "frontier"
+        ],
+        "type": "object"
+      },
+      "SelectorScope": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "$ref": "#/$defs/Id"
+          },
+          "selector": true
+        },
+        "required": [
+          "profile",
+          "selector"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

@@ -1,0 +1,4 @@
+kind: change
+body: A well-typed unknown input can leave a synthesis unknown. A named judgment stays open and an incompatible input still fails its type check.
+custom:
+  area: Science

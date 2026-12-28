@@ -1,0 +1,4 @@
+kind: change
+body: Impact reports and reviews recover measurement coordinates even when the admitted rule has more operands than the default limit.
+custom:
+  area: Evidence

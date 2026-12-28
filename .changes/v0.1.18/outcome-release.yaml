@@ -1,0 +1,4 @@
+kind: change
+body: A timed release must also cover auxiliary observations of a calibrated method and explicitly linked outcomes that the method leaves unused. This applies when the assessment stays open.
+custom:
+  area: Review

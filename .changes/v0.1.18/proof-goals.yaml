@@ -1,0 +1,4 @@
+kind: change
+body: A checker can establish a closed typed value in a named goal field. Claims and arguments can carry explanations separately. A value-returning function can start from an admitted premise without a placeholder observation.
+custom:
+  area: Proofs

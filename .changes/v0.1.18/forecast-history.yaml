@@ -1,0 +1,4 @@
+kind: change
+body: Controlled release checks use the recorded horizon even when an assessment ran out of steps before scanning the notices. Reordering review cases preserves each decision.
+custom:
+  area: Review

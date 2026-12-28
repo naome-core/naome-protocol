@@ -1,0 +1,4 @@
+kind: change
+body: A distinct test can compare the single occurrences read by difference, all, distinct counts and embedding samples. The rule chooses record IDs or an identity field. Reusing a record remains possible when the rule permits it.
+custom:
+  area: Assessment

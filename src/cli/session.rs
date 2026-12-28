@@ -1,26 +1,33 @@
-//! Shared framing for the JSON-line commands.
+//! Handle one assessment per JSON line on a single open archive.
+use crate::{
+    evaluation::{AssessmentSession, Query, QueryInput},
+    store::Archive,
+    wire::Id,
+};
 use anyhow::{Result, ensure};
-use serde::{Serialize, de::DeserializeOwned};
 use std::io::{BufRead, Read, Write};
 
 pub(super) const LINE_LIMIT: u64 = 64 * 1024;
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
+#[error("session request exceeds {LINE_LIMIT} bytes")]
 pub(super) struct RequestTooLarge;
 
-impl std::fmt::Display for RequestTooLarge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "session request exceeds {LINE_LIMIT} bytes")
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        head: Id,
+        query: QueryInput,
     }
 }
 
-impl std::error::Error for RequestTooLarge {}
-
-pub(super) fn serve<Request: DeserializeOwned, Response: Serialize>(
+pub(super) fn serve(
+    archive: &Archive,
     mut input: impl BufRead,
     mut output: impl Write,
-    mut execute: impl FnMut(Request) -> Result<Response>,
 ) -> Result<()> {
+    let mut session = AssessmentSession::new(archive);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -33,10 +40,12 @@ pub(super) fn serve<Request: DeserializeOwned, Response: Serialize>(
             return Ok(());
         }
         ensure!(n as u64 <= LINE_LIMIT, RequestTooLarge);
-        let response = match serde_json::from_slice(&line)
+        let assessment = serde_json::from_slice::<Request>(&line)
             .map_err(Into::into)
-            .and_then(&mut execute)
-        {
+            .and_then(|request| {
+                session.assess_and_deposit_report(request.head, &Query::try_from(request.query)?)
+            });
+        let response = match assessment {
             Ok(value) => serde_json::json!({"ok": value}),
             Err(error) => super::error_report(&error),
         };

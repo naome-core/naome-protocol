@@ -1,5 +1,9 @@
 /target/
 /.local/release-audit/
 /evidence.sqlite*
+*.nao
+*.nao-journal
+*.nao-wal
+*.nao-shm
 __pycache__/
 .DS_Store

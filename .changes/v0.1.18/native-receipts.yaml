@@ -1,0 +1,5 @@
+kind: upgrade
+body: Delegation and question views check native receipt links against the complete saved query and evidence. A new signature cannot replace a missing source witness or change a delegated claim's rule.
+custom:
+  area: Assessment
+  action: Issue a fresh receipt from the original evidence when the query, links or carried tasks are incomplete. Keep the signed original for comparison.

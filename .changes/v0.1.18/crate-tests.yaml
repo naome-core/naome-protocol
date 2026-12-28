@@ -1,0 +1,4 @@
+kind: change
+body: The unpacked crate can run its self-contained library tests. The full repository also runs the tests that require external fixtures.
+custom:
+  area: Packaging

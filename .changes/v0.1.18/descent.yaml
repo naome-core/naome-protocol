@@ -1,0 +1,5 @@
+kind: upgrade
+body: The shared test follows a named parent relationship and records a shared ancestor when one is found. Repeated locators on one record count once.
+custom:
+  area: Evidence
+  action: Replace source-independence with a defined rule that leaves independence open when no overlap is found.

@@ -9,34 +9,27 @@ use std::io::ErrorKind;
 
 const LOCK: &str = ".nao-project.lock";
 
-#[derive(Debug, Serialize)]
+#[derive(thiserror::Error, Debug, Serialize)]
 pub(super) enum ProjectionError {
     #[serde(rename = "projection_output_busy")]
+    #[error("projection output directory is busy; retry the request")]
     OutputBusy,
     #[serde(rename = "projection_output_exists")]
+    #[error("projection destination already exists")]
     OutputExists,
     #[serde(rename = "projection_publication_pending")]
+    #[error("mapping committed; retry projection publication")]
     PublicationPending,
 }
 
-impl std::fmt::Display for ProjectionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::OutputBusy => "projection output directory is busy; retry the request",
-            Self::OutputExists => "projection destination already exists",
-            Self::PublicationPending => "mapping committed; retry projection publication",
-        })
-    }
-}
-impl std::error::Error for ProjectionError {}
-
-struct Destination {
+struct Destination<'a> {
+    name: &'a std::ffi::OsStr,
     directory: Dir,
     _lock: File,
 }
 
-impl Destination {
-    fn lock(output: &Path) -> Result<Self> {
+impl<'a> Destination<'a> {
+    fn lock(output: &'a Path) -> Result<Self> {
         let name = output.file_name().context("missing projection filename")?;
         ensure!(
             !name
@@ -75,22 +68,22 @@ impl Destination {
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
         Ok(Self {
+            name,
             directory,
             _lock: lock,
         })
     }
 
-    fn already_published(&self, output: &Path, bytes: &[u8]) -> Result<bool> {
-        let name = output.file_name().context("missing projection filename")?;
+    fn already_published(&self, bytes: &[u8]) -> Result<bool> {
         let conflict = ProjectionError::OutputExists;
-        match self.directory.symlink_metadata(name) {
+        match self.directory.symlink_metadata(self.name) {
             Ok(meta) => ensure!(meta.is_file() && meta.len() == bytes.len() as u64, conflict),
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
         }
         let mut options = OpenOptions::new();
         options.read(true).nonblock(true).follow(FollowSymlinks::No);
-        let mut file = self.directory.open_with(name, &options)?;
+        let mut file = self.directory.open_with(self.name, &options)?;
         ensure!(file.metadata()?.is_file(), conflict);
         let mut buffer = [0; 8192];
         for chunk in bytes.chunks(buffer.len()) {
@@ -101,13 +94,7 @@ impl Destination {
         Ok(true)
     }
 
-    fn publish(
-        &self,
-        output: &Path,
-        bytes: &[u8],
-        commit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        let name = output.file_name().context("missing projection filename")?;
+    fn publish(&self, bytes: &[u8], commit: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut random = [0; 16];
         getrandom::fill(&mut random)
             .map_err(|e| anyhow::anyhow!("creating projection staging name: {e}"))?;
@@ -128,9 +115,9 @@ impl Destination {
                 file.write_all(bytes)?;
                 file.sync_all()?;
                 #[cfg(windows)]
-                windows::install(&self.directory, &file, name)?;
+                windows::install(&self.directory, &file, self.name)?;
                 #[cfg(not(windows))]
-                install(&self.directory, &staged, name)?;
+                install(&self.directory, &staged, self.name)?;
                 Ok(())
             })()
             .context(ProjectionError::PublicationPending)
@@ -171,12 +158,17 @@ pub(super) fn project(
     output: &Path,
     access: Id,
 ) -> Result<crate::projection::Projection> {
+    ensure!(
+        output.extension().is_some_and(|ext| ext == "nao"),
+        crate::store::ArchiveFailure::InvalidOutput
+    );
     let transaction =
         rusqlite::Transaction::new_unchecked(&db.db, rusqlite::TransactionBehavior::Exclusive)?;
-    let disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, key, access)?;
-    let bytes = serde_json::to_vec(&disclosure.packet)?;
+    let mut disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, key, access)?;
+    let bytes = disclosure.archive.db.serialize(rusqlite::MAIN_DB)?;
     let destination = Destination::lock(output)?;
-    if destination.already_published(output, &bytes)? {
+    Archive::check_destination(output)?;
+    if destination.already_published(&bytes)? {
         transaction.rollback()?;
         // Release the destination before reading SQLite again. Another writer can now own the DB.
         drop(destination);
@@ -185,143 +177,12 @@ pub(super) fn project(
             ProjectionError::OutputExists
         );
     } else {
-        destination.publish(output, &bytes, || Ok(transaction.commit()?))?;
+        destination.publish(&bytes, || Ok(transaction.commit()?))?;
     }
+    drop(bytes);
     Ok(disclosure)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{env, fs, process::Command};
-
-    #[cfg(unix)]
-    #[test]
-    fn publication_stays_with_the_opened_directory_after_a_move() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let original = root.path().join("original");
-        let moved = root.path().join("moved");
-        fs::create_dir(&original)?;
-        let output = original.join("packet");
-        let destination = Destination::lock(&output)?;
-        fs::rename(&original, &moved)?;
-        fs::create_dir(&original)?;
-        destination.publish(&output, b"packet", || Ok(()))?;
-        assert_eq!(fs::read(moved.join("packet"))?, b"packet");
-        assert_eq!(fs::read_dir(original)?.count(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn publication_reports_contention_and_preserves_a_competing_file() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let output = directory.path().join("packet");
-        let destination = Destination::lock(&output)?;
-        let conflict = Destination::lock(&output)
-            .err()
-            .context("second lock acquired")?;
-        assert_eq!(error_report(&conflict)["code"], "projection_output_busy");
-
-        let failed = destination
-            .publish(&output, b"packet", || {
-                // A writer outside nao can take the name even while we hold the lock.
-                Ok(fs::write(&output, b"other")?)
-            })
-            .unwrap_err();
-        assert_eq!(
-            error_report(&failed)["code"],
-            "projection_publication_pending"
-        );
-        assert_eq!(fs::read(&output)?, b"other");
-        Ok(())
-    }
-
-    #[test]
-    fn interrupted_projection_resumes_with_the_same_mapping() -> Result<()> {
-        const ROOT: &str = "NAO_TEST_PROJECT_CRASH_DIR";
-        let key = crate::fixture::fixture_key(3);
-        let access = Id::blob(profile::READ_ONLY);
-        if let Some(root) = env::var_os(ROOT) {
-            let root = PathBuf::from(root);
-            let db = Archive::open_existing(&root.join("source"))?;
-            let head = env::var("NAO_TEST_PROJECT_HEAD")?.parse()?;
-            let receipt = env::var("NAO_TEST_PROJECT_RECEIPT")?.parse()?;
-            let output = root.join("packet");
-            let transaction = db.db.unchecked_transaction()?;
-            let disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, &key, access)?;
-            let destination = Destination::lock(&output)?;
-            destination.publish(&output, &serde_json::to_vec(&disclosure.packet)?, || {
-                if env::var("NAO_TEST_PROJECT_BOUNDARY")? == "before" {
-                    std::process::exit(81);
-                }
-                transaction.commit()?;
-                std::process::exit(82);
-            })?;
-            anyhow::bail!("child survived its interruption")
-        }
-        let temp = tempfile::tempdir()?;
-        let seed = temp.path().join("seed");
-        let archive = Archive::open(&seed)?;
-        let case = crate::fixture::seed(&archive)?;
-        drop(archive);
-        for (boundary, exit) in [("before", 81), ("after", 82)] {
-            let root = temp.path().join(boundary);
-            fs::create_dir(&root)?;
-            let db_path = root.join("source");
-            let output = root.join("packet");
-            fs::copy(&seed, &db_path)?;
-            let child = Command::new(env::current_exe()?)
-                .args([
-                    "--exact",
-                    "cli::projection::tests::interrupted_projection_resumes_with_the_same_mapping",
-                ])
-                .env(ROOT, &root)
-                .env("NAO_TEST_PROJECT_BOUNDARY", boundary)
-                .env("NAO_TEST_PROJECT_HEAD", case.published.to_string())
-                .env("NAO_TEST_PROJECT_RECEIPT", case.receipts[0].to_string())
-                .output()?;
-            assert_eq!(child.status.code(), Some(exit), "{child:?}");
-            assert!(!output.exists());
-            // Only the empty reservation and an empty temporary file may exist at these boundaries.
-            for entry in fs::read_dir(&root)? {
-                let entry = entry?;
-                if entry.file_name() != "source"
-                    && !entry.file_name().to_string_lossy().starts_with("source-")
-                {
-                    assert_eq!(entry.metadata()?.len(), 0, "{entry:?}");
-                }
-            }
-            let archive = Archive::open_existing(&db_path)?;
-            let pending = archive.status()?.pending_objects;
-            let source = Archive::open_for_read(&seed)?.status()?.pending_objects;
-            if boundary == "before" {
-                assert_eq!(pending, source);
-            } else {
-                assert!(pending > source);
-            }
-            let retry = || {
-                project(
-                    &archive,
-                    case.published,
-                    case.receipts[0],
-                    &key,
-                    &output,
-                    access,
-                )
-            };
-            let finished = retry()?;
-            assert!(archive.raw(finished.private_mapping)?.is_some());
-            let published = fs::read(&output)?;
-            assert_eq!(published, serde_json::to_vec(&finished.packet)?);
-            let final_count = archive.status()?.pending_objects;
-            assert_eq!(retry()?.private_mapping, finished.private_mapping);
-            assert_eq!(archive.status()?.pending_objects, final_count);
-            let packet: Bundle = serde_json::from_slice(&published)?;
-            assert_eq!(
-                Archive::memory()?.import_trusted_bundle(&packet)?,
-                finished.packet.head
-            );
-        }
-        Ok(())
-    }
-}
+#[cfg(all(test, repository_tests))]
+#[path = "../../tests/internal/projection.rs"]
+mod tests;

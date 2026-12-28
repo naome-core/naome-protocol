@@ -1,22 +1,47 @@
 use crate::{
-    evaluation::{Query, default_byte_limit},
-    profile::{
-        Document, Kind, PROFILE, PUBLIC, PublicKey, READ_ONLY, RESEARCH_POLICY, attest, link,
-    },
-    store::{Archive, ArchiveError, Bundle, InventoryReader, ObjectAvailability, Snapshot},
+    evaluation::{Query, ReceiptBranch, Status, default_byte_limit},
+    profile::{Document, Kind, PROFILE_ID, PUBLIC, PublicKey, RESEARCH_POLICY, attest, link},
+    science::Comparison,
+    store::{Archive, ArchiveError, InventoryReader, ObjectAvailability, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
-use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeSet;
 
-#[derive(Serialize)]
 pub struct Projection {
-    pub packet: Bundle,
+    pub archive: Archive,
+    pub head: Id,
     pub queries: Vec<Query>,
     pub private_mapping: Id,
 }
+/// A custodian may disclose only the two registered numerical fields.
+fn permitted() -> [(&'static str, Comparison); 2] {
+    [
+        ("above", Comparison::Above("threshold".into())),
+        ("within", Comparison::Within("band".into())),
+    ]
+}
+
+impl Comparison {
+    pub(crate) fn disclosed_field(&self) -> &str {
+        match self {
+            Self::Above(name) | Self::Within(name) | Self::Equal(name) => name,
+        }
+    }
+
+    pub(crate) fn disclosable(&self) -> bool {
+        permitted().iter().any(|(_, allowed)| allowed == self)
+    }
+}
+
+pub(crate) fn registered(claim: &Document, source: &Document) -> bool {
+    permitted()
+        .iter()
+        .all(|(_, comparison)| claim.agrees_on(source, &[comparison.disclosed_field()]))
+        && claim.agrees_on(source, &["unit"])
+}
+
 impl Archive {
     /// The custodian explicitly authorises publishing the hull, rules and measurement context.
     /// Build in a clean archive. Only the source custodian retains the mapping to raw evidence.
@@ -26,7 +51,7 @@ impl Archive {
         receipt: Id,
         key: &ed25519_dalek::SigningKey,
     ) -> Result<Projection> {
-        self.project_hull_with_access(s, receipt, key, Id::blob(READ_ONLY))
+        self.project_hull_with_access(s, receipt, key, Id::blob(PUBLIC))
     }
 
     /// Sign a disclosure with the specified access descriptor on every scientific record.
@@ -52,41 +77,65 @@ impl Archive {
         access: Id,
     ) -> Result<Projection> {
         debug_assert!(!self.db.is_autocommit());
-        let (r, horizon, mut replay) = self.verified_receipt(s, receipt)?;
+        let (_, horizon, replay) = self.verified_receipt(s, receipt)?;
         let verified = replay.receipt;
         ensure!(
-            verified.horizon_complete && verified.branches.len() == 1,
+            verified.horizon_complete && verified.argument_evidence.len() == 1,
             "projection needs one reproducible, complete measurement branch"
         );
+        let original = replay.query;
+        let c = self.read(&horizon, original.target, "read")?;
+        let (mode, event, hull) = match verified.branches.as_slice() {
+            [
+                ReceiptBranch::Measurement {
+                    calibration: Some(_),
+                    mode: Some(mode),
+                    event: Some(event),
+                    hull,
+                    ..
+                },
+                ReceiptBranch::Calculation { .. },
+            ] => {
+                let argument = self.read(&horizon, original.arguments[0], "read")?;
+                let plan = self.read(&horizon, argument.one("plan")?, "read")?;
+                let release = argument.one("release")?;
+                ensure!(
+                    registered(&c, &plan)
+                        && verified
+                            .checks
+                            .iter()
+                            .any(|v| v.test == "acquisition policy"
+                                && v.status == Status::Pass
+                                && v.inputs == [release]),
+                    "projection needs a verified registration"
+                );
+                (mode, event, hull)
+            }
+            [
+                ReceiptBranch::CertifiedHull {
+                    mode, event, hull, ..
+                },
+            ] => (mode, event, hull),
+            _ => anyhow::bail!("projection needs one reproducible, complete measurement branch"),
+        };
         let grant = InventoryReader::materialized(self, s).projection_grant(
             receipt,
             access,
-            &mut replay.bytes_left,
+            &mut crate::store::ReadBudget::new(replay.bytes_left),
         )?;
-        let original: Query = r.field("original_query")?;
-        let (mode, event, hull) = match &verified.branches[0] {
-            crate::evaluation::ReceiptBranch::Measurement {
-                mode, event, hull, ..
-            }
-            | crate::evaluation::ReceiptBranch::CertifiedHull {
-                mode, event, hull, ..
-            } => (mode, event, hull),
-            _ => anyhow::bail!("projection requires a measurement hull"),
-        };
-        let c = self.read(&horizon, original.target, "read")?;
-        let mut context = json!({"unit": "um", "mode": mode, "event": event});
+        let unit = c.field::<&str>("unit")?;
+        ensure!(!unit.trim().is_empty(), "missing hull unit");
+        let mut context = json!({"unit": unit, "mode": mode, "event": event});
         let mut rules = Vec::new();
-        if c.fields.contains_key("threshold") {
-            context["threshold"] = json!(c.field::<i64>("threshold")?);
-            rules.push("above");
+        for (name, compare) in permitted() {
+            let field = compare.disclosed_field();
+            if let Some(value) = c.fields.get(field) {
+                compare.resolve(&c)?;
+                context[field] = value.clone();
+                rules.push((name, compare, format!("score-{name}")));
+            }
         }
-        if c.fields.contains_key("band") {
-            let band: [i64; 2] = c.field("band")?;
-            ensure!(band[0] <= band[1], "reversed forecast band");
-            context["band"] = json!(band);
-            rules.push("within");
-        }
-        let scores: Vec<_> = rules.iter().map(|rule| format!("score-{rule}")).collect();
+        ensure!(!rules.is_empty(), "no registered hull criterion");
         let archive = Archive::memory()?;
         let public = Id::blob(PUBLIC);
         let disclosure_access = archive.blob(&grant, public)?.id;
@@ -120,25 +169,31 @@ impl Archive {
             disclosure_access,
         )?;
         let mut queries = vec![];
-        for predicate in scores.iter().map(String::as_str).chain(rules) {
-            let mut fields = context.clone();
-            fields["predicate"] = json!(predicate);
-            let target = doc(Kind::Claim, fields, vec![])?;
-            let arg = doc(
-                Kind::Argument,
-                json!({"method":"certified-hull"}),
-                vec![link("claim", target), link("projection", projection)],
-            )?;
-            queries.push(Query {
-                target,
-                arguments: arg.into(),
-                policy,
-                budget: 10000,
-                byte_limit: default_byte_limit(),
-                previous_receipts: vec![],
-                required_notices: vec![],
-                current_at: None,
-            });
+        for score_only in [true, false] {
+            for (name, compare, score) in &rules {
+                let mut fields = context.clone();
+                fields["predicate"] = json!(if score_only { score.as_str() } else { name });
+                fields["compare"] = json!(compare);
+                if score_only {
+                    fields["score_only"] = json!(true);
+                }
+                let target = doc(Kind::Claim, fields, vec![])?;
+                let arg = doc(
+                    Kind::Argument,
+                    json!({"method":"certified-hull"}),
+                    vec![link("claim", target), link("projection", projection)],
+                )?;
+                queries.push(Query {
+                    target,
+                    arguments: arg.into(),
+                    policy,
+                    budget: 10000,
+                    byte_limit: default_byte_limit(),
+                    previous_receipts: vec![],
+                    required_notices: vec![],
+                    current_at: None,
+                });
+            }
         }
         let projected = archive.snapshot("certified hull", BTreeSet::new())?;
         let source_head = self.deposit_manifest(s)?;
@@ -155,9 +210,9 @@ impl Archive {
                 &c.scope,
                 json!({
                     "method": "certified-hull",
-                    "preserves": scores,
+                    "preserves": rules.into_iter().map(|(_, _, score)| score).collect::<Vec<_>>(),
                     "omits": ["joint bounds","physical standing"],
-                    "profile": Id::blob(PROFILE).to_string(),
+                    "profile": PROFILE_ID.to_string(),
                 }),
                 vec![
                     link("source-inventory", source_head),
@@ -168,9 +223,9 @@ impl Archive {
             )?,
             private.id,
         )?;
-        let packet = archive.export(&projected, "read")?;
         Ok(Projection {
-            packet,
+            archive,
+            head: target_head,
             queries,
             private_mapping: mapping,
         })

@@ -1,0 +1,5 @@
+kind: upgrade
+body: A typed copy of another measurement must reproduce its normalized value. A raw copy can omit fields. Each quoted field must match the cited observation, even when the rule checks another field on that original.
+custom:
+  area: Assessment
+  action: Use an input for each original observation and a derivation for transformed values. For a descriptive annotation use a context record with a single note string and only question or plan links.
