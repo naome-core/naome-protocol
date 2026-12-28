@@ -67,6 +67,43 @@ fn missing_identity(receipt: &Receipt, missing: Id) {
 }
 
 #[test]
+fn direct_observations_count_distinct_records_and_separate_link_limits() -> Result<()> {
+    let mut s = Study::new()?;
+    let rule = s.observation_rule(
+        json!([{"op":"observe","test":"all","role":"log","field":"unit","value":"days"}]),
+        &[],
+        vec![],
+    )?;
+    let mut entries = (0..1024)
+        .map(|i| s.diary("p", i, 12).map(|id| link("log", id)))
+        .collect::<Result<Vec<_>>>()?;
+    let run = |entries: &[Link], expected| -> Result<()> {
+        let mut query = s.bound_query(
+            rule,
+            json!({"predicate":"reports"}),
+            entries.to_vec(),
+            s.policy(None)?,
+        )?;
+        query.budget = 10000;
+        let head = s.db.snapshot_id("bounded inputs", Default::default())?;
+        if expected == Standing::Unresolved {
+            unresolved(&s.db, head, &query, Problem::Limit)?;
+        } else {
+            checked(&s.db, head, &query, expected)?;
+        }
+        Ok(())
+    };
+    run(&entries, Standing::Supported)?;
+    entries.push(named("log", "other page", entries[0].target));
+    run(&entries, Standing::Supported)?;
+    entries.push(named("log", "appendix", entries[0].target));
+    run(&entries, Standing::Unresolved)?;
+    entries.truncate(1024);
+    entries.push(link("log", s.diary("p", 1024, 12)?));
+    run(&entries, Standing::Unresolved)
+}
+
+#[test]
 fn unknown_conditions_retain_the_original_obligation_and_choose_neither_arm() -> Result<()> {
     let mut study = Study::new()?;
     let known = study.put(Kind::Occurrence, json!({"person":"A"}), vec![])?;
@@ -144,6 +181,79 @@ fn change(role: &str) -> Value {
 
 fn changes(test: Value) -> Value {
     json!([change("left"),change("right"),test,{"op":"and","left":0,"right":1}])
+}
+
+#[test]
+fn over_budget_traces_still_distinguish_malformed_positions() -> Result<()> {
+    let mut study = Study::new()?;
+    let rule = study.observation_rule(json!([change("sample")]), &[], vec![])?;
+    let policy = study.policy(None)?;
+    for (last, problem) in [
+        (json!(4), Problem::Budget.code()),
+        (json!(1.5), "invalid days"),
+    ] {
+        let mut trace = vec![json!(5); 64];
+        trace.push(last);
+        let sample = study.put(
+            Kind::Occurrence,
+            json!({"days":trace,"unit":"days"}),
+            vec![],
+        )?;
+        let mut q = study.bound_query(
+            rule,
+            json!({"predicate":"reports","threshold":2,"unit":"days"}),
+            vec![link("sample", sample)],
+            policy,
+        )?;
+        q.budget = 64;
+        let head = study.db.snapshot_id("over budget", Default::default())?;
+        let r = checked(&study.db, head, &q, Standing::Unresolved)?;
+        assert!(
+            r.checks
+                .iter()
+                .any(|c| c.test == "argument warrant" && c.basis == problem)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn distinct_operand_lists_obey_the_recipient_arity() -> Result<()> {
+    use naome_protocol::science::{Permissions, ScienceLimits};
+    let mut study = Study::new()?;
+    let names = ["a", "b", "c"];
+    let all =
+        |role: &str| json!({"op":"observe","test":"all","role":role,"field":"unit","value":"days"});
+    let rule = study.observation_rule(
+        json!([all("a"), all("b"), all("c"),
+           {"op":"observe","test":"distinct","roles":names}]),
+        &[0, 1, 2],
+        vec![],
+    )?;
+    let inputs = names
+        .iter()
+        .map(|&name| Ok(link(name, study.diary(name, 0, 3)?)))
+        .collect::<Result<Vec<_>>>()?;
+    for arity in [3, 2] {
+        let policy = study.grants(Permissions {
+            limits: ScienceLimits {
+                arity,
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        let query =
+            study.bound_query(rule, json!({"predicate":"reports"}), inputs.clone(), policy)?;
+        let head = study
+            .db
+            .snapshot_id("distinct operands", Default::default())?;
+        if arity == 3 {
+            checked(&study.db, head, &query, Standing::Supported)?;
+        } else {
+            unresolved(&study.db, head, &query, Problem::InvalidDefinition(rule))?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -827,6 +937,54 @@ fn the_recipient_runs_a_rule_for_each_admitted_replacement() -> Result<()> {
 }
 
 #[test]
+fn integer_constraints_apply_to_the_indexed_value_before_conversion() -> Result<()> {
+    let (mut study, quantity, unit) = Study::with_unit([1, 2])?;
+    let mut reader = |int64| {
+        study.observation_rule(
+            json!([{"op":"read","kind":"occurrence","role":"a","field":"x","index":1,
+                      "convert":true,"int64":int64},{"op":"equal","left":0,"right":0}]),
+            &[],
+            vec![
+                named("source-unit", "m", unit),
+                named("result-kind", "0", quantity),
+            ],
+        )
+    };
+    let strict = reader(true)?;
+    let unrestricted = reader(false)?;
+    let policy = study.policy(None)?;
+    for (n, integer) in [
+        (json!(i64::MIN), true),
+        (json!(i64::MAX), true),
+        (json!(1), true),
+        (json!(1.0), false),
+        (json!([1, 1]), false),
+        (json!(i64::MAX as u64 + 1), false),
+        (json!(i128::from(i64::MIN) - 1), false),
+    ] {
+        let input = study.put(Kind::Occurrence, json!({"x":[null,n],"unit":"m"}), vec![])?;
+        let query = |rule| {
+            study.bound_query(
+                rule,
+                json!({"predicate":"reports"}),
+                vec![link("a", input)],
+                policy,
+            )
+        };
+        let constrained = query(strict)?;
+        let any = query(unrestricted)?;
+        let head = study.db.snapshot_id("read width", Default::default())?;
+        checked(&study.db, head, &any, Standing::Supported)?;
+        if integer {
+            checked(&study.db, head, &constrained, Standing::Supported)?;
+        } else {
+            unresolved(&study.db, head, &constrained, Problem::Invalid)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_conversions_keep_exact_offsets_quantities_and_costs() -> Result<()> {
     let mut study = Study::new()?;
     let delta = study.quantity()?;
@@ -896,6 +1054,42 @@ fn repeated_conversions_keep_exact_offsets_quantities_and_costs() -> Result<()> 
     unresolved(&study.db, head, &wrong, Problem::Incompatible)?;
     unresolved(&study.db, head, &missing, Problem::UnsupportedUnit)?;
     unresolved(&study.db, head, &near, Problem::Arithmetic)?;
+    let repeated = |extra| {
+        study.bound_query(
+            rule,
+            json!({"predicate":"reports"}),
+            vec![
+                link("a", left),
+                named("a", "page", extra),
+                link("b", sample("local", json!(1))?),
+            ],
+            policy,
+        )
+    };
+    let qualified = repeated(left)?;
+    let ambiguous = repeated(sample("m", json!(1))?)?;
+    let head = study
+        .db
+        .snapshot_id("distinct read targets", [head].into())?;
+    let again = checked(&study.db, head, &qualified, Standing::Supported)?;
+    let [
+        ReceiptBranch::Calculation {
+            calculation: second,
+        },
+    ] = &again.branches[..]
+    else {
+        panic!()
+    };
+    assert_eq!(second.operations, calculation.operations);
+    assert_eq!(
+        second.sources,
+        calculation
+            .sources
+            .iter()
+            .map(|&(_, source)| (qualified.arguments[0], source))
+            .collect()
+    );
+    unresolved(&study.db, head, &ambiguous, Problem::Invalid)?;
     Ok(())
 }
 
@@ -1086,6 +1280,62 @@ fn an_extra_binding_never_removes_the_source_of_a_checked_operand() -> Result<()
             assert_eq!(coverage.unavailable_input, r.frontier);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn scoped_impact_recovers_operands_above_the_default_arity() -> Result<()> {
+    let mut study = Study::new()?;
+    let names = (0..33).map(|i| format!("role{i}")).collect::<Vec<_>>();
+    let steps = names
+        .iter()
+        .map(|name| json!({"op":"observe","test":"all","role":name,"field":"valid","value":true}))
+        .collect::<Vec<_>>();
+    let rule = study.define(
+        json!({"type":"rule","predicate":"consistent","parameters":[],
+        "recorded": names, "requires": (0..32).collect::<Vec<_>>(), "steps":steps}),
+        vec![],
+    )?;
+    let mut policy = naome_protocol::science::Permissions {
+        limits: naome_protocol::science::ScienceLimits {
+            arity: 33,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .document("reader", &study.definitions)?;
+    policy.fields.insert(
+        "keys".into(),
+        json!({"notice":[crate::support::fixture::public_key(10)]}),
+    );
+    let policy = study.db.document(&policy, study.access)?;
+    let case = |event| {
+        let value = study.put(
+            Kind::Occurrence,
+            json!({"valid":true,"event":event}),
+            vec![],
+        )?;
+        study.bound_query(
+            rule,
+            json!({"predicate":"consistent"}),
+            names.iter().map(|name| link(name, value)).collect(),
+            policy,
+        )
+    };
+    let current = case(1)?;
+    let affected = case(2)?;
+    let notice = study.put(
+        Kind::Notice,
+        json!({"action":"withdraw","interval":[2,2],"reason":"misread"}),
+        vec![link("target", rule)],
+    )?;
+    crate::support::fixture::sign(&study.db, notice, SCOPE, "notice", 10)?;
+    let head = study.db.snapshot_id("wide rule", Default::default())?;
+    checked(&study.db, head, &current, Standing::Supported)?;
+    checked(&study.db, head, &affected, Standing::Unresolved)?;
+    let impact = study.db.impact_head(head, notice, 1000, Some(policy))?;
+    assert!(impact.by_kind["argument"].contains(&affected.arguments[0]));
+    assert!(!impact.by_kind["argument"].contains(&current.arguments[0]));
     Ok(())
 }
 
@@ -1419,6 +1669,118 @@ fn interval_endpoints_are_integers_in_both_standalone_and_nested_values() -> Res
         let v = json!([1, value]);
         assert!(serde_json::from_slice::<MeasurementInterval>(&serde_json::to_vec(&v)?).is_err());
         assert!(serde_json::from_slice::<ReceiptBranch>(&serde_json::to_vec(&nested(v))?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cli")]
+fn grading_forecast_scores_keeps_the_open_alternatives() -> Result<()> {
+    use naome_protocol::conformance::{Case, CaseReceipt, Cases, Submissions, SuiteKey, grade};
+    use naome_protocol::evaluation::Status::{Fail, Pass, Unknown};
+    let mut study = Study::new()?;
+    let rule = study.observation_rule(
+        json!([
+            {"op":"observe","test":"all","role":"sample","field":"seen","value":true},
+            {"op":"observe","test":"all","role":"sample","field":"positive","value":true},
+            {"op":"not","input":1},
+            {"op":"decide","when":0,"support":1,"refute":2},
+            {"op":"score","input":3}
+        ]),
+        &[],
+        vec![],
+    )?;
+    let policy = study.policy(None)?;
+    let sample = |seen, positive| {
+        let record = study.put(
+            Kind::Occurrence,
+            json!({"seen":seen,"positive":positive}),
+            vec![],
+        )?;
+        study.bound_query(
+            rule,
+            json!({"predicate":"reports","score_only":true}),
+            vec![link("sample", record)],
+            policy,
+        )
+    };
+    let examples = [
+        sample(true, true)?,
+        sample(false, true)?,
+        sample(true, false)?,
+    ];
+    let head = study.db.snapshot_id("scores", Default::default())?;
+    for (indices, verdict) in [
+        (&[0][..], "pass"),
+        (&[1][..], "unknown"),
+        (&[2][..], "fail"),
+        (&[2, 0][..], "fail+pass"),
+        (&[0, 1][..], "pass+unknown"),
+        (&[1, 2][..], "fail+unknown"),
+        (&[0, 1, 2][..], "fail+pass+unknown"),
+    ] {
+        let args = indices
+            .iter()
+            .map(|&i: &usize| examples[i].arguments[0])
+            .collect::<Vec<_>>();
+        let query = assessment(examples[0].target, policy, &args)?;
+        let (id, receipt) = study.db.assess_and_deposit(head, &query)?;
+        assert!(study.db.replay_local_assessment(id)?.matches);
+        assert!(receipt.horizon_complete && receipt.result.is_none());
+        let scores = indices
+            .iter()
+            .map(|&i| [Pass, Unknown, Fail][i])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            receipt
+                .branches
+                .iter()
+                .filter_map(ReceiptBranch::score)
+                .collect::<Vec<_>>(),
+            scores
+        );
+        let mut arguments = Vec::new();
+        let mut checks = Vec::new();
+        for (i, p) in receipt.argument_evidence.iter().enumerate() {
+            arguments.push(
+                json!({"id":args[i],"method":"defined-rule","basis":"computed","result":null,
+                "source_required":false,"sources":p.sources,"uncited_required_tests":[],
+                "applicable_notices":[],"reviews":[]}),
+            );
+            checks.push(
+                json!({"argument":args[i],"test":"forecast score","status":scores[i],"inputs":[],
+                    "branches":receipt.branches[p.branches.clone()]}),
+            );
+        }
+        let mut expected = json!({"sample":{"head":head,"verdict":verdict,"tasks":[],"checks":checks,"arguments":arguments,"visible_notices":[],"notice_classifications":{}}});
+        let cases = Cases::try_from([(
+            "sample".into(),
+            Case {
+                archive: "study.nao".into(),
+                family: "forecast".into(),
+                head,
+                query: query.clone(),
+            },
+        )])?;
+        let reports = Submissions::try_from([(
+            "sample".into(),
+            CaseReceipt {
+                head,
+                query,
+                receipt,
+            },
+        )])?;
+        let key = |v: &Value| serde_json::from_slice::<SuiteKey>(&serde_json::to_vec(v)?);
+        let good = grade(&cases, &key(&expected)?, &reports)?;
+        assert_eq!(good.correct, 1, "{verdict} {:?}", good.evidence_failures);
+        if scores.len() > 1 {
+            expected["sample"]["verdict"] = json!("unknown");
+            let wrong = grade(&cases, &key(&expected)?, &reports)?;
+            assert!(wrong.other_disagreements.contains("sample"));
+            assert_eq!(wrong.differences["sample"].1, verdict);
+        }
+        expected["sample"]["verdict"] = json!("unknown+pass");
+        assert!(grade(&cases, &key(&expected)?, &reports).is_err());
     }
     Ok(())
 }

@@ -114,7 +114,7 @@ pub(crate) const MACHINE_OPERATIONS: [&str; 4] = ["initialize", "halt", "step", 
 /// An unresolved choice still has the type of its arms. Keep that type
 /// inside the program so later checks never need a fabricated value.
 #[derive(Clone)]
-enum Register {
+pub(super) enum Register {
     Known(Value),
     Pending(Option<Id>),
 }
@@ -445,10 +445,37 @@ impl Body {
             };
             let reference = if let Some(role) = role {
                 let id = links.named(role, &index.to_string())?;
-                if role == "function" {
-                    engine.inspect_import(id, depth)?.function()?;
+                // Validate declared roles even inside an uncalled import. Only
+                // checks that depend on register values wait for execution.
+                if let Call { args } | Fold { args, .. } = &op {
+                    let function = engine.inspect_import(id, depth)?.function()?;
+                    let extra = if let Fold { aligned, .. } = &op {
+                        ensure!(function.signature.output.is_some(), Incompatible);
+                        2 + aligned.len()
+                    } else {
+                        0
+                    };
+                    ensure!(
+                        function.signature.parameters.len() == args.len() + extra,
+                        Incompatible
+                    );
                 } else {
-                    engine.definition(id, depth)?;
+                    let kind = engine.definition(id, depth)?;
+                    match &op {
+                        Constant { .. } => {
+                            kind.unit()?;
+                        }
+                        Symbol { term } => kind.check_symbol(term)?,
+                        Length { .. } => engine.dimensionless(id)?,
+                        Multiply(_) | Divide(_) => {
+                            ensure!(kind.scalar()?.1.is_none(), Incompatible)
+                        }
+                        Ranges(_) => {
+                            kind.item()?;
+                        }
+                        Observe(_) => ensure!(matches!(kind, Type::Relation(_)), Incompatible),
+                        _ => {}
+                    }
                 }
                 Some(id)
             } else {
@@ -464,6 +491,12 @@ impl Body {
 }
 
 impl Engine<'_> {
+    pub(super) fn parameter(&mut self, id: Id, kind: Id, depth: usize) -> Result<Value> {
+        let value = self.data(id, depth)?;
+        ensure!(self.datum_kind(id, &value)? == kind, Incompatible);
+        Ok(value)
+    }
+
     /// Bind each parameter once in signature order. Only an argument can
     /// supply the proposition itself, and only under its exact target ID.
     pub(super) fn apply_bound(
@@ -492,14 +525,28 @@ impl Engine<'_> {
                 args.push(value);
             } else {
                 let id = inputs.remove(name.as_str()).context(Invalid)?;
-                args.push(self.data(id, depth + 1)?);
+                args.push(self.parameter(id, *kind, depth + 1)?);
             }
         }
         ensure!(
             inputs.is_empty() && claim.is_none_or(|(_, fields)| fields.is_empty()),
             Invalid
         );
-        self.run(program, &args, depth, None)
+        self.run_bound(program, &args, depth)
+    }
+
+    /// Only after checking all parameter types, including pending data,
+    /// can an unknown input defer the body.
+    pub(super) fn run_bound(
+        &mut self,
+        program: &Program,
+        args: &[Value],
+        depth: usize,
+    ) -> Result<Value> {
+        if args.contains(&Value::Unknown) {
+            return Ok(Value::Unknown);
+        }
+        self.run(program, args, depth, None)
     }
 
     pub(super) fn call(&mut self, id: Id, inputs: &[Value], depth: usize) -> Result<Value> {
@@ -541,9 +588,16 @@ impl Engine<'_> {
                     .calls += 1;
                 let mut state = self.call(initialize, args, depth + 1)?;
                 loop {
+                    if state == Value::Unknown {
+                        break Value::Unknown;
+                    }
                     let input = std::slice::from_ref(&state);
-                    if self.call(halt, input, depth + 1)?.truth()? {
-                        break self.call(output, input, depth + 1)?;
+                    match self.call(halt, input, depth + 1)? {
+                        Value::Unknown => break Value::Unknown,
+                        Value::Truth { value: true } => {
+                            break self.call(output, input, depth + 1)?;
+                        }
+                        _ => {}
                     }
                     // Recursive invocations share the policy's transition allowance.
                     let usage = self
@@ -557,7 +611,9 @@ impl Engine<'_> {
                 }
             }
             Code::Steps(Instructions { steps, requires }) => {
-                let mut registers = Vec::with_capacity(steps.len());
+                // Nested calls take a different buffer. Sibling calls can share storage.
+                let mut registers = std::mem::take(&mut self.registers);
+                registers.reserve(steps.len());
                 for (op, reference) in steps {
                     self.charge(depth)?;
                     let value = self.execute(
@@ -587,14 +643,20 @@ impl Engine<'_> {
                 {
                     evidence.score(None);
                 }
-                match registers.pop().context(Invalid)? {
+                let last = registers.pop().context(Invalid)?;
+                registers.clear();
+                self.registers = registers;
+                ensure!(last.kind() == p.signature.output, Incompatible);
+                match last {
                     Known(value) if !pending => value,
-                    Known(Value::Truth { .. }) | Pending(None) => Value::Unknown,
-                    _ => bail!(Incompatible),
+                    _ => Value::Unknown,
                 }
             }
         };
-        ensure!(result.kind() == p.signature.output, Incompatible);
+        ensure!(
+            result == Value::Unknown || result.kind() == p.signature.output,
+            Incompatible
+        );
         Ok(result)
     }
 
@@ -685,7 +747,11 @@ impl Engine<'_> {
                 let super::Members::Fields(fields) = self.group(value)? else {
                     bail!(Incompatible)
                 };
-                fields.get(name.as_str()).context(Invalid)?.clone()
+                let pos = fields
+                    .binary_search_by_key(&name.as_str(), |&(key, _)| key)
+                    .ok()
+                    .context(Invalid)?;
+                fields[pos].1.clone()
             }
             At { sequence, index } => {
                 let sequence = &registers[*sequence];
@@ -697,7 +763,6 @@ impl Engine<'_> {
             }
             Length { sequence } => {
                 let quantity = reference.context(Invalid)?;
-                self.dimensionless(quantity)?;
                 let seq = &registers[*sequence];
                 self.item_kind(seq)?;
                 let Known(value) = seq else {
@@ -828,12 +893,23 @@ impl Engine<'_> {
                             *arg = column[index].clone();
                         }
                         let next = self.call(function, &params, depth + 1)?;
+                        if next == Value::Unknown {
+                            let output = self.types[&function].clone().function()?.signature.output;
+                            ensure!(output == state.kind(), Incompatible);
+                            return Ok(Pending(output));
+                        }
                         ensure!(next.kind() == state.kind(), Incompatible);
                         params[0] = next;
                     }
                     params.swap_remove(0)
                 } else {
-                    self.call(function, &params, depth + 1)?
+                    let result = self.call(function, &params, depth + 1)?;
+                    if result == Value::Unknown {
+                        return Ok(Pending(
+                            self.types[&function].clone().function()?.signature.output,
+                        ));
+                    }
+                    result
                 }
             }
         };
@@ -856,7 +932,7 @@ impl Engine<'_> {
         self.groups.get(&(*schema, *record)).context(Invalid)
     }
 
-    fn sequence(&self, value: &Value) -> Result<Rc<[Value]>> {
+    fn sequence(&self, value: &Value) -> Result<Rc<Vec<Value>>> {
         let super::Members::Items(items) = self.group(value)? else {
             bail!(Incompatible)
         };

@@ -18,14 +18,26 @@ use std::{
     path::Path,
 };
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Case {
-    pub family: String,
-    pub archive: String,
-    pub head: Id,
-    pub query: Query,
+crate::profile::unique_json::json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Case {
+        pub family: String,
+        pub archive: String,
+        pub head: Id,
+        pub query: Query,
+    }
 }
+
+impl Case {
+    fn validate(&self, pin: Id) -> Result<()> {
+        ensure!(!self.family.trim().is_empty(), "empty case family");
+        ensure!(self.head == pin, "inconsistent suite archive pin");
+        validate_archive_name(&self.archive)?;
+        validate_query(&self.query)
+    }
+}
+
 /// A conformance document keyed by case name. Duplicate names make an input ambiguous.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
@@ -76,17 +88,19 @@ impl<T> From<BTreeMap<String, T>> for CaseMap<T> {
 }
 
 pub type Cases = CaseMap<Case>;
-/// An independently specified observation in the checks for one submitted argument.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RequiredCheck {
-    argument: Id,
-    test: String,
-    status: Status,
-    inputs: Vec<Id>,
-    /// Scientific values this check contributes to its argument's branch range.
-    #[serde(serialize_with = "crate::profile::unique_json::sorted_fields")]
-    branches: Vec<ReceiptBranch>,
+crate::profile::unique_json::json_object! {
+    /// An independently specified observation in the checks for one submitted argument.
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct RequiredCheck {
+        argument: Id,
+        test: String,
+        status: Status,
+        inputs: Vec<Id>,
+        /// Scientific values this check contributes to its argument's branch range.
+        #[serde(serialize_with = "crate::profile::unique_json::sorted_fields")]
+        branches: Vec<ReceiptBranch>,
+    }
 }
 
 impl RequiredCheck {
@@ -95,47 +109,59 @@ impl RequiredCheck {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExpectedArgument {
-    id: Id,
-    method: String,
-    basis: WarrantBasis,
-    result: Option<Standing>,
-    #[serde(default)]
-    conditional_result: Option<Standing>,
-    source_required: bool,
-    /// Adjudicated citations. When citations are optional, a report may name any subset.
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    sources: BTreeSet<SourceUse>,
-    /// Required scientific tests that passed without a citation.
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    uncited_required_tests: BTreeSet<String>,
-    applicable_notices: Vec<ExpectedNotice>,
-    reviews: Vec<ExpectedReview>,
+crate::profile::unique_json::json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct ExpectedArgument {
+        id: Id,
+        method: String,
+        basis: WarrantBasis,
+        result: Option<Standing>,
+        #[serde(default)]
+        conditional_result: Option<Standing>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unconditional_delegated_conflict: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        case_attribution_missing: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        qualitative_only: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        report_cases_checked: bool,
+        source_required: bool,
+        /// Adjudicated citations. When citations are optional, a report may name any subset.
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        sources: BTreeSet<SourceUse>,
+        /// Required scientific tests that passed without a citation.
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        uncited_required_tests: BTreeSet<String>,
+        applicable_notices: Vec<ExpectedNotice>,
+        reviews: Vec<ExpectedReview>,
+    }
 }
 
-/// The adjudicated expectations for one case in a suite key.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExpectedEvidence {
-    verdict: String,
-    head: Id,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    visible_notices: BTreeSet<Id>,
-    #[serde(deserialize_with = "crate::profile::unique_json::sets")]
-    notice_classifications: BTreeMap<Id, BTreeSet<Id>>,
-    checks: Vec<RequiredCheck>,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    tasks: BTreeSet<OpenTaskKey>,
-    arguments: Vec<ExpectedArgument>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    synthesis: Option<crate::science::Synthesis>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    judgment: Option<crate::science::Judgment>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    interpretations: BTreeMap<String, crate::science::Judgment>,
+crate::profile::unique_json::json_object! {
+    /// The adjudicated expectations for one case in a suite key.
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ExpectedEvidence {
+        verdict: String,
+        head: Id,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        visible_notices: BTreeSet<Id>,
+        #[serde(deserialize_with = "crate::profile::unique_json::sets")]
+        notice_classifications: BTreeMap<Id, BTreeSet<Id>>,
+        checks: Vec<RequiredCheck>,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        tasks: BTreeSet<OpenTaskKey>,
+        arguments: Vec<ExpectedArgument>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        synthesis: Option<crate::science::Synthesis>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judgment: Option<crate::science::Judgment>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        interpretations: BTreeMap<String, crate::science::Judgment>,
+    }
 }
 
 impl ExpectedEvidence {
@@ -171,7 +197,8 @@ impl ExpectedEvidence {
                 Some("incomplete evidence horizon".into())
             } else if !examined.eq(case.query.arguments.iter()) {
                 Some("examined arguments differ from the query".into())
-            } else if entry.head != self.head
+            } else if entry.head != case.head
+                || entry.head != self.head
                 || entry.query != case.query
                 || ![case.query.target, case.query.policy]
                     .iter()
@@ -311,6 +338,10 @@ impl ExpectedEvidence {
                 || arg.basis != Some(expected.basis)
                 || arg.result != expected.result
                 || arg.conditional_result != expected.conditional_result
+                || arg.unconditional_delegated_conflict != expected.unconditional_delegated_conflict
+                || arg.case_attribution_missing != expected.case_attribution_missing
+                || arg.qualitative_only != expected.qualitative_only
+                || arg.report_cases_checked != expected.report_cases_checked
             {
                 return Some(format!(
                     "wrong method, basis or standing for argument {}",
@@ -381,12 +412,14 @@ impl ExpectedEvidence {
 /// Per-case expectations deserialized from the suite's adjudicated evidence key.
 pub type SuiteKey = CaseMap<ExpectedEvidence>;
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CaseReceipt {
-    pub head: Id,
-    pub query: Query,
-    pub receipt: Receipt,
+crate::profile::unique_json::json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct CaseReceipt {
+        pub head: Id,
+        pub query: Query,
+        pub receipt: Receipt,
+    }
 }
 pub type Submissions = CaseMap<CaseReceipt>;
 
@@ -417,7 +450,6 @@ impl SuiteWork {
         let mut bytes = self.max_evaluation_bytes;
         for case in cases.values() {
             let q = &case.query;
-            validate_query(q)?;
             let charge = (1 + q.arguments.len() as u64)
                 .checked_mul(q.budget.max(1) as u64)
                 .and_then(|steps| steps.checked_add(q.previous_receipts.len() as u64))
@@ -446,8 +478,7 @@ impl SuiteDirectory {
         )?))
     }
 
-    pub(crate) fn file(&self, name: &str) -> Result<File> {
-        use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsFollowExt, OpenOptionsSyncExt};
+    fn validate_name(name: &str) -> Result<()> {
         ensure!(
             !name.is_empty()
                 && !name.starts_with('.')
@@ -456,6 +487,12 @@ impl SuiteDirectory {
                     .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)),
             "invalid archive name"
         );
+        Ok(())
+    }
+
+    pub(crate) fn file(&self, name: &str) -> Result<File> {
+        use cap_fs_ext::{FollowSymlinks, OpenOptions, OpenOptionsFollowExt, OpenOptionsSyncExt};
+        Self::validate_name(name)?;
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
         let file = self
@@ -478,13 +515,18 @@ impl SuiteDirectory {
     }
 }
 
+fn validate_archive_name(name: &str) -> Result<()> {
+    ensure!(name.ends_with(".nao"), "expected a .nao suite archive");
+    SuiteDirectory::validate_name(name)
+}
+
 fn with_archive<T>(
     dir: &SuiteDirectory,
     name: &str,
     remaining: &mut u64,
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
-    ensure!(name.ends_with(".nao"), "expected a .nao suite archive");
+    validate_archive_name(name)?;
     let limit = (*remaining).min(256 << 20);
     let mut reader = dir.file(name)?.take(limit + 1);
     let value = read(&mut reader);
@@ -584,15 +626,15 @@ fn visit_cases(
     mut archive_budget: u64,
     mut visit: impl FnMut(&str, CaseReceipt) -> Result<()>,
 ) -> Result<()> {
-    let mut remaining = work.admit(cases)?;
     let mut groups = BTreeMap::<&str, (Id, Vec<_>)>::new();
     for (key, case) in cases.iter() {
         let (head, queries) = groups
             .entry(&case.archive)
             .or_insert((case.head, Vec::new()));
-        ensure!(*head == case.head, "inconsistent suite archive pin");
+        case.validate(*head)?;
         queries.push((key, &case.query));
     }
+    let mut remaining = work.admit(cases)?;
     for (name, (head, queries)) in groups {
         // Copy from the already opened non-symlink handle. SQLite must never
         // reopen the user-supplied path or consume a neighboring journal.
@@ -644,6 +686,12 @@ enum Verdict {
     Fail,
     #[serde(rename = "fail+pass")]
     Mixed,
+    #[serde(rename = "fail+unknown")]
+    FailUnknown,
+    #[serde(rename = "pass+unknown")]
+    PassUnknown,
+    #[serde(rename = "fail+pass+unknown")]
+    MixedUnknown,
     Supported,
     Refuted,
     Contested,
@@ -712,12 +760,13 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
         !cases.is_empty() && cases.keys().eq(evidence.keys()) && cases.keys().eq(submitted.keys()),
         "case inventory mismatch"
     );
+    let mut pins = BTreeMap::new();
     let mut grade = Grade {
         total: cases.len(),
         ..Grade::default()
     };
     for (id, case) in cases.iter() {
-        ensure!(!case.family.trim().is_empty(), "empty case family");
+        case.validate(*pins.entry(&case.archive).or_insert(case.head))?;
         let expected = &evidence[id];
         let entry = &submitted[id];
         let got = verdict(&entry.receipt);
@@ -739,7 +788,12 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
                 Verdict::Pass | Verdict::Supported => grade.incorrect_acceptance += 1,
                 Verdict::Fail | Verdict::Refuted => grade.incorrect_rejection += 1,
                 Verdict::Unknown | Verdict::Unresolved => grade.incorrect_abstention += 1,
-                Verdict::Mixed | Verdict::Contested | Verdict::Judgment => {
+                Verdict::Mixed
+                | Verdict::FailUnknown
+                | Verdict::PassUnknown
+                | Verdict::MixedUnknown
+                | Verdict::Contested
+                | Verdict::Judgment => {
                     grade.other_disagreements.insert(id.clone());
                 }
             }

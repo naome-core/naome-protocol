@@ -201,7 +201,10 @@ impl Federation {
                 inventories.push((store, h, Tree::new(&store.db)));
                 let (_, h, tree) = inventories.last_mut().unwrap();
                 ensure!(
-                    !h.restricted && h.opaque == 0 && h.missing == h.unresolved.len() as u64,
+                    !h.restricted && h.opaque == 0 && h.missing == h.unresolved.len() as u64
+                        // A successor can reconstruct this index without granting
+                        // access to every member at the earlier pin.
+                        && !store.has_omissions(id)?,
                     ReviewOpenReason::IncompleteCoverage
                 );
                 unresolved.extend(h.unresolved.iter().copied());

@@ -3,6 +3,39 @@ use ed25519_dalek::SigningKey;
 use naome_protocol::{comparison::Comparison, profile::attest};
 
 impl Study {
+    fn signed_trial(
+        &self,
+        plan: Id,
+        sealed_head: Id,
+        rows: &[Value],
+        exposures: u64,
+        key: &SigningKey,
+    ) -> Result<Comparison> {
+        let observation = self.put(
+            Kind::Occurrence,
+            json!({
+                "concealed_until_test":true,"previous_exposures":exposures,"observations":rows
+            }),
+            vec![link("plan", plan), link("sealed-head", sealed_head)],
+        )?;
+        let signature = self.db.document(
+            &attest(
+                observation,
+                SCOPE,
+                "trial-controller",
+                "research-policy",
+                key,
+            )?,
+            self.access,
+        )?;
+        Ok(Comparison {
+            plan,
+            observation,
+            signature,
+            sealed_head,
+        })
+    }
+
     pub(super) fn plus(&mut self, quantity: Id) -> Result<Id> {
         self.define(json!({"type":"method","parameters":["total","item"],"steps":[
             {"op":"input","name":"total"},{"op":"input","name":"item"},{"op":"add","left":0,"right":1}
@@ -38,14 +71,21 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
     let strict = study.above(time, tick, 4)?;
     // Both programs must receive each arm by name, even when their parameter
     // order differs and the sequences have exactly the same type.
-    let mut check = |arm: &str| {
+    let mut check = |arm: &str, unknown: bool| {
+        let mut steps = json!([
+            {"op":"input","name":arm},{"op":"input","name":"candidate"},
+            {"op":"constant","value":0},
+            {"op":"fold","sequence":0,"initial":2},{"op":"fold","sequence":1,"initial":2},
+            {"op":"greater","left":3,"right":4}
+        ]);
+        if unknown {
+            steps
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"op":"decide","when":5,"support":5,"refute":5}));
+        }
         study.define(
-            json!({"type":"rule","parameters":[arm,"candidate"],"steps":[
-                {"op":"input","name":arm},{"op":"input","name":"candidate"},
-                {"op":"constant","value":0},
-                {"op":"fold","sequence":0,"initial":2},{"op":"fold","sequence":1,"initial":2},
-                {"op":"greater","left":3,"right":4}
-            ]}),
+            json!({"type":"rule","parameters":[arm,"candidate"],"steps":steps}),
             vec![
                 named("parameter", arm, sequence),
                 named("parameter", "candidate", sequence),
@@ -55,8 +95,9 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
             ],
         )
     };
-    let slower_parent = check("parent")?;
-    let unknown_arm = check("unregistered")?;
+    let slower_parent = check("parent", false)?;
+    let undecided = check("parent", true)?;
+    let unknown_arm = check("unregistered", false)?;
     let task = |sample| {
         study.put(
             Kind::Question,
@@ -84,6 +125,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
     let loose = plan(permissive, None)?;
     let tight = plan(strict, None)?;
     let checked = plan(permissive, Some(slower_parent))?;
+    let inconclusive = plan(permissive, Some(undecided))?;
     let unbound = plan(permissive, Some(unknown_arm))?;
     let sealed = study.db.snapshot("precommit", Default::default())?;
     let sealed_head = study.db.deposit_manifest(&sealed)?;
@@ -107,29 +149,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
                     "arm":arm, "value":pair[arm], "costs":{"runs":runs}}));
             }
         }
-        let observation = study.put(
-            Kind::Occurrence,
-            json!({
-                "concealed_until_test":true,"previous_exposures":exposures,"observations":rows
-            }),
-            vec![link("plan", plan), link("sealed-head", sealed_head)],
-        )?;
-        let signature = study.db.document(
-            &attest(
-                observation,
-                SCOPE,
-                "trial-controller",
-                "research-policy",
-                &key,
-            )?,
-            Id::blob(PUBLIC),
-        )?;
-        Ok(Comparison {
-            plan,
-            observation,
-            signature,
-            sealed_head,
-        })
+        study.signed_trial(plan, sealed_head, &rows, exposures, &key)
     };
     let trials = [
         (trial(loose, results.clone(), 2, 0)?, true),
@@ -149,6 +169,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
             0,
         )?,
         trial(unbound, results.clone(), 2, 0)?,
+        trial(inconclusive, results.clone(), 2, 0)?,
     ];
     let current = study.db.snapshot("trial reports", [sealed_head].into())?;
     let expected = [
@@ -186,6 +207,15 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
     assert_eq!(
         error.downcast_ref::<Problem>(),
         Some(&Problem::Incompatible)
+    );
+    let error = study
+        .db
+        .compare_with_policy(&current, &invalid[7], &keys, policy)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<TrialRejection>(),
+        Some(&IncompleteStudy),
+        "{error:?}"
     );
     for (request, expected) in trials {
         assert!(
@@ -312,29 +342,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
         row("3", c, "alternate", 2),
     ];
     let trial = |plan, observations: &[Value], key: &SigningKey| -> Result<_> {
-        let observation = study.put(
-            Kind::Occurrence,
-            json!({
-                "concealed_until_test":true,"previous_exposures":0,"observations":observations
-            }),
-            vec![link("plan", plan), link("sealed-head", sealed_head)],
-        )?;
-        let signature = study.db.document(
-            &attest(
-                observation,
-                SCOPE,
-                "trial-controller",
-                "research-policy",
-                key,
-            )?,
-            study.access,
-        )?;
-        Ok(Comparison {
-            plan,
-            observation,
-            signature,
-            sealed_head,
-        })
+        study.signed_trial(plan, sealed_head, observations, 0, key)
     };
     let good = trial(open, &log, &signer)?;
     let no = trial(strict, &log, &signer)?;
@@ -348,7 +356,19 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
     omitted[3] = row("3", c, "base", 1);
     let mut extra = log.clone();
     extra[0]["task"] = json!(exposed);
+    let mut tuple = log.clone();
+    tuple[1] = json!([
+        log[1]["id"],
+        log[1]["task"],
+        log[1]["arm"],
+        log[1]["costs"],
+        log[1]["value"]
+    ]);
     let invalid = [
+        (
+            trial(open, &tuple, &signer)?,
+            InvalidStudyObservation { index: 1 },
+        ),
         (
             trial(open, &repeated, &signer)?,
             InvalidStudyObservation { index: 2 },
@@ -575,28 +595,7 @@ fn scheduled_studies_count_regressions_and_reject_obsolete_plans_beyond_1024() -
                 );
             }
         }
-        let observation = study.put(
-            Kind::Occurrence,
-            json!({"concealed_until_test":true,
-            "previous_exposures":0,"observations":rows}),
-            vec![link("plan", plan), link("sealed-head", sealed_head)],
-        )?;
-        let signature = study.db.document(
-            &attest(
-                observation,
-                SCOPE,
-                "trial-controller",
-                "research-policy",
-                &key,
-            )?,
-            study.access,
-        )?;
-        Ok(Comparison {
-            plan,
-            observation,
-            signature,
-            sealed_head,
-        })
+        study.signed_trial(plan, sealed_head, &rows, 0, &key)
     };
     let trials = [trial(plans[0], 1024)?, trial(plans[1], 1025)?];
     let invalid = wrong.map(|plan| trial(plan, 4).unwrap());

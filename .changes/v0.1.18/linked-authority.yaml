@@ -1,0 +1,4 @@
+kind: change
+body: Delegated assessments now retain the authority and exclusions of linked calibration corrections and check them alongside local corrections on every handoff.
+custom:
+  area: Evidence

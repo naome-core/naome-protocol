@@ -16,9 +16,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const CALIBRATION_IDENTITY_CHECK: &str = "calibration event identity";
 
+impl Receipt {
+    fn calibration_identity(&mut self, notice: Id, signature: Id, identity: &BTreeSet<Id>) {
+        let mut inputs = vec![notice, signature];
+        inputs.extend(identity);
+        self.check(
+            CALIBRATION_IDENTITY_CHECK,
+            Status::Pass,
+            "admitted direct identity evidence under the recipient policy",
+            &inputs,
+        );
+    }
+}
+
 #[derive(Default)]
 struct CalibrationDecisions {
-    linked: BTreeSet<Id>,
+    linked: BTreeMap<Id, BTreeSet<Id>>,
     admitted: BTreeSet<(Id, Id, Id)>,
     excluded: BTreeSet<Id>,
 }
@@ -34,8 +47,13 @@ impl CalibrationDecisions {
                 continue;
             };
             let applied = receipt.applicable_notices.contains(id);
-            if check.test == CALIBRATION_IDENTITY_CHECK && check.status == Status::Pass && applied {
-                decisions.linked.insert(*id);
+            if check.test == CALIBRATION_IDENTITY_CHECK
+                && check.status == Status::Pass
+                && applied
+                && let Some(signature) = check.inputs.get(1)
+                && original.objects.contains(signature)
+            {
+                decisions.linked.entry(*id).or_default().insert(*signature);
             }
             if !receipt.horizon_complete
                 || check.test != "notice authority"
@@ -147,24 +165,24 @@ impl EvaluationContext<'_, '_> {
             }
             pending = true;
         }
-        Ok(pending
-            || self.linked_calibration_requires_reassessment(
-                &decisions.linked,
-                receipt,
-                lineage,
-                out,
-                &mut assessment.coverage_reasons,
-            )?)
+        let linked = self.linked_calibration_requires_reassessment(
+            &decisions.linked,
+            receipt,
+            lineage,
+            assessment,
+        )?;
+        Ok(pending || linked)
     }
 
     fn linked_calibration_requires_reassessment(
         &self,
-        applied: &BTreeSet<Id>,
+        applied: &BTreeMap<Id, BTreeSet<Id>>,
         receipt: Id,
         lineage: &BTreeSet<Id>,
-        out: &mut Receipt,
-        coverage: &mut AssessmentCoverage,
+        assessment: &mut super::Assessment,
     ) -> Result<bool> {
+        let out = &mut assessment.receipt;
+        let coverage = &mut assessment.coverage_reasons;
         let evidence = self.evidence;
         let inventory = evidence.inventory;
         // Only measurement arguments in the delegated lineage establish actual use.
@@ -184,24 +202,38 @@ impl EvaluationContext<'_, '_> {
             if DependencyCorrection::is_correction(notice) {
                 continue;
             }
-            let uses = self.calibration_identities.affected_uses(
+            let previous = applied.get(&id);
+            let mut uses = self.calibration_identities.affected_uses(
                 &evidence,
                 id,
                 notice,
                 arguments.iter().copied(),
                 evidence.horizon.member_count(),
+                previous,
             )?;
             if !uses.unknown.is_empty() {
                 coverage.unresolved_notice.insert(id);
             }
             coverage.include_premises(&uses.evidence);
             let mut frontier = BTreeSet::new();
+            let witnesses = std::mem::take(&mut uses.witnesses);
             let uses = uses.collect_into(&mut frontier);
             let applies = !uses.is_empty();
+            let mut same_authority = true;
+            for (target, (signature, proof)) in witnesses {
+                out.calibration_identity(id, signature, &proof.inputs);
+                assessment.withdrawals.record_exclusion(
+                    id,
+                    target,
+                    !applies && frontier.is_empty(),
+                );
+                same_authority &= previous.is_some_and(|ids| ids.contains(&signature));
+            }
             if applies {
                 out.applicable_notices.insert(id);
             }
-            if !frontier.is_empty() || applied.contains(&id) != applies {
+            if !frontier.is_empty() || previous.is_some() != applies || (applies && !same_authority)
+            {
                 out.frontier.extend(frontier);
                 let mut inputs = vec![receipt, id];
                 inputs.extend(uses);
@@ -421,14 +453,7 @@ impl EvaluationContext<'_, '_> {
             withdrawals.record(id, target, &applicability);
             let source_calibration = if let Some((source, identity)) = linked {
                 let signature = accepted.as_ref().map_or(first, |w| w.0);
-                let mut inputs = vec![id, signature];
-                inputs.extend(&identity.inputs);
-                out.check(
-                    CALIBRATION_IDENTITY_CHECK,
-                    Status::Pass,
-                    "admitted direct identity evidence under the recipient policy",
-                    &inputs,
-                );
+                out.calibration_identity(id, signature, &identity.inputs);
                 match applicability {
                     WithdrawalApplicability::Excluded => {
                         out.check(

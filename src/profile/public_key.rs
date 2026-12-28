@@ -7,6 +7,16 @@ use std::{fmt, str::FromStr};
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct PublicKey([u8; 32]);
 
+impl PublicKey {
+    pub(crate) fn canonical(text: &str) -> Result<Self> {
+        anyhow::ensure!(
+            !text.bytes().any(|b| b.is_ascii_uppercase()),
+            "expected a lowercase public key"
+        );
+        text.parse()
+    }
+}
+
 impl From<VerifyingKey> for PublicKey {
     fn from(key: VerifyingKey) -> Self {
         Self(key.to_bytes())
@@ -40,8 +50,6 @@ impl Serialize for PublicKey {
 
 impl<'de> Deserialize<'de> for PublicKey {
     fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        String::deserialize(decoder)?
-            .parse()
-            .map_err(serde::de::Error::custom)
+        Self::canonical(&String::deserialize(decoder)?).map_err(serde::de::Error::custom)
     }
 }

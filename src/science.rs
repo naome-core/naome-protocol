@@ -62,7 +62,7 @@ pub use relation::RelationMatch;
 pub(crate) use relation::Relations;
 pub use report::Report;
 pub(crate) use selector::{Scope as SelectorScope, SelectorRule};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 pub use source::SourceRead;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -135,11 +135,13 @@ impl Document {
 
     /// Recover the same operand declarations when tracing a stored argument.
     /// This does not admit a program or authorize a shorter evidence walk.
-    pub(crate) fn observation_inputs(&self, argument: &Document) -> Option<Vec<(Id, Kind)>> {
+    pub(crate) fn observation_roles(&self) -> Option<evidence::ObservationRoles> {
         let definition::Definition::Rule(body) = self.structured_field("definition").ok()? else {
             return None;
         };
-        Some(body.observation_roles(MAX_ARITY).ok()?.inputs(argument))
+        // This reconstructs the recorded use, even if a different recipient
+        // admitted a wider rule. Execution checks the recipient's own limit.
+        body.observation_roles(ScienceLimits::CEILINGS.arity).ok()
     }
 }
 
@@ -323,56 +325,58 @@ impl Value {
     }
 }
 
-/// A reproducible calculation, separate from a claim's scientific standing.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Calculation {
-    pub value: Value,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub definitions: BTreeSet<Id>,
-    /// Checked imports without a local admission. None was executed or used as a premise.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub unadmitted_imports: BTreeSet<Id>,
-    /// Admitted premises read while evaluating guards and selected results.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub assumptions: BTreeSet<Id>,
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub derivations: BTreeMap<Id, Value>,
-    /// Each pair identifies the citing occurrence and its original source.
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub sources: BTreeSet<(Id, Id)>,
-    /// Occurrences whose bytes matched the complete source.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub matched_source_bytes: BTreeSet<Id>,
-    /// Actual byte windows and any interpreter used, keyed by occurrence.
-    /// The separate audits field identifies successful value checks.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub source_reads: BTreeMap<Id, SourceRead>,
-    /// Verified external readback signatures by citing observation.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub executions: BTreeMap<Id, Id>,
-    /// Recipient-approved recomputations that accepted each observed value.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::sets")]
-    pub audits: BTreeMap<Id, BTreeSet<Id>>,
-    /// Explicit cross-study mappings and the exact records they imported.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub mappings: BTreeMap<Id, Id>,
-    /// Transitions used across all invocations of each authorized machine.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub machines: BTreeMap<Id, MachineUse>,
-    /// Actual metered use of each portable program, including type validators.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub wasm: BTreeMap<Id, WasmUse>,
-    pub operations: usize,
+crate::profile::unique_json::json_object! {
+    /// A reproducible calculation, separate from a claim's scientific standing.
+    #[derive(Debug, PartialEq, Eq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Calculation {
+        pub value: Value,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub definitions: BTreeSet<Id>,
+        /// Checked imports without a local admission. None was executed or used as a premise.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub unadmitted_imports: BTreeSet<Id>,
+        /// Admitted premises read while evaluating guards and selected results.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub assumptions: BTreeSet<Id>,
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub derivations: BTreeMap<Id, Value>,
+        /// Each pair identifies the citing occurrence and its original source.
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub sources: BTreeSet<(Id, Id)>,
+        /// Occurrences whose bytes matched the complete source.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub matched_source_bytes: BTreeSet<Id>,
+        /// Actual byte windows and any interpreter used, keyed by occurrence.
+        /// The separate audits field identifies successful value checks.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub source_reads: BTreeMap<Id, SourceRead>,
+        /// Verified external readback signatures by citing observation.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub executions: BTreeMap<Id, Id>,
+        /// Recipient-approved recomputations that accepted each observed value.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::sets")]
+        pub audits: BTreeMap<Id, BTreeSet<Id>>,
+        /// Explicit cross-study mappings and the exact records they imported.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub mappings: BTreeMap<Id, Id>,
+        /// Transitions used across all invocations of each authorized machine.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub machines: BTreeMap<Id, MachineUse>,
+        /// Actual metered use of each portable program, including type validators.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub wasm: BTreeMap<Id, WasmUse>,
+        pub operations: usize,
+    }
 }
 
 impl Calculation {
@@ -431,8 +435,8 @@ pub(crate) struct Inputs<'a> {
 
 // A projected series can supply different declared types to several parameters.
 enum Members<'a> {
-    Fields(BTreeMap<&'a str, Value>),
-    Items(Rc<[Value]>),
+    Fields(Vec<(&'a str, Value)>),
+    Items(Rc<Vec<Value>>),
 }
 
 /// One independent evaluation. Admission and caches never survive a change
@@ -446,8 +450,11 @@ struct Engine<'a> {
     /// Only these imports could have been omitted under a different issuer's policy.
     inspected_only: BTreeSet<Id>,
     values: BTreeMap<Id, Value>,
+    /// Direct observations not already counted by the typed value cache.
+    observations: BTreeSet<Id>,
     contexts: BTreeSet<Id>,
     groups: BTreeMap<(Id, Id), Members<'a>>,
+    registers: Vec<program::Register>,
     budget: usize,
     trace: Calculation,
 }
@@ -462,8 +469,10 @@ impl<'a> Engine<'a> {
             types: BTreeMap::new(),
             inspected_only: BTreeSet::new(),
             values: BTreeMap::new(),
+            observations: BTreeSet::new(),
             contexts: BTreeSet::new(),
             groups: BTreeMap::new(),
+            registers: Vec::new(),
             budget,
             // Only finish can return this trace. The result and the derivation
             // subset become known once every operand and source has been checked.
@@ -491,14 +500,30 @@ impl<'a> Engine<'a> {
         self.spend(1)
     }
 
+    fn remaining(&self) -> usize {
+        self.budget - self.trace.operations
+    }
+
     fn spend(&mut self, units: usize) -> Result<()> {
-        ensure!(units <= self.budget - self.trace.operations, Budget);
+        ensure!(units <= self.remaining(), Budget);
         self.trace.operations += units;
         Ok(())
     }
 
     fn document(&self, id: Id) -> Result<&'a Document> {
         self.docs.get(&id).context(Unavailable(id))
+    }
+
+    fn observation(&mut self, id: Id) -> Result<&'a Document> {
+        let doc = self.document(id)?;
+        ensure!(doc.inputs.len() <= MAX_LINKS, Limit);
+        if !self.values.contains_key(&id) && self.observations.insert(id) {
+            ensure!(
+                self.values.len() + self.observations.len() <= MAX_ITEMS,
+                Limit
+            );
+        }
+        Ok(doc)
     }
 
     /// An original remains a required operand whether named by the
@@ -615,10 +640,7 @@ impl<'a> Engine<'a> {
     }
 
     fn symbol(&self, vocabulary: Id, term: &str) -> Result<Value> {
-        ensure!(
-            matches!(&self.types[&vocabulary], Type::Vocabulary(terms) if terms.contains(term)),
-            Incompatible
-        );
+        self.types[&vocabulary].check_symbol(term)?;
         Ok(Value::Symbol {
             vocabulary,
             term: term.to_owned(),
@@ -639,6 +661,7 @@ impl<'a> Engine<'a> {
             Kind::Derivation if links.contains("audit-source") => {
                 self.data_fields(doc, &[])?;
                 self.audit(
+                    id,
                     links.one("observation")?,
                     links.one("audit-source")?,
                     depth + 1,
@@ -650,7 +673,7 @@ impl<'a> Engine<'a> {
                 let inputs = links.take("input");
                 let program = self.function(method, depth + 1)?;
                 let value = self.apply_bound(&program, inputs, None, depth + 1)?;
-                ensure!(value.kind().is_some(), Incompatible);
+                ensure!(program.signature.output.is_some(), Incompatible);
                 value
             }
             Kind::Occurrence if links.contains("interpret") => {
@@ -742,9 +765,28 @@ impl<'a> Engine<'a> {
                 _ => {}
             }
         }
-        ensure!(self.values.len() < MAX_ITEMS, Limit);
+        self.observations.remove(&id);
+        ensure!(
+            self.values.len() + self.observations.len() < MAX_ITEMS,
+            Limit
+        );
         self.values.insert(id, value.clone());
         Ok(value)
+    }
+
+    /// Unknown carries no wire type. Only a checked method application
+    /// can produce it as a datum, under that method's exact result type.
+    fn datum_kind(&self, id: Id, value: &Value) -> Result<Id> {
+        if *value != Value::Unknown {
+            return value.kind().context(Incompatible);
+        }
+        let doc = self.document(id)?;
+        let role = if doc.kind == Kind::Occurrence {
+            "interpret"
+        } else {
+            "method"
+        };
+        self.document(doc.one(role)?)?.one("result-type")
     }
 
     fn member(&mut self, id: Id, kind: Id, depth: usize) -> Result<Value> {
@@ -869,7 +911,15 @@ fn with_datum<T>(
     let mut engine = Engine::new(inputs, grants()?, target, budget);
     let mut value = engine.data(input, 0)?;
     if let Some(unit) = unit {
-        value = engine.convert(value, unit)?;
+        if value == Value::Unknown {
+            let quantity = engine.datum_kind(input, &value)?;
+            ensure!(
+                engine.definition(unit, 0)?.unit()?.quantity == quantity,
+                Incompatible
+            );
+        } else {
+            value = engine.convert(value, unit)?;
+        }
     }
     finish(engine, value)
 }
@@ -890,6 +940,10 @@ pub(crate) fn bind_rule<'a>(
     (argument, id): (&'a Document, Id),
     budget: usize,
 ) -> Result<BoundRule<'a>> {
+    ensure!(
+        claim.inputs.len() <= MAX_LINKS && argument.inputs.len() <= MAX_LINKS,
+        Limit
+    );
     let mut engine = Engine::new(Inputs { docs, reader: None }, grants, claim, budget);
     let predicate = claim.text_field("predicate").context(Invalid)?;
     let pinned = claim.has_science_rule();
@@ -938,12 +992,13 @@ pub(crate) fn bind_rule<'a>(
         ensure!(rule.name == predicate, Invalid);
     } else if report.is_none() && argument.roles(CLAIM_INPUT_ROLE).next().is_none() {
         // An unbound numeric threshold or other structured operand must not
-        // silently become explanatory text. Only explicit annotations are inert.
+        // silently become explanatory text. The score control is checked separately.
         for (name, value) in &claim.fields {
-            if !value.is_string() {
-                ensure!(name == "annotations" && value.is_object(), Invalid);
-                engine.spend(1)?;
+            if value.is_string() || name == "score_only" && value == false {
+                continue;
             }
+            ensure!(name == "annotations" && value.is_object(), Invalid);
+            engine.spend(1)?;
         }
     }
     if let Some(validator) = report {
@@ -1125,14 +1180,16 @@ pub(crate) fn evaluate(
         engine.apply_bound(program, inputs, Some((target, propositions)), 0)?
     };
     if let Some(goal) = goal {
-        let actual = result.kind().context(Incompatible)?;
-        ensure!(
-            result.closed() && goal.schema.is_none_or(|id| id == actual),
-            Incompatible
-        );
+        let actual = program.signature.output.context(Incompatible)?;
+        ensure!(goal.schema.is_none_or(|id| id == actual), Incompatible);
         let expected = engine.literal(actual, goal.value)?;
-        ensure!(engine.same(&result, &expected)?, ConclusionMismatch);
-        warrants.include(Standing::Supported);
+        if result == Value::Unknown {
+            warrants.include(Standing::Unresolved);
+        } else {
+            ensure!(result.closed(), Incompatible);
+            ensure!(engine.same(&result, &expected)?, ConclusionMismatch);
+            warrants.include(Standing::Supported);
+        }
     } else if warrants.is_empty()
         && !(receipt.judgment.is_some() && result.closed() && result.kind().is_some())
     {

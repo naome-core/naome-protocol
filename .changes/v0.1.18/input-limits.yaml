@@ -1,0 +1,4 @@
+kind: change
+body: Direct observations count toward the input record limit. Multiple references to one record consume one input slot and each link counts toward the separate link limit.
+custom:
+  area: Science

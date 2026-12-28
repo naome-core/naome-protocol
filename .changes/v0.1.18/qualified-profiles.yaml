@@ -1,0 +1,4 @@
+kind: change
+body: An embedding test accepts multiple qualified references to the same profile when the complete bindings agree with the claim.
+custom:
+  area: Science

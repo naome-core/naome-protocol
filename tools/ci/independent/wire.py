@@ -408,20 +408,31 @@ def payload(media, chunks):
         digest.update(chunk)
     require(uint(size), "payload size")
     return dict(kind="descriptor", subject=media, scope="ordered-chunks",
-                fields=dict(algorithm="SHA-256", length=size, sha256=digest.hexdigest()), inputs=links)
+                fields=dict(media=media, algorithm="SHA-256", length=size, sha256=digest.hexdigest()), inputs=links)
+
+
+def valid_header(doc):
+    fields = doc["fields"]
+    digest = fields.get("sha256")
+    return (doc["kind"] == "descriptor" and doc["scope"] == "ordered-chunks"
+            and fields.get("media") == doc["subject"] and fields.get("algorithm") == "SHA-256"
+            and uint(fields.get("length")) and isinstance(digest, str)
+            and re.fullmatch(r"[a-f0-9]{64}", digest) is not None)
 
 
 def recover_payload(doc, resolve, budget):
-    require(doc["kind"] == "descriptor" and doc["scope"] == "ordered-chunks", "payload kind")
+    require(valid_header(doc), "invalid payload header")
+    fields = doc["fields"]
+    limit(fields["length"] <= budget, "payload byte limit")
     raw = bytearray()
     for edge in doc["inputs"]:
         key = edge["target"]
-        require(edge["role"] == "chunk" and edge["qualifier"] == str(len(raw)), "chunk offset")
+        require(edge["role"] == "chunk" and edge["qualifier"] == str(len(raw))
+                and key.startswith("1:1:"), "chunk offset or class")
         chunk = resolve(key)
         require(chunk and identifier(chunk) == key, "chunk identity")
-        limit(len(raw) + len(chunk) <= budget, "payload byte limit")
+        require(len(raw) + len(chunk) <= fields["length"], "payload length")
         raw.extend(chunk)
-    fields = doc["fields"]
-    require(fields["algorithm"] == "SHA-256" and uint(fields["length"]) and fields["length"] == len(raw)
+    require(fields["length"] == len(raw)
             and fields["sha256"] == sha256(raw).hexdigest(), "payload integrity")
     return bytes(raw)

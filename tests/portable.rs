@@ -10,6 +10,96 @@ use serde_json::json;
 use std::collections::BTreeSet;
 
 #[test]
+fn replay_of_a_stream_extension_respects_the_selected_head_and_preserves_earlier_omissions()
+-> Result<()> {
+    use naome_protocol::store::custody::{Federation, Item, Position, ReviewOutcome};
+    let source = Archive::memory()?;
+    let stream = Id::blob(b"stream");
+    let public = Id::blob(PUBLIC);
+    let block = |bytes: &[u8]| {
+        let mut item = Item::blob(bytes.to_vec(), public);
+        item.member.position = Some(Position { stream, block: 0 });
+        item
+    };
+    let history = |prefix: &[u8]| -> Result<_> {
+        let parent = source
+            .custody_append(
+                "history",
+                None,
+                &[Item::blob(b"stream".to_vec(), public), block(prefix)],
+            )?
+            .head;
+        let child = source
+            .custody_append("history", Some(parent), &[block(b"abc")])?
+            .head;
+        let cost = Archive::memory()?.merge(&[(&source, child)], ArchiveLimits::default())?[0].used;
+        Ok((parent, child, cost))
+    };
+    let (parent, child, exact) = history(b"a")?;
+    let (_, _, longer) = history(b"ab")?;
+    // One extra byte on admission, in the original batch and in the extension check.
+    assert_eq!(longer.steps, exact.steps);
+    assert_eq!(longer.bytes, exact.bytes + 3);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("partial.nao");
+    let report = source.extract(
+        parent,
+        &path,
+        &Selection::Except([Id::blob(b"a")].into()),
+        ArchiveLimits::default(),
+    )?;
+    assert_eq!(report.omitted, 1);
+    let partial = Archive::open_for_read(&path)?;
+    let federation = Federation::new([parent].into())?;
+    let prefix = Id::blob(b"a");
+    for first in [false, true] {
+        let db = Archive::memory()?;
+        if first {
+            db.merge_head(&source, child)?;
+        }
+        db.merge_head(&partial, parent)?;
+        for short in [
+            ArchiveLimits {
+                bytes: exact.bytes - 1,
+                ..exact
+            },
+            ArchiveLimits {
+                steps: exact.steps - 1,
+                ..exact
+            },
+        ] {
+            assert!(db.merge(&[(&source, child)], short).is_err());
+            assert_eq!(db.custody_range(child, stream, 0, 3).is_ok(), first);
+        }
+        for _ in 0..2 {
+            assert!(db.merge(&[(&source, child)], exact)?[0].complete);
+            assert_eq!(db.custody_range(child, stream, 0, 3)?, b"abc");
+            assert!(db.custody_range(parent, stream, 0, 1).is_err());
+            for result in [
+                federation.review(&[(&db, parent)], prefix, 100)?,
+                federation.corrections(&[(&db, parent)], prefix, 100)?,
+            ] {
+                assert!(matches!(result.outcome, ReviewOutcome::Open { .. }));
+                assert!(result.dependents.is_empty());
+            }
+            assert!(
+                db.custody_append("history", Some(parent), &[block(b"ac")])
+                    .is_err()
+            );
+        }
+        db.merge_head(&source, parent)?;
+        assert_eq!(
+            federation
+                .corrections(&[(&db, parent)], prefix, 100)?
+                .outcome,
+            ReviewOutcome::Outside
+        );
+        assert_eq!(db.custody_range(parent, stream, 0, 1)?, b"a");
+    }
+    Ok(())
+}
+
+#[test]
 fn textual_identifiers_accept_only_the_canonical_representation() -> Result<()> {
     let digest = "ab".repeat(32);
     for prefix in ["1:0", "1:1"] {
@@ -67,6 +157,18 @@ fn bootstrap_kit_and_published_record_identity() -> Result<()> {
     assert_eq!(cases.len(), 7);
     assert!(cases.iter().all(|c| c.matches));
     assert!(kit::test(kit::bytes(), "untrusted").is_err());
+    let mut invalid = package.clone();
+    invalid[5].as_array_mut().unwrap().push(json!([
+        "bad-budget",
+        "budget",
+        "probe",
+        "base",
+        "fail",
+        "invalid"
+    ]));
+    let bytes = serde_json::to_vec(&invalid)?;
+    let pin = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    assert!(kit::test(&bytes, &pin).is_err());
     for name in ["profile", "public"] {
         let mut incomplete = package.clone();
         incomplete[6]
@@ -687,6 +789,47 @@ fn agent_defined_learning_content_is_ordinary_evidence() -> Result<()> {
 }
 
 #[test]
+fn omitting_the_public_grant_also_withholds_indirect_users() -> Result<()> {
+    let archive = Archive::memory()?;
+    let marker = b"observation with a separately granted purpose";
+    let policy = support::audit_grant(&archive)?;
+    let reading = archive.blob(marker, policy)?.id;
+    let head = archive.snapshot_id("observations", Default::default())?;
+    let dir = tempfile::tempdir()?;
+    for grant in [Id::blob(PUBLIC), policy] {
+        let path = dir.path().join(format!("{}.nao", grant == policy));
+        let sent = archive.extract(
+            head,
+            &path,
+            &Selection::Except([grant].into()),
+            Default::default(),
+        )?;
+        let (receiver, got) = Archive::open_verified(&path, head, Default::default())?;
+        assert_eq!((sent.supplied, sent.omitted), (got.supplied, got.omitted));
+        assert_eq!(sent.gaps[&reading], "not_selected");
+        assert!(
+            !std::fs::read(path)?
+                .windows(marker.len())
+                .any(|bytes| bytes == marker)
+        );
+        assert!(receiver.resolve_head(head, reading, "read").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn research_json_requires_objects_for_documents_and_links() -> Result<()> {
+    use profile::{Document, Link};
+    let id = Id::blob(PUBLIC);
+    let doc = json!({"kind":"claim","subject":"x","scope":"s","fields":{},
+                     "inputs":[{"role":"source-input","target":id}]});
+    let _: Document = serde_json::from_value(doc.clone())?;
+    assert!(serde_json::from_value::<Link>(json!(["source-input", id, ""])).is_err());
+    assert!(serde_json::from_value::<Document>(json!([null, "claim", "x", "s", {}, []])).is_err());
+    Ok(())
+}
+
+#[test]
 fn obsolete_grants_are_inert_across_extraction_and_admission() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let origin = Archive::memory()?;
@@ -694,6 +837,7 @@ fn obsolete_grants_are_inert_across_extraction_and_admission() -> Result<()> {
     let sample = origin.blob(b"open observation", public)?.id;
     let mut hidden = Vec::new();
     for (i, policy) in [
+        r#"[1,["read"]]"#,
         r#"{"purposes":["read","train"],"version":1}"#,
         r#"{"purposes":["train"],"version":1}"#,
         r#"{"purposes":["read","audit","train"],"version":1}"#,
@@ -1312,5 +1456,241 @@ fn an_explicit_local_seal_can_adopt_an_identical_merged_head_only_once() -> Resu
     recipient.merge_head(&source, head)?;
     assert_eq!(recipient.custody_tips("common", None, 10)?, [child]);
     assert_eq!(recipient.continue_snapshot("common")?, child);
+    Ok(())
+}
+
+#[test]
+fn the_policy_chain_must_be_readable_at_the_same_pin() -> Result<()> {
+    let a = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let policy = support::audit_grant(&a)?;
+    let marker = b"scientific record with a bounded policy chain";
+    let sample = a.blob(marker, policy)?.id;
+    let dir = tempfile::tempdir()?;
+    for (name, members, readable) in [
+        ("bound", vec![public, policy, sample], true),
+        ("no root", vec![policy, sample], false),
+        ("no grant", vec![public, sample], false),
+    ] {
+        let view = a.seal_members(name, Default::default(), members.into_iter().collect())?;
+        let pin = view.id()?;
+        let path = dir.path().join(format!("{name}.nao"));
+        let sent = a.extract(pin, &path, &Selection::All, Default::default())?;
+        let (receiver, got) = Archive::open_verified(&path, pin, Default::default())?;
+        assert_eq!(
+            (sent.supplied, sent.omitted),
+            (got.supplied, got.omitted),
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read(path)?
+                .windows(marker.len())
+                .any(|bytes| bytes == marker),
+            readable
+        );
+        for purpose in ["read", "audit"] {
+            assert_eq!(a.resolve(&view, sample, purpose).is_ok(), readable);
+            assert_eq!(a.resolve_head(pin, sample, purpose).is_ok(), readable);
+            assert_eq!(
+                receiver.resolve_head(pin, sample, purpose).is_ok(),
+                readable
+            );
+        }
+        assert_eq!(a.custody_stream_access(pin, sample).is_ok(), readable);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_independent_complete_snapshot_can_fill_its_own_pin() -> Result<()> {
+    let source = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let sample = source.blob(b"original", public)?.id;
+    let pin = source.snapshot_id("common", Default::default())?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("partial.nao");
+    source.extract(
+        pin,
+        &path,
+        &Selection::Except([sample].into()),
+        Default::default(),
+    )?;
+    let recipient = Archive::memory()?;
+    recipient.merge_head(&Archive::open_for_read(&path)?, pin)?;
+    assert!(recipient.resolve_head(pin, sample, "read").is_err());
+    recipient.blob(b"original", public)?;
+    let other = recipient.snapshot_id("different", Default::default())?;
+    assert_eq!(recipient.resolve_head(other, sample, "read")?, b"original");
+    assert!(recipient.resolve_head(pin, sample, "read").is_err());
+    assert_eq!(recipient.snapshot_id("common", Default::default())?, pin);
+    assert_eq!(recipient.resolve_head(pin, sample, "read")?, b"original");
+    Ok(())
+}
+
+#[test]
+fn a_point_read_does_not_change_the_export_of_a_cited_manifest() -> Result<()> {
+    // A point can incidentally prove every page of a tiny inventory.
+    // It still carries no independent historical witness.
+    for count in [1_u32, 130] {
+        let source = Archive::memory()?;
+        let public = Id::blob(PUBLIC);
+        for i in 0..count {
+            source.blob(&i.to_le_bytes(), public)?;
+        }
+        let old = source.snapshot("experiment", Default::default())?;
+        let id = old.id()?;
+        let sample = Id::blob(&(count - 1).to_le_bytes());
+        let dir = tempfile::tempdir()?;
+        for point in [false, true] {
+            let lab = Archive::memory()?;
+            if point {
+                lab.merge_points(&source, id, [sample].into(), Default::default())?;
+                assert_eq!(
+                    lab.resolve_head(id, sample, "read")?,
+                    (count - 1).to_le_bytes()
+                );
+            }
+            assert_eq!(lab.deposit_manifest(&old)?, id);
+            let head = lab.snapshot_id("citation", Default::default())?;
+            let path = dir.path().join(format!("history-{point}.nao"));
+            let export = lab.extract(head, &path, &Selection::All, Default::default())?;
+            assert_eq!(export.missing_histories, 1);
+            assert!(!export.complete);
+            let (peer, report) = Archive::open_verified(&path, head, Default::default())?;
+            assert_eq!(report.missing_histories, 1);
+            assert!(peer.resolve_head(id, sample, "read").is_err());
+            assert!(peer.resolve_head(head, id, "read").is_ok());
+            // A complete linked witness can fill the gap without authorizing
+            // direct replay at the older pin. Later point reads cannot demote it.
+            source.deposit_manifest(&old)?;
+            let witness = source.selected_snapshot("citation", Default::default(), [id].into())?;
+            lab.merge_head(&source, witness.id()?)?;
+            lab.merge_points(&source, id, [sample].into(), Default::default())?;
+            assert!(lab.head(id).is_err());
+            let linked = dir.path().join(format!("linked-{point}.nao"));
+            let report = lab.extract(head, &linked, &Selection::All, Default::default())?;
+            assert!(report.complete);
+            assert_eq!(report.missing_histories, 0);
+            let (recipient, received) = Archive::open_verified(&linked, head, Default::default())?;
+            assert!(received.complete);
+            assert!(recipient.resolve_head(id, sample, "read").is_err());
+            lab.merge_head(&source, id)?;
+            assert!(lab.custody_head(id).is_ok());
+            let complete = dir.path().join(format!("complete-{point}.nao"));
+            let report = lab.extract(head, &complete, &Selection::All, Default::default())?;
+            assert_eq!(report.missing_histories, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unreconstructed_predecessor_carries_no_inventory_witness() -> Result<()> {
+    use naome_protocol::store::custody::Item;
+    let origin = Archive::memory()?;
+    let dir = tempfile::tempdir()?;
+    let add = |parent, value: &[u8]| {
+        origin.custody_append(
+            "readings",
+            parent,
+            &[Item::blob(value.to_vec(), Id::blob(PUBLIC))],
+        )
+    };
+    let parent = add(None, b"initial")?.head;
+    let child = add(Some(parent), b"later")?.head;
+    let path = dir.path().join("child.nao");
+    origin.extract(
+        child,
+        &path,
+        &Selection::Except([Id::blob(b"later")].into()),
+        Default::default(),
+    )?;
+    let (reader, partial) = Archive::open_verified(&path, child, Default::default())?;
+    assert_eq!(partial.omitted, 1);
+    assert!(reader.head(parent).is_err());
+    reader.deposit_manifest(&origin.head(parent)?)?;
+    let citation = reader.snapshot_id("citation", Default::default())?;
+    for (stage, missing) in [("before", 1), ("after", 0)] {
+        let output = dir.path().join(format!("{stage}.nao"));
+        let sent = reader.extract(citation, &output, &Selection::All, Default::default())?;
+        assert_eq!(sent.missing_histories, missing);
+        let (_, received) = Archive::open_verified(&output, citation, Default::default())?;
+        assert_eq!(received.missing_histories, missing);
+        if missing != 0 {
+            reader.merge_head(&origin, child)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_independent_append_supplies_exactly_the_reproduced_head() -> Result<()> {
+    use naome_protocol::store::custody::Item;
+    let a = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let entry = |value: &[u8]| Item::blob(value.to_vec(), public);
+    let base = a.custody_append("lab", None, &[entry(b"first")])?.head;
+    let newest = Id::blob(b"new");
+    let child = a.custody_append("lab", Some(base), &[entry(b"new")])?.head;
+    let dir = tempfile::tempdir()?;
+    let partial = dir.path().join("partial.nao");
+    let sent = a.extract(
+        child,
+        &partial,
+        &Selection::Except([newest].into()),
+        Default::default(),
+    )?;
+    assert_eq!(sent.omitted, 1);
+    let b = Archive::memory()?;
+    b.merge_head(&a, base)?;
+    let cut = Archive::open_for_read(&partial)?;
+    b.merge_head(&cut, child)?;
+    assert!(b.resolve_head(child, newest, "read").is_err());
+    let other = b
+        .custody_append("lab", Some(base), &[entry(b"new"), entry(b"other")])?
+        .head;
+    assert_ne!(other, child);
+    assert_eq!(b.resolve_head(other, newest, "read")?, b"new");
+    assert!(b.resolve_head(child, newest, "read").is_err());
+    for _ in 0..2 {
+        assert_eq!(
+            b.custody_append("lab", Some(base), &[entry(b"new")])?.head,
+            child
+        );
+        assert_eq!(b.resolve_head(child, newest, "read")?, b"new");
+        assert_eq!(b.custody_resolve(child, newest, "read")?, b"new");
+        assert!(b.resolve_head(base, newest, "read").is_err());
+        b.merge_head(&cut, child)?;
+    }
+    // A sibling may reconstruct the parent's index while the parent and
+    // child still lack permission for the inherited first entry.
+    let first = Id::blob(b"first");
+    let isolated = Archive::memory()?;
+    for (pin, excluded) in [(base, vec![first]), (child, vec![first, newest])] {
+        let path = dir.path().join(format!("partial-{}.nao", excluded.len()));
+        a.extract(
+            pin,
+            &path,
+            &Selection::Except(excluded.into_iter().collect()),
+            Default::default(),
+        )?;
+        isolated.merge_head(&Archive::open_for_read(&path)?, pin)?;
+    }
+    isolated.merge_head(&b, other)?;
+    assert!(isolated.resolve_head(child, newest, "read").is_err());
+    assert_eq!(
+        isolated
+            .custody_append("lab", Some(base), &[entry(b"new")])?
+            .head,
+        child
+    );
+    assert_eq!(isolated.custody_resolve(child, newest, "read")?, b"new");
+    for pin in [base, child] {
+        assert!(isolated.custody_resolve(pin, first, "read").is_err());
+        assert!(isolated.resolve_head(pin, first, "read").is_err());
+    }
+    isolated.merge_head(&a, child)?;
+    assert_eq!(isolated.resolve_head(child, first, "read")?, b"first");
+    assert!(isolated.resolve_head(base, first, "read").is_err());
     Ok(())
 }

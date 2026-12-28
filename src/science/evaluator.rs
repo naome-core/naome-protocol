@@ -19,13 +19,15 @@ pub(super) struct Equations {
     cases: Vec<Equation>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Equation {
-    when: Vec<Json>,
-    #[serde(default = "always")]
-    guard: Json,
-    then: Json,
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Equation {
+        when: Vec<Json>,
+        #[serde(default = "always")]
+        guard: Json,
+        then: Json,
+    }
 }
 
 fn always() -> Json {
@@ -276,6 +278,9 @@ impl Expr {
             Self::Truth(value) => Ok(Value::Truth { value: *value }),
             Self::Construct(schema, name, args) => {
                 let args = Self::arguments(args, engine, vars, depth)?;
+                if args.contains(&Value::Unknown) {
+                    return Ok(Value::Unknown);
+                }
                 engine.construct(*schema, name, args)
             }
             Self::Assume(id, value) => {
@@ -285,6 +290,12 @@ impl Expr {
             }
             Self::Call(id, args) => {
                 let args = Self::arguments(args, engine, vars, depth)?;
+                if args.contains(&Value::Unknown) {
+                    // The expression was type-checked at binding. Charge the
+                    // signature request without executing the dependent body.
+                    engine.inspect_import(*id, depth + 1)?;
+                    return Ok(Value::Unknown);
+                }
                 engine.call(*id, &args, depth + 1)
             }
         }
@@ -309,8 +320,10 @@ impl Clause {
                         continue 'select;
                     }
                 }
-                if !case.guard.evaluate(engine, &vars, depth)?.truth()? {
-                    continue;
+                match case.guard.evaluate(engine, &vars, depth)? {
+                    Value::Unknown => return Ok(Value::Unknown),
+                    Value::Truth { value: false } => continue,
+                    _ => {}
                 }
                 // A direct self call replaces the current arguments. It consumes
                 // the same finite budget without growing the host call stack.
@@ -319,6 +332,9 @@ impl Clause {
                 {
                     engine.charge(depth)?;
                     args = std::borrow::Cow::Owned(Expr::arguments(next, engine, &vars, depth)?);
+                    if args.contains(&Value::Unknown) {
+                        return Ok(Value::Unknown);
+                    }
                     continue 'restart;
                 }
                 return case.then.evaluate(engine, &vars, depth);

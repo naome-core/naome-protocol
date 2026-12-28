@@ -247,15 +247,47 @@ pub(super) fn witnesses(
         let witness = historical.read(witness_id)?;
         let inputs = &historical_inventory.documents;
         let lookup = |id| inputs.get(&id);
-        let observations = MeasurementUse::coordinate_inputs(&argument, lookup);
-        let mut outcomes: Vec<_> = argument.outcome_inputs().collect();
-        outcomes.extend(
-            observations
-                .iter()
-                .filter_map(|&(id, kind)| (kind == Kind::Occurrence).then_some(id)),
-        );
-        let mut measurements: Vec<_> =
-            MeasurementUse::measurements(&argument, observations, lookup).collect();
+        let mut outcomes = Vec::new();
+        let mut measurements = Vec::new();
+        MeasurementUse::visit_arguments(&argument, lookup, |arg| {
+            // A delegated claim can omit coordinates, and an open warrant
+            // can leave declared outcomes unused. Neither conceals them.
+            let mut observed =
+                if arg.argument_method() == Some(crate::evaluation::Method::Delegated) {
+                    vec![]
+                } else if arg.calibrated()
+                    && let Some(roles) = arg
+                        .one(crate::science::RULE_ROLE)
+                        .ok()
+                        .and_then(lookup)
+                        .and_then(Document::observation_roles)
+                {
+                    let mut readings = roles.inputs(arg);
+                    for id in roles.auxiliary(arg) {
+                        // A signal without measurement coordinates still has
+                        // to be concealed. It adds no event to the release.
+                        if lookup(id).is_some_and(|doc| {
+                            !doc.fields.contains_key("mode") && !doc.fields.contains_key("event")
+                        }) {
+                            outcomes.push(id);
+                        } else {
+                            readings.push((id, Kind::Occurrence));
+                        }
+                    }
+                    readings
+                } else {
+                    MeasurementUse::coordinate_inputs(arg, lookup)
+                };
+            observed.extend(arg.outcome_inputs().map(|id| (id, Kind::Occurrence)));
+            observed.sort_unstable_by_key(|&(id, _)| id);
+            observed.dedup();
+            outcomes.extend(
+                observed
+                    .iter()
+                    .filter_map(|&(id, kind)| (kind == Kind::Occurrence).then_some(id)),
+            );
+            measurements.extend(MeasurementUse::measurements(arg, observed, lookup));
+        });
         if measurements.is_empty() {
             measurements.push(MeasurementUse::default());
         }
@@ -283,13 +315,13 @@ pub(super) fn witnesses(
                         .matching_notices(&[witness_id, signature])
                         .any(|(id, _)| {
                             let notice = Notice(&inventory.documents[&id]);
-                            measurements
-                                .iter()
-                                .any(|&m| notice.blocks_use(&witness.scope, m))
-                                && trust
-                                    .signatures(inventory, id, &witness.scope, "notice")
-                                    .next()
-                                    .is_some()
+                            measurements.iter().any(|&m| {
+                                notice.blocks_use(&witness.scope, m)
+                                    && !matches!(
+                                        inventory.notice_signature(id, trust.keys.get("notice"), m),
+                                        Ok(None)
+                                    )
+                            })
                         })
                 };
                 if inactive(historical_inventory) {

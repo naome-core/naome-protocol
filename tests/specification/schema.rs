@@ -125,7 +125,8 @@ fn shape(file: &str, ty: &Type) -> Value {
             map
         }
         "Range" => {
-            json!({"type":"object","properties":{"start":elem(),"end":elem()},"required":["start","end"]})
+            json!({"type":"object","additionalProperties":false,
+                "properties":{"start":elem(),"end":elem()},"required":["start","end"]})
         }
         _ => reference(&name),
     }
@@ -154,6 +155,7 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
             Some("unique_json::fields") => ty = json!({"type":"object"}),
             Some(
                 "Option::deserialize"
+                | "index_range"
                 | "endpoints"
                 | "Fraction::buffered"
                 | "Fraction::optional"
@@ -471,7 +473,9 @@ pub fn generate(
         let mut items = syn::parse_file(&src).unwrap().items;
         for item in &mut items {
             if let Item::Macro(m) = item
-                && m.mac.path.segments.last().unwrap().ident == "exact_enum"
+                && ["exact_enum", "json_object"]
+                    .iter()
+                    .any(|name| m.mac.path.segments.last().unwrap().ident == *name)
             {
                 *item = syn::parse2(m.mac.tokens.clone()).unwrap();
             }

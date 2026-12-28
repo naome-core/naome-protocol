@@ -315,6 +315,9 @@ def check_source_package(package, name, version):
         subprocess.run(["cargo", "build", "--locked", "--no-default-features", "--lib",
                         "--manifest-path", source / "Cargo.toml", "--target-dir", cargo_target_directory()],
                        cwd=ROOT, check=True)
+        subprocess.run(["cargo", "test", "--lib", "--locked",
+                        "--manifest-path", source / "Cargo.toml", "--target-dir", cargo_target_directory()],
+                       cwd=ROOT, check=True)
         subprocess.run(["cargo", "install", "--locked", "--path", source, "--root", root,
                         "--target-dir", cargo_target_directory()], cwd=ROOT, check=True)
         verify(root / "bin" / ("nao.exe" if os.name == "nt" else "nao"), source, version)

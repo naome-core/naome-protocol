@@ -145,50 +145,60 @@ impl OriginLookup<'_> {
         view: &InventoryReader<'_>,
         read: &mut impl FnMut(Id) -> Result<Option<Document>>,
     ) -> Result<bool> {
-        for id in self.candidates(view, &[witness].into()) {
-            let id = id?;
-            let Some(doc) = self.candidate(id, read)? else {
-                continue;
-            };
-            let notice = Notice(&doc);
-            if doc.kind != Kind::Notice
-                || !notice.in_scope(scope)
-                || !doc.roles("target").any(|target| target == witness)
-            {
-                continue;
-            }
-            let blocked = if notice.action() == Some("withdraw")
-                && (doc.fields.contains_key("mode") || doc.fields.contains_key("interval"))
-            {
-                // Coordinate reads are separately charged even in the scanned view.
-                let argument = read(argument)?.context("missing origin argument")?;
-                let mut inputs = BTreeMap::new();
-                let observations = MeasurementUse::resolve_inputs(&argument, &mut *read)?;
-                for &(id, _) in &observations {
-                    if let Some(input) = read(id)? {
-                        inputs.insert(id, input);
+        let intact =
+            crate::evaluation::correction::survives::<anyhow::Error>(witness, |witness| {
+                let mut blockers = Vec::new();
+                for id in self.candidates(view, &[witness].into()) {
+                    let id = id?;
+                    let Some(doc) = self.candidate(id, read)? else {
+                        continue;
+                    };
+                    let notice = Notice(&doc);
+                    if doc.kind != Kind::Notice
+                        || !notice.in_scope(scope)
+                        || !doc.roles("target").any(|target| target == witness)
+                    {
+                        continue;
+                    }
+                    let challenge = if notice.action() == Some("withdraw")
+                        && (doc.fields.contains_key("mode") || doc.fields.contains_key("interval"))
+                    {
+                        // Coordinate reads are separately charged even in the scanned view.
+                        let argument = read(argument)?.context("missing origin argument")?;
+                        let mut inputs = BTreeMap::new();
+                        let observations = MeasurementUse::resolve_inputs(&argument, &mut *read)?;
+                        for &(id, _) in &observations {
+                            if let Some(input) = read(id)? {
+                                inputs.insert(id, input);
+                            }
+                        }
+                        let measurement =
+                            MeasurementUse::for_inputs(&argument, observations, |id| {
+                                inputs.get(&id)
+                            })
+                            .unwrap_or_default();
+                        notice.signature_challenge(id, measurement)
+                    } else {
+                        notice.signature_challenge(id, MeasurementUse::default())
+                    };
+                    let Some(effect) = challenge else {
+                        continue;
+                    };
+                    for signer in self.candidates(view, &[id].into()) {
+                        let signer = signer?;
+                        if self.candidate(signer, read)?.is_some_and(|sig| {
+                            sig.attested_by(id, scope, "notice", Some(keys)).is_ok()
+                        }) {
+                            blockers.push((signer, effect));
+                        }
                     }
                 }
-                let measurement =
-                    MeasurementUse::for_inputs(&argument, observations, |id| inputs.get(&id))
-                        .unwrap_or_default();
-                notice.blocks_use(scope, measurement)
-            } else {
-                notice.blocks_use(scope, MeasurementUse::default())
-            };
-            if !blocked {
-                continue;
-            }
-            for signer in self.candidates(view, &[id].into()) {
-                if self
-                    .candidate(signer?, read)?
-                    .is_some_and(|sig| sig.attested_by(id, scope, "notice", Some(keys)).is_ok())
-                {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+                Ok(blockers)
+            })?;
+        Ok(!matches!(
+            intact,
+            crate::evaluation::correction::Survival::Intact
+        ))
     }
 }
 

@@ -1,0 +1,4 @@
+kind: change
+body: A readable blob used as a parent stops that path with an unknown check. Other paths can still demonstrate a common ancestor.
+custom:
+  area: Science

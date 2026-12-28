@@ -200,11 +200,16 @@ impl super::EvaluationContext<'_, '_> {
                     Problem::JudgmentIncomplete
                 );
             }
-            let (walk, _) =
-                self.premise_walk(id, self.evidence.inventory.documents.get(&id), None)?;
-            out.dependencies.extend(&walk.closure.visited);
+            let (full, independent) = self.premise_walk(
+                id,
+                self.evidence.inventory.documents.get(&id),
+                None,
+                Some(&assessment.checked_arguments),
+            )?;
+            out.dependencies.extend(&full.closure.visited);
+            let walk = independent.as_ref().unwrap_or(&full);
             if let Some(&missing) = walk.closure.frontier.keys().next() {
-                assessment.coverage_reasons.include_premises(&walk);
+                assessment.coverage_reasons.include_premises(walk);
                 if out.judgment.is_some() && *slot != Interpretation::Judgment {
                     out.synthesis_frontier
                         .insert(id, walk.closure.frontier.keys().copied().collect());

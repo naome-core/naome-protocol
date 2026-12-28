@@ -38,7 +38,7 @@ macro_rules! methods {
                 )*})
             }
 
-            pub(super) fn identify(name: &str) -> Self {
+            pub(crate) fn identify(name: &str) -> Self {
                 $(if name == $name { return Self::$method; })*
                 Self::Unregistered
             }
@@ -113,50 +113,69 @@ pub(crate) fn check_operand(claim: &Document, argument: &Document, role: &str) -
     Ok(())
 }
 
-/// Read the citing record at the pinned head to recover the exact edge and its locator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SourceUse {
-    pub record: Id,
-    pub source: Id,
+crate::profile::unique_json::json_object! {
+    /// Read the citing record at the pinned head to recover the exact edge and its locator.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SourceUse {
+        pub record: Id,
+        pub source: Id,
+    }
 }
 
-#[derive(PartialEq, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArgumentEvidence {
-    pub argument: Id,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub method: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub basis: Option<WarrantBasis>,
-    pub source_required: bool,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub sources: BTreeSet<SourceUse>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub uncited_required_tests: BTreeSet<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub result: Option<Standing>,
-    /// A one-sided result reached only under a subset of the admitted alternatives.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conditional_result: Option<Standing>,
-    /// An aggregate conflict with no case branches was explicitly checked as unconditional.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unconditional_delegated_conflict: bool,
-    /// A signed aggregate can survive even when its conditional attribution is unavailable.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub case_attribution_missing: bool,
-    /// The signed input contains only qualitative warrants at its aggregate scope.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub qualitative_only: bool,
-    /// Every named case of this delegation was checked for its own typed contributions.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub report_cases_checked: bool,
-    /// Half-open ranges into the receipt's ordered checks and branches.
-    pub checks: Range<usize>,
-    pub branches: Range<usize>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reviews: Vec<WarrantReview>,
+crate::profile::unique_json::json_object! {
+    #[derive(PartialEq, Debug, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ArgumentEvidence {
+        pub argument: Id,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub method: Option<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub basis: Option<WarrantBasis>,
+        pub source_required: bool,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub sources: BTreeSet<SourceUse>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub uncited_required_tests: BTreeSet<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub result: Option<Standing>,
+        /// A one-sided result reached only under a subset of the admitted alternatives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub conditional_result: Option<Standing>,
+        /// An aggregate conflict with no case branches was explicitly checked as unconditional.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub unconditional_delegated_conflict: bool,
+        /// A signed aggregate can survive even when its conditional attribution is unavailable.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub case_attribution_missing: bool,
+        /// The signed input contains only qualitative warrants at its aggregate scope.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub qualitative_only: bool,
+        /// Every named case of this delegation was checked for its own typed contributions.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub report_cases_checked: bool,
+        /// Half-open ranges into the receipt's ordered checks and branches.
+        #[serde(deserialize_with = "index_range")]
+        pub checks: Range<usize>,
+        #[serde(deserialize_with = "index_range")]
+        pub branches: Range<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub reviews: Vec<WarrantReview>,
+    }
+}
+
+// Serde's Range also accepts positional arrays. Receipts require named bounds.
+fn index_range<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Range<usize>, D::Error> {
+    crate::profile::unique_json::json_object! {
+        #[derive(Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct Bounds {
+            start: usize,
+            end: usize,
+        }
+    }
+    Bounds::deserialize(input).map(|bounds| bounds.start..bounds.end)
 }
 
 fn signed_source_targets<'a>(
@@ -407,6 +426,15 @@ impl Receipt {
         let mut previous_check_end = 0;
         let mut claimed = vec![false; self.branches.len()];
         for argument in &self.argument_evidence {
+            ensure!(
+                (argument.basis == Some(Delegated)
+                    && argument.method.as_deref().map(Method::identify) == Some(Method::Delegated))
+                    || !(argument.unconditional_delegated_conflict
+                        || argument.case_attribution_missing
+                        || argument.qualitative_only
+                        || argument.report_cases_checked),
+                "delegation evidence requires a delegated argument"
+            );
             let checks = &argument.checks;
             ensure!(
                 previous_check_end <= checks.start && self.checks.get(checks.clone()).is_some(),
@@ -497,15 +525,23 @@ impl Receipt {
             self.judgment.is_none(),
             crate::science::Problem::TypedJudgment
         );
-        match condition {
-            Some(id) => self
-                .case_warrants()?
-                .context("receipt lacks case attribution; reassess before selecting a condition")?
-                .get(&id)
-                .map(|case| case.result)
-                .context("unknown branch condition"),
-            None => Ok(self.warrants().case_warrant().result),
-        }
+        let result = match condition {
+            Some(id) => {
+                self.case_warrants()?
+                    .context(
+                        "receipt lacks case attribution; reassess before selecting a condition",
+                    )?
+                    .get(&id)
+                    .context("unknown branch condition")?
+                    .result
+            }
+            None => self.warrants().case_warrant().result,
+        };
+        Ok(if self.horizon_complete {
+            result
+        } else {
+            Standing::Unresolved
+        })
     }
 
     /// Only a complete, open claim can carry a one-sided conclusion through delegation.
@@ -582,6 +618,7 @@ impl EvaluationContext<'_, '_> {
         root: Id,
         document: Option<&Document>,
         rule: Option<&crate::science::BoundRule<'_>>,
+        checked: Option<&BTreeSet<Id>>,
     ) -> Result<(DependencyWalk, Option<DependencyWalk>)> {
         let method = document.and_then(Document::argument_method);
         let filter_history = matches!(method, Some(Method::DefinedRule | Method::Delegated))
@@ -624,7 +661,7 @@ impl EvaluationContext<'_, '_> {
         // Comparison history is not provenance for the current inputs. Remove
         // it once from both the correction graph and the warrant graph.
         let full = if complete && history {
-            Archive::walk_inputs(&[root], budget, budget, |id| {
+            Archive::walk_inputs(&[root], budget, crate::store::EVIDENCE_DEPTH, |id| {
                 let mut inputs = envelopes.get(&id).cloned().unwrap_or_default();
                 if let Some(doc) = docs.get(&id) {
                     inputs.extend(doc.active_links().map(|edge| edge.target));
@@ -648,7 +685,17 @@ impl EvaluationContext<'_, '_> {
                 budget,
             );
         }
-        if recorded.is_empty() {
+        // An interpretation selects already evaluated arguments. They retain
+        // their scoped checks. A second path through an input, plan or method
+        // is an independent use, even when it reaches the same record.
+        let selected = checked.filter(|ids| {
+            complete
+                && document.is_some_and(|doc| {
+                    doc.kind == Kind::Derivation
+                        && doc.roles("argument").any(|id| ids.contains(&id))
+                })
+        });
+        if recorded.is_empty() && selected.is_none() {
             return Ok((full, None));
         }
         // Cut the incoming use, never the record. Another premise can reach
@@ -665,7 +712,11 @@ impl EvaluationContext<'_, '_> {
                         {
                             continue;
                         }
-                        if recorded.repeated(id, edge) {
+                        if recorded.repeated(id, edge)
+                            || (id == root
+                                && edge.role == "argument"
+                                && selected.is_some_and(|ids| ids.contains(&edge.target)))
+                        {
                             continue;
                         }
                         if recorded.fields(id, edge)

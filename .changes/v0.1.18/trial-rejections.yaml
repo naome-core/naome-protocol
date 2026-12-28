@@ -1,0 +1,4 @@
+kind: change
+body: Rejected comparison bindings, missing task evidence and shared protected inputs now return structured trial rejection codes.
+custom:
+  area: Studies

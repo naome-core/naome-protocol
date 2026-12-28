@@ -10,26 +10,30 @@ use crate::{
     profile::{PublicKey, link},
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MachineUse {
-    pub limit: usize,
-    pub calls: usize,
-    pub transitions: usize,
+crate::profile::unique_json::json_object! {
+    #[derive(Debug, PartialEq, Eq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct MachineUse {
+        pub limit: usize,
+        pub calls: usize,
+        pub transitions: usize,
+    }
 }
 
-/// Fuel is cumulative per module and calculation. Pages bound each fresh instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WasmGrant {
-    pub fuel: u64,
-    pub pages: usize,
+crate::profile::unique_json::json_object! {
+    /// Fuel is cumulative per module and calculation. Pages bound each fresh instance.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct WasmGrant {
+        pub fuel: u64,
+        pub pages: usize,
+    }
 }
 
 impl WasmGrant {
@@ -58,34 +62,38 @@ impl WasmGrant {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WasmUse {
-    pub limit: WasmGrant,
-    pub calls: usize,
-    pub fuel: u64,
-    pub peak_pages: usize,
+crate::profile::unique_json::json_object! {
+    #[derive(Debug, PartialEq, Eq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct WasmUse {
+        pub limit: WasmGrant,
+        pub calls: usize,
+        pub fuel: u64,
+        pub peak_pages: usize,
+    }
 }
 
-/// Bounds the recipient can tighten or widen independently of the method.
-/// The request still supplies one operation budget for the entire calculation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "cli", derive(clap::Args))]
-#[serde(default, deny_unknown_fields)]
-pub struct ScienceLimits {
-    /// Maximum instructions or cases per native program, up to 100000.
-    #[cfg_attr(feature = "cli", arg(long = "max-program-steps", default_value_t = super::MAX_STEPS))]
-    pub program_steps: usize,
-    /// Maximum parameters, operands per call or constructor slots, up to 1024.
-    #[cfg_attr(feature = "cli", arg(long = "max-arity", default_value_t = super::MAX_ARITY))]
-    pub arity: usize,
-    /// Maximum native call and term nesting depth, up to 48. Portable modules have their own stack.
-    #[cfg_attr(feature = "cli", arg(long = "max-depth", default_value_t = super::MAX_DEPTH))]
-    pub depth: usize,
-    /// Limit the whole source window, including all chunks (0..134217728 bytes).
-    /// Each binary value is at most 4 MiB. Read and operation budgets also apply.
-    #[cfg_attr(feature = "cli", arg(long = "max-source-bytes", default_value_t = super::MAX_ITEMS))]
-    pub source_bytes: usize,
+crate::profile::unique_json::json_object! {
+    /// Bounds the recipient can tighten or widen independently of the method.
+    /// The request still supplies one operation budget for the entire calculation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    #[cfg_attr(feature = "cli", derive(clap::Args))]
+    #[serde(deny_unknown_fields, default)]
+    pub struct ScienceLimits {
+        /// Maximum instructions or cases per native program, up to 100000.
+        #[cfg_attr(feature = "cli", arg(long = "max-program-steps", default_value_t = super::MAX_STEPS))]
+        pub program_steps: usize,
+        /// Maximum parameters, operands per call or constructor slots, up to 1024.
+        #[cfg_attr(feature = "cli", arg(long = "max-arity", default_value_t = super::MAX_ARITY))]
+        pub arity: usize,
+        /// Maximum native call and term nesting depth, up to 48. Portable modules have their own stack.
+        #[cfg_attr(feature = "cli", arg(long = "max-depth", default_value_t = super::MAX_DEPTH))]
+        pub depth: usize,
+        /// Limit the whole source window, including all chunks (0..134217728 bytes).
+        /// Each binary value is at most 4 MiB. Read and operation budgets also apply.
+        #[cfg_attr(feature = "cli", arg(long = "max-source-bytes", default_value_t = super::MAX_ITEMS))]
+        pub source_bytes: usize,
+    }
 }
 
 impl Default for ScienceLimits {

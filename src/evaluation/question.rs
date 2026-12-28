@@ -184,7 +184,13 @@ fn attestation_role(document: &Document) -> Option<&str> {
     document.text_field("role")
 }
 
-fn follows_signed_original(signature: &Document, target: Id, original: &Document) -> bool {
+fn follows_signed_original(
+    id: Id,
+    signature: &Document,
+    target: Id,
+    original: &Document,
+    readbacks: &mut BTreeMap<Id, ReadbackAttestation>,
+) -> bool {
     match original.kind {
         Kind::Occurrence if attestation_role(signature) == Some("outcome") => {
             original.one("type").is_ok()
@@ -193,7 +199,15 @@ fn follows_signed_original(signature: &Document, target: Id, original: &Document
                     .attested_by(target, &original.scope, "outcome", None)
                     .is_ok()
         }
-        Kind::Occurrence => attestation_role(signature) == Some("readback"),
+        Kind::Occurrence if attestation_role(signature) == Some("readback") => {
+            let Ok(proof) =
+                ReadbackAttestation::verify(id, signature, target, &original.scope, None)
+            else {
+                return false;
+            };
+            readbacks.insert(id, proof);
+            true
+        }
         Kind::Notice
             if !super::DependencyCorrection::is_correction(original)
                 && original.one("calibration").is_ok() =>
@@ -218,6 +232,7 @@ struct QuestionWalk<'a, 'db> {
     relations: BTreeSet<RelationMatch>,
     backlinks: QuestionBacklinks,
     documents: BTreeMap<Id, Document>,
+    readbacks: BTreeMap<Id, ReadbackAttestation>,
     unavailable: BTreeSet<Id>,
     records_left: usize,
     dependency_limit: usize,
@@ -330,10 +345,9 @@ impl QuestionWalk<'_, '_> {
                         .iter()
                         .any(|edge| edge.target == target && anchors(document, &edge.role))
                     && (document.kind != Kind::Attestation
-                        || self
-                            .documents
-                            .get(&target)
-                            .is_some_and(|doc| follows_signed_original(document, target, doc)));
+                        || self.documents.get(&target).is_some_and(|doc| {
+                            follows_signed_original(id, document, target, doc, &mut self.readbacks)
+                        }));
                 let mut matched = false;
                 if let Some((_, rules)) = &mut self.interpretation
                     && let Some(to) = self.documents.get(&target)
@@ -551,8 +565,9 @@ impl QuestionWalk<'_, '_> {
                 && related.contains(&target)
                 && let Some(occurrence) = self.documents.get(&target)
                 && occurrence.kind == Kind::Occurrence
-                && let Ok(attestation) =
-                    ReadbackAttestation::verify(id, document, target, &occurrence.scope, None)
+                // A proof can also be reached directly as a premise.
+                && let Some(attestation) = self.readbacks.remove(&id).or_else(||
+                    ReadbackAttestation::verify(id, document, target, &occurrence.scope, None).ok())
             {
                 signatures.entry(target).or_default().push(attestation);
             }
@@ -818,6 +833,7 @@ impl Archive {
             relations: BTreeSet::new(),
             backlinks,
             documents: BTreeMap::from([(question, root)]),
+            readbacks: BTreeMap::new(),
             unavailable: BTreeSet::new(),
             records_left: budget,
             dependency_limit: budget,

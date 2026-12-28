@@ -77,7 +77,45 @@ impl<'a> DependencyCorrection<'a> {
         let walk = horizon
             .evidence_walk(&[method], budget, |_, _| false)
             .closure;
-        (walk.frontier.is_empty() && !walk.visited.contains(&self.source)).then_some(walk.visited)
+        walk.frontier.is_empty().then_some(walk.visited)
+    }
+
+    /// Full lineage is required to read a selector. A superseded definition
+    /// only affects today's comparison if another active edge also reaches it.
+    fn selector_premises(
+        &self,
+        view: EvidenceView<'_, '_>,
+        inputs: BTreeSet<Id>,
+    ) -> Option<BTreeSet<Id>> {
+        let docs = &view.inventory.documents;
+        if !inputs.iter().filter_map(|id| docs.get(id)).any(|doc| {
+            doc.inputs
+                .iter()
+                .any(|e| doc.dependency_role(e) == crate::profile::DependencyRole::History)
+        }) {
+            return Some(inputs);
+        }
+        let active = crate::store::Archive::walk_inputs(
+            &[self.scope.as_ref()?.profile],
+            inputs.len(),
+            crate::store::EVIDENCE_DEPTH,
+            |id| {
+                if !id.is_record() {
+                    return Ok(vec![]);
+                }
+                let doc = docs
+                    .get(&id)
+                    .ok_or_else(|| anyhow::anyhow!("missing selector input"))?;
+                let grant = view.horizon.read_access(id, true)?;
+                Ok([*crate::profile::PROFILE_ID, grant]
+                    .into_iter()
+                    .chain(doc.active_links().map(|edge| edge.target))
+                    .collect())
+            },
+        )
+        .ok()?
+        .closure;
+        active.frontier.is_empty().then_some(active.visited)
     }
 
     /// A failed or unavailable comparison leaves the signed correction in
@@ -87,24 +125,36 @@ impl<'a> DependencyCorrection<'a> {
         view: EvidenceView<'a, '_>,
         policy: &Document,
         budget: usize,
-        inputs: &BTreeSet<Id>,
+        inputs: BTreeSet<Id>,
         bytes: &ReadBudget,
+        corrected: impl FnOnce(&BTreeSet<Id>) -> bool,
     ) {
         let notice = self.notice;
         let Some(scope) = &self.scope else {
             return;
         };
+        let Some(inputs) = self.selector_premises(view, inputs) else {
+            return;
+        };
+        if inputs.contains(&self.source) || corrected(&inputs) {
+            return;
+        }
         let Ok(keys) = policy.role_keys() else {
             return;
         };
         if let Some(trusted) = keys.get("notice") {
-            for (id, _) in view.inventory.matching_notices(inputs) {
+            for (id, _) in view.inventory.matching_notices(&inputs) {
                 let challenge = &view.inventory.documents[&id];
                 if !Self::is_correction(challenge)
                     && challenge.scope == notice.scope
-                    && view
-                        .signature(id, &notice.scope, "notice", trusted)
-                        .is_some()
+                    && !matches!(
+                        view.inventory.notice_signature(
+                            id,
+                            Some(trusted),
+                            super::MeasurementUse::default()
+                        ),
+                        Ok(None)
+                    )
                 {
                     return;
                 }
@@ -599,10 +649,10 @@ pub(crate) fn admitted_corrections<'a>(
     }
     for entry in &mut admitted {
         let correction = &mut entry.correction;
-        if let Some(inputs) = correction.selector_inputs(view.horizon, policy, budget)
-            && inputs.is_disjoint(&corrected)
-        {
-            correction.bind(*view, policy, budget, &inputs, bytes);
+        if let Some(inputs) = correction.selector_inputs(view.horizon, policy, budget) {
+            correction.bind(*view, policy, budget, inputs, bytes, |active| {
+                !active.is_disjoint(&corrected)
+            });
         }
     }
     Ok(admitted)

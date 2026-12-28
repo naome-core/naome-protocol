@@ -2,7 +2,7 @@
 use super::{
     Archive, InventoryReader, NotVisible,
     custody::{
-        Head,
+        Descriptor, Head,
         tree::{self, Tree},
     },
     inventory::Page,
@@ -33,7 +33,7 @@ impl Archive {
                 .context("unavailable point member")?;
             ensure!(access == proved, "point access changed");
             let descriptor = self
-                .descriptor(head, false)?
+                .descriptor(head, Descriptor::Header)?
                 .context("missing point descriptor")?;
             Tree::new(&self.db).prove_member(&descriptor, id, access, |_, _| Ok(()))?;
             self.check_scoped_access(access, |p| allows(p, purpose))?;
@@ -58,6 +58,21 @@ impl Archive {
             params![head, member],
         )?)
     }
+
+    pub(super) fn has_omissions(&self, head: Id) -> Result<bool> {
+        Ok(scalar(
+            &self.db,
+            "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=?)",
+            [head],
+        )?)
+    }
+
+    pub(super) fn mark_supplied(&self, head: Id, member: Id) -> Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM archive_omissions WHERE head=? AND member=?")?
+            .execute(params![head, member])?;
+        Ok(())
+    }
 }
 
 impl InventoryReader<'_> {
@@ -74,9 +89,9 @@ impl InventoryReader<'_> {
         let db = &self.archive.db;
         let scoped = scalar::<bool>(
             db,
-            "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=?1 AND member IN (?2,?3))
+            "SELECT EXISTS(SELECT 1 FROM archive_omissions WHERE head=?1 AND member IN (?2,?3,?4))
              OR EXISTS(SELECT 1 FROM objects WHERE point_only AND id IN (?2,?3))",
-            params![head, id, access],
+            params![head, id, access, Id::blob(PUBLIC)],
         )?;
         if scoped {
             ensure!(
@@ -104,7 +119,7 @@ impl InventoryReader<'_> {
             &self.archive.db,
             "SELECT rebuilt AND NOT (json_extract(CAST(data AS TEXT),'$.restricted')
                                    AND json_extract(CAST(data AS TEXT),'$.opaque')>0)
-             FROM custody_heads WHERE id=?",
+             FROM custody_heads WHERE id=? AND rebuilt IN (0,1)",
             [head],
         )
         .optional()?
@@ -114,7 +129,7 @@ impl InventoryReader<'_> {
         }
         let descriptor = self
             .archive
-            .descriptor(head, false)?
+            .descriptor(head, Descriptor::Inventory)?
             .context(NotVisible("missing custody descriptor"))?;
         Ok(Some(descriptor))
     }
@@ -135,11 +150,16 @@ impl Tree<'_> {
         };
         ensure!(
             super::inventory::prove(h.inventory, id, &mut load)? == id
-                && path(h.tree, &format!("o/{id}"), &mut load)? == access
-                && super::inventory::prove(h.inventory, access, &mut load)? == access
-                && path(h.tree, &format!("o/{access}"), load)? == Id::blob(PUBLIC),
+                && path(h.tree, &format!("o/{id}"), &mut load)? == access,
             NotVisible("object or policy differs from the custody commitment")
         );
+        for grant in super::grant_chain(access) {
+            ensure!(
+                super::inventory::prove(h.inventory, grant, &mut load)? == grant
+                    && path(h.tree, &format!("o/{grant}"), &mut load)? == Id::blob(PUBLIC),
+                NotVisible("policy differs from the custody commitment")
+            );
+        }
         Ok(())
     }
 }

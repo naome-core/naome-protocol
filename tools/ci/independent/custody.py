@@ -186,12 +186,15 @@ class Archive:
                 require(key.startswith("1:1:") and 0 < len(raw) <= size, "block payload")
                 stream, block = pos["stream"], pos["block"]
                 index = f"b/{stream}/{block:016x}"
-                old = known(index)
+                require(index not in changes or changes[index] == key, "conflicting block in batch")
+                old = self.index.get(index)
                 if old and old != key:
-                    previous = entries.get(old, self.entries.get(old))
-                    require(previous and previous["access"] == access and raw.startswith(previous["data"]),
+                    previous = self.entries[old]
+                    require(previous["access"] == access and raw.startswith(previous["data"]),
                             "block extension")
-                    require(known(f"b/{stream}/{block + 1:016x}") is None, "non-final extension")
+                    # All positions in the batch extend the same parent, in either order.
+                    require(not any(k.startswith(f"b/{stream}/") and k > index for k in self.index),
+                            "non-final extension")
                 changes[index] = key
                 arc(stream, key)
                 referenced.add(stream)

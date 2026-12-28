@@ -96,22 +96,24 @@ pub struct DuplicateQueryReference {
 pub type Query = AssessmentQuery<SelectedArguments>;
 pub(crate) type QueryInput = AssessmentQuery<Vec<Id>>;
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct AssessmentQuery<A> {
-    pub target: Id,
-    pub arguments: A,
-    pub policy: Id,
-    pub budget: usize,
-    #[serde(default = "default_byte_limit")]
-    pub byte_limit: usize,
-    #[serde(default)]
-    pub previous_receipts: Vec<Id>,
-    /// Require a notice to apply or establish a signed withdrawal’s inapplicability.
-    #[serde(default)]
-    pub required_notices: Vec<Id>,
-    #[serde(default)]
-    pub current_at: Option<u64>,
+crate::profile::unique_json::json_object! {
+    #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct AssessmentQuery<A> {
+        pub target: Id,
+        pub arguments: A,
+        pub policy: Id,
+        pub budget: usize,
+        #[serde(default = "default_byte_limit")]
+        pub byte_limit: usize,
+        #[serde(default)]
+        pub previous_receipts: Vec<Id>,
+        /// Require a notice to apply or establish a signed withdrawal’s inapplicability.
+        #[serde(default)]
+        pub required_notices: Vec<Id>,
+        #[serde(default)]
+        pub current_at: Option<u64>,
+    }
 }
 
 // Decode raw input at command and replay boundaries to retain the typed rejection.

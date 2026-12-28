@@ -489,6 +489,23 @@ fn alternative(condition: Id, polarity: &str) -> Link {
 #[cfg(feature = "cli")]
 #[test]
 fn grading_separates_a_missing_review_from_a_signed_open_judgement() -> Result<()> {
+    grade_open_review(false, false)
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn grading_distinguishes_a_submitted_unverified_review() -> Result<()> {
+    grade_open_review(true, false)
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn grading_keeps_the_signature_when_only_the_context_was_cited() -> Result<()> {
+    grade_open_review(true, true)
+}
+
+#[cfg(feature = "cli")]
+fn grade_open_review(supply: bool, context_only: bool) -> Result<()> {
     use naome_protocol::conformance::{Case, CaseReceipt, Cases, Submissions, SuiteKey, grade};
 
     let db = Archive::memory()?;
@@ -521,7 +538,24 @@ fn grading_separates_a_missing_review_from_a_signed_open_judgement() -> Result<(
     margin.qualifier = "margin".into();
     entry.inputs.push(margin);
     let (review, signature) = submit(&db, &entry, 10)?;
-    let arg = argument(&db, claim, profile, &[review])?;
+    let mut submitted = vec![review];
+    let mut signed_failure = None;
+    if supply {
+        for edge in &mut entry.inputs {
+            if edge.role == "condition" {
+                edge.target = second;
+            }
+            if edge.role == "source-input" && context_only {
+                edge.target = claim;
+            }
+        }
+        let attempted = db.document(&entry, Id::blob(PUBLIC))?;
+        submitted.push(attempted);
+        if context_only {
+            signed_failure = Some(sign(&db, attempted, SCOPE, "archivist", 10)?);
+        }
+    }
+    let arg = argument(&db, claim, profile, &submitted)?;
     let q = query(claim, policy, &[arg])?;
     let view = db.snapshot("partial review", Default::default())?;
     let head = view.id()?;
@@ -550,7 +584,7 @@ fn grading_separates_a_missing_review_from_a_signed_open_judgement() -> Result<(
         json!({"code":"review-criterion","argument":arg,"inputs":[profile],
                               "criterion":"dating","condition":id})
     };
-    let key: SuiteKey = serde_json::from_value(json!({"dating":{
+    let mut expected = json!({"dating":{
         "head":head,"verdict":"unresolved","visible_notices":[],"notice_classifications":{},
         "tasks":[open(first),open(second),{"code":"establish-warrant"}],
         "checks":[
@@ -565,7 +599,15 @@ fn grading_separates_a_missing_review_from_a_signed_open_judgement() -> Result<(
              "uncited_required_tests":[],"applicable_notices":[],"reviews":[{
                  "review":review,"profile":profile,"condition":first,"criterion":"dating",
                  "status":"unknown","polarity":"pro","signatures":[signature]}]}]
-    }}))?;
+    }});
+    if supply {
+        expected["dating"]["checks"][3]["inputs"] = json!([arg, profile, submitted[1]]);
+        if let Some(sig) = signed_failure {
+            expected["dating"]["checks"].as_array_mut().unwrap().push(json!({
+                "argument":arg,"test":"review signature","status":"pass","inputs":[arg,profile,submitted[1],sig],"branches":[]}));
+        }
+    }
+    let key: SuiteKey = serde_json::from_value(expected.clone())?;
     let receipt = &mut reports.get_mut("dating").unwrap().receipt;
     assert_eq!(
         receipt.argument_evidence[0].reviews[0].sources,
@@ -574,6 +616,19 @@ fn grading_separates_a_missing_review_from_a_signed_open_judgement() -> Result<(
     receipt.checks.reverse();
     let result = grade(&cases, &key, &reports)?;
     assert_eq!(result.correct, 1, "{:?}", result.evidence_failures);
+    if supply {
+        expected["dating"]["checks"][3]["inputs"] = json!([arg, profile]);
+        let partial: SuiteKey = serde_json::from_value(expected.clone())?;
+        assert_eq!(grade(&cases, &partial, &reports)?.correct, 0);
+        if signed_failure.is_some() {
+            expected["dating"]["checks"][3]["inputs"] = json!([arg, profile, submitted[1]]);
+            expected["dating"]["checks"].as_array_mut().unwrap().pop();
+            assert_eq!(
+                grade(&cases, &serde_json::from_value(expected)?, &reports)?.correct,
+                0
+            );
+        }
+    }
     let original = serde_json::to_value(&reports)?;
     for (name, extra) in [
         (test(first), second),
@@ -1379,6 +1434,81 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
     sign(&db, notice, SCOPE, "input-correction", 11)?;
     let head = db.snapshot("admitted correction", Default::default())?;
     let mut unverified = db.read(&head, policy, "read")?;
+    let labels = support::definition(
+        &db,
+        "conditional verdict",
+        json!({"type":"datatype","constructors":{"supported":[]}}),
+        vec![],
+    )?;
+    let method = support::definition(
+        &db,
+        "read one verdict",
+        json!({"type":"method","parameters":["x"],"steps":[{"op":"input","name":"x"}]}),
+        vec![
+            support::named("parameter", "x", labels),
+            link("result-type", labels),
+        ],
+    )?;
+    let mut interpreted = unverified.clone();
+    interpreted.inputs.extend([
+        link("admit-definition", labels),
+        link("admit-definition", method),
+    ]);
+    for (name, all, independent) in [
+        ("explicit", false, false),
+        ("all", true, false),
+        ("independent", false, true),
+    ] {
+        let alias = if all {
+            bundled.to_string()
+        } else {
+            "entry".into()
+        };
+        let mut links = vec![link("method", method)];
+        if !all {
+            links.push(support::named("argument", &alias, bundled));
+        }
+        if independent {
+            links.push(link(
+                "plan",
+                record(
+                    &db,
+                    Kind::Plan,
+                    json!({}),
+                    vec![link("source-input", source)],
+                )?,
+            ));
+        }
+        let selection = record(
+            &db,
+            Kind::Derivation,
+            json!({"facts":{"x":["conditional",alias]},"all_arguments":all}),
+            links,
+        )?;
+        interpreted
+            .inputs
+            .push(support::named("synthesis", name, selection));
+    }
+    let interpreted = db.document(&interpreted, Id::blob(PUBLIC))?;
+    let selection = db.snapshot_id("compare selections", [head.id()?].into())?;
+    let (id, verdict) =
+        db.assess_and_deposit(selection, &query(claim, interpreted, &[bundled])?)?;
+    assert_eq!(
+        verdict.argument_evidence[0].conditional_result,
+        Some(Standing::Supported)
+    );
+    assert!(verdict.applicable_notices.contains(&notice));
+    for name in ["all", "explicit"] {
+        assert_eq!(
+            verdict.interpretations[name]
+                .issued()
+                .map(|s| s.facts["x"].as_str()),
+            Some("supported"),
+            "{name}"
+        );
+    }
+    assert!(verdict.interpretations["independent"].issued().is_none());
+    assert!(db.replay_local_assessment(id)?.matches);
     unverified.inputs.retain(|e| e.role != "compare-selector");
     let unverified = db.document(&unverified, Id::blob(PUBLIC))?;
     let optional = db.snapshot_id("open selector", [head.id()?].into())?;
@@ -1721,6 +1851,39 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
         let peer = Archive::memory()?;
         peer.merge_head(&db, cut.id()?)?;
         assert_eq!(peer.assess_and_deposit(cut.id()?, &q)?, (receipt, r));
+    }
+    Ok(())
+}
+
+#[test]
+fn one_review_case_is_also_bounded_by_the_argument_budget() -> Result<()> {
+    let db = Archive::memory()?;
+    let entries = (0..33)
+        .map(|i| (format!("criterion-{i}"), json!("Check entry.")))
+        .collect::<serde_json::Map<_, _>>();
+    let profile = profile(&db, "pro", json!(entries))?;
+    let source = db.blob(b"ledger", Id::blob(PUBLIC))?.id;
+    let claim = attribution(&db)?;
+    let arg = argument(&db, claim, profile, &[])?;
+    let mut q = query(claim, policy(&db, &[profile], source)?, &[arg])?;
+    let head = db.snapshot_id("before", Default::default())?;
+    for budget in [33, 32] {
+        q.budget = budget;
+        let result = db.assess_and_deposit_report(head, &q)?;
+        assert!(result.receipt.horizon_complete);
+        assert!(db.replay_local_assessment(result.id)?.matches);
+        let work = result
+            .receipt
+            .open_tasks
+            .keys()
+            .filter(|k| k.code == "review-criterion")
+            .count();
+        if budget == 33 {
+            assert_eq!(work, 33);
+        } else {
+            assert_eq!(json!(result.coverage_reasons), json!({"step_budget":[arg]}));
+            assert_eq!(work, 0);
+        }
     }
     Ok(())
 }

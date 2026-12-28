@@ -134,7 +134,12 @@ impl Study {
         self.wasm_module(args, output, &wat)
     }
 
-    fn wasm_module(&mut self, args: &[(&str, Id)], output: Option<Id>, wat: &str) -> Result<Id> {
+    pub(super) fn wasm_module(
+        &mut self,
+        args: &[(&str, Id)],
+        output: Option<Id>,
+        wat: &str,
+    ) -> Result<Id> {
         let bytes = wat::parse_str(wat)?;
         let parameters = args.iter().map(|(name, _)| name).collect::<Vec<_>>();
         let mut links = args
@@ -641,5 +646,87 @@ fn a_recipient_can_test_a_decoder_against_its_exact_source_range() -> Result<()>
     assert_eq!(json!(c.value)["value"], json!([4, 1]));
     assert_eq!(c.source_reads[&honest].interpreter, Some(digit));
     assert_eq!(c.source_reads[&honest].byte_range, [6, 7]);
+    Ok(())
+}
+
+#[test]
+fn unknowns_keep_the_declared_result_type_across_method_calls() -> Result<()> {
+    for (byte, requires, then) in [
+        (
+            1,
+            vec![],
+            json!({"op":"choose","condition":1,"yes":0,"no":0}),
+        ),
+        (0, vec![1], json!({"op":"input","name":"x"})),
+        (
+            2,
+            vec![],
+            json!({"op":"choose","condition":1,"yes":0,"no":0}),
+        ),
+        (2, vec![1], json!({"op":"input","name":"x"})),
+    ] {
+        let mut study = Study::new()?;
+        let raw = study.define(json!({"type":"bytes"}), vec![])?;
+        let value = study.raw(raw, b"unclassified")?;
+        let test = study.returning(&[("x", raw)], None, &[byte], "")?;
+        let method = study.define(
+            json!({"type":"method","parameters":["x"],"requires":requires,"steps":[
+                {"op":"input","name":"x"},{"op":"call","args":[0]},then
+            ]}),
+            vec![
+                named("parameter", "x", raw),
+                named("function", "1", test),
+                link("result-type", raw),
+            ],
+        )?;
+        let rule = study.define(
+            json!({"type":"rule","parameters":["x"],"steps":[
+                {"op":"input","name":"x"},{"op":"call","args":[0]},{"op":"equal","left":0,"right":1}
+            ]}),
+            vec![named("parameter", "x", raw), named("function", "1", method)],
+        )?;
+        let derived = study.derive(method, &[("x", value)])?;
+        let policy = study.permit(&[test])?;
+        let query = study.query(rule, value, policy)?;
+        let via_record = study.query(rule, derived, policy)?;
+        let head = study.db.snapshot_id("typed return", Default::default())?;
+        if byte == 0 {
+            unresolved(&study.db, head, &query, Problem::Prerequisite)?;
+            rejects(
+                study.db.compute(head, policy, derived, None, 1000),
+                Problem::Prerequisite,
+            )?;
+            continue;
+        }
+        let result = checked(
+            &study.db,
+            head,
+            &query,
+            if byte == 1 {
+                Standing::Supported
+            } else {
+                Standing::Unresolved
+            },
+        )?;
+        let calculation = &json!(result)["branches"][0]["calculation"];
+        assert_eq!(
+            calculation["value"]["type"],
+            if byte == 1 { "truth" } else { "unknown" },
+            "{:?}",
+            result.open_tasks
+        );
+        assert_eq!(calculation["wasm"][test.to_string()]["calls"], 1);
+        assert_eq!(calculation["sources"][0][0], json!(value));
+        let direct = study.db.compute(head, policy, derived, None, 1000)?;
+        assert_eq!(
+            json!(direct.value)["type"],
+            if byte == 1 { "bytes" } else { "unknown" }
+        );
+        let receipt = checked(&study.db, head, &via_record, result.result.unwrap())?;
+        assert_eq!(
+            json!(receipt)["branches"][0]["calculation"]["derivations"][derived.to_string()],
+            json!(direct.value)
+        );
+    }
     Ok(())
 }

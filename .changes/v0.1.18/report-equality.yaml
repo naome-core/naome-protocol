@@ -1,0 +1,4 @@
+kind: change
+body: Checking a reported value against a claim now charges the comparison cost of its term or binary value. A budget short of that cost leaves the claim open.
+custom:
+  area: Science

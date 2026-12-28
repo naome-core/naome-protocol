@@ -9,25 +9,27 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const METHOD: &str = "reviewed-warrant";
 
-/// Provenance of one signed judgement. The review retains the authored reasoning and locators.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WarrantReview {
-    pub argument: Id,
-    pub profile: Id,
-    pub criterion: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub condition: Option<Id>,
-    pub review: Id,
-    pub signature: Id,
-    pub sources: Vec<Id>,
-    pub status: Status,
-    pub polarity: String,
+crate::profile::unique_json::json_object! {
+    /// Provenance of one signed judgement. The review retains the authored reasoning and locators.
+    #[derive(Debug, PartialEq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct WarrantReview {
+        pub argument: Id,
+        pub profile: Id,
+        pub criterion: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub condition: Option<Id>,
+        pub review: Id,
+        pub signature: Id,
+        pub sources: Vec<Id>,
+        pub status: Status,
+        pub polarity: String,
+    }
 }
 
 /// The policy pins the cases with the profile, independently of the reviews submitted.
@@ -331,9 +333,9 @@ impl EvaluationContext<'_, '_> {
         let criteria = ReviewCriteria::from_profile(profile_id, profile, claim)?;
         let claim_id = argument.one("claim")?;
         let mut cases = declared_cases(profile)?;
-        if cases.len() > 1 && cases.len() > self.argument_budget / criteria.definitions.len() {
+        if cases.len() > self.argument_budget / criteria.definitions.len() {
             assessment.coverage_reasons.step_budget.insert(argument_id);
-            anyhow::bail!("alternative criterion checks exceed the argument budget");
+            anyhow::bail!("criterion checks exceed the argument budget");
         }
         for id in argument.roles("review") {
             let review = self.doc(id, Kind::Assessment)?;

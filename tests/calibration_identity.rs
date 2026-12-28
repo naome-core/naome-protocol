@@ -84,7 +84,8 @@ impl Scenario {
         let seed = archive.head(case.s0)?;
         let mut policy = archive.read(&seed, case.policy, "read")?;
         policy.fields.get_mut("keys").context("keys")?["notice"] = json!([key(9)]);
-        policy.fields.get_mut("keys").context("keys")?["calibration-identity"] = json!([key(8)]);
+        policy.fields.get_mut("keys").context("keys")?["calibration-identity"] =
+            json!([key(8), key(6)]);
         policy
             .fields
             .insert("foreign_calibration_keys".into(), json!({FOREIGN:[key(1)]}));
@@ -638,6 +639,127 @@ fn delegate(
         vec![link("claim", query.target), link("receipt", receipt)],
     )?;
     Ok(with_argument(query, argument))
+}
+
+#[test]
+fn calibration_identity_uses_the_first_surviving_attestation() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    let assertion = trial.confirm_local_execution()?;
+    let mut signatures = [
+        fixture::sign(a, assertion, LOCAL, "calibration-identity", 8)?,
+        fixture::sign(a, assertion, LOCAL, "calibration-identity", 6)?,
+    ];
+    signatures.sort();
+    let mut q = trial.measured.clone();
+    q.required_notices.push(trial.correction);
+    let initial = trial.head()?;
+    for signature in signatures {
+        let head = trial.head()?;
+        let receipt = assess(a, &head, &q)?;
+        assert_eq!(receipt.result, Some(Standing::Refuted));
+        assert!(receipt.dependencies.contains(&signature));
+        assert_eq!(trial.impact(&head)?, [q.arguments[0]].into());
+        let notice = record(
+            a,
+            Kind::Notice,
+            LOCAL,
+            json!({"action":"withdraw","reason":"revoked signature"}),
+            vec![link("target", signature)],
+        )?;
+        fixture::sign(a, notice, LOCAL, "notice", 9)?;
+    }
+    assert_standing(a, &trial.head()?, &q, Standing::Unresolved)?;
+    assert!(trial.impact(&trial.head()?)?.is_empty());
+    assert_standing(a, &initial, &q, Standing::Refuted)
+}
+
+#[test]
+fn a_linked_correction_is_verified_on_each_delegation() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    trial.confirm_local_execution()?;
+    let mut q = trial.measured.clone();
+    q.required_notices = vec![trial.correction];
+    for _ in 0..2 {
+        q = delegate(a, &trial.head()?, &q, Standing::Refuted)?;
+        let result = assess(a, &trial.head()?, &q)?;
+        assert_eq!(
+            result.result,
+            Some(Standing::Refuted),
+            "{:?}",
+            result.checks
+        );
+        assert!(result.applicable_notices.contains(&trial.correction));
+    }
+    Ok(())
+}
+
+#[test]
+fn forwarding_requires_the_signed_foreign_correction_authority() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    trial.confirm_local_execution()?;
+    let mut q = delegate(a, &trial.head()?, &trial.measured, Standing::Refuted)?;
+    let first = fixture::sign(a, trial.correction, FOREIGN, "calibration", 1)?;
+    let mut policy = a.read(&trial.imported, q.policy, "read")?;
+    policy.fields.get_mut("foreign_calibration_keys").unwrap()[FOREIGN] = json!([key(3)]);
+    let second = fixture::sign(a, trial.correction, FOREIGN, "calibration", 3)?;
+    let recipient = a.document(&policy, Id::blob(PUBLIC))?;
+    let both = trial.head()?;
+    assert_standing(a, &both, &q, Standing::Refuted)?;
+    let withdrawal = record(
+        a,
+        Kind::Notice,
+        FOREIGN,
+        json!({"action":"withdraw","reason":"measurement withdrawn"}),
+        vec![link("target", first)],
+    )?;
+    fixture::sign(a, withdrawal, FOREIGN, "notice", 9)?;
+    let withdrawn = trial.head()?;
+    assert_standing(a, &withdrawn, &q, Standing::Unresolved)?;
+    q.policy = recipient;
+    assert_standing(a, &both, &q, Standing::Unresolved)?;
+    let direct = Query {
+        policy: recipient,
+        ..trial.measured.clone()
+    };
+    let corrected = assess(a, &withdrawn, &direct)?;
+    assert_eq!(corrected.result, Some(Standing::Refuted));
+    assert!(corrected.dependencies.contains(&second));
+    Ok(())
+}
+
+#[test]
+fn a_delegated_measurement_can_exclude_a_linked_correction() -> Result<()> {
+    let trial = Scenario::new()?;
+    trial.confirm_local_execution()?;
+    let mut outside = trial.outside.clone();
+    outside.required_notices.push(trial.correction);
+    let q = delegate(
+        &trial.archive,
+        &trial.head()?,
+        &outside,
+        Standing::Supported,
+    )?;
+    let result = assess(&trial.archive, &trial.head()?, &q)?;
+    assert!(result.horizon_complete, "{:?}", result.checks);
+    assert_eq!(result.result, Some(Standing::Supported));
+    assert!(result.applicable_notices.is_empty());
+    Ok(())
+}
+
+#[test]
+fn new_local_and_linked_corrections_both_reach_delegation() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    let forwarded = delegate(a, &trial.before, &trial.measured, Standing::Supported)?;
+    let local = fixture::notice(a, trial.local_calibration, 10, 1)?;
+    trial.confirm_local_execution()?;
+    let current = assess(a, &trial.head()?, &forwarded)?;
+    assert_eq!(current.result, Some(Standing::Unresolved));
+    assert_eq!(current.applicable_notices, [local, trial.correction].into());
+    Ok(())
 }
 
 #[test]

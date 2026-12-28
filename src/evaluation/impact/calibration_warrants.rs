@@ -120,7 +120,7 @@ impl<'a> CalibrationWarrants<'a> {
                 });
             users.extend(
                 identities
-                    .affected_uses(evidence, id, correction, candidates, budget)?
+                    .affected_uses(evidence, id, correction, candidates, budget, None)?
                     .collect_into(frontier),
             );
         }

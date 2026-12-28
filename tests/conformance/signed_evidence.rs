@@ -369,7 +369,7 @@ fn grader_requires_the_exact_notice_and_review_evidence_even_when_verdicts_match
 fn another_admitted_editor_can_sign_the_same_judgement() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let name = "manuscript-s0/reading";
-    let (suite, cases, mut key) = editable_case(dir.path(), name)?;
+    let (suite, mut cases, mut key) = editable_case(dir.path(), name)?;
     let mut reports = run(&suite, &cases)?;
     let entry = reports.get_mut(name).unwrap();
     let (archive, _) = Archive::open_verified(
@@ -384,6 +384,7 @@ fn another_admitted_editor_can_sign_the_same_judgement() -> Result<()> {
     assert_ne!(other, review.signature);
     entry.head = archive.snapshot_id("both admitted editors", [entry.head].into())?;
     key[name]["head"] = json!(entry.head);
+    cases.get_mut(name).unwrap().head = entry.head;
     r.dependencies.remove(&review.signature);
     r.dependencies.insert(other);
     review.signature = other;

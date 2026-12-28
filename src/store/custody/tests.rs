@@ -721,7 +721,7 @@ fn private_mapping_links_do_not_enter_published_proofs() -> Result<()> {
         origin.extract(head, &path, selection, Default::default())?;
         let copy = Archive::open_for_read(&path)?;
         assert!(copy.raw(mapping)?.is_none());
-        let descriptor = copy.descriptor(head, false)?.unwrap();
+        let descriptor = copy.descriptor(head, Descriptor::Header)?.unwrap();
         assert!(
             !descriptor.unresolved.contains(&internal),
             "disclosed a private endpoint"

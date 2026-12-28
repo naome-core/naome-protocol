@@ -1,0 +1,4 @@
+kind: change
+body: A helper called while computing the source of a mapping remains a required admission even if the destination only lists it as an unused import.
+custom:
+  area: Science

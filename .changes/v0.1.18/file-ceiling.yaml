@@ -1,0 +1,4 @@
+kind: change
+body: The suite and grade help now shows the 256 MiB limit per archive alongside the total byte limit.
+custom:
+  area: CLI

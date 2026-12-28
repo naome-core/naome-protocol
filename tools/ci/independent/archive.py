@@ -1,5 +1,6 @@
 """Independent reader and writer for bounded .nao interoperability studies."""
 
+import re
 import sqlite3
 import zlib
 from bisect import bisect_right
@@ -55,6 +56,11 @@ class Paths:
 
     def lookup(self, root, key, expected, inventory=True):
         require(list(self.walk(root, search=key, inventory=inventory)) == [(key, expected)], "missing binding")
+
+    def binding(self, desc, member):
+        rows = list(self.walk(desc["tree"], search="o/" + member, inventory=False))
+        require(len(rows) == 1, "missing access path")
+        return rows[0][1]
 
     def permission(self, desc, item):
         grant = item["access"]
@@ -147,8 +153,9 @@ def write(path, archive, *, omit=(), members=()):
         db.executescript(p.spec["generated"]["archive_schema"])
         db.executemany("INSERT INTO custody_pages VALUES(?, ?)", ((k, compact(v)) for k, v in pages.items()))
         for key, desc in history.items():
+            rebuilt = -1 if members or (omit and key != head) else int(not omit)
             db.execute("INSERT INTO custody_heads VALUES(?, ?, ?)",
-                       (key, canonical(p, "Head", desc), not omit and not members))
+                       (key, canonical(p, "Head", desc), rebuilt))
             if not (omit or members):
                 db.executemany("INSERT INTO custody_jumps VALUES(?, ?, ?)",
                                ((key, i, ancestor) for i, ancestor in enumerate(desc["ancestors"])))
@@ -169,6 +176,21 @@ def write(path, archive, *, omit=(), members=()):
         ))
 
 
+def schema(db):
+    # This edition's entire schema uses only bare words, integers and punctuation.
+    # Preserve token boundaries. Reject other syntax, including quoted names.
+    tokens = re.compile(r"--[^\n]*|/\*.*?\*/|[ \t\r\n\f]+|([A-Za-z0-9_]+|[.,();])|(.)", re.S)
+    query = "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name COLLATE NOCASE"
+    for sql, in db.execute(query):
+        require(isinstance(sql, str), "missing schema definition")
+        words = []
+        for word, invalid in tokens.findall(sql):
+            require(not invalid, "unsupported schema syntax")
+            if word:
+                words.append(word.lower())
+        yield words
+
+
 def inspect(p, path, head, members=()):
     """Verify only the requested pin. This reference implementation handles small fixtures."""
     caps = p.caps["archive"]
@@ -187,10 +209,9 @@ def inspect(p, path, head, members=()):
         require(db.execute("PRAGMA application_id").fetchone() == (caps["application_id"],), "application ID")
         require(db.execute("PRAGMA encoding").fetchone() == ("UTF-8",), "archive encoding")
         require(db.execute("PRAGMA journal_mode").fetchone() == ("delete",), "external journal")
-        catalog = "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name"
         with closing(sqlite3.connect(":memory:")) as model:
             model.executescript(p.spec["generated"]["archive_schema"])
-            require(list(db.execute(catalog)) == list(model.execute(catalog)), "schema does not match the edition")
+            require(list(schema(db)) == list(schema(model)), "schema does not match the edition")
 
         def fetch(query, *args):
             row = db.execute(query, args).fetchone()
@@ -247,9 +268,7 @@ def inspect(p, path, head, members=()):
                     parents.extend(group["parents"])
             ids, entries = paths.complete(desc), {}
             for key in ids:
-                bindings = list(paths.walk(desc["tree"], search="o/" + key, inventory=False))
-                require(len(bindings) == 1, "missing access path")
-                if bindings[0][1] == identifier(b"naome-review-withheld"):
+                if paths.binding(desc, key) == identifier(b"naome-review-withheld"):
                     continue
                 if db.execute("SELECT 1 FROM archive_omissions WHERE head=? AND member=?", (head, key)).fetchone():
                     continue
@@ -283,11 +302,12 @@ def inspect(p, path, head, members=()):
                         continue
                 except (ValueError, KeyError, TypeError):
                     continue
-                if db.execute("SELECT 1 FROM custody_heads WHERE id=?", (key,)).fetchone():
+                if db.execute("SELECT 1 FROM custody_heads WHERE id=? AND rebuilt IN (0,1)", (key,)).fetchone():
                     earlier = descriptor(key)
+                    # Check all earlier bindings, including absences. A later
+                    # grant cannot stand in for the earlier custody path.
                     for member in paths.complete(snapshot):
-                        if member in entries:
-                            paths.permission(earlier, entries[member])
+                        paths.binding(earlier, member)
         for item in entries.values():
             grant = entries.get(item["access"])
             require(grant and grant["access"] == p.public, "missing policy")

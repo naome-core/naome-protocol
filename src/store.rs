@@ -41,6 +41,12 @@ pub struct Closure {
 
 pub(crate) const EVIDENCE_DEPTH: usize = 48;
 
+/// A custom grant is itself a member under the public, self-bound grant.
+fn grant_chain(access: Id) -> impl Iterator<Item = Id> {
+    let public = Id::blob(PUBLIC);
+    std::iter::once(access).chain((access != public).then_some(public))
+}
+
 /// Keep traversal limits distinct from read failures without interpreting display messages.
 #[derive(Default)]
 pub(crate) struct DependencyWalk {

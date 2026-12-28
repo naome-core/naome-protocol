@@ -70,6 +70,14 @@ impl Fraction {
     }
 
     pub(super) fn plus(self, rhs: Self, subtract: bool) -> Result<Self> {
+        if self.1 == 1 && rhs.1 == 1 {
+            let exact = if subtract {
+                self.0.checked_sub(rhs.0)
+            } else {
+                self.0.checked_add(rhs.0)
+            };
+            return exact.map(Self::integer).context(Arithmetic);
+        }
         Self::reduce(if subtract {
             self.ratio() - rhs.ratio()
         } else {
@@ -78,6 +86,13 @@ impl Fraction {
     }
 
     pub(super) fn product(self, rhs: Self, divide: bool) -> Result<Self> {
+        if !divide && self.1 == 1 && rhs.1 == 1 {
+            return self
+                .0
+                .checked_mul(rhs.0)
+                .map(Self::integer)
+                .context(Arithmetic);
+        }
         ensure!(!divide || rhs != Self::ZERO, Arithmetic);
         Self::reduce(if divide {
             self.ratio() / rhs.ratio()
@@ -88,8 +103,12 @@ impl Fraction {
 
     pub(super) fn scale(self, factor: Self, offset: Self, inverse: bool) -> Result<Self> {
         ensure!(factor > Self::ZERO, Arithmetic);
-        if offset == Self::ZERO && factor == Self(1, 1) {
-            return Ok(self);
+        if offset == Self::ZERO {
+            return if factor == Self::integer(1) {
+                Ok(self)
+            } else {
+                self.product(factor, inverse)
+            };
         }
         Self::reduce(if inverse {
             (self.ratio() - offset.ratio()) / factor.ratio()
@@ -103,6 +122,10 @@ impl Ord for Fraction {
     fn cmp(&self, rhs: &Self) -> Ordering {
         if self.1 == rhs.1 {
             self.0.cmp(&rhs.0)
+        } else if let (Some(left), Some(right)) =
+            (self.0.checked_mul(rhs.1), rhs.0.checked_mul(self.1))
+        {
+            left.cmp(&right)
         } else {
             self.ratio().cmp(&rhs.ratio())
         }

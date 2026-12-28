@@ -1,3 +1,6 @@
+#[cfg(not(repository_tests))]
+compile_error!("Repository tests must include the private fixture-based checks.");
+
 pub mod fixture;
 mod measurement;
 pub mod proof;

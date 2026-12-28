@@ -183,6 +183,6 @@ pub(super) fn project(
     Ok(disclosure)
 }
 
-#[cfg(test)]
+#[cfg(all(test, repository_tests))]
 #[path = "../../tests/internal/projection.rs"]
 mod tests;

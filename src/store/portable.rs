@@ -2,7 +2,7 @@
 //! and the scope. A foreign catalog never decides which evidence to admit.
 use super::{
     Archive, Manifest, ObjectAvailability,
-    custody::{self, Head, Item, tree::Tree},
+    custody::{self, Descriptor, Head, Item, tree::Tree},
     insert, insert_bytes, inventory, point, scalar, validate,
 };
 use crate::{
@@ -309,7 +309,7 @@ impl Archive {
         let before = *limits;
         src.check_schema()?;
         let descriptor = src
-            .descriptor(head, false)?
+            .descriptor(head, Descriptor::Header)?
             .context(ArchiveFailure::PinMismatch)?;
         limits.charge(serde_json::to_vec(&descriptor)?.len())?;
         let mut report = ArchiveReport {
@@ -368,12 +368,16 @@ struct Admission<'a> {
 }
 
 impl Admission<'_> {
-    fn keep_descriptor(&mut self, h: &Head) -> Result<()> {
+    fn keep_descriptor(&mut self, h: &Head, evidence: Descriptor) -> Result<()> {
         let (manifest, data) = h.commitment()?;
         self.dst
             .db
-            .prepare_cached("INSERT OR IGNORE INTO custody_heads VALUES(?,?,0)")?
-            .execute(params![manifest.id()?, data])?;
+            .prepare_cached(
+                "INSERT INTO custody_heads VALUES(?,?,?)
+                ON CONFLICT(id) DO UPDATE SET rebuilt=excluded.rebuilt
+                WHERE rebuilt < excluded.rebuilt",
+            )?
+            .execute(params![manifest.id()?, data, evidence as i64])?;
         Ok(())
     }
 
@@ -431,7 +435,7 @@ impl Admission<'_> {
             (1..=custody::MEMBERS).contains(&ids.len()),
             ArchiveFailure::InvalidSelection
         );
-        self.keep_descriptor(h)?;
+        self.keep_descriptor(h, Descriptor::Header)?;
         let head = self.report.head;
         let native = self.src.registered_head(head)?;
         super::reachable(ids.iter().copied(), |id, pending| {
@@ -488,13 +492,13 @@ impl Admission<'_> {
 
     /// Keep a linked inventory as evidence, without registering an independent horizon.
     fn history(&mut self, id: Id, manifest: &Manifest) -> Result<()> {
-        let Some(h) = self.src.descriptor(id, false)? else {
+        let Some(h) = self.src.descriptor(id, Descriptor::Inventory)? else {
             self.report.missing_histories += 1;
             self.report.gap(id, "missing_history");
             return Ok(());
         };
         self.limits.charge(serde_json::to_vec(&h)?.len())?;
-        self.keep_descriptor(&h)?;
+        self.keep_descriptor(&h, Descriptor::Inventory)?;
         self.inventory(manifest)?;
         let admitted = self.dst.registered_head(id)?;
         manifest.pages(
@@ -556,6 +560,9 @@ impl Admission<'_> {
             }
             _ => None,
         };
+        // The public grant is also the access policy of every custom grant.
+        let exclude_all =
+            matches!(selection, Selection::Except(ids) if ids.contains(&Id::blob(PUBLIC)));
         let known = self.dst.registered_head(head)?;
         // A supplement can finish an earlier selection. Count only previous
         // ordinary admissions at this pin, never a point read or matching bytes
@@ -571,7 +578,7 @@ impl Admission<'_> {
                 let excluded = matches!(selection, Selection::Except(ids) if ids.contains(&id) || ids.contains(&access));
                 let gap = if access == custody::absent_policy() {
                     Some("absent")
-                } else if excluded || chosen.as_ref().is_some_and(|set| !set.contains(&id)) {
+                } else if exclude_all || excluded || chosen.as_ref().is_some_and(|set| !set.contains(&id)) {
                     Some("not_selected")
                 } else if self.src.omitted(head, id)? || self.src.point_only(id)? {
                     Some("withheld")
@@ -587,9 +594,7 @@ impl Admission<'_> {
                         self.withhold(head, id)?;
                     }
                 } else {
-                    self.dst.db.prepare_cached(
-                        "DELETE FROM archive_omissions WHERE head=? AND member=?"
-                    )?.execute(params![head, id])?;
+                    self.dst.mark_supplied(head, id)?;
                     self.report.supplied += 1;
                 }
                 Ok(())
@@ -609,16 +614,19 @@ impl Admission<'_> {
 
     fn grant_issue(&mut self, h: &Head, access: Id) -> Result<Option<&'static str>> {
         let head = self.report.head;
-        if self.tree.get(h.inventory, &access.to_string())? != Some(access)
-            || self.src.omitted(head, access)?
-            || self.src.point_only(access)?
-        {
-            return Ok(Some("missing_policy"));
+        for grant in super::grant_chain(access) {
+            if self.tree.get(h.inventory, &grant.to_string())? != Some(grant)
+                || self.src.omitted(head, grant)?
+                || self.src.point_only(grant)?
+            {
+                return Ok(Some("missing_policy"));
+            }
+            let binding = self.access(h, grant)?;
+            if binding == custody::absent_policy() {
+                return Ok(Some("missing_policy"));
+            }
+            ensure!(binding == Id::blob(PUBLIC), "invalid policy binding");
         }
-        ensure!(
-            self.access(h, access)? == Id::blob(PUBLIC),
-            "invalid policy binding"
-        );
         let Some((policy, outer)) = self.load(access)? else {
             return Ok(Some("unavailable_policy"));
         };
@@ -676,7 +684,7 @@ impl Admission<'_> {
         while let Some(id) = next {
             let desc = self
                 .src
-                .descriptor(id, false)?
+                .descriptor(id, Descriptor::Header)?
                 .context("missing custody predecessor")?;
             if id != self.report.head {
                 self.limits.charge(serde_json::to_vec(&desc)?.len())?;
@@ -694,7 +702,12 @@ impl Admission<'_> {
                 self.reference(h, slot.stream)?;
             }
             if !full {
-                self.keep_descriptor(&desc)?;
+                let evidence = if id == self.report.head {
+                    Descriptor::Inventory
+                } else {
+                    Descriptor::Header
+                };
+                self.keep_descriptor(&desc, evidence)?;
             }
             next = desc.parent;
             chain.push(id);
@@ -706,7 +719,7 @@ impl Admission<'_> {
         for pin in chain.into_iter().rev() {
             let d = self
                 .src
-                .descriptor(pin, false)?
+                .descriptor(pin, Descriptor::Header)?
                 .context("missing custody descriptor")?;
             let mut items = Vec::new();
             let mut total = 0;
@@ -728,9 +741,14 @@ impl Admission<'_> {
                 );
                 items.push(Item { member, bytes });
             }
-            let rebuilt =
-                self.dst
-                    .admit_batch(&d.source, d.parent, &items, &d.origins, d.bootstrap)?;
+            let rebuilt = self.dst.admit_batch(
+                &d.source,
+                d.parent,
+                &items,
+                &d.origins,
+                d.bootstrap,
+                Some((self.report.head, self.limits)),
+            )?;
             ensure!(rebuilt.head == pin, "inconsistent derived custody tree");
         }
         Ok(())

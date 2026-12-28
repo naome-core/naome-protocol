@@ -6,20 +6,22 @@ use super::{
 };
 use crate::evaluation::ReceiptBranch;
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Values use reference units. The signed occurrence retains the reported
-/// precision and the original source locators, including for a missing value.
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
-#[serde(deny_unknown_fields)]
-pub struct Report {
-    pub occurrence: Id,
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub values: BTreeMap<String, Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::sets")]
-    pub sources: BTreeMap<String, BTreeSet<Id>>,
+crate::profile::unique_json::json_object! {
+    /// Values use reference units. The signed occurrence retains the reported
+    /// precision and the original source locators, including for a missing value.
+    #[derive(Clone, Debug, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+    #[serde(deny_unknown_fields)]
+    pub struct Report {
+        pub occurrence: Id,
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub values: BTreeMap<String, Value>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::sets")]
+        pub sources: BTreeMap<String, BTreeSet<Id>>,
+    }
 }
 
 impl Document {
@@ -84,7 +86,13 @@ impl Engine<'_> {
         ensure!(
             claim.fields.keys().all(|k| matches!(
                 k.as_str(),
-                "predicate" | "values" | "witnesses" | "mode" | "event" | "statement"
+                "predicate"
+                    | "score_only"
+                    | "values"
+                    | "witnesses"
+                    | "mode"
+                    | "event"
+                    | "statement"
             )) && claim
                 .inputs
                 .iter()
@@ -120,7 +128,7 @@ impl Engine<'_> {
         let mut reports = Vec::new();
         for record in argument.roles("outcome") {
             self.spend(1)?;
-            let doc = self.document(record)?;
+            let doc = self.observation(record)?;
             ensure!(
                 doc.kind == Kind::Occurrence && doc.same_context(claim),
                 OutsideScope
@@ -151,10 +159,12 @@ impl Engine<'_> {
                     && required.iter().all(|(k, ids)| sources.get(k) == Some(ids)),
                 SourceMismatch(record)
             );
-            ensure!(
-                expected.as_ref().is_none_or(|e| e == &values),
-                ConclusionMismatch
-            );
+            if let Some(expected) = &expected {
+                ensure!(expected.keys().eq(values.keys()), ConclusionMismatch);
+                for (left, right) in expected.values().zip(values.values()) {
+                    ensure!(self.same(left, right)?, ConclusionMismatch);
+                }
+            }
             for v in values.values() {
                 ensure!(
                     self.run(program, std::slice::from_ref(v), 0, None)?

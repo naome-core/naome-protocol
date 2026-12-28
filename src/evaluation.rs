@@ -8,7 +8,7 @@ pub use coverage_session::{AssessmentSession, NoticeScanWork};
 pub(crate) mod dependency_correction;
 mod impact;
 mod inventory;
-#[cfg(test)]
+#[cfg(all(test, repository_tests))]
 #[path = "../tests/internal/manifest.rs"]
 mod manifest_tests;
 mod measurement;
@@ -129,63 +129,69 @@ pub(crate) fn validate_query(query: &Query) -> Result<()> {
     }
     Ok(())
 }
-#[derive(PartialEq, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Check {
-    pub test: String,
-    pub status: Status,
-    pub basis: String,
-    pub inputs: Vec<Id>,
+crate::profile::unique_json::json_object! {
+    #[derive(PartialEq, Debug, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Check {
+        pub test: String,
+        pub status: Status,
+        pub basis: String,
+        pub inputs: Vec<Id>,
+    }
 }
-#[derive(PartialEq, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Receipt {
-    pub checks: Vec<Check>,
-    /// Present only for ordinary claim assessments.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub result: Option<Standing>,
-    /// The primary result for an explicitly selected judgment method.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub judgment: Option<crate::science::Judgment>,
-    /// Recipient-selected interpretation of the checked arguments, when requested and available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub synthesis: Option<crate::science::Synthesis>,
-    /// Named, non-voting interpretations. An open method never inherits a sibling's result.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub interpretations: BTreeMap<String, crate::science::Judgment>,
-    /// Gaps found only while checking secondary methods alongside a primary judgment.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::sets")]
-    pub synthesis_frontier: BTreeMap<Id, BTreeSet<Id>>,
-    pub horizon_complete: bool,
-    pub branches: Vec<ReceiptBranch>,
-    pub argument_evidence: Vec<ArgumentEvidence>,
-    pub open_tasks: OpenTasks,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub dependencies: BTreeSet<Id>,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub visible_notices: BTreeSet<Id>,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub applicable_notices: BTreeSet<Id>,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub frontier: BTreeSet<Id>,
-    /// First inclusive record in the unexamined suffix at the receipt's pinned horizon.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unscanned_records_from: Option<Id>,
-    /// Coverage state when the policy delegates classification of absent records.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notice_search: Option<NoticeSearch>,
+crate::profile::unique_json::json_object! {
+    #[derive(PartialEq, Debug, Default, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Receipt {
+        pub checks: Vec<Check>,
+        /// Present only for ordinary claim assessments.
+        #[serde(deserialize_with = "Option::deserialize")]
+        pub result: Option<Standing>,
+        /// The primary result for an explicitly selected judgment method.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub judgment: Option<crate::science::Judgment>,
+        /// Recipient-selected interpretation of the checked arguments, when requested and available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub synthesis: Option<crate::science::Synthesis>,
+        /// Named, non-voting interpretations. An open method never inherits a sibling's result.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub interpretations: BTreeMap<String, crate::science::Judgment>,
+        /// Gaps found only while checking secondary methods alongside a primary judgment.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::sets")]
+        pub synthesis_frontier: BTreeMap<Id, BTreeSet<Id>>,
+        pub horizon_complete: bool,
+        pub branches: Vec<ReceiptBranch>,
+        pub argument_evidence: Vec<ArgumentEvidence>,
+        pub open_tasks: OpenTasks,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub dependencies: BTreeSet<Id>,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub visible_notices: BTreeSet<Id>,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub applicable_notices: BTreeSet<Id>,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub frontier: BTreeSet<Id>,
+        /// First inclusive record in the unexamined suffix at the receipt's pinned horizon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unscanned_records_from: Option<Id>,
+        /// Coverage state when the policy delegates classification of absent records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub notice_search: Option<NoticeSearch>,
+    }
 }
-#[derive(PartialEq, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NoticeSearch {
-    pub complete: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(deserialize_with = "classifications")]
-    pub classified_records: Option<BTreeMap<Id, Id>>,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub unresolved_records: BTreeSet<Id>,
+crate::profile::unique_json::json_object! {
+    #[derive(PartialEq, Debug, Default, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct NoticeSearch {
+        pub complete: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "classifications")]
+        pub classified_records: Option<BTreeMap<Id, Id>>,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub unresolved_records: BTreeSet<Id>,
+    }
 }
 fn classifications<'de, D: serde::Deserializer<'de>>(
     input: D,
@@ -231,17 +237,19 @@ impl Receipt {
 }
 pub type Evaluation<'a> = EvaluationContext<'a, 'a>;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignedTestRule {
-    predicate: String,
-    polarity: String,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    required: BTreeSet<String>,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    scientific: BTreeSet<String>,
-    exemptions: BTreeMap<String, String>,
-    role: String,
+crate::profile::unique_json::json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct SignedTestRule {
+        predicate: String,
+        polarity: String,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        required: BTreeSet<String>,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        scientific: BTreeSet<String>,
+        exemptions: BTreeMap<String, String>,
+        role: String,
+    }
 }
 
 pub struct EvaluationContext<'a, 'db> {
@@ -403,7 +411,59 @@ impl<'db> EvaluationContext<'_, 'db> {
         let n = &self.evidence.inventory.documents[&id];
         let notice = Notice(n);
         let scope = n.scope.as_str();
-        let Ok(signature) = self.signed(id, scope, "notice") else {
+        let uses = |target| {
+            (scope == use_scope)
+                .then(|| measurement(target))
+                .into_iter()
+                .flatten()
+                .chain((scope != use_scope).then(MeasurementUse::default))
+        };
+        // A counter-notice against one signature can be valid for just one
+        // use. Do not let a different event defeat the witness here.
+        let mut authorities = BTreeMap::new();
+        let mut selected = None;
+        let mut uncertain = false;
+        let mut applicability = WithdrawalApplicability::Excluded;
+        for &target in targets {
+            for usage in uses(target) {
+                let authority = authorities.entry(usage).or_insert_with(|| {
+                    self.evidence
+                        .inventory
+                        .notice_signature(id, self.trusted("notice").ok(), usage)
+                });
+                let signature = match authority {
+                    Ok(Some(signature)) => *signature,
+                    Ok(None) => continue,
+                    Err(blockers) => {
+                        if notice.blocks_use(scope, usage) {
+                            uncertain = true;
+                            withdrawals
+                                .unresolved_notices
+                                .extend(blockers.iter().copied());
+                        }
+                        continue;
+                    }
+                };
+                let effect = if notice.action() == Some("withdraw") {
+                    let effect = notice.withdrawal(scope, usage);
+                    withdrawals.record(id, target, &effect);
+                    effect
+                } else {
+                    WithdrawalApplicability::Applies
+                };
+                if selected.is_none()
+                    || matches!(applicability, WithdrawalApplicability::Excluded)
+                    || matches!(effect, WithdrawalApplicability::Applies)
+                {
+                    applicability = effect;
+                    selected = Some(signature);
+                }
+            }
+        }
+        if uncertain && !matches!(applicability, WithdrawalApplicability::Applies) {
+            anyhow::bail!("required notice applicability unknown");
+        }
+        let Some(signature) = selected else {
             out.check(
                 "notice authority",
                 Status::Fail,
@@ -418,27 +478,6 @@ impl<'db> EvaluationContext<'_, 'db> {
         if action == "withdraw" {
             let mut inputs = vec![id, signature];
             inputs.extend_from_slice(targets);
-            // One notice can cover several reports with different coordinates.
-            // Keep each exclusion for review. A definite match takes priority
-            // over an unknown use, which in turn precludes complete exclusion.
-            let mut applicability = WithdrawalApplicability::Excluded;
-            for &target in targets {
-                // A local argument cannot supply coordinates for another study.
-                let uses = (scope == use_scope).then(|| measurement(target));
-                for usage in uses
-                    .into_iter()
-                    .flatten()
-                    .chain((scope != use_scope).then(MeasurementUse::default))
-                {
-                    let effect = notice.withdrawal(scope, usage);
-                    withdrawals.record(id, target, &effect);
-                    if matches!(applicability, WithdrawalApplicability::Excluded)
-                        || matches!(effect, WithdrawalApplicability::Applies)
-                    {
-                        applicability = effect;
-                    }
-                }
-            }
             match applicability {
                 WithdrawalApplicability::Applies => {}
                 WithdrawalApplicability::Excluded => {
@@ -1114,6 +1153,7 @@ fn assess_in(
                 arg,
                 argument.as_ref().ok().copied(),
                 binding.as_ref().and_then(|b| b.as_ref().ok()),
+                None,
             )?;
             let evidence = &walk.closure;
             out.dependencies.extend(&evidence.visited);
@@ -1130,7 +1170,15 @@ fn assess_in(
                     let notice = &view.evidence.inventory.documents[&id];
                     if notice.scope == c.scope
                         && notice.text_field("reason").is_some_and(|s| !s.is_empty())
-                        && view.signed(id, &c.scope, "notice").is_ok()
+                        && view
+                            .evidence
+                            .inventory
+                            .notice_signature(
+                                id,
+                                view.trusted("notice").ok(),
+                                MeasurementUse::default(),
+                            )
+                            .is_ok_and(|sig| sig.is_some())
                     {
                         assessment
                             .withdrawals

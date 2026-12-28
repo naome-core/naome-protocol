@@ -2,7 +2,6 @@
 use super::*;
 use crate::store::custody::{BATCH_BYTES, BLOCK, Federation, Item, MEMBERS, Position};
 use anyhow::Context;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 // DeferredArgs constructs this command group outside the top-level parser's stack frame.
@@ -93,19 +92,23 @@ pub enum Command {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    id: Id,
-    access: Id,
-    position: Option<Position>,
-    file: PathBuf,
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        id: Id,
+        access: Id,
+        position: Option<Position>,
+        file: PathBuf,
+    }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Locator {
-    head: Id,
-    db: PathBuf,
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Locator {
+        head: Id,
+        db: PathBuf,
+    }
 }
 
 #[derive(Serialize)]

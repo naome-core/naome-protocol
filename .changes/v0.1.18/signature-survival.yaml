@@ -1,0 +1,4 @@
+kind: change
+body: A signed notice loses effect when all its admitted signatures are withdrawn. A second surviving signature can still establish the notice or a calibration identity.
+custom:
+  area: Evidence

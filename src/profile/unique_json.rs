@@ -376,6 +376,44 @@ impl<'de> Visitor<'de> for EnumFields {
     }
 }
 
+// A derived struct also accepts a positional sequence. These interfaces
+// require named fields. Forward the map directly, preserving duplicate keys
+// and exact numbers for the existing field decoders.
+macro_rules! json_object {
+    ($(#[doc = $doc:expr])* #[derive($($derive:path),*)] $(#[cfg_attr($($cfg:tt)*)])?
+        #[serde(deny_unknown_fields $(, $defaults:ident)?)]
+        $vis:vis struct $name:ident $(<$($param:ident),+>)? { $($fields:tt)* }) => {
+        $(#[doc = $doc])*
+        #[derive($($derive),*)]
+        $(#[cfg_attr($($cfg)*)])?
+        #[serde(deny_unknown_fields $(, $defaults)?)]
+        $vis struct $name $(<$($param),+>)? { $($fields)* }
+
+        impl<'de $($(, $param: serde::Deserialize<'de>)+)?> serde::Deserialize<'de> for $name $(<$($param),+>)? {
+            fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+                struct Object<T>(std::marker::PhantomData<T>);
+                impl<'de $($(, $param: serde::Deserialize<'de>)+)?> serde::de::Visitor<'de> for Object<$name $(<$($param),+>)?> {
+                    type Value = $name $(<$($param),+>)?;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str(concat!("a ", stringify!($name), " object"))
+                    }
+                    fn visit_map<Fields: serde::de::MapAccess<'de>>(self, map: Fields) -> Result<Self::Value, Fields::Error> {
+                        type Target $(<$($param),+>)? = $name $(<$($param),+>)?;
+                        #[derive(serde::Deserialize)]
+                        $(#[cfg_attr($($cfg)*)])?
+                        // Defaults belong to the target, not to the remote decoder.
+                        #[serde(remote = "Target", deny_unknown_fields $(, $defaults, bound(deserialize = ""))?)]
+                        struct Decoder $(<$($param),+>)? { $($fields)* }
+                        Decoder::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    }
+                }
+                input.deserialize_map(Object(std::marker::PhantomData::<Self>))
+            }
+        }
+    };
+}
+pub(crate) use json_object;
+
 // Serde buffers tagged and untagged enums before it visits their fields.
 // Own the real JSON keys before buffering, including from borrowed inputs.
 // Keep the generated decoder private and derive both directions together.

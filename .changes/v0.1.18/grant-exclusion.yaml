@@ -1,0 +1,4 @@
+kind: change
+body: Excluding the public grant also withholds members that depend on it through a custom grant.
+custom:
+  area: Archives

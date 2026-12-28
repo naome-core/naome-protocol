@@ -1,0 +1,4 @@
+kind: change
+body: A public key in a policy or a registered study must use lowercase hexadecimal. A noncanonical key cannot authorize evidence or establish independent control.
+custom:
+  area: Evidence

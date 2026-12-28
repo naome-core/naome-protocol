@@ -1,0 +1,4 @@
+kind: change
+body: Conformance cases and keys, receipts, signed test rules, assessment and review requests, study observations, equation cases, selector scopes and science limits require JSON objects with named fields. Positional arrays are rejected.
+custom:
+  area: JSON

@@ -59,13 +59,14 @@ pub(super) struct AdmittedIdentity {
 }
 
 #[derive(Default)]
-pub(super) struct LinkedUses {
+pub(super) struct LinkedUses<'a> {
+    pub(super) witnesses: BTreeMap<Id, (Id, &'a AdmittedIdentity)>,
     affected: BTreeSet<Id>,
     pub(super) unknown: BTreeSet<Id>,
     pub(super) evidence: DependencyWalk,
 }
 
-impl LinkedUses {
+impl LinkedUses<'_> {
     pub(super) fn collect_into(self, frontier: &mut BTreeSet<Id>) -> BTreeSet<Id> {
         frontier.extend(self.evidence.closure.frontier.into_keys());
         frontier.extend(self.unknown);
@@ -94,14 +95,6 @@ impl CalibrationIdentities {
         let mut decisions = BTreeMap::<_, BTreeMap<Id, IdentityStanding>>::new();
         for &check in evidence.inventory.identity_checks()? {
             let assertion = &evidence.inventory.documents[&check];
-            let Some(signature) = evidence.signature(
-                check,
-                &assertion.scope,
-                "calibration-identity",
-                identity_keys,
-            ) else {
-                continue;
-            };
             let Some((claim, [source, recipient])) = endpoints(evidence, assertion) else {
                 continue;
             };
@@ -115,17 +108,32 @@ impl CalibrationIdentities {
             if to.as_ref().is_ok_and(|to| to.scope != assertion.scope) || source == recipient {
                 continue;
             }
+            let scope = [&from.scope, &assertion.scope];
+            let endpoints = [source, recipient];
+            let Some(signature) = evidence
+                .signatures(
+                    check,
+                    &assertion.scope,
+                    "calibration-identity",
+                    identity_keys,
+                )
+                .find(|&signature| {
+                    !challenged(
+                        evidence,
+                        scope,
+                        endpoints,
+                        &[check, signature, claim].into(),
+                        &keys,
+                    )
+                })
+            else {
+                continue;
+            };
             let slot = decisions
                 .entry((source, &assertion.scope))
                 .or_default()
                 .entry(recipient)
                 .or_default();
-            let scope = [&from.scope, &assertion.scope];
-            let endpoints = [source, recipient];
-            let declaration = [check, signature, claim].into();
-            if challenged(evidence, scope, endpoints, &declaration, &keys) {
-                continue;
-            }
             match assertion.field::<Status>("status") {
                 Ok(Status::Fail) => slot.conflict = true,
                 Ok(Status::Unknown) => slot.pending = true,
@@ -170,7 +178,8 @@ impl CalibrationIdentities {
         notice: &Document,
         candidates: impl IntoIterator<Item = Id>,
         budget: usize,
-    ) -> Result<LinkedUses> {
+        previous: Option<&BTreeSet<Id>>,
+    ) -> Result<LinkedUses<'_>> {
         let mut uses = LinkedUses::default();
         let Some(linked) = LinkedCalibrationNotice::parse(notice) else {
             return Ok(uses);
@@ -179,7 +188,17 @@ impl CalibrationIdentities {
             return Ok(uses);
         };
         let Some(signature) = self.foreign_keys.get(&notice.scope).and_then(|keys| {
-            evidence.signature(notice_id, &notice.scope, linked.signature_role(), keys)
+            let mut signatures =
+                evidence.signatures(notice_id, &notice.scope, linked.signature_role(), keys);
+            let first = signatures.next()?;
+            // Retain a still admitted witness from the signed decision.
+            previous
+                .and_then(|prior| {
+                    std::iter::once(first)
+                        .chain(signatures)
+                        .find(|sig| prior.contains(sig))
+                })
+                .or(Some(first))
         }) else {
             return Ok(uses);
         };
@@ -209,10 +228,13 @@ impl CalibrationIdentities {
             let Some(measurement) = measurement else {
                 continue;
             };
-            if measurement.required().is_err() {
-                uses.unknown.insert(id);
-            } else if !measurement.matches_mode(&proof.mode) {
+            let coordinates = measurement.required();
+            if matches!(coordinates, Ok((mode, _)) if mode != proof.mode) {
                 continue;
+            }
+            uses.witnesses.insert(proof.recipient, (signature, proof));
+            if coordinates.is_err() {
+                uses.unknown.insert(id);
             } else {
                 match linked.applicability(measurement) {
                     WithdrawalApplicability::Applies => {
@@ -343,8 +365,13 @@ fn challenged(
                     Some("withdraw" | "challenge" | "replace")
                 )
                 && targets.iter().any(|target| !endpoints.contains(target))
-                && view
-                    .signature(id, &notice.scope, "notice", trusted)
-                    .is_some()
+                && !matches!(
+                    view.inventory.notice_signature(
+                        id,
+                        Some(trusted),
+                        super::MeasurementUse::default()
+                    ),
+                    Ok(None)
+                )
         })
 }

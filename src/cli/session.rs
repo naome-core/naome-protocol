@@ -5,7 +5,6 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Result, ensure};
-use serde::Deserialize;
 use std::io::{BufRead, Read, Write};
 
 pub(super) const LINE_LIMIT: u64 = 64 * 1024;
@@ -14,11 +13,13 @@ pub(super) const LINE_LIMIT: u64 = 64 * 1024;
 #[error("session request exceeds {LINE_LIMIT} bytes")]
 pub(super) struct RequestTooLarge;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    head: Id,
-    query: QueryInput,
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        head: Id,
+        query: QueryInput,
+    }
 }
 
 pub(super) fn serve(

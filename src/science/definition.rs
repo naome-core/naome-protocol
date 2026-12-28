@@ -108,7 +108,10 @@ vocabulary! {
     "method" => Method(Body),
     "rule" => Rule(Body),
     "datatype" => Datatype(Constructors),
-    "assumption" => Assumption { value: serde_json::Value },
+    "assumption" => Assumption {
+        #[serde(deserialize_with = "crate::profile::unique_json::buffered")]
+        value: serde_json::Value,
+    },
     "evaluator" => Evaluator(Equations),
     "machine" => Machine { parameters: Vec<String> },
     "wasm" => Wasm { parameters: Vec<String>, abi: String, module: String },
@@ -203,6 +206,14 @@ impl Type {
         Ok(unit)
     }
 
+    pub fn check_symbol(&self, term: &str) -> Result<()> {
+        ensure!(
+            matches!(self, Self::Vocabulary(terms) if terms.contains(term)),
+            Incompatible
+        );
+        Ok(())
+    }
+
     // A predicate reads assessment evidence. Only the assessment entry
     // point may select it, never a function import or an ordinary call.
     pub fn function(self) -> Result<Rc<Program>> {
@@ -278,7 +289,9 @@ impl Engine<'_> {
         if let Some(t) = self.types.get(&id) {
             return Ok(t.clone());
         }
-        if import {
+        // A mapping binds a fresh set of types. It cannot undo a use of
+        // the same definition in another domain of this calculation.
+        if import && !self.trace.definitions.contains(&id) {
             self.inspected_only.insert(id);
         }
         let bound = self
@@ -440,6 +453,12 @@ impl Engine<'_> {
             } => {
                 ensure!(abi == super::WASM_ABI, Invalid);
                 let signature = Signature::bind(parameters, &mut links, self, child)?;
+                if let Some(output) = signature.output {
+                    ensure!(
+                        !matches!(self.types[&output], Type::Structure(_) | Type::Sequence(_)),
+                        Incompatible
+                    );
+                }
                 if !inspect_only {
                     ensure!(self.grants.wasm.contains_key(&id), UnapprovedModule(id));
                 }

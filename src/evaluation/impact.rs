@@ -198,18 +198,19 @@ impl InventoryReader<'_> {
         if let Some(mut correction) = input {
             if let Some(policy) = &selected_policy {
                 let keys = correction_keys(policy)?;
-                if let Some(inputs) = selector
-                    && evidence
-                        .signed_corrections(&keys, Some(&inputs))
-                        .next()
-                        .is_none()
-                {
+                if let Some(inputs) = selector {
                     correction.bind(
                         evidence,
                         policy,
                         budget,
-                        &inputs,
+                        inputs,
                         &ReadBudget::new(super::default_byte_limit()),
+                        |active| {
+                            evidence
+                                .signed_corrections(&keys, Some(active))
+                                .next()
+                                .is_some()
+                        },
                     );
                 }
                 result.correction_authority = evidence.correction_signature(&keys, notice, &n);
@@ -242,7 +243,7 @@ impl InventoryReader<'_> {
             })
             .unwrap_or_default();
         let linked_uses =
-            || identities.affected_uses(&evidence, notice, &n, docs.keys().copied(), budget);
+            || identities.affected_uses(&evidence, notice, &n, docs.keys().copied(), budget, None);
         if has_calibration {
             match (n.one("calibration"), correction_notice.calibration_limits()) {
                 (Ok(source), Ok(limits)) => {
@@ -464,6 +465,7 @@ fn trace_notice_impact(
         initial.intersection(&inputs).copied().all(excludes)
     };
     let mut dependents = BTreeMap::<Id, Vec<Id>>::new();
+    let mut imports = BTreeSet::new();
     let mut excluded_uses = BTreeSet::new();
     if withdrawal || calibration.is_some() {
         excluded_uses.extend(
@@ -512,6 +514,10 @@ fn trace_notice_impact(
             direct.insert(id);
         }
         let reports = std::cell::LazyCell::new(|| report_exclusions(id));
+        let mut imported = BTreeSet::new();
+        if withdrawal {
+            d.study_imports(docs, &mut imported);
+        }
         for edge in d.active_links() {
             if recorded.repeated(id, edge)
                 || (recorded.fields(id, edge) && !initial.contains(&edge.target))
@@ -544,10 +550,16 @@ fn trace_notice_impact(
             {
                 continue;
             }
+            if imported.contains(&edge.target)
+                && lookup(edge.target).is_some_and(|root| notice.in_scope(&root.scope))
+            {
+                imports.insert((edge.target, id));
+            }
             dependents.entry(edge.target).or_default().push(id);
         }
     }
     let mut reached_without_impact = BTreeSet::new();
+    let mut via_import = BTreeSet::new();
     let mut affected = linked_uses;
     affected.extend(initial);
     let mut pending: Vec<_> = affected.iter().copied().collect();
@@ -562,16 +574,22 @@ fn trace_notice_impact(
         }
         if let Some(children) = dependents.get(&id) {
             for &child in children {
+                // Only a path crossing an explicit import carries the
+                // source study's withdrawal into a foreign argument. Its
+                // local coordinates cannot exclude the imported use.
+                let newly_imported = (via_import.contains(&id) || imports.contains(&(id, child)))
+                    && via_import.insert(child);
                 // An unaffected use can still carry premises into another
                 // argument, which evaluates them in its own context.
-                let newly_reached = if !excluded_uses.contains(&child)
-                    && (propagates || docs[&child].kind == Kind::Argument)
+                let newly_reached = if (newly_imported && !notice.in_scope(&docs[&child].scope))
+                    || (!excluded_uses.contains(&child)
+                        && (propagates || docs[&child].kind == Kind::Argument))
                 {
                     affected.insert(child)
                 } else {
                     withdrawal && !affected.contains(&child) && reached_without_impact.insert(child)
                 };
-                if newly_reached {
+                if newly_reached || newly_imported {
                     pending.push(child);
                 }
             }

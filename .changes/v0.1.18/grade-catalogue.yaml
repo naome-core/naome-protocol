@@ -1,0 +1,4 @@
+kind: change
+body: Grading checks the submitted snapshot against the catalogue and the answer key. A catalogue query with repeated previous receipts, repeated required notices or excessive limits fails validation even when the submission repeats it.
+custom:
+  area: Conformance

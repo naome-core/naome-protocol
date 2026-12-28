@@ -2,6 +2,15 @@ use super::*;
 use naome_protocol::science::Permissions;
 
 impl Study {
+    fn correction_policy(&self, source: Id, grants: Permissions) -> Result<Id> {
+        let mut policy = grants.document("reader", &self.definitions)?;
+        policy.fields.insert(
+            "input_correction_keys".into(),
+            json!({SCOPE:{(source.to_string()):[crate::support::fixture::public_key(9)]}}),
+        );
+        self.db.document(&policy, self.access)
+    }
+
     pub(super) fn count(&mut self) -> Result<Id> {
         let dim = self.define_for("*", json!({"type":"dimension","powers":[]}), vec![])?;
         self.define_for(
@@ -227,6 +236,10 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
         json!({"question":"How many are separate?"}),
         vec![],
     )?;
+    let unresolved_method = s.undecided(qty)?;
+    let other = s.quantity()?;
+    let other_unit = s.unit(other, [1, 1])?;
+    let incompatible = s.undecided(other)?;
     let map = |scope, adjustment| {
         s.put(Kind::Mapping,
         json!({"source_subject":"subsample","source_scope":scope,"basis":"Remove the overlapping observations."}),
@@ -234,11 +247,17 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
     };
     let local = s.number(unit, 1)?;
     let good = map("survey", local)?;
+    let pending = map("survey", s.derive(unresolved_method, &[("x", local)])?)?;
+    let wrong = map(
+        "survey",
+        s.derive(incompatible, &[("x", s.number(other_unit, 1)?)])?,
+    )?;
+    let no_mapping = s.policy(None)?;
     let incorrect = map("other", local)?;
     let leak = map("survey", original)?;
     let unapproved = map("survey", s.number(unit, 2)?)?;
     let policy = Permissions {
-        mappings: vec![good, incorrect, leak],
+        mappings: vec![good, incorrect, leak, pending, wrong],
         ..Default::default()
     }
     .document("reviewer", &s.definitions)?;
@@ -264,6 +283,15 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
     assert_eq!(result.mappings[&good], original);
     assert!(result.sources.contains(&(original, raw)));
     assert!(result.definitions.contains(&foreign));
+    let unknown = compute(pending)?;
+    assert_eq!(json!(unknown.value)["type"], "unknown");
+    assert_eq!(unknown.mappings[&pending], original);
+    assert_eq!(unknown.sources, result.sources);
+    rejects(compute(wrong), Problem::Incompatible)?;
+    rejects(
+        s.db.compute(head, no_mapping, pending, None, 1000),
+        Problem::UnadmittedMapping(pending),
+    )?;
     rejects(compute(incorrect), Problem::OutsideScope)?;
     rejects(compute(leak), Problem::OutsideScope)?;
     rejects(compute(unapproved), Problem::UnadmittedMapping(unapproved))?;
@@ -283,7 +311,7 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
             fixture::sign(&s.db, id, "survey", "notice", 6)?;
             Ok(id)
         };
-        withdraw(local)?;
+        let sibling = withdraw(local)?;
         let independent = s.db.snapshot_id("local adjustment", Default::default())?;
         checked(&s.db, independent, &q, Standing::Refuted)?;
         let withdrawn = withdraw(raw)?;
@@ -293,6 +321,7 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
         for db in [&s.db, &peer] {
             let report = checked(db, after.id()?, &q, Standing::Unresolved)?;
             assert!(report.applicable_notices.contains(&withdrawn));
+            imported_impact(db, after.id()?, &q, withdrawn, sibling)?;
         }
         checked(&s.db, head, &q, Standing::Refuted)?;
     }
@@ -478,19 +507,14 @@ fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -
     let conflicting = cite(selector, json!([0, 1]), [1, 2])?;
     let invalid = cite(selector, Value::Null, [2, 3])?;
     let unbound = cite(declared, json!([0, 1]), [1, 2])?;
-    let mut policy = Permissions {
-        selectors: vec![selector, declared],
-        require_source_bytes: true,
-        ..Default::default()
-    }
-    .document("reader", &study.definitions)?;
-    policy.fields.insert(
-        "input_correction_keys".into(),
-        json!({SCOPE:{
-            (source.to_string()):[fixture::public_key(9)]
-        }}),
-    );
-    let policy = study.db.document(&policy, study.access)?;
+    let policy = study.correction_policy(
+        source,
+        Permissions {
+            selectors: vec![selector, declared],
+            require_source_bytes: true,
+            ..Default::default()
+        },
+    )?;
     let queries = [first, second, conflicting, unbound]
         .map(|x| study.query(positive, x, policy))
         .into_iter()
@@ -601,27 +625,22 @@ fn check_whole_source(file: bool) -> Result<()> {
         json!({}),
         vec![link("observation", reported), link("audit-source", auditor)],
     )?;
-    let mut policy = Permissions {
-        selectors: vec![loc],
-        auditors: vec![auditor],
-        wasm: vec![(
-            auditor,
-            naome_protocol::science::WasmGrant {
-                pages: 2,
-                fuel: 1000,
-            },
-        )],
-        require_source_bytes: true,
-        ..Default::default()
-    }
-    .document("reader", &study.definitions)?;
-    policy.fields.insert(
-        "input_correction_keys".into(),
-        json!({SCOPE:{
-            (source.to_string()):[fixture::public_key(9)]
-        }}),
-    );
-    let policy = study.db.document(&policy, study.access)?;
+    let policy = study.correction_policy(
+        source,
+        Permissions {
+            selectors: vec![loc],
+            auditors: vec![auditor],
+            wasm: vec![(
+                auditor,
+                naome_protocol::science::WasmGrant {
+                    pages: 2,
+                    fuel: 1000,
+                },
+            )],
+            require_source_bytes: true,
+            ..Default::default()
+        },
+    )?;
     // A copy must match the entire original value, regardless of its locator.
     let copy = study.put(
         Kind::Occurrence,
@@ -632,16 +651,13 @@ fn check_whole_source(file: bool) -> Result<()> {
             link("unit", unit),
         ],
     )?;
-    let mut copy_policy = Permissions {
-        selectors: vec![loc],
-        ..Default::default()
-    }
-    .document("reader", &study.definitions)?;
-    copy_policy.fields.insert(
-        "input_correction_keys".into(),
-        json!({SCOPE:{(reported.to_string()):[fixture::public_key(9)]}}),
-    );
-    let copy_policy = study.db.document(&copy_policy, study.access)?;
+    let copy_policy = study.correction_policy(
+        reported,
+        Permissions {
+            selectors: vec![loc],
+            ..Default::default()
+        },
+    )?;
     let copy_query = study.query(positive, copy, copy_policy)?;
     let query = study.query(positive, interpreted, policy)?;
     let audit_query = study.query(positive, audit, policy)?;
@@ -799,6 +815,119 @@ fn json_data_preserve_the_original_source_and_distinguish_exact_operands() -> Re
         assert_eq!(read_back, report);
         checked(db, head, &same, Standing::Supported)?;
         checked(db, head, &different, Standing::Refuted)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_auditor_sees_both_sequences_and_preserves_the_reported_value() -> Result<()> {
+    let mut study = Study::new()?;
+    let count = study.count()?;
+    let sequence = study.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
+    let first = study.define(
+        json!({"type":"method","parameters":["s"],"steps":[
+            {"op":"input","name":"s"},{"op":"at","sequence":0,"index":0}
+        ]}),
+        vec![
+            named("parameter", "s", sequence),
+            link("result-type", count),
+        ],
+    )?;
+    let mut checker = |op| {
+        study.define(
+            json!({"type":"rule","parameters":["raw","reported"],"steps":[
+                {"op":"input","name":"raw"},{"op":"input","name":"reported"},
+                {"op":"at","sequence":0,"index":0},{"op":"at","sequence":1,"index":0},
+                {"op":op,"left":3,"right":2}
+            ]}),
+            vec![
+                named("parameter", "raw", sequence),
+                named("parameter", "reported", sequence),
+            ],
+        )
+    };
+    let same = checker("equal")?;
+    let greater = checker("greater")?;
+    let unit = study.unit(count, [1, 1])?;
+    let threshold = study.above(count, unit, 8)?;
+    let denied = study.policy(None)?;
+    let policy = study.grants(Permissions {
+        auditors: vec![same, greater],
+        require_source_bytes: true,
+        require_audit: true,
+        ..Default::default()
+    })?;
+    let blob = study.db.blob(&[7], study.access)?.id;
+    let mut inputs = vec![];
+    for (n, test, valid) in [
+        (7, same, true),
+        (9, same, false),
+        (9, greater, true),
+        (7, greater, false),
+    ] {
+        let observation = study.put(
+            Kind::Occurrence,
+            json!({"value":[n]}),
+            vec![link("type", sequence), link("source-input", blob)],
+        )?;
+        let audited = study.put(
+            Kind::Derivation,
+            json!({}),
+            vec![link("observation", observation), link("audit-source", test)],
+        )?;
+        let id = study.derive(first, &[("s", audited)])?;
+        let query = study.query(threshold, id, policy)?;
+        inputs.push((n, test, valid, observation, audited, id, query));
+    }
+    let head = study
+        .db
+        .snapshot_id("sequence audits", Default::default())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, head)?;
+    for db in [&study.db, &peer] {
+        for &(n, test, valid, observation, audited, id, ref query) in &inputs {
+            rejects(
+                db.compute(head, denied, id, None, 1000),
+                Problem::UnadmittedAuditor(test),
+            )?;
+            let value = db.compute(head, policy, id, None, 1000);
+            if valid {
+                let result = value?;
+                assert_eq!(json!(result.value)["value"], json!([n, 1]));
+                assert_eq!(
+                    result.derivations[&audited],
+                    naome_protocol::science::Value::Group {
+                        schema: sequence,
+                        record: observation
+                    }
+                );
+                assert_eq!(result.audits[&observation], [test].into());
+                assert_eq!(result.source_reads[&observation].byte_range, [0, 1]);
+                assert!(result.sources.contains(&(observation, blob)));
+                assert!(!result.matched_source_bytes.contains(&observation));
+                assert_eq!(
+                    db.compute(head, policy, id, None, result.operations)?,
+                    result
+                );
+                rejects(
+                    db.compute(head, policy, id, None, result.operations - 1),
+                    Problem::Budget,
+                )?;
+                checked(
+                    db,
+                    head,
+                    query,
+                    if n > 8 {
+                        Standing::Supported
+                    } else {
+                        Standing::Refuted
+                    },
+                )?;
+            } else {
+                rejects(value, Problem::AuditFailed(observation))?;
+                unresolved(db, head, query, Problem::AuditFailed(observation))?;
+            }
+        }
     }
     Ok(())
 }

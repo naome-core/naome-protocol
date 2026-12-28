@@ -368,6 +368,15 @@ fn current_review_follows_the_selected_origin_and_its_scoped_withdrawal() -> Res
     };
     withdraw(trial.control, None)?;
     withdraw(origins[0], Some([3, 5]))?;
+    let uncertain = put(
+        &archive,
+        Kind::Notice,
+        &argument.subject,
+        scope,
+        json!({"action":"withdraw","reason":"Uncertain use","interval":[5,3]}),
+        vec![link("target", origins[0])],
+    )?;
+    fixture::sign(&archive, uncertain, scope, "notice", 6)?;
     let assessed_at =
         archive.snapshot_id("unrelated and later-event withdrawals", Default::default())?;
     let (receipt, result) = archive.assess_and_deposit(assessed_at, &query)?;
@@ -402,6 +411,19 @@ fn current_review_follows_the_selected_origin_and_its_scoped_withdrawal() -> Res
         );
         if cases.len() == 2 {
             assert_rejected(&review.rows[0], RejectionCode::ReassessmentRequired);
+        } else {
+            let authority = fixture::sign(&archive, uncertain, scope, "notice", 9)?;
+            let next = archive.snapshot("another witness survives", Default::default())?;
+            assert_eq!(
+                archive.verify_origin(&next, receipt, "synthetic")?,
+                [origins[1]].into()
+            );
+            withdraw(authority, None)?;
+            let next = archive.snapshot("uncertain witness withdrawn", Default::default())?;
+            assert_eq!(
+                archive.verify_origin(&next, receipt, "synthetic")?,
+                [origins[0]].into()
+            );
         }
         withdraw(selected, None)?;
     }
@@ -1085,6 +1107,50 @@ fn review_cli(path: &std::path::Path, request: &ReviewRequest) -> Result<serde_j
     let dir = path.parent().unwrap();
     std::fs::write(dir.join("review.json"), serde_json::to_vec(request)?)?;
     support::run_json(dir, path, &["review", "review.json"])
+}
+
+#[test]
+fn delegation_retains_outcome_exposure_without_claim_coordinates() -> Result<()> {
+    for early in [false, true] {
+        let db = Archive::memory()?;
+        let storage = OutcomeStorage::Raw {
+            earlier: RawJson::Compact(b""),
+            later: RawJson::Compact(b""),
+        };
+        let (mut request, _) = outcome_request(&db, early, false, storage)?;
+        let original = request.cases[0].receipt;
+        let signed = db.read_head(request.horizon, original, "read")?;
+        let claim = signed.one("claim")?;
+        let argument = db.read_head(request.horizon, signed.one("argument")?, "read")?;
+        fixture::sign(&db, original, &signed.scope, "assessor", 4)?;
+        let extra = fixture::bar(&db, Kind::Occurrence, json!({"result":"new"}), vec![])?;
+        let forwarded = fixture::bar(
+            &db,
+            Kind::Argument,
+            json!({"method":"delegated","origin":"synthetic"}),
+            vec![
+                link("claim", claim),
+                link("receipt", original),
+                link("release", argument.one("release")?),
+                link("outcome", extra),
+            ],
+        )?;
+        fixture::sign(&db, forwarded, &signed.scope, "data-origin", 7)?;
+        let head = db.snapshot_id("forwarded", [request.horizon].into())?;
+        let (receipt, result) =
+            db.assess_and_deposit(head, &fixture::query(claim, request.policy, &[forwarded])?)?;
+        assert_eq!(result.result, Some(Standing::Supported));
+        request.horizon = db.snapshot_id("forecast", [head].into())?;
+        request.cases[0].receipt = receipt;
+        let review = db.review_evidence(&request)?;
+        assert_eq!(
+            review.rows[0].rejection.as_ref().map(|r| r.code),
+            early.then_some(RejectionCode::OutcomeExposed),
+            "{:?}",
+            review.rows[0].rejection
+        );
+    }
+    Ok(())
 }
 
 fn check_outcome_cutoff(
@@ -2168,7 +2234,24 @@ fn comparison_checks_each_protected_tasks_declared_roles_at_precommitment() -> R
     .into();
     let ancestor = support::study_arm(&db, 32, vec![link("example", observed)])?;
     let inherited = support::study_arm(&db, 33, vec![link("method", ancestor)])?;
+    let mut arm = db.read(&db.snapshot("owner", Default::default())?, parent, "read")?;
+    let owner = db.blob(
+        fixture::public_key(31).to_ascii_uppercase().as_bytes(),
+        Id::blob(PUBLIC),
+    )?;
+    arm.inputs
+        .iter_mut()
+        .find(|e| e.role == "responsible")
+        .unwrap()
+        .target = owner.id;
+    let noncanonical = db.document(&arm, Id::blob(PUBLIC))?;
     for (parent, role, used, rejection) in [
+        (
+            noncanonical,
+            "sample",
+            other,
+            Some("independent trial control"),
+        ),
         (
             missing_ancestor,
             "sample",
@@ -2257,6 +2340,19 @@ fn comparison_checks_each_protected_tasks_declared_roles_at_precommitment() -> R
         if let Some(reason) = rejection {
             let error = decision.expect_err("expected the plan to reject this evidence");
             assert!(error.to_string().contains(reason), "{role} {used}: {error}");
+            use naome_protocol::comparison::TrialRejection;
+            let expected = match reason {
+                "independent trial control" => TrialRejection::TrialControlNotIndependent,
+                "unknown method dependencies" => TrialRejection::TrialProtocolMismatch,
+                "lacks a declared independence role" => TrialRejection::InvalidTrialManifest,
+                _ => TrialRejection::ProtectedTaskExposure,
+            };
+            assert_eq!(error.downcast_ref::<TrialRejection>(), Some(&expected));
+            #[cfg(feature = "cli")]
+            assert_eq!(
+                naome_protocol::cli::error_report(&error)["code"],
+                json!(expected)["code"]
+            );
         } else {
             let doc = db.read(
                 &db.snapshot("decision", Default::default())?,
@@ -2752,14 +2848,27 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
     release.fields.insert("event".into(), json!(1));
     let timing = db.document(&release, Id::blob(PUBLIC))?;
     fixture::sign(&db, timing, &release.scope, "release", 6)?;
-    for changed in std::iter::once(None).chain(argument.roles("reading").map(Some)) {
+    let readings = argument
+        .roles("reading")
+        .chain(argument.roles("stability"))
+        .map(|id| (Some(id), 2, None));
+    for (changed, event, extra) in readings.chain([
+        (None, 1, None),
+        (Some(argument.one("stability")?), 1, None),
+        (None, 1, Some(1)),
+        (None, 1, Some(2)),
+    ]) {
         let mut current = argument.clone();
+        if let Some(event) = extra {
+            let outcome = fixture::bar(&db, Kind::Occurrence, json!({"event":event}), vec![])?;
+            current.inputs.push(link("outcome", outcome));
+        }
         for edge in &mut current.inputs {
             if edge.role == "release" {
                 edge.target = timing;
             } else if Some(edge.target) == changed {
                 let mut reading = db.read(&base, edge.target, "read")?;
-                reading.fields.insert("event".into(), json!(2));
+                reading.fields.insert("event".into(), json!(event));
                 edge.target = db.document(&reading, Id::blob(PUBLIC))?;
             }
         }
@@ -2767,7 +2876,16 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
         fixture::sign(&db, arg, &current.scope, "data-origin", 7)?;
         query.arguments = arg.into();
         let head = db.snapshot_id("paired readings", Default::default())?;
-        let (receipt, _) = db.assess_and_deposit(head, &query)?;
+        let (receipt, result) = db.assess_and_deposit(head, &query)?;
+        if extra.is_some() {
+            assert_eq!(result.result, Some(Standing::Unresolved));
+            let code = if extra == Some(1) {
+                "unbound_scientific_evidence"
+            } else {
+                "outside_science_scope"
+            };
+            assert!(result.open_tasks.keys().any(|k| k.code == code));
+        }
         let request = ReviewRequest {
             forecast_plan: Some(plan),
             ..review_request(
@@ -2780,7 +2898,8 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
         let review = db.review_evidence(&request)?;
         assert_eq!(
             review.rows[0].rejection.as_ref().map(|r| r.code),
-            changed.map(|_| RejectionCode::ReleaseUnverified)
+            (event == 2 || extra == Some(2)).then_some(RejectionCode::ReleaseUnverified),
+            "changed={changed:?}, event={event}, extra={extra:?}"
         );
     }
     Ok(())
@@ -2924,6 +3043,28 @@ fn current_prospective_review_binds_the_named_plan_and_live_timing_witness() -> 
     }
     req.standing = ReviewStanding::Historical;
     assert_eq!(run(&req)?, eligible);
+    // A replay with a small scan budget cannot hide a prior challenge.
+    let arg = db.read_head(req.horizon, valid, "read")?.one("argument")?;
+    let origin = fixture::sign(&db, arg, scope, "data-origin", 1)?;
+    let later = db.snapshot_id("challenged authority", Default::default())?;
+    let mut q = fixture::query(claim, policy, &[arg])?;
+    let mut cases = Vec::new();
+    for budget in [0, q.budget] {
+        q.budget = budget;
+        let (receipt, _) = db.assess_and_deposit(later, &q)?;
+        let mut case = review_case(feature, receipt, "first");
+        case.origin_attestations.insert(origin);
+        cases.push(case);
+    }
+    req.horizon = db.snapshot_id("historical attempts", Default::default())?;
+    req.cases = cases;
+    let forward = run(&req)?;
+    req.cases.reverse();
+    let reverse = run(&req)?;
+    assert_eq!(
+        (forward, reverse),
+        (vec![bad_release; 2], vec![bad_release; 2])
+    );
     Ok(())
 }
 
@@ -3172,6 +3313,31 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
         assert!(impact.frontier.is_empty());
         Ok((notice, horizon, impact))
     };
+    for (affected, at, expected) in [
+        (vec![censored], 2, true),
+        (vec![censored, missing], 2, true),
+        (vec![censored, missing], 1, false),
+    ] {
+        let (n, _, _) = withdraw(&affected, 1)?;
+        let sign = fixture::sign(&db, n, "case", "notice", 9)?;
+        let (_, cut, _) = withdraw(&[sign], at)?;
+        let q = fixture::query(claim, admitted, &[first])?;
+        let result = evaluation::assess(&db, &cut, &q)?;
+        assert_eq!(
+            result.applicable_notices.contains(&n),
+            expected,
+            "{at} {:?}",
+            result.open_tasks
+        );
+        assert_eq!(
+            result.result,
+            Some(if expected {
+                Standing::Unresolved
+            } else {
+                Standing::Supported
+            })
+        );
+    }
     for (target, at) in [(missing, 1), (signature, 1), (missing, 2)] {
         let (notice, horizon, impact) = withdraw(&[target], at)?;
         let routed = |arg| {
@@ -3398,6 +3564,105 @@ fn precommitted_common_inputs_cannot_hide_a_second_use_as_an_outcome() -> Result
             (role != "baseline").then_some(RejectionCode::OutcomeExposed),
             "{role}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_calibrated_forecast_cannot_use_an_early_observation_as_an_auxiliary_test() -> Result<()> {
+    let (db, case) = support::seeded()?;
+    let base = db.head(case.s0)?;
+    let early = db.head(case.feature_cutoff)?;
+    let mut query = case.queries[2].clone();
+    let argument = db.read(&base, query.arguments[0], "read")?;
+    let plan = argument.one("plan")?;
+    for role in [None, Some("reading"), Some("stability")] {
+        let mut members = early.objects.clone();
+        if let Some(role) = role {
+            members.extend(argument.roles(role));
+        }
+        let cutoff = db.seal_members("forecast inputs", early.parents.clone(), members)?;
+        let cutoff = db.deposit_manifest(&cutoff)?;
+        let mut release = db.read(&base, argument.one("release")?, "read")?;
+        release
+            .inputs
+            .iter_mut()
+            .find(|e| e.role == "feature-cutoff")
+            .unwrap()
+            .target = cutoff;
+        let witness = db.document(&release, Id::blob(PUBLIC))?;
+        fixture::sign(&db, witness, &release.scope, "release", 6)?;
+        let mut current = argument.clone();
+        current
+            .inputs
+            .iter_mut()
+            .find(|e| e.role == "release")
+            .unwrap()
+            .target = witness;
+        let arg = db.document(&current, Id::blob(PUBLIC))?;
+        fixture::sign(&db, arg, &current.scope, "data-origin", 7)?;
+        query.arguments = arg.into();
+        let head = db.snapshot_id("declared signals", Default::default())?;
+        let (receipt, result) = db.assess_and_deposit(head, &query)?;
+        assert_eq!(result.result, Some(Standing::Supported));
+        let request = ReviewRequest {
+            forecast_plan: Some(plan),
+            ..review_request(
+                cutoff,
+                db.snapshot_id("received", Default::default())?,
+                query.policy,
+                vec![review_case(plan, receipt, "first")],
+            )
+        };
+        let report = db.review_evidence(&request)?;
+        assert_eq!(
+            report.rows[0].rejection.as_ref().map(|r| r.code),
+            role.map(|_| RejectionCode::OutcomeExposed),
+            "{role:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_explicit_non_score_report_preserves_the_signed_values() -> Result<()> {
+    let db = Archive::memory()?;
+    let rule = support::Reports::numeric(&db, "1", "quantity")?;
+    let policy = outcome_policy(&db, "lab", &[&rule])?;
+    let reported = put(
+        &db,
+        Kind::Occurrence,
+        "measurement",
+        "case",
+        json!({"values":{"x":[3,2]}}),
+        vec![rule.kind()],
+    )?;
+    for (i, fields) in [
+        json!({"predicate":"observed"}),
+        json!({"predicate":"observed","score_only":false}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let claim = put(
+            &db,
+            Kind::Claim,
+            "measurement",
+            "case",
+            fields,
+            vec![rule.claim()],
+        )?;
+        let arg = outcome_argument(&db, "measurement", claim, reported, &rule)?;
+        let q = fixture::query(claim, policy, &[arg])?;
+        let head = db.snapshot_id("reported values", Default::default())?;
+        let (receipt, result) = db.assess_and_deposit(head, &q)?;
+        assert_eq!(
+            result.result,
+            Some(Standing::Supported),
+            "claim {i}, {:?}",
+            result.open_tasks
+        );
+        assert!(db.replay_local_assessment(receipt)?.matches);
     }
     Ok(())
 }

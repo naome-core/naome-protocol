@@ -64,3 +64,6 @@ windows-sys = { version = "0.61", optional = true, features = [
 [dev-dependencies]
 syn = { version = "2", features = ["full", "visit"] }
 wat = { version = "=1.228.0", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(repository_tests)'] }

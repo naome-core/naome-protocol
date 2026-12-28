@@ -385,6 +385,51 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
     let mut policy = db.read(&source, base, "read")?;
     policy.fields.get_mut("keys").unwrap()["notice"] = json!([fixture::public_key(9)]);
     policy.inputs.push(link("admit-argument", argument));
+    let labels = support::definition(
+        &db,
+        "standing",
+        json!({"type":"datatype","constructors":{"supported":[],"unresolved":[]}}),
+        vec![],
+    )?;
+    let method = support::definition(
+        &db,
+        "retain standing",
+        json!({"type":"method","parameters":["x"],"steps":[{"op":"input","name":"x"}]}),
+        vec![
+            support::named("parameter", "x", labels),
+            link("result-type", labels),
+        ],
+    )?;
+    let synth = |all: bool, independent: bool| -> Result<_> {
+        let name = if all {
+            argument.to_string()
+        } else {
+            "a".to_owned()
+        };
+        let mut inputs = vec![link("method", method)];
+        if !all {
+            inputs.push(support::named("argument", &name, argument));
+        }
+        if independent {
+            let plan = fixture::bar(&db, Kind::Plan, json!({}), vec![link("source-input", cal)])?;
+            inputs.push(link("plan", plan));
+        }
+        let derivation = fixture::bar(
+            &db,
+            Kind::Derivation,
+            json!({"facts":{"x":["standing",name]},"all_arguments":all}),
+            inputs,
+        )?;
+        let mut p = policy.clone();
+        p.inputs.extend([
+            link("admit-definition", labels),
+            link("admit-definition", method),
+            link("synthesis", derivation),
+        ]);
+        db.document(&p, Id::blob(PUBLIC))
+    };
+    let interpretations = [synth(true, false)?, synth(false, false)?];
+    let independent = synth(false, true)?;
     let admitted = db.document(&policy, Id::blob(PUBLIC))?;
     policy.inputs.retain(|e| e.target != argument);
     let declined = db.document(&policy, Id::blob(PUBLIC))?;
@@ -401,6 +446,9 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
     )?;
     fixture::sign(&db, challenge, SCOPE, "notice", 9)?;
     let after = db.snapshot_id("withdrawn calibration", [before].into())?;
+    peer.merge_head(&db, before)?;
+    let outside = restricted_withdrawal(&peer, reading, json!({"interval":[2,3]}))?;
+    let later = peer.snapshot_id("different event", [before].into())?;
     peer.merge_head(&db, after)?;
     let view = peer.head(after)?;
     let raw = assess(&peer, &view, &direct)?;
@@ -423,6 +471,9 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
         },
     )?;
     assert!(!unmet.horizon_complete);
+    assert_eq!(unmet.result, Some(Standing::Unresolved));
+    assert_eq!(unmet.claim_standing(None)?, Standing::Unresolved);
+    assert!(unmet.claim_standing(Some(challenge)).is_err());
     assert_eq!(gaps.unresolved_notice, [challenge].into());
     assert!(peer.replay_assessment(&view, receipt)?.matches);
     assert_standing(&peer, &view, &delegated, Standing::Supported)?;
@@ -435,6 +486,45 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
         },
         Standing::Unresolved,
     )?;
+    for policy in interpretations {
+        let q = Query {
+            policy,
+            ..direct.clone()
+        };
+        for horizon in [&peer.head(before)?, &peer.head(later)?, &view] {
+            let r = assess(&peer, horizon, &q)?;
+            assert_eq!(r.result, Some(Standing::Supported));
+            assert_eq!(
+                r.synthesis.as_ref().map(|s| s.facts["x"].as_str()),
+                Some("supported"),
+                "{:?}",
+                r.open_tasks
+            );
+            assert!(!r.applicable_notices.contains(&notice));
+            assert!(!r.applicable_notices.contains(&outside));
+        }
+        let (_, gaps) = assess_with_coverage(
+            &peer,
+            &view,
+            &Query {
+                required_notices: vec![challenge],
+                ..q
+            },
+        )?;
+        assert_eq!(gaps.unresolved_notice, [challenge].into());
+    }
+    let separate = Query {
+        policy: independent,
+        ..direct.clone()
+    };
+    assert!(
+        assess(&peer, &peer.head(before)?, &separate)?
+            .synthesis
+            .is_some()
+    );
+    let blocked = assess(&peer, &view, &separate)?;
+    assert!(blocked.synthesis.is_none());
+    assert!(blocked.applicable_notices.contains(&notice));
     let impact = peer.impact_head(after, notice, 1000, Some(admitted))?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     for id in [argument, receipt, delegated.arguments[0]] {
@@ -655,6 +745,76 @@ fn shared_guarantees_do_not_extend_a_calibration_correction_to_a_later_event() -
 }
 
 #[test]
+fn withdrawals_need_a_surviving_notice_signature() -> Result<()> {
+    let (a, case) = support::seeded()?;
+    let mut query = threshold_query(&a, &case)?;
+    let mut policy = a.read(
+        &a.snapshot("policy", Default::default())?,
+        query.policy,
+        "read",
+    )?;
+    policy.fields.get_mut("keys").unwrap()["notice"] =
+        json!([fixture::public_key(9), fixture::public_key(8)]);
+    query.policy = a.document(&policy, Id::blob(PUBLIC))?;
+    let argument = query.arguments[0];
+    let plan = a.read_head(case.s0, argument, "read")?.one("plan")?;
+    let origin = fixture::sign(&a, argument, SCOPE, "data-origin", 7)?;
+    let notice = fixture::bar(
+        &a,
+        Kind::Notice,
+        json!({"action":"withdraw","reason":"changed observation"}),
+        vec![link("target", argument), link("target", origin)],
+    )?;
+    let mut signatures = [
+        fixture::sign(&a, notice, SCOPE, "notice", 9)?,
+        fixture::sign(&a, notice, SCOPE, "notice", 8)?,
+    ];
+    signatures.sort();
+    let initial = a.snapshot("notice", Default::default())?;
+    let mut last = notice;
+    for signature in signatures {
+        withdrawal(
+            &a,
+            signature,
+            "different use",
+            json!({"interval":[100,200]}),
+        )?;
+        let result = assess(&a, &a.snapshot("withdrawal", Default::default())?, &query)?;
+        assert_eq!(result.result, Some(Standing::Unresolved));
+        assert!(
+            result
+                .checks
+                .iter()
+                .any(|c| c.test == "scoped notice" && c.inputs == [notice, signature])
+        );
+        last = withdraw(&a, signature)?;
+    }
+    let head = a.snapshot("no notice authority", Default::default())?;
+    let (receipt, current) = a.assess_and_deposit(head.id()?, &query)?;
+    assert_eq!(current.result, Some(Standing::Supported));
+    assert!(!current.applicable_notices.contains(&notice));
+    let mut request = review_request(
+        case.feature_cutoff,
+        a.snapshot_id("review", Default::default())?,
+        query.policy,
+        vec![review_case(plan, receipt, "test")],
+    );
+    assert_verified(&a, &request, &[receipt])?;
+    request.cases[0].origin_attestations.insert(origin);
+    assert_verified(&a, &request, &[receipt])?;
+    let signature = fixture::sign(&a, last, SCOPE, "notice", 9)?;
+    withdraw(&a, signature)?;
+    assert_standing(
+        &a,
+        &a.snapshot("reinstated", Default::default())?,
+        &query,
+        Standing::Unresolved,
+    )?;
+    assert!(a.replay_local_assessment(receipt)?.matches);
+    assert_standing(&a, &initial, &query, Standing::Unresolved)
+}
+
+#[test]
 fn only_arguments_using_the_withdrawn_reading_lose_support() -> Result<()> {
     let (archive, case) = support::seeded()?;
     let mut query = threshold_query(&archive, &case)?;
@@ -718,6 +878,42 @@ fn measurement_at(
         }
     }
     Ok(with_argument(query, archive.document(&argument, public)?))
+}
+
+#[test]
+fn a_notice_already_applied_to_an_argument_can_also_withdraw_its_origin() -> Result<()> {
+    let (db, case) = support::seeded()?;
+    let query = threshold_query(&db, &case)?;
+    let arg = query.arguments[0];
+    let plan = db.read(&db.head(case.s0)?, arg, "read")?.one("plan")?;
+    let witness = fixture::sign(&db, arg, SCOPE, "data-origin", 7)?;
+    let notice = fixture::bar(
+        &db,
+        Kind::Notice,
+        json!({"action":"withdraw","reason":"Retract argument and origin"}),
+        vec![link("target", arg), link("target", witness)],
+    )?;
+    fixture::sign(&db, notice, SCOPE, "notice", 9)?;
+    let head = db.snapshot_id("joint retraction", Default::default())?;
+    let (receipt, result) = db.assess_and_deposit(head, &query)?;
+    assert_eq!(result.applicable_notices, [notice].into());
+    let mut request = review_request(
+        case.feature_cutoff,
+        db.snapshot_id("review", Default::default())?,
+        query.policy,
+        vec![review_case(plan, receipt, "first")],
+    );
+    assert_rejected(
+        &db.review_evidence(&request)?.rows[0],
+        RejectionCode::OriginUnverified,
+    );
+    request.cases[0].origin_attestations.insert(witness);
+    assert_rejected(
+        &db.review_evidence(&request)?.rows[0],
+        RejectionCode::ReassessmentRequired,
+    );
+    request.standing = ReviewStanding::Historical;
+    assert_verified(&db, &request, &[receipt])
 }
 
 #[test]
@@ -1061,6 +1257,51 @@ fn correction_evidence_withdrawals_use_the_measurement_context() -> Result<()> {
         assess(&archive, &radial, &query)?.branches,
         retained.branches
     );
+    Ok(())
+}
+
+#[test]
+fn an_unresolved_counter_notice_is_reported_only_without_a_surviving_alternative() -> Result<()> {
+    let (a, case) = support::seeded()?;
+    let mut query = threshold_query(&a, &case)?;
+    let mut policy = a.read_head(
+        a.snapshot_id("new policy", Default::default())?,
+        query.policy,
+        "read",
+    )?;
+    policy.fields.get_mut("keys").unwrap()["notice"] =
+        json!([fixture::public_key(9), fixture::public_key(8)]);
+    query.policy = a.document(&policy, Id::blob(PUBLIC))?;
+    query.target = raw_claim(&a)?;
+    let reading = fixture::bar(
+        &a,
+        Kind::Occurrence,
+        json!({"positions":[0,260],"unit":"um"}),
+        vec![],
+    )?;
+    query.arguments = raw_argument(&a, query.target, reading, 1)?.into();
+    let withdrawn = withdraw(&a, reading)?;
+    let witness = fixture::sign(&a, withdrawn, SCOPE, "notice", 9)?;
+    let pending = withdrawal(&a, witness, "time unknown", json!({"interval":[1,1]}))?;
+    let initial = a.snapshot_id("missing event", Default::default())?;
+    let report = a.assess_and_deposit_report(initial, &query)?;
+    assert_eq!(report.receipt.result, Some(Standing::Unresolved));
+    assert_eq!(report.coverage_reasons.unresolved_notice, [pending].into());
+    let alternative = fixture::sign(&a, withdrawn, SCOPE, "notice", 8)?;
+    let next = a.snapshot_id("independent witness", Default::default())?;
+    let fresh = a.assess_and_deposit_report(next, &query)?;
+    assert_eq!(fresh.receipt.applicable_notices, [withdrawn].into());
+    assert!(fresh.coverage_reasons.unresolved_notice.is_empty());
+    assert!(
+        fresh
+            .receipt
+            .checks
+            .iter()
+            .any(|c| c.inputs == [withdrawn, alternative])
+    );
+    let replay = a.replay_local_assessment(report.id)?;
+    assert!(replay.matches);
+    assert_eq!(replay.coverage_reasons, report.coverage_reasons);
     Ok(())
 }
 

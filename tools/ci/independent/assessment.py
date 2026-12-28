@@ -96,8 +96,9 @@ class Evaluation:
                 and self.policy["scope"] == "research-policy", "assessment context")
         self.predicate = self.claim["fields"]["predicate"]
         self.score_only = self.claim["fields"].get("score_only", False)
-        require(type(self.score_only) is bool and not (self.score_only and targets(self.claim, "judgment")),
-                "invalid score request")
+        require(type(self.score_only) is bool, "invalid score request")
+        if targets(self.policy, "judgment") or targets(self.policy, "synthesis"):
+            raise NotImplementedError("policy-selected interpretations")
         self.rules = self.policy["fields"]
         self.remaining = self.query["byte_limit"]
         self.payload_grants = set()

@@ -69,7 +69,15 @@ def verify(p):
     descriptor = p.document(p.write(payload("text/plain", chunks)))
     require(recover_payload(descriptor, objects.get, 5) == b"abcda", "ordered chunks")
     require(recover_payload(payload("text/plain", []), objects.get, 0) == b"", "empty payload")
-    rejects(recover_payload, descriptor, objects.get, 4)
+    def unexpected_read(_):
+        raise AssertionError("payload read before checking header and budget")
+    rejects(recover_payload, descriptor, unexpected_read, 4)
+    for media in [None, "text/csv"]:
+        invalid = descriptor["fields"].copy()
+        del invalid["media"]
+        if media:
+            invalid["media"] = media
+        rejects(recover_payload, dict(descriptor, fields=invalid), unexpected_read, 5)
     rejects(recover_payload, descriptor, lambda _: b"wrong bytes", 100)
     descriptor["inputs"][1]["qualifier"] = "01"
     rejects(recover_payload, descriptor, objects.get, 5)

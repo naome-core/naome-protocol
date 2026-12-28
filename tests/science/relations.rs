@@ -2,6 +2,70 @@ use super::*;
 use naome_protocol::science::Permissions;
 
 #[test]
+fn a_relation_cannot_consume_the_binding_of_a_structured_claim() -> Result<()> {
+    let (mut study, quantity, unit) = Study::with_unit([1, 1])?;
+    let rule = study.above(quantity, unit, 1)?;
+    let relation = study.define(
+        json!({"type":"relation","role":"claim-input","from":"argument",
+            "to":"claim","meaning":"about"}),
+        vec![],
+    )?;
+    let claim = study.put(
+        Kind::Claim,
+        json!({"predicate":"above","threshold":30}),
+        vec![link("science-rule", rule)],
+    )?;
+    let arg = study.put(
+        Kind::Argument,
+        json!({"method":"defined-rule"}),
+        vec![
+            link("claim", claim),
+            link("science-rule", rule),
+            named("input", "x", study.number(unit, 2)?),
+            named("relation-type", "claim-input", relation),
+            named("claim-input", "proposition", claim),
+        ],
+    )?;
+    let query = assessment(claim, study.policy(None)?, &[arg])?;
+    let head = study.db.snapshot_id("binding", Default::default())?;
+    unresolved(&study.db, head, &query, Problem::Invalid)?;
+    Ok(())
+}
+
+#[test]
+fn a_qualifier_requires_a_vocabulary_even_when_json_accepts_the_label() -> Result<()> {
+    let (mut study, _, unit) = Study::with_unit([1, 1])?;
+    let any = study.define(json!({"type":"json"}), vec![])?;
+    let condition = study.define(
+        json!({"type":"rule","parameters":["label"],"steps":[
+            {"op":"input","name":"label"},{"op":"equal","left":0,"right":0}]}),
+        vec![named("parameter", "label", any)],
+    )?;
+    let relation = study.define(
+        json!({"type":"relation","role":"responds","from":"occurrence",
+        "to":"question","meaning":"reply","arguments":["qualifier"]}),
+        vec![link("when", condition)],
+    )?;
+    let question = study.put(Kind::Question, json!({}), vec![])?;
+    let observation = study.put(
+        Kind::Occurrence,
+        json!({"value":1}),
+        vec![
+            link("unit", unit),
+            link("source-input", study.source),
+            named("relation-type", "responds", relation),
+            named("responds", "yes", question),
+        ],
+    )?;
+    let policy = study.policy(None)?;
+    let head = study.db.snapshot_id("qualifier", Default::default())?;
+    rejects(
+        study.db.compute(head, policy, observation, None, 1000),
+        Problem::Incompatible,
+    )
+}
+
+#[test]
 fn one_relation_filters_navigation_binds_typed_data_and_tests_an_edge() -> Result<()> {
     let mut study = Study::new()?;
     let count = study.count()?;
@@ -105,11 +169,13 @@ fn one_relation_filters_navigation_binds_typed_data_and_tests_an_edge() -> Resul
                 && !visible(no)
                 && !visible(unrelated)
         );
-        assert!(
-            db.compute(head, policy, yes, None, 1000)?
-                .definitions
-                .contains(&condition)
-        );
+        // Data and relation binding (7), candidate and condition (2),
+        // field node and its unit (2), three steps and the constant's
+        // unit (4), then the observation's own unit (1).
+        let value = db.compute(head, policy, yes, None, 16)?;
+        assert!(value.definitions.contains(&condition));
+        assert_eq!(value.operations, 16);
+        rejects(db.compute(head, policy, yes, None, 15), Problem::Budget)?;
         rejects(
             db.compute(head, policy, no, None, 1000),
             Problem::Prerequisite,
@@ -137,6 +203,89 @@ fn one_relation_filters_navigation_binds_typed_data_and_tests_an_edge() -> Resul
         view.coverage_reasons
             .contains(&naome_protocol::evaluation::QuestionCoverageReason::RelationUnknown)
     );
+    Ok(())
+}
+
+#[test]
+fn failed_candidates_spend_their_fuel_before_the_next_qualifier() -> Result<()> {
+    use naome_protocol::science::WasmGrant;
+    for (first, reason) in [
+        ("unreachable", None),
+        ("(loop $l br $l)", Some(false)),
+        ("(loop $l br $l)", Some(true)),
+    ] {
+        let mut study = Study::new()?;
+        let word = study.define(json!({"type":"vocabulary","terms":["a","b"]}), vec![])?;
+        let when = study.wasm(
+            &[("word", word)],
+            None,
+            &format!(
+                "local.get $ptr i32.load8_u offset=4 i32.const 97 i32.eq if {first} end
+                i32.const 0 i32.const 1 i32.store8 i64.const 1"
+            ),
+        )?;
+        let relation = study.define(
+            json!({"type":"relation","role":"considers","from":"occurrence",
+                "to":"question","meaning":"response","arguments":["qualifier"]}),
+            vec![link("when", when)],
+        )?;
+        let check = study.define(
+            json!({"type":"rule","predicate":"linked","parameters":[],
+                "steps":[{"op":"observe","test":"related","from":"note","to":"topic"}]}),
+            vec![named("relation", "0", relation)],
+        )?;
+        let topic = study.put(Kind::Question, json!({}), vec![])?;
+        let policy = study.grants(Permissions {
+            relations: vec![relation],
+            wasm: vec![(
+                when,
+                WasmGrant {
+                    fuel: 100_000,
+                    pages: 2,
+                },
+            )],
+            ..Default::default()
+        })?;
+        let query = |labels: [&str; 2]| -> Result<Query> {
+            let note = study.put(
+                Kind::Occurrence,
+                json!({}),
+                labels.map(|s| named("considers", s, topic)).into(),
+            )?;
+            let mut query = study.bound_query(
+                check,
+                json!({"predicate":"linked"}),
+                vec![link("note", note), link("topic", topic)],
+                policy,
+            )?;
+            query.budget = if reason == Some(true) { 64 } else { 1000 };
+            Ok(query)
+        };
+        let both = query(["a", "b"])?;
+        let straight = query(["b", "a"])?;
+        let head = study.db.snapshot_id("sharing", Default::default())?;
+        let witness = checked(&study.db, head, &straight, Standing::Supported)?;
+        let usage =
+            |r: &Receipt| json!(r.branches.last())["calculation"]["wasm"][when.to_string()].clone();
+        let single = usage(&witness);
+        assert_eq!(single["calls"], 1);
+        if let Some(global) = reason {
+            unresolved(
+                &study.db,
+                head,
+                &both,
+                if global {
+                    Problem::Budget
+                } else {
+                    Problem::ModuleLimit(when)
+                },
+            )?;
+        } else {
+            let pair = usage(&checked(&study.db, head, &both, Standing::Supported)?);
+            assert_eq!(pair["calls"], 2);
+            assert!(pair["fuel"].as_u64().unwrap() > single["fuel"].as_u64().unwrap());
+        }
+    }
     Ok(())
 }
 
@@ -308,7 +457,7 @@ fn foreign_relation_endpoints_keep_their_own_withdrawals() -> Result<()> {
         fixture::sign(&study.db, notice, "field", "notice", 9)?;
         Ok(notice)
     };
-    withdraw(other)?;
+    let sibling = withdraw(other)?;
     let before = study.db.snapshot_id("sibling", Default::default())?;
     for query in [&check, &typed] {
         checked(&study.db, before, query, Standing::Supported)?;
@@ -321,7 +470,82 @@ fn foreign_relation_endpoints_keep_their_own_withdrawals() -> Result<()> {
         for query in [&check, &typed] {
             let receipt = checked(db, view.id()?, query, Standing::Unresolved)?;
             assert_eq!(receipt.applicable_notices, [challenge].into());
+            imported_impact(db, view.id()?, query, challenge, sibling)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_observation_unit_uses_the_question_definition_cache() -> Result<()> {
+    use naome_protocol::evaluation::QuestionCoverageReason::RelationUnknown;
+    let mut study = Study::new()?;
+    let count = study.count()?;
+    let single = study.unit(count, [1, 1])?;
+    let pair = study.unit(count, [2, 1])?;
+    let condition = study.above(count, single, 5)?;
+    let relation = study.define(json!({
+        "type":"relation","role":"counts","meaning":"more-than-five","from":"occurrence","to":"question",
+        "arguments":[{"from_field":"value"}]}),vec![link("when",condition)])?;
+    let policy = study.grants(Permissions {
+        relations: vec![relation],
+        ..Default::default()
+    })?;
+    for (unit, value, operations) in [(single, 6, 14), (pair, 3, 15)] {
+        let q = study.put(Kind::Question, json!({"count":value}), vec![])?;
+        let sample = study.put(
+            Kind::Occurrence,
+            json!({"value":value}),
+            vec![
+                link("counts", q),
+                link("unit", unit),
+                link("source-input", study.source),
+            ],
+        )?;
+        let head = study.db.snapshot_id("count", Default::default())?;
+        let peer = Archive::memory()?;
+        peer.merge_head(&study.db, head)?;
+        for db in [&study.db, &peer] {
+            // Six definition requests, candidate, condition and numeric field,
+            // unit, three instructions and constant unit. A new unit also
+            // requests the already bound quantity once.
+            let limited = db.question_with_policy(Some(head), q, operations - 1, Some(policy))?;
+            assert!(
+                limited.relations.is_empty() && limited.coverage_reasons.contains(&RelationUnknown)
+            );
+            let exact = db.question_with_policy(Some(head), q, operations, Some(policy))?;
+            assert!(
+                !exact.coverage_reasons.contains(&RelationUnknown),
+                "{value} at {operations}"
+            );
+            assert!(exact.relations.iter().map(|r| r.from).eq([sample]));
+        }
+        let second = study.put(
+            Kind::Occurrence,
+            json!({"value":value+1}),
+            vec![
+                link("counts", q),
+                link("unit", unit),
+                link("source-input", study.source),
+            ],
+        )?;
+        let head = study.db.snapshot_id("count twice", [head].into())?;
+        // The second edge costs eight operations in either unit.
+        let two = study
+            .db
+            .question_with_policy(Some(head), q, operations + 8, Some(policy))?;
+        assert!(!two.coverage_reasons.contains(&RelationUnknown));
+        assert_eq!(
+            two.relations
+                .iter()
+                .map(|r| r.from)
+                .collect::<std::collections::BTreeSet<_>>(),
+            [sample, second].into()
+        );
+        let short = study
+            .db
+            .question_with_policy(Some(head), q, operations + 7, Some(policy))?;
+        assert!(short.coverage_reasons.contains(&RelationUnknown) && short.relations.len() == 1);
     }
     Ok(())
 }

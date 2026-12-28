@@ -1,0 +1,5 @@
+kind: upgrade
+body: Positioned blocks now commit both endpoints of each stream dependency. The inventory and payload IDs stay the same. A history missing a required block reference has a different head and fails full reconstruction.
+custom:
+  area: Archives
+  action: Rebuild affected stream histories from their original ordered batches, verify the new heads independently and update dependent pins.

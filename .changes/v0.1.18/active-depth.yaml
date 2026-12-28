@@ -1,0 +1,4 @@
+kind: change
+body: A shorter path through version history can no longer hide a dependency beyond the depth limit of the active proof.
+custom:
+  area: Evidence

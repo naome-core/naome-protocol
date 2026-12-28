@@ -1,0 +1,4 @@
+kind: change
+body: The question view follows readback signatures and their notices only when the signature matches the observation and its scope. Trust in a signer remains a separate choice.
+custom:
+  area: CLI

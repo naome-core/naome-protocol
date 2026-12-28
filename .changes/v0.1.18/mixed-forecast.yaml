@@ -1,0 +1,4 @@
+kind: change
+body: Grading retains unknown alongside passing and failing forecast scores. Mixed scores remain separate from a scientific conclusion.
+custom:
+  area: Conformance

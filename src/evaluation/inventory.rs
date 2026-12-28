@@ -93,6 +93,49 @@ impl ReadInventory {
             })
     }
 
+    /// Rejected alternatives must not add notice dependencies to the receipt.
+    pub(crate) fn notice_signature(
+        &self,
+        id: Id,
+        trusted: Option<&BTreeSet<PublicKey>>,
+        measurement: super::MeasurementUse<'_>,
+    ) -> Result<Option<Id>, BTreeSet<Id>> {
+        use super::correction::Survival;
+        let Some(keys) = trusted else { return Ok(None) };
+        let scope = &self.documents[&id].scope;
+        let mut pending = BTreeSet::new();
+        for signature in self.verified_signatures(id, scope, "notice", keys) {
+            let intact = super::correction::survives::<BTreeSet<Id>>(signature, |witness| {
+                let mut blockers = vec![];
+                for (other, _) in self.matching_notices(&[witness]) {
+                    let notice = super::Notice(&self.documents[&other]);
+                    if !notice.in_scope(scope) {
+                        continue;
+                    }
+                    let mut signers = self
+                        .verified_signatures(other, scope, "notice", keys)
+                        .peekable();
+                    if signers.peek().is_some()
+                        && let Some(effect) = notice.signature_challenge(other, measurement)
+                    {
+                        blockers.extend(signers.map(|id| (id, effect)));
+                    }
+                }
+                Ok(blockers)
+            })?;
+            match intact {
+                Survival::Intact => return Ok(Some(signature)),
+                Survival::Blocked => {}
+                Survival::Unknown(notices) => pending.extend(notices),
+            }
+        }
+        if pending.is_empty() {
+            Ok(None)
+        } else {
+            Err(pending)
+        }
+    }
+
     pub(crate) fn attestations(&self, target: Id) -> impl Iterator<Item = (Id, &Document)> {
         self.attestations
             .get(&target)

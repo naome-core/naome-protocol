@@ -1,0 +1,4 @@
+kind: change
+body: An interpretation that names a checked argument retains the unaffected review alternatives after a source correction. Independent input paths still require their own checks.
+custom:
+  area: Science

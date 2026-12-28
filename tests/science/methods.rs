@@ -21,6 +21,17 @@ impl Study {
         )
     }
 
+    pub(super) fn undecided(&mut self, qty: Id) -> Result<Id> {
+        self.define(
+            json!({"type":"method","parameters":["x"],"steps":[
+                 {"op":"input","name":"x"},{"op":"equal","left":0,"right":0},
+                 {"op":"decide","when":1,"support":1,"refute":1},
+                 {"op":"choose","condition":2,"yes":0,"no":0}
+            ]}),
+            vec![named("parameter", "x", qty), link("result-type", qty)],
+        )
+    }
+
     fn interpreter(&mut self, kind: Id, identity: Id, step: Id, stop: Id) -> Result<Id> {
         self.define(
             json!({"type":"machine","parameters":["x"]}),
@@ -181,6 +192,95 @@ fn interpretations_bind_the_selected_arguments_and_preserve_each_result() -> Res
             .compute(head, policy, synthesis, None, 10000)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn an_unknown_argument_still_charges_the_equation_call_signature() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let (identity, _, _) = s.counter(qty, unit, 2)?;
+    let undecided = s.undecided(qty)?;
+    let evaluator = s.define(
+        json!({"type":"evaluator","parameters":["x"],"cases":[
+            {"when":["n"], "then":{"call":"outer","args":[{"call":"inner","args":["n"]}]}}
+        ]}),
+        vec![
+            named("parameter", "x", qty),
+            named("function", "outer", identity),
+            named("function", "inner", undecided),
+            link("result-type", qty),
+        ],
+    )?;
+    let derived = s.derive(evaluator, &[("x", s.number(unit, 1)?)])?;
+    let policy = s.policy(None)?;
+    let head = s.db.snapshot_id("nested calls", Default::default())?;
+    let compute = |budget| s.db.compute(head, policy, derived, None, budget);
+    let result = compute(100)?;
+    assert_eq!(json!(result.value)["type"], "unknown");
+    assert_eq!(result.operations, 30);
+    assert_eq!(compute(30)?.value, result.value);
+    rejects(compute(29), Problem::Budget)?;
+    Ok(())
+}
+
+#[test]
+fn unknown_guards_do_not_choose_a_fallback_or_advance_a_machine_or_fold() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let (identity, step, _) = s.counter(qty, unit, 2)?;
+    let unknown = s.returning(&[("x", qty)], None, &[2], "")?;
+    let machine = s.interpreter(qty, identity, step, unknown)?;
+    let seq = s.define(json!({"type":"sequence"}), vec![link("item-type", qty)])?;
+    let accumulate = s.define(
+        json!({"type":"evaluator","parameters":["s","x"],"cases":[
+            {"when":["a","b"],"guard":{"call":"test","args":["a"]},"then":"a"},
+            {"when":["_","b"],"then":"b"}
+        ]}),
+        vec![
+            named("parameter", "s", qty),
+            named("parameter", "x", qty),
+            named("function", "test", unknown),
+            link("result-type", qty),
+        ],
+    )?;
+    let fold = s.define(
+        json!({"type":"method","parameters":["xs","y"],"steps":[
+            {"op":"input","name":"xs"},{"op":"input","name":"y"},
+            {"op":"fold","sequence":0,"initial":1}
+        ]}),
+        vec![
+            named("parameter", "xs", seq),
+            named("parameter", "y", qty),
+            named("function", "2", accumulate),
+            link("result-type", qty),
+        ],
+    )?;
+    let x = s.number(unit, 1)?;
+    let items = s.put(
+        Kind::Occurrence,
+        json!({"value":[2,3]}),
+        vec![link("type", seq), link("source-input", s.source)],
+    )?;
+    let reduced = s.derive(fold, &[("xs", items), ("y", x)])?;
+    let stopped = s.derive(machine, &[("x", x)])?;
+    let other = s.count()?;
+    let wrong = s.unit(other, [1, 1])?;
+    let policy = s.grants(Permissions {
+        machines: vec![(machine, 0)],
+        wasm: vec![(unknown, naome_protocol::science::WasmGrant::MAX)],
+        ..Default::default()
+    })?;
+    let head =
+        s.db.snapshot_id("pending transitions", Default::default())?;
+    for datum in [stopped, reduced] {
+        let run = |u| s.db.compute(head, policy, datum, Some(u), 1000);
+        let result = run(unit)?;
+        assert_eq!(json!(result.value)["type"], "unknown");
+        assert_eq!(result.wasm[&unknown].calls, 1);
+        if datum == stopped {
+            assert_eq!(result.machines[&machine].transitions, 0);
+        }
+        rejects(run(wrong), Problem::Incompatible)?;
+    }
     Ok(())
 }
 
@@ -619,5 +719,41 @@ fn an_interpretation_cannot_borrow_future_data_or_change_the_evidence_standing()
     assert!(!open.horizon_complete);
     assert!(open.synthesis.is_none());
     assert!(!open.checks.iter().any(|check| check.test == "synthesis"));
+    Ok(())
+}
+
+#[test]
+fn an_explicit_non_score_claim_keeps_the_ordinary_result() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let rule = s.above(qty, unit, 4)?;
+    let policy = s.policy(None)?;
+    let value = s.number(unit, 5)?;
+    let claim = |fields| s.submission(rule, fields, "x", value, policy);
+    let implicit = claim(json!({"predicate":"above-four"}))?;
+    let ordinary = claim(json!({"predicate":"above-four","score_only":false}))?;
+    let malformed = claim(json!({"predicate":"above-four","score_only":0}))?;
+    let extra = claim(json!({"predicate":"above-four","score_only":false,"unchecked":false}))?;
+    let score = claim(json!({"predicate":"above-four","score_only":true}))?;
+    let head = s.db.snapshot_id("scores", Default::default())?;
+    for query in [&implicit, &ordinary] {
+        let (receipt, result) = s.db.assess_and_deposit(head, query)?;
+        assert_eq!(result.result, Some(Standing::Supported));
+        assert!(s.db.replay_local_assessment(receipt)?.matches);
+        let saved = s.db.snapshot_id("receipts", Default::default())?;
+        assert!(
+            !s.db
+                .read_head(saved, receipt, "read")?
+                .fields
+                .contains_key("score_only")
+        );
+    }
+    unresolved(&s.db, head, &extra, Problem::Invalid)?;
+    let invalid = checked(&s.db, head, &malformed, Standing::Unresolved)?;
+    assert!(invalid.checks.iter().any(|c| c.test == "query completeness"
+        && c.basis == "invalid score request"
+        && c.status == naome_protocol::evaluation::Status::Unknown));
+    let (_, refused) = s.db.assess_and_deposit(head, &score)?;
+    assert!(refused.result.is_none());
+    assert!(!refused.open_tasks.is_empty());
     Ok(())
 }

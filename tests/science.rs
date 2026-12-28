@@ -29,6 +29,27 @@ fn checked(db: &Archive, head: Id, q: &Query, expected: Standing) -> Result<Rece
     Ok(receipt)
 }
 
+fn imported_impact(db: &Archive, head: Id, q: &Query, withdrawn: Id, unrelated: Id) -> Result<()> {
+    let snapshot = db.head(head)?;
+    for (notice, affected) in [(unrelated, false), (withdrawn, true)] {
+        let policy = Some(q.policy);
+        for result in [
+            db.impact_with_policy(&snapshot, notice, 1000, policy)?,
+            db.impact_head(head, notice, 1000, policy)?,
+        ] {
+            assert!(result.frontier.is_empty() && result.unscanned.is_none());
+            assert_eq!(
+                result
+                    .by_kind
+                    .get("argument")
+                    .is_some_and(|ids| ids.contains(&q.arguments[0])),
+                affected
+            );
+        }
+    }
+    Ok(())
+}
+
 fn unresolved(db: &Archive, head: Id, q: &Query, problem: Problem) -> Result<Receipt> {
     let receipt = checked(db, head, q, Standing::Unresolved)?;
     assert!(receipt.open_tasks.keys().any(
@@ -189,6 +210,54 @@ impl Study {
         let a = self.put(Kind::Argument, json!({"method":"defined-rule"}), inputs)?;
         assessment(c, policy, &[a])
     }
+}
+
+#[test]
+fn history_cannot_shorten_the_active_premise_path() -> Result<()> {
+    let (mut study, qty, old) = Study::with_unit([1, 1])?;
+    let unit = study.define(
+        json!({"type":"unit","symbol":"m","factor":[1,1]}),
+        vec![link("quantity", qty), link("previous-version", old)],
+    )?;
+    let rule = study.above(qty, unit, 3)?;
+    let number = study.number(unit, 4)?;
+    let mut node = old;
+    for depth in 1..=48 {
+        node = study.put(
+            Kind::Question,
+            json!({"depth":depth}),
+            vec![link("source-input", node)],
+        )?;
+        if depth < 47 {
+            continue;
+        }
+        let query = study.bound_query(
+            rule,
+            json!({"predicate":"above"}),
+            vec![named("input", "x", number), link("question", node)],
+            study.policy(None)?,
+        )?;
+        let head = study
+            .db
+            .snapshot_id("history and active path", Default::default())?;
+        let report = study.db.assess_and_deposit_report(head, &query)?;
+        assert_eq!(
+            report.receipt.result,
+            Some(if depth == 47 {
+                Standing::Supported
+            } else {
+                Standing::Unresolved
+            }),
+            "{:?}",
+            report.receipt.checks
+        );
+        assert_eq!(
+            report.coverage_reasons.depth_limit.contains(&old),
+            depth == 48
+        );
+        assert_eq!(report.receipt.frontier.contains(&old), depth == 48);
+    }
+    Ok(())
 }
 
 #[test]
@@ -996,6 +1065,34 @@ impl Study {
 }
 
 #[test]
+fn embedding_binds_all_qualified_edges_before_selecting_one_profile() -> Result<()> {
+    let (mut study, quantity, tick) = Study::with_unit([1, 1_000_000])?;
+    let rule = study.grid_rule(json!(["low", "high"]))?;
+    let scaled = study.unit(quantity, [1, 1000])?;
+    let from = study.grid_profile(tick, ENDPOINTS, 1000, None)?;
+    let to = study.grid_profile(scaled, ENDPOINTS, 1000, None)?;
+    for (second, expected) in [
+        (None, Standing::Supported),
+        (Some(from), Standing::Supported),
+        (Some(to), Standing::Unresolved),
+    ] {
+        let mut edges = vec![link("source-profile", from), link("target-profile", to)];
+        if let Some(other) = second {
+            edges.push(named("source-profile", "page", other));
+        }
+        let q = study.bound_query(
+            rule,
+            json!({"predicate":"exact-translation"}),
+            edges,
+            study.policy(None)?,
+        )?;
+        let head = study.db.snapshot_id("embedding", Default::default())?;
+        checked(&study.db, head, &q, expected)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()> {
     use Standing::{Refuted, Supported, Unresolved};
     let (mut study, quantity, tick) = Study::with_unit([1, 1_000_000])?;
@@ -1189,6 +1286,45 @@ fn a_queue_rule_combines_independent_traces_without_a_reading_shortcut() -> Resu
 }
 
 #[test]
+fn implicit_decimal_grid_scales_end_at_eighteen_places() -> Result<()> {
+    let (mut study, quantity, unit) = Study::with_unit([1, 1])?;
+    let tenth = study.unit(quantity, [1, 10])?;
+    let large = study.unit(quantity, [10_i64.pow(18), 1])?;
+    let implicit = study.grid_rule(json!(["low", "high"]))?;
+    let explicit = study.mapping(json!({"frame":"reference_frame","projection":"projection",
+        "limit":"max_ticks","unit":"unit","probe":["low","high"],"ratio":[10_i128.pow(19),1]}))?;
+    let policy = study.policy(None)?;
+    let to = study.grid_profile(large, ENDPOINTS, 5, None)?;
+    for (rule, from, expected) in [
+        (implicit, unit, Standing::Supported),
+        (explicit, tenth, Standing::Supported),
+        (implicit, tenth, Standing::Unresolved),
+    ] {
+        let from = study.grid_profile(from, ENDPOINTS, 5, None)?;
+        let r = study.grid(rule, from, to, &[&[0, 1]], policy)?;
+        assert_eq!(r.result, Some(expected), "{r:?}");
+        if expected == Standing::Unresolved {
+            assert!(r.branches.is_empty());
+            assert!(
+                r.open_tasks
+                    .keys()
+                    .any(|k| k.code == Problem::Incompatible.code())
+            );
+        } else {
+            assert_eq!(
+                json!(r.branches[0])["reference_cases"][0]["target"],
+                if rule == implicit {
+                    "0.000000000000000001"
+                } else {
+                    "1/10000000000000000000"
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn frame_rates_require_the_declared_exact_ratio_and_keep_wide_results() -> Result<()> {
     let (mut study, quantity, frame) = Study::with_unit([1, 24])?;
     let other = study.unit(quantity, [1, 30])?;
@@ -1267,29 +1403,66 @@ fn build_logs_distinguish_builders_from_common_inputs() -> Result<()> {
     let a = log("alpha", "passed")?;
     let rev = study.put(Kind::Occurrence, json!({"revision":12}), vec![])?;
     let first = build("library", rev)?;
+    let bytes = study.db.blob(b"build log", Id::blob(PUBLIC))?.id;
+    let plan = study.put(Kind::Plan, json!({}), vec![])?;
     for (worker, state, parent, expected) in [
         ("beta", "passed", rev, Standing::Supported),
         ("beta", "failed", rev, Standing::Refuted),
         ("beta", "passed", a, Standing::Refuted),
         ("", "passed", rev, Standing::Unresolved),
     ] {
-        let q = study.bound_query(
-            rule,
-            json!({"predicate":"repeated-build","workers":[2,2]}),
-            vec![
+        let delayed = format!("{worker}/{state}/{parent}");
+        let missing = Id::blob(delayed.as_bytes());
+        for extra in [None, Some(plan), Some(bytes), Some(missing)] {
+            let mut inputs = vec![
                 link("log", a),
                 link("log", log(worker, state)?),
                 link("output", first),
                 link("output", build("binary", parent)?),
-            ],
-            policy,
-        )?;
-        let head = study.db.snapshot_id("builds", Default::default())?;
-        let r = checked(&study.db, head, &q, expected)?;
-        assert_eq!(
-            json!(r.branches[1])["shared"],
-            json!((parent == rev).then_some(rev))
-        );
+            ];
+            let invalid = extra.map(|id| build("diagnostic", id)).transpose()?;
+            inputs.extend(invalid.map(|id| link("output", id)));
+            let q = study.bound_query(
+                rule,
+                json!({"predicate":"repeated-build","workers":[2,2]}),
+                inputs,
+                policy,
+            )?;
+            let mut head = study.db.snapshot_id("builds", Default::default())?;
+            if extra == Some(missing) {
+                let prior = study.db.head(head)?;
+                let r = naome_protocol::evaluation::assess(&study.db, &prior, &q)?;
+                assert_eq!(r.result, Some(Standing::Unresolved));
+                assert!(r.frontier.contains(&missing));
+                study.db.blob(delayed.as_bytes(), study.access)?;
+                head = study.db.snapshot_id("available parent", [head].into())?;
+                assert_eq!(
+                    naome_protocol::evaluation::assess(&study.db, &prior, &q)?,
+                    r
+                );
+            }
+            let r = checked(&study.db, head, &q, expected)?;
+            assert_eq!(
+                json!(r.branches[1])["shared"],
+                json!((parent == rev).then_some(rev))
+            );
+            if let Some((child, id)) = invalid.zip(extra) {
+                assert!(
+                    r.argument_evidence[0]
+                        .sources
+                        .iter()
+                        .any(|s| s.record == child && s.source == id)
+                );
+                assert_eq!(json!(r.branches[1])["records"], 3);
+                assert_eq!(
+                    json!(r.branches[1])["parents"],
+                    if parent == rev { 1 } else { 2 }
+                );
+                assert!(r.checks.iter().any(|c| c.test == "built-from"
+                    && c.status == naome_protocol::evaluation::Status::Unknown
+                    && c.inputs == [child, id]));
+            }
+        }
     }
     Ok(())
 }

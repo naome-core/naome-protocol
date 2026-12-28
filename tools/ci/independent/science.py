@@ -8,7 +8,7 @@ from unicodedata import category
 
 from metrology import calibrated_cases
 from portable import run
-from wire import Number, compact, from_hex, only, require, targets
+from wire import Number, compact, from_hex, only, require, targets, valid_header
 
 
 class Problem(Exception):
@@ -211,6 +211,10 @@ class Calculation:
     def term(self, schema, value, depth=0):
         check(depth <= self.limits["depth"], "science_depth_limit")
         body, bound = self.definitions[schema]
+        if body["type"] == "quantity":
+            self.charge()
+            n = fraction(value)
+            return dict(type="number", quantity=schema, value=[n.numerator, n.denominator])
         check(body["type"] == "datatype" and type(value) is list and value)
         name = value[0]
         check(name in body["constructors"])
@@ -230,7 +234,7 @@ class Calculation:
         return value
 
     def nodes(self, value):
-        return 1 + sum(self.nodes(x) for x in value["args"])
+        return 1 + sum(self.nodes(x) for x in value.get("args", ()))
 
     def tokens(self, value):
         body = self.definitions[value["schema"]][0]
@@ -241,6 +245,7 @@ class Calculation:
     def token_match(self, key, source, fields, value):
         expansion = self.tokens(value)
         file = self.h.docs.get(source)
+        check(not file or valid_header(file), "invalid_source_payload", source)
         total = file["fields"]["length"] if file else len(self.h.raw[source])
         lo, hi = fields.get("byte_range", [0, total])
         if "byte_range" in fields:
@@ -253,8 +258,6 @@ class Calculation:
         check(hi - lo <= self.limits["source_bytes"], "science_limit")
         window = dict(byte_range=[lo, hi], total_bytes=total)
         if file:
-            check(file["kind"] == "descriptor" and file["scope"] == "ordered-chunks",
-                  "invalid_source_payload", source)
             blocks = file["inputs"]
             self.charge(len(blocks))
             window["payload_sha256_verified"] = hi - lo == total
@@ -265,7 +268,7 @@ class Calculation:
             block = edge["target"]
             raw = self.h.raw[block]
             check(edge["role"] == "chunk" and edge["qualifier"] == str(offset)
-                  and (not file or raw), "invalid_source_payload", source)
+                  and (not file or (block.startswith("1:1:") and raw)), "invalid_source_payload", source)
             access = self.h.entries[block]["access"]
             if access not in self.ev.payload_grants:
                 self.ev.remaining -= len(self.h.raw[access])
@@ -1022,7 +1025,7 @@ class Calculation:
                 self.charge(len(fields) - 2)
             elif not targets(argument, "claim-input"):
                 for key, value in fields.items():
-                    if not isinstance(value, str):
+                    if not isinstance(value, str) and not (key == "score_only" and value is False):
                         check(key == "annotations" and isinstance(value, dict))
                         self.charge()
             self.charge(len(argument["fields"].keys() - {"method", "origin"}))

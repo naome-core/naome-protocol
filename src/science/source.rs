@@ -6,7 +6,7 @@ use super::{
 };
 use crate::store::{InventoryBudgetExceeded, InventoryReader, ReadBudget};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 /// A source has no path to a different archive view or an unmetered content read.
@@ -34,19 +34,21 @@ fn read_error(id: Id, error: anyhow::Error) -> super::Problem {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SourceRead {
-    pub byte_range: [usize; 2],
-    pub total_bytes: usize,
-    /// Present only for ordered chunks. False leaves the full digest unverified.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload_sha256_verified: Option<bool>,
-    /// Deterministic partition of this range, starting at its first byte.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub chunk_bytes: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub interpreter: Option<Id>,
+crate::profile::unique_json::json_object! {
+    #[derive(Debug, PartialEq, Eq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SourceRead {
+        pub byte_range: [usize; 2],
+        pub total_bytes: usize,
+        /// Present only for ordered chunks. False leaves the full digest unverified.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub payload_sha256_verified: Option<bool>,
+        /// Deterministic partition of this range, starting at its first byte.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub chunk_bytes: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub interpreter: Option<Id>,
+    }
 }
 
 impl Document {
@@ -93,7 +95,7 @@ impl Document {
 impl<'a> Engine<'a> {
     /// The verifier can accept the exact observed value or leave its use open.
     /// It can neither replace that value nor select a different source window.
-    pub(super) fn audit(&mut self, id: Id, checker: Id, depth: usize) -> Result<Value> {
+    pub(super) fn audit(&mut self, audit: Id, id: Id, checker: Id, depth: usize) -> Result<Value> {
         ensure!(
             self.grants.auditors.contains(&checker),
             UnadmittedAuditor(checker)
@@ -114,7 +116,16 @@ impl<'a> Engine<'a> {
         );
         let interpreter = self.trace.source_reads.get(&id).and_then(|r| r.interpreter);
         let bytes = self.read_source(id, doc, source, interpreter)?;
-        let mut args = vec![self.source_argument(id, *raw, bytes, depth)?, value.clone()];
+        // Keep the read on the observation, but own the checker's input here.
+        // Its sequence type can be identical to the one under review.
+        let input = self.source_argument(
+            audit,
+            *raw,
+            bytes,
+            self.trace.source_reads[&id].chunk_bytes,
+            depth,
+        )?;
+        let mut args = vec![input, value.clone()];
         if let [(_, metadata), (_, sequence)] = extra {
             let signature = *self
                 .trace
@@ -298,7 +309,13 @@ impl<'a> Engine<'a> {
         };
         let result = program.signature.output.context(Incompatible)?;
         let bytes = self.read_source(id, doc, source, Some(method))?;
-        let input = self.source_argument(id, *schema, bytes, depth)?;
+        let input = self.source_argument(
+            id,
+            *schema,
+            bytes,
+            self.trace.source_reads[&id].chunk_bytes,
+            depth,
+        )?;
         let value = self.run(&program, &[input], depth, None)?;
         if let Some(expected) = doc.fields.get("value") {
             let expected = self.reported(result, expected, 0)?;
@@ -311,15 +328,13 @@ impl<'a> Engine<'a> {
     /// can carry state through every block, including a short final block.
     fn source_argument(
         &mut self,
-        id: Id,
+        owner: Id,
         schema: Id,
         bytes: Vec<u8>,
+        chunk_bytes: Option<usize>,
         depth: usize,
     ) -> Result<Value> {
-        let values = match (
-            &self.types[&schema].clone(),
-            self.trace.source_reads[&id].chunk_bytes,
-        ) {
+        let values = match (&self.types[&schema].clone(), chunk_bytes) {
             (&Type::Sequence(item), Some(width)) => {
                 let count = bytes.len().div_ceil(width);
                 ensure!((1..=MAX_ITEMS).contains(&count), Limit);
@@ -343,7 +358,7 @@ impl<'a> Engine<'a> {
             }
             _ => return Err(Incompatible.into()),
         };
-        Ok(self.group_value(schema, id, Members::Items(values.into())))
+        Ok(self.group_value(schema, owner, Members::Items(values.into())))
     }
 
     pub(super) fn dimensionless(&self, quantity: Id) -> Result<()> {
@@ -381,15 +396,22 @@ impl<'a> Engine<'a> {
         let destination = std::mem::replace(&mut self.target, original);
         let destination_types = std::mem::take(&mut self.types);
         let imported = self.data(source, depth)?;
+        let kind = self.datum_kind(source, &imported)?;
         self.target = destination;
         self.types = destination_types;
         let program = self.function(links.one("method")?, depth)?;
         ensure!(program.signature.output.is_some(), Incompatible);
-        let mut args = vec![imported];
-        for (name, _) in program.signature.parameters.iter().skip(1) {
-            args.push(self.data(links.named("input", name)?, depth)?);
+        let mut parameters = program.signature.parameters.iter();
+        ensure!(
+            parameters.next().context(Incompatible)?.1 == kind,
+            Incompatible
+        );
+        let mut args = Vec::with_capacity(program.signature.parameters.len());
+        args.push(imported);
+        for (name, kind) in parameters {
+            args.push(self.parameter(links.named("input", name)?, *kind, depth)?);
         }
         self.trace.mappings.insert(id, source);
-        self.run(&program, &args, depth, None)
+        self.run_bound(&program, &args, depth)
     }
 }

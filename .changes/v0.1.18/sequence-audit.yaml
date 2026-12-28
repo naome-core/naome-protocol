@@ -1,0 +1,4 @@
+kind: change
+body: An auditor receives the source bytes and the reported sequence separately even when both parameters have the same type. A successful check preserves the reported sequence.
+custom:
+  area: Science

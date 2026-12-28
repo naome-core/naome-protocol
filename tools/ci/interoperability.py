@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -18,9 +19,12 @@ IMPLEMENTATION = HERE / "independent"
 SPEC = ROOT / "spec/protocol.json"
 sys.path.insert(0, str(IMPLEMENTATION))
 from assessment import Horizon, replay
-from archive import inspect
-from custody import entry
-from wire import Protocol, require
+from archive import inspect, write
+from custody import Archive, canonical, entry, manifest
+from wire import Protocol, link, require
+from solve import solve
+from studies import Study
+from vectors import rejects
 import freedom
 
 
@@ -65,6 +69,104 @@ def invoke(nao, work, db, *args, data=None, reject=False):
 
 def member_args(members):
     return [arg for key in members for arg in ("--member", key)]
+
+
+def interpretation_selection(p, nao, work):
+    study = Study(p, "selection")
+    derivation = study.document("derivation", {"facts": {}})
+    claim = study.document("claim", {"predicate": study.predicate})
+    score = study.document("claim", {"predicate": study.predicate, "score_only": True},
+                           [link("judgment", derivation)])
+    cases = {}
+    for name, edges in [("ordinary", []), ("score", []), ("primary", [link("judgment", derivation)]),
+                        ("secondary", [link("synthesis", derivation)]),
+                        ("named", [link("synthesis", derivation, "first")])]:
+        policy = study.document("policy", {}, edges, scope="research-policy")
+        query = dict(target=score if name == "score" else claim, policy=policy, arguments=[], budget=1000)
+        cases[name] = dict(family="selections", archive="selections.nao", query=query)
+    study.commit()
+    for case in cases.values():
+        case["head"] = study.archive.head
+    directory = work / "selections"
+    directory.mkdir()
+    write(directory / "selections.nao", study.archive)
+    (directory / "cases.json").write_bytes(compact(cases))
+    native = invoke(nao, work, "unused.nao", "suite", directory)
+    require(native["primary"]["receipt"]["result"] is None and
+            native["primary"]["receipt"]["judgment"] == dict(status="open", derivation=derivation),
+            "an open judgment cannot yield an ordinary standing")
+    require(native["named"]["receipt"]["interpretations"]["first"]["status"] == "open" and
+            any(t["key"]["code"] == "synthesis" for t in native["secondary"]["receipt"]["open_tasks"]),
+            "lost an open interpretation")
+    answers, errors = solve(p, cases, directory)
+    require(answers == {k: native[k] for k in ("ordinary", "score")} and
+            set(errors) == {"primary", "secondary", "named"} and
+            all(e.startswith("NotImplementedError:") for e in errors.values()),
+            "the independent ordinary-claim reader must decline unsupported policy selections")
+
+
+def historical_absence(p, nao, work):
+    sample = entry(b"independent later deposit", p.public)
+    early = Archive(p, "prior")
+    missing = dict(id=sample["id"], access=p.public, position=None, absent=True)
+    pin = early.append([None], delta=[missing])
+    linked = entry(canonical(p, "Manifest", manifest(p, early.tip)), p.public)
+    require(pin == linked["id"], "historical identity")
+    later = Archive(p, "later")
+    now = later.append([linked, sample], origins=[pin])
+    later.history.update(early.history)
+    later.pages.update(early.pages)
+    source, copy = work / "later.nao", work / "later-copy.nao"
+    write(source, later)
+    invoke(nao, work, "linked.nao", "merge", source, "--expected-head", now)
+    invoke(nao, work, "linked.nao", "extract", now, copy)
+    require(inspect(p, source, now)[:2] == inspect(p, copy, now)[:2], "linked history")
+    db = sqlite3.connect(source)
+    try:
+        with db:
+            db.execute("DELETE FROM custody_pages WHERE id=?", (early.tip["tree"],))
+    finally:
+        db.close()
+    rejects(inspect, p, source, now)
+    invoke(nao, work, "missing-path.nao", "merge", source, "--expected-head", now, reject=True)
+
+
+def stream_history(p, nao, work):
+    history = Archive(p, "history")
+    stream = entry(b"stream", p.public)
+    def append(blocks):
+        items = [entry(data, p.public) for _, data in blocks]
+        positions = [dict(stream=stream["id"], block=i) for i, _ in blocks]
+        if not history.head:
+            items.insert(0, stream)
+            positions.insert(0, None)
+        delta = [dict(id=item["id"], access=p.public, position=pos) for item, pos in zip(items, positions)]
+        return items, delta, history.append(items, delta=delta)
+
+    rejects(append, [(0, b"a"), (0, b"ab")])
+    for blocks in [[(0, b"a")], [(0, b"ab")], [(2, b"x"), (0, b"abc")]]:
+        parent = history.head
+        items, delta, pin = append(blocks)
+        for item in items:
+            (work / item["data"].decode()).write_bytes(item["data"])
+        manifest = [dict(member, file=item["data"].decode()) for member, item in zip(delta, items)]
+        args = ["--parent", parent] if parent else []
+        result = invoke(nao, work, "stream.nao", "custody", "append", "history", "-", *args,
+                        data=compact(manifest))
+        require(result["head"] == pin, "positioned block changed the authenticated history")
+    rejects(append, [(0, b"abcd")])
+    original, copied = work / "blocks.nao", work / "replayed.nao"
+    write(original, history)
+    db = sqlite3.connect(original)
+    try:
+        db.executescript("""DROP INDEX archive_seals_lookup;
+            CREATE INDEX Archive_Seals_Lookup on archive_seals -- same index
+            (source, parents, high_water, /* same order */ withdrawal_serial);""")
+    finally:
+        db.close()
+    invoke(nao, work, "blocks-copy.nao", "merge", original, "--expected-head", pin)
+    invoke(nao, work, "stream.nao", "extract", pin, copied)
+    require(inspect(p, copied, pin)[:2] == inspect(p, original, pin)[:2], "stream exchange disagrees")
 
 
 def archives(p, study, work, call):
@@ -172,6 +274,9 @@ def blind_suite(nao, work):
 def verify(nao, work):
     p = Protocol(SPEC)
     independent("run.py", work, "--out", work)
+    stream_history(p, nao, work)
+    historical_absence(p, nao, work)
+    interpretation_selection(p, nao, work)
     index = json.loads((work / "index.json").read_bytes())
     for case in index["invalid"]:
         path = work / case["path"]

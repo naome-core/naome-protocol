@@ -658,6 +658,23 @@ fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
         "readback",
         "session",
     ])?;
+    let other_session = cli.run(&[
+        "sign",
+        identifier(&unsigned),
+        identifier(&occurrence),
+        "witness.key",
+        "readback",
+        "other",
+    ])?;
+    let notice = |target: &Value| {
+        put(
+            "notice",
+            json!({"action":"withdraw"}),
+            json!([{"role":"target","target":target}]),
+        )
+    };
+    let visible = notice(&signature)?;
+    let unrelated = notice(&other_session)?;
     let signed = cli.run(&["snapshot", "--continue"])?;
     for head in [&unsigned, &signed] {
         let view = cli.run(&[
@@ -666,6 +683,9 @@ fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
             "--head",
             identifier(head),
         ])?;
+        assert!(question_record(&view, &other_session).is_none());
+        assert!(question_record(&view, &unrelated).is_none());
+        assert_eq!(question_record(&view, &visible).is_some(), head == &signed);
         let record = question_record(&view, &occurrence).unwrap();
         assert_eq!(record["execution_status"], "not-executed");
         let expected = (head == &signed).then(|| json!([{"id":signature,"signer":signer,"signature_valid":true,"signer_trusted":null}]));
@@ -1798,6 +1818,32 @@ fn assessment_session_recovers_per_line_and_stops_at_the_byte_limit() -> Result<
         let command = "assess-session";
         let request = json!({"head":head,"query":study.queries[2]});
         let good = serde_json::to_vec(&request)?;
+        let q = &study.queries[2];
+        let positional = json!([q.target, q.arguments, q.policy, q.budget]);
+        assert!(
+            serde_json::from_value::<naome_protocol::evaluation::Query>(positional.clone())
+                .is_err()
+        );
+        let forms = [
+            json!([head, q]),
+            json!({"head":head,"query":positional}),
+            request.clone(),
+        ];
+        let data = forms
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let run = cli.stdin(&[command], data.as_bytes())?;
+        let rows = String::from_utf8(run.stdout)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["code"], "invalid_json");
+        assert_eq!(rows[1]["code"], "invalid_json");
+        assert!(rows[2].get("ok").is_some());
+
         let mut line = good.clone();
         line.resize(65_535, b' ');
         let input = [line.as_slice(), b"\n\xff\n{\n", &good].concat();
@@ -2855,5 +2901,19 @@ fn compute_reads_captured_bytes_without_the_original_file() -> Result<()> {
         serde_json::from_slice::<Value>(&failure.stderr)?["input"],
         json!(broken)
     );
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn status_returns_a_single_error_for_a_path_that_json_cannot_represent() -> Result<()> {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let d = tempfile::tempdir()?;
+    let path = d
+        .path()
+        .join(OsString::from_vec(b"trial-\xff.nao".to_vec()));
+    let output = Cli(&path, d.path()).reject(&["status"], "command_failed")?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty() && !path.exists());
     Ok(())
 }

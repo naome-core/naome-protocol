@@ -1,0 +1,4 @@
+kind: change
+body: A malformed Wasm interface fails at definition binding even when a proof never invokes the imported function. Checking exports uses no execution grant or fuel.
+custom:
+  area: Science

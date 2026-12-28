@@ -1568,6 +1568,14 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
         json!({"keys":{"reviewer":[key]},"rules":{"attribution":{"predicate":"attributed","polarity":"pro","required":["attribution","read-content"],"scientific":["attribution"],"exemptions":{"read-content":"sealed-custody"},"role":"reviewer"}}}),
         vec![],
     )?;
+    let positional = put(
+        &a,
+        Kind::Policy,
+        "board",
+        "research-policy",
+        json!({"keys":{"reviewer":[key]},"rules":{"attribution":["attributed","pro",["attribution","read-content"],["attribution"],{"read-content":"sealed-custody"},"reviewer"]}}),
+        vec![],
+    )?;
     let deposit = scoped(&a, "testimony", "edition");
     let claim = deposit(Kind::Claim, json!({"predicate":"attributed"}), vec![])?;
     let mk = |name: &str, status: Status| -> Result<Id> {
@@ -1614,6 +1622,15 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
     assert_standing(&a, &s, &q, Standing::Unresolved)?;
     q.arguments.push(complete)?;
     assert_standing(&a, &s, &q, Standing::Supported)?;
+    assert_standing(
+        &a,
+        &s,
+        &Query {
+            policy: positional,
+            ..q.clone()
+        },
+        Standing::Unresolved,
+    )?;
     assert!(
         a.selected_snapshot("dependent", Default::default(), [transcript].into())
             .is_err()
@@ -1755,6 +1772,50 @@ fn run_cases(names: &[&str]) -> Result<(Cases, SuiteKey, Submissions)> {
     assert_eq!(cases.len(), names.len(), "requested cases {names:?}");
     let reports = run(&suite, &cases)?;
     Ok((cases, key, reports))
+}
+
+#[test]
+fn cases_for_one_archive_must_agree_on_its_head() -> Result<()> {
+    let (mut cases, key, reports) = run_cases(&["source/above", "rivals/above"])?;
+    assert_eq!(grade(&cases, &key, &reports)?.correct, 2);
+    assert_ne!(cases["source/above"].head, cases["rivals/above"].head);
+    let shared = cases["source/above"].archive.clone();
+    for invalid in [shared.as_str(), "trial.sqlite", "invalid name.nao"] {
+        cases.get_mut("rivals/above").unwrap().archive = invalid.into();
+        assert!(grade(&cases, &key, &reports).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn grade_requires_the_catalogue_pin_and_a_valid_query_even_when_the_submission_agrees() -> Result<()>
+{
+    let name = "source/above";
+    let (mut cases, key, mut reports) = run_cases(&[name])?;
+    let case = cases.get_mut(name).unwrap();
+    let original = case.head;
+    case.head = Id::blob(b"other catalogue pin");
+    assert_eq!(grade(&cases, &key, &reports)?.correct, 0);
+    cases.get_mut(name).unwrap().head = original;
+    let original = reports[name].query.clone();
+    for field in [
+        "previous_receipts",
+        "required_notices",
+        "budget",
+        "byte_limit",
+    ] {
+        let mut query = original.clone();
+        match field {
+            "previous_receipts" => query.previous_receipts = vec![original.target; 2],
+            "required_notices" => query.required_notices = vec![original.target; 2],
+            "budget" => query.budget = usize::MAX,
+            _ => query.byte_limit = usize::MAX,
+        }
+        cases.get_mut(name).unwrap().query = query.clone();
+        reports.get_mut(name).unwrap().query = query;
+        assert!(grade(&cases, &key, &reports).is_err(), "{field}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -1971,6 +2032,19 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
     let all_cases: Value = serde_json::from_slice(&std::fs::read(cases.join("cases.json"))?)?;
     let case = &all_cases["source/above"];
     let archive = case["archive"].as_str().unwrap();
+    let original_cases = std::fs::read(cases.join("cases.json"))?;
+    let mut invalid = all_cases.clone();
+    for (field, value, message) in [
+        ("archive", archive, "inconsistent suite archive pin"),
+        ("family", "   ", "empty case family"),
+    ] {
+        invalid["rivals/above"][field] = json!(value);
+        std::fs::write(cases.join("cases.json"), serde_json::to_vec(&invalid)?)?;
+        assert_refused(&suite_command(&cases).output()?, message);
+        assert_refused(&grade_command(&cases, &submission).output()?, message);
+        invalid["rivals/above"] = all_cases["rivals/above"].clone();
+    }
+    std::fs::write(cases.join("cases.json"), original_cases)?;
     for name in ["cases.json", "evidence.json", archive] {
         let file = cases.join(name);
         let original = std::fs::read(&file)?;
@@ -2148,106 +2222,169 @@ fn grade_requires_the_adjudicated_sources_of_each_argument() -> Result<()> {
 }
 
 #[test]
+fn the_grade_preserves_missing_case_attribution_on_a_delegated_conflict() -> Result<()> {
+    let db = Archive::memory()?;
+    let claim = fixture::bar(&db, Kind::Claim, json!({"predicate":"above"}), vec![])?;
+    let policy = put(
+        &db,
+        Kind::Policy,
+        "reviewer",
+        "research-policy",
+        json!({"keys":{"assessor":[fixture::public_key(4)]}}),
+        vec![],
+    )?;
+    let original = db.deposit_manifest(&db.snapshot("unattributed", Default::default())?)?;
+    let report = fixture::bar(
+        &db,
+        Kind::Assessment,
+        json!({"predicate":"above","result":"contested"}),
+        vec![link("claim", claim), link("snapshot", original)],
+    )?;
+    let signature = fixture::sign(&db, report, "transition-1", "assessor", 4)?;
+    let arg = fixture::bar(
+        &db,
+        Kind::Argument,
+        json!({"method":"delegated"}),
+        vec![link("claim", claim), link("receipt", report)],
+    )?;
+    let head = db.snapshot("received", [original].into())?;
+    let q = fixture::query(claim, policy, &[arg])?;
+    let receipt = evaluation::assess(&db, &head, &q)?;
+    assert_eq!(
+        receipt.result,
+        Some(Standing::Contested),
+        "{:?}",
+        receipt.checks
+    );
+    assert!(receipt.argument_evidence[0].case_attribution_missing);
+    let cases: Cases = serde_json::from_value(json!({"conflict":{
+        "family":"delegation","archive":"case.nao","head":head.id()?,"query":q
+    }}))?;
+    let key: SuiteKey = serde_json::from_value(json!({"conflict":{
+        "verdict":"contested","head":head.id()?,"visible_notices":[],"notice_classifications":{},
+        "checks":[{"argument":arg,"test":"delegated result","status":"pass","inputs":[arg,report,signature],"branches":[]}],
+        "tasks":[{"code":"adjudicate-conflict"}],
+        "arguments":[{"id":arg,"method":"delegated","basis":"delegated","result":"contested",
+            "case_attribution_missing":true,"source_required":false,"sources":[],
+            "uncited_required_tests":[],"applicable_notices":[],"reviews":[]}]
+    }}))?;
+    let mut submissions: Submissions = serde_json::from_value(json!({"conflict":{
+        "head":head.id()?,"query":q,"receipt":receipt
+    }}))?;
+    assert_eq!(grade(&cases, &key, &submissions)?.correct, 1);
+    submissions
+        .get_mut("conflict")
+        .unwrap()
+        .receipt
+        .argument_evidence[0]
+        .case_attribution_missing = false;
+    assert_eq!(grade(&cases, &key, &submissions)?.correct, 0);
+    Ok(())
+}
+
+#[test]
 fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result<()> {
     use naome_protocol::conformance::{Case, CaseReceipt, Cases, Submissions, SuiteKey, grade};
 
-    let archive = Archive::memory()?;
-    let policy = put(
-        &archive,
-        Kind::Policy,
-        "recipient",
-        "research-policy",
-        json!({
-            "acquisition_basis":"admitted-custody",
-            "source_required_for":["dated-entry"],
-            "keys":{"reviewer":[fixture::public_key(10)]},
-            "rules":{"dating":{"predicate":"dated-entry","polarity":"pro","role":"reviewer",
-                               "scientific":["date","origin"],"required":["date","origin"],"exemptions":{}}}
-        }),
-        vec![],
-    )?;
-    let deposit = scoped(&archive, "register", "opening");
-    let claim = deposit(Kind::Claim, json!({"predicate":"dated-entry"}), vec![])?;
-    let source = archive.blob(b"Dated entry", Id::blob(PUBLIC))?.id;
-    let signed_test = |name, mut inputs: Vec<_>| -> Result<_> {
-        inputs.push(link("claim", claim));
-        let id = deposit(
-            Kind::Assessment,
-            json!({"rule":"dating","test":name,"status":"pass"}),
-            inputs,
+    for local_name in ["date", "notice authority", "review signature"] {
+        let archive = Archive::memory()?;
+        let policy = put(
+            &archive,
+            Kind::Policy,
+            "recipient",
+            "research-policy",
+            json!({
+                "acquisition_basis":"admitted-custody",
+                "source_required_for":["dated-entry"],
+                "keys":{"reviewer":[fixture::public_key(10)]},
+                "rules":{"dating":{"predicate":"dated-entry","polarity":"pro","role":"reviewer",
+                                   "scientific":[local_name,"origin"],"required":[local_name,"origin"],"exemptions":{}}}
+            }),
+            vec![],
         )?;
-        Ok((id, fixture::sign(&archive, id, "opening", "reviewer", 10)?))
-    };
-    let (date, signature) = signed_test("date", vec![link("source-input", source)])?;
-    let (origin, _) = signed_test("origin", vec![])?;
-    let arg = deposit(
-        Kind::Argument,
-        json!({"method":"signed-tests","rule":"dating"}),
-        vec![
-            link("claim", claim),
-            link("test", date),
-            link("test", origin),
-        ],
-    )?;
-    let query: Query = serde_json::from_value(json!({
-        "target":claim,"policy":policy,"arguments":[arg],"budget":64
-    }))?;
-    let head = archive.snapshot("reading", Default::default())?;
-    let receipt = evaluation::assess(&archive, &head, &query)?;
-    assert_eq!(receipt.result, Some(Standing::Unresolved));
-    assert_eq!(
-        receipt.argument_evidence[0].uncited_required_tests,
-        ["origin".to_owned()].into()
-    );
-
-    let name = "reading/dating";
-    let cases: Cases = [(
-        name.into(),
-        Case {
-            family: "reading".into(),
-            archive: "reading.nao".into(),
-            head: head.id()?,
-            query,
-        },
-    )]
-    .try_into()?;
-    let key: SuiteKey = serde_json::from_value(json!({
-        (name): {
-            "verdict":"unresolved","head":head.id()?,"visible_notices":[],"notice_classifications":{},
-            "checks":[{"argument":arg,"test":"date","status":"pass","inputs":[date,signature],"branches":[]}],
-            "tasks":[
-                {"code":"check","argument":arg,"criterion":"argument warrant"},
-                {"code":"establish-warrant"}
+        let deposit = scoped(&archive, "register", "opening");
+        let claim = deposit(Kind::Claim, json!({"predicate":"dated-entry"}), vec![])?;
+        let source = archive.blob(b"Dated entry", Id::blob(PUBLIC))?.id;
+        let signed_test = |name, mut inputs: Vec<_>| -> Result<_> {
+            inputs.push(link("claim", claim));
+            let id = deposit(
+                Kind::Assessment,
+                json!({"rule":"dating","test":name,"status":"pass"}),
+                inputs,
+            )?;
+            Ok((id, fixture::sign(&archive, id, "opening", "reviewer", 10)?))
+        };
+        let (date, signature) = signed_test(local_name, vec![link("source-input", source)])?;
+        let (origin, _) = signed_test("origin", vec![])?;
+        let arg = deposit(
+            Kind::Argument,
+            json!({"method":"signed-tests","rule":"dating"}),
+            vec![
+                link("claim", claim),
+                link("test", date),
+                link("test", origin),
             ],
-            "arguments":[{
-                "id":arg,"method":"signed-tests","basis":"attested","result":"unresolved",
-                "source_required":true,"sources":[{"record":date,"source":source}],
-                "uncited_required_tests":["origin"],"applicable_notices":[],"reviews":[]
-            }]
-        }
-    }))?;
-    let mut submissions: Submissions = [(
-        name.into(),
-        CaseReceipt {
-            head: head.id()?,
-            query: cases[name].query.clone(),
-            receipt,
-        },
-    )]
-    .try_into()?;
-    let correct = grade(&cases, &key, &submissions)?;
-    assert_eq!(
-        (correct.total, correct.correct),
-        (1, 1),
-        "{:?}",
-        correct.evidence_failures
-    );
-    submissions.get_mut(name).unwrap().receipt.argument_evidence[0]
-        .uncited_required_tests
-        .clear();
-    let incorrect = grade(&cases, &key, &submissions)?;
-    assert_eq!(incorrect.correct, 0);
-    assert!(incorrect.evidence_failures[name].contains("source"));
+        )?;
+        let query: Query = serde_json::from_value(json!({
+            "target":claim,"policy":policy,"arguments":[arg],"budget":64
+        }))?;
+        let head = archive.snapshot("reading", Default::default())?;
+        let receipt = evaluation::assess(&archive, &head, &query)?;
+        assert_eq!(receipt.result, Some(Standing::Unresolved));
+        assert_eq!(
+            receipt.argument_evidence[0].uncited_required_tests,
+            ["origin".to_owned()].into()
+        );
+
+        let name = "reading/dating";
+        let cases: Cases = [(
+            name.into(),
+            Case {
+                family: "reading".into(),
+                archive: "reading.nao".into(),
+                head: head.id()?,
+                query,
+            },
+        )]
+        .try_into()?;
+        let key: SuiteKey = serde_json::from_value(json!({
+            (name): {
+                "verdict":"unresolved","head":head.id()?,"visible_notices":[],"notice_classifications":{},
+                "checks":[{"argument":arg,"test":local_name,"status":"pass","inputs":[date,signature],"branches":[]}],
+                "tasks":[
+                    {"code":"check","argument":arg,"criterion":"argument warrant"},
+                    {"code":"establish-warrant"}
+                ],
+                "arguments":[{
+                    "id":arg,"method":"signed-tests","basis":"attested","result":"unresolved",
+                    "source_required":true,"sources":[{"record":date,"source":source}],
+                    "uncited_required_tests":["origin"],"applicable_notices":[],"reviews":[]
+                }]
+            }
+        }))?;
+        let mut submissions: Submissions = [(
+            name.into(),
+            CaseReceipt {
+                head: head.id()?,
+                query: cases[name].query.clone(),
+                receipt,
+            },
+        )]
+        .try_into()?;
+        let correct = grade(&cases, &key, &submissions)?;
+        assert_eq!(
+            (correct.total, correct.correct),
+            (1, 1),
+            "{:?}",
+            correct.evidence_failures
+        );
+        submissions.get_mut(name).unwrap().receipt.argument_evidence[0]
+            .uncited_required_tests
+            .clear();
+        let incorrect = grade(&cases, &key, &submissions)?;
+        assert_eq!(incorrect.correct, 0);
+        assert!(incorrect.evidence_failures[name].contains("source"));
+    }
     Ok(())
 }
 
@@ -2309,6 +2446,43 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         );
         Ok(())
     };
+    let item = &receipts["corrected/above"];
+    let mut positional = receipts.clone();
+    positional["corrected/above"] = json!([item["head"], item["query"], item["receipt"]]);
+    malformed(&positional)?;
+    let source = &item["receipt"]["argument_evidence"][0]["sources"][0];
+    let mut positional = receipts.clone();
+    positional["corrected/above"]["receipt"]["argument_evidence"][0]["sources"][0] =
+        json!([source["record"], source["source"]]);
+    malformed(&positional)?;
+    for name in ["checks", "branches"] {
+        let span = &item["receipt"]["argument_evidence"][0][name];
+        let mut positional = receipts.clone();
+        positional["corrected/above"]["receipt"]["argument_evidence"][0][name] =
+            json!([span["start"], span["end"]]);
+        malformed(&positional)?;
+        let mut extra = receipts.clone();
+        extra["corrected/above"]["receipt"]["argument_evidence"][0][name]["other"] = json!(0);
+        malformed(&extra)?;
+    }
+    let catalogue: Value = serde_json::from_slice(&std::fs::read(cases.join("cases.json"))?)?;
+    let record = &catalogue["corrected/above"];
+    assert!(
+        serde_json::from_value::<Cases>(
+            json!({"sample":[record["family"],record["archive"],record["head"],record["query"]]})
+        )
+        .is_err()
+    );
+    for flag in [
+        "unconditional_delegated_conflict",
+        "case_attribution_missing",
+        "qualitative_only",
+        "report_cases_checked",
+    ] {
+        let mut incorrect = receipts.clone();
+        incorrect["corrected/above"]["receipt"]["argument_evidence"][0][flag] = json!(true);
+        assert_eq!(rejected_score(&incorrect)?["correct"], 36, "{flag}");
+    }
     for path in [
         "/dependencies",
         "/argument_evidence/0/sources",

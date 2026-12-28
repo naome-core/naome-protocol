@@ -5,7 +5,7 @@ pub(super) mod tree;
 pub use review::{Federation, Review, ReviewOpenReason, ReviewOutcome};
 pub use tree::PageIo;
 
-use super::{Archive, ObjectAvailability, insert, validate};
+use super::{Archive, ArchiveLimits, ObjectAvailability, insert, validate};
 use crate::{
     profile::{Document, PROFILE, PUBLIC, allows},
     wire::Id,
@@ -29,11 +29,22 @@ pub(super) fn absent_policy() -> Id {
 }
 pub const BATCH_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Position {
-    pub stream: Id,
-    pub block: u64,
+/// Local evidence for a descriptor, independent of the committed Head.
+/// A point path or a physical predecessor alone carries no full inventory.
+#[derive(Clone, Copy)]
+pub(super) enum Descriptor {
+    Header = -1,
+    Inventory = 0,
+    Rebuilt = 1,
+}
+
+crate::profile::unique_json::json_object! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Position {
+        pub stream: Id,
+        pub block: u64,
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +130,11 @@ fn required(id: Id) -> String {
 fn position(slot: &Position) -> String {
     format!("b/{}/{:016x}", slot.stream, slot.block)
 }
+fn dependency(changes: &mut BTreeMap<String, Id>, references: &mut BTreeSet<Id>, from: Id, to: Id) {
+    changes.insert(format!("r/{to}/{from}"), from);
+    changes.insert(format!("f/{from}/{to}"), to);
+    references.insert(to);
+}
 
 fn last_block(tree: &mut Tree<'_>, head: &Head, stream: Id) -> Result<Option<(u64, Id)>> {
     let prefix = format!("b/{stream}/");
@@ -139,14 +155,14 @@ impl Archive {
     }
 
     pub(super) fn custody_head_if_present(&self, id: Id) -> Result<Option<Head>> {
-        self.descriptor(id, true)
+        self.descriptor(id, Descriptor::Rebuilt)
     }
-    pub(super) fn descriptor(&self, id: Id, rebuilt: bool) -> Result<Option<Head>> {
+    pub(super) fn descriptor(&self, id: Id, minimum: Descriptor) -> Result<Option<Head>> {
         scalar::<Vec<u8>>(
             &self.db,
             "SELECT CASE WHEN length(data)<=?3 THEN data END
-             FROM custody_heads WHERE id=?1 AND (NOT ?2 OR rebuilt)",
-            params![id, rebuilt, MAX_DESCRIPTOR_BYTES as i64],
+             FROM custody_heads WHERE id=?1 AND rebuilt BETWEEN ?2 AND 1",
+            params![id, minimum as i64, MAX_DESCRIPTOR_BYTES as i64],
         )
         .optional()?
         .map(|data| {
@@ -222,8 +238,20 @@ impl Archive {
             items,
             &parent.into_iter().collect(),
             parent.is_none(),
+            None,
         )?;
-        self.register_local(&self.custody_head(admission.head)?.manifest()?, parent)?;
+        self.register_local(
+            &self.custody_head(admission.head)?.manifest()?,
+            parent,
+            parent.is_none() && items.iter().all(|item| !item.member.absent),
+        )?;
+        // A local append supplies its own batch at the exact child pin.
+        // Neither the parent's omissions nor other inherited gaps are filled.
+        if self.has_omissions(admission.head)? {
+            for item in items.iter().filter(|item| !item.member.absent) {
+                self.mark_supplied(admission.head, item.member.id)?;
+            }
+        }
         tx.commit()?;
         Ok(admission)
     }
@@ -235,6 +263,7 @@ impl Archive {
         items: &[Item],
         origins: &BTreeSet<Id>,
         bootstrap_members: bool,
+        mut replay: Option<(Id, &mut ArchiveLimits)>,
     ) -> Result<Admission> {
         ensure!(
             !source.is_empty()
@@ -310,8 +339,7 @@ impl Archive {
                     "invalid raw block"
                 );
                 references.insert(slot.stream);
-                changes.insert(format!("r/{id}/{}", slot.stream), slot.stream);
-                changes.insert(format!("f/{}/{id}", slot.stream), id);
+                dependency(&mut changes, &mut references, slot.stream, id);
                 let key = position(slot);
                 if let Some(&old) = known.get(&key)
                     && old != id
@@ -322,7 +350,7 @@ impl Archive {
                         "only the final stream block can grow"
                     );
                     let (prefix, original_access) =
-                        self.read_member(&mut tree, parent, old, "read")?;
+                        self.read_bound_member(&mut tree, parent, old, "read", replay.as_mut())?;
                     ensure!(
                         access == original_access
                             && item.bytes.len() > prefix.len()
@@ -352,10 +380,10 @@ impl Archive {
                 continue;
             }
             restricted |= access != public;
-            references.insert(access);
-            if access != id {
-                changes.insert(format!("r/{access}/{id}"), id);
-                changes.insert(format!("f/{id}/{access}"), access);
+            if access == id {
+                references.insert(access);
+            } else {
+                dependency(&mut changes, &mut references, id, access);
             }
             if let Some(record) = record {
                 // A proof page or an unresolved dependency can expose a relationship
@@ -384,9 +412,7 @@ impl Archive {
                         _ => opaque += 1,
                     }
                     for dep in record.inputs() {
-                        changes.insert(format!("r/{dep}/{id}"), id);
-                        changes.insert(format!("f/{id}/{dep}"), dep);
-                        references.insert(dep);
+                        dependency(&mut changes, &mut references, id, dep);
                     }
                 } else {
                     opaque += 1;
@@ -448,7 +474,7 @@ impl Archive {
         let id = manifest.id()?;
         if self.db.execute(
             "INSERT INTO custody_heads VALUES(?,?,1)
-             ON CONFLICT(id) DO UPDATE SET rebuilt=1 WHERE rebuilt=0",
+             ON CONFLICT(id) DO UPDATE SET rebuilt=1 WHERE rebuilt<1",
             params![id, bytes],
         )? != 0
         {
@@ -472,19 +498,37 @@ impl Archive {
         id: Id,
         purpose: &str,
     ) -> Result<(Vec<u8>, Id)> {
+        self.read_bound_member(tree, h, id, purpose, None)
+    }
+
+    fn read_bound_member(
+        &self,
+        tree: &mut Tree<'_>,
+        h: &Head,
+        id: Id,
+        purpose: &str,
+        replay: Option<&mut (Id, &mut ArchiveLimits)>,
+    ) -> Result<(Vec<u8>, Id)> {
         let access = tree
             .get(h.tree, &object(id))?
             .context("outside inventory")?;
-        ensure!(
-            tree.get(h.tree, &object(access))? == Some(Id::blob(PUBLIC)),
-            "missing access descriptor"
-        );
-        let manifest = h.manifest()?;
-        let pin = manifest.id()?;
-        ensure!(
-            !self.omitted(pin, id)? && !self.omitted(pin, access)?,
-            "withheld member"
-        );
+        // A complete reconstruction checks the parent's binding using bytes
+        // admitted at the selected head. It grants no reads at the parent.
+        let pin = if let Some((selected, limits)) = replay {
+            limits.charge(self.size(access)?)?;
+            limits.charge(self.size(id)?)?;
+            *selected
+        } else {
+            h.manifest()?.id()?
+        };
+        ensure!(!self.omitted(pin, id)?, "withheld member");
+        for grant in super::grant_chain(access) {
+            ensure!(
+                tree.get(h.tree, &object(grant))? == Some(Id::blob(PUBLIC))
+                    && !self.omitted(pin, grant)?,
+                "missing access descriptor"
+            );
+        }
         self.check_access(access, |p| allows(p, purpose))?;
         let (bytes, actual) = self.raw(id)?.context("unavailable archive member")?;
         ensure!(actual == access, "inconsistent custody descriptor");

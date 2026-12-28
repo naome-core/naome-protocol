@@ -29,8 +29,8 @@ modules!(
 /// Retrieve the exact profile or kit via its index-relative path.
 pub fn resource(path: &str) -> Option<&'static [u8]> {
     match path {
-        "kits/A.json" => Some(include_bytes!("../spec/kits/A.json")),
-        "kits/research-profile.txt" => Some(include_bytes!("../spec/kits/research-profile.txt")),
+        "kits/A.json" => Some(crate::kit::bytes()),
+        "kits/research-profile.txt" => Some(crate::profile::PROFILE),
         _ => None,
     }
 }

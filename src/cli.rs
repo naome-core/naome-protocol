@@ -49,7 +49,7 @@ pub struct ConformanceLimits {
     /// Maximum bytes per cases file, evidence key, or serialized submission, including whitespace.
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     max_bytes: usize,
-    /// Maximum total bytes of distinct referenced archive files.
+    /// Maximum total bytes of distinct referenced archive files. Each file is limited to 256 MiB.
     #[arg(long, default_value_t = crate::conformance::DEFAULT_ARCHIVE_BYTES)]
     max_archive_bytes: u64,
 }
@@ -237,6 +237,7 @@ pub enum ArchiveCommand {
     /// coverage_reasons reports candidate_budget, record_budget or dependency_budget when
     /// --budget limits the result, byte_budget at the fixed byte limit, and
     /// unavailable_record or unavailable_input when data cannot be read.
+    /// relation_unknown means a selected relation could not be decided.
     Question(DeferredArgs<research::QuestionArguments>),
     /// Write verified, permitted bytes. The output path must be new.
     Resolve {
@@ -392,7 +393,8 @@ pub enum ArchiveCommand {
         budget: usize,
     },
     /// Record comparison results from a registered, independently witnessed study.
-    /// Both the check and the metric bind typed sequences by the registered arm names.
+    /// Use the canonical study as a single input with a registered study-check.
+    /// A scheduled study can instead bind typed sequences by arm name.
     Compare {
         head: Id,
         /// JSON request file, or - for standard input.
@@ -666,12 +668,13 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
         }
         ArchiveCommand::Status => {
             let path = std::path::absolute(&db_path)?;
+            let name = path.to_str().context("archive path is not valid UTF-8")?;
             let state = if path.try_exists()? {
                 Some(reader()?.status()?)
             } else {
                 None
             };
-            print(json!({"path":path,"archive":state}))
+            print(json!({"path":name,"archive":state}))
         }
         ArchiveCommand::Blob { file, access } => {
             let bytes = load(&file, MAX_BYTES)?;

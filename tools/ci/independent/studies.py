@@ -6,7 +6,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from assessment import ByteBudget, Evaluation, Horizon, replay
 from custody import Archive, canonical, manifest, entry
-from wire import compact, link, require
+from wire import compact, link, payload, require
 from study_rules import COUNT, WITNESSES
 
 
@@ -330,14 +330,12 @@ def computed(p, root, index, export):
     same = definition("comparison", dict(type="rule", parameters=["t"], steps=[
         dict(op="input", name="t"), dict(op="equal", left=0, right=0)]), link("parameter", tag, "t"))
     s.claim = s.document("claim", dict(predicate="consistent"), [link("science-rule", same)])
-    parts = [s.add(b"xA"), s.add(b"By")]
-    media = "application/octet-stream"
-    payload = s.document("descriptor", dict(media=media, algorithm="SHA-256", length=4,
-                                          sha256=sha256(b"xABy").hexdigest()),
-                         [link("chunk", key, str(2 * i)) for i, key in enumerate(parts)],
-                         scope="ordered-chunks", subject=media)
+    chunks = [b"xA", b"By"]
+    for part in chunks:
+        s.add(part)
+    descriptor = s.add(s.p.write(payload("application/octet-stream", chunks)), 0)
     queries = {}
-    for label, src in [("blob", s.add(b"xABy")), ("file", payload), ("whole", s.add(b"AB"))]:
+    for label, src in [("blob", s.add(b"xABy")), ("file", descriptor), ("whole", s.add(b"AB"))]:
         fields = dict(value=["tag"])
         if label != "whole":
             fields["byte_range"] = [1, 3]
@@ -351,7 +349,7 @@ def computed(p, root, index, export):
     for n, s.policy in enumerate(policies, 1):
         for label, argument in queries.items():
             s.case(f"{label}-{n}", [argument], "unresolved" if n < 2 else "supported")
-    export(s.archive, "token-windows", [tag, payload], s.cases, root, index)
+    export(s.archive, "token-windows", [tag, descriptor], s.cases, root, index)
 
 
 def reviewed(p, root, index, export):
@@ -505,9 +503,9 @@ def proof_trees(p, root, index, export):
 
     s.claim = goal(checker)
 
-    def candidate(value, claim=s.claim, rule=checker):
+    def candidate(value, claim=s.claim, rule=checker, schema=tree):
         raw = s.add(compact(value))
-        observation = s.document("occurrence", dict(value=value), [link("type", tree), link("source-input", raw)])
+        observation = s.document("occurrence", dict(value=value), [link("type", schema), link("source-input", raw)])
         return s.document("argument", dict(method="defined-rule"),
                           [link("claim", claim), link("science-rule", rule), link("input", observation, "proof")])
 
@@ -536,6 +534,18 @@ def proof_trees(p, root, index, export):
     limited = [link("admit-definition", k) for k in definitions if k not in (conditional, detach)]
     selective = s.document("policy", {}, limited, scope="research-policy")
     strict = s.document("policy", dict(require_all_imports=True), limited, scope="research-policy")
+    dimension = define("interval dimension", dict(type="base_dimension"))
+    quantity = define("duration", dict(type="quantity"), link("dimension", dimension))
+    sample = define("sample", dict(type="datatype", constructors={"lit": ["duration"], "missing": []}),
+                    link("component-type", quantity, "duration"))
+    observed = define("observed", dict(type="evaluator", parameters=["proof"], cases=[
+        {"when": [["lit", "_"]], "then": True}, {"when": [["missing"]], "then": False},
+    ]), link("parameter", sample, "proof"))
+    ordinary = s.document("claim", dict(predicate="observed", score_only=False), [link("science-rule", observed)])
+    exact = candidate(["lit", [3, 2]], ordinary, observed, sample)
+    missing = candidate(["missing"], ordinary, observed, sample)
+    local = s.document("policy", {}, [link("admit-definition", key) for key in
+                                     (dimension, quantity, sample, observed)], scope="research-policy")
     s.commit()
     s.case("detachment", [accepted], "supported")
     s.case("reversed", [reversed_order], "unresolved")
@@ -548,6 +558,9 @@ def proof_trees(p, root, index, export):
     s.case("no-placeholder-input", [witness], "supported", policy=selective)
     s.claim = invalid_claim
     s.case("predicate-in-unselected-guard", [hidden], "unresolved", policy=extended)
+    s.claim = ordinary
+    s.case("closed-fraction", [exact], "supported", policy=local)
+    s.case("explicit-non-score", [missing], "refuted", policy=local)
     export(s.archive, "proof-trees", [checker, accepted], s.cases, root, index)
 
 

@@ -1,0 +1,4 @@
+kind: change
+body: Suite execution and grading require a nonblank family and one head per archive filename. Library grading also checks the archive name.
+custom:
+  area: Conformance

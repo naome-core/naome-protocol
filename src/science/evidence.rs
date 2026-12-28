@@ -47,6 +47,16 @@ pub(crate) struct ObservationRoles {
 }
 
 impl ObservationRoles {
+    /// Concealment covers auxiliary observations even when only a certificate
+    /// or the ranged readings determine the coordinates of a withdrawal.
+    pub(crate) fn auxiliary<'a>(&'a self, argument: &'a Document) -> impl Iterator<Item = Id> + 'a {
+        argument
+            .inputs
+            .iter()
+            .filter(|edge| self.records.contains(&edge.role) && !self.ranges.contains(&edge.role))
+            .map(|edge| edge.target)
+    }
+
     pub(crate) fn inputs(&self, argument: &Document) -> Vec<(Id, Kind)> {
         if argument.calibrated() && self.ranges.is_empty() {
             return argument
@@ -271,7 +281,7 @@ impl Test {
                 }
                 Distinct(Operands { roles, key }) => {
                     ensure!(
-                        roles.len() >= 2 && key.as_deref().is_none_or(label),
+                        (2..=arity).contains(&roles.len()) && key.as_deref().is_none_or(label),
                         Invalid
                     );
                     let mut unique = BTreeSet::new();
@@ -362,11 +372,14 @@ impl Document {
 }
 
 impl<'a> Engine<'a> {
-    fn source(&mut self, record: Id, id: Id) -> Result<&'a Document> {
+    fn linked_source(&mut self, record: Id, id: Id) -> Result<Option<&'a Document>> {
         self.spend(1)?;
-        let doc = self.document(id)?;
         self.trace.sources.insert((record, id));
-        Ok(doc)
+        id.is_record().then(|| self.observation(id)).transpose()
+    }
+
+    fn source(&mut self, record: Id, id: Id) -> Result<&'a Document> {
+        self.linked_source(record, id)?.context(Unavailable(id))
     }
 
     fn occurrence(&mut self, record: Id, id: Id) -> Result<&'a Document> {
@@ -418,7 +431,19 @@ impl<'a> Engine<'a> {
     }
 
     fn trace(&mut self, doc: &Document, field: &str) -> Result<Vec<i64>> {
-        let values: Vec<i64> = doc.field(field)?;
+        let raw = doc.raw_field(field)?;
+        let invalid = || format!("invalid {field}");
+        if let Some(items) = raw.as_array()
+            && items.len() > self.remaining()
+        {
+            // Validate every member first, preserving malformed-input diagnostics
+            // without materializing a trace that cannot be used.
+            for item in items {
+                i64::deserialize(item).with_context(invalid)?;
+            }
+            return Err(Budget.into());
+        }
+        let values = Vec::<i64>::deserialize(raw).with_context(invalid)?;
         self.spend(values.len())?;
         Ok(values)
     }
@@ -448,8 +473,7 @@ impl Evidence<'_> {
         let source = if input.kind == Kind::Claim {
             claim
         } else {
-            self.bind_role(claim, role)?;
-            let id = self.argument.one(role).context(Invalid)?;
+            let id = single(self.bind_role(claim, role)?)?;
             if input.kind == Kind::Calibration {
                 let original = engine.source(self.id, id)?;
                 ensure!(
@@ -463,7 +487,7 @@ impl Evidence<'_> {
                     Invalid
                 );
                 match self.correction {
-                    Some(notice) => engine.document(notice)?,
+                    Some(notice) => engine.observation(notice)?,
                     None => original,
                 }
             } else {
@@ -548,11 +572,7 @@ impl Evidence<'_> {
             ensure!(operand(role), Invalid);
             self.bind_role(claim, role)
         };
-        let mut single = |role: &str| -> Result<Id> {
-            let ids = records(role)?;
-            ensure!(ids.len() == 1, Invalid);
-            ids.first().copied().context(Invalid)
-        };
+        let mut single = |role: &str| single(records(role)?);
         let value = match test {
             Registration { matching, compare } => {
                 if let Some(expected) = compare {
@@ -738,11 +758,14 @@ impl Evidence<'_> {
                             self.receipt.unknown(parent, "ambiguous parent", &[child]);
                             break;
                         }
-                        doc = engine.source(child, id)?;
-                        if !matches!(doc.kind, Kind::Occurrence | Kind::Derivation) {
+                        let Some(next) = engine
+                            .linked_source(child, id)?
+                            .filter(|d| matches!(d.kind, Kind::Occurrence | Kind::Derivation))
+                        else {
                             self.receipt.unknown(parent, "invalid parent", &[child, id]);
                             break;
-                        }
+                        };
+                        doc = next;
                         if child == root {
                             direct.insert(id);
                         }
@@ -762,8 +785,7 @@ impl Evidence<'_> {
             Embedding(spec) => {
                 ensure!(!audit_role(&spec.unit), Invalid);
                 let mut profile = |role: &str| -> Result<_> {
-                    ensure!(records(role)?.len() == 1, Invalid);
-                    engine.scoped_source(argument_id, argument.one(role)?, Kind::Profile)
+                    engine.scoped_source(argument_id, single(role)?, Kind::Profile)
                 };
                 let (a, b) = (profile(&spec.source)?, profile(&spec.target)?);
                 let name = a.field::<&str>(&spec.frame)?;
@@ -783,14 +805,24 @@ impl Evidence<'_> {
                     (json!(scale), None)
                 } else {
                     let p = ticks.checked_ilog10().context(Incompatible)?;
-                    ensure!(denominator == 1 && ticks == 10_i128.pow(p), Incompatible);
+                    ensure!(
+                        p <= 18 && denominator == 1 && ticks == 10_i128.pow(p),
+                        Incompatible
+                    );
                     (json!(ticks), Some(p))
                 };
                 let project = |trace: &[i64]| -> Result<(u64, i128)> {
                     let x =
                         u64::try_from(f.apply(trace)?).context("trace outside source domain")?;
                     ensure!(x <= m, "trace outside source domain");
-                    Ok((x, g.apply(trace)?))
+                    Ok((
+                        x,
+                        if f == g {
+                            i128::from(x)
+                        } else {
+                            g.apply(trace)?
+                        },
+                    ))
                 };
                 let witness = |trace: &[i64], x: u64, y: i128| json!({"trace":trace,"source_ticks":x,"target_ticks":y});
                 let mut cases = Vec::new();
@@ -851,6 +883,11 @@ impl Evidence<'_> {
         };
         Ok(Some(value))
     }
+}
+
+fn single(ids: Rc<BTreeSet<Id>>) -> Result<Id> {
+    ensure!(ids.len() == 1, Invalid);
+    ids.first().copied().context(Invalid)
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]

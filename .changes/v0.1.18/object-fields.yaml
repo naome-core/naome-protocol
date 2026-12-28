@@ -1,0 +1,4 @@
+kind: change
+body: Document, Link and Access require named fields. Positional arrays are rejected and grant no access.
+custom:
+  area: JSON

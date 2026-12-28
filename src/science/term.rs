@@ -299,7 +299,7 @@ impl Engine<'_> {
     /// An assumption or a proof goal is closed. It cannot pick up a value
     /// supplied by the proof or the evaluator.
     pub(super) fn literal(&mut self, schema: Id, term: &Json) -> Result<Value> {
-        self.read_term(schema, term, None)
+        self.read_term(schema, term, BTreeMap::new())
     }
 
     /// Decode closed reported data in reference units.
@@ -342,7 +342,7 @@ impl Engine<'_> {
             ensure!(label(name), Invalid);
             values.insert(name, (self.data(id, depth)?, false));
         }
-        self.read_term(schema, term, Some(values))
+        self.read_term(schema, term, values)
     }
 
     /// Resolve each binding once, but check its type at every use. The postorder
@@ -351,7 +351,7 @@ impl Engine<'_> {
         &mut self,
         schema: Id,
         term: &Json,
-        mut inputs: Option<BTreeMap<&str, (Value, bool)>>,
+        mut inputs: BTreeMap<&str, (Value, bool)>,
     ) -> Result<Value> {
         enum Step<'a> {
             Read(Id, &'a Json, usize),
@@ -366,16 +366,25 @@ impl Engine<'_> {
                     ensure!(depth <= self.grants.limits.depth, Depth);
                     nodes += 1;
                     ensure!(nodes <= MAX_ITEMS, Limit);
-                    if inputs.is_none() && !matches!(&self.types[&kind], Type::Datatype(_)) {
-                        values.push(self.reported(kind, raw, depth)?);
-                    } else if depth > 0
-                        && let Some(inputs) = &mut inputs
-                        && let Some(name) = raw.as_str()
+                    if depth > 0
+                        && let Some((value, used)) =
+                            raw.as_str().and_then(|name| inputs.get_mut(name))
                     {
-                        let (value, used) = inputs.get_mut(name).context(Invalid)?;
                         ensure!(value.kind() == Some(kind), Incompatible);
                         *used = true;
                         values.push(value.clone());
+                        continue;
+                    }
+                    // Without a binding only slots admitting literal strings can consume one.
+                    let slot = &self.types[&kind];
+                    ensure!(
+                        !raw.is_string()
+                            || slot.accepts_bytes()
+                            || matches!(slot, Type::Vocabulary(_)),
+                        Invalid
+                    );
+                    if !matches!(slot, Type::Datatype(_)) {
+                        values.push(self.reported(kind, raw, depth)?);
                     } else {
                         let (tag, args) = self.constructor(kind, raw)?;
                         pending.push(Step::Build(kind, tag, args.len()));
@@ -391,10 +400,7 @@ impl Engine<'_> {
                 }
             }
         }
-        ensure!(
-            inputs.is_none_or(|m| m.values().all(|(_, used)| *used)),
-            Invalid
-        );
+        ensure!(inputs.values().all(|(_, used)| *used), Invalid);
         values.pop().context(Invalid)
     }
 }

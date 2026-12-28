@@ -73,28 +73,36 @@ record_kinds! { |doc|
     Descriptor = 23 => false,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Document {
-    /// Optional assertion of the research profile ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<Id>,
-    pub kind: Kind,
-    pub subject: String,
-    pub scope: String,
-    #[serde(deserialize_with = "unique_json::fields")]
-    pub fields: BTreeMap<String, Value>,
-    #[serde(default)]
-    pub inputs: Vec<Link>,
+use unique_json::json_object;
+
+json_object! {
+    #[derive(Debug, Clone, Serialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Document {
+        /// Optional assertion of the research profile ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub profile: Option<Id>,
+        pub kind: Kind,
+        pub subject: String,
+        pub scope: String,
+        #[serde(deserialize_with = "unique_json::fields")]
+        pub fields: BTreeMap<String, Value>,
+        #[serde(default)]
+        pub inputs: Vec<Link>,
+    }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Link {
-    pub role: String,
-    pub target: Id,
-    #[serde(default)]
-    pub qualifier: String,
+
+json_object! {
+    #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct Link {
+        pub role: String,
+        pub target: Id,
+        #[serde(default)]
+        pub qualifier: String,
+    }
 }
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DependencyRole {
     Outcome,
@@ -371,11 +379,13 @@ pub fn link(role: &str, target: Id) -> Link {
         qualifier: String::new(),
     }
 }
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Access {
-    version: u8,
-    purposes: Vec<String>,
+json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Access {
+        version: u8,
+        purposes: Vec<String>,
+    }
 }
 
 impl Access {

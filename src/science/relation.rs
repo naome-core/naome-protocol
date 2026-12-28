@@ -1,6 +1,9 @@
 //! A relation interprets an existing directed edge. Matching it never creates
 //! an edge, an authority, a scientific warrant or a new access grant.
-use super::{Bindings, Document, Documents, Engine, Id, Inputs, Kind, Problem::*, Type, label};
+use super::{
+    Bindings, Document, Documents, Engine, Fraction, Id, Inputs, Kind, Problem::*, Type, Value,
+    label,
+};
 use crate::profile::Link;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -87,8 +90,15 @@ impl Relation {
         if !self.arguments.is_empty() {
             let id = links.one("when")?;
             let p = engine.function(id, depth)?;
+            let parameters = p.signature.parameters_for(None)?;
             ensure!(
-                p.signature.parameters_for(None)?.len() == self.arguments.len(),
+                parameters.len() == self.arguments.len()
+                    && self
+                        .arguments
+                        .iter()
+                        .zip(parameters)
+                        .all(|(op, (_, ty))| !matches!(op, Operand::Qualifier)
+                            || matches!(engine.types[ty], Type::Vocabulary(_))),
                 Incompatible
             );
             self.condition = Some(id);
@@ -104,8 +114,8 @@ impl Relation {
         qualifier: &str,
         to: &Document,
     ) -> Result<bool> {
-        self.matches_with_units(engine, from, role, qualifier, to, |_, id| {
-            Err(Unavailable(id).into())
+        self.matches_with_units(engine, from, role, qualifier, to, |engine, id, n| {
+            engine.normalize(id, n, 0)
         })
     }
 
@@ -116,7 +126,7 @@ impl Relation {
         role: &str,
         qualifier: &str,
         to: &Document,
-        mut load_unit: impl FnMut(&mut Engine<'_>, Id) -> Result<()>,
+        mut normalize: impl FnMut(&mut Engine<'_>, Id, Fraction) -> Result<Value>,
     ) -> Result<bool> {
         engine.spend(1)?;
         if self.role != role || self.from != from.kind || self.to != to.kind {
@@ -140,12 +150,12 @@ impl Relation {
                         && doc.kind == Kind::Occurrence
                         && doc.roles("unit").next().is_some()
                     {
+                        // This branch decodes the field instead of reported().
+                        // The visited node and its definition are separate costs.
+                        engine.spend(1)?;
                         let unit = doc.one("unit").context(Invalid)?;
-                        if !engine.types.contains_key(&unit) && !engine.docs.contains_key(&unit) {
-                            load_unit(engine, unit)?;
-                        }
-                        let value =
-                            engine.normalize(unit, doc.field("value").context(Invalid)?, 0)?;
+                        let number = doc.field("value").context(Invalid)?;
+                        let value = normalize(engine, unit, number)?;
                         ensure!(value.kind() == Some(*kind), Incompatible);
                         args.push(value);
                         continue;
@@ -186,6 +196,7 @@ impl Engine<'_> {
                 !matches!(
                     role,
                     "input"
+                        | super::CLAIM_INPUT_ROLE
                         | "source-input"
                         | "claim"
                         | "reading"
@@ -246,6 +257,24 @@ impl Engine<'_> {
             match relation.matches(self, from, &edge.role, &edge.qualifier, to) {
                 Ok(true) => return Ok(true),
                 Ok(false) => (),
+                // A failed candidate is inconclusive. An exhausted allowance
+                // invalidates this entire calculation, including later edges.
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<super::Problem>(),
+                        Some(
+                            Budget
+                                | ByteBudget(_)
+                                | MachineLimit(_)
+                                | ModuleLimit(_)
+                                | ModuleMemory(_)
+                                | Depth
+                                | Limit
+                        )
+                    ) =>
+                {
+                    return Err(error);
+                }
                 Err(error) => unknown = Some(error),
             }
         }
@@ -312,11 +341,23 @@ impl<'a> Relations<'a> {
         // A question starts with just the relation definitions. Resolve a
         // candidate's own unit only when a condition reads its value. Do not
         // make unrelated definitions in the policy required inputs.
-        let mut unit = |engine: &mut Engine<'_>, id: Id| {
-            engine.spend(1)?;
-            ensure!(engine.grants.definitions.contains(&id), Unadmitted(id));
-            let remaining = engine.budget - engine.trace.operations;
-            let docs = load(id, remaining)?;
+        let mut normalize = |engine: &mut Engine<'_>, id: Id, number| {
+            if engine.remaining() == 0
+                || engine.types.contains_key(&id)
+                || engine.docs.contains_key(&id)
+                || !engine.grants.definitions.contains(&id)
+            {
+                return engine.normalize(id, number, 0);
+            }
+            // Bound the premise walk separately from the shared interpreter.
+            // A failed read still costs one definition request.
+            let docs = match load(id, engine.budget) {
+                Ok(docs) => docs,
+                Err(error) => {
+                    engine.spend(1)?;
+                    return Err(error);
+                }
+            };
             let mut reader = Engine::new(
                 Inputs {
                     docs: &docs,
@@ -324,19 +365,18 @@ impl<'a> Relations<'a> {
                 },
                 engine.grants.clone(),
                 engine.target,
-                remaining,
+                engine.budget,
             );
-            let result = reader.definition(id, 0);
-            engine.spend(reader.trace.operations)?;
-            result?.unit()?;
-            let seen = &mut engine.trace.definitions;
-            ensure!(
-                seen.len() + reader.trace.definitions.difference(seen).count() <= super::MAX_ITEMS,
-                Limit
-            );
-            seen.extend(reader.trace.definitions);
-            engine.types.extend(reader.types);
-            Ok(())
+            // Only the borrowed source graph changes. Reuse successful
+            // bindings and keep the counters even on a failed candidate.
+            reader.types = std::mem::take(&mut engine.types);
+            reader.inspected_only = std::mem::take(&mut engine.inspected_only);
+            std::mem::swap(&mut engine.trace, &mut reader.trace);
+            let result = reader.normalize(id, number, 0);
+            engine.types = reader.types;
+            engine.inspected_only = reader.inspected_only;
+            engine.trace = reader.trace;
+            result
         };
         let mut unknown = None;
         for (definition, relation) in self.by_role.get(&edge.role).into_iter().flatten() {
@@ -346,7 +386,7 @@ impl<'a> Relations<'a> {
                 &edge.role,
                 &edge.qualifier,
                 to,
-                &mut unit,
+                &mut normalize,
             );
             match matched {
                 Err(error) => {

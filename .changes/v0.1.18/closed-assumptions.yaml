@@ -1,0 +1,4 @@
+kind: change
+body: An assumption preserves every literal JSON key, including a key spelled like an internal number marker. An object cannot stand in for a numeric premise.
+custom:
+  area: Science

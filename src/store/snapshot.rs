@@ -378,7 +378,6 @@ impl<'a> InventoryReader<'a> {
     /// The caller has just visited this member in a verified inventory walk.
     pub(super) fn resolve_visited(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
         let (bytes, access) = self.archive.raw_catalog_bytes(id)?.context("unavailable")?;
-        ensure!(self.contains(access)?, "missing access descriptor");
         self.check_scope(id, access, matches!(usage, AccessUse::Purpose("read")))?;
         self.archive
             .check_scoped_access(access, |policy| usage.permits(policy))?;
@@ -387,6 +386,12 @@ impl<'a> InventoryReader<'a> {
     }
 
     fn check_scope(&self, id: Id, access: Id, point_read: bool) -> Result<()> {
+        for grant in super::grant_chain(access) {
+            ensure!(
+                self.contains(grant)?,
+                super::NotVisible("missing access descriptor")
+            );
+        }
         let head = self.id()?;
         self.require_scope(head, id, access, point_read, false)?;
         if let InventoryView::Materialized(snapshot) = &self.view {
@@ -487,10 +492,6 @@ impl<'a> InventoryReader<'a> {
         )
         .optional()?
         .context(NotVisible("unavailable"))?;
-        ensure!(
-            self.contains(access)?,
-            NotVisible("missing access descriptor")
-        );
         self.check_scope(id, access, point_read)?;
         Ok(access)
     }
@@ -590,14 +591,15 @@ impl<'a> InventoryReader<'a> {
         Ok(page)
     }
 
-    // The scan has verified membership. Paged discovery still requires the
-    // requested purpose on the profile as well as the record.
+    // The scan has already verified the record's membership, not the profile's.
     fn read_discovered(&self, id: Id, purpose: &str) -> Result<Document> {
-        if matches!(self.view, InventoryView::Materialized(_)) {
-            return self.read_for(id, purpose);
-        }
-        let (bytes, _) = self.resolve_visited(id, AccessUse::Purpose(purpose))?;
-        Archive::decode_document(&bytes, |profile| Ok(self.resolve_for(profile, purpose)?.0))
+        self.archive.read_document_for(id, purpose, |key, usage| {
+            if key == id {
+                self.resolve_visited(key, AccessUse::Purpose(usage))
+            } else {
+                self.resolve_for(key, usage)
+            }
+        })
     }
 }
 
@@ -828,8 +830,19 @@ impl Archive {
         )? != 0)
     }
 
-    pub(super) fn register_local(&self, m: &Manifest, base: Option<Id>) -> Result<()> {
+    pub(super) fn register_local(
+        &self,
+        m: &Manifest,
+        base: Option<Id>,
+        supplied: bool,
+    ) -> Result<()> {
         if self.register_snapshot(m, false)? {
+            // Only independent supply of this exact cut can close a previous
+            // partial admission. Rebuilding an ancestor index grants no access.
+            if supplied {
+                self.db
+                    .execute("DELETE FROM archive_omissions WHERE head=?", [m.id()?])?;
+            }
             self.db.execute(
                 "INSERT INTO custody_tips VALUES(?,?)",
                 params![m.source, m.id()?],
@@ -874,6 +887,8 @@ impl Archive {
         let mut cursor = base;
         let mut items = Vec::new();
         let mut total = 0;
+        // A continuation here uses only a verified full local seal as its base.
+        let mut supplied = true;
         for id in ids {
             let id = id?;
             let item = if withheld.contains(&id) {
@@ -886,11 +901,12 @@ impl Archive {
                     .unwrap_or_else(|| Id::blob(PUBLIC));
                 Item::new(id, access, None)
             };
+            supplied &= !item.member.absent;
             if !items.is_empty()
                 && (items.len() == MEMBERS || total + item.bytes.len() > BATCH_BYTES)
             {
                 cursor = Some(
-                    self.admit_batch(source, cursor, &items, parents, false)?
+                    self.admit_batch(source, cursor, &items, parents, false, None)?
                         .head,
                 );
                 items.clear();
@@ -900,10 +916,10 @@ impl Archive {
             items.push(item);
         }
         let head = self
-            .admit_batch(source, cursor, &items, parents, false)?
+            .admit_batch(source, cursor, &items, parents, false, None)?
             .head;
         let manifest = self.custody_head(head)?.manifest()?;
-        self.register_local(&manifest, base)?;
+        self.register_local(&manifest, base, supplied)?;
         Ok(head)
     }
     /// Seal the readable forward dependency closure of explicitly selected objects.

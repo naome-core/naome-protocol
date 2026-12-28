@@ -1,0 +1,4 @@
+kind: change
+body: The status command returns a structured command_failed error when the absolute archive path cannot be represented in UTF-8.
+custom:
+  area: CLI

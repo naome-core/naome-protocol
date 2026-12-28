@@ -53,7 +53,8 @@ impl<'a> Engine<'a> {
             },
         )?;
         let mut members = links.take("field");
-        let mut values = BTreeMap::new();
+        // The declared field map already supplies canonical name order.
+        let mut values = Vec::with_capacity(fields.len());
         if members.len() < fields.len() {
             self.cite(id, links)?;
         }
@@ -66,7 +67,7 @@ impl<'a> Engine<'a> {
                 (None, Some((key, raw))) => (key.as_str(), self.reported(kind, raw, depth)?),
                 _ => bail!(Invalid),
             };
-            values.insert(key, value);
+            values.push((key, value));
         }
         ensure!(members.is_empty(), Invalid);
         Ok(Members::Fields(values))

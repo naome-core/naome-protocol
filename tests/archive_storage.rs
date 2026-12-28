@@ -191,6 +191,52 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
 }
 
 #[test]
+fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -> Result<()> {
+    use naome_protocol::profile::{Document, Kind, PROFILE};
+    let db = Archive::memory()?;
+    let claim = |value| {
+        Document::new(
+            Kind::Claim,
+            "sample",
+            "test",
+            serde_json::json!({"n":value}),
+            vec![],
+        )
+    };
+    let allowed = db.document(&claim(1)?, support::audit_grant(&db)?)?;
+    let denied = db.document(&claim(2)?, Id::blob(PUBLIC))?;
+    let view = db.snapshot("discovery", Default::default())?;
+    let head = view.id()?;
+    for (purpose, expected) in [("audit", vec![allowed]), ("other", vec![])] {
+        assert!(db.read_head(head, denied, purpose).is_err());
+        assert_eq!(
+            db.read_head(head, allowed, purpose).is_ok(),
+            !expected.is_empty()
+        );
+        let full = db.discover(&view, None, None, None, purpose, 7, None)?;
+        assert_eq!(full.ids, expected);
+        let page = db.discover_head(head, None, None, None, purpose, 7, None)?;
+        assert_eq!(serde_json::to_value(page)?, serde_json::to_value(full)?);
+    }
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("no-profile.nao");
+    db.extract(
+        head,
+        &file,
+        &naome_protocol::store::Selection::Except([Id::blob(PROFILE)].into()),
+        Default::default(),
+    )?;
+    let peer = Archive::open_for_read(&file)?;
+    assert!(peer.read_head(head, allowed, "audit").is_err());
+    assert_eq!(
+        peer.discover_head(head, None, None, None, "audit", 7, None)?
+            .excluded,
+        2
+    );
+    Ok(())
+}
+
+#[test]
 fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Result<()> {
     let db = Archive::memory()?;
     let public = Id::blob(PUBLIC);

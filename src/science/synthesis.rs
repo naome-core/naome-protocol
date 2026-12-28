@@ -13,18 +13,20 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-/// A policy-specific conclusion with its resolved inputs and calculation.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Synthesis {
-    pub derivation: Id,
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub facts: BTreeMap<String, String>,
-    /// Ordered projections over all selected arguments, by parameter name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde(deserialize_with = "crate::profile::unique_json::named")]
-    pub series: BTreeMap<String, Id>,
-    pub calculation: Calculation,
+crate::profile::unique_json::json_object! {
+    /// A policy-specific conclusion with its resolved inputs and calculation.
+    #[derive(Debug, PartialEq, Eq, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Synthesis {
+        pub derivation: Id,
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub facts: BTreeMap<String, String>,
+        /// Ordered projections over all selected arguments, by parameter name.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "crate::profile::unique_json::named")]
+        pub series: BTreeMap<String, Id>,
+        pub calculation: Calculation,
+    }
 }
 
 crate::profile::unique_json::exact_enum! {
@@ -355,7 +357,7 @@ pub(crate) fn synthesize<'a, 'r>(
         }
         let Some(selection) = facts.remove(name.as_str()) else {
             let input = inputs.remove(name.as_str()).context(Invalid)?;
-            args.push(engine.data(input, 1)?);
+            args.push(engine.parameter(input, *kind, 1)?);
             continue;
         };
         let [op, left, rest @ ..] = selection.as_slice() else {
@@ -395,7 +397,7 @@ pub(crate) fn synthesize<'a, 'r>(
             && series.is_empty(),
         Invalid
     );
-    let value = engine.run(&program, &args, 0, None)?;
+    let value = engine.run_bound(&program, &args, 0)?;
     Ok(Synthesis {
         derivation,
         facts: resolved,

@@ -1,0 +1,4 @@
+kind: change
+body: A relation in a question view reuses the already bound quantity when a candidate introduces a new unit. The unit is charged once per lookup.
+custom:
+  area: Question

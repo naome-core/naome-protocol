@@ -3,16 +3,17 @@
 use super::{Document, Engine, Id, Inputs, Problem::*, Value};
 use crate::{evaluation::EvidenceView, store::ReadBudget};
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
 use serde_json::Value as Json;
 use std::{cell::RefCell, collections::BTreeMap};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Scope {
-    pub profile: Id,
-    #[serde(deserialize_with = "crate::profile::unique_json::value")]
-    pub selector: Json,
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct Scope {
+        pub profile: Id,
+        #[serde(deserialize_with = "crate::profile::unique_json::value")]
+        pub selector: Json,
+    }
 }
 
 impl Scope {

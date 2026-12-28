@@ -6,7 +6,9 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::Arc;
 use wasmi::{
-    CompilationMode, Config, EnforcedLimits, Instance, Store, StoreLimitsBuilder, TrapCode,
+    CompilationMode, Config, EnforcedLimits, ExternType, Instance, Store, StoreLimitsBuilder,
+    TrapCode,
+    ValType::{I32, I64},
 };
 
 pub(crate) const PAGE: usize = 65536;
@@ -157,7 +159,19 @@ impl Module {
             .enforced_limits(EnforcedLimits::strict());
         let code =
             wasmi::Module::new(&wasmi::Engine::new(&config), binary).context(InvalidModule(id))?;
-        ensure!(code.imports().next().is_none(), InvalidModule(id));
+        // A dormant proof import is checked without allocating an instance
+        // or granting execution. Its declared interface must still be callable.
+        let function = |name, params: &[wasmi::ValType], result| {
+            matches!(code.get_export(name), Some(ExternType::Func(f))
+                if f.params() == params && f.results() == [result])
+        };
+        ensure!(
+            code.imports().next().is_none()
+                && matches!(code.get_export("memory"), Some(ExternType::Memory(_)))
+                && function("nao_alloc", &[I32], I32)
+                && function("nao_eval", &[I32, I32], I64),
+            InvalidModule(id)
+        );
         Ok(Self { id, code })
     }
 
@@ -175,12 +189,13 @@ impl Module {
             module: id,
             data: Vec::new(),
             space: grant.pages * PAGE,
-            steps: engine.budget - engine.trace.operations,
+            steps: engine.remaining(),
         };
-        for arg in args {
-            input.frame(engine, arg, engine.grants.limits.depth)?;
-        }
-        engine.spend(engine.budget - engine.trace.operations - input.steps)?;
+        let framed = args
+            .iter()
+            .try_for_each(|arg| input.frame(engine, arg, engine.grants.limits.depth));
+        engine.spend(engine.remaining() - input.steps)?;
+        framed?;
         let usage = engine.trace.wasm.entry(id).or_insert(super::WasmUse {
             limit: grant,
             calls: 0,
@@ -188,7 +203,7 @@ impl Module {
             peak_pages: 0,
         });
         let remaining = grant.fuel - usage.fuel;
-        let fuel = remaining.min((engine.budget - engine.trace.operations) as u64 * FUEL_PER_STEP);
+        let fuel = remaining.min(input.steps as u64 * FUEL_PER_STEP);
         let trap = |error: wasmi::Error| match error.as_trap_code() {
             Some(TrapCode::OutOfFuel) if fuel < remaining => Budget,
             Some(TrapCode::OutOfFuel) => ModuleLimit(id),
@@ -217,11 +232,22 @@ impl Module {
             .get_typed_func::<(i32, i32), i64>(&store, "nao_eval")
             .context(InvalidModule(id))?;
         let length = input.data.len() as i32;
-        let offset = allocate.call(&mut store, length).map_err(trap)?;
-        memory
-            .write(&mut store, offset as u32 as usize, &input.data)
-            .context(ModuleMemory(id))?;
-        let packed = run.call(&mut store, (offset, length)).map_err(trap)? as u64;
+        // Candidate selection may continue after a trap or an invalid
+        // result. Those calls still consume their shared allowance.
+        let result = (|| -> Result<i64> {
+            let offset = allocate.call(&mut store, length).map_err(trap)?;
+            memory
+                .write(&mut store, offset as u32 as usize, &input.data)
+                .context(ModuleMemory(id))?;
+            Ok(run.call(&mut store, (offset, length)).map_err(trap)?)
+        })();
+        let spent = fuel - store.get_fuel().context(InvalidModule(id))?;
+        let pages = memory.size(&store) as usize;
+        usage.fuel += spent;
+        usage.calls += 1;
+        usage.peak_pages = usage.peak_pages.max(pages);
+        engine.spend(spent.div_ceil(FUEL_PER_STEP) as usize + pages)?;
+        let packed = result? as u64;
         let start = (packed >> 32) as usize;
         let len = packed as u32 as usize;
         ensure!(len <= MAX_VALUE_BYTES, ModuleOutput(id));
@@ -230,12 +256,7 @@ impl Module {
             .get(start..)
             .and_then(|b| b.get(..len))
             .context(ModuleOutput(id))?;
-        let spent = fuel - store.get_fuel().context(InvalidModule(id))?;
-        let pages = memory.size(&store) as usize;
-        usage.fuel += spent;
-        usage.calls += 1;
-        usage.peak_pages = usage.peak_pages.max(pages);
-        engine.spend(spent.div_ceil(FUEL_PER_STEP) as usize + pages + len.div_ceil(BLOCK))?;
+        engine.spend(len.div_ceil(BLOCK))?;
         // Release the instance before a format validator can start another one.
         let data = data.to_vec();
         drop(store);
@@ -348,7 +369,7 @@ impl Frames {
             }
             Value::Group { .. } => match engine.group(value)? {
                 Members::Fields(fields) => {
-                    for item in fields.values() {
+                    for (_, item) in fields {
                         self.frame(engine, item, depth.checked_sub(1).context(Depth)?)?;
                     }
                 }

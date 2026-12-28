@@ -420,3 +420,92 @@ fn one_fact_series_can_supply_two_independently_typed_parameters() -> Result<()>
     assert_eq!(json!(result.calculation.value)["schema"], json!(yes));
     Ok(())
 }
+
+#[test]
+fn interpretations_type_check_undecided_auxiliary_inputs() -> Result<()> {
+    use naome_protocol::science::{Judgment, Value as Computed};
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let add = s.binary("add", qty, qty, qty)?;
+    let rule = s.above(qty, unit, 3)?;
+    let x = s.number(unit, 2)?;
+    let metric = s.derive(add, &[("a", x), ("b", x)])?;
+    let claim = s.put(
+        Kind::Claim,
+        json!({"predicate":"tested"}),
+        vec![link("science-rule", rule)],
+    )?;
+    let arg = s.application(claim, rule, metric)?;
+    let wait = s.undecided(qty)?;
+    let pending = s.derive(wait, &[("x", x)])?;
+    let other = s.count()?;
+    let other_unit = s.unit(other, [1, 1])?;
+    let wrong = s.undecided(other)?;
+    let mismatch = s.derive(wrong, &[("x", s.number(other_unit, 2)?)])?;
+    let register = |extra| {
+        let combined = s.put(
+            Kind::Derivation,
+            json!({"facts":{"a":["derived","trial","reading"]}}),
+            vec![
+                link("method", add),
+                named("argument", "trial", arg),
+                named("measure", "reading", metric),
+                named("input", "b", extra),
+            ],
+        )?;
+        s.grants(Permissions {
+            synthesis: Some(combined),
+            interpretations: vec![("total".into(), combined)],
+            ..Default::default()
+        })
+    };
+    let admitted = register(pending)?;
+    let incompatible = register(mismatch)?;
+    let complete = register(x)?;
+    let head =
+        s.db.snapshot_id("ordinary parameters", Default::default())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, head)?;
+    for db in [&s.db, &peer] {
+        let assess = |p| {
+            checked(
+                db,
+                head,
+                &budgeted_query(claim, p, &[arg], 10000)?,
+                Standing::Supported,
+            )
+        };
+        let exact = assess(complete)?;
+        assert_eq!(
+            json!(exact.synthesis.unwrap().calculation.value)["value"],
+            json!([6, 1])
+        );
+        assert!(exact.interpretations["total"].issued().is_some());
+        let waiting = assess(admitted)?;
+        let proof = waiting
+            .synthesis
+            .as_ref()
+            .unwrap_or_else(|| panic!("{:?}", waiting.open_tasks));
+        assert_eq!(proof.calculation.value, Computed::Unknown);
+        assert_eq!(proof.calculation.derivations[&pending], Computed::Unknown);
+        assert!(proof.calculation.sources.iter().any(|(id, _)| *id == x));
+        assert!(matches!(
+            waiting.interpretations.get("total"),
+            Some(Judgment::Open { .. })
+        ));
+        assert!(
+            waiting
+                .open_tasks
+                .keys()
+                .any(|k| k.criterion.as_deref() == Some(Problem::JudgmentIncomplete.code()))
+        );
+        let wrong = assess(incompatible)?;
+        assert!(wrong.synthesis.is_none());
+        assert!(
+            wrong
+                .open_tasks
+                .keys()
+                .any(|k| k.criterion.as_deref() == Some(Problem::Incompatible.code()))
+        );
+    }
+    Ok(())
+}

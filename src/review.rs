@@ -20,34 +20,38 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Case {
-    pub features: Vec<Id>,
-    pub receipt: Id,
-    pub origin: String,
-    #[serde(default)]
-    pub condition: Option<Id>,
-    /// Optional exact witnesses. Otherwise find surviving signatures at the review horizon.
-    #[serde(default)]
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub origin_attestations: BTreeSet<Id>,
-    pub partition: String,
+crate::profile::unique_json::json_object! {
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Case {
+        pub features: Vec<Id>,
+        pub receipt: Id,
+        pub origin: String,
+        #[serde(default)]
+        pub condition: Option<Id>,
+        /// Optional exact witnesses. Otherwise find surviving signatures at the review horizon.
+        #[serde(default)]
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub origin_attestations: BTreeSet<Id>,
+        pub partition: String,
+    }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewRequest {
-    pub feature_cutoff: Id,
-    #[serde(default)]
-    pub forecast_plan: Option<Id>,
-    pub horizon: Id,
-    /// The recipient independently admits this policy.
-    pub policy: Id,
-    #[serde(default)]
-    pub standing: ReviewStanding,
-    pub cases: Vec<Case>,
-    #[serde(deserialize_with = "crate::profile::unique_json::set")]
-    pub independent_roles: BTreeSet<String>,
+crate::profile::unique_json::json_object! {
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ReviewRequest {
+        pub feature_cutoff: Id,
+        #[serde(default)]
+        pub forecast_plan: Option<Id>,
+        pub horizon: Id,
+        /// The recipient independently admits this policy.
+        pub policy: Id,
+        #[serde(default)]
+        pub standing: ReviewStanding,
+        pub cases: Vec<Case>,
+        #[serde(deserialize_with = "crate::profile::unique_json::set")]
+        pub independent_roles: BTreeSet<String>,
+    }
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,6 +142,14 @@ fn policy_keys(policy: &Document) -> Result<crate::profile::RoleKeys> {
 }
 
 impl ReviewTrust {
+    fn admits_notice(&self, id: Id, usage: MeasurementUse<'_>) -> bool {
+        !matches!(
+            self.inventory
+                .notice_signature(id, self.keys.get("notice"), usage),
+            Ok(None)
+        )
+    }
+
     fn signatures<'a>(
         &'a self,
         inventory: &'a ReadInventory,
@@ -186,7 +198,8 @@ impl<'a> ReviewView<'a> {
         &self,
         roots: &[Id],
         members: &BTreeSet<Id>,
-        notices: &BTreeMap<Id, Vec<Notice<'_>>>,
+        notices: &BTreeMap<Id, Vec<Id>>,
+        trust: &ReviewTrust,
     ) -> Result<bool> {
         let records = members
             .iter()
@@ -252,9 +265,11 @@ impl<'a> ReviewView<'a> {
                     ),
                 };
                 if common.uses(report).any(|measurement| {
-                    notices.iter().any(|notice| {
+                    notices.iter().any(|&id| {
+                        let notice = Notice(&trust.inventory.documents[&id]);
                         let scope = owner.map_or(notice.0.scope.as_str(), |doc| doc.scope.as_str());
                         notice.blocks_use(scope, measurement)
+                            && trust.admits_notice(id, measurement)
                     })
                 }) {
                     return Ok(true);
@@ -352,11 +367,15 @@ impl Reviewer<'_> {
             .as_ref()
             .is_none_or(|(head, _, _)| *head != receipt_head)
         {
-            self.historical = Some((
-                receipt_head,
-                store.receipt_horizon(after, receipt_head)?,
-                ReadInventory::for_replay(),
-            ));
+            let cut = store.receipt_horizon(after, receipt_head)?;
+            // A controlled release needs its own historical notice scan, even
+            // for a receipt whose evaluation stopped before reaching a witness.
+            let inventory = if request.forecast_plan.is_some() {
+                ReadInventory::load(store, &cut, true, |_, _| {})?
+            } else {
+                ReadInventory::for_replay()
+            };
+            self.historical = Some((receipt_head, cut, inventory));
         }
         let (historical_head, historical, inventory) =
             self.historical.as_mut().expect("selected horizon");
@@ -546,7 +565,7 @@ impl Reviewer<'_> {
                     )
                 );
             }
-            let mut feature_notices = BTreeMap::<Id, Vec<Notice<'_>>>::new();
+            let mut feature_notices = BTreeMap::<Id, Vec<Id>>::new();
             let targets = features.visited.union(&dependencies);
             for (id, hits) in trust.inventory.matching_notices(targets) {
                 let notice = &trust.inventory.documents[&id];
@@ -556,41 +575,48 @@ impl Reviewer<'_> {
                 // A warrant's exclusion applies to the evidence's use. An
                 // independent feature cannot reuse that exclusion.
                 let correction = Notice(notice);
-                // A provenance signature vouches for the origin of its own argument.
-                let origin_excluded = |target: Id| {
-                    if correction.action() != Some("withdraw") || !origins.contains(&target) {
+                // A notice already applied to the argument can independently
+                // withdraw the signature selected for this review.
+                let affects_target = |&target: &Id| {
+                    let origin = origins.contains(&target);
+                    if !origin
+                        && (!dependencies.contains(&target)
+                            || current.applicable_notices.contains(&id)
+                            || withdrawals.excludes_target(id, target))
+                    {
                         return false;
                     }
                     let docs = &trust.inventory.documents;
                     let measurement = docs
                         .get(&target)
-                        .and_then(|signature| docs.get(&signature.one("signed-original").ok()?))
-                        .and_then(|argument| {
-                            MeasurementUse::for_argument(argument, |id| docs.get(&id))
+                        .and_then(|doc| {
+                            let item = if doc.kind == Kind::Attestation {
+                                docs.get(&doc.one("signed-original").ok()?)?
+                            } else {
+                                doc
+                            };
+                            match item.kind {
+                                Kind::Argument => {
+                                    MeasurementUse::for_argument(item, |id| docs.get(&id))
+                                }
+                                Kind::Occurrence | Kind::Projection => {
+                                    Some(MeasurementUse::from_reading(item))
+                                }
+                                _ => None,
+                            }
                         })
                         .unwrap_or_default();
-                    correction.excludes_current_withdrawal(&receipt.scope, measurement)
+                    (!origin || correction.blocks_use(&receipt.scope, measurement))
+                        && trust.admits_notice(id, measurement)
                 };
-                if trust
-                    .signatures(&trust.inventory, id, &notice.scope, "notice")
-                    .next()
-                    .is_none()
-                {
-                    continue;
-                }
-                let affects_evidence = correction.in_scope(&receipt.scope)
-                    && !current.applicable_notices.contains(&id)
-                    && hits.iter().any(|&target| {
-                        dependencies.contains(&target)
-                            && !withdrawals.excludes_target(id, target)
-                            && !origin_excluded(target)
-                    });
+                let affects_evidence =
+                    correction.in_scope(&receipt.scope) && hits.iter().any(affects_target);
                 ensure!(
                     !affects_evidence,
                     ReassessmentRequired.reason("an admitted notice affects a review dependency")
                 );
                 for target in hits.into_iter().filter(|id| features.visited.contains(id)) {
-                    feature_notices.entry(target).or_default().push(correction);
+                    feature_notices.entry(target).or_default().push(id);
                 }
             }
             ensure!(
@@ -598,7 +624,8 @@ impl Reviewer<'_> {
                     || !self.before.feature_notice_blocks(
                         &ex.features,
                         &features.visited,
-                        &feature_notices
+                        &feature_notices,
+                        trust,
                     )?,
                 ReassessmentRequired.reason("an admitted notice affects a review dependency")
             );

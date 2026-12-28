@@ -1,0 +1,4 @@
+kind: change
+body: A claim with score_only set to false can use an ordinary rule or a signed report. Its assessment omits the score flag.
+custom:
+  area: Assessment

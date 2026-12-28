@@ -114,7 +114,7 @@ impl RecordedUses {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct MeasurementUse<'a> {
     mode: Option<&'a str>,
     event: Option<i64>,
@@ -241,7 +241,8 @@ impl<'a> MeasurementUse<'a> {
                             return Ok(vec![]);
                         };
                         read(id)?
-                            .and_then(|rule| rule.borrow().observation_inputs(arg))
+                            .and_then(|rule| rule.borrow().observation_roles())
+                            .map(|roles| roles.inputs(arg))
                             .unwrap_or_default()
                     }
                 }
@@ -311,16 +312,16 @@ impl<'a> MeasurementUse<'a> {
         })
     }
 
-    /// A report can be an outcome of one argument and only a source of
-    /// another. Follow the signed arguments of this use, never its siblings
-    /// elsewhere in the archive or records reached only through provenance.
-    pub(crate) fn reports(
+    /// Follow the signed arguments of this claim, independently of whether
+    /// they establish a common coordinate for an entire delegated warrant.
+    pub(crate) fn visit_arguments(
         owner: &'a Document,
         lookup: impl Fn(Id) -> Option<&'a Document>,
-    ) -> Option<impl Fn(Id) -> Option<ReportUse<'a>>> {
-        let claim = owner.one("claim").ok()?;
-        let statement = lookup(claim).filter(|c| c.report_rule())?;
-        let mut outcomes = BTreeSet::new();
+        mut visit: impl FnMut(&'a Document),
+    ) {
+        let Ok(claim) = owner.one("claim") else {
+            return;
+        };
         let mut pending = vec![owner];
         let mut seen = BTreeSet::new();
         while let Some(arg) = pending.pop() {
@@ -334,9 +335,10 @@ impl<'a> MeasurementUse<'a> {
                         .filter_map(&lookup)
                         .filter(|doc| doc.kind == Kind::Argument),
                 );
-            } else if arg.argument_method() == Some(Method::DefinedRule) {
-                outcomes.extend(arg.roles("outcome"));
-            } else if arg.argument_method() == Some(Method::Delegated)
+                continue;
+            }
+            visit(arg);
+            if arg.argument_method() == Some(Method::Delegated)
                 && let Ok(id) = arg.one("receipt")
                 && seen.insert(id)
                 && let Some(receipt) = lookup(id)
@@ -345,6 +347,23 @@ impl<'a> MeasurementUse<'a> {
                 pending.push(receipt);
             }
         }
+    }
+
+    /// A report can be an outcome of one argument and only a source of
+    /// another. Follow the signed arguments of this use, never its siblings
+    /// elsewhere in the archive or records reached only through provenance.
+    pub(crate) fn reports(
+        owner: &'a Document,
+        lookup: impl Fn(Id) -> Option<&'a Document>,
+    ) -> Option<impl Fn(Id) -> Option<ReportUse<'a>>> {
+        let claim = owner.one("claim").ok()?;
+        let statement = lookup(claim).filter(|c| c.report_rule())?;
+        let mut outcomes = BTreeSet::new();
+        Self::visit_arguments(owner, &lookup, |arg| {
+            if arg.argument_method() == Some(Method::DefinedRule) {
+                outcomes.extend(arg.roles("outcome"));
+            }
+        });
         let sources = std::cell::OnceCell::new();
         Some(move |target| {
             let doc = lookup(target)?;
@@ -433,6 +452,61 @@ pub(crate) enum WithdrawalApplicability {
     Unknown(anyhow::Error),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Challenge {
+    Applies,
+    Unknown(Id),
+}
+
+/// Check each witness once for this measured use. A definite blocker
+/// supersedes any undecided paths. Keep only the latter's live causes.
+pub(crate) enum Survival {
+    Intact,
+    Blocked,
+    Unknown(BTreeSet<Id>),
+}
+
+pub(crate) fn survives<E>(
+    witness: Id,
+    mut challengers: impl FnMut(Id) -> Result<Vec<(Id, Challenge)>, E>,
+) -> Result<Survival, E> {
+    use Survival::*;
+    let first = challengers(witness)?;
+    if first.is_empty() {
+        return Ok(Intact);
+    }
+    let mut decided = BTreeMap::new();
+    let mut stack = vec![(witness, first, BTreeSet::new())];
+    while let Some((id, signatures, pending)) = stack.last_mut() {
+        let state = match signatures.last().copied() {
+            Some((next, effect)) => {
+                let Some(child) = decided.get(&next) else {
+                    stack.push((next, challengers(next)?, BTreeSet::new()));
+                    continue;
+                };
+                signatures.pop();
+                match (child, effect) {
+                    (Intact, Challenge::Applies) => Blocked,
+                    (Blocked, _) => continue,
+                    (Intact, Challenge::Unknown(notice)) => {
+                        pending.insert(notice);
+                        continue;
+                    }
+                    (Unknown(notices), _) => {
+                        pending.extend(notices);
+                        continue;
+                    }
+                }
+            }
+            None if pending.is_empty() => Intact,
+            None => Unknown(std::mem::take(pending)),
+        };
+        decided.insert(*id, state);
+        stack.pop();
+    }
+    Ok(decided.remove(&witness).unwrap())
+}
+
 /// A notice's target and scope rules, independent of recipient admission.
 #[derive(Clone, Copy)]
 pub(crate) struct Notice<'a>(pub(crate) &'a Document);
@@ -508,6 +582,25 @@ impl<'a> Notice<'a> {
             self.withdrawal(scope, measurement),
             WithdrawalApplicability::Excluded
         )
+    }
+
+    pub(crate) fn signature_challenge(
+        self,
+        id: Id,
+        measurement: MeasurementUse<'_>,
+    ) -> Option<Challenge> {
+        if !self.0.text_field("reason").is_some_and(|s| !s.is_empty()) {
+            return None;
+        }
+        match self.action() {
+            Some("withdraw") => match self.withdrawal(&self.0.scope, measurement) {
+                WithdrawalApplicability::Applies => Some(Challenge::Applies),
+                WithdrawalApplicability::Unknown(_) => Some(Challenge::Unknown(id)),
+                WithdrawalApplicability::Excluded => None,
+            },
+            Some("challenge" | "replace") => Some(Challenge::Applies),
+            _ => None,
+        }
     }
 
     pub(crate) fn blocks_use(self, scope: &str, measurement: MeasurementUse<'_>) -> bool {

@@ -1,0 +1,4 @@
+kind: change
+body: Proof checking validates indexed definition roles, call signatures and portable result types even for unused imports.
+custom:
+  area: Science

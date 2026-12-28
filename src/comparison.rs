@@ -71,13 +71,15 @@ pub enum TrialRejection {
     InvalidStudySelection,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Comparison {
-    pub plan: Id,
-    pub sealed_head: Id,
-    pub observation: Id,
-    pub signature: Id,
+crate::profile::unique_json::json_object! {
+    #[derive(Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Comparison {
+        pub plan: Id,
+        pub sealed_head: Id,
+        pub observation: Id,
+        pub signature: Id,
+    }
 }
 type Resources = BTreeMap<String, u64>;
 
@@ -111,12 +113,14 @@ struct Observation<'a> {
     _value: serde::de::IgnoredAny,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Choice {
-    selected: Vec<String>,
-    #[serde(deserialize_with = "crate::profile::unique_json::value")]
-    result: Value,
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Choice {
+        selected: Vec<String>,
+        #[serde(deserialize_with = "crate::profile::unique_json::value")]
+        result: Value,
+    }
 }
 
 impl<'a> Study<'a> {
@@ -140,6 +144,7 @@ impl<'a> Study<'a> {
         let mut tested = BTreeSet::new();
         let mut seen = BTreeSet::new();
         for (index, row) in rows.iter().enumerate() {
+            ensure!(row.is_object(), InvalidStudyObservation { index });
             let entry = Observation::deserialize(row).context(InvalidStudyObservation { index })?;
             ensure!(
                 name(entry.id) && ids.insert(entry.id) && held.contains(&entry.task),
@@ -200,7 +205,9 @@ impl Archive {
     ) -> Result<Id> {
         use TrialRejection::*;
         let inventory = InventoryReader::materialized(self, view);
-        let sealed = inventory.study_cut(request.sealed_head)?;
+        let sealed = inventory
+            .study_cut(request.sealed_head)
+            .context(InvalidPrecommitment)?;
         ensure!(
             sealed.objects.contains(&request.plan)
                 && sealed.objects.is_subset(&view.objects)
@@ -209,14 +216,16 @@ impl Archive {
             InvalidPrecommitment
         );
         let before = InventoryReader::materialized(self, &sealed);
-        let plan = before.read(request.plan)?;
-        let report = inventory.read(request.observation)?;
+        let plan = before.read(request.plan).context(InvalidPrecommitment)?;
+        let report = inventory
+            .read(request.observation)
+            .context(TrialProtocolMismatch)?;
         ensure!(
             plan.kind == Kind::Plan
                 && plan.text_field("rule") == Some(DEFINED_STUDY)
                 && report.kind == Kind::Occurrence
-                && report.one("plan")? == request.plan
-                && report.one("sealed-head")? == request.sealed_head
+                && report.one("plan").ok() == Some(request.plan)
+                && report.one("sealed-head").ok() == Some(request.sealed_head)
                 && report.same_context(&plan)
                 && report.inputs.iter().all(|e| matches!(
                     e.role.as_str(),
@@ -246,7 +255,8 @@ impl Archive {
             TrialProtocolMismatch
         );
         let signer = inventory
-            .read(request.signature)?
+            .read(request.signature)
+            .context(UntrustedTrialController)?
             .attested_by(
                 request.observation,
                 &plan.scope,
@@ -255,7 +265,7 @@ impl Archive {
             )
             .context(UntrustedTrialController)?;
         let protected = plan.one("protected").context(InvalidTrialManifest)?;
-        let manifest = before.read(protected)?;
+        let manifest = before.read(protected).context(InvalidTrialManifest)?;
         let tasks = manifest.roles("task").collect::<Vec<_>>();
         let held = tasks.iter().copied().collect::<BTreeSet<_>>();
         ensure!(
@@ -291,9 +301,11 @@ impl Archive {
             .map(Vec::<&str>::deserialize)
             .transpose()
             .context(TrialPairingMismatch)?;
-        let comparison = plan.one("comparison")?;
-        let check = plan.optional("study-check")?;
-        let criterion = plan.optional("criterion")?;
+        let comparison = plan.one("comparison").context(TrialProtocolMismatch)?;
+        let check = plan
+            .optional("study-check")
+            .context(TrialProtocolMismatch)?;
+        let criterion = plan.optional("criterion").context(TrialProtocolMismatch)?;
         let mut links = vec![
             link("plan", request.plan),
             link("assessment-evidence", request.observation),
@@ -383,7 +395,7 @@ impl InventoryReader<'_> {
     ) -> Result<BTreeSet<String>> {
         use TrialRejection::*;
         for &id in arms.values() {
-            let item = self.read(id)?;
+            let item = self.read(id).context(TrialProtocolMismatch)?;
             ensure!(
                 item.kind == Kind::Profile && item.scope == science::SCOPE,
                 TrialProtocolMismatch
@@ -391,45 +403,62 @@ impl InventoryReader<'_> {
             let responsible = item
                 .one("responsible")
                 .context(TrialControlNotIndependent)?;
-            let key = self.resolve(responsible)?.0;
+            let key = self
+                .resolve(responsible)
+                .context(TrialControlNotIndependent)?
+                .0;
             let owner = std::str::from_utf8(&key)
                 .ok()
-                .and_then(|s| s.parse::<PublicKey>().ok())
+                .and_then(|s| PublicKey::canonical(s).ok())
                 .context(TrialControlNotIndependent)?;
             ensure!(owner != signer, TrialControlNotIndependent);
         }
         let roles = plan
-            .field::<crate::profile::unique_json::UniqueSet<String>>("independent_roles")?
+            .field::<crate::profile::unique_json::UniqueSet<String>>("independent_roles")
+            .context(TrialProtocolMismatch)?
             .0;
         ensure!(
             !roles.is_empty() && roles.iter().all(|role| !role.trim().is_empty()),
-            "missing independence roles"
+            anyhow::Error::new(TrialProtocolMismatch).context("missing independence roles")
         );
         let roots: Vec<_> = arms.values().copied().collect();
-        let methods = self.explain(&roots, "read", self.member_count(), 48);
+        let methods = self.explain(
+            &roots,
+            "read",
+            self.member_count(),
+            crate::store::EVIDENCE_DEPTH,
+        );
         ensure!(
             methods.frontier.is_empty(),
-            "unknown method dependencies at precommitment"
+            anyhow::Error::new(TrialProtocolMismatch)
+                .context("unknown method dependencies at precommitment")
         );
         for &task in held {
             ensure!(
                 !methods.visited.contains(&task),
-                "protected task in method dependencies"
+                anyhow::Error::new(ProtectedTaskExposure)
+                    .context("protected task in method dependencies")
             );
-            let evidence = self.explain(&[task], "read", self.member_count(), 48);
+            let evidence = self.explain(
+                &[task],
+                "read",
+                self.member_count(),
+                crate::store::EVIDENCE_DEPTH,
+            );
             ensure!(
                 evidence.frontier.is_empty(),
-                "unknown protected task lineage"
+                anyhow::Error::new(InvalidTrialManifest).context("unknown protected task lineage")
             );
             let mut found = BTreeSet::new();
             for id in evidence.visited.iter().filter(|id| id.is_record()) {
-                for edge in self.read(*id)?.inputs {
+                for edge in self.read(*id).context(InvalidTrialManifest)?.inputs {
                     if roles.contains(&edge.role) {
                         ensure!(
                             !methods.visited.contains(&edge.target),
-                            "shared method and protected {} evidence: {}",
-                            edge.role,
-                            edge.target
+                            anyhow::Error::new(ProtectedTaskExposure).context(format!(
+                                "shared method and protected {} evidence: {}",
+                                edge.role, edge.target
+                            ))
                         );
                         found.insert(edge.role);
                     }
@@ -437,7 +466,8 @@ impl InventoryReader<'_> {
             }
             ensure!(
                 roles.is_subset(&found),
-                "protected task lacks a declared independence role"
+                anyhow::Error::new(InvalidTrialManifest)
+                    .context("protected task lacks a declared independence role")
             );
         }
         Ok(roles)

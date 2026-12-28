@@ -63,7 +63,12 @@ pub(crate) fn compare_study(
         args
     };
     if let Some(check) = check {
-        ensure!(engine.call(check, &args, 0)?.truth()?, IncompleteStudy);
+        let verdict = engine.call(check, &args, 0)?;
+        ensure!(program.signature.output.is_none(), Incompatible);
+        ensure!(
+            verdict == super::Value::Truth { value: true },
+            IncompleteStudy
+        );
         let metric = engine.function(method, 0)?;
         // A schedule names arms. The validator's parameter order cannot
         // determine which sequence the metric sees under a different name.

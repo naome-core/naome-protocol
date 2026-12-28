@@ -1,0 +1,4 @@
+kind: change
+body: A Boolean study check that returns unknown leaves the study incomplete with code incomplete_study.
+custom:
+  area: Studies

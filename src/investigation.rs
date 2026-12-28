@@ -9,17 +9,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 
-/// Run a generator on one question and any explicitly bound observations.
-/// No list of candidate experiments is needed.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProposalRequest {
-    pub question: Id,
-    pub generator: Id,
-    #[serde(default, deserialize_with = "crate::profile::unique_json::named")]
-    pub inputs: std::collections::BTreeMap<String, Id>,
-    pub limit: usize,
-    pub budget: usize,
+crate::profile::unique_json::json_object! {
+    /// Run a generator on one question and any explicitly bound observations.
+    /// No list of candidate experiments is needed.
+    #[derive(Debug, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ProposalRequest {
+        pub question: Id,
+        pub generator: Id,
+        #[serde(default, deserialize_with = "crate::profile::unique_json::named")]
+        pub inputs: std::collections::BTreeMap<String, Id>,
+        pub limit: usize,
+        pub budget: usize,
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]

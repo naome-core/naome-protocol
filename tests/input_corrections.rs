@@ -35,13 +35,17 @@ impl Study<'_> {
     }
 
     fn policy(&self, fields: Value) -> Result<Id> {
+        self.policy_for(fields, &Cells::new(self.archive)?)
+    }
+
+    fn policy_for(&self, fields: Value, cells: &Cells) -> Result<Id> {
         put(
             self.archive,
             Kind::Policy,
             SUBJECT,
             "research-policy",
             fields,
-            Cells::new(self.archive)?
+            cells
                 .grants()
                 .into_iter()
                 .chain([link("admit-definition", fixture::difference(self.archive)?)])
@@ -1352,6 +1356,36 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
     let other = citation(time, interval("other clock"), Some(time))?;
     let custom = citation(folio, json!({"recto":"β","column":"II"}), Some(folio))?;
     let row_notice = amendment(rows, range(1, 3), Some(rows))?;
+    let malformed = study.record(
+        Kind::Occurrence,
+        json!({}),
+        vec![
+            study.use_source(source, &json!([rows, range(3, 4)])),
+            link("selector-profile", rows),
+        ],
+    )?;
+    let invalid_notice = study.record(
+        Kind::Notice,
+        json!({"action":"correct-input","coverage":[rows,range(1,3)]}),
+        vec![
+            link("source-version", source),
+            link("evidence", evidence),
+            link("selector-profile", rows),
+        ],
+    )?;
+    let malformed_head = archive.snapshot("selector forms", Default::default())?;
+    for (notice, input) in [(row_notice, malformed), (invalid_notice, disjoint)] {
+        let impact = archive.impact_with_policy(&malformed_head, notice, 1000, Some(policy))?;
+        assert!(
+            impact
+                .needs_reassessment
+                .get("occurrence")
+                .is_some_and(|s| s.contains(&input)),
+            "{:?}",
+            impact.outside_scope
+        );
+    }
+
     let time_notice = amendment(time, interval("local clock"), Some(time))?;
     let custom_notice = amendment(folio, json!({"recto":"β","column":"II"}), Some(folio))?;
     let misbound_notice = amendment(rows, range(1, 3), Some(folio))?;
@@ -1542,7 +1576,13 @@ fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()>
     for input_correction in [false, true] {
         let db = Archive::memory()?;
         let study = Study { archive: &db };
-        let cells = Cells::new(&db)?;
+        let mut cells = Cells::new(&db)?;
+        let old = cells.method;
+        let mut revision =
+            db.read_head(db.snapshot_id("first", Default::default())?, old, "read")?;
+        revision.fields.insert("version".into(), json!("2"));
+        revision.inputs.push(link("previous-version", old));
+        cells.method = db.document(&revision, Id::blob(PUBLIC))?;
         let version = db.blob(b"two cells", Id::blob(PUBLIC))?.id;
         let evidence = db.blob(b"publisher report", Id::blob(PUBLIC))?.id;
         let claim = study.threshold(0)?;
@@ -1555,6 +1595,7 @@ fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()>
             kind,
             method.one("source-input")?,
             db.read(&original, kind, "read")?.one("source-input")?,
+            old,
         ];
         let key = fixture::public_key(ISSUER);
         let authorities: std::collections::BTreeMap<_, _> = inputs
@@ -1563,8 +1604,10 @@ fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()>
             .chain([version])
             .map(|id| (id, [&key]))
             .collect();
-        let policy = study
-            .policy(json!({"keys":{"notice":[key]},"input_correction_keys":{SCOPE:authorities}}))?;
+        let policy = study.policy_for(
+            json!({"keys":{"notice":[key]},"input_correction_keys":{SCOPE:authorities}}),
+            &cells,
+        )?;
         let q = study.query(
             claim,
             policy,
@@ -1604,18 +1647,24 @@ fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()>
                     routed,
                     peer.impact_with_policy(&checked, notice, 1000, Some(policy))?
                 );
-                let trusted = seed == ISSUER;
-                let group = if trusted {
+                let active = seed == ISSUER && input != old;
+                let group = if active {
                     &routed.needs_reassessment
                 } else {
                     &routed.outside_scope
                 };
-                assert!(group["occurrence"].contains(&reading));
+                assert!(
+                    group
+                        .get("occurrence")
+                        .is_some_and(|ids| ids.contains(&reading)),
+                    "active {active}, prior {}, {action}, {seed}: {routed:?}",
+                    input == old
+                );
                 for store in [&db, &peer] {
                     let result = assess(store, &checked, &q)?;
                     assert_eq!(
                         result.result,
-                        Some(if trusted {
+                        Some(if active {
                             Standing::Unresolved
                         } else {
                             Standing::Supported
@@ -1624,7 +1673,7 @@ fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()>
                     assert!(result.checks.iter().any(|c| c.test == "selector admission"
                         && c.inputs.contains(&notice)
                         && c.status
-                            == if trusted {
+                            == if active {
                                 Status::Unknown
                             } else {
                                 Status::Pass

@@ -1,0 +1,4 @@
+kind: change
+body: A relation cannot consume the claim-input binding of a rule. A structured claim left unbound this way stays open.
+custom:
+  area: Science
