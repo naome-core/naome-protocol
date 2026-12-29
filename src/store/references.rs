@@ -1,6 +1,6 @@
 //! Local navigation only. Never deserialize abbreviations into a wire or evidence ID.
 use super::{Archive, ArchiveError, InventoryReader, MAX_SOURCE_BYTES, NotVisible, ReadBudget};
-use crate::{profile::allows, wire::Id};
+use crate::wire::Id;
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use serde::Serialize;
@@ -192,7 +192,7 @@ impl Archive {
                 let access =
                     super::scalar(&self.db, "SELECT access FROM objects WHERE id=?", [id])?;
                 bytes.charge(self.size(access)?)?;
-                self.check_access(access, |policy| allows(policy, "read"))?;
+                self.check_access(access, |policy| crate::profile::allows(policy, "read"))?;
                 bytes.charge(self.size(id)?)?;
                 self.resolve_local(id)?;
                 Ok(())
