@@ -152,7 +152,7 @@ impl Value {
                     .context(Depth)?;
                 // Every nested container needs at least two bytes.
                 if data.len() / 2 > room {
-                    let json = super::portable::json_data::parse(data).context(Invalid)?;
+                    let json = self.json_output()?;
                     ensure!(crate::profile::unique_json::fits_depth(&json, room), Depth);
                 }
             }
@@ -245,7 +245,7 @@ impl Engine<'_> {
         if matches!(left, Value::Term { .. }) {
             self.spend(left.size(self.grants.limits.depth)?)?;
         } else if let Value::Bytes { data, .. } | Value::Json { data, .. } = left {
-            self.spend(data.len().div_ceil(256))?;
+            self.spend(data.len().div_ceil(super::portable::BLOCK))?;
         }
         Ok(left == right)
     }

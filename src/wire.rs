@@ -240,11 +240,6 @@ fn cbor_string(major: u8, bytes: &[u8], out: &mut Vec<u8>) {
     header(major, bytes.len() as u64, out);
     out.extend_from_slice(bytes);
 }
-fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
-    let (a, b) = input.split_at_checked(n).context("truncated CBOR")?;
-    *input = b;
-    Ok(a)
-}
 fn read_cbor(
     input: &mut &[u8],
     depth: usize,
@@ -254,13 +249,14 @@ fn read_cbor(
     ensure!(depth <= MAX_DEPTH, DecodeLimit::Depth);
     ensure!(*left > 0, DecodeLimit::Terms);
     *left -= 1;
-    let tag = take(input, 1)?[0];
+    let mut take = |n| input.split_off(..n).context("truncated CBOR");
+    let tag = take(1)?[0];
     let n = match tag & 31 {
         v @ 0..=23 => u64::from(v),
         v @ 24..=27 => {
             let mut buf = [0; 8];
             let count = argument_bytes(v);
-            buf[8 - count..].copy_from_slice(take(input, count)?);
+            buf[8 - count..].copy_from_slice(take(count)?);
             let value = u64::from_be_bytes(buf);
             // Defer this error until structural validation and trailing bytes.
             *canonical &= v == argument_code(value);
@@ -273,8 +269,8 @@ fn read_cbor(
     }
     let len = usize::try_from(n)?;
     match tag >> 5 {
-        2 => Ok(Term::Bytes(take(input, len)?.to_vec())),
-        3 => Ok(Term::Text(std::str::from_utf8(take(input, len)?)?.into())),
+        2 => Ok(Term::Bytes(take(len)?.to_vec())),
+        3 => Ok(Term::Text(std::str::from_utf8(take(len)?)?.into())),
         4 => {
             ensure!(len <= input.len(), "truncated array");
             ensure!(len <= *left, DecodeLimit::Terms);

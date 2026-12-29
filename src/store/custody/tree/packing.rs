@@ -62,20 +62,19 @@ pub(super) fn decode(stored: &[u8]) -> Result<Option<Page>> {
     };
     let mut known = Vec::with_capacity(3 * FANOUT);
     let mut rows = Vec::with_capacity(FANOUT);
-    while let Some((&prefix, rest)) = input.split_first() {
+    while let Some(&prefix) = input.split_off_first() {
         ensure!(rows.len() < FANOUT, "oversized packed inventory page");
-        input = rest;
         let mut next = || -> Result<Id> {
-            let (&code, tail) = input.split_first().context("missing packed reference")?;
-            input = tail;
+            let &code = input
+                .split_off_first()
+                .context("missing packed reference")?;
             if code >= FIRST_REF {
                 return known
                     .get(usize::from(code - FIRST_REF))
                     .copied()
                     .context("unknown packed reference");
             }
-            let (digest, tail) = input.split_at_checked(32).context("short packed digest")?;
-            input = tail;
+            let digest = input.split_off(..32).context("short packed digest")?;
             let id = Id::checked_reference(1, code.into(), digest)?;
             known.push(id);
             Ok(id)

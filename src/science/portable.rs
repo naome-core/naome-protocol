@@ -4,6 +4,7 @@ use super::{
     Engine, Fraction, Id, MAX_MODULE_BYTES, MAX_VALUE_BYTES, Members, Problem::*, Type, Value,
     check_record,
 };
+use crate::profile::unique_json;
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::Arc;
 use wasmi::{
@@ -39,19 +40,12 @@ pub(super) mod octets {
 }
 
 pub(super) mod json_data {
-    use crate::profile::unique_json;
+    use super::unique_json;
     use serde::{Deserializer, Serialize, Serializer, de::Error};
     use std::sync::Arc;
 
-    pub fn parse(data: &[u8]) -> serde_json::Result<serde_json::Value> {
-        let mut reader = serde_json::Deserializer::from_slice(data);
-        let value = unique_json::value(&mut reader)?;
-        reader.end()?;
-        Ok(value)
-    }
-
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        parse(bytes)
+        unique_json::from_slice(bytes)
             .map_err(serde::ser::Error::custom)?
             .serialize(serializer)
     }
@@ -69,7 +63,7 @@ pub(super) mod json_data {
 impl Engine<'_> {
     /// Canonical field data, with no implicit access to the rest of the archive.
     pub(super) fn json_input(&mut self, schema: Id, value: impl serde::Serialize) -> Result<Value> {
-        let data = crate::profile::unique_json::canonical_bytes(serde_json::to_value(value)?)?;
+        let data = unique_json::canonical_bytes(serde_json::to_value(value)?)?;
         if matches!(self.types[&schema], Type::Json) {
             ensure!(data.len() <= MAX_VALUE_BYTES, Limit);
             self.spend(data.len().div_ceil(BLOCK))?;
@@ -94,7 +88,7 @@ impl Engine<'_> {
         match self.types[&schema] {
             Type::Bytes => {}
             Type::Json | Type::Text { .. } => {
-                let value = json_data::parse(&data).context(InvalidEncoding(schema))?;
+                let value = unique_json::from_slice(&data).context(InvalidEncoding(schema))?;
                 if let Type::Text { allow_empty } = self.types[&schema] {
                     ensure!(
                         value
@@ -103,8 +97,8 @@ impl Engine<'_> {
                         InvalidEncoding(schema)
                     );
                 }
-                let canonical = crate::profile::unique_json::canonical_bytes(value)
-                    .context(InvalidEncoding(schema))?;
+                let canonical =
+                    unique_json::canonical_bytes(value).context(InvalidEncoding(schema))?;
                 ensure!(canonical.len() <= MAX_VALUE_BYTES, Limit);
                 return Ok(Value::Json {
                     schema,
@@ -132,7 +126,7 @@ impl Value {
         let (Self::Bytes { data, .. } | Self::Json { data, .. }) = self else {
             bail!(Incompatible)
         };
-        json_data::parse(data).context(Invalid)
+        unique_json::from_slice(data).context(Invalid)
     }
 }
 
@@ -317,11 +311,9 @@ impl Module {
 
 /// Each argument and each child has a little-endian u32 byte length.
 fn take<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (size, rest) = input.split_at_checked(4)?;
+    let size = input.split_off(..4)?;
     let len = u32::from_le_bytes(size.try_into().ok()?) as usize;
-    let (frame, tail) = rest.split_at_checked(len)?;
-    *input = tail;
-    Some(frame)
+    input.split_off(..len)
 }
 
 struct Frames {

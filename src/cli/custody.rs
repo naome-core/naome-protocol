@@ -390,9 +390,7 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
         Command::Receipt { id } => {
             use serde::Deserialize;
             let bytes = reader()?.custody_receipt(id)?;
-            let mut input = serde_json::Deserializer::from_slice(&bytes);
-            let data = crate::profile::unique_json::value(&mut input)?;
-            input.end()?;
+            let data = crate::profile::unique_json::from_slice(&bytes)?;
             let outcome = crate::store::custody::ReviewOutcome::deserialize(&data)?;
             let budget = usize::deserialize(&data["budget"])?;
             effect.send(&data, Decision::routing(outcome, budget))

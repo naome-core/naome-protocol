@@ -162,6 +162,14 @@ pub(crate) fn value<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Err
     input.deserialize_any(JsonValue(false))
 }
 
+/// Decode one complete JSON value, including exact numbers and literal field names.
+pub(crate) fn from_slice(data: &[u8]) -> serde_json::Result<Value> {
+    let mut reader = serde_json::Deserializer::from_slice(data);
+    let parsed = value(&mut reader)?;
+    reader.end()?;
+    Ok(parsed)
+}
+
 /// A tagged enum buffers its fields before visiting them. With a reader,
 /// only the number marker is borrowed. All actual keys are owned.
 pub(crate) fn buffered<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Error> {
