@@ -63,15 +63,9 @@ impl InventoryReader<'_> {
             let acl = self.read_access(id, false)?;
             if !checked.contains(&acl) {
                 budget.charge(self.archive.size(acl)?)?;
-                let (bytes, parent) = self
-                    .archive
-                    .raw(acl)?
-                    .context("missing source access policy")?;
-                ensure!(
-                    !acl.is_record() && parent == Id::blob(PUBLIC),
-                    "invalid source access policy"
-                );
-                ensure!(allows(&bytes, "read"), "source is unavailable for reading");
+                self.archive
+                    .check_access(acl, |policy| allows(policy, "read"))?;
+                // Only successful checks can be reused by another path.
                 checked.insert(acl);
             }
             if id.is_record() {

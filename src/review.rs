@@ -220,13 +220,6 @@ impl<'a> ReviewView<'a> {
         Archive::read_with(id, |key| self.resolve(key))
     }
 
-    fn chunk(&self, id: Id, remaining: u64) -> Result<Vec<u8>> {
-        Ok(self
-            .reader
-            .resolve_chunk(id, remaining, AccessUse::ReviewRead)?
-            .0)
-    }
-
     fn feature_notice_blocks(
         &self,
         roots: &[Id],

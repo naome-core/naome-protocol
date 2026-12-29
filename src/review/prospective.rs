@@ -3,7 +3,7 @@ use crate::evaluation::correction::{CoordinateInput, MeasurementUse, Notice};
 use crate::{
     payload::PayloadCheckOutcome,
     profile::{Document, Kind},
-    store::{AccessUse, Archive},
+    store::AccessUse,
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
@@ -70,23 +70,17 @@ fn json_comparison_id(mut bytes: Vec<u8>) -> Option<Id> {
     Some(Id::blob(&bytes))
 }
 
-// A point disclosure can establish prior exposure. It cannot alone authorize
-// a review. Use the ordinary read here only to disqualify an earlier copy.
-impl ReviewView<'_> {
-    fn visible_at_cutoff(&self, id: Id) -> Result<Vec<u8>> {
-        Ok(self.reader.resolve(id)?.0)
-    }
-}
-
 fn outcome_exposed() -> Rejection {
     OutcomeExposed.reason("outcome evidence visible at the feature cutoff")
 }
 
+// An ordinary read (including a point disclosure) can establish prior
+// exposure. It cannot confer the independent grant needed for ReviewRead.
 impl CutoffPayloads {
     pub(super) fn load(before: &ReviewView<'_>) -> Self {
         let mut index = Self::default();
         for id in before.snapshot.records() {
-            if let Ok(doc) = Archive::read_with(id, |key| before.visible_at_cutoff(key))
+            if let Ok(doc) = before.reader.read(id)
                 && doc.is_chunk_descriptor()
                 && let Ok(digest) = doc.field::<String>("sha256")
             {
@@ -109,7 +103,11 @@ impl CutoffPayloads {
         };
         for &id in candidates {
             let verified = before.read(id).and_then(|doc| {
-                doc.materialize(u64::MAX, std::io::sink(), |id, n| before.chunk(id, n))
+                doc.materialize(
+                    u64::MAX,
+                    std::io::sink(),
+                    before.reader.chunk_reader(AccessUse::ReviewRead),
+                )
             });
             if verified.is_ok() {
                 anyhow::bail!(outcome_exposed());
@@ -126,7 +124,7 @@ impl CutoffPayloads {
         self.formatted_json_blobs.get_or_init(|| {
             let blobs = before.snapshot.objects.iter().filter(|id| !id.is_record());
             JsonComparisons::scan(blobs.map(|&id| {
-                let bytes = before.visible_at_cutoff(id)?;
+                let (bytes, _) = before.reader.resolve(id)?;
                 if !bytes.iter().any(u8::is_ascii_whitespace) {
                     return Ok(None);
                 }
@@ -139,16 +137,10 @@ impl CutoffPayloads {
         self.json_files.get_or_init(|| {
             JsonComparisons::scan(self.json_descriptors.iter().map(|&id| {
                 let mut bytes = Vec::new();
-                let resolve = |key| before.visible_at_cutoff(key);
-                Archive::read_with(id, resolve)?.materialize(
+                before.reader.read(id)?.materialize(
                     MAX_BYTES as u64,
                     &mut bytes,
-                    |chunk, remaining| {
-                        before
-                            .reader
-                            .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))
-                            .map(|p| p.0)
-                    },
+                    before.reader.chunk_reader(AccessUse::Purpose("read")),
                 )?;
                 Ok(json_comparison_id(bytes))
             }))
@@ -179,7 +171,7 @@ impl CutoffPayloads {
         descriptor: &Document,
     ) -> Result<()> {
         let length: u64 = descriptor.field("length")?;
-        let resolve = |chunk, remaining| historical.chunk(chunk, remaining);
+        let resolve = historical.reader.chunk_reader(AccessUse::ReviewRead);
         if length <= MAX_BYTES as u64 {
             // A payload that fits in a single archive object may also have been deposited raw.
             let mut bytes = Vec::new();

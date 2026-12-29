@@ -223,7 +223,6 @@ impl Archive {
         self.document(&d, access)
     }
     fn payload_descriptor(
-        &self,
         id: Id,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
@@ -246,12 +245,13 @@ impl Archive {
         output: impl Write,
     ) -> Result<u64> {
         let inventory = InventoryReader::materialized(self, s);
-        self.payload_descriptor(id, |input| self.resolve(s, input, purpose))?
-            .materialize(budget, output, |chunk, remaining| {
-                Ok(inventory
-                    .resolve_chunk(chunk, remaining, AccessUse::Purpose(purpose))?
-                    .0)
+        let usage = AccessUse::Purpose(purpose);
+        let descriptor = self.with_read_view(|| {
+            Self::payload_descriptor(id, |input| {
+                inventory.resolve_with(input, usage).map(|p| p.0)
             })
+        })?;
+        descriptor.materialize(budget, output, inventory.chunk_reader(usage))
     }
 
     #[cfg(feature = "cli")]
@@ -264,7 +264,7 @@ impl Archive {
     ) -> Result<u64> {
         let (inventory, descriptor) = self.with_read_view(|| {
             let inventory = self.inventory_reader(head)?;
-            let descriptor = self.payload_descriptor(id, |input| {
+            let descriptor = Self::payload_descriptor(id, |input| {
                 inventory
                     .resolve(input)
                     .map(|p| p.0)
@@ -273,12 +273,10 @@ impl Archive {
             Ok((inventory, descriptor))
         })?;
         // Output I/O can take arbitrarily long. Release each read view before writing.
+        let read = inventory.chunk_reader(AccessUse::Purpose("read"));
         descriptor
             .materialize(budget, output, |chunk, remaining| {
-                inventory
-                    .resolve_chunk(chunk, remaining, AccessUse::Purpose("read"))
-                    .map(|p| p.0)
-                    .context(RecoveryDetail::Input(chunk))
+                read(chunk, remaining).context(RecoveryDetail::Input(chunk))
             })
             .map_err(|error| {
                 if error.downcast_ref() == Some(&PayloadCheckOutcome::BudgetExhausted)
@@ -389,35 +387,42 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("archive.nao");
-        let writer = Archive::open(&path)?;
-        let descriptor = writer.capture(
-            &b"firstlast"[..],
-            "application/octet-stream",
-            5,
-            Id::blob(PUBLIC),
-        )?;
-        let head = writer.snapshot_id("slow destination", Default::default())?;
-        writer.db.busy_timeout(Duration::from_millis(5))?;
-        let reader = Archive::open_for_read(&path)?;
-        let mut sink = WithdrawDuringWrite {
-            archive: &writer,
-            chunk: Id::blob(b"last"),
-            wrote: false,
-        };
+        for paged in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("archive.nao");
+            let writer = Archive::open(&path)?;
+            let descriptor = writer.capture(
+                &b"firstlast"[..],
+                "application/octet-stream",
+                5,
+                Id::blob(PUBLIC),
+            )?;
+            let head = writer.snapshot_id("slow destination", Default::default())?;
+            writer.db.busy_timeout(Duration::from_millis(5))?;
+            let reader = Archive::open_for_read(&path)?;
+            let mut sink = WithdrawDuringWrite {
+                archive: &writer,
+                chunk: Id::blob(b"last"),
+                wrote: false,
+            };
 
-        let error = reader
-            .materialize_at(head, descriptor, 9, &mut sink)
+            let error = if paged {
+                reader.materialize_at(head, descriptor, 9, &mut sink)
+            } else {
+                reader.materialize(&reader.head(head)?, descriptor, "read", 9, &mut sink)
+            }
             .unwrap_err();
-        assert!(sink.wrote, "{error:#}");
-        assert_eq!(
-            error.downcast_ref(),
-            Some(&PayloadCheckOutcome::InputUnavailable)
-        );
-        assert!(
-            matches!(error.downcast_ref(), Some(RecoveryDetail::Input(id)) if *id == sink.chunk)
-        );
+            assert!(sink.wrote, "{error:#}");
+            assert_eq!(
+                error.downcast_ref(),
+                Some(&PayloadCheckOutcome::InputUnavailable)
+            );
+            if paged {
+                assert!(
+                    matches!(error.downcast_ref(), Some(RecoveryDetail::Input(id)) if *id == sink.chunk)
+                );
+            }
+        }
         Ok(())
     }
 }
