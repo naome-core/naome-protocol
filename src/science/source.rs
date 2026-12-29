@@ -39,7 +39,7 @@ fn read_error(id: Id, error: anyhow::Error) -> anyhow::Error {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SourceRead {
         pub byte_range: [usize; 2],
         pub total_bytes: usize,
@@ -124,16 +124,10 @@ impl<'a> Engine<'a> {
         };
         check_type(value.kind() == Some(*result) && matches!(extra.len(), 0 | 2))?;
         let interpreter = self.trace.source_reads.get(&id).and_then(|r| r.interpreter);
-        let bytes = self.read_source(id, doc, source, interpreter)?;
+        let window = self.read_source(id, doc, source, interpreter)?;
         // Keep the read on the observation, but own the checker's input here.
         // Its sequence type can be identical to the one under review.
-        let input = self.source_argument(
-            audit,
-            *raw,
-            bytes,
-            self.trace.source_reads[&id].chunk_bytes,
-            depth,
-        )?;
+        let input = self.source_argument(audit, *raw, window, depth)?;
         let mut args = vec![input, value.clone()];
         if let [(_, metadata), (_, sequence)] = extra {
             let signature = *self
@@ -254,7 +248,7 @@ impl<'a> Engine<'a> {
         doc: &Document,
         source: Id,
         interpreter: Option<Id>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, SourceRead)> {
         let (bytes, total_bytes, byte_range) = if source.is_record() {
             self.file_window(source, doc, id)?
         } else {
@@ -273,17 +267,15 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
-        self.trace.source_reads.insert(
-            id,
-            SourceRead {
-                byte_range,
-                payload_sha256_verified: source.is_record().then_some(bytes.len() == total_bytes),
-                total_bytes,
-                chunk_bytes,
-                interpreter,
-            },
-        );
-        Ok(bytes)
+        let read = SourceRead {
+            byte_range,
+            payload_sha256_verified: source.is_record().then_some(bytes.len() == total_bytes),
+            total_bytes,
+            chunk_bytes,
+            interpreter,
+        };
+        self.trace.source_reads.insert(id, read);
+        Ok((bytes, read))
     }
 
     pub(super) fn interpret_source(
@@ -301,14 +293,8 @@ impl<'a> Engine<'a> {
             return Err(Incompatible.into());
         };
         let result = program.signature.output.context(Incompatible)?;
-        let bytes = self.read_source(id, doc, source, Some(method))?;
-        let input = self.source_argument(
-            id,
-            *schema,
-            bytes,
-            self.trace.source_reads[&id].chunk_bytes,
-            depth,
-        )?;
+        let window = self.read_source(id, doc, source, Some(method))?;
+        let input = self.source_argument(id, *schema, window, depth)?;
         let value = self.run(&program, &[input], depth, None)?;
         if let Some(expected) = doc.fields.get("value") {
             let expected = self.reported(result, expected, 0)?;
@@ -323,12 +309,11 @@ impl<'a> Engine<'a> {
         &mut self,
         owner: Id,
         schema: Id,
-        bytes: Vec<u8>,
-        chunk_bytes: Option<usize>,
+        (bytes, read): (Vec<u8>, SourceRead),
         depth: usize,
     ) -> Result<Value> {
-        let values = match (&self.types[&schema].clone(), chunk_bytes) {
-            (&Type::Sequence(item), Some(width)) => {
+        let values = match (self.types[&schema].clone(), read.chunk_bytes) {
+            (Type::Sequence(item), Some(width)) => {
                 let count = bytes.len().div_ceil(width);
                 ensure!((1..=MAX_ITEMS).contains(&count), Limit);
                 self.spend(count)?;
@@ -337,7 +322,7 @@ impl<'a> Engine<'a> {
                     .map(|part| self.typed_bytes(item, part.into(), depth))
                     .collect::<Result<Vec<_>>>()?
             }
-            (&Type::Sequence(quantity), None) => {
+            (Type::Sequence(quantity), None) => {
                 self.types[&quantity].dimensionless()?;
                 ensure!(!bytes.is_empty(), Limit);
                 self.spend(bytes.len())?;

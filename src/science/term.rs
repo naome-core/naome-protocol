@@ -224,18 +224,17 @@ impl Engine<'_> {
             self.spend(1 + token.len())?;
             pending.extend(args.iter().rev());
         }
-        if source.is_record() || doc.fields.contains_key("byte_range") {
-            ensure!(
-                self.read_source(id, doc, source, None)? == bytes,
-                SourceMismatch(id)
-            );
-            if bytes.len() == self.trace.source_reads[&id].total_bytes {
-                self.trace.matched_source_bytes.insert(id);
-            }
+        let complete = if source.is_record() || doc.fields.contains_key("byte_range") {
+            let (window, read) = self.read_source(id, doc, source, None)?;
+            ensure!(window == bytes, SourceMismatch(id));
+            bytes.len() == read.total_bytes
         } else {
             // The evidence walk already checked the complete blob and its access.
             ensure!(Id::blob(&bytes) == source, SourceMismatch(id));
             self.check_source_bytes(bytes.len())?;
+            true
+        };
+        if complete {
             self.trace.matched_source_bytes.insert(id);
         }
         Ok(())

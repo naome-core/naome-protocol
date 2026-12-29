@@ -714,11 +714,11 @@ impl<'a> Engine<'a> {
                     kind if kind.accepts_bytes() => {
                         self.data_fields(doc, &["byte_range", "value"])?;
                         let source = self.cite(id, &mut links)?;
-                        let bytes = self.read_source(id, doc, source, None)?;
+                        let (bytes, read) = self.read_source(id, doc, source, None)?;
                         let bytes: Arc<[u8]> = bytes.into();
                         let result = self.typed_bytes(schema, bytes.clone(), depth + 1)?;
-                        if bytes.len() == self.trace.source_reads[&id].total_bytes
-                            && !matches!(&result,Value::Json {data,..} if *data!=bytes)
+                        if bytes.len() == read.total_bytes
+                            && !matches!(&result, Value::Json { data, .. } if *data != bytes)
                         {
                             self.trace.matched_source_bytes.insert(id);
                         }
