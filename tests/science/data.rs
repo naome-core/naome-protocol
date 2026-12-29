@@ -6,34 +6,28 @@ use naome_protocol::science::{Permissions, ScienceLimits};
 fn declared_structure_members_cannot_select_source_windows_or_reports() -> Result<()> {
     let mut study = Study::new()?;
     let count = study.count()?;
-    let bytes = study.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
+    let bytes = study.sequence(count)?;
     let fields = ["value", "values", "byte_range", "chunk_bytes"];
     let row = study.define(
         json!({"type":"structure"}),
         fields.map(|name| named("field-type", name, count)).into(),
     )?;
-    let test = study.define(
-        json!({"type":"rule","parameters":["raw","row"],"steps":[
+    let test = study.program(
+        &[("raw", bytes), ("row", row)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"raw"},{"op":"input","name":"row"},
             {"op":"at","sequence":0,"index":1},{"op":"field","record":1,"name":"values"},
             {"op":"equal","left":2,"right":3}
         ]}),
-        vec![
-            named("parameter", "raw", bytes),
-            named("parameter", "row", row),
-        ],
+        vec![],
     )?;
     let raw = study.db.blob(&[7, 9], study.access)?.id;
-    let data = study.put(
-        Kind::Occurrence,
+    let data = study.typed_reading(
+        row,
+        raw,
         json!({"value":1,"values":9,"byte_range":5,"chunk_bytes":0}),
-        vec![link("type", row), link("source-input", raw)],
     )?;
-    let audit = study.put(
-        Kind::Derivation,
-        json!({}),
-        vec![link("observation", data), link("audit-source", test)],
-    )?;
+    let audit = study.audit(data, test)?;
     let policy = study.grants(Permissions {
         require_source_bytes: true,
         auditors: vec![test],
@@ -67,17 +61,15 @@ fn inline_fields_mix_with_linked_readings_without_inheriting_their_provenance() 
             named("field-type", "status", status),
         ],
     )?;
-    let total = s.define(
-        json!({"type":"method","parameters":["row"],"steps":[
+    let total = s.program(
+        &[("row", entry)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"row"},
             {"op":"field","record":0,"name":"weight"},
             {"op":"field","record":0,"name":"offset"},
             {"op":"add","left":1,"right":2}
         ]}),
-        vec![
-            named("parameter", "row", entry),
-            link("result-type", amount),
-        ],
+        vec![link("result-type", amount)],
     )?;
     let raw = s.db.blob(b"four half ticks", s.access)?.id;
     let reading = s.put(
@@ -199,13 +191,11 @@ fn repeated_leaves_are_typed_at_every_position_and_charged_at_expanded_size() ->
 fn the_recipient_can_raise_the_term_limit_without_losing_replay() -> Result<()> {
     let mut s = Study::new()?;
     let schema = s.datatype(json!({"next":["self"],"end":[]}))?;
-    let identity = s.define(
-        json!({"type":"evaluator","parameters":["tree"],
+    let identity = s.program(
+        &[("tree", schema)],
+        json!({"type":"evaluator",
         "cases":[{"when":["x"],"then":"x"}]}),
-        vec![
-            named("parameter", "tree", schema),
-            link("result-type", schema),
-        ],
+        vec![link("result-type", schema)],
     )?;
     let policy = |depth| {
         s.grants(Permissions {
@@ -223,13 +213,7 @@ fn the_recipient_can_raise_the_term_limit_without_losing_replay() -> Result<()> 
     for _ in 0..48 {
         value = json!(["next", value]);
     }
-    let input = |value: &Value| {
-        s.put(
-            Kind::Occurrence,
-            json!({"value":value}),
-            vec![link("type", schema), link("source-input", s.source)],
-        )
-    };
+    let input = |value: &Value| s.typed_reading(schema, s.source, json!({"value":value}));
     let fits = input(&value)?;
     let too_deep = input(&json!(["next", value]))?;
     let mut q = s.submission(
@@ -257,15 +241,12 @@ fn the_recipient_can_raise_the_term_limit_without_losing_replay() -> Result<()> 
 fn an_explicit_empty_sequence_and_structured_notes_do_not_create_readings() -> Result<()> {
     let mut s = Study::new()?;
     let count = s.count()?;
-    let sequence = s.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
-    let length = s.define(
-        json!({"type":"method","parameters":["s"],"steps":[
+    let sequence = s.sequence(count)?;
+    let length = s.program(
+        &[("s", sequence)],
+        json!({"type":"method","steps":[
         {"op":"input","name":"s"},{"op":"length","sequence":0}]}),
-        vec![
-            named("parameter", "s", sequence),
-            named("result-kind", "1", count),
-            link("result-type", count),
-        ],
+        vec![named("result-kind", "1", count), link("result-type", count)],
     )?;
     let annotation = s.put(
         Kind::Occurrence,
@@ -314,9 +295,10 @@ fn combined_term_and_json_depth_must_fit_the_stored_receipt() -> Result<()> {
         json!({"type":"datatype","constructors":{"node":["self"],"end":["p"]}}),
         vec![named("component-type", "p", payload)],
     )?;
-    let identity = study.define(
-        json!({"type":"method","parameters":["input"],"steps":[{"op":"input","name":"input"}]}),
-        vec![named("parameter", "input", tree), link("result-type", tree)],
+    let identity = study.program(
+        &[("input", tree)],
+        json!({"type":"method","steps":[{"op":"input","name":"input"}]}),
+        vec![link("result-type", tree)],
     )?;
     let policy = study.grants(Permissions {
         limits: ScienceLimits {
@@ -331,11 +313,7 @@ fn combined_term_and_json_depth_must_fit_the_stored_receipt() -> Result<()> {
             raw = Value::Array(vec![raw]);
         }
         let source = study.db.blob(&serde_json::to_vec(&raw)?, study.access)?.id;
-        let sample = study.put(
-            Kind::Occurrence,
-            json!({}),
-            vec![link("type", payload), link("source-input", source)],
-        )?;
+        let sample = study.typed_reading(payload, source, json!({}))?;
         let mut witness = json!(["end", "x"]);
         let mut goal = json!(["end", raw]);
         for _ in 1..48 {

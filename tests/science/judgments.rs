@@ -22,8 +22,8 @@ fn primary_evidence_is_framed_per_argument_independently_of_query_order() -> Res
     )?;
     let a = study.application(claim, test, study.number(unit, 3)?)?;
     let b = study.application(claim, test, study.number(unit, 5)?)?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
-    let series = study.define(json!({"type":"sequence"}), vec![link("item-type", raw)])?;
+    let raw = study.bytes()?;
+    let series = study.sequence(raw)?;
     let projection = study.put(Kind::Derivation, json!({"fact":"evidence"}), vec![])?;
     // Return the sequence payload unchanged to inspect the actual program inputs.
     let echo = study.wasm(
@@ -170,12 +170,13 @@ fn grade_primary(db: &Archive, head: Id, q: &Query, checked: &Receipt, rule: Id)
 #[test]
 fn rejected_calculations_can_be_diagnosed_but_cannot_supply_a_checked_result() -> Result<()> {
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let term = study.datatype(json!({"answer":[]}))?;
-    let rule = study.define(
-        json!({"type":"evaluator","parameters":["text"],
+    let rule = study.program(
+        &[("text", raw)],
+        json!({"type":"evaluator",
             "cases":[{"when":["x"],"then":["answer"]}]}),
-        vec![named("parameter", "text", raw), link("result-type", term)],
+        vec![link("result-type", term)],
     )?;
     let identity = |schema| {
         (
@@ -255,17 +256,14 @@ fn rejected_calculations_can_be_diagnosed_but_cannot_supply_a_checked_result() -
 fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> Result<()> {
     let access = Id::blob(PUBLIC);
     let mut study = Study::with_access(access)?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let count = study.count()?;
     let unit = study.unit(count, [1, 1])?;
     let category = study.define(
         json!({"type":"vocabulary","terms":["a","b","c","d","e"]}),
         vec![],
     )?;
-    let sequence = study.define(
-        json!({"type":"sequence"}),
-        vec![link("item-type", category)],
-    )?;
+    let sequence = study.sequence(category)?;
     // The test proposition has a single decimal digit as its final field. Classify
     // the distance from that anchor without first collapsing it to true or false.
     let rule = study.wasm(
@@ -473,11 +471,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     );
     let original = study.db.review_evidence(&mixed_request)?;
     assert!(original.rows[0].rejection.is_none(), "{:?}", original.rows);
-    let secondary = study.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Recheck the extra interpretation."}),
-        vec![link("target", extra)],
-    )?;
+    let secondary = study.withdraw(extra, "Recheck the extra interpretation.")?;
     sign(secondary, "notice")?;
     let changed = study
         .db
@@ -509,11 +503,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     let mut altered = study.db.read(&issued, id, "read")?;
     altered.fields.get_mut("original_transcript").unwrap()["judgment"] = json!(null);
     let forged_id = study.db.document(&altered, access)?;
-    let notice = study.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"judge no longer valid"}),
-        vec![link("target", judgment)],
-    )?;
+    let notice = study.withdraw(judgment, "judge no longer valid")?;
     sign(notice, "notice")?;
     let after = study.db.snapshot("new evidence", [issued.id()?].into())?;
     let (_, current) = study.db.assess_and_deposit(after.id()?, &q)?;

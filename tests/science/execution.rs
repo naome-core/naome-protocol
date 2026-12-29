@@ -258,27 +258,21 @@ fn an_empty_execution_input_list_still_has_a_checked_element_and_fold_signature(
     let mut s = Study::new()?;
     let count = s.count()?;
     let unit = s.unit(count, [1, 1])?;
-    let raw = s.define(json!({"type":"bytes"}), vec![])?;
-    let bytes = s.define(json!({"type":"sequence"}), vec![link("item-type", raw)])?;
-    let numbers = s.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
-    let keep = s.define(
-        json!({"type":"evaluator","parameters":["total","blob"],
+    let raw = s.bytes()?;
+    let bytes = s.sequence(raw)?;
+    let numbers = s.sequence(count)?;
+    let keep = s.program(
+        &[("total", count), ("blob", raw)],
+        json!({"type":"evaluator",
             "cases":[{"when":["x","_"],"then":"x"}]}),
-        vec![
-            named("parameter", "total", count),
-            named("parameter", "blob", raw),
-            link("result-type", count),
-        ],
+        vec![link("result-type", count)],
     )?;
     let sum = s.plus(count)?;
-    let wrong_result = s.define(
-        json!({"type":"evaluator","parameters":["total","blob"],
+    let wrong_result = s.program(
+        &[("total", count), ("blob", raw)],
+        json!({"type":"evaluator",
             "cases":[{"when":["_","x"],"then":"x"}]}),
-        vec![
-            named("parameter", "total", count),
-            named("parameter", "blob", raw),
-            link("result-type", raw),
-        ],
+        vec![link("result-type", raw)],
     )?;
     let question = s.put(Kind::Question, json!({}), vec![])?;
     let plan = s.put(
@@ -316,20 +310,20 @@ fn an_empty_execution_input_list_still_has_a_checked_element_and_fold_signature(
         (bytes, wrong_result, false),
         (numbers, sum, false),
     ] {
-        let auditor = s.define(
-            json!({"type":"rule","parameters":["source","value","proof","inputs"],
+        let auditor = s.program(
+            &[
+                ("source", raw),
+                ("value", count),
+                ("proof", raw),
+                ("inputs", series),
+            ],
+            json!({"type":"rule",
             "steps":[{"op":"input","name":"source"},{"op":"input","name":"proof"},
                 {"op":"equal","left":0,"right":1},{"op":"not","input":2},
                 {"op":"input","name":"inputs"},{"op":"input","name":"value"},
                 {"op":"fold","sequence":4,"initial":5},{"op":"equal","left":5,"right":6}],
             "requires":[3]}),
-            vec![
-                named("parameter", "source", raw),
-                named("parameter", "value", count),
-                named("parameter", "proof", raw),
-                named("parameter", "inputs", series),
-                named("function", "6", step),
-            ],
+            vec![named("function", "6", step)],
         )?;
         let policy = s.grants(Permissions {
             require_execution: true,
@@ -340,11 +334,7 @@ fn an_empty_execution_input_list_still_has_a_checked_element_and_fold_signature(
             readback_keys: vec![key(2)],
             ..Default::default()
         })?;
-        let checked_value = s.put(
-            Kind::Derivation,
-            json!({}),
-            vec![link("observation", reading), link("audit-source", auditor)],
-        )?;
+        let checked_value = s.audit(reading, auditor)?;
         let q = s.query(rule, checked_value, policy)?;
         let head = s.db.snapshot_id("empty inputs", Default::default())?;
         let result = s.db.compute(head, policy, checked_value, None, 1000);
@@ -367,8 +357,8 @@ fn an_admitted_signature_cannot_substitute_for_a_required_recomputation() -> Res
     let unit = s.unit(count, [1, 1])?;
     let digit = s.digit(count, unit)?;
     let rule = s.above(count, unit, 3)?;
-    let raw = s.define(json!({"type":"bytes"}), vec![])?;
-    let series = s.define(json!({"type":"sequence"}), vec![link("item-type", raw)])?;
+    let raw = s.bytes()?;
+    let series = s.sequence(raw)?;
     // The last frame contains one six-byte input. Recount all values above 6.
     let verify=s.wasm(&[("source",raw),("value",count),("proof",raw),("inputs",series)],None,"
         (local $i i32) (local $sum i32)
@@ -411,11 +401,7 @@ fn an_admitted_signature_cannot_substitute_for_a_required_recomputation() -> Res
                 link("source-input", output),
             ],
         )?;
-        let verified = s.put(
-            Kind::Derivation,
-            json!({}),
-            vec![link("observation", reading), link("audit-source", verify)],
-        )?;
+        let verified = s.audit(reading, verify)?;
         Ok((
             signature,
             reading,

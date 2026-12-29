@@ -22,13 +22,14 @@ impl Study {
     }
 
     pub(super) fn undecided(&mut self, qty: Id) -> Result<Id> {
-        self.define(
-            json!({"type":"method","parameters":["x"],"steps":[
+        self.program(
+            &[("x", qty)],
+            json!({"type":"method","steps":[
                  {"op":"input","name":"x"},{"op":"equal","left":0,"right":0},
                  {"op":"decide","when":1,"support":1,"refute":1},
                  {"op":"choose","condition":2,"yes":0,"no":0}
             ]}),
-            vec![named("parameter", "x", qty), link("result-type", qty)],
+            vec![link("result-type", qty)],
         )
     }
 
@@ -48,20 +49,18 @@ impl Study {
 
     fn counter(&mut self, qty: Id, unit: Id, threshold: i64) -> Result<(Id, Id, Id)> {
         let stop = self.above(qty, unit, threshold)?;
-        let step = self.define(
-            json!({"type":"method","parameters":["x"],"steps":[
+        let step = self.program(
+            &[("x", qty)],
+            json!({"type":"method","steps":[
                 {"op":"input","name":"x"},{"op":"constant","value":[1,1]},
                 {"op":"add","left":0,"right":1}
             ]}),
-            vec![
-                named("parameter", "x", qty),
-                named("unit", "1", unit),
-                link("result-type", qty),
-            ],
+            vec![named("unit", "1", unit), link("result-type", qty)],
         )?;
-        let identity = self.define(
-            json!({"type":"method","parameters":["x"],"steps":[{"op":"input","name":"x"}]}),
-            vec![named("parameter", "x", qty), link("result-type", qty)],
+        let identity = self.program(
+            &[("x", qty)],
+            json!({"type":"method","steps":[{"op":"input","name":"x"}]}),
+            vec![link("result-type", qty)],
         )?;
         Ok((identity, step, stop))
     }
@@ -200,12 +199,12 @@ fn an_unknown_argument_still_charges_the_equation_call_signature() -> Result<()>
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let (identity, _, _) = s.counter(qty, unit, 2)?;
     let undecided = s.undecided(qty)?;
-    let evaluator = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let evaluator = s.program(
+        &[("x", qty)],
+        json!({"type":"evaluator","cases":[
             {"when":["n"], "then":{"call":"outer","args":[{"call":"inner","args":["n"]}]}}
         ]}),
         vec![
-            named("parameter", "x", qty),
             named("function", "outer", identity),
             named("function", "inner", undecided),
             link("result-type", qty),
@@ -229,37 +228,25 @@ fn unknown_guards_do_not_choose_a_fallback_or_advance_a_machine_or_fold() -> Res
     let (identity, step, _) = s.counter(qty, unit, 2)?;
     let unknown = s.returning(&[("x", qty)], None, &[2], "")?;
     let machine = s.interpreter(qty, identity, step, unknown)?;
-    let seq = s.define(json!({"type":"sequence"}), vec![link("item-type", qty)])?;
-    let accumulate = s.define(
-        json!({"type":"evaluator","parameters":["s","x"],"cases":[
+    let seq = s.sequence(qty)?;
+    let accumulate = s.program(
+        &[("s", qty), ("x", qty)],
+        json!({"type":"evaluator","cases":[
             {"when":["a","b"],"guard":{"call":"test","args":["a"]},"then":"a"},
             {"when":["_","b"],"then":"b"}
         ]}),
-        vec![
-            named("parameter", "s", qty),
-            named("parameter", "x", qty),
-            named("function", "test", unknown),
-            link("result-type", qty),
-        ],
+        vec![named("function", "test", unknown), link("result-type", qty)],
     )?;
-    let fold = s.define(
-        json!({"type":"method","parameters":["xs","y"],"steps":[
+    let fold = s.program(
+        &[("xs", seq), ("y", qty)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"xs"},{"op":"input","name":"y"},
             {"op":"fold","sequence":0,"initial":1}
         ]}),
-        vec![
-            named("parameter", "xs", seq),
-            named("parameter", "y", qty),
-            named("function", "2", accumulate),
-            link("result-type", qty),
-        ],
+        vec![named("function", "2", accumulate), link("result-type", qty)],
     )?;
     let x = s.number(unit, 1)?;
-    let items = s.put(
-        Kind::Occurrence,
-        json!({"value":[2,3]}),
-        vec![link("type", seq), link("source-input", s.source)],
-    )?;
+    let items = s.typed_reading(seq, s.source, json!({"value":[2,3]}))?;
     let reduced = s.derive(fold, &[("xs", items), ("y", x)])?;
     let stopped = s.derive(machine, &[("x", x)])?;
     let other = s.count()?;
@@ -290,13 +277,13 @@ fn the_recipient_caps_total_transitions_across_calls_and_can_retry() -> Result<(
     let (identity, step, stop) = s.counter(qty, unit, 2)?;
     let machine = s.interpreter(qty, identity, step, stop)?;
     let bad = s.interpreter(qty, identity, stop, step)?;
-    let repeated = s.define(
-        json!({"type":"method","parameters":["x"],"steps":[
+    let repeated = s.program(
+        &[("x", qty)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"x"},{"op":"call","args":[0]},
             {"op":"call","args":[0]},{"op":"add","left":1,"right":2}
         ]}),
         vec![
-            named("parameter", "x", qty),
             named("function", "1", machine),
             named("function", "2", machine),
             link("result-type", qty),
@@ -366,16 +353,13 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
         vec![link("question", q)],
     )?;
     let phrase = s.datatype(json!({"imperative":[]}))?;
-    let first = s.put(
-        Kind::Occurrence,
-        json!({"value":["imperative"]}),
-        vec![link("type", phrase), link("source-input", text)],
-    )?;
-    let rule = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[
+    let first = s.typed_reading(phrase, text, json!({"value":["imperative"]}))?;
+    let rule = s.program(
+        &[("x", phrase)],
+        json!({"type":"evaluator","cases":[
             {"when":[["imperative"]],"then":true}
         ]}),
-        vec![named("parameter", "x", phrase)],
+        vec![],
     )?;
     let pro = s.application(claim, rule, first)?;
     let profile = s.db.document(
@@ -415,16 +399,13 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
     let vocabulary = s.datatype(json!({
         "supported":[],"refuted":[],"unresolved":[],"check-exception":[],"defer":[]
     }))?;
-    let reader = s.define(
-        json!({"type":"evaluator","parameters":["literal","critique"],"cases":[
+    let reader = s.program(
+        &[("literal", vocabulary), ("critique", vocabulary)],
+        json!({"type":"evaluator","cases":[
             {"when":[["supported"],["refuted"]],"then":["check-exception"]},
             {"when":["_","_"],"then":["defer"]}
         ]}),
-        vec![
-            named("parameter", "literal", vocabulary),
-            named("parameter", "critique", vocabulary),
-            link("result-type", vocabulary),
-        ],
+        vec![link("result-type", vocabulary)],
     )?;
     let synthesis = s.put(
         Kind::Derivation,
@@ -453,11 +434,7 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
     assert_eq!(r.result, Some(Standing::Contested));
     assert_eq!(r.argument_evidence[1].reviews[0].review, review);
     assert_eq!(r.synthesis.as_ref().unwrap().facts["critique"], "refuted");
-    let notice = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Interpretation needs revision."}),
-        vec![link("target", reader)],
-    )?;
+    let notice = s.withdraw(reader, "Interpretation needs revision.")?;
     sign(&s.db, notice, SCOPE, "notice", 10)?;
     let next = s.db.snapshot("after", [before].into())?;
     let update = s.db.reassess(next.id()?, id, &[], None)?;
@@ -486,12 +463,12 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
     let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let (identity, step, stop) = study.counter(qty, unit, 99)?;
     let machine = study.interpreter(qty, identity, step, stop)?;
-    let rule = study.define(
-        json!({"type":"rule","parameters":["x"],"steps":[
+    let rule = study.program(
+        &[("x", qty)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"x"},{"op":"call","args":[0]},{"op":"call","args":[1]}
         ]}),
         vec![
-            named("parameter", "x", qty),
             named("function", "1", machine),
             named("function", "2", stop),
         ],
@@ -603,13 +580,12 @@ fn an_interpretation_cannot_borrow_future_data_or_change_the_evidence_standing()
     let labels = study.datatype(json!({"supported":[]}))?;
     let (identity, step, stop) = study.counter(count, unit, 99)?;
     let machine = study.interpreter(count, identity, step, stop)?;
-    let interpretation = study.define(
-        json!({"type":"evaluator","parameters":["status","sample"],"cases":[
+    let interpretation = study.program(
+        &[("status", labels), ("sample", count)],
+        json!({"type":"evaluator","cases":[
             {"when":[["supported"],"n"],"then":{"call":"complete","args":["n"]}}
         ]}),
         vec![
-            named("parameter", "status", labels),
-            named("parameter", "sample", count),
             named("function", "complete", machine),
             link("result-type", count),
         ],

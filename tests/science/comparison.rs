@@ -40,11 +40,7 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     let keys = [signer].into();
     let record = |text: &str| {
         let source = study.db.blob(text.as_bytes(), study.access)?.id;
-        study.put(
-            Kind::Occurrence,
-            json!({"value":text}),
-            vec![link("type", vocabulary), link("source-input", source)],
-        )
+        study.typed_reading(vocabulary, source, json!({"value":text}))
     };
     let east = record("east")?;
     let west = record("west")?;
@@ -222,9 +218,9 @@ impl Study {
     }
 
     pub(super) fn plus(&mut self, quantity: Id) -> Result<Id> {
-        self.define(json!({"type":"method","parameters":["total","item"],"steps":[
+        self.program(&[("total", quantity), ("item", quantity)], json!({"type":"method","steps":[
             {"op":"input","name":"total"},{"op":"input","name":"item"},{"op":"add","left":0,"right":1}
-        ]}), vec![named("parameter","total",quantity),named("parameter","item",quantity),link("result-type",quantity)])
+        ]}), vec![link("result-type",quantity)])
     }
 }
 
@@ -234,18 +230,17 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
     let mut study = Study::new()?;
     let time = study.quantity()?;
     let tick = study.unit(time, [1, 1])?;
-    let sequence = study.define(json!({"type":"sequence"}), vec![link("item-type", time)])?;
+    let sequence = study.sequence(time)?;
     let sum = study.plus(time)?;
-    let delta = study.define(
-        json!({"type":"method","parameters":["candidate","parent"],"steps":[
+    let delta = study.program(
+        &[("candidate", sequence), ("parent", sequence)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"candidate"},{"op":"input","name":"parent"},
             {"op":"constant","value":[0,1]},
             {"op":"fold","sequence":0,"initial":2},{"op":"fold","sequence":1,"initial":2},
             {"op":"subtract","left":4,"right":3}
         ]}),
         vec![
-            named("parameter", "candidate", sequence),
-            named("parameter", "parent", sequence),
             named("unit", "2", tick),
             named("function", "3", sum),
             named("function", "4", sum),
@@ -458,7 +453,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
             study.access,
         )?
         .id;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let args = [("study", raw)];
     // Count exact row ID keys in this fixed study grammar.
     let check=study.wasm(&args,None,"
@@ -646,51 +641,43 @@ impl Study {
         let n = self.define(json!({"type":"quantity"}), vec![link("dimension", dim)])?;
         let one = self.unit(n, [1, 1])?;
         let grade = self.define(json!({"type":"vocabulary","terms":["pass","miss"]}), vec![])?;
-        let series = self.define(json!({"type":"sequence"}), vec![link("item-type", grade)])?;
+        let series = self.sequence(grade)?;
         let totals = self.define(
             json!({"type":"datatype","constructors":{"counts":["n","n","n"]}}),
             vec![named("component-type", "n", n)],
         )?;
-        let increment = self.define(json!({"type":"method","parameters":["sum","item"],"steps":[
+        let increment = self.program(&[("sum", n), ("item", grade)], json!({"type":"method","steps":[
             {"op":"input","name":"sum"},{"op":"input","name":"item"},{"op":"symbol","term":"pass"},
             {"op":"equal","left":1,"right":2},{"op":"constant","value":1},
             {"op":"add","left":0,"right":4},{"op":"choose","condition":3,"yes":5,"no":0}
-        ]}),vec![named("parameter","sum",n),named("parameter","item",grade),
-            named("vocabulary","2",grade),named("unit","4",one),link("result-type",n)])?;
-        let regression = self.define(
-            json!({"type":"method","parameters":["sum","x","y"],"steps":[
+        ]}), vec![named("vocabulary","2",grade),named("unit","4",one),link("result-type",n)])?;
+        let regression = self.program(
+            &[("sum", n), ("x", grade), ("y", grade)],
+            json!({"type":"method","steps":[
                 {"op":"input","name":"sum"},{"op":"input","name":"x"},{"op":"input","name":"y"},
                 {"op":"symbol","term":"miss"},{"op":"equal","left":1,"right":3},
                 {"op":"call","args":[0,2]},{"op":"choose","condition":4,"yes":5,"no":0}
             ]}),
             vec![
-                named("parameter", "sum", n),
-                named("parameter", "x", grade),
-                named("parameter", "y", grade),
                 named("vocabulary", "3", grade),
                 named("function", "5", increment),
                 link("result-type", n),
             ],
         )?;
-        let collect = self.define(
-            json!({"type":"evaluator","parameters":["a","b","loss"],
+        let collect = self.program(
+            &[("a", n), ("b", n), ("loss", n)],
+            json!({"type":"evaluator",
             "cases":[{"when":["a","b","loss"],"then":["counts","a","b","loss"]}]}),
-            vec![
-                named("parameter", "a", n),
-                named("parameter", "b", n),
-                named("parameter", "loss", n),
-                link("result-type", totals),
-            ],
+            vec![link("result-type", totals)],
         )?;
-        let metric = self.define(
-            json!({"type":"method","parameters":["A","B"],"steps":[
+        let metric = self.program(
+            &[("A", series), ("B", series)],
+            json!({"type":"method","steps":[
                 {"op":"input","name":"A"},{"op":"input","name":"B"},{"op":"constant","value":0},
                 {"op":"fold","sequence":0,"initial":2},{"op":"fold","sequence":1,"initial":2},
                 {"op":"fold","sequence":0,"aligned":[1],"initial":2},{"op":"call","args":[3,4,5]}
             ]}),
             vec![
-                named("parameter", "A", series),
-                named("parameter", "B", series),
                 named("unit", "2", one),
                 named("function", "3", increment),
                 named("function", "4", increment),
@@ -699,18 +686,16 @@ impl Study {
                 link("result-type", totals),
             ],
         )?;
-        let improves = self.define(json!({"type":"rule","parameters":["x","y"],"steps":[
+        let improves = self.program(&[("x", n), ("y", n)], json!({"type":"rule","steps":[
             {"op":"input","name":"x"},{"op":"input","name":"y"},{"op":"subtract","left":0,"right":1},
             {"op":"constant","value":gain.max(1)-1},{"op":"greater","left":2,"right":3}
-        ]}),vec![named("parameter","x",n),named("parameter","y",n),named("unit","3",one)])?;
-        let criterion = self.define(
-            json!({"type":"evaluator","parameters":["metric"],"cases":[
+        ]}), vec![named("unit","3",one)])?;
+        let criterion = self.program(
+            &[("metric", totals)],
+            json!({"type":"evaluator","cases":[
                 {"when":[["counts","x","y","_"]],"then":{"call":"better","args":["x","y"]}}
             ]}),
-            vec![
-                named("parameter", "metric", totals),
-                named("function", "better", improves),
-            ],
+            vec![named("function", "better", improves)],
         )?;
         Ok((metric, criterion))
     }

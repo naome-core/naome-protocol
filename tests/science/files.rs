@@ -6,7 +6,7 @@ const MEDIA: &str = "application/octet-stream";
 #[test]
 fn captured_windows_match_reference_bytes_across_storage_layouts() -> Result<()> {
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let tokens = study.define(
         json!({"type":"datatype","constructors":{"sample":[]},"tokens":{"sample":"00ff4100ff4100"}}),
         vec![],
@@ -34,11 +34,7 @@ fn captured_windows_match_reference_bytes_across_storage_layouts() -> Result<()>
             if schema == tokens {
                 fields["value"] = json!(["sample"]);
             }
-            let input = study.put(
-                Kind::Occurrence,
-                fields,
-                vec![link("type", schema), link("source-input", source)],
-            )?;
+            let input = study.typed_reading(schema, source, fields)?;
             cases.push((input, source, range, schema));
         }
     }
@@ -72,11 +68,7 @@ fn captured_windows_match_reference_bytes_across_storage_layouts() -> Result<()>
 }
 
 fn bytes_at(study: &Study, schema: Id, source: Id, fields: Value) -> Result<Id> {
-    study.put(
-        Kind::Occurrence,
-        fields,
-        vec![link("type", schema), link("source-input", source)],
-    )
+    study.typed_reading(schema, source, fields)
 }
 
 #[test]
@@ -116,10 +108,11 @@ fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -
         json!({"type":"datatype","constructors":{"tag":[]},"tokens":{"tag":"4141"}}),
         vec![],
     )?;
-    let rule = study.define(
-        json!({"type":"rule","parameters":["x"],"steps":[
+    let rule = study.program(
+        &[("x", tag)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"x"},{"op":"equal","left":0,"right":0}]}),
-        vec![named("parameter", "x", tag)],
+        vec![],
     )?;
     let policy = study.grants(Permissions {
         limits: ScienceLimits {
@@ -181,7 +174,7 @@ fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -
 #[test]
 fn no_invalid_or_unchecked_layout_can_certify_a_file() -> Result<()> {
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let policy = study.policy(None)?;
     let file = study
         .db
@@ -269,7 +262,7 @@ fn no_invalid_or_unchecked_layout_can_certify_a_file() -> Result<()> {
 fn source_membership_rights_and_withdrawals_are_checked_even_on_retry() -> Result<()> {
     use naome_protocol::profile::PUBLIC;
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let policy = study.policy(None)?;
     let file = study.db.capture(&b"123456"[..], MEDIA, 2, study.access)?;
     let denied = study
@@ -327,11 +320,12 @@ fn small_window_of_a_large_capture_charges_whole_overlapping_blocks_only() -> Re
     let n = study.count()?;
     let unit = study.unit(n, [1, 1])?;
     let rule = study.above(n, unit, 0)?;
-    let sequence = study.define(json!({"type":"sequence"}), vec![link("item-type", n)])?;
-    let last = study.define(
-        json!({"type":"method","parameters":["s"],"steps":[
+    let sequence = study.sequence(n)?;
+    let last = study.program(
+        &[("s", sequence)],
+        json!({"type":"method","steps":[
         {"op":"input","name":"s"},{"op":"at","sequence":0,"index":1}]}),
-        vec![named("parameter", "s", sequence), link("result-type", n)],
+        vec![link("result-type", n)],
     )?;
     let blocks = default_byte_limit() / MIB + 1;
     struct Ramp(usize);
@@ -394,11 +388,12 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
     let count = study.count()?;
     let unit = study.unit(count, [1, 1])?;
     let rule = study.above(count, unit, 0)?;
-    let seq = study.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
-    let method = study.define(
-        json!({"type":"method","parameters":["s"],"steps":[
+    let seq = study.sequence(count)?;
+    let method = study.program(
+        &[("s", seq)],
+        json!({"type":"method","steps":[
         {"op":"input","name":"s"},{"op":"at","sequence":0,"index":0}]}),
-        vec![named("parameter", "s", seq), link("result-type", count)],
+        vec![link("result-type", count)],
     )?;
     let selector = study.define(json!({
         "type":"rule","parameters":["change","start","end"],"steps":[

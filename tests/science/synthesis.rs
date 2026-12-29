@@ -21,18 +21,15 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
     )?;
     let rule = study.above(qty, unit, 5)?;
     let add = study.plus(qty)?;
-    let seq = study.define(json!({"type":"sequence"}), vec![link("item-type", qty)])?;
-    let aggregate = study.define(
+    let seq = study.sequence(qty)?;
+    let aggregate = study.program(
+        &[("values", seq), ("baseline", qty)],
         json!({
-        "type":"method","parameters":["values","baseline"],"steps":[
+        "type":"method","steps":[
             {"op":"input","name":"values"},{"op":"input","name":"baseline"},
             {"op":"at","sequence":0,"index":1},{"op":"subtract","left":2,"right":1}
         ]}),
-        vec![
-            named("parameter", "values", seq),
-            named("parameter", "baseline", qty),
-            link("result-type", qty),
-        ],
+        vec![link("result-type", qty)],
     )?;
     let feature = study.put(
         Kind::Question,
@@ -133,11 +130,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
     forged.fields.get_mut("original_transcript").unwrap()["synthesis"]["calculation"]["value"]["value"] =
         json!([8, 1]);
     let forged_id = study.db.document(&forged, access)?;
-    let superseded = study.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Incorrect scale in the previous edition."}),
-        vec![link("target", predecessor)],
-    )?;
+    let superseded = study.withdraw(predecessor, "Incorrect scale in the previous edition.")?;
     sign(superseded, "notice")?;
     // A feature can itself be a scientific definition. Challenge the old
     // definition in its own scope as well as in the measurement study.
@@ -217,11 +210,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         })?;
         assert!(unavailable.rows[0].rejection.is_some());
     }
-    let notice = study.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Incorrect aggregation."}),
-        vec![link("target", aggregate)],
-    )?;
+    let notice = study.withdraw(aggregate, "Incorrect aggregation.")?;
     sign(notice, "notice")?;
     let after = study.db.snapshot_id("withdrawn", [head].into())?;
     let current = study.db.review_evidence(&ReviewRequest {
@@ -307,16 +296,13 @@ fn a_series_can_include_more_arguments_than_a_program_has_parameters() -> Result
         json!({"type":"datatype","constructors":{"supported":[],"refuted":[]}}),
         vec![],
     )?;
-    let seq = s.define(json!({"type":"sequence"}), vec![link("item-type", vocab)])?;
-    let count = s.define(
-        json!({"type":"method","parameters":["votes"],"steps":[
+    let seq = s.sequence(vocab)?;
+    let count = s.program(
+        &[("votes", seq)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"votes"},{"op":"length","sequence":0}
         ]}),
-        vec![
-            named("parameter", "votes", seq),
-            named("result-kind", "1", qty),
-            link("result-type", qty),
-        ],
+        vec![named("result-kind", "1", qty), link("result-type", qty)],
     )?;
     let claim = s.put(
         Kind::Claim,
@@ -360,18 +346,17 @@ fn one_fact_series_can_supply_two_independently_typed_parameters() -> Result<()>
         json!({"type":"datatype","constructors":{"supported":[],"refuted":[]}}),
         vec![],
     )?;
-    let left = study.define(json!({"type":"sequence"}), vec![link("item-type", yes)])?;
-    let right = study.define(json!({"type":"sequence"}), vec![link("item-type", either)])?;
-    let choose = study.define(
+    let left = study.sequence(yes)?;
+    let right = study.sequence(either)?;
+    let choose = study.program(
+        &[("positive", left), ("ordinary", right)],
         json!({
-            "type":"method","parameters":["positive","ordinary"],"requires":[4],
+            "type":"method","requires":[4],
             "steps":[{"op":"input","name":"positive"},{"op":"input","name":"ordinary"},
                 {"op":"length","sequence":1},{"op":"constant","value":[1,1]},
                 {"op":"equal","left":2,"right":3},{"op":"at","sequence":0,"index":0}]
         }),
         vec![
-            named("parameter", "positive", left),
-            named("parameter", "ordinary", right),
             named("result-kind", "2", n),
             named("unit", "3", unit),
             link("result-type", yes),

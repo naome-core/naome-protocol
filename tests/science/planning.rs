@@ -4,7 +4,7 @@ use super::*;
 fn generate_experiments_from_observations_across_archives() -> Result<()> {
     use naome_protocol::investigation::ProposalRequest;
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let count = study.count()?;
     let unit = study.unit(count, [1, 1])?;
     let observed = study.number(unit, 4)?;
@@ -115,7 +115,7 @@ fn generate_experiments_from_observations_across_archives() -> Result<()> {
 fn generated_plans_are_untrusted_and_deposit_is_atomic() -> Result<()> {
     use naome_protocol::investigation::ProposalRequest;
     let mut s = Study::new()?;
-    let raw = s.define(json!({"type":"bytes"}), vec![])?;
+    let raw = s.bytes()?;
     let programs = [
         r#"[{"action_type":"a","action_type":"b","costs":{}}]"#,
         r#"[{"action_type":"a","costs":{"x":-1}}]"#,

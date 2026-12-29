@@ -564,11 +564,7 @@ fn a_plan_only_reopens_the_argument_that_depends_on_it() -> Result<()> {
             .is_superset(&[question, plan, note].into())
     );
     assert_eq!(receipt.argument_evidence[0].sources.len(), 2);
-    let notice = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Design revised."}),
-        vec![link("target", plan)],
-    )?;
+    let notice = s.withdraw(plan, "Design revised.")?;
     sign(&s.db, notice, SCOPE, "notice", 10)?;
     let next = s.db.snapshot("after", [before].into())?;
     let view = s.db.question_view(&next, question, 1000)?;
@@ -939,11 +935,7 @@ fn the_recipient_runs_a_rule_for_each_admitted_replacement() -> Result<()> {
         vec![link("claim", claim), link("receipt", old)],
     )?;
     let signed = head(conflict)?;
-    let withdrawal = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"lost control"}),
-        vec![link("target", proof)],
-    )?;
+    let withdrawal = s.withdraw(proof, "lost control")?;
     sign(&s.db, withdrawal, SCOPE, "notice", 6)?;
     let current = head(signed)?;
     let peer = Archive::memory()?;
@@ -1147,21 +1139,15 @@ fn repeated_conversions_keep_exact_offsets_quantities_and_costs() -> Result<()> 
 fn asymmetric_ranges_and_a_forecast_are_independent_of_calibration() -> Result<()> {
     use naome_protocol::evaluation::Status;
     let (mut s, quantity, unit) = Study::with_unit([1, 100])?;
-    let series = s.define(
-        json!({"type":"sequence"}),
-        vec![link("item-type", quantity)],
-    )?;
+    let series = s.sequence(quantity)?;
     let mut endpoint = |shift: i64| {
-        s.define(
-            json!({"type":"method","parameters":["x"],"steps":[
+        s.program(
+            &[("x", quantity)],
+            json!({"type":"method","steps":[
                 {"op":"input","name":"x"},{"op":"constant","value":shift},
                 {"op":"add","left":0,"right":1}
             ]}),
-            vec![
-                named("parameter", "x", quantity),
-                named("unit", "1", unit),
-                link("result-type", quantity),
-            ],
+            vec![named("unit", "1", unit), link("result-type", quantity)],
         )
     };
     let low = endpoint(-2)?;
@@ -1303,11 +1289,7 @@ fn an_extra_binding_never_removes_the_source_of_a_checked_operand() -> Result<()
     s.db.blob(bytes, s.access)?;
     let complete = s.db.snapshot("source recovered", [missing.id()?].into())?;
     checked(&s.db, complete.id()?, &queries[0], Standing::Supported)?;
-    let withdrawal = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"source was mistranscribed"}),
-        vec![link("target", source)],
-    )?;
+    let withdrawal = s.withdraw(source, "source was mistranscribed")?;
     crate::support::fixture::sign(&s.db, withdrawal, SCOPE, "notice", 10)?;
     let revoked =
         s.db.snapshot("signed withdrawal", [complete.id()?].into())?;

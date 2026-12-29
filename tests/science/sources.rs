@@ -21,12 +21,10 @@ impl Study {
     }
 
     pub(super) fn digit(&mut self, quantity: Id, unit: Id) -> Result<Id> {
-        let bytes = self.define(
-            json!({"type":"sequence"}),
-            vec![link("item-type", quantity)],
-        )?;
-        self.define(
-            json!({"type":"method","parameters":["bytes"],"steps":[
+        let bytes = self.sequence(quantity)?;
+        self.program(
+            &[("bytes", bytes)],
+            json!({"type":"method","steps":[
             {"op":"input","name":"bytes"},
             {"op":"length","sequence":0}, {"op":"constant","value":[1,1]},
             {"op":"equal","left":1,"right":2},
@@ -36,7 +34,6 @@ impl Study {
             {"op":"subtract","left":4,"right":5}
         ],"requires":[3,8,9]}),
             vec![
-                named("parameter", "bytes", bytes),
                 named("result-kind", "1", quantity),
                 named("unit", "2", unit),
                 named("unit", "5", unit),
@@ -208,16 +205,13 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
         json!({"type":"unit","symbol":"pair","factor":[2,1]}),
         vec![link("quantity", qty)],
     )?;
-    let convert = s.define(
-        json!({"type":"method","parameters":["original","adjustment"],"steps":[
+    let convert = s.program(
+        &[("original", qty), ("adjustment", qty)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"original"},{"op":"input","name":"adjustment"},
             {"op":"subtract","left":0,"right":1}
         ]}),
-        vec![
-            named("parameter", "original", qty),
-            named("parameter", "adjustment", qty),
-            link("result-type", qty),
-        ],
+        vec![link("result-type", qty)],
     )?;
     let rule = s.above(qty, unit, 5)?;
     let raw = s.db.blob(b"three pairs", Id::blob(PUBLIC))?.id;
@@ -366,16 +360,13 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
             .map(|name| named("parameter", name, qty))
             .collect(),
     )?;
-    let selector = s.define(
-        json!({"type":"evaluator","parameters":["change","use"],"cases":[{
+    let selector = s.program(
+        &[("change", tile), ("use", tile)],
+        json!({"type":"evaluator","cases":[{
             "when":[["tile","x","y","u","v"],["tile","a","b","c","d"]],
             "then":{"call":"intersects","args":parameters}
         }]}),
-        vec![
-            named("parameter", "change", tile),
-            named("parameter", "use", tile),
-            named("function", "intersects", intersects),
-        ],
+        vec![named("function", "intersects", intersects)],
     )?;
     let source = s.db.blob(b"image version", Id::blob(PUBLIC))?.id;
     let region =
@@ -455,11 +446,7 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
         let open = checked(db, head, &bad, Standing::Unresolved)?;
         assert!(!open.applicable_notices.contains(&notice));
     }
-    let withdrawal = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Incorrect axes"}),
-        vec![link("target", intersects)],
-    )?;
+    let withdrawal = s.withdraw(intersects, "Incorrect axes")?;
     fixture::sign(&s.db, withdrawal, SCOPE, "notice", 9)?;
     let after = s.db.snapshot_id("withdrawn selector", Default::default())?;
     assert!(
@@ -486,9 +473,9 @@ fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -
             {"op":"greater","left":2,"right":0},{"op":"and","left":4,"right":5}
         ]
     }), ["change","start","end"].map(|name| named("parameter",name,count)).into())?;
-    let declared = study.define(json!({"type":"rule","parameters":["change","use"],"steps":[
+    let declared = study.program(&[("change", count), ("use", count)], json!({"type":"rule","steps":[
         {"op":"input","name":"change"},{"op":"input","name":"use"},{"op":"equal","left":0,"right":1}
-    ]}), vec![named("parameter","change",count),named("parameter","use",count)])?;
+    ]}), vec![])?;
     let source = study.db.blob(b"49", study.access)?.id;
     let cite = |profile, extent: Value, offsets: [usize; 2]| {
         let usage = json!({"profile":profile,"selector":extent});
@@ -575,20 +562,21 @@ fn check_whole_source(file: bool) -> Result<()> {
     let count = study.count()?;
     let unit = study.unit(count, [1, 1])?;
     let positive = study.above(count, unit, 0)?;
-    let bytes = study.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
-    let second = study.define(
-        json!({"type":"method","parameters":["raw"],"steps":[
+    let bytes = study.sequence(count)?;
+    let second = study.program(
+        &[("raw", bytes)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"raw"},{"op":"at","sequence":0,"index":1}
         ]}),
-        vec![named("parameter", "raw", bytes), link("result-type", count)],
+        vec![link("result-type", count)],
     )?;
     let word = study.define(
         json!({"type":"datatype","constructors":{"both":[]},"tokens":{"both":"3439"}}),
         vec![],
     )?;
-    let loc = study.define(json!({"type":"rule","parameters":["change","use"],"steps":[
+    let loc = study.program(&[("change", count), ("use", count)], json!({"type":"rule","steps":[
         {"op":"input","name":"change"},{"op":"input","name":"use"},{"op":"equal","left":0,"right":1}
-    ]}), vec![named("parameter","change",count),named("parameter","use",count)])?;
+    ]}), vec![])?;
     let source = if file {
         study
             .db
@@ -613,18 +601,14 @@ fn check_whole_source(file: bool) -> Result<()> {
     let reported = cite(json!({"value":[4,1]}), link("unit", unit))?;
     // The report concerns the first digit. Its audit reads both digits,
     // so a correction to the second must still reach that derivation.
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let auditor = study.wasm(
         &[("text", raw), ("n", count)],
         None,
         "i32.const 0 local.get $ptr i32.load16_u offset=4 i32.const 0x3934 i32.eq
          local.get $ptr i64.load offset=10 i64.const 4 i64.eq i32.and i32.store8 i64.const 1",
     )?;
-    let audit = study.put(
-        Kind::Derivation,
-        json!({}),
-        vec![link("observation", reported), link("audit-source", auditor)],
-    )?;
+    let audit = study.audit(reported, auditor)?;
     let policy = study.correction_policy(
         source,
         Permissions {
@@ -712,18 +696,17 @@ fn check_whole_source(file: bool) -> Result<()> {
 fn json_data_preserve_the_original_source_and_distinguish_exact_operands() -> Result<()> {
     let mut study = Study::new()?;
     let schema = study.define(json!({"type":"json"}), vec![])?;
-    let identity = study.define(
-        json!({"type":"method","parameters":["x"],"steps":[{"op":"input","name":"x"}]}),
-        vec![named("parameter", "x", schema), link("result-type", schema)],
+    let identity = study.program(
+        &[("x", schema)],
+        json!({"type":"method","steps":[{"op":"input","name":"x"}]}),
+        vec![link("result-type", schema)],
     )?;
-    let rule = study.define(
-        json!({"type":"rule","parameters":["a","b"],"steps":[
+    let rule = study.program(
+        &[("a", schema), ("b", schema)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"a"},{"op":"input","name":"b"},{"op":"equal","left":0,"right":1}
         ]}),
-        vec![
-            named("parameter", "a", schema),
-            named("parameter", "b", schema),
-        ],
+        vec![],
     )?;
     let first = br#" { "b":[18446744073709551617,0.2000000000000000001], "a":null } "#;
     let sorted = br#"{"a":null,"b":[18446744073709551617,0.2000000000000000001]}"#;
@@ -823,27 +806,23 @@ fn json_data_preserve_the_original_source_and_distinguish_exact_operands() -> Re
 fn an_auditor_sees_both_sequences_and_preserves_the_reported_value() -> Result<()> {
     let mut study = Study::new()?;
     let count = study.count()?;
-    let sequence = study.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
-    let first = study.define(
-        json!({"type":"method","parameters":["s"],"steps":[
+    let sequence = study.sequence(count)?;
+    let first = study.program(
+        &[("s", sequence)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"s"},{"op":"at","sequence":0,"index":0}
         ]}),
-        vec![
-            named("parameter", "s", sequence),
-            link("result-type", count),
-        ],
+        vec![link("result-type", count)],
     )?;
     let mut checker = |op| {
-        study.define(
-            json!({"type":"rule","parameters":["raw","reported"],"steps":[
+        study.program(
+            &[("raw", sequence), ("reported", sequence)],
+            json!({"type":"rule","steps":[
                 {"op":"input","name":"raw"},{"op":"input","name":"reported"},
                 {"op":"at","sequence":0,"index":0},{"op":"at","sequence":1,"index":0},
                 {"op":op,"left":3,"right":2}
             ]}),
-            vec![
-                named("parameter", "raw", sequence),
-                named("parameter", "reported", sequence),
-            ],
+            vec![],
         )
     };
     let same = checker("equal")?;
@@ -865,16 +844,8 @@ fn an_auditor_sees_both_sequences_and_preserves_the_reported_value() -> Result<(
         (9, greater, true),
         (7, greater, false),
     ] {
-        let observation = study.put(
-            Kind::Occurrence,
-            json!({"value":[n]}),
-            vec![link("type", sequence), link("source-input", blob)],
-        )?;
-        let audited = study.put(
-            Kind::Derivation,
-            json!({}),
-            vec![link("observation", observation), link("audit-source", test)],
-        )?;
+        let observation = study.typed_reading(sequence, blob, json!({"value":[n]}))?;
+        let audited = study.audit(observation, test)?;
         let id = study.derive(first, &[("s", audited)])?;
         let query = study.query(threshold, id, policy)?;
         inputs.push((n, test, valid, observation, audited, id, query));

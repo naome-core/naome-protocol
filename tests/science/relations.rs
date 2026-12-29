@@ -63,10 +63,11 @@ fn a_relation_cannot_consume_the_binding_of_a_structured_claim() -> Result<()> {
 fn a_qualifier_requires_a_vocabulary_even_when_json_accepts_the_label() -> Result<()> {
     let (mut study, _, unit) = Study::with_unit([1, 1])?;
     let any = study.define(json!({"type":"json"}), vec![])?;
-    let condition = study.define(
-        json!({"type":"rule","parameters":["label"],"steps":[
+    let condition = study.program(
+        &[("label", any)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"label"},{"op":"equal","left":0,"right":0}]}),
-        vec![named("parameter", "label", any)],
+        vec![],
     )?;
     let relation = study.define(
         json!({"type":"relation","role":"responds","from":"occurrence",
@@ -326,9 +327,9 @@ fn independent_readings_of_the_same_role_and_linked_responses() -> Result<()> {
         json!({"type":"vocabulary","terms":["agrees","objects"]}),
         vec![],
     )?;
-    let condition = study.define(json!({"type":"rule","parameters":["stance"],"steps":[
+    let condition = study.program(&[("stance", vocabulary)], json!({"type":"rule","steps":[
         {"op":"input","name":"stance"},{"op":"symbol","term":"objects"},{"op":"equal","left":0,"right":1}
-    ]}),vec![named("parameter","stance",vocabulary),named("vocabulary","1",vocabulary)])?;
+    ]}), vec![named("vocabulary","1",vocabulary)])?;
     let objection = study.define(
         json!({"type":"relation","role":"considers","from":"occurrence",
         "to":"question","meaning":"objection","arguments":["qualifier"]}),

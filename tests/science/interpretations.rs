@@ -26,8 +26,11 @@ fn a_primary_judgment_and_independent_readings_survive_transfer_and_separate_cha
         json!({"supported":[],"refuted":[],"unresolved":[],"defer":[],"yes":[],"no":[]}),
     )?;
     let mut method = |value: Value| {
-        s.define(json!({"type":"evaluator","parameters":["a","b"],"cases":[{"when":["left","right"],"then":value}]}),
-            vec![named("parameter","a",kind),named("parameter","b",kind),link("result-type",kind)])
+        s.program(
+            &[("a", kind), ("b", kind)],
+            json!({"type":"evaluator","cases":[{"when":["left","right"],"then":value}]}),
+            vec![link("result-type", kind)],
+        )
     };
     let first = method(json!("left"))?;
     let second = method(json!("right"))?;
@@ -161,11 +164,7 @@ fn a_primary_judgment_and_independent_readings_survive_transfer_and_separate_cha
     assert_eq!(tag(r.synthesis.as_ref().unwrap()), "no");
     let r = checked(&peer, head, &q(ordinary)?, Standing::Contested)?;
     assert!(r.judgment.is_none() && r.interpretations.len() == 2);
-    let notice = s.put(
-        Kind::Notice,
-        json!({"action":"withdraw","reason":"Revise the cautious method."}),
-        vec![link("target", undecided)],
-    )?;
+    let notice = s.withdraw(undecided, "Revise the cautious method.")?;
     sign(&s.db, notice, SCOPE, "notice", 8)?;
     let after = s.db.snapshot("withdrawal", [head].into())?;
     let mut required = q(all)?;
@@ -315,15 +314,13 @@ fn series_can_use_a_vocabulary_and_a_named_method_can_report_absence_of_standing
         json!({"type":"vocabulary","terms":["no_standing","supported"]}),
         vec![],
     )?;
-    let sequence = s.define(json!({"type":"sequence"}), vec![link("item-type", words)])?;
-    let first = s.define(
-        json!({"type":"method","parameters":["status"],"steps":[
+    let sequence = s.sequence(words)?;
+    let first = s.program(
+        &[("status", sequence)],
+        json!({"type":"method","steps":[
             {"op":"input","name":"status"},{"op":"at","sequence":0,"index":0}
         ]}),
-        vec![
-            named("parameter", "status", sequence),
-            link("result-type", words),
-        ],
+        vec![link("result-type", words)],
     )?;
     let item = s.put(
         Kind::Derivation,
@@ -337,9 +334,10 @@ fn series_can_use_a_vocabulary_and_a_named_method_can_report_absence_of_standing
     )?;
     let amount = s.count()?;
     let unit = s.unit(amount, [1, 1])?;
-    let copy = s.define(
-        json!({"type":"method","parameters":["x"],"steps":[{"op":"input","name":"x"}]}),
-        vec![named("parameter", "x", amount), link("result-type", amount)],
+    let copy = s.program(
+        &[("x", amount)],
+        json!({"type":"method","steps":[{"op":"input","name":"x"}]}),
+        vec![link("result-type", amount)],
     )?;
     let claim = s.put(
         Kind::Claim,
@@ -386,17 +384,14 @@ fn an_extra_interpretation_cannot_multiply_the_retained_term_budget() -> Result<
     use naome_protocol::science::{MAX_ITEMS, MAX_RESULT_NODES, ScienceLimits};
     let mut s = Study::new()?;
     let t = s.datatype(json!({"branch":vec!["self";MAX_ITEMS-1],"leaf":[]}))?;
-    let copy = s.define(
-        json!({"type":"evaluator","parameters":["x"],"cases":[{"when":["x"],"then":"x"}]}),
-        vec![named("parameter", "x", t), link("result-type", t)],
+    let copy = s.program(
+        &[("x", t)],
+        json!({"type":"evaluator","cases":[{"when":["x"],"then":"x"}]}),
+        vec![link("result-type", t)],
     )?;
     let mut term = vec![json!("branch")];
     term.extend(vec![json!(["leaf"]); MAX_ITEMS - 1]);
-    let input = s.put(
-        Kind::Occurrence,
-        json!({"value":term}),
-        vec![link("type", t), link("source-input", s.source)],
-    )?;
+    let input = s.typed_reading(t, s.source, json!({"value":term}))?;
     let claim = s.put(
         Kind::Claim,
         json!({"predicate":"shape"}),

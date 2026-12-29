@@ -31,15 +31,12 @@ fn each_recipient_can_set_native_limits_within_its_work_budget() -> Result<()> {
             .map(|n| (n.as_str(), one))
             .collect::<Vec<_>>(),
     )?;
-    let sequence = s.define(
-        json!({"type":"sequence"}),
-        vec![link("item-type", quantity)],
-    )?;
-    let length = s.define(
-        json!({"type":"method","parameters":["s"],"steps":[
+    let sequence = s.sequence(quantity)?;
+    let length = s.program(
+        &[("s", sequence)],
+        json!({"type":"method","steps":[
         {"op":"input","name":"s"},{"op":"length","sequence":0}]}),
         vec![
-            named("parameter", "s", sequence),
             named("result-kind", "1", quantity),
             link("result-type", quantity),
         ],
@@ -55,11 +52,7 @@ fn each_recipient_can_set_native_limits_within_its_work_budget() -> Result<()> {
     for _ in 0..32 {
         value = json!(["next", value]);
     }
-    let deep = s.put(
-        Kind::Occurrence,
-        json!({"value":value}),
-        vec![link("type", tree), link("source-input", input)],
-    )?;
+    let deep = s.typed_reading(tree, input, json!({"value":value}))?;
     let default = s.policy(None)?;
     let limits = ScienceLimits {
         program_steps: 340,
@@ -167,18 +160,14 @@ impl Study {
 
     pub(super) fn raw(&self, schema: Id, bytes: &[u8]) -> Result<Id> {
         let source = self.db.blob(bytes, self.access)?.id;
-        self.put(
-            Kind::Occurrence,
-            json!({}),
-            vec![link("type", schema), link("source-input", source)],
-        )
+        self.typed_reading(schema, source, json!({}))
     }
 }
 
 #[test]
 fn validators_and_decoders_travel_with_their_exact_types() -> Result<()> {
     let (mut s, count, unit) = Study::with_unit([1, 1])?;
-    let raw = s.define(json!({"type":"bytes"}), vec![])?;
+    let raw = s.bytes()?;
     let check=s.wasm(&[("x",raw)],None,
         "i32.const 0 local.get $ptr i32.load8_u offset=4 i32.const 73 i32.eq i32.store8 i64.const 1")?;
     let format = s.define(
@@ -260,8 +249,8 @@ fn validators_and_decoders_travel_with_their_exact_types() -> Result<()> {
 #[test]
 fn decoding_and_audit_follow_one_partition_of_the_exact_source_window() -> Result<()> {
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
-    let blocks = study.define(json!({"type":"sequence"}), vec![link("item-type", raw)])?;
+    let raw = study.bytes()?;
+    let blocks = study.sequence(raw)?;
     let n = study.count()?;
     let unit = study.unit(n, [1, 1])?;
     // Read one decimal digit at the start of each block. Fold keeps the
@@ -273,13 +262,13 @@ fn decoding_and_audit_follow_one_partition_of_the_exact_source_window() -> Resul
          local.get $ptr i64.load8_u offset=24 i64.add i64.store
          i32.const 8 i64.const 1 i64.store i64.const 16",
     )?;
-    let decoder = study.define(
-        json!({"type":"method","parameters":["blocks"],"steps":[
+    let decoder = study.program(
+        &[("blocks", blocks)],
+        json!({"type":"method","steps":[
           {"op":"input","name":"blocks"},{"op":"constant","value":[0,1]},
           {"op":"fold","sequence":0,"initial":1}
         ]}),
         vec![
-            named("parameter", "blocks", blocks),
             named("unit", "1", unit),
             named("function", "2", append),
             link("result-type", n),
@@ -384,7 +373,7 @@ fn decoding_and_audit_follow_one_partition_of_the_exact_source_window() -> Resul
 #[test]
 fn modules_have_no_ambient_inputs_and_must_return_a_valid_value() -> Result<()> {
     let mut s = Study::new()?;
-    let raw = s.define(json!({"type":"bytes"}), vec![])?;
+    let raw = s.bytes()?;
     let input = s.raw(raw, b"j")?;
     let quantity = s.count()?;
     let args = [("x", raw)];
@@ -456,17 +445,15 @@ fn modules_have_no_ambient_inputs_and_must_return_a_valid_value() -> Result<()> 
 #[test]
 fn unknown_portable_predicates_remain_unknown_under_negation() -> Result<()> {
     let mut study = Study::new()?;
-    let raw = study.define(json!({"type":"bytes"}), vec![])?;
+    let raw = study.bytes()?;
     let value = study.raw(raw, b"unclassified")?;
     let undecided = study.returning(&[("x", raw)], None, &[2], "")?;
-    let invert = study.define(
-        json!({"type":"rule","parameters":["x"],"steps":[
+    let invert = study.program(
+        &[("x", raw)],
+        json!({"type":"rule","steps":[
             {"op":"input","name":"x"},{"op":"call","args":[0]},{"op":"not","input":1}
         ]}),
-        vec![
-            named("parameter", "x", raw),
-            named("function", "1", undecided),
-        ],
+        vec![named("function", "1", undecided)],
     )?;
     let policy = study.permit(&[undecided])?;
     let query = study.query(invert, value, policy)?;
@@ -482,7 +469,7 @@ fn unknown_portable_predicates_remain_unknown_under_negation() -> Result<()> {
 #[test]
 fn native_calls_share_only_the_fuel_account_and_recheck_output_types() -> Result<()> {
     let mut s = Study::new()?;
-    let raw = s.define(json!({"type":"bytes"}), vec![])?;
+    let raw = s.bytes()?;
     let input = s.raw(raw, b"hello")?;
     let check = s.wasm(
         &[("x", raw)],
@@ -499,12 +486,12 @@ fn native_calls_share_only_the_fuel_account_and_recheck_output_types() -> Result
         "i32.const 0 i32.const 0 i32.load8_u i32.const 1 i32.add i32.store8 i64.const 1",
     )?;
     let wrong = s.wasm(&[("bytes", raw)], Some(typed), "i64.const 1")?;
-    let compare = s.define(
-        json!({"type":"rule","parameters":["x"],"steps":[
+    let compare = s.program(
+        &[("x", raw)],
+        json!({"type":"rule","steps":[
         {"op":"input","name":"x"},{"op":"call","args":[0]},{"op":"call","args":[0]},
         {"op":"equal","left":1,"right":2}]}),
         vec![
-            named("parameter", "x", raw),
             named("function", "1", counter),
             named("function", "2", counter),
         ],
@@ -589,7 +576,7 @@ fn a_recipient_can_test_a_decoder_against_its_exact_source_range() -> Result<()>
     let count = s.count()?;
     let unit = s.unit(count, [1, 1])?;
     let digit = s.digit(count, unit)?;
-    let raw = s.define(json!({"type":"bytes"}), vec![])?;
+    let raw = s.bytes()?;
     let check = s.wasm(
         &[("source", raw), ("value", count)],
         None,
@@ -614,13 +601,7 @@ fn a_recipient_can_test_a_decoder_against_its_exact_source_range() -> Result<()>
     };
     let honest = reading(digit)?;
     let shifted = reading(biased)?;
-    let audit = |id| {
-        s.put(
-            Kind::Derivation,
-            json!({}),
-            vec![link("observation", id), link("audit-source", check)],
-        )
-    };
+    let audit = |id| s.audit(id, check);
     let correct = audit(honest)?;
     let failed = audit(shifted)?;
     let no_authority = s.permit(&[check, biased])?;
@@ -666,24 +647,22 @@ fn unknowns_keep_the_declared_result_type_across_method_calls() -> Result<()> {
         (2, vec![1], json!({"op":"input","name":"x"})),
     ] {
         let mut study = Study::new()?;
-        let raw = study.define(json!({"type":"bytes"}), vec![])?;
+        let raw = study.bytes()?;
         let value = study.raw(raw, b"unclassified")?;
         let test = study.returning(&[("x", raw)], None, &[byte], "")?;
-        let method = study.define(
-            json!({"type":"method","parameters":["x"],"requires":requires,"steps":[
+        let method = study.program(
+            &[("x", raw)],
+            json!({"type":"method","requires":requires,"steps":[
                 {"op":"input","name":"x"},{"op":"call","args":[0]},then
             ]}),
-            vec![
-                named("parameter", "x", raw),
-                named("function", "1", test),
-                link("result-type", raw),
-            ],
+            vec![named("function", "1", test), link("result-type", raw)],
         )?;
-        let rule = study.define(
-            json!({"type":"rule","parameters":["x"],"steps":[
+        let rule = study.program(
+            &[("x", raw)],
+            json!({"type":"rule","steps":[
                 {"op":"input","name":"x"},{"op":"call","args":[0]},{"op":"equal","left":0,"right":1}
             ]}),
-            vec![named("parameter", "x", raw), named("function", "1", method)],
+            vec![named("function", "1", method)],
         )?;
         let derived = study.derive(method, &[("x", value)])?;
         let policy = study.permit(&[test])?;

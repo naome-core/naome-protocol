@@ -109,6 +109,54 @@ impl Study {
         self.define_for(SCOPE, body, links)
     }
 
+    fn program(
+        &mut self,
+        parameters: &[(&str, Id)],
+        mut body: Value,
+        imports: Vec<Link>,
+    ) -> Result<Id> {
+        body["parameters"] = parameters.iter().map(|(name, _)| json!(name)).collect();
+        let inputs = parameters
+            .iter()
+            .map(|&(name, ty)| named("parameter", name, ty));
+        self.define(body, inputs.chain(imports).collect())
+    }
+
+    fn sequence(&mut self, item: Id) -> Result<Id> {
+        self.define(json!({"type":"sequence"}), vec![link("item-type", item)])
+    }
+
+    fn bytes(&mut self) -> Result<Id> {
+        self.define(json!({"type":"bytes"}), vec![])
+    }
+
+    fn typed_reading(&self, schema: Id, source: Id, fields: Value) -> Result<Id> {
+        self.put(
+            Kind::Occurrence,
+            fields,
+            vec![link("type", schema), link("source-input", source)],
+        )
+    }
+
+    fn audit(&self, observation: Id, checker: Id) -> Result<Id> {
+        self.put(
+            Kind::Derivation,
+            json!({}),
+            vec![
+                link("observation", observation),
+                link("audit-source", checker),
+            ],
+        )
+    }
+
+    fn withdraw(&self, target: Id, reason: &str) -> Result<Id> {
+        self.put(
+            Kind::Notice,
+            json!({"action":"withdraw","reason":reason}),
+            vec![link("target", target)],
+        )
+    }
+
     fn define_for(&mut self, domain: &str, body: Value, mut links: Vec<Link>) -> Result<Id> {
         let version = if links.iter().any(|e| e.role == "previous-version") {
             "2"
@@ -168,12 +216,13 @@ impl Study {
     }
 
     fn above(&mut self, quantity: Id, unit: Id, threshold: i64) -> Result<Id> {
-        self.define(
-            json!({"type":"rule","parameters":["x"],"steps":[
+        self.program(
+            &[("x", quantity)],
+            json!({"type":"rule","steps":[
                 {"op":"input","name":"x"},{"op":"constant","value":[threshold,1]},
                 {"op":"greater","left":0,"right":1}
             ]}),
-            vec![named("parameter", "x", quantity), named("unit", "1", unit)],
+            vec![named("unit", "1", unit)],
         )
     }
 
@@ -493,14 +542,8 @@ fn structured_qualitative_evidence_can_be_reduced_by_a_local_method() -> Result<
         json!({"type":"structure"}),
         vec![named("field-type", "bearing", symbols)],
     )?;
-    let series = s.define(json!({"type":"sequence"}), vec![link("item-type", pair)])?;
-    let symbol = |term: &str| {
-        s.put(
-            Kind::Occurrence,
-            json!({"value":term}),
-            vec![link("type", symbols), link("source-input", s.source)],
-        )
-    };
+    let series = s.sequence(pair)?;
+    let symbol = |term: &str| s.typed_reading(symbols, s.source, json!({"value":term}));
     let east = symbol("東")?;
     let west = symbol("西")?;
     let observation = |id| {
@@ -524,29 +567,26 @@ fn structured_qualitative_evidence_can_be_reduced_by_a_local_method() -> Result<
             ],
         )?,
     );
-    let read = s.define(
+    let read = s.program(
+        &[("row", pair)],
         json!({
-            "type":"method","parameters":["row"],"steps":[
+            "type":"method","steps":[
                 {"op":"input","name":"row"},{"op":"field","record":0,"name":"bearing"}
             ]
         }),
-        vec![
-            named("parameter", "row", pair),
-            link("result-type", symbols),
-        ],
+        vec![link("result-type", symbols)],
     )?;
     // Keep the first westward observation, if present.
-    let reduce = s.define(
+    let reduce = s.program(
+        &[("prior", symbols), ("row", pair)],
         json!({
-            "type":"method","parameters":["prior","row"],"steps":[
+            "type":"method","steps":[
                 {"op":"input","name":"prior"},{"op":"input","name":"row"},
                 {"op":"call","args":[1]},{"op":"symbol","term":"西"},
                 {"op":"equal","left":0,"right":3},{"op":"choose","condition":4,"yes":0,"no":2}
             ]
         }),
         vec![
-            named("parameter", "prior", symbols),
-            named("parameter", "row", pair),
             named("function", "2", read),
             named("vocabulary", "3", symbols),
             link("result-type", symbols),
@@ -599,29 +639,32 @@ fn invalid_or_unknown_programs_never_supply_a_warrant() -> Result<()> {
         json!({"op":"equal","left":0,"right":0,"extra":2}),
         json!({"op":"input","name":"x"}),
     ] {
-        let rule = s.define(
-            json!({"type":"rule","parameters":["x"],"steps":[{"op":"input","name":"x"},op]}),
-            vec![named("parameter", "x", qty)],
+        let rule = s.program(
+            &[("x", qty)],
+            json!({"type":"rule","steps":[{"op":"input","name":"x"},op]}),
+            vec![],
         )?;
         cases.push((
             s.query(rule, input, s.policy(None)?)?,
             Problem::InvalidDefinition(rule),
         ));
     }
-    let numeric_rule = s.define(
-        json!({"type":"rule","parameters":["x"],"steps":[{"op":"input","name":"x"}]}),
-        vec![named("parameter", "x", qty)],
+    let numeric_rule = s.program(
+        &[("x", qty)],
+        json!({"type":"rule","steps":[{"op":"input","name":"x"}]}),
+        vec![],
     )?;
     cases.push((
         s.query(numeric_rule, input, s.policy(None)?)?,
         Problem::Incompatible,
     ));
-    let guard = s.define(
+    let guard = s.program(
+        &[("x", qty)],
         json!({
-            "type":"rule","parameters":["x"],"steps":[{"op":"input","name":"x"},
+            "type":"rule","steps":[{"op":"input","name":"x"},
                 {"op":"greater","left":0,"right":0},{"op":"not","input":1}],"requires":[1]
         }),
-        vec![named("parameter", "x", qty)],
+        vec![],
     )?;
     cases.push((
         s.query(guard, input, s.policy(None)?)?,
@@ -704,9 +747,10 @@ fn budget_exhaustion_is_retriable_and_the_original_receipt_replays() -> Result<(
     for i in 1..64 {
         steps.push(json!({"op":"add","left":i-1,"right":0}));
     }
-    let times = study.define(
-        json!({"type":"method","parameters":["x"],"steps":steps}),
-        vec![named("parameter", "x", qty), link("result-type", qty)],
+    let times = study.program(
+        &[("x", qty)],
+        json!({"type":"method","steps":steps}),
+        vec![link("result-type", qty)],
     )?;
     let rule = study.above(qty, unit, 63)?;
     let input = study.derive(times, &[("x", study.number(unit, 1)?)])?;
@@ -748,13 +792,14 @@ fn budget_exhaustion_is_retriable_and_the_original_receipt_replays() -> Result<(
 fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Result<()> {
     let (mut study, qty, unit) = Study::with_unit([1, 1])?;
     let mut compare = |op| {
-        study.define(
+        study.program(
+            &[("a", qty), ("b", qty)],
             json!({
-                "type":"rule","parameters":["a","b"],
+                "type":"rule",
                 "steps":[{"op":"input","name":"a"},{"op":"input","name":"b"},
                         {"op":op,"left":0,"right":1}]
             }),
-            vec![named("parameter", "a", qty), named("parameter", "b", qty)],
+            vec![],
         )
     };
     let rule = compare("greater")?;
@@ -870,13 +915,14 @@ fn nested_calls_stop_at_the_limit_without_changing_the_archive() -> Result<()> {
 fn admission_cannot_reveal_withheld_or_later_sources() -> Result<()> {
     use naome_protocol::{evaluation::assess_with_coverage, profile::PUBLIC};
     let (mut study, qty, unit) = Study::with_unit([1, 1])?;
-    let rule = study.define(
+    let rule = study.program(
+        &[("x", qty)],
         json!({
-            "type":"rule","parameters":["x"],"steps":[
+            "type":"rule","steps":[
                 {"op":"input","name":"x"},{"op":"equal","left":0,"right":0}
             ]
         }),
-        vec![named("parameter", "x", qty)],
+        vec![],
     )?;
     let policy = study
         .db
