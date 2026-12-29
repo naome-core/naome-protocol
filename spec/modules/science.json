@@ -1427,7 +1427,15 @@
             "additionalProperties": false,
             "properties": {
               "type": {
-                "const": "base_dimension"
+                "enum": [
+                  "base_dimension",
+                  "quantity",
+                  "point",
+                  "bytes",
+                  "json",
+                  "structure",
+                  "sequence"
+                ]
               }
             },
             "required": [
@@ -1450,30 +1458,6 @@
             },
             "required": [
               "powers",
-              "type"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "type": {
-                "const": "quantity"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "type": {
-                "const": "point"
-              }
-            },
-            "required": [
               "type"
             ],
             "type": "object"
@@ -1524,30 +1508,6 @@
           {
             "additionalProperties": false,
             "properties": {
-              "type": {
-                "const": "bytes"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "type": {
-                "const": "json"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
               "allow_empty": {
                 "type": "boolean"
               },
@@ -1580,30 +1540,6 @@
           {
             "additionalProperties": false,
             "properties": {
-              "type": {
-                "const": "structure"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "type": {
-                "const": "sequence"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
               "parameters": {
                 "$ref": "#/$defs/StringList"
               },
@@ -1623,42 +1559,10 @@
                 "type": "array"
               },
               "type": {
-                "const": "method"
-              },
-              "unmeasured": {
-                "$ref": "#/$defs/StringSet"
-              }
-            },
-            "required": [
-              "parameters",
-              "steps",
-              "type"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "parameters": {
-                "$ref": "#/$defs/StringList"
-              },
-              "predicate": {
-                "$ref": "#/$defs/NullableString"
-              },
-              "recorded": {
-                "$ref": "#/$defs/StringSet"
-              },
-              "requires": {
-                "$ref": "#/$defs/IndexList"
-              },
-              "steps": {
-                "items": {
-                  "$ref": "#/$defs/Op"
-                },
-                "type": "array"
-              },
-              "type": {
-                "const": "rule"
+                "enum": [
+                  "method",
+                  "rule"
+                ]
               },
               "unmeasured": {
                 "$ref": "#/$defs/StringSet"
@@ -1980,55 +1884,13 @@
             "additionalProperties": false,
             "properties": {
               "code": {
-                "const": "invalid_execution_proof"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "unverified_procedure"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "untrusted_worker"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "execution_cost_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "execution_plan_mismatch"
+                "enum": [
+                  "invalid_execution_proof",
+                  "unverified_procedure",
+                  "untrusted_worker",
+                  "execution_cost_mismatch",
+                  "execution_plan_mismatch"
+                ]
               }
             },
             "required": [
@@ -2593,7 +2455,11 @@
                 "$ref": "#/$defs/usize"
               },
               "op": {
-                "const": "score"
+                "enum": [
+                  "score",
+                  "is_integer",
+                  "not"
+                ]
               }
             },
             "required": [
@@ -2760,7 +2626,16 @@
                 "$ref": "#/$defs/usize"
               },
               "op": {
-                "const": "add"
+                "enum": [
+                  "add",
+                  "subtract",
+                  "multiply",
+                  "divide",
+                  "equal",
+                  "greater",
+                  "and",
+                  "or"
+                ]
               },
               "right": {
                 "$ref": "#/$defs/usize"
@@ -2769,178 +2644,6 @@
             "required": [
               "left",
               "right",
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "left": {
-                "$ref": "#/$defs/usize"
-              },
-              "op": {
-                "const": "subtract"
-              },
-              "right": {
-                "$ref": "#/$defs/usize"
-              }
-            },
-            "required": [
-              "left",
-              "right",
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "left": {
-                "$ref": "#/$defs/usize"
-              },
-              "op": {
-                "const": "multiply"
-              },
-              "right": {
-                "$ref": "#/$defs/usize"
-              }
-            },
-            "required": [
-              "left",
-              "right",
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "left": {
-                "$ref": "#/$defs/usize"
-              },
-              "op": {
-                "const": "divide"
-              },
-              "right": {
-                "$ref": "#/$defs/usize"
-              }
-            },
-            "required": [
-              "left",
-              "right",
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "left": {
-                "$ref": "#/$defs/usize"
-              },
-              "op": {
-                "const": "equal"
-              },
-              "right": {
-                "$ref": "#/$defs/usize"
-              }
-            },
-            "required": [
-              "left",
-              "right",
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "left": {
-                "$ref": "#/$defs/usize"
-              },
-              "op": {
-                "const": "greater"
-              },
-              "right": {
-                "$ref": "#/$defs/usize"
-              }
-            },
-            "required": [
-              "left",
-              "right",
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "left": {
-                "$ref": "#/$defs/usize"
-              },
-              "op": {
-                "const": "and"
-              },
-              "right": {
-                "$ref": "#/$defs/usize"
-              }
-            },
-            "required": [
-              "left",
-              "right",
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "left": {
-                "$ref": "#/$defs/usize"
-              },
-              "op": {
-                "const": "or"
-              },
-              "right": {
-                "$ref": "#/$defs/usize"
-              }
-            },
-            "required": [
-              "left",
-              "right",
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "input": {
-                "$ref": "#/$defs/usize"
-              },
-              "op": {
-                "const": "is_integer"
-              }
-            },
-            "required": [
-              "input",
-              "op"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "input": {
-                "$ref": "#/$defs/usize"
-              },
-              "op": {
-                "const": "not"
-              }
-            },
-            "required": [
-              "input",
               "op"
             ],
             "type": "object"
@@ -4037,103 +3740,19 @@
             "additionalProperties": false,
             "properties": {
               "code": {
-                "const": "invalid_precommitment"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "trial_protocol_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "untrusted_trial_controller"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "trial_control_not_independent"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "trial_pairing_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "protected_task_exposure"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "trial_budget_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "invalid_trial_manifest"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "incomplete_paired_results"
+                "enum": [
+                  "invalid_precommitment",
+                  "trial_protocol_mismatch",
+                  "untrusted_trial_controller",
+                  "trial_control_not_independent",
+                  "trial_pairing_mismatch",
+                  "protected_task_exposure",
+                  "trial_budget_mismatch",
+                  "invalid_trial_manifest",
+                  "incomplete_paired_results",
+                  "incomplete_study",
+                  "invalid_study_selection"
+                ]
               }
             },
             "required": [
@@ -4173,30 +3792,6 @@
             },
             "required": [
               "index",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "incomplete_study"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "invalid_study_selection"
-              }
-            },
-            "required": [
               "code"
             ],
             "type": "object"

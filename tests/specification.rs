@@ -328,7 +328,8 @@ mod publication {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|case| case["properties"][tag]["const"].as_str().unwrap())
+                .flat_map(|case| schema::labels(&case["properties"][tag]))
+                .map(|name| name.as_str().unwrap())
                 .collect::<BTreeSet<_>>();
             let rules = spec["rules"][section].as_object().unwrap();
             assert_eq!(

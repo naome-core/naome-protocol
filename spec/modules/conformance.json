@@ -66,91 +66,21 @@
             "additionalProperties": false,
             "properties": {
               "code": {
-                "const": "incomplete_horizon"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "examined_arguments_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "query_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "invalid_argument_ranges"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "invalid_interpretation"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "judgment_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "interpretation_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "missing_dependency"
+                "enum": [
+                  "incomplete_horizon",
+                  "examined_arguments_mismatch",
+                  "query_mismatch",
+                  "invalid_argument_ranges",
+                  "invalid_interpretation",
+                  "judgment_mismatch",
+                  "interpretation_mismatch",
+                  "missing_dependency",
+                  "empty_task_message",
+                  "claim_standing_mismatch",
+                  "notice_classification_mismatch",
+                  "notices_mismatch",
+                  "unexpected_witness_check"
+                ]
               }
             },
             "required": [
@@ -206,18 +136,6 @@
             "additionalProperties": false,
             "properties": {
               "code": {
-                "const": "empty_task_message"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
                 "const": "open_tasks_mismatch"
               },
               "missing": {
@@ -247,39 +165,17 @@
                 "$ref": "#/$defs/Id"
               },
               "code": {
-                "const": "argument_mismatch"
+                "enum": [
+                  "argument_mismatch",
+                  "source_mismatch",
+                  "branch_mismatch",
+                  "invalid_notice_exclusion",
+                  "review_mismatch"
+                ]
               }
             },
             "required": [
               "argument",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "argument": {
-                "$ref": "#/$defs/Id"
-              },
-              "code": {
-                "const": "source_mismatch"
-              }
-            },
-            "required": [
-              "argument",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "claim_standing_mismatch"
-              }
-            },
-            "required": [
               "code"
             ],
             "type": "object"
@@ -302,62 +198,6 @@
           {
             "additionalProperties": false,
             "properties": {
-              "argument": {
-                "$ref": "#/$defs/Id"
-              },
-              "code": {
-                "const": "branch_mismatch"
-              }
-            },
-            "required": [
-              "argument",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "notice_classification_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "notices_mismatch"
-              }
-            },
-            "required": [
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "argument": {
-                "$ref": "#/$defs/Id"
-              },
-              "code": {
-                "const": "invalid_notice_exclusion"
-              }
-            },
-            "required": [
-              "argument",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
               "code": {
                 "const": "invalid_notice_authority"
               },
@@ -367,34 +207,6 @@
             },
             "required": [
               "notice",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "argument": {
-                "$ref": "#/$defs/Id"
-              },
-              "code": {
-                "const": "review_mismatch"
-              }
-            },
-            "required": [
-              "argument",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "code": {
-                "const": "unexpected_witness_check"
-              }
-            },
-            "required": [
               "code"
             ],
             "type": "object"
@@ -856,55 +668,12 @@
                 "type": "string"
               },
               "code": {
-                "const": "empty_case_family"
-              }
-            },
-            "required": [
-              "case",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "case": {
-                "type": "string"
-              },
-              "code": {
-                "const": "unknown_verdict"
-              }
-            },
-            "required": [
-              "case",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "case": {
-                "type": "string"
-              },
-              "code": {
-                "const": "missing_expected_checks"
-              }
-            },
-            "required": [
-              "case",
-              "code"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "case": {
-                "type": "string"
-              },
-              "code": {
-                "const": "invalid_expected_arguments"
+                "enum": [
+                  "empty_case_family",
+                  "unknown_verdict",
+                  "missing_expected_checks",
+                  "invalid_expected_arguments"
+                ]
               }
             },
             "required": [

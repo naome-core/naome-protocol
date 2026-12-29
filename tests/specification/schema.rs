@@ -246,6 +246,14 @@ fn snake(s: &str) -> String {
     name
 }
 
+/// Read a generated discriminator with one or several accepted names.
+pub fn labels(tag: &Value) -> &[Value] {
+    match tag.get("enum") {
+        Some(names) => names.as_array().unwrap(),
+        None => std::slice::from_ref(tag.get("const").unwrap()),
+    }
+}
+
 fn variants(
     file: &str,
     defs: &Value,
@@ -254,6 +262,7 @@ fn variants(
     untagged: bool,
 ) -> Value {
     let mut cases = vec![];
+    let mut tagged: Vec<(Value, Vec<String>)> = vec![];
     for (name, variant) in variants {
         let mut attrs = options(&variant.attrs);
         if attrs.contains_key("skip") {
@@ -281,10 +290,16 @@ fn variants(
                 body = defs[path.strip_prefix("#/$defs/").unwrap()].clone();
                 assert!(!body.is_null(), "missing inner object {path}");
             }
+            // Share only identical payloads. Different field constraints, including
+            // the inner discriminator of a nested union, keep separate branches.
             let mut add = |item: &mut Value| {
-                item["properties"][key] = json!({"const":name});
-                item["required"].as_array_mut().unwrap().push(json!(key));
-                cases.push(item.take());
+                assert!(item["properties"].get(key).is_none());
+                if let Some((_, names)) = tagged.iter_mut().find(|(body, _)| body == item) {
+                    assert!(!names.contains(&name));
+                    names.push(name.clone());
+                } else {
+                    tagged.push((item.take(), vec![name.clone()]));
+                }
             };
             if let Some(inner) = body.get_mut("oneOf").and_then(Value::as_array_mut) {
                 inner.iter_mut().for_each(add);
@@ -300,7 +315,17 @@ fn variants(
                 "required":[name],"additionalProperties":false}));
         }
     }
-    // Unit variants form an enumeration. Keep tagged unions and mixed alternatives explicit.
+    if let Some(key) = tag {
+        for (mut item, names) in tagged {
+            item["properties"][key] = match names.as_slice() {
+                [name] => json!({"const":name}),
+                _ => json!({"enum":names}),
+            };
+            item["required"].as_array_mut().unwrap().push(json!(key));
+            cases.push(item);
+        }
+    }
+    // Unit variants form an enumeration. Keep mixed alternatives explicit.
     if cases.iter().all(|case| case["const"].is_string()) {
         let names = cases.iter().map(|case| &case["const"]).collect::<Vec<_>>();
         assert!(

@@ -189,7 +189,7 @@ fn failures(defs: &mut Value, caps: &Value) {
         for case in defs[ty]["oneOf"].as_array().unwrap() {
             let properties = &case["properties"];
             if properties.as_object().unwrap().len() == 1 {
-                simple.push(properties["code"]["const"].clone());
+                simple.extend_from_slice(super::labels(&properties["code"]));
             } else {
                 cases.push(json!({"properties":properties,"required":case["required"]}));
             }
@@ -202,10 +202,11 @@ fn failures(defs: &mut Value, caps: &Value) {
         .as_array()
         .unwrap()
         .iter()
-        .map(|case| {
+        .flat_map(|case| {
             assert_eq!(case["required"], json!(["code"]));
-            case["properties"]["code"]["const"].clone()
+            super::labels(&case["properties"]["code"])
         })
+        .cloned()
         .collect::<Vec<_>>();
     let science = caps["science_problems"]
         .as_object()
