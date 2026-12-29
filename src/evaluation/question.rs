@@ -236,9 +236,13 @@ struct RelatedRecords {
 }
 
 #[derive(Default)]
-struct Dependency {
-    status: Option<ReadStatus>,
-    verified_source: bool,
+enum Dependency {
+    #[default]
+    Counted,
+    // A readable chunk may later be cited directly. Only the source read
+    // verifies its bytes, and only that successful check exposes a link.
+    Chunk,
+    Checked(ReadStatus),
 }
 
 struct QuestionWalk<'a, 'db> {
@@ -259,26 +263,61 @@ struct QuestionWalk<'a, 'db> {
 }
 
 impl QuestionWalk<'_, '_> {
-    fn examine(&mut self, id: Id) -> ReadStatus {
-        if self.records_left == 0 {
-            self.reasons.insert(QuestionCoverageReason::RecordBudget);
-            return ReadStatus::Unexamined;
+    fn examine(&mut self, id: Id, chunk: bool) -> ReadStatus {
+        use Dependency::*;
+        use ReadStatus::*;
+        let checked = |result: Result<()>| match result {
+            Ok(()) => Readable,
+            Err(error) if error.is::<InventoryBudgetExceeded>() => Unexamined,
+            Err(_) => Unavailable,
+        };
+        let status = if id.is_record() {
+            if self.records_left == 0 {
+                self.reasons.insert(QuestionCoverageReason::RecordBudget);
+                return Unexamined;
+            }
+            self.records_left -= 1;
+            checked(
+                self.inventory
+                    .read_bounded(id, &mut self.read_budget)
+                    .map(|doc| {
+                        self.documents.insert(id, doc);
+                    }),
+            )
+        } else {
+            let usage = self
+                .dependencies
+                .get_mut(&id)
+                .expect("dependency was counted");
+            match *usage {
+                Checked(status) => status,
+                Chunk if chunk => Readable,
+                _ => {
+                    let read = if chunk {
+                        self.inventory.readable_bounded(id, &mut self.read_budget)
+                    } else {
+                        self.inventory
+                            .resolve_bounded(id, &mut self.read_budget)
+                            .map(drop)
+                    };
+                    let status = checked(read);
+                    *usage = if chunk && status == Readable {
+                        Chunk
+                    } else {
+                        Checked(status)
+                    };
+                    status
+                }
+            }
+        };
+        // A scan can supersede an incomplete index pass. Reapply the limit
+        // even on cached inputs if it still affects this view.
+        if status == Unexamined {
+            self.reasons.insert(QuestionCoverageReason::ByteBudget);
+        } else if status == Unavailable && id.is_record() {
+            self.unavailable.insert(id);
         }
-        self.records_left -= 1;
-        match self.inventory.read_bounded(id, &mut self.read_budget) {
-            Ok(document) => {
-                self.documents.insert(id, document);
-                ReadStatus::Readable
-            }
-            Err(error) if error.is::<InventoryBudgetExceeded>() => {
-                self.reasons.insert(QuestionCoverageReason::ByteBudget);
-                ReadStatus::Unexamined
-            }
-            Err(_) => {
-                self.unavailable.insert(id);
-                ReadStatus::Unavailable
-            }
-        }
+        status
     }
 
     fn load(&mut self, id: Id) -> Result<ReadStatus> {
@@ -289,7 +328,7 @@ impl QuestionWalk<'_, '_> {
             return Ok(ReadStatus::Unavailable);
         }
         match self.backlinks {
-            QuestionBacklinks::Indexed { .. } => Ok(self.examine(id)),
+            QuestionBacklinks::Indexed { .. } => Ok(self.examine(id, false)),
             QuestionBacklinks::Scanned(_) => {
                 if self.unscanned_from.is_some_and(|start| id >= start)
                     && self.inventory.contains(id)?
@@ -311,7 +350,7 @@ impl QuestionWalk<'_, '_> {
             .scan_records(None, usize::MAX, |id| {
                 Ok(self.documents.contains_key(&id)
                     || self.unavailable.contains(&id)
-                    || self.examine(id) != ReadStatus::Unexamined)
+                    || self.examine(id, false) != ReadStatus::Unexamined)
             })?
             .map(|suffix| suffix.next);
         let mut backlinks: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
@@ -353,71 +392,70 @@ impl QuestionWalk<'_, '_> {
         };
         let mut related = Vec::new();
         for id in candidates.into_iter().filter(|id| id.is_record()) {
-            if self.load(id)? == ReadStatus::Readable {
-                let document = &self.documents[&id];
-                let anchor = filter(document)
-                    && document
-                        .inputs
-                        .iter()
-                        .any(|edge| edge.target == target && anchors(document, &edge.role))
-                    && (document.kind != Kind::Attestation
-                        || self.documents.get(&target).is_some_and(|doc| {
-                            follows_signed_original(id, document, target, doc, &mut self.readbacks)
-                        }));
-                let mut matched = false;
-                if let Some((_, rules)) = &mut self.interpretation
-                    && let Some(to) = self.documents.get(&target)
-                {
-                    for edge in document.inputs.iter().filter(|e| e.target == target) {
-                        rules.interpret(
-                            id,
-                            document,
-                            edge,
-                            to,
-                            |unit, budget| {
-                                science::load_inputs(
-                                    self.inventory,
-                                    &[unit],
-                                    budget,
-                                    &mut self.read_budget,
-                                )
-                            },
-                            |result| match result {
-                                Ok(relation) => {
-                                    self.relations.insert(relation);
-                                    matched = true;
+            if self.load(id)? != ReadStatus::Readable {
+                continue;
+            }
+            let document = &self.documents[&id];
+            let anchor = filter(document)
+                && document
+                    .inputs
+                    .iter()
+                    .any(|edge| edge.target == target && anchors(document, &edge.role))
+                && (document.kind != Kind::Attestation
+                    || self.documents.get(&target).is_some_and(|doc| {
+                        follows_signed_original(id, document, target, doc, &mut self.readbacks)
+                    }));
+            let mut matched = false;
+            if let Some((_, rules)) = &mut self.interpretation
+                && let Some(to) = self.documents.get(&target)
+            {
+                for edge in document.inputs.iter().filter(|e| e.target == target) {
+                    rules.interpret(
+                        id,
+                        document,
+                        edge,
+                        to,
+                        |unit, budget| {
+                            science::load_inputs(
+                                self.inventory,
+                                &[unit],
+                                budget,
+                                &mut self.read_budget,
+                            )
+                        },
+                        |result| match result {
+                            Ok(relation) => {
+                                self.relations.insert(relation);
+                                matched = true;
+                            }
+                            Err(error) => {
+                                self.reasons.insert(QuestionCoverageReason::RelationUnknown);
+                                if error.is::<InventoryBudgetExceeded>() {
+                                    self.reasons.insert(QuestionCoverageReason::ByteBudget);
                                 }
-                                Err(error) => {
-                                    self.reasons.insert(QuestionCoverageReason::RelationUnknown);
-                                    if error.is::<InventoryBudgetExceeded>() {
-                                        self.reasons.insert(QuestionCoverageReason::ByteBudget);
-                                    }
-                                    if let Some(problem) = error.downcast_ref::<science::Problem>()
-                                    {
-                                        self.relation_problems.insert(problem.kind());
-                                    }
+                                if let Some(problem) = error.downcast_ref::<science::Problem>() {
+                                    self.relation_problems.insert(problem.kind());
                                 }
-                            },
-                        );
-                    }
+                            }
+                        },
+                    );
                 }
-                if anchor || matched {
-                    related.push(id);
-                }
+            }
+            if anchor || matched {
+                related.push(id);
             }
         }
         Ok(related)
     }
 
     fn consider_dependency(&mut self, target: Id) -> bool {
-        if self.dependencies.len() == self.dependency_limit
-            && !self.dependencies.contains_key(&target)
-        {
+        if self.dependencies.len() < self.dependency_limit {
+            self.dependencies.entry(target).or_default();
+        } else if !self.dependencies.contains_key(&target) {
             self.reasons
                 .insert(QuestionCoverageReason::DependencyBudget);
             return false;
         }
-        self.dependencies.entry(target).or_default();
         true
     }
 
@@ -429,35 +467,6 @@ impl QuestionWalk<'_, '_> {
         claims
             .into_iter()
             .take_while(|&id| self.consider_dependency(id))
-    }
-
-    fn blob_dependency(&mut self, id: Id, chunk: bool) -> ReadStatus {
-        let usage = self
-            .dependencies
-            .get_mut(&id)
-            .expect("dependency was counted");
-        // Upgrade a chunk grant exactly once when the same bytes are cited as a source.
-        if !chunk && usage.status == Some(ReadStatus::Readable) && !usage.verified_source {
-            usage.status = None;
-        }
-        let status = *usage.status.get_or_insert_with(|| {
-            let checked = if chunk {
-                self.inventory.readable_bounded(id, &mut self.read_budget)
-            } else {
-                self.inventory
-                    .resolve_bounded(id, &mut self.read_budget)
-                    .map(|_| usage.verified_source = true)
-            };
-            match checked {
-                Ok(()) => ReadStatus::Readable,
-                Err(error) if error.is::<InventoryBudgetExceeded>() => ReadStatus::Unexamined,
-                Err(_) => ReadStatus::Unavailable,
-            }
-        });
-        if status == ReadStatus::Unexamined {
-            self.reasons.insert(QuestionCoverageReason::ByteBudget);
-        }
-        status
     }
 
     fn related(&mut self, question: Id) -> Result<(BTreeSet<Id>, BTreeSet<Id>)> {
@@ -474,7 +483,6 @@ impl QuestionWalk<'_, '_> {
         }
 
         let mut unavailable_inputs = BTreeSet::new();
-        let mut blob_sources = BTreeSet::new();
         // The first pass already inspected incoming links for every anchor.
         let mut evidence: VecDeque<_> = related.iter().map(|&id| (id, false)).collect();
         while let Some((id, inspect_followups)) = evidence.pop_front() {
@@ -521,22 +529,21 @@ impl QuestionWalk<'_, '_> {
                 let status = if record {
                     self.load(target)?
                 } else {
-                    self.blob_dependency(target, chunk)
+                    self.examine(target, chunk)
                 };
                 if status == ReadStatus::Unavailable {
                     unavailable_inputs.insert(target);
                 }
                 // A readable record still identifies the source after its bytes are withdrawn.
-                let follow = if record {
-                    status == ReadStatus::Readable && related.insert(target)
-                } else {
-                    status != ReadStatus::Unexamined && blob_sources.insert(target)
-                };
-                if follow {
+                let follow = status == ReadStatus::Readable
+                    || (!record && status == ReadStatus::Unavailable);
+                if follow && related.insert(target) {
                     evidence.push_back((target, true));
                 }
             }
         }
+        // Blob targets were visited for incoming notices, never as records.
+        related.retain(|id| id.is_record());
         Ok((related, unavailable_inputs))
     }
 
@@ -554,7 +561,7 @@ impl QuestionWalk<'_, '_> {
             let state = if target.is_record() {
                 ReadStatus::Unavailable
             } else {
-                self.blob_dependency(target, true)
+                self.examine(target, true)
             };
             if state == ReadStatus::Unavailable {
                 unavailable_inputs.insert(target);
@@ -751,9 +758,10 @@ fn question_record(
         related.contains(&link.target)
             || (link.role != "chunk"
                 && is_support(&document, link)
-                && dependencies
-                    .get(&link.target)
-                    .is_some_and(|input| input.verified_source))
+                && matches!(
+                    dependencies.get(&link.target),
+                    Some(Dependency::Checked(ReadStatus::Readable))
+                ))
     });
     QuestionRecord {
         execution_status,

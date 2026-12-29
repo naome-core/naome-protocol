@@ -1426,6 +1426,25 @@ fn question_links_only_show_checked_readable_sources_within_budget() -> Result<(
     let first = archive.blob(b"first", public)?.id;
     let second = archive.blob(b"second", public)?.id;
     let private = archive.blob(b"private", withheld)?.id;
+    // The chunk and the standalone source are the same bytes. Seeing the
+    // descriptor first grants no shortcut when exposing the source link.
+    let descriptor = archive.capture(&b"second"[..], "text/plain", 6, public)?;
+    let citation = fixture::put(
+        &archive,
+        Kind::Occurrence,
+        "citation",
+        "lab",
+        json!({}),
+        vec![link("source-input", second)],
+    )?;
+    let mixed = fixture::put(
+        &archive,
+        Kind::Question,
+        "independent source verification",
+        "lab",
+        json!({}),
+        vec![link("evidence", descriptor), link("evidence", citation)],
+    )?;
     let question = fixture::put(
         &archive,
         Kind::Question,
@@ -1453,6 +1472,18 @@ fn question_links_only_show_checked_readable_sources_within_budget() -> Result<(
         [link("source-input", first), link("source-input", second)]
     );
     assert_eq!(checked.unavailable_inputs, [private].into());
+    let inspect = || archive.question_at(Some(head.id()?), mixed, 16);
+    let before = inspect()?;
+    assert!(!before.limited_coverage);
+    assert_eq!(
+        before
+            .records
+            .iter()
+            .find(|r| r.id == citation)
+            .unwrap()
+            .links,
+        [link("source-input", second)]
+    );
     assert!(
         checked
             .coverage_reasons
@@ -1471,6 +1502,17 @@ fn question_links_only_show_checked_readable_sources_within_budget() -> Result<(
     let damaged = archive.question_at(Some(head.id()?), question, 3)?;
     assert_eq!(damaged.records[0].links, [link("source-input", first)]);
     assert_eq!(damaged.unavailable_inputs, [private, second].into());
+    let after = inspect()?;
+    assert_eq!(after.unavailable_inputs, [second].into());
+    assert!(
+        after
+            .records
+            .iter()
+            .find(|r| r.id == citation)
+            .unwrap()
+            .links
+            .is_empty()
+    );
     Ok(())
 }
 
