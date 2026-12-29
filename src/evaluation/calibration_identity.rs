@@ -187,21 +187,21 @@ impl CalibrationIdentities {
         let Some(recipients) = self.by_source.get(&linked.source) else {
             return Ok(uses);
         };
-        let Some(signature) = self.foreign_keys.get(&notice.scope).and_then(|keys| {
-            let mut signatures =
-                evidence.signatures(notice_id, &notice.scope, linked.signature_role(), keys);
-            let first = signatures.next()?;
-            // Retain a still admitted witness from the signed decision.
-            previous
-                .and_then(|prior| {
-                    std::iter::once(first)
-                        .chain(signatures)
-                        .find(|sig| prior.contains(sig))
-                })
-                .or(Some(first))
-        }) else {
+        let mut signatures = self
+            .foreign_keys
+            .get(&notice.scope)
+            .into_iter()
+            .flat_map(|keys| {
+                evidence.signatures(notice_id, &notice.scope, linked.signature_role(), keys)
+            })
+            .peekable();
+        let Some(&first) = signatures.peek() else {
             return Ok(uses);
         };
+        // Retain a still admitted witness from the signed decision.
+        let signature = previous
+            .and_then(|prior| signatures.find(|sig| prior.contains(sig)))
+            .unwrap_or(first);
         let docs = &evidence.inventory.documents;
         let mut measurements = Vec::new();
         for id in candidates {

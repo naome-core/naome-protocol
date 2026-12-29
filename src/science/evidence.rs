@@ -6,7 +6,7 @@ use super::{
 };
 use crate::evaluation::{
     MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
-    correction::CoordinateInput,
+    correction::{CoordinateInput, calibration_operand},
 };
 use crate::profile::{audit_role, outcome_role};
 use anyhow::{Context, Result, ensure};
@@ -464,10 +464,7 @@ impl Evidence<'_> {
                     OutsideScope
                 );
                 let field = input.field.as_deref().context(Invalid)?;
-                check_record(
-                    original.fields.contains_key(field)
-                        && !matches!(field, "mode" | "interval" | "action" | "unit" | "reason"),
-                )?;
+                check_record(original.fields.contains_key(field) && calibration_operand(field))?;
                 match self.correction {
                     Some(notice) => engine.observation(notice)?,
                     None => original,

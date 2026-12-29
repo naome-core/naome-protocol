@@ -538,6 +538,12 @@ pub(crate) fn survives<E>(
 #[derive(Clone, Copy)]
 pub(crate) struct Notice<'a>(pub(crate) &'a Document);
 
+/// A calibration rule may read the same open-ended set of value fields
+/// that a laboratory report must substantiate on a replacement notice.
+pub(crate) fn calibration_operand(field: &str) -> bool {
+    !matches!(field, "interval" | "mode" | "reason" | "action" | "unit")
+}
+
 impl<'a> Notice<'a> {
     pub(crate) fn action(self) -> Option<&'a str> {
         self.0.text_field("action")
@@ -666,12 +672,7 @@ impl<'a> Notice<'a> {
             .0
             .fields
             .iter()
-            .filter(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "interval" | "mode" | "reason" | "action" | "unit"
-                )
-            })
+            .filter(|(key, _)| calibration_operand(key))
             .peekable();
         ensure!(
             report.kind == Kind::Occurrence

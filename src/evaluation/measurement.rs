@@ -417,7 +417,8 @@ impl EvaluationContext<'_, '_> {
                 None
             };
             trace.record(id, target, &applicability);
-            let source_calibration = if let Some((source, identity)) = linked {
+            let read = |id| self.doc(id, Kind::Occurrence);
+            let report = if let Some((source, identity)) = linked {
                 let signature = accepted.as_ref().map_or(first, |w| w.0);
                 trace
                     .receipt
@@ -433,27 +434,22 @@ impl EvaluationContext<'_, '_> {
                         continue;
                     }
                     WithdrawalApplicability::Unknown(error) => return Err(error),
-                    WithdrawalApplicability::Applies if source.withdrawal => {
-                        source
-                            .verify_evidence([measurement], |id| self.doc(id, Kind::Occurrence))?;
-                        trace.receipt.applicable_notices.insert(id);
-                        trace.receipt.check(
-                            "notice authority",
-                            Status::Pass,
-                            "verified source calibration withdrawal",
-                            &[id, signature],
-                        );
-                        bail!("linked calibration withdrawn for this use");
-                    }
-                    WithdrawalApplicability::Applies => source.source,
+                    WithdrawalApplicability::Applies => {}
                 }
+                let Some(report) = source.verify_evidence([measurement], read)? else {
+                    trace.receipt.applicable_notices.insert(id);
+                    trace.receipt.check(
+                        "notice authority",
+                        Status::Pass,
+                        "verified source calibration withdrawal",
+                        &[id, signature],
+                    );
+                    bail!("linked calibration withdrawn for this use");
+                };
+                report
             } else {
-                target
+                notice.calibration_evidence([(target, measurement)], read)?
             };
-            let report = notice
-                .calibration_evidence([(source_calibration, measurement)], |id| {
-                    self.doc(id, Kind::Occurrence)
-                })?;
             trace.receipt.applicable_notices.insert(id);
             correction_applies = true;
             if let Some((_, trial)) = accepted {
