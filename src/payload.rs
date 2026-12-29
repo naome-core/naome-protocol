@@ -1,6 +1,6 @@
 use crate::{
     profile::{Document, Kind, PUBLIC, allows, link},
-    store::{AccessUse, Archive, InventoryReader, ObjectAvailability, Snapshot},
+    store::{AccessUse, Archive, ArchiveError, InventoryReader, ObjectAvailability, Snapshot},
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
@@ -12,6 +12,18 @@ use std::{
     borrow::Cow,
     io::{Read, Write},
 };
+
+/// Maximum number of ordered chunks in a newly captured descriptor.
+pub const MAX_CAPTURE_CHUNKS: usize = 16_384;
+
+#[derive(thiserror::Error, Debug, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum CaptureFailure {
+    #[error("chunk manifest limit, use larger chunks")]
+    ChunkLimit { maximum_chunks: usize },
+    #[error("payload contains a locally withdrawn chunk {input}")]
+    WithdrawnChunk { input: Id },
+}
 
 pub(crate) const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";
 pub(crate) const CAPTURED_EVIDENCE_SCOPE: &str = "captured-evidence";
@@ -116,7 +128,7 @@ impl Archive {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut target_access = Id::blob(PUBLIC);
         let document = self.read_with(context.target, |id| {
-            let (bytes, acl) = self.raw(id)?.context("research context unavailable")?;
+            let (bytes, acl) = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
             self.check_access(acl, |policy| allows(policy, "read"))?;
             if id == context.target {
                 target_access = acl;
@@ -128,7 +140,7 @@ impl Archive {
                 document.kind,
                 Kind::Question | Kind::Plan | Kind::Occurrence | Kind::Derivation
             ),
-            "capture context must be a question, plan, occurrence or derivation"
+            ArchiveError::InvalidCaptureContext
         );
         let access = context.access.unwrap_or(target_access);
         let public = Id::blob(PUBLIC);
@@ -137,7 +149,7 @@ impl Archive {
         } else {
             ensure!(
                 access == public || access == target_access,
-                "incompatible research context and payload access policies"
+                ArchiveError::CaptureAccessConflict
             );
             target_access
         };
@@ -173,7 +185,7 @@ impl Archive {
     ) -> Result<Id> {
         ensure!(
             !media.is_empty() && (1..=MAX_BYTES).contains(&chunk_size),
-            "invalid representation or chunk size"
+            ArchiveError::InvalidCapture
         );
         let mut buf = vec![0; chunk_size];
         let mut digest = Sha256::new();
@@ -185,14 +197,16 @@ impl Archive {
                 break;
             }
             ensure!(
-                chunks.len() < 16_384,
-                "chunk manifest limit; use larger chunks"
+                chunks.len() < MAX_CAPTURE_CHUNKS,
+                CaptureFailure::ChunkLimit {
+                    maximum_chunks: MAX_CAPTURE_CHUNKS
+                }
             );
             let chunk = &buf[..count];
             let crate::store::BlobDeposit { id, availability } = self.blob(chunk, access)?;
             ensure!(
                 availability == ObjectAvailability::Available,
-                "payload contains a locally withdrawn chunk {id}"
+                CaptureFailure::WithdrawnChunk { input: id }
             );
             digest.update(chunk);
             let mut e = link("chunk", id);

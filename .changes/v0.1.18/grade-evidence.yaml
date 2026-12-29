@@ -1,0 +1,5 @@
+kind: upgrade
+body: Conformance reports identify the first failed evidence comparison for each affected case. Details include argument IDs, check names or missing and unexpected task keys where applicable.
+custom:
+  area: Conformance grading
+  action: Select GradeReport by operation and remove checks for the constant mode field. Read each evidence_failures value as an EvidenceFailure object and branch on its code. In Rust match the enum variant. Continue checking differences separately for verdict disagreements.

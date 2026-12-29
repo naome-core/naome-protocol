@@ -65,7 +65,7 @@ impl InventoryReader<'_> {
         let policy = self.read(id)?;
         ensure!(
             policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-            "unsupported impact policy"
+            crate::store::ArchiveError::UnsupportedImpactPolicy
         );
         Ok(Some(policy))
     }
@@ -81,7 +81,7 @@ impl InventoryReader<'_> {
         let Ok(proof) = self.archive.custody_head(head) else {
             return Ok(None);
         };
-        if !(1..=100_000).contains(&budget) {
+        if !crate::store::custody::Federation::BUDGET.contains(&budget) {
             return Ok(None);
         }
         let source = correction.source;
@@ -145,14 +145,17 @@ impl InventoryReader<'_> {
 
     fn notice_impact(&self, notice: Id, budget: usize, policy: Option<Id>) -> Result<Impact> {
         let n = self.read(notice)?;
-        ensure!(n.kind == Kind::Notice, "expected notice");
+        ensure!(
+            n.kind == Kind::Notice,
+            crate::store::ArchiveError::ExpectedNotice
+        );
         let correction_notice = Notice(&n);
         let is_input = DependencyCorrection::is_correction(&n);
         let has_calibration = !is_input && n.roles("calibration").next().is_some();
         let targets = correction_notice.target_endpoints();
         ensure!(
             is_input || has_calibration || !targets.is_empty(),
-            "missing notice target"
+            crate::store::ArchiveError::MissingNoticeTarget
         );
         let (inventory, frontier, unscanned);
         let input = is_input

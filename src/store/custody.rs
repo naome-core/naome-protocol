@@ -19,6 +19,7 @@ use tree::Tree;
 pub const BLOCK: usize = 256 * 1024;
 pub(super) const MAX_INDEXED_EDGES: usize = 4096;
 pub const MEMBERS: usize = 64;
+pub const MAX_TIPS: usize = 1024;
 // Includes the largest set of logical parents, jump pointers, unresolved
 // references, positioned rows and an escaped source name.
 pub(super) const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
@@ -151,7 +152,7 @@ fn last_block(tree: &mut Tree<'_>, head: &Head, stream: Id) -> Result<Option<(u6
 impl Archive {
     pub fn custody_head(&self, id: Id) -> Result<Head> {
         self.custody_head_if_present(id)?
-            .context("unadmitted paged head")
+            .context(super::ArchiveError::UnknownSnapshot)
     }
 
     pub(super) fn custody_head_if_present(&self, id: Id) -> Result<Option<Head>> {
@@ -192,7 +193,10 @@ impl Archive {
     }
     /// Private local branch tips for crash recovery. Historical parents stay addressable.
     pub fn custody_tips(&self, source: &str, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
-        ensure!((1..=1024).contains(&limit), "invalid tip page size");
+        ensure!(
+            (1..=MAX_TIPS).contains(&limit),
+            super::ArchiveError::InvalidTipLimit
+        );
         let mut q = self.db.prepare(
             "SELECT head FROM custody_tips WHERE source=? AND head>? ORDER BY head LIMIT ?",
         )?;
@@ -265,17 +269,15 @@ impl Archive {
         bootstrap_members: bool,
         mut replay: Option<(Id, &mut ArchiveLimits)>,
     ) -> Result<Admission> {
+        super::inventory::validate_source(source)?;
         ensure!(
-            !source.is_empty()
-                && source.len() <= 256
-                && items.len() <= MEMBERS
-                && (!items.is_empty() || !bootstrap_members),
-            "invalid source or batch size"
+            items.len() <= MEMBERS && (!items.is_empty() || !bootstrap_members),
+            super::ArchiveError::InvalidCustodyBatch
         );
         let previous = parent.map(|id| self.custody_head(id)).transpose()?;
         ensure!(
             previous.as_ref().is_none_or(|h| h.source == source),
-            "source changed within lineage"
+            super::ArchiveError::CustodySourceMismatch
         );
         let sequence = previous.as_ref().map_or(Ok(1), |h| {
             h.sequence.checked_add(1).context("sequence overflow")
@@ -295,7 +297,10 @@ impl Archive {
         let mut references = BTreeSet::new();
         // The batch budget covers submitted bytes. Genesis derives its bootstrap locally.
         let total: usize = items.iter().map(|item| item.bytes.len()).sum();
-        ensure!(items.len() == 1 || total <= BATCH_BYTES, "paged byte limit");
+        ensure!(
+            items.len() == 1 || total <= BATCH_BYTES,
+            super::ArchiveError::CustodyBatchByteLimit
+        );
         let mut edges = 0_usize;
         let public = Id::blob(PUBLIC);
         let bootstrap = if bootstrap_members {
@@ -327,7 +332,7 @@ impl Archive {
             let (access, record) = if absent {
                 ensure!(
                     item.bytes.is_empty() && slot.is_none(),
-                    "absent member carries data"
+                    super::ArchiveError::InvalidCustodyBatch
                 );
                 (absent_policy(), None)
             } else {
@@ -336,7 +341,7 @@ impl Archive {
             if let Some(ref slot) = slot {
                 ensure!(
                     !id.is_record() && !item.bytes.is_empty() && item.bytes.len() <= BLOCK,
-                    "invalid raw block"
+                    super::ArchiveError::InvalidStreamBlock
                 );
                 references.insert(slot.stream);
                 dependency(&mut changes, &mut references, slot.stream, id);
@@ -347,7 +352,7 @@ impl Archive {
                     let parent = previous.as_ref().context("missing stream parent")?;
                     ensure!(
                         last_block(&mut tree, parent, slot.stream)? == Some((slot.block, old)),
-                        "only the final stream block can grow"
+                        super::ArchiveError::StreamConflict
                     );
                     let (prefix, original_access) =
                         self.read_bound_member(&mut tree, parent, old, "read", replay.as_mut())?;
@@ -355,12 +360,12 @@ impl Archive {
                         access == original_access
                             && item.bytes.len() > prefix.len()
                             && item.bytes.starts_with(&prefix),
-                        "stream extension must preserve the previous bytes and access"
+                        super::ArchiveError::StreamConflict
                     );
                     previous_tails.insert(key.clone(), old);
                 }
                 if let Some(old) = changes.insert(key, id) {
-                    ensure!(old == id, "conflicting raw block");
+                    ensure!(old == id, super::ArchiveError::StreamConflict);
                 }
             }
             let key = object(id);
@@ -370,7 +375,7 @@ impl Archive {
                 prior = changes.insert(key, access).or(prior);
             }
             if let Some(old) = prior {
-                ensure!(old == access, "conflicting access");
+                ensure!(old == access, super::ArchiveError::ObjectConflict);
                 continue;
             }
             added.insert(id);
@@ -420,7 +425,7 @@ impl Archive {
             }
             ensure!(
                 insert(&self.db, id, &item.bytes, access)? == ObjectAvailability::Available,
-                "payload withdrawn"
+                super::NotVisible("payload withdrawn")
             );
         }
         for &id in &added {
@@ -511,7 +516,7 @@ impl Archive {
     ) -> Result<(Vec<u8>, Id)> {
         let access = tree
             .get(h.tree, &object(id))?
-            .context("outside inventory")?;
+            .context(super::NotVisible("outside inventory"))?;
         // A complete reconstruction checks the parent's binding using bytes
         // admitted at the selected head. It grants no reads at the parent.
         let pin = if let Some((selected, limits)) = replay {
@@ -521,16 +526,21 @@ impl Archive {
         } else {
             h.manifest()?.id()?
         };
-        ensure!(!self.omitted(pin, id)?, "withheld member");
+        ensure!(
+            !self.omitted(pin, id)?,
+            super::NotVisible("withheld member")
+        );
         for grant in super::grant_chain(access) {
             ensure!(
                 tree.get(h.tree, &object(grant))? == Some(Id::blob(PUBLIC))
                     && !self.omitted(pin, grant)?,
-                "missing access descriptor"
+                super::NotVisible("missing access descriptor")
             );
         }
         self.check_access(access, |p| allows(p, purpose))?;
-        let (bytes, actual) = self.raw(id)?.context("unavailable archive member")?;
+        let (bytes, actual) = self
+            .raw(id)?
+            .context(super::NotVisible("unavailable archive member"))?;
         ensure!(actual == access, "inconsistent custody descriptor");
         super::AccessUse::Purpose(purpose).check_derivative(id, &bytes)?;
         Ok((bytes, access))
@@ -577,8 +587,10 @@ impl Archive {
         })
     }
     pub fn custody_range(&self, head: Id, stream: Id, offset: u64, len: usize) -> Result<Vec<u8>> {
-        ensure!(len <= BATCH_BYTES, "range exceeds read budget");
-        let end = offset.checked_add(len as u64).context("range overflow")?;
+        ensure!(len <= BATCH_BYTES, super::ArchiveError::StreamRangeLimit);
+        let end = offset
+            .checked_add(len as u64)
+            .context(super::ArchiveError::InvalidStreamRange)?;
         self.with_read_view(|| {
             let h = self.custody_head(head)?;
             let mut tree = Tree::new(&self.db);
@@ -592,13 +604,13 @@ impl Archive {
                 };
                 let id = tree
                     .get(h.tree, &position(&slot))?
-                    .context("unavailable raw block")?;
+                    .context(super::NotVisible("unavailable raw block"))?;
                 let (data, _) = self.read_member(&mut tree, &h, id, "read")?;
                 let start = (cursor % BLOCK as u64) as usize;
                 let n = (BLOCK - start).min((end - cursor) as usize);
                 out.extend_from_slice(
                     data.get(start..start + n)
-                        .context("range outside stored block")?,
+                        .context(super::ArchiveError::InvalidStreamRange)?,
                 );
                 cursor += n as u64;
             }

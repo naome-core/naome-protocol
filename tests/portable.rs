@@ -4,7 +4,7 @@ use naome_protocol::{
     kit,
     profile::{self, PUBLIC},
     store::{Archive, ArchiveLimits, Selection},
-    wire::{Id, Record, Term},
+    wire::{DecodeLimit, Id, Record, Term},
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -144,6 +144,55 @@ fn logical_parents_require_manifest_ids_even_when_their_history_is_unavailable()
     recipient.merge_head(&source, head)?;
     assert_eq!(recipient.head(head)?.parents, [remote].into());
     assert!(recipient.head(remote).is_err());
+    Ok(())
+}
+
+#[test]
+fn decoder_limits_are_typed_and_leave_bootstrap_vectors_unknown() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let spec = naome_protocol::specification::resolve(None)?;
+    let limits = &spec["generated"]["capabilities"]["wire_limits"];
+    let depth = limits["depth"].as_u64().unwrap() as usize;
+    let terms = u32::try_from(limits["terms"].as_u64().unwrap())?;
+    let mut nested = vec![0x81; depth];
+    nested.push(0);
+    assert_eq!(Term::decode(&nested)?.encode(), nested);
+    nested.insert(0, 0x81);
+    let mut wide = vec![0x9a];
+    wide.extend(terms.to_be_bytes());
+    // An array consumes a term itself. A truncated array still fails on structure first.
+    assert!(!Term::decode(&wide).unwrap_err().is::<DecodeLimit>());
+    wide.resize(wide.len() + terms as usize, 0);
+    for (input, cause) in [
+        (nested.as_slice(), DecodeLimit::Depth),
+        (wide.as_slice(), DecodeLimit::Terms),
+        (
+            &vec![0; naome_protocol::wire::MAX_BYTES + 1],
+            DecodeLimit::Bytes,
+        ),
+    ] {
+        let err = Term::decode(input).unwrap_err();
+        assert_eq!(err.downcast_ref::<DecodeLimit>(), Some(&cause));
+    }
+    let mut package: serde_json::Value = serde_json::from_slice(kit::bytes())?;
+    let resources = package[6].as_array_mut().unwrap();
+    resources.extend([
+        json!(["nested", hex::encode(&nested)]),
+        json!(["exhausted", hex::encode(b"decoder-limit")]),
+    ]);
+    resources.sort_by(|x, y| x[0].as_str().cmp(&y[0].as_str()));
+    package[5].as_array_mut().unwrap().push(json!([
+        "too-deep",
+        "term",
+        "nested",
+        "base",
+        "unknown",
+        "exhausted"
+    ]));
+    let bytes = serde_json::to_vec(&package)?;
+    let results = kit::test(&bytes, &hex::encode(Sha256::digest(&bytes)))?;
+    assert!(results.iter().all(|r| r.matches));
+    assert_eq!(results.last().unwrap().status, "unknown");
     Ok(())
 }
 
@@ -992,6 +1041,7 @@ fn substituted_policy_missing_bytes_and_damaged_inventory_are_rejected() -> Resu
 #[test]
 fn implicit_paths_never_shadow_a_legacy_archive_and_retired_inputs_fail() -> Result<()> {
     use std::{fs, process::Command};
+    use support::cli;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("evidence.nao");
     let legacy = dir.path().join("evidence.sqlite");
@@ -1003,16 +1053,14 @@ fn implicit_paths_never_shadow_a_legacy_archive_and_retired_inputs_fail() -> Res
             .args(args)
             .output()
     };
-    let result = cmd(&["init"])?;
-    assert!(!result.status.success());
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&result.stderr)?["code"],
+        cli::failure(&cmd(&["init"])?)?["code"],
         "ambiguous_archive_path"
     );
     assert!(!path.exists());
     assert_eq!(fs::read(&legacy)?, b"legacy");
     fs::remove_file(legacy)?;
-    assert!(cmd(&["init"])?.status.success());
+    assert_eq!(cli::report(&cmd(&["init"])?)?["effect"], "archive_ready");
     let before = fs::read(&path)?;
     for args in [
         vec!["export"],
@@ -1026,7 +1074,7 @@ fn implicit_paths_never_shadow_a_legacy_archive_and_retired_inputs_fail() -> Res
         vec!["custody", "export-step"],
         vec!["custody", "import-step"],
     ] {
-        assert!(!cmd(&args)?.status.success());
+        assert_eq!(cli::failure(&cmd(&args)?)?["code"], "invalid_arguments");
     }
     for bytes in [
         b"NAOF".as_slice(),
@@ -1035,11 +1083,9 @@ fn implicit_paths_never_shadow_a_legacy_archive_and_retired_inputs_fail() -> Res
     ] {
         fs::write(dir.path().join("invalid.nao"), bytes)?;
         let head = Id::blob(b"pinned").to_string();
-        assert!(
-            !cmd(&["merge", "invalid.nao", "--expected-head", &head])?
-                .status
-                .success()
-        );
+        let rejected = cli::failure(&cmd(&["merge", "--source", "invalid.nao", &head])?)?;
+        assert_eq!(rejected["code"], "unsupported_archive_schema");
+        assert_eq!(rejected["expected_head"], head);
         assert_eq!(fs::read(dir.path().join("invalid.nao"))?, bytes);
         assert_eq!(fs::read(&path)?, before);
     }
@@ -1273,7 +1319,7 @@ fn aggregate_work_has_an_exact_boundary_and_retry_does_not_discount_verified_byt
 #[test]
 fn killing_a_multi_lab_merge_recovers_the_preceding_commit_and_allows_retry() -> Result<()> {
     use std::{
-        process::{Command, Stdio},
+        process::Stdio,
         time::{Duration, Instant},
     };
     let dir = tempfile::tempdir()?;
@@ -1294,24 +1340,30 @@ fn killing_a_multi_lab_merge_recovers_the_preceding_commit_and_allows_retry() ->
     let second = source.snapshot_id("B", [first].into())?;
     drop(source);
     let run = |last: Id| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nao"));
-        cmd.current_dir(dir.path()).args([
-            "--db",
+        support::cli::explicit(
+            dir.path(),
             "working.nao",
-            "merge",
-            "source.nao",
-            "second.nao",
-            "--expected-head",
-            &first.to_string(),
-            "--expected-head",
-            &last.to_string(),
-        ]);
-        cmd
+            &[
+                "merge",
+                "--source",
+                "source.nao",
+                &first.to_string(),
+                "--source",
+                "second.nao",
+                &last.to_string(),
+            ],
+        )
     };
     let before = std::fs::read(&path)?;
-    let failed = run(first).output()?;
-    assert!(!failed.status.success());
-    let failure = serde_json::from_slice::<serde_json::Value>(&failed.stderr)?;
+    let multiple = run(second)
+        .args(["--member", &sample.to_string()])
+        .output()?;
+    assert_eq!(
+        support::cli::failure(&multiple)?["code"],
+        "invalid_selection"
+    );
+    assert_eq!(before, std::fs::read(&path)?);
+    let failure = support::cli::failure(&run(first).output()?)?;
     assert_eq!(failure["code"], "pin_mismatch");
     assert_eq!(failure["source_index"], 1);
     assert_eq!(failure["expected_head"], json!(first));
@@ -1343,13 +1395,8 @@ fn killing_a_multi_lab_merge_recovers_the_preceding_commit_and_allows_retry() ->
     drop(recovered);
     let mut previous = None;
     for _ in 0..2 {
-        let out = run(second).output()?;
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let result = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout)?;
+        let data = support::cli::data(&run(second).output()?)?;
+        let result: Vec<serde_json::Value> = serde_json::from_value(data)?;
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(|r| r["complete"] == true));
         let committed = (result, std::fs::read(&path)?);

@@ -1,0 +1,5 @@
+kind: upgrade
+body: The describe command publishes the executable command tree or a selected branch as JSON. It reports argument types, dependencies, defaults, input and output schemas, archive use, effects and retry guidance. Capabilities points to this interface.
+custom:
+  area: CLI discovery
+  action: Use capabilities.cli.discovery for the command path. Match specification_id to the pinned index, resolve string arguments from shared in place and fill omitted metadata from metadata_defaults. Replace help PATH with PATH --help. Read specification.path instead of science.specification. Enumerate argument_bindings keys instead of argument_methods.

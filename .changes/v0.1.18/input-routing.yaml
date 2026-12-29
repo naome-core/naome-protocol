@@ -1,0 +1,5 @@
+kind: upgrade
+body: Scan budgets expose their allowed range. CLI errors identify missing local receipts, unexpected record kinds, rejected captures, invalid suites and differences between case inventories. Archive byte exhaustion suggests increase_byte_budget.
+custom:
+  area: CLI request errors
+  action: Use invalid_scan_budget with the advertised bounds. For suite_inventory_mismatch inspect document, missing_case and unexpected_case. Distinguish increase_byte_budget from increase_budget when handling archive limits.

@@ -58,9 +58,9 @@ impl super::EvaluationContext<'_, '_> {
                     .filter(|id| premises.contains(id))
                     .collect())
             })?;
-        ensure!(walk.closure.frontier.is_empty(), Problem::Budget);
-        *remaining -= walk.closure.visited.len();
-        Ok(walk.closure.visited)
+        ensure!(walk.frontier.is_empty(), Problem::Budget);
+        *remaining -= walk.visited.len();
+        Ok(walk.visited)
     }
 
     fn check_calculation(
@@ -206,27 +206,27 @@ impl super::EvaluationContext<'_, '_> {
                 None,
                 Some(&assessment.checked_arguments),
             )?;
-            out.dependencies.extend(&full.closure.visited);
+            out.dependencies.extend(&full.visited);
             let walk = independent.as_ref().unwrap_or(&full);
-            if let Some(&missing) = walk.closure.frontier.keys().next() {
+            if let Some(&missing) = walk.frontier.keys().next() {
                 assessment.coverage_reasons.include_premises(walk);
                 if out.judgment.is_some() && *slot != Interpretation::Judgment {
                     out.synthesis_frontier
-                        .insert(id, walk.closure.frontier.keys().copied().collect());
+                        .insert(id, walk.frontier.keys().copied().collect());
                 }
-                out.frontier.extend(walk.closure.frontier.keys());
+                out.frontier.extend(walk.frontier.keys());
                 bail!(Problem::Unavailable(missing));
             }
             let mut blocked = self.corrections_block(
                 id,
-                &walk.closure,
+                walk,
                 &mut Vec::new(),
                 out,
                 &mut assessment.withdrawals,
             )?;
             blocked |= self.challenged(
                 &claim.scope,
-                &walk.closure.visited,
+                &walk.visited,
                 |_| [Default::default()],
                 out,
                 &mut assessment.withdrawals,

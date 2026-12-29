@@ -130,10 +130,31 @@ pub struct ArchiveReport {
     pub next_action: &'static str,
 }
 
+// Exchange omissions refer to one selected input. Keep their codes distinct
+// from the limits and access gaps reported by an evaluator's dependency walk.
+#[derive(Clone, Copy, Serialize)]
+struct Gap(&'static str);
+
+impl Gap {
+    const ABSENT: Self = Self("absent");
+    const NOT_SELECTED: Self = Self("not_selected");
+    const WITHHELD: Self = Self("withheld");
+    const MISSING_POLICY: Self = Self("missing_policy");
+    const UNAVAILABLE_POLICY: Self = Self("unavailable_policy");
+    const WITHDRAWN: Self = Self("withdrawn");
+    const LOCALLY_WITHDRAWN: Self = Self("locally_withdrawn");
+    const MISSING_HISTORY: Self = Self("missing_history");
+    const EXTERNAL_REFERENCE: Self = Self("external_reference");
+}
+
 impl ArchiveReport {
-    fn gap(&mut self, id: Id, reason: &'static str) {
+    const OBTAIN: &'static str = "obtain_missing_evidence";
+    const READ: &'static str = "read_at_pinned_head";
+    const EVALUATE: &'static str = "evaluate_under_local_policy";
+
+    fn gap(&mut self, id: Id, reason: Gap) {
         if self.gaps.len() < custody::MEMBERS {
-            self.gaps.insert(id, reason);
+            self.gaps.insert(id, reason.0);
         } else if !self.gaps.contains_key(&id) {
             self.gaps_truncated = true;
         }
@@ -150,7 +171,10 @@ pub(crate) fn archive_capabilities() -> serde_json::Value {
         "tree":{"depth":tree::MAX_DEPTH,"fanout":tree::FANOUT,"node_bytes":tree::MAX_PAGE},
         "custody":{"block_bytes":custody::BLOCK,"members":custody::MEMBERS,
             "batch_bytes":custody::BATCH_BYTES,"indexed_edges":custody::MAX_INDEXED_EDGES},
-        "limits":ArchiveLimits::default()
+        "limits":ArchiveLimits::default(),
+        "gap_reasons":[Gap::ABSENT, Gap::NOT_SELECTED, Gap::WITHHELD, Gap::MISSING_POLICY, Gap::UNAVAILABLE_POLICY,
+            Gap::WITHDRAWN, Gap::LOCALLY_WITHDRAWN, Gap::MISSING_HISTORY, Gap::EXTERNAL_REFERENCE],
+        "next_actions":[ArchiveReport::OBTAIN,ArchiveReport::READ,ArchiveReport::EVALUATE]
     })
 }
 
@@ -272,6 +296,21 @@ impl Archive {
             path.extension().is_some_and(|ext| ext == "nao"),
             ArchiveFailure::InvalidOutput
         );
+        Self::stage(path, run)
+    }
+
+    /// Keep a first local write private until it succeeds. Only exchange
+    /// destinations require the .nao suffix checked by fresh.
+    #[cfg(feature = "cli")]
+    pub(crate) fn update<T>(path: &Path, run: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        if path.try_exists()? {
+            run(&Self::open_existing(path)?)
+        } else {
+            Self::stage(path, run)
+        }
+    }
+
+    fn stage<T>(path: &Path, run: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         Self::check_destination(path)?;
         ensure!(!path.try_exists()?, ArchiveFailure::OutputExists);
         let parent = path
@@ -325,7 +364,7 @@ impl Archive {
             complete: false,
             gaps_truncated: false,
             used: before,
-            next_action: "obtain_missing_evidence",
+            next_action: ArchiveReport::OBTAIN,
         };
         let mut admission = Admission {
             src,
@@ -349,11 +388,11 @@ impl Archive {
             && report.external_references == 0
             && report.missing_histories == 0;
         report.next_action = if report.point_read {
-            "read_at_pinned_head"
+            ArchiveReport::READ
         } else if report.complete {
-            "evaluate_under_local_policy"
+            ArchiveReport::EVALUATE
         } else {
-            "obtain_missing_evidence"
+            ArchiveReport::OBTAIN
         };
         Ok(report)
     }
@@ -494,7 +533,7 @@ impl Admission<'_> {
     fn history(&mut self, id: Id, manifest: &Manifest) -> Result<()> {
         let Some(h) = self.src.descriptor(id, Descriptor::Inventory)? else {
             self.report.missing_histories += 1;
-            self.report.gap(id, "missing_history");
+            self.report.gap(id, Gap::MISSING_HISTORY);
             return Ok(());
         };
         self.limits.charge(serde_json::to_vec(&h)?.len())?;
@@ -577,11 +616,11 @@ impl Admission<'_> {
                 let access = self.access(h, id)?;
                 let excluded = matches!(selection, Selection::Except(ids) if ids.contains(&id) || ids.contains(&access));
                 let gap = if access == custody::absent_policy() {
-                    Some("absent")
+                    Some(Gap::ABSENT)
                 } else if exclude_all || excluded || chosen.as_ref().is_some_and(|set| !set.contains(&id)) {
-                    Some("not_selected")
+                    Some(Gap::NOT_SELECTED)
                 } else if self.src.omitted(head, id)? || self.src.point_only(id)? {
-                    Some("withheld")
+                    Some(Gap::WITHHELD)
                 } else {
                     self.copy_member(h, id, access)?
                 };
@@ -612,32 +651,32 @@ impl Admission<'_> {
         Ok(())
     }
 
-    fn grant_issue(&mut self, h: &Head, access: Id) -> Result<Option<&'static str>> {
+    fn grant_issue(&mut self, h: &Head, access: Id) -> Result<Option<Gap>> {
         let head = self.report.head;
         for grant in super::grant_chain(access) {
             if self.tree.get(h.inventory, &grant.to_string())? != Some(grant)
                 || self.src.omitted(head, grant)?
                 || self.src.point_only(grant)?
             {
-                return Ok(Some("missing_policy"));
+                return Ok(Some(Gap::MISSING_POLICY));
             }
             let binding = self.access(h, grant)?;
             if binding == custody::absent_policy() {
-                return Ok(Some("missing_policy"));
+                return Ok(Some(Gap::MISSING_POLICY));
             }
             ensure!(binding == Id::blob(PUBLIC), "invalid policy binding");
         }
         let Some((policy, outer)) = self.load(access)? else {
-            return Ok(Some("unavailable_policy"));
+            return Ok(Some(Gap::UNAVAILABLE_POLICY));
         };
         ensure!(outer == Id::blob(PUBLIC), "invalid policy access");
         if !allows(&policy, "read") {
-            return Ok(Some("withheld"));
+            return Ok(Some(Gap::WITHHELD));
         }
         Ok(None)
     }
 
-    fn copy_member(&mut self, h: &Head, id: Id, access: Id) -> Result<Option<&'static str>> {
+    fn copy_member(&mut self, h: &Head, id: Id, access: Id) -> Result<Option<Gap>> {
         let Some((bytes, actual)) = self.load(id)? else {
             ensure!(
                 scalar::<bool>(
@@ -647,7 +686,7 @@ impl Admission<'_> {
                 )?,
                 "missing object without omission"
             );
-            return Ok(Some("withdrawn"));
+            return Ok(Some(Gap::WITHDRAWN));
         };
         ensure!(access == actual, "incorrect object access");
         if let Some(reason) = self.grant_issue(h, access)? {
@@ -659,7 +698,7 @@ impl Admission<'_> {
             }
         }
         if insert(&self.dst.db, id, &bytes, access)? == ObjectAvailability::Withdrawn {
-            return Ok(Some("locally_withdrawn"));
+            return Ok(Some(Gap::LOCALLY_WITHDRAWN));
         }
         if let Some(m) = Manifest::from_blob(id, &bytes) {
             self.history(id, &m)?;
@@ -671,7 +710,7 @@ impl Admission<'_> {
         self.limits.charge(0)?;
         if self.tree.get(h.inventory, &dep.to_string())? != Some(dep) {
             self.report.external_references += 1;
-            self.report.gap(dep, "external_reference");
+            self.report.gap(dep, Gap::EXTERNAL_REFERENCE);
         }
         Ok(())
     }

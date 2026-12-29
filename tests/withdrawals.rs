@@ -1138,26 +1138,13 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
             .collect(),
     );
     let current = archive.review_evidence(&request)?;
-    assert_eq!(
-        current
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
-        [receipt]
-    );
+    assert_eq!(support::accepted_receipts(&current), [receipt]);
     assert_rejected(&current.rows[1], RejectionCode::ReassessmentRequired);
 
     request.standing = naome_protocol::review::ReviewStanding::Historical;
     let historical = archive.review_evidence(&request)?;
     assert_eq!(
-        historical
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
+        support::accepted_receipts(&historical),
         [receipt, delegated_receipt]
     );
     assert!(historical.rows.iter().all(|row| row.rejection.is_none()));
@@ -1551,11 +1538,7 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
     };
     let historical = archive.review_evidence(&request)?;
     assert_eq!(
-        historical
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .count(),
+        support::accepted_receipts(&historical).len(),
         expected.len()
     );
 
@@ -1696,12 +1679,7 @@ fn check_feature_withdrawal_rows(
                 .collect(),
         )
     };
-    let historical = archive
-        .review_evidence(&request)?
-        .rows
-        .iter()
-        .filter(|row| row.rejection.is_none())
-        .count();
+    let historical = support::accepted_receipts(&archive.review_evidence(&request)?).len();
     assert_eq!(historical, features.len());
 
     request.standing = ReviewStanding::Current;

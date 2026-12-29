@@ -38,13 +38,6 @@
           ]
         }
       },
-      "argument_methods": [
-        "defined-rule",
-        "certified-hull",
-        "signed-tests",
-        "reviewed-warrant",
-        "delegated"
-      ],
       "assessment_limits": {
         "default_bytes": 67108864,
         "dependency_depth": 48,

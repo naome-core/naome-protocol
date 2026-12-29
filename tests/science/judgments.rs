@@ -535,16 +535,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     for db in [&study.db, &recipient] {
         assert!(db.replay_assessment(&db.head(after.id()?)?, id)?.matches);
         let past = db.review_evidence(&request)?;
-        assert_eq!(
-            past.rows
-                .iter()
-                .filter(|row| row.rejection.is_none())
-                .map(|row| row.receipt)
-                .collect::<Vec<_>>(),
-            [id],
-            "{:?}",
-            past.rows
-        );
+        assert_eq!(support::accepted_receipts(&past), [id], "{:?}", past.rows);
         assert_eq!(
             past.rows[1].rejection.as_ref().unwrap().code,
             RejectionCode::ReplayMismatch

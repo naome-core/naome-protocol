@@ -6,23 +6,15 @@ use anyhow::Result;
 use naome_protocol::{profile::PUBLIC, store::Archive, wire::Id};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+use std::path::Path;
+use support::cli;
 use tempfile::tempdir;
 
-fn cli(path: &Path, args: &[&str]) -> Result<Output> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_nao"))
-        .arg("--db")
-        .arg(path)
-        .args(args)
-        .output()?)
-}
-
-fn failed_recovery(path: &Path, head: Id, descriptor: Id, budget: u64) -> Result<Vec<u8>> {
-    let destination = path.parent().unwrap().join("recovered");
-    let result = cli(
+fn failed_recovery(path: &Path, head: Id, descriptor: Id, budget: u64) -> Result<Value> {
+    let directory = path.parent().unwrap();
+    let destination = directory.join("recovered");
+    let result = cli::explicit(
+        directory,
         path,
         &[
             "recover",
@@ -32,10 +24,10 @@ fn failed_recovery(path: &Path, head: Id, descriptor: Id, budget: u64) -> Result
             "--bytes",
             &budget.to_string(),
         ],
-    )?;
-    assert!(!result.status.success());
+    )
+    .output()?;
     assert!(!destination.exists());
-    Ok(result.stderr)
+    cli::failure(&result)
 }
 
 #[test]
@@ -55,8 +47,10 @@ fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
     let err = archive
         .capture(&b"newret"[..], "text/plain", 3, public)
         .unwrap_err();
-    assert!(err.to_string().contains("locally withdrawn chunk"), "{err}");
-    assert!(err.to_string().contains(&retired.to_string()));
+    assert!(
+        matches!(err.downcast_ref::<naome_protocol::payload::CaptureFailure>(),
+        Some(naome_protocol::payload::CaptureFailure::WithdrawnChunk {input}) if *input == retired)
+    );
     archive.merge_head(&saved, original.id()?)?;
     drop(archive);
 
@@ -135,8 +129,7 @@ fn payload_readers_report_hash_mismatches_for_inline_and_block_storage() -> Resu
             "{error:#}"
         );
         assert!(output.is_empty());
-        let error = failed_recovery(&path, head.id()?, descriptor, size as u64)?;
-        let failure: Value = serde_json::from_slice(&error)?;
+        let failure = failed_recovery(&path, head.id()?, descriptor, size as u64)?;
         assert_eq!(failure["code"], "payload_integrity_mismatch");
         assert_eq!(failure["input"], chunk);
         archive.withdraw(Id::blob(&bytes))?;
@@ -173,9 +166,17 @@ fn payload_length_is_checked_before_the_next_chunk_is_read() -> Result<()> {
         )?,
         1
     );
-    for (descriptor, expected) in [
-        (shorter, PayloadCheckOutcome::IntegrityMismatch),
-        (original, PayloadCheckOutcome::InputUnavailable),
+    for (descriptor, expected, code) in [
+        (
+            shorter,
+            PayloadCheckOutcome::IntegrityMismatch,
+            "payload_integrity_mismatch",
+        ),
+        (
+            original,
+            PayloadCheckOutcome::InputUnavailable,
+            "payload_input_unavailable",
+        ),
     ] {
         let mut output = Vec::new();
         let error = archive
@@ -184,7 +185,13 @@ fn payload_length_is_checked_before_the_next_chunk_is_read() -> Result<()> {
         assert_eq!(error.downcast_ref(), Some(&expected), "{error:#}");
         assert_eq!(output, first);
         let error = failed_recovery(&path, head.id()?, descriptor, budget)?;
-        assert!(String::from_utf8_lossy(&error).contains(&expected.to_string()));
+        assert_eq!(error["code"], code);
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains(&expected.to_string())
+        );
     }
     Ok(())
 }

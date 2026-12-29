@@ -2,7 +2,7 @@
   "contract": {
     "authority": "This edition and its pinned resources define the protocol. The paper is explanatory. The profile bytes are immutable. For this edition use generated.kinds for supported assignments and rules.research for canonical JSON. A historical label in the profile cannot authorize interpretation. No automatic migration or fallback.",
     "edition": "version is the package version. format identifies this specification layout. It adds no field to an archive or message.",
-    "interfaces": "nao specification returns this index. Use --module NAME for a fragment, --resolve for the complete edition or both to resolve one module with its prerequisites. Use --resource PATH for original bytes from resources. The Rust API exposes specification::module, specification::resolve and specification::resource.",
+    "interfaces": "nao specification returns this index in data. Use --module NAME for a fragment, --resolve for the complete edition or both to resolve one module with its prerequisites. Use --resource PATH for a resource string. Select --raw for the original bytes of the index, a module or a resource. The Rust API exposes specification::module, specification::resolve and specification::resource.",
     "limits": "Use generated.capabilities for the native limits, method bindings, diagnostics and policy roles. max_items, max_links and related names refer to its science object. Numbers of bytes count octets. Science defaults are under science.default_limits and policy maxima under generated.science_ceilings. For portable methods use science.wasm. For .nao files use the archive object. Interpret each bound as inclusive unless stated otherwise.",
     "lookup": "Extract schema as a standalone JSON Schema document. Select a root by adding a local $ref, for example {\"$ref\":\"#/$defs/Document\"}. Use schema.$defs for fields and rules for their meaning. For a science Profile select Definition at fields.definition and Op at each step. Look up the corresponding type, op or test in rules.definitions, rules.instructions or rules.observations. For a Policy select Policy. SignedTestPolicy, SignedTestClaim, SignedTestArgument and SignedTestAssessment specialize the four documents in rules.signed_tests. SavedQuery is the canonical original_query, with all defaults materialized.",
     "name": "NAOME Research Evidence Protocol",
@@ -13,32 +13,41 @@
   "format": "naome-protocol/1",
   "modules": {
     "archive": {
-      "id": "1:1:ee6330ec6503ef2181d465f637f1511568d1db43ed8ccd597afd504037491f8c",
+      "id": "1:1:2aee942c805e3f74dab60beef35efcb7bdaabf3acf899e592c07a2c6145c4049",
       "path": "modules/archive.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "dbca71bedbdce9aec689e454227605906cc6a6fe20650a2081f8d3657136d648"
+      "sha256": "285ec9cfdbf150541790395b4a876ad3e51933e19ea5a3d4836c6adf1570cf9c"
     },
     "assessment": {
-      "id": "1:1:0711684ff1dd94a8e402e061a144a20c552e2c94a234cdca98cf49cee0322cbe",
+      "id": "1:1:af98c32e49986a5643e5d7ae32c9d659597dcafc1f7976e1a832bdbd4d4c12df",
       "path": "modules/assessment.json",
       "requires": [
         "corrections",
         "archive"
       ],
       "resources": [],
-      "sha256": "36087ff04cb3fa7b78ce1eeacd5b894ddc350f128ae9e1b0edf59c2304ff5d9d"
+      "sha256": "243f2f92936e268b495ff9472f4575892c7da54697b2fcf8d3a96cd356228db2"
+    },
+    "cli": {
+      "id": "1:1:dc41dc6f17a34aaacf7ac5ada17e1205a0f500fde3f6b202934207f698aa7219",
+      "path": "modules/cli.json",
+      "requires": [
+        "conformance"
+      ],
+      "resources": [],
+      "sha256": "4f886b878d96c84b33c940db09ffcb56b5ac541e17fabc8b964a28e97e17608f"
     },
     "conformance": {
-      "id": "1:1:a23cf39584450370cfb7e34d8c4d02607867b5b5ebd6b6dc6b9dc190efed572e",
+      "id": "1:1:2add97c8bbf9de4e3d17bb84dc2951a5f1a41895d01f7ca469cdf2bfb653135a",
       "path": "modules/conformance.json",
       "requires": [
         "assessment"
       ],
       "resources": [],
-      "sha256": "6d3d9e204319e698f6e02ab208da9582f7a414543c5a853a89c0547bb2abe91c"
+      "sha256": "c9874d594100eca541c4a8400fb30b6c93cd6e7344107baefbd8e905fb91545b"
     },
     "corrections": {
       "id": "1:1:1529cde762bce5d212e33f8c1981850820e40268112a869d64a690720f3745ee",
@@ -50,32 +59,32 @@
       "sha256": "8754605ece87ce5fae71b24b693da8f67b4d27eeedec0632022910adf251a533"
     },
     "encoding": {
-      "id": "1:1:d5edcea4c0206794d1125b0df652f1d4b8156e0af745c20857489f157cb7c1da",
+      "id": "1:1:480758a1e25b5f25826b79d678b8944daf144a2c99017b944ccd2134a27713fd",
       "path": "modules/encoding.json",
       "requires": [],
       "resources": [
         "kits/A.json",
         "kits/research-profile.txt"
       ],
-      "sha256": "d8479beeae4e80fe29ef1e63537ee9fa8ae16031ce7add6f0724c9f4158c787e"
+      "sha256": "9d935c18904b5906043e5de010216c92706f97095a9e13bc2d230bd28382459d"
     },
     "evidence": {
-      "id": "1:1:f41b05a65ce09e2dc8f03589ca05bad5af72c50fd64d2f24d27c66672b3c9d32",
+      "id": "1:1:eecd115a0bc533194f6cfe04ae9a1f86f53dc07052631f27f144e64ae635526b",
       "path": "modules/evidence.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "5e2e947605e23211c5f43e2226cb6d6c43190de4be0a8c4e149b0a8331d5a0ac"
+      "sha256": "aec8801d0ca11e67768d4b3105d377bd0acdf896671ad237e1ad6e7a3439d0db"
     },
     "science": {
-      "id": "1:1:2108871dbf7e247a8652426e333b57db98434a3de8b82d7296d549d2e0b66c3c",
+      "id": "1:1:a46bddc6a40fc4624c647b9718d24d924ea22f6f4153256382acd8e05d719dae",
       "path": "modules/science.json",
       "requires": [
         "evidence"
       ],
       "resources": [],
-      "sha256": "fa4e82df9860d1c87fb886b55c73edce0da8059a695a86d69b8714767f1bf770"
+      "sha256": "c03b224ecf04b489cc664f870ceaf4291111098fd510d8d8703b3e546a2d666f"
     }
   },
   "resources": {

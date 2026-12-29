@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, RoleKeys},
-    store::DependencyWalk,
+    store::Closure,
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -63,12 +63,12 @@ pub(super) struct LinkedUses<'a> {
     pub(super) witnesses: BTreeMap<Id, (Id, &'a AdmittedIdentity)>,
     affected: BTreeSet<Id>,
     pub(super) unknown: BTreeSet<Id>,
-    pub(super) evidence: DependencyWalk,
+    pub(super) evidence: Closure,
 }
 
 impl LinkedUses<'_> {
     pub(super) fn collect_into(self, frontier: &mut BTreeSet<Id>) -> BTreeSet<Id> {
-        frontier.extend(self.evidence.closure.frontier.into_keys());
+        frontier.extend(self.evidence.frontier.into_keys());
         frontier.extend(self.unknown);
         self.affected
     }
@@ -257,7 +257,7 @@ impl CalibrationIdentities {
         uses.evidence = evidence
             .horizon
             .evidence_walk(&[notice_id, signature], budget, |_, _| false);
-        if !uses.evidence.closure.frontier.is_empty() {
+        if !uses.evidence.frontier.is_empty() {
             uses.affected.clear();
         }
         Ok(uses)

@@ -166,8 +166,8 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
         "b.nao",
         &[
             "merge",
+            "--source",
             "proof.nao",
-            "--expected-head",
             head,
             "--member",
             &stream_id,
@@ -177,12 +177,9 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
     )?;
     assert_eq!(received[0], sent);
     let b = Archive::open_for_read(dir.path().join("b.nao"))?;
-    let merged = run("c.nao", &["merge", "a.nao", "--expected-head", head])?;
+    let merged = run("c.nao", &["merge", "--source", "a.nao", head])?;
     assert_eq!(merged[0]["complete"], true);
-    assert_eq!(
-        run("c.nao", &["merge", "a.nao", "--expected-head", head])?,
-        merged
-    );
+    assert_eq!(run("c.nao", &["merge", "--source", "a.nao", head])?, merged);
     let c = Archive::open_for_read(dir.path().join("c.nao"))?;
     assert_eq!(c.custody_range(head.parse()?, stream, 0, data.len())?, data);
     assert_eq!(b.resolve_head(head.parse()?, stream, "read")?, payload);
@@ -359,18 +356,10 @@ fn old_layouts_are_rejected_without_modifying_the_archive() -> Result<()> {
 
 #[test]
 fn rejected_files_neither_create_nor_consume_neighboring_journals() -> Result<()> {
-    use std::process::Command;
+    use support::cli::{explicit, failure};
     let dir = tempfile::tempdir()?;
-    let run = |db: &str, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_nao"))
-            .current_dir(dir.path())
-            .args(["--db", db])
-            .args(args)
-            .output()?;
-        assert!(!out.status.success());
-        let reply: serde_json::Value = serde_json::from_slice(&out.stderr)?;
-        assert!(reply["next_action"].is_string());
-        Ok::<_, anyhow::Error>(reply["code"].clone())
+    let run = |db: &str, args: &[&str]| -> Result<_> {
+        Ok(failure(&explicit(dir.path(), db, args).output()?)?["code"].take())
     };
     let wal = dir.path().join("log.nao");
     let a = Archive::open(&wal)?;

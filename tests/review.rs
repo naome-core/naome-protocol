@@ -78,6 +78,16 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
         "cases": [{"features":[feature],"receipt":trial.receipts[2],
                    "origin":"synthetic","partition":"study"}]
     });
+    let reject = |body: &serde_json::Value, display: &str| -> Result<()> {
+        assert!(serde_json::from_value::<ReviewRequest>(body.clone()).is_err());
+        std::fs::write(dir.path().join("request.json"), serde_json::to_vec(body)?)?;
+        let mut command = support::cli::explicit(dir.path(), &path, &["review", "request.json"]);
+        let issue = support::cli::failure(&command.output()?)?;
+        assert_eq!(issue["code"], "invalid_json");
+        assert!(issue["error"].as_str().unwrap().contains(display));
+        assert_eq!(std::fs::read(&path)?, before);
+        Ok(())
+    };
     for pointer in ["/independent_roles", "/cases/0/origin_attestations"] {
         let mut repeated = request.clone();
         repeated["cases"][0]["origin_attestations"] = json!([feature]);
@@ -87,14 +97,7 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
             .as_array_mut()
             .unwrap();
         set.push(set[0].clone());
-        assert!(serde_json::from_value::<ReviewRequest>(repeated.clone()).is_err());
-        std::fs::write(
-            dir.path().join("request.json"),
-            serde_json::to_vec(&repeated)?,
-        )?;
-        let error = support::run_json(dir.path(), &path, &["review", "request.json"]).unwrap_err();
-        assert!(error.to_string().contains("duplicate set member"));
-        assert_eq!(std::fs::read(&path)?, before);
+        reject(&repeated, "duplicate set member")?;
     }
     std::fs::write(
         dir.path().join("request.json"),
@@ -113,14 +116,7 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
         ("project", "optics"),
     ] {
         request[field] = json!(value);
-        assert!(serde_json::from_value::<ReviewRequest>(request.clone()).is_err());
-        std::fs::write(
-            dir.path().join("request.json"),
-            serde_json::to_vec(&request)?,
-        )?;
-        let err = support::run_json(dir.path(), &path, &["review", "request.json"]).unwrap_err();
-        assert!(err.to_string().contains("unknown field"));
-        assert_eq!(std::fs::read(&path)?, before);
+        reject(&request, "unknown field")?;
         request.as_object_mut().unwrap().remove(field);
     }
     Ok(())
@@ -165,15 +161,7 @@ fn cross_partition_exclusions_are_symmetric_and_ignore_ineligible_rows() -> Resu
                 )
             };
             let split = db.review_evidence(&request)?;
-            assert_eq!(
-                split
-                    .rows
-                    .iter()
-                    .filter(|row| row.rejection.is_none())
-                    .map(|row| row.receipt)
-                    .collect::<Vec<_>>(),
-                [case.receipts[2]]
-            );
+            assert_eq!(support::accepted_receipts(&split), [case.receipts[2]]);
             assert_eq!(split.rows.len(), order.len());
             for (row, index) in split.rows.iter().zip(order) {
                 assert_eq!(row.receipt, candidates[index].receipt);
@@ -400,15 +388,7 @@ fn current_review_follows_the_selected_origin_and_its_scoped_withdrawal() -> Res
             )
         };
         let review = archive.review_evidence(&request)?;
-        assert_eq!(
-            review
-                .rows
-                .iter()
-                .filter(|row| row.rejection.is_none())
-                .map(|row| row.receipt)
-                .collect::<Vec<_>>(),
-            [receipt]
-        );
+        assert_eq!(support::accepted_receipts(&review), [receipt]);
         if cases.len() == 2 {
             assert_rejected(&review.rows[0], RejectionCode::ReassessmentRequired);
         } else {
@@ -583,15 +563,7 @@ fn review_reuses_inventories_without_widening_query_budgets() -> Result<()> {
             .collect(),
     );
     let current = archive.review_evidence(&request)?;
-    assert_eq!(
-        current
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
-        receipts[..1]
-    );
+    assert_eq!(support::accepted_receipts(&current), receipts[..1]);
     for row in &current.rows[1..] {
         assert_rejected(row, RejectionCode::ReassessmentRequired);
     }
@@ -831,15 +803,7 @@ fn review_rejects_duplicate_targets_false_origins_and_superseded_receipts() -> R
     assert_rejected(&split.rows[0], RejectionCode::PartitionConflict);
     req.cases[1].partition = "first".into();
     let repeated = a.review_evidence(&req)?;
-    assert_eq!(
-        repeated
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
-        [i.receipts[2]]
-    );
+    assert_eq!(support::accepted_receipts(&repeated), [i.receipts[2]]);
     assert_rejected(&repeated.rows[1], RejectionCode::DuplicateCase);
 
     req.cases.push(Case {
@@ -1187,12 +1151,7 @@ fn check_outcome_cutoff(
         );
     } else {
         assert_eq!(
-            result
-                .rows
-                .iter()
-                .filter(|row| row.rejection.is_none())
-                .map(|row| row.receipt)
-                .collect::<Vec<_>>(),
+            support::accepted_receipts(&result),
             [request.cases[0].receipt]
         );
     }
@@ -1411,12 +1370,7 @@ fn withdrawing_json_outside_the_cutoff_does_not_block_a_distinct_outcome() -> Re
     archive.withdraw(unrelated)?;
     let result = archive.review_evidence(&request)?;
     assert_eq!(
-        result
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
+        support::accepted_receipts(&result),
         [request.cases[0].receipt]
     );
     Ok(())
@@ -1787,20 +1741,12 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
     let head = b.snapshot("ready", [source.id()?].into())?;
     let mut req = review_request(before, head.id()?, policy, checks);
     assert_eq!(
-        b.review_evidence(&req)?
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .count(),
+        support::accepted_receipts(&b.review_evidence(&req)?).len(),
         4
     );
     req.cases[0].features = vec![withheld];
     assert_eq!(
-        b.review_evidence(&req)?
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .count(),
+        support::accepted_receipts(&b.review_evidence(&req)?).len(),
         3
     );
     assert!(b.resolve_head(head.id()?, withheld, "read").is_err());

@@ -1,0 +1,4 @@
+kind: change
+body: Diagnostics identify committed stream prefixes, pending projection publication and failures writing a response. Interrupted assessment sessions report completed frames and saved receipts.
+custom:
+  area: CLI recovery

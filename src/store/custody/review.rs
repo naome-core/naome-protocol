@@ -9,15 +9,21 @@ pub struct Federation {
     pub heads: BTreeSet<Id>,
 }
 impl Federation {
+    pub const MAX_HEADS: usize = 64;
+    pub const BUDGET: std::ops::RangeInclusive<usize> = 1..=100_000;
+
     pub fn new(heads: BTreeSet<Id>) -> Result<Self> {
-        ensure!((1..=64).contains(&heads.len()), "invalid federation size");
+        ensure!(
+            (1..=Self::MAX_HEADS).contains(&heads.len()),
+            "invalid federation size"
+        );
         Ok(Self { heads })
     }
     pub fn id(&self) -> Result<Id> {
         Ok(Id::blob(&serde_json::to_vec(self)?))
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "standing", rename_all = "snake_case")]
 pub enum ReviewOutcome {
     Outside,
@@ -25,7 +31,7 @@ pub enum ReviewOutcome {
     Open { reason: ReviewOpenReason },
 }
 
-#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewOpenReason {
     #[error("missing pinned source")]
@@ -167,10 +173,10 @@ impl Federation {
         budget: usize,
         corrections: bool,
     ) -> Result<Review> {
-        ensure!((1..=100_000).contains(&budget), "invalid review budget");
+        crate::store::InvalidScanBudget::check(budget, Self::BUDGET)?;
         let mut notices = BTreeSet::new();
         let mut dependents = BTreeSet::new();
-        ensure!(stores.len() <= 64, "too many sources");
+        ensure!(stores.len() <= Self::MAX_HEADS, "too many sources");
         let mut ordered = stores.to_vec();
         ordered.sort_by_key(|(_, id)| *id);
         let stores = ordered.as_slice();
@@ -185,7 +191,7 @@ impl Federation {
         let mut inventories = Vec::new();
         let result = (|| -> Result<()> {
             ensure!(
-                (1..=64).contains(&self.heads.len())
+                (1..=Self::MAX_HEADS).contains(&self.heads.len())
                     && stores.len() == self.heads.len()
                     && stores.iter().map(|(_, id)| *id).collect::<BTreeSet<_>>() == self.heads,
                 ReviewOpenReason::MissingPinnedSource
@@ -364,7 +370,9 @@ impl Archive {
             &self.db,
             "SELECT data FROM custody_receipts WHERE id=?",
             [id],
-        )?;
+        )
+        .optional()?
+        .context(crate::store::ArchiveError::UnknownCustodyReceipt)?;
         id.verify(&data)?;
         Ok(data)
     }

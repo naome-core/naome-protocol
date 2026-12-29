@@ -9,7 +9,7 @@ use fixture::Investigation;
 use naome_protocol::{
     evaluation::{Query, Standing, assess},
     profile::{Document, Kind, Link},
-    review::{RejectionCode, ReviewRequest, ReviewRow},
+    review::{RejectionCode, Review, ReviewRequest, ReviewRow},
     store::{Archive, Snapshot},
     wire::Id,
 };
@@ -39,20 +39,20 @@ pub fn assert_rejected(row: &ReviewRow, code: RejectionCode) {
     );
 }
 
+/// Ordered receipt IDs of eligible rows, regardless of the scientific verdict.
+pub fn accepted_receipts(review: &Review) -> Vec<Id> {
+    review
+        .rows
+        .iter()
+        .filter(|row| row.rejection.is_none())
+        .map(|row| row.receipt)
+        .collect()
+}
+
 #[track_caller]
 pub fn assert_verified(db: &Archive, request: &ReviewRequest, expected: &[Id]) -> Result<()> {
     let report = db.review_evidence(request)?;
-    assert_eq!(
-        report
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
-        expected,
-        "{:?}",
-        report.rows
-    );
+    assert_eq!(accepted_receipts(&report), expected, "{:?}", report.rows);
     Ok(())
 }
 
@@ -108,26 +108,10 @@ pub fn with_argument(query: &Query, argument: Id) -> Query {
     }
 }
 
-/// Commands with an explicit database and JSON on standard output.
 #[cfg(feature = "cli")]
-pub fn run_json(
-    root: &std::path::Path,
-    db: impl AsRef<std::ffi::OsStr>,
-    args: &[&str],
-) -> Result<Value> {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
-        .current_dir(root)
-        .arg("--db")
-        .arg(db)
-        .args(args)
-        .output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
+pub mod cli;
+#[cfg(feature = "cli")]
+pub use cli::run_json;
 
 pub fn review_case(feature: Id, receipt: Id, partition: &str) -> naome_protocol::review::Case {
     naome_protocol::review::Case {

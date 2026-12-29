@@ -23,7 +23,8 @@ modules!(
     "science",
     "corrections",
     "assessment",
-    "conformance"
+    "conformance",
+    "cli"
 );
 
 /// Retrieve the exact profile or kit via its index-relative path.

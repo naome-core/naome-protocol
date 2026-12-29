@@ -12,11 +12,27 @@
         },
         "descriptor_bytes": 65536,
         "format": ".nao",
+        "gap_reasons": [
+          "absent",
+          "not_selected",
+          "withheld",
+          "missing_policy",
+          "unavailable_policy",
+          "withdrawn",
+          "locally_withdrawn",
+          "missing_history",
+          "external_reference"
+        ],
         "limits": {
           "bytes": 1073741824,
           "steps": 2000000
         },
         "manifest_bytes": 32768,
+        "next_actions": [
+          "obtain_missing_evidence",
+          "read_at_pinned_head",
+          "evaluate_under_local_policy"
+        ],
         "parents": 64,
         "retired_profiles": [
           "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df",
@@ -90,6 +106,7 @@
         "records": "For a newly added present record under a grant other than the public grant, increment opaque and skip record indexing. This prevents a proof page or unresolved list from revealing the endpoints of a private mapping. Other records consume their entire ordered edge count from archive.custody.indexed_edges, starting fresh for each delta. If insufficient, consume none, increment opaque and skip record indexing. Otherwise add arcs from record to each of profile, access and all edge targets, including for opaque records. Increment opaque once if research decoding fails, if the record is a Mapping or if a Notice has no source-version, target or calibration link. For every indexed and decoded Notice, even without those links, insert c/ for every input target. Preserve all prior bindings, including old stream dependencies.",
         "stream_blocks": "Measurement block i starts at i times custody.block_bytes. Only the final block can extend under the original access binding, preserving the old bytes as a prefix and staying within the block length. Keep the parent binding and all previous measurement dependencies. For a local extension require read access at the parent. During complete reconstruction verify each prefix against its parent binding using the selected head’s authorized bytes. Charge the repeated grant and prefix reads under accounting. Keep omissions at other heads unchanged."
       },
+      "dependency_frontier": "In Closure.frontier map each unresolved ID to its reasons in this order. Include step_budget when no step remains and depth_limit when the minimum depth exceeds the limit. Include both if both apply. Otherwise use unavailable_input alone for an unreadable or unverifiable dependency. No reason discloses whether a withheld object exists.",
       "file": "The only portable archive is a single SQLite 3 database with suffix .nao, UTF-8 text and application_id equal to generated.capabilities.archive.application_id. Use generated.archive_schema for all tables, indexes and triggers, including object admission order and withdrawal tracking. On each open compare all non-SQLite definitions by SQL tokens, ignoring layout, comments and ASCII case of bare identifiers and keywords. Reject extra, changed or absent definitions without altering the file. Ignore user_version. Never assume a layout from the filename. A closed file must be complete by itself. Use rollback journaling (SQLite header bytes 18 and 19 both equal to 1) and publish after commit and close. Reject an external log, including a neighboring WAL or shared-memory file, before SQLite can alter it. Only a working archive may use a SQLite rollback journal during a transaction or local recovery. A new destination must have no adjacent recovery files.",
       "grants": [
         "{\"purposes\":[\"read\"],\"version\":1}"
@@ -97,7 +114,7 @@
       "history": "A supplied manifest may carry a historical inventory. Report missing history for an absent descriptor or a descriptor alone. Otherwise verify its canonical descriptor, complete inventory and access paths. Reject missing or inconsistent pages of a supplied witness. A linked witness does not register a separate replay horizon. Check that the enclosing inventory covers the earlier one for replay. Enforce the intersection of historical and enclosing permissions, including in caches. Replaying a receipt directly needs its explicitly admitted original cut. Recompute at that cut under the current evaluator. Current joint review seals the exact union of explicitly chosen horizons. Use only permissions independently established by a selected parent. Preserve unavailable members as absent. Sort the parent IDs and group consecutive runs of at most archive.parents into intermediate joint cuts when necessary, carrying a final singleton unchanged. Retain the intermediate canonical manifests in archive_groups by their blob IDs. For a non-point view follow these headers recursively from its parents, verifying the ID and size of each supplied manifest. Their only purpose is tracing the original parents. A header grants no access, establishes no judgment and cannot serve as an independently admitted replay horizon. A parent without a header remains a reference.",
       "merge": "The caller supplies one independent pin per input and chooses full or point admission. Use stable source read views and one destination transaction across all selected files. Commit only after every input verifies. On failure roll back all changes. Identify a failing source with ArchiveInput, giving the zero-based source_index and its expected_head alongside the error code and next_action. After interruption recover the SQLite transaction and repeat the same request. Repeating an admitted view cannot widen permissions. Newly supplied compatible evidence can fill gaps. Local working tips never advance on merge. Automatic synchronization, delivery and network operation are outside the protocol.",
       "point": "The recipient chooses a point read explicitly and independently pins both the head and the requested member IDs. Accept one through custody.members distinct requested IDs. Check the descriptor and authenticate exact inventory and o/ paths for each ID, required profile, policy and the public root. Check the object, signature and policy as in admission. No entire inventory is necessary. A point file contains only those objects, their proofs and the bootstrap. It conveys no assertion about completeness. Record only read access under the exact head. Do not use the disclosed data to authorize other purposes, new horizons, derived rights or onward disclosure. A local independent grant remains separate.",
-      "report": "ArchiveReport describes the selected input. parents names its direct logical origins. supplied and omitted partition inventory. external_references counts cited record inputs and positioned stream references outside it, missing_histories counts unavailable linked descriptors. gaps samples up to custody.members distinct IDs. gaps_truncated signals further gaps. complete requires a full selection with every inventory member supplied, no missing historical descriptor and no external reference. It makes no claim of global completeness or scientific validity. Inspect next_action before use. used is the cost of this input. Return one report per input in order on merge.",
+      "report": "ArchiveReport describes the selected input. parents names its direct logical origins. supplied and omitted partition inventory. external_references counts cited record inputs and positioned stream references outside it, missing_histories counts unavailable linked descriptors. gaps samples up to custody.members distinct IDs using generated.capabilities.archive.gap_reasons. Distinguish an absent member, an unselected member (not_selected), withheld bytes, a missing_policy binding, unavailable_policy bytes, a withdrawn source, a locally_withdrawn copy, missing_history and an external_reference. Withheld covers intentional omission, point-only access and lack of read permission. Samples do not confer access. gaps_truncated signals further gaps. complete requires a full selection with every inventory member supplied, no missing historical descriptor and no external reference. It makes no claim of global completeness or scientific validity. Inspect next_action before use. used is the cost of this input. Return one report per input in order on merge.",
       "scopes": "An archive_omissions row denies the member at that head even when identical bytes exist elsewhere. A true objects.point_only flag excludes a member from ordinary local use. Order local deposits by objects.serial. When independent admission promotes a point-only object, assign a new serial above all earlier deposits so a continued snapshot includes it. A withdrawal sets data to NULL and advances the local withdrawal log exactly once. Bind a full local seal to the highest ordinary deposit serial and the latest withdrawal serial. These local serials start at one and do not enter any portable identity. archive_point_access binds the head, member and grant. issued distinguishes an original point disclosure from a local read admission and cannot prove access. Verify each incoming point independently. Use foreign scope flags only to restrict use. Require independent admission to promote a point member, and a verified supply under a particular pin to fill an omission there. An independently supplied complete local seal can fill omissions only at the exact commitment it creates. An explicit local append at the same child commitment supplies only the present members of its own batch. Do not clear omissions for inherited members outside the batch or at the parent. An omitted member leaves coverage at that pin incomplete for joint review, even if a successor reconstructed its inventory index. Reject conflicts of content or access in the recipient. A local withdrawal survives later merges. Permissions constrain conforming readers. They cannot prevent a holder of plaintext from copying it.",
       "selection": "A selected snapshot is a new commitment to the readable transitive closure of explicit roots, including their profiles and access descriptors. Extracting from an existing head keeps its commitment, source, full inventory and omissions. For root extraction include direct record references to the roots, the transitive inputs of selected records, signatures and notices including later responses to prior signatures or notices in that head. Include readable notices about omitted and external dependencies. Never traverse the private contents of a withheld record to expand a selection. An exclusion withholds the named member and all direct and indirect users of an excluded grant. Every custom grant depends on the public grant. A withheld or unreadable member supplies no bytes. Use a fresh database and install the new file without replacing an existing entry. Public metadata including IDs and source labels is visible. A private projection mapping remains only in the source.",
       "storage": "For an independently known manifest ID read heads.manifest by id, or derive it from a complete custody predecessor after reconstructing it independently. Use custody_heads.rebuilt to distinguish a descriptor alone (-1), a verified inventory and access paths (0) and a reconstructed index (1). A point disclosure and an unreconstructed predecessor supply only a descriptor with respect to the full inventory. Retain the strongest evidence independently verified at each pin. A foreign flag alone never substitutes for verification or the manifest of a partial view. Read custody_heads.data at the same ID for Head and compare the two commitments. Require canonical compact bytes and archive.descriptor_bytes at most. Read tree nodes by id in custody_pages and member content and access in objects. NULL data means local withdrawal. An explicitly withheld member may have no row in objects. A referenced input outside the inventory is external. A missing object inside it with no explicit omission, withdrawal or committed absence invalidates admission.",
@@ -147,6 +164,96 @@
           },
           {
             "const": "ambiguous_archive_path"
+          },
+          {
+            "const": "no_snapshot"
+          },
+          {
+            "const": "invalid_page_budget"
+          },
+          {
+            "const": "invalid_tip_limit"
+          },
+          {
+            "const": "invalid_capture"
+          },
+          {
+            "const": "expected_record"
+          },
+          {
+            "const": "unsupported_profile"
+          },
+          {
+            "const": "expected_question"
+          },
+          {
+            "const": "expected_notice"
+          },
+          {
+            "const": "missing_notice_target"
+          },
+          {
+            "const": "unsupported_review_policy"
+          },
+          {
+            "const": "unsupported_impact_policy"
+          },
+          {
+            "const": "expected_receipt"
+          },
+          {
+            "const": "unsupported_receipt_evaluator"
+          },
+          {
+            "const": "invalid_capture_context"
+          },
+          {
+            "const": "capture_access_conflict"
+          },
+          {
+            "const": "unknown_custody_receipt"
+          },
+          {
+            "const": "too_many_parents"
+          },
+          {
+            "const": "invalid_withdrawal"
+          },
+          {
+            "const": "unavailable_input"
+          },
+          {
+            "const": "invalid_object"
+          },
+          {
+            "const": "retired_profile"
+          },
+          {
+            "const": "object_conflict"
+          },
+          {
+            "const": "invalid_source_name"
+          },
+          {
+            "const": "invalid_custody_batch"
+          },
+          {
+            "const": "custody_batch_byte_limit"
+          },
+          {
+            "const": "custody_source_mismatch"
+          },
+          {
+            "const": "stream_conflict"
+          },
+          {
+            "const": "invalid_stream_block"
+          },
+          {
+            "const": "invalid_stream_range"
+          },
+          {
+            "const": "stream_range_limit"
           }
         ]
       },
@@ -224,7 +331,17 @@
           },
           "gaps": {
             "additionalProperties": {
-              "type": "string"
+              "enum": [
+                "absent",
+                "not_selected",
+                "withheld",
+                "missing_policy",
+                "unavailable_policy",
+                "withdrawn",
+                "locally_withdrawn",
+                "missing_history",
+                "external_reference"
+              ]
             },
             "maxProperties": 64,
             "propertyNames": {
@@ -245,7 +362,11 @@
             "$ref": "#/$defs/u64"
           },
           "next_action": {
-            "type": "string"
+            "enum": [
+              "obtain_missing_evidence",
+              "read_at_pinned_head",
+              "evaluate_under_local_policy"
+            ]
           },
           "omitted": {
             "$ref": "#/$defs/u64"
@@ -284,12 +405,53 @@
         ],
         "type": "object"
       },
+      "ArchiveStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "full_snapshot": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkingSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pending_objects": {
+            "$ref": "#/$defs/u64"
+          }
+        },
+        "required": [
+          "pending_objects"
+        ],
+        "type": "object"
+      },
+      "BlobDeposit": {
+        "additionalProperties": false,
+        "properties": {
+          "availability": {
+            "$ref": "#/$defs/ObjectAvailability"
+          },
+          "id": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "id",
+          "availability"
+        ],
+        "type": "object"
+      },
       "Closure": {
         "additionalProperties": false,
         "properties": {
           "frontier": {
             "additionalProperties": {
-              "type": "string"
+              "items": {
+                "$ref": "#/$defs/DependencyGap"
+              },
+              "type": "array"
             },
             "propertyNames": {
               "$ref": "#/$defs/Id"
@@ -309,6 +471,19 @@
           "frontier"
         ],
         "type": "object"
+      },
+      "DependencyGap": {
+        "oneOf": [
+          {
+            "const": "step_budget"
+          },
+          {
+            "const": "depth_limit"
+          },
+          {
+            "const": "unavailable_input"
+          }
+        ]
       },
       "Entry": {
         "items": false,
@@ -410,6 +585,26 @@
         ],
         "type": "object"
       },
+      "InvalidScanBudget": {
+        "additionalProperties": false,
+        "properties": {
+          "maximum": {
+            "$ref": "#/$defs/usize"
+          },
+          "minimum": {
+            "$ref": "#/$defs/usize"
+          },
+          "requested": {
+            "$ref": "#/$defs/usize"
+          }
+        },
+        "required": [
+          "requested",
+          "minimum",
+          "maximum"
+        ],
+        "type": "object"
+      },
       "Manifest": {
         "additionalProperties": false,
         "properties": {
@@ -473,6 +668,16 @@
         ],
         "type": "object"
       },
+      "ObjectAvailability": {
+        "oneOf": [
+          {
+            "const": "available"
+          },
+          {
+            "const": "withdrawn"
+          }
+        ]
+      },
       "Page": {
         "oneOf": [
           {
@@ -520,6 +725,26 @@
         "required": [
           "stream",
           "block"
+        ],
+        "type": "object"
+      },
+      "WorkingSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/Id"
+          },
+          "source": {
+            "type": "string"
+          },
+          "withdrawals_since": {
+            "$ref": "#/$defs/i64"
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "withdrawals_since"
         ],
         "type": "object"
       }

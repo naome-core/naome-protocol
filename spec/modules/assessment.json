@@ -76,7 +76,6 @@
       "notice search budget exhausted",
       "overlapping argument branch ranges",
       "plan or controlled release mismatch",
-      "positive page budget required",
       "previous receipt covers another target",
       "projection scope or scoring rule mismatch",
       "query target is not a claim",
@@ -167,7 +166,7 @@
       "assessment": "For assessment_limit_exceeded compare requested against maximum for field. For duplicate_argument remove the repeated argument. For duplicate_query_reference inspect field and id. Use AssessmentCoverage for a partial run and ReceiptReplay or Reassessment for historical comparison.",
       "evidence": "Use QuestionView.coverage_reasons for inquiry, Impact.frontier and unscanned for correction routing and ReviewRow.rejection for reuse. Never infer absence from an open search. In a QuestionView follow a readback backlink and its notices only after verifying the signature on the exact Occurrence in its scope and research-policy context. Report trust separately. A separately referenced premise can still be visible without a verified readback.",
       "science": "Use generated.capabilities.science_problems. The with_input group identifies a specific record in input. The without_input group has null input. For procedure verification use ExecutionFailure, for comparisons use TrialRejection.",
-      "scope": "Inspect structured fields before using a partial result. The CLI adds a human-readable error to failure objects. Match code independently of that text. Omit the display string when applying the tagged failure schemas. A command failure and an unfinished scientific check have different meanings."
+      "scope": "Inspect structured fields before using a partial result. Select only the fields of the relevant tagged domain error when validating its payload. The transport can include separate routing, source and display fields. A command failure and an unfinished scientific check have different meanings."
     },
     "methods": {
       "certified-hull": "Require a single projection edge to a Projection with a surviving projection attestation. Require matching subject, scope, declared event and mode, a nonblank unit equal to Claim.unit and equality of each threshold or band present on the Claim. Decode its nonempty ordered hull and use Claim.compare as specified by rules.metrology. A physical claim stays unresolved without the joint warrant.",
@@ -1528,6 +1527,23 @@
               "$ref": "#/$defs/QuestionRecord"
             },
             "type": "array"
+          },
+          "relation_operations": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/usize"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "relation_problems": {
+            "items": {
+              "$ref": "#/$defs/ProblemCode"
+            },
+            "type": "array",
+            "uniqueItems": true
           },
           "relations": {
             "items": {

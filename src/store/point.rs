@@ -30,7 +30,7 @@ impl Archive {
             ensure!(purpose == "read", super::ArchiveFailure::PointScope);
             let (bytes, access) = self
                 .raw_catalog_bytes(id)?
-                .context("unavailable point member")?;
+                .context(NotVisible("unavailable point member"))?;
             ensure!(access == proved, "point access changed");
             let descriptor = self
                 .descriptor(head, Descriptor::Header)?

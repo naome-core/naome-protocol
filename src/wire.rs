@@ -8,6 +8,18 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_DEPTH: usize = 48;
 pub(crate) const MAX_TERMS: usize = 500_000;
 
+/// The decoder stopped at a published wire bound before reaching a verdict.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecodeLimit {
+    #[error("byte budget exhausted")]
+    Bytes,
+    #[error("decoder budget exhausted")]
+    Depth,
+    #[error("decoder budget exhausted")]
+    Terms,
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Id {
     suite: u8,
@@ -17,7 +29,7 @@ pub struct Id {
 
 #[derive(thiserror::Error, Debug)]
 #[error("identity mismatch for {0}")]
-pub(crate) struct IdentityMismatch(Id);
+pub(crate) struct IdentityMismatch(pub(crate) Id);
 
 impl Id {
     fn new(suite: u8, class: u8, tag: &[u8], bytes: &[u8]) -> Self {
@@ -193,7 +205,7 @@ impl Term {
         out
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        ensure!(bytes.len() <= MAX_BYTES, "byte budget exhausted");
+        ensure!(bytes.len() <= MAX_BYTES, DecodeLimit::Bytes);
         let mut left = MAX_TERMS;
         let mut input = bytes;
         let mut canonical = true;
@@ -239,7 +251,8 @@ fn read_cbor(
     left: &mut usize,
     canonical: &mut bool,
 ) -> Result<Term> {
-    ensure!(depth <= MAX_DEPTH && *left > 0, "decoder budget exhausted");
+    ensure!(depth <= MAX_DEPTH, DecodeLimit::Depth);
+    ensure!(*left > 0, DecodeLimit::Terms);
     *left -= 1;
     let tag = take(input, 1)?[0];
     let n = match tag & 31 {
@@ -264,7 +277,7 @@ fn read_cbor(
         3 => Ok(Term::Text(std::str::from_utf8(take(input, len)?)?.into())),
         4 => {
             ensure!(len <= input.len(), "truncated array");
-            ensure!(len <= *left, "decoder budget exhausted");
+            ensure!(len <= *left, DecodeLimit::Terms);
             Ok(Term::Array(
                 (0..len)
                     .map(|_| read_cbor(input, depth + 1, left, canonical))

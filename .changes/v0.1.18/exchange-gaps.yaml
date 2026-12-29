@@ -1,0 +1,4 @@
+kind: change
+body: Capabilities and the archive report schema enumerate the existing reasons for missing archive members, policies, history and external references. Callers can check gaps against the codes supported by the running executable.
+custom:
+  area: Archive exchange

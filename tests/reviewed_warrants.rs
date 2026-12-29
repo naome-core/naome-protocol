@@ -1090,38 +1090,21 @@ fn reassessment_closes_only_the_resolved_review_condition_and_rejects_obsolete_r
     let after = db
         .snapshot_id("first signature", [view.id()?].into())?
         .to_string();
-    assert!(
-        cli(
-            root.path(),
-            &["replay", &legacy.to_string(), "--head", &after]
-        )
-        .is_err()
-    );
-    let status = cli(
-        root.path(),
-        &["replay", &alternate_copy.to_string(), "--head", &after],
-    )?;
+    let reject = |args: &[&str]| {
+        let out = support::cli::explicit(root.path(), "trial.nao", args).output()?;
+        support::cli::failure(&out)
+    };
+    for operation in ["replay", "reassess"] {
+        let issue = reject(&[operation, &legacy.to_string(), "--head", &after])?;
+        assert_eq!(issue["code"], "invalid_receipt");
+        assert_eq!(issue["field"], "original_transcript");
+    }
+    let copy = alternate_copy.to_string();
+    let status = cli(root.path(), &["replay", &copy, "--head", &after])?;
     assert_eq!(status["matches"], false);
-    assert!(
-        cli(
-            root.path(),
-            &[
-                "replay",
-                &alternate_copy.to_string(),
-                "--head",
-                &after,
-                "--require-match"
-            ]
-        )
-        .is_err()
-    );
-    assert!(
-        cli(
-            root.path(),
-            &["reassess", &legacy.to_string(), "--head", &after]
-        )
-        .is_err()
-    );
+    let issue = reject(&["replay", &copy, "--head", &after, "--require-match"])?;
+    assert_eq!(issue["code"], "replay_mismatch");
+    assert_eq!(issue["data"], status);
     assert_eq!(
         cli(
             root.path(),

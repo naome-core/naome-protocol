@@ -16,7 +16,13 @@ fn references(schema: &Value, node: &Value) {
     }
     match node {
         Value::Array(values) => values.iter().for_each(|v| references(schema, v)),
-        Value::Object(props) => props.values().for_each(|v| references(schema, v)),
+        Value::Object(props) => {
+            for (key, value) in props {
+                if key != "const" {
+                    references(schema, value);
+                }
+            }
+        }
         _ => (),
     }
 }
@@ -114,9 +120,9 @@ mod publication {
         process::Command,
     };
 
-    fn run(command: &str) -> Vec<u8> {
+    pub(super) fn run(args: &[&str]) -> Vec<u8> {
         let output = Command::new(env!("CARGO_BIN_EXE_nao"))
-            .arg(command)
+            .args(args)
             .env_remove("NAO_ARCHIVE")
             .output()
             .unwrap();
@@ -130,19 +136,16 @@ mod publication {
 
     fn render() -> BTreeMap<String, (&'static [u8], Vec<u8>)> {
         let mut spec: Value = serde_json::from_slice(SPECIFICATION).unwrap();
-        let mut caps: Value = serde_json::from_slice(&run("capabilities")).unwrap();
+        let mut caps =
+            serde_json::from_slice::<Value>(&run(&["capabilities"])).unwrap()["data"].take();
         assert_eq!(caps["specification"]["path"], SPECIFICATION_PATH);
         assert_eq!(
             caps["specification"]["id"],
             Id::blob(SPECIFICATION).to_string()
         );
-        assert_eq!(caps["science"]["specification"], SPECIFICATION_PATH);
-        // Exclude the circular self reference and CLI-only locations.
+        assert!(caps["science"].get("specification").is_none());
+        // Exclude the circular self reference.
         caps.as_object_mut().unwrap().remove("specification");
-        caps["science"]
-            .as_object_mut()
-            .unwrap()
-            .remove("specification");
         spec["version"] = caps.as_object_mut().unwrap().remove("version").unwrap();
         let kinds = Kind::value_variants()
             .iter()
@@ -176,9 +179,9 @@ mod publication {
             let owner = match key.as_str() {
                 "public" | "kits" | "wire_limits" | "profile" => "encoding",
                 "archive" => "archive",
+                "cli" => "cli",
                 "science" | "science_problems" => "science",
-                "assessment_limits" | "notice_coverage" | "argument_bindings"
-                | "argument_methods" => "evidence",
+                "assessment_limits" | "notice_coverage" | "argument_bindings" => "evidence",
                 _ => "assessment",
             };
             module!(owner)["generated"]["capabilities"][key] = value.clone();
@@ -262,7 +265,7 @@ mod publication {
                 "stale {path}: cargo test --locked --test specification publication::regenerate -- --ignored --exact"
             );
         }
-        assert!(run("specification") == SPECIFICATION);
+        assert!(run(&["specification", "--raw"]) == SPECIFICATION);
         let spec = specification::resolve(None).unwrap();
         let caps = &spec["generated"]["capabilities"];
         assert_eq!(
@@ -280,10 +283,10 @@ mod publication {
                 .cloned()
                 .collect::<BTreeSet<_>>()
         };
-        let methods: BTreeSet<String> =
-            serde_json::from_value(caps["argument_methods"].clone()).unwrap();
-        assert_eq!(methods, keys(&caps["argument_bindings"]));
-        assert_eq!(methods, keys(&spec["rules"]["methods"]));
+        assert_eq!(
+            keys(&caps["argument_bindings"]),
+            keys(&spec["rules"]["methods"])
+        );
         let science = &caps["science"];
         let rules = &spec["rules"];
         let facts = &science["synthesis_facts"];

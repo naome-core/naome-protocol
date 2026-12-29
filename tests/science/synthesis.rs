@@ -173,12 +173,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         assert!(!current.applicable_notices.contains(&superseded));
         let extraction = db.review_evidence(&request)?;
         assert_eq!(
-            extraction
-                .rows
-                .iter()
-                .filter(|row| row.rejection.is_none())
-                .map(|row| row.receipt)
-                .collect::<Vec<_>>(),
+            support::accepted_receipts(&extraction),
             [receipt],
             "{:?}",
             extraction.rows
@@ -242,15 +237,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         standing: ReviewStanding::Historical,
         ..request
     })?;
-    assert_eq!(
-        historical
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
-        [receipt]
-    );
+    assert_eq!(support::accepted_receipts(&historical), [receipt]);
 
     // Neither individual argument uses the aggregation method or series.
     // Their exact versions are active premises of the synthesis alone.

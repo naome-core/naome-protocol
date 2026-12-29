@@ -106,6 +106,19 @@
         ],
         "type": "object"
       },
+      "DecodeLimit": {
+        "oneOf": [
+          {
+            "const": "bytes"
+          },
+          {
+            "const": "depth"
+          },
+          {
+            "const": "terms"
+          }
+        ]
+      },
       "Document": {
         "additionalProperties": false,
         "properties": {

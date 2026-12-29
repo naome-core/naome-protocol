@@ -2,6 +2,7 @@
   "rules": {
     "conformance": {
       "checks": "Within each argument's check range, match every required entry to a distinct check with the same test and status and all listed input IDs. Accept any complete assignment regardless of order, even for overlapping input sets. Decode each expected and submitted branch as ReceiptBranch. Compare their typed values and preserve multiplicity across branches. Reject extra or contradictory instances, including checks outside their argument. A signed-tests assessment can use a protocol test name. Match a local check to its adjudicated entry within the argument. Its first input identifies the signed assessment or the claim awaiting a check. A visible notice as first input still requires a notice witness. Other tests may supplement the evidence. Include argument IDs, check inputs and each citation's record and source in dependencies.",
+      "disagreements": "For an evidence mismatch report the first failed comparison per case in evidence_failures, independently of verdict differences. Each EvidenceFailure has a code. A check index counts from zero in the submitted receipt. A null branch-count argument denotes the total across all arguments. Missing and unexpected tasks use their complete OpenTaskKey, without display messages.",
       "documents": {
         "archive": ".nao",
         "cases.json": "Cases",
@@ -25,6 +26,7 @@
         "Use \"warrant criterion PROFILE/NAME\" or \"warrant criterion PROFILE/CONDITION/NAME\" with the actual IDs and name. For a review-criterion task without a review entry require an unknown check. A missing review uses [argument, condition] or [argument, profile] for an unconditional criterion and has no signature check. A submitted review that failed verification requires the key to specify the exact criterion inputs [argument, profile, review]. If the signature passed before source verification failed, require its pass check with exact [argument, profile, review, signature] in the key as well. Neither failure supplies a review entry.",
         "Use the same admitted signature in the review entry and check. Compare source IDs as sets and include them in dependencies. Multiple locators in one source remain part of the signed record. Translated explanations do not affect grading. Reject missing, extra or contradictory notice and review checks. Byte-identical receipts also require the native transcript encoding."
       ],
+      "suite_failure": "A SuiteFailure rejects the request before a grade is issued. Compare evidence names with case names first, then submissions. For suite_inventory_mismatch identify the document and report the first missing and first unexpected case in sorted order when present. A conflicting pin identifies the archive, first head and differing head in case order.",
       "verdict": "An incomplete horizon gives unknown. With a complete horizon, an issued primary scientific judgment gives judgment and an open one gives unknown. Compare the entire judgment with the key even when the labels agree. Otherwise use the claim standing if present, or the distinct branch scores in lexical order joined by +, using unknown when there are no scores. Reject labels outside Verdict. For a submitted judgment or a combination of scores that differs from the expected label, count the case in other_disagreements. A different judgment with the same label is an evidence failure.",
       "work": "Use a nonempty catalogue. For both execution and grading require a nonblank family and a single head per archive filename across the catalogue. Charge (1 + argument count) times max(1,budget) plus comparison-receipt count and required-notice count per query, plus max(1,budget) for each judgment or synthesis link, including every qualified synthesis. Sum declared byte limits. Bound the total distinct archive bytes independently."
     }
@@ -57,6 +59,354 @@
         },
         "minProperties": 1,
         "type": "object"
+      },
+      "EvidenceFailure": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "incomplete_horizon"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "examined_arguments_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "query_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_argument_ranges"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_interpretation"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "judgment_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "interpretation_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "missing_dependency"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "unexpected_check"
+              },
+              "index": {
+                "$ref": "#/$defs/usize"
+              },
+              "test": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "index",
+              "test",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "argument": {
+                "$ref": "#/$defs/Id"
+              },
+              "code": {
+                "const": "missing_check"
+              },
+              "status": {
+                "$ref": "#/$defs/Status"
+              },
+              "test": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "argument",
+              "test",
+              "status",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "empty_task_message"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "open_tasks_mismatch"
+              },
+              "missing": {
+                "items": {
+                  "$ref": "#/$defs/OpenTaskKey"
+                },
+                "type": "array"
+              },
+              "unexpected": {
+                "items": {
+                  "$ref": "#/$defs/OpenTaskKey"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "missing",
+              "unexpected",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "argument": {
+                "$ref": "#/$defs/Id"
+              },
+              "code": {
+                "const": "argument_mismatch"
+              }
+            },
+            "required": [
+              "argument",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "argument": {
+                "$ref": "#/$defs/Id"
+              },
+              "code": {
+                "const": "source_mismatch"
+              }
+            },
+            "required": [
+              "argument",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "claim_standing_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "argument": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Id"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "code": {
+                "const": "branch_count_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "argument": {
+                "$ref": "#/$defs/Id"
+              },
+              "code": {
+                "const": "branch_mismatch"
+              }
+            },
+            "required": [
+              "argument",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "notice_classification_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "notices_mismatch"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "argument": {
+                "$ref": "#/$defs/Id"
+              },
+              "code": {
+                "const": "invalid_notice_exclusion"
+              }
+            },
+            "required": [
+              "argument",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_notice_authority"
+              },
+              "notice": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "required": [
+              "notice",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "argument": {
+                "$ref": "#/$defs/Id"
+              },
+              "code": {
+                "const": "review_mismatch"
+              }
+            },
+            "required": [
+              "argument",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "unexpected_witness_check"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "ExpectedArgument": {
         "additionalProperties": false,
@@ -352,7 +702,7 @@
           },
           "evidence_failures": {
             "additionalProperties": {
-              "type": "string"
+              "$ref": "#/$defs/EvidenceFailure"
             },
             "type": "object"
           },
@@ -418,7 +768,7 @@
           },
           "evidence_failures": {
             "additionalProperties": {
-              "type": "string"
+              "$ref": "#/$defs/EvidenceFailure"
             },
             "type": "object"
           },
@@ -430,9 +780,6 @@
           },
           "incorrect_rejection": {
             "$ref": "#/$defs/usize"
-          },
-          "mode": {
-            "const": "receipts"
           },
           "other_disagreements": {
             "items": {
@@ -457,8 +804,7 @@
           "other_disagreements",
           "differences",
           "by_family",
-          "suite_id",
-          "mode"
+          "suite_id"
         ],
         "type": "object"
       },
@@ -527,12 +873,213 @@
         ],
         "type": "object"
       },
+      "SuiteDocument": {
+        "oneOf": [
+          {
+            "const": "evidence"
+          },
+          {
+            "const": "submissions"
+          }
+        ]
+      },
+      "SuiteFailure": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "empty_suite"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "suite_inventory_mismatch"
+              },
+              "document": {
+                "$ref": "#/$defs/SuiteDocument"
+              },
+              "missing_case": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "unexpected_case": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "document",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "case": {
+                "type": "string"
+              },
+              "code": {
+                "const": "empty_case_family"
+              }
+            },
+            "required": [
+              "case",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "case": {
+                "type": "string"
+              },
+              "code": {
+                "const": "unknown_verdict"
+              }
+            },
+            "required": [
+              "case",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "case": {
+                "type": "string"
+              },
+              "code": {
+                "const": "missing_expected_checks"
+              }
+            },
+            "required": [
+              "case",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "case": {
+                "type": "string"
+              },
+              "code": {
+                "const": "invalid_expected_arguments"
+              }
+            },
+            "required": [
+              "case",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "const": "invalid_suite_file"
+              },
+              "file": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "file",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "archive": {
+                "type": "string"
+              },
+              "code": {
+                "const": "invalid_suite_archive_name"
+              }
+            },
+            "required": [
+              "archive",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "actual_head": {
+                "$ref": "#/$defs/Id"
+              },
+              "archive": {
+                "type": "string"
+              },
+              "code": {
+                "const": "conflicting_suite_pins"
+              },
+              "expected_head": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "required": [
+              "archive",
+              "expected_head",
+              "actual_head",
+              "code"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "SuiteKey": {
         "additionalProperties": {
           "$ref": "#/$defs/ExpectedEvidence"
         },
         "minProperties": 1,
         "type": "object"
+      },
+      "SuiteLimit": {
+        "oneOf": [
+          {
+            "const": "total_steps"
+          },
+          {
+            "const": "evaluation_bytes"
+          },
+          {
+            "const": "archive_bytes"
+          },
+          {
+            "const": "single_archive_bytes"
+          },
+          {
+            "const": "report_bytes"
+          }
+        ]
       },
       "Verdict": {
         "oneOf": [

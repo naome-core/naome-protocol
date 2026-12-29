@@ -221,7 +221,7 @@ impl<'a> InventoryReader<'a> {
         roots: &[Id],
         budget: usize,
         value_only: impl FnMut(Id, &Record) -> bool,
-    ) -> super::DependencyWalk {
+    ) -> super::Closure {
         self.archive
             .dependency_walk(roots, budget, super::EVIDENCE_DEPTH, value_only, |key| {
                 Ok(self.resolve(key)?.0)
@@ -371,13 +371,16 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn resolve_with(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
-        ensure!(self.contains(id)?, "outside snapshot");
+        ensure!(self.contains(id)?, super::NotVisible("outside snapshot"));
         self.resolve_visited(id, usage)
     }
 
     /// The caller has just visited this member in a verified inventory walk.
     pub(super) fn resolve_visited(&self, id: Id, usage: AccessUse<'_>) -> Result<(Vec<u8>, Id)> {
-        let (bytes, access) = self.archive.raw_catalog_bytes(id)?.context("unavailable")?;
+        let (bytes, access) = self
+            .archive
+            .raw_catalog_bytes(id)?
+            .context(super::NotVisible("unavailable"))?;
         self.check_scope(id, access, matches!(usage, AccessUse::Purpose("read")))?;
         self.archive
             .check_scoped_access(access, |policy| usage.permits(policy))?;
@@ -436,7 +439,7 @@ impl<'a> InventoryReader<'a> {
         Ok(self
             .archive
             .raw_catalog_bytes(id)?
-            .context("unavailable")?
+            .context(super::NotVisible("unavailable"))?
             .0)
     }
 
@@ -453,7 +456,7 @@ impl<'a> InventoryReader<'a> {
             budget.read_policies.insert(access, permitted);
             permitted
         };
-        ensure!(permitted, "use withheld");
+        ensure!(permitted, super::NotVisible("use withheld"));
         Ok(())
     }
 
@@ -464,15 +467,13 @@ impl<'a> InventoryReader<'a> {
         budget: usize,
         depth: usize,
     ) -> super::Closure {
-        self.archive
-            .dependency_walk(
-                roots,
-                budget,
-                depth,
-                |_, _| false,
-                |key| Ok(self.resolve_for(key, purpose)?.0),
-            )
-            .closure
+        self.archive.dependency_walk(
+            roots,
+            budget,
+            depth,
+            |_, _| false,
+            |key| Ok(self.resolve_for(key, purpose)?.0),
+        )
     }
 
     pub(crate) fn readable(&self, id: Id) -> Result<Id> {
@@ -562,7 +563,7 @@ impl<'a> InventoryReader<'a> {
         budget: usize,
         after: Option<RecordCursor>,
     ) -> Result<Page> {
-        ensure!(budget > 0, "positive page budget required");
+        ensure!(budget > 0, super::ArchiveError::InvalidPageBudget);
         let mut page = Page {
             head: self.id()?,
             ids: Vec::new(),
@@ -795,7 +796,7 @@ impl Archive {
                 (SELECT id FROM heads ORDER BY rowid LIMIT 1))",
             [],
         )?
-        .context("no archive snapshot")
+        .context(super::ArchiveError::NoSnapshot)
     }
 
     /// Describe the current local work without sealing a new snapshot.
@@ -951,7 +952,7 @@ impl Archive {
             limits.charge(self.size(id)?)?;
             let (bytes, access) = self
                 .raw(id)?
-                .context("selected object or dependency is unavailable")?;
+                .context(super::ArchiveError::UnavailableInput)?;
             limits.charge(self.size(access)?)?;
             self.check_access(access, |policy| allows(policy, "read"))?;
             let record = id.is_record().then(|| Record::decode(&bytes)).transpose()?;
@@ -1071,8 +1072,8 @@ mod tests {
                 Ok(bytes)
             },
         );
-        assert_eq!(walk.closure.visited, [a, b].into());
-        assert!(walk.closure.frontier.is_empty());
+        assert_eq!(walk.visited, [a, b].into());
+        assert!(walk.frontier.is_empty());
         writer.withdraw(b)?;
         let later = reader.explain(&cut, &roots, "read", 2, 0);
         assert_eq!(later.visited, [a].into());

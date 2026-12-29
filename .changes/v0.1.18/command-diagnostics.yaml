@@ -1,0 +1,5 @@
+kind: upgrade
+body: Command and assessment session failures report status, code and next_action. Argument failures identify the parser condition and available argument names. The Rust ArchiveError enum distinguishes more input, archive and budget failures.
+custom:
+  area: CLI diagnostics
+  action: Handle the new ArchiveError cases and keep a fallback arm for this non-exhaustive Rust enum. Use code and next_action, including specify_enclosing_snapshot for receipt_horizon_not_admitted and create_snapshot for no_full_tip. Use domain to distinguish scientific input from execution verification.

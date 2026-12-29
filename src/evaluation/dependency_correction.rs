@@ -74,9 +74,7 @@ impl<'a> DependencyCorrection<'a> {
         {
             return None;
         }
-        let walk = horizon
-            .evidence_walk(&[method], budget, |_, _| false)
-            .closure;
+        let walk = horizon.evidence_walk(&[method], budget, |_, _| false);
         walk.frontier.is_empty().then_some(walk.visited)
     }
 
@@ -113,8 +111,7 @@ impl<'a> DependencyCorrection<'a> {
                     .collect())
             },
         )
-        .ok()?
-        .closure;
+        .ok()?;
         active.frontier.is_empty().then_some(active.visited)
     }
 

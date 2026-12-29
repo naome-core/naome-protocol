@@ -136,7 +136,7 @@ struct ReviewTrust {
 fn policy_keys(policy: &Document) -> Result<crate::profile::RoleKeys> {
     ensure!(
         policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-        "unsupported review policy"
+        crate::store::ArchiveError::UnsupportedReviewPolicy
     );
     policy.role_keys()
 }
@@ -428,20 +428,18 @@ impl Reviewer<'_> {
             });
             active.insert(id, links);
         };
-        let features = store
-            .dependency_walk(
-                &ex.features,
-                self.before.snapshot.objects.len(),
-                crate::store::EVIDENCE_DEPTH,
-                |id, record| {
-                    if !roles.is_empty() {
-                        include(id, record, Document::decode(record));
-                    }
-                    false
-                },
-                |id| self.before.resolve(id),
-            )
-            .closure;
+        let features = store.dependency_walk(
+            &ex.features,
+            self.before.snapshot.objects.len(),
+            crate::store::EVIDENCE_DEPTH,
+            |id, record| {
+                if !roles.is_empty() {
+                    include(id, record, Document::decode(record));
+                }
+                false
+            },
+            |id| self.before.resolve(id),
+        );
         // The replay just reverified these exact reads. The review still needs
         // fresh read permission for every block.
         let mut reads = BTreeSet::new();
@@ -470,8 +468,7 @@ impl Reviewer<'_> {
                 }
                 Ok(())
             },
-        )?
-        .closure;
+        )?;
         ensure!(
             features.frontier.is_empty() && closure.frontier.is_empty(),
             InputUnavailable.reason("unavailable, late, or prohibited review input")

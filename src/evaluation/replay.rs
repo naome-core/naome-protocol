@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     profile::{Document, Kind},
-    store::{Archive, InventoryReader, Snapshot},
+    store::{Archive, ArchiveError, InventoryReader, Snapshot},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -207,16 +207,36 @@ pub(crate) fn rebuild_receipt(
     })
 }
 
+/// Which part of a native receipt failed to decode. Preserve the underlying
+/// display string because it can be recorded in a delegated assessment.
+#[derive(Debug)]
+pub struct InvalidReceipt {
+    pub field: &'static str,
+    detail: anyhow::Error,
+}
+
+impl std::fmt::Display for InvalidReceipt {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.detail, out)
+    }
+}
+
+impl std::error::Error for InvalidReceipt {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.detail.source()
+    }
+}
+
 pub(crate) fn native_assessment_query(document: &Document) -> Result<Query> {
     ensure!(
         document.kind == Kind::Assessment,
-        "expected an assessment receipt"
+        ArchiveError::ExpectedReceipt
     );
     ensure!(
-        document.field::<&str>("evaluator")? == super::EVALUATOR_ID,
-        "unsupported receipt evaluator"
+        document.receipt_field::<&str>("evaluator")? == super::EVALUATOR_ID,
+        ArchiveError::UnsupportedReceiptEvaluator
     );
-    let query = Query::try_from(document.field::<super::QueryInput>("original_query")?)?;
+    let query = Query::try_from(document.receipt_field::<super::QueryInput>("original_query")?)?;
     validate_query(&query)?;
     Ok(query)
 }
@@ -317,7 +337,12 @@ impl Document {
     // The branch and value decoders already preserve exact numeric tokens.
     // Read the surrounding receipt directly from the archived field tree.
     fn transcript(&self) -> Result<Receipt> {
-        self.field("original_transcript")
+        self.receipt_field("original_transcript")
+    }
+
+    fn receipt_field<'a, T: serde::Deserialize<'a>>(&'a self, field: &'static str) -> Result<T> {
+        self.field(field)
+            .map_err(|detail| InvalidReceipt { field, detail }.into())
     }
 
     /// An assessment without a scientific result can forward checked scores.
@@ -362,7 +387,10 @@ impl Archive {
             None => self.read_with(id, |key| self.resolve_local(key))?,
         };
         let query = native_assessment_query(&recorded)?;
-        let head = recorded.one("snapshot")?;
+        let head = recorded.one("snapshot").map_err(|detail| InvalidReceipt {
+            field: "snapshot",
+            detail,
+        })?;
         let historical = match view.as_mut() {
             Some(view) => view.receipt_horizon(head)?,
             None => self.local_receipt_horizon(head)?,

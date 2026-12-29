@@ -1,5 +1,32 @@
 use super::*;
-use naome_protocol::science::Permissions;
+use naome_protocol::science::{Permissions, ProblemCode};
+
+#[cfg(feature = "cli")]
+fn check_routing(
+    source: &Archive,
+    view: &naome_protocol::evaluation::QuestionView,
+    budget: usize,
+    action: &str,
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("peer.nao");
+    Archive::open(&path)?.merge_head(source, view.head)?;
+    let reply = support::cli::Cli(&path, dir.path()).report(&[
+        "question",
+        &view.question.to_string(),
+        "--head",
+        &view.head.to_string(),
+        "--policy",
+        &view.policy.unwrap().to_string(),
+        "--budget",
+        &budget.to_string(),
+    ])?;
+    assert_eq!(
+        reply,
+        json!({"status":"partial","next_action":action,"effect":"none","data":view})
+    );
+    Ok(())
+}
 
 #[test]
 fn a_relation_cannot_consume_the_binding_of_a_structured_claim() -> Result<()> {
@@ -199,6 +226,9 @@ fn one_relation_filters_navigation_binds_typed_data_and_tests_an_edge() -> Resul
         .db
         .question_with_policy(Some(incomplete), question, 1000, Some(policy))?;
     assert!(view.limited_coverage && view.relations.len() == 3);
+    assert_eq!(view.relation_problems, [ProblemCode::Invalid].into());
+    #[cfg(feature = "cli")]
+    check_routing(&study.db, &view, 1000, "check_input")?;
     assert!(
         view.coverage_reasons
             .contains(&naome_protocol::evaluation::QuestionCoverageReason::RelationUnknown)
@@ -513,11 +543,15 @@ fn an_observation_unit_uses_the_question_definition_cache() -> Result<()> {
             assert!(
                 limited.relations.is_empty() && limited.coverage_reasons.contains(&RelationUnknown)
             );
+            assert_eq!(limited.relation_problems, [ProblemCode::Budget].into());
+            assert_eq!(limited.relation_operations, Some(operations - 1));
             let exact = db.question_with_policy(Some(head), q, operations, Some(policy))?;
             assert!(
                 !exact.coverage_reasons.contains(&RelationUnknown),
                 "{value} at {operations}"
             );
+            assert_eq!(exact.relation_operations, Some(operations));
+            assert!(exact.relation_problems.is_empty());
             assert!(exact.relations.iter().map(|r| r.from).eq([sample]));
         }
         let second = study.put(
@@ -534,6 +568,7 @@ fn an_observation_unit_uses_the_question_definition_cache() -> Result<()> {
         let two = study
             .db
             .question_with_policy(Some(head), q, operations + 8, Some(policy))?;
+        assert_eq!(two.relation_operations, Some(operations + 8));
         assert!(!two.coverage_reasons.contains(&RelationUnknown));
         assert_eq!(
             two.relations
@@ -546,6 +581,8 @@ fn an_observation_unit_uses_the_question_definition_cache() -> Result<()> {
             .db
             .question_with_policy(Some(head), q, operations + 7, Some(policy))?;
         assert!(short.coverage_reasons.contains(&RelationUnknown) && short.relations.len() == 1);
+        #[cfg(feature = "cli")]
+        check_routing(&study.db, &short, operations + 7, "increase_budget")?;
     }
     Ok(())
 }

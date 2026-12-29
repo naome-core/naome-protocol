@@ -4,41 +4,42 @@ use crate::store::custody::{BATCH_BYTES, BLOCK, Federation, Item, MEMBERS, Posit
 use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
 
-// DeferredArgs constructs this command group outside the top-level parser's stack frame.
-impl clap::Args for Command {
-    fn augment_args(cmd: clap::Command) -> clap::Command {
-        Self::augment_subcommands(cmd.subcommand_required(true))
-    }
-    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
-        Self::augment_subcommands_for_update(cmd)
-    }
-}
+pub(super) const JSON_LIMIT: usize = 64 * 1024;
 
 #[derive(Subcommand)]
-pub enum Command {
+pub(super) enum Command {
     /// Admit up to 64 members from a JSON array of {id,access,position,file}.
+    #[command(add = Contract::new(
+        ArchiveAccess::CreateOrWrite, Effect::BatchAdmitted, Retry::UseOriginalParent, "Admission"
+    ))]
     Append {
         source: String,
         /// JSON manifest file, or - for standard input. Member paths are relative to the manifest directory or the working directory for stdin.
-        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        #[arg(unless = &["file", "record", "access", "expected"], conflicts_with = "file")]
+        #[arg(add = FileRole::Json { schema: "CustodyManifest" })]
         manifest: Option<PathBuf>,
         /// Admit one file. Use --record for an encoded scientific record.
         #[arg(long)]
+        #[arg(add = FileRole::Member)]
         file: Option<PathBuf>,
-        #[arg(long, requires = "file")]
+        #[arg(long, needs = "file")]
         record: bool,
-        #[arg(long, requires = "file")]
+        #[arg(long, needs = "file")]
         expected: Option<Id>,
-        #[arg(long, requires = "file")]
+        #[arg(long, needs = "file")]
         access: Option<Id>,
         #[arg(long)]
         parent: Option<Id>,
     },
     /// Capture a file in committed batches. Retry with the same file, parent and offset.
     /// length and sha256 describe the input file. start_offset and end_offset locate its bytes.
+    #[command(add = Contract::new(
+        ArchiveAccess::Write, Effect::StreamAppended, Retry::UseOriginalParent, "StreamCapture"
+    ))]
     Capture {
         source: String,
         stream: Id,
+        #[arg(add = FileRole::Bytes)]
         file: PathBuf,
         #[arg(long)]
         parent: Id,
@@ -50,6 +51,7 @@ pub enum Command {
         access: Option<Id>,
     },
     /// List private branch tips for one local source.
+    #[command(add = Contract::read("IdList"))]
     Tips {
         source: String,
         #[arg(long)]
@@ -58,8 +60,10 @@ pub enum Command {
         limit: usize,
     },
     /// Inspect a locally retained structural review receipt.
+    #[command(add = Contract::read("CustodyReceipt"))]
     Receipt { id: Id },
     /// Inspect a locally reconstructed custody descriptor.
+    #[command(add = Contract::read("Head").when("manifest", Contract::read("Manifest")))]
     Head {
         head: Id,
         /// Verify only the snapshot manifest, including intermediate parents of a joint view.
@@ -67,17 +71,22 @@ pub enum Command {
         manifest: bool,
     },
     /// Read exactly the selected byte range into a new file.
+    #[command(add = Contract::publish("Empty"))]
     Range {
         head: Id,
         stream: Id,
         offset: u64,
         length: usize,
+        #[arg(add = FileRole::NewFile)]
         output: PathBuf,
     },
     /// Trace declared dependents within a pinned federation specified as [{head,db}].
     /// An open result gives a reason code. source_errors identifies heads whose archive could not be opened.
+    #[command(add = Contract::independent("CustodyReview")
+        .when("receipt", Contract::new(ArchiveAccess::CreateOrWrite, Effect::ReceiptSaved, Retry::RepeatIdentical, "SavedCustodyReview")))]
     Review {
         /// JSON federation file, or - for standard input.
+        #[arg(add = FileRole::Json { schema: "CustodySources" })]
         sources: PathBuf,
         /// Look for notices on the target and its premises.
         #[arg(long)]
@@ -119,6 +128,27 @@ struct ReviewResponse<'a> {
     source_errors: BTreeMap<Id, serde_json::Value>,
 }
 
+#[derive(Serialize)]
+struct StreamCapture {
+    blocks: u64,
+    end_offset: u64,
+    head: Id,
+    length: u64,
+    sha256: String,
+    start_offset: u64,
+    stream: Id,
+}
+
+#[derive(thiserror::Error, Debug, Serialize)]
+#[error("stream prefix committed through byte offset {end_offset}")]
+pub(super) struct StreamProgress {
+    stream: Id,
+    parent: Id,
+    start_offset: u64,
+    head: Id,
+    end_offset: u64,
+}
+
 fn capture(
     db: &Archive,
     source: &str,
@@ -127,17 +157,20 @@ fn capture(
     file: &Path,
     access: Option<Id>,
     append_at: Option<u64>,
-) -> Result<()> {
+) -> Result<StreamCapture> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    let mut parent = Some(initial);
+    let mut parent = initial;
     let stream_access = db.custody_stream_access(initial, stream)?;
     let access = access.unwrap_or(stream_access);
     let start = db.custody_stream_end(initial, stream)?;
     let expected = append_at.unwrap_or(0);
     ensure!(
         expected == start,
-        "expected stream end {expected}, found {start}; use --append-at with the end offset of the selected parent"
+        CommandFailure::StreamOffsetMismatch {
+            requested_offset: expected,
+            end_offset: start
+        }
     );
     let mut reader = BufReader::new(File::open(file)?);
     let mut end = start;
@@ -150,7 +183,8 @@ fn capture(
     };
     let mut block = first_block;
     let mut items = Vec::new();
-    loop {
+    let mut committed = start;
+    let result = (|| loop {
         let mut data = std::mem::take(&mut prefix);
         let prior = data.len();
         data.resize(BLOCK, 0);
@@ -168,25 +202,37 @@ fn capture(
             block += 1;
         }
         if !items.is_empty() && (eof || items.len() == BATCH_BYTES / BLOCK) {
-            let admitted = db.custody_append(source, parent, &items)?;
-            parent = Some(admitted.head);
+            let admitted = db.custody_append(source, Some(parent), &items)?;
+            parent = admitted.head;
+            committed = end;
             items.clear();
         }
         if eof {
-            ensure!(end > start, "empty raw stream");
-            return print(json!({
-                "head": parent,
-                "stream": stream,
-                "length": end - start,
-                "sha256": hex::encode(digest.finalize()),
-                "blocks": block - first_block,
-                "start_offset": start,
-                "end_offset": end
-            }));
+            ensure!(end > start, CommandFailure::EmptyStream);
+            return Ok(StreamCapture {
+                head: parent,
+                stream,
+                length: end - start,
+                sha256: hex::encode(digest.finalize()),
+                blocks: block - first_block,
+                start_offset: start,
+                end_offset: end,
+            });
         }
+    })();
+    if committed > start {
+        result.context(StreamProgress {
+            stream,
+            parent: initial,
+            start_offset: start,
+            head: parent,
+            end_offset: committed,
+        })
+    } else {
+        result
     }
 }
-pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
+pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()> {
     let reader = || Archive::open_for_read(db_path);
     match command {
         Command::Review {
@@ -196,13 +242,16 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             target,
             budget,
         } => {
-            let locators: Vec<Locator> = serde_json::from_slice(&load_json(&sources, 64 * 1024)?)?;
+            let locators: Vec<Locator> = serde_json::from_slice(&load_json(&sources, JSON_LIMIT)?)?;
             ensure!(
-                (1..=64).contains(&locators.len()),
-                "invalid federation size"
+                (1..=Federation::MAX_HEADS).contains(&locators.len()),
+                CommandFailure::InvalidFederation
             );
             let heads: BTreeSet<_> = locators.iter().map(|l| l.head).collect();
-            ensure!(heads.len() == locators.len(), "duplicate federation head");
+            ensure!(
+                heads.len() == locators.len(),
+                CommandFailure::InvalidFederation
+            );
             let federation = Federation::new(heads)?;
             let mut stores = Vec::new();
             let mut source_errors = BTreeMap::new();
@@ -231,16 +280,16 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             } else {
                 federation.review(&pins, target, budget)?
             };
+            let decision = Decision::routing(report.outcome, report.budget);
             let response = ReviewResponse {
                 report: &report,
                 source_errors,
             };
             if receipt {
-                let db = Archive::open(db_path)?;
-                let receipt = db.custody_save_receipt(&report)?;
-                return print(json!({"receipt":receipt,"report":response}));
+                let receipt = Archive::update(db_path, |db| db.custody_save_receipt(&report))?;
+                return effect.send(&json!({"receipt":receipt,"report":response}), decision);
             }
-            print(response)
+            effect.send(&response, decision)
         }
         Command::Append {
             source,
@@ -251,43 +300,64 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             expected,
             access,
         } => {
-            let db = Archive::open(db_path)?;
-            if let Some(path) = file {
-                let bytes = load(&path, MAX_BYTES)?;
-                let item = if record || expected.is_some_and(Id::is_record) {
-                    let record = Record::decode(&bytes)?;
-                    ensure!(
-                        access.is_none_or(|a| a == record.access),
-                        "record access mismatch"
-                    );
-                    Item::new(Id::record(&bytes), record.access, Some(bytes))
-                } else {
-                    Item::blob(bytes, access.unwrap_or_else(|| Id::blob(PUBLIC)))
-                };
-                ensure!(
-                    expected.is_none_or(|id| id == item.member.id),
-                    "unexpected member identifier"
-                );
-                return print(db.custody_append(&source, parent, &[item])?);
-            }
-            let manifest = manifest.context("missing batch manifest")?;
-            let specs: Vec<Input> = serde_json::from_slice(&load_json(&manifest, 64 * 1024)?)?;
-            ensure!((1..=MEMBERS).contains(&specs.len()), "invalid batch size");
-            let mut remaining = if specs.len() == 1 {
-                crate::wire::MAX_BYTES
+            // A manifest supplies pins for every file. Only a single file
+            // can ask us to derive its identity or access from the bytes.
+            let files = if let Some(path) = file {
+                vec![(path, None)]
             } else {
-                BATCH_BYTES
+                let path = manifest.context("missing batch manifest")?;
+                let entries: Vec<Input> = serde_json::from_slice(&load_json(&path, JSON_LIMIT)?)?;
+                ensure!(
+                    (1..=MEMBERS).contains(&entries.len()),
+                    crate::store::ArchiveError::InvalidCustodyBatch
+                );
+                let directory = path.parent().context("manifest path")?;
+                entries
+                    .into_iter()
+                    .map(|e| (directory.join(e.file), Some((e.id, e.access, e.position))))
+                    .collect()
             };
-            let mut items = Vec::new();
-            let directory = manifest.parent().context("manifest path")?;
-            for spec in specs {
-                let bytes = load(&directory.join(spec.file), remaining)?;
+            let single = files.len() == 1;
+            let mut remaining = if single { MAX_BYTES } else { BATCH_BYTES };
+            let mut items = Vec::with_capacity(files.len());
+            for (path, pins) in files {
+                use CommandFailure::FileLimit;
+                let bytes = match load(&path, remaining) {
+                    Err(e) if !single && matches!(e.downcast_ref(), Some(FileLimit { .. })) => {
+                        return Err(crate::store::ArchiveError::CustodyBatchByteLimit.into());
+                    }
+                    result => result?,
+                };
                 remaining -= bytes.len();
-                let mut item = Item::new(spec.id, spec.access, Some(bytes));
-                item.member.position = spec.position;
+                let (id, grant, position) = match pins {
+                    Some(pins) => pins,
+                    None if record || expected.is_some_and(Id::is_record) => {
+                        let decoded =
+                            Record::decode(&bytes).context(CommandFailure::InvalidWireRecord)?;
+                        ensure!(
+                            access.is_none_or(|a| a == decoded.access),
+                            CommandFailure::RecordAccessMismatch
+                        );
+                        (Id::record(&bytes), decoded.access, None)
+                    }
+                    None => (Id::blob(&bytes), access.unwrap_or(Id::blob(PUBLIC)), None),
+                };
+                if let Some(expected) = expected {
+                    ensure!(
+                        id == expected,
+                        CommandFailure::MemberMismatch {
+                            expected,
+                            actual: id
+                        }
+                    );
+                }
+                let mut item = Item::new(id, grant, Some(bytes));
+                item.member.position = position;
                 items.push(item);
             }
-            print(db.custody_append(&source, parent, &items)?)
+            effect.print(Archive::update(db_path, |db| {
+                db.custody_append(&source, parent, &items)
+            })?)
         }
         Command::Capture {
             source,
@@ -296,28 +366,49 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             file,
             access,
             append_at,
-        } => capture(
-            &Archive::open(db_path)?,
+        } => effect.print(capture(
+            &Archive::open_existing(db_path)?,
             &source,
             parent,
             stream,
             &file,
             access,
             append_at,
-        ),
+        )?),
         Command::Tips {
             source,
             after,
             limit,
-        } => print(reader()?.custody_tips(&source, after, limit)?),
-        Command::Receipt { id } => print(serde_json::from_slice::<serde_json::Value>(
-            &reader()?.custody_receipt(id)?,
-        )?),
+        } => {
+            let tips = reader()?.custody_tips(&source, after, limit)?;
+            let resume = tips.last().filter(|_| tips.len() == limit);
+            effect.send(&tips, Decision::page(resume))
+        }
+        Command::Receipt { id } => {
+            use serde::Deserialize;
+            let bytes = reader()?.custody_receipt(id)?;
+            let mut input = serde_json::Deserializer::from_slice(&bytes);
+            let data = crate::profile::unique_json::value(&mut input)?;
+            input.end()?;
+            let outcome = crate::store::custody::ReviewOutcome::deserialize(&data)?;
+            let budget = usize::deserialize(&data["budget"])?;
+            effect.send(&data, Decision::routing(outcome, budget))
+        }
         Command::Head { head, manifest } => {
             if manifest {
-                print(reader()?.snapshot_manifest(head)?)
+                effect.print(reader()?.snapshot_manifest(head)?)
             } else {
-                print(reader()?.custody_head(head)?)
+                let descriptor = reader()?.custody_head(head)?;
+                let decision = if descriptor.missing > 0
+                    || !descriptor.unresolved.is_empty()
+                    || descriptor.opaque > 0
+                    || descriptor.restricted
+                {
+                    Decision::partial(NextAction::ObtainReadableInput)
+                } else {
+                    Decision::complete()
+                };
+                effect.send(&descriptor, decision)
             }
         }
         Command::Range {
@@ -326,9 +417,12 @@ pub(super) fn run(db_path: &Path, command: Command) -> Result<()> {
             offset,
             length,
             output: path,
-        } => output(
-            &path,
-            &reader()?.custody_range(head, stream, offset, length)?,
-        ),
+        } => {
+            output(
+                &path,
+                &reader()?.custody_range(head, stream, offset, length)?,
+            )?;
+            effect.print(())
+        }
     }
 }

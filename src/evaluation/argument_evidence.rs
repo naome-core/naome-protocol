@@ -2,7 +2,7 @@
 use super::{EvaluationContext, MeasurementUse, Receipt, Standing, WarrantReview};
 use crate::{
     profile::{Document, Kind},
-    store::{Archive, DependencyWalk, InventoryReader, ReadBudget, Snapshot},
+    store::{Archive, Closure, InventoryReader, ReadBudget, Snapshot},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -57,9 +57,6 @@ macro_rules! methods {
                 }
             }
         }
-
-        #[cfg(feature = "cli")]
-        pub(crate) const ARGUMENT_METHODS: &[&str] = &[$($name,)*];
     };
 }
 
@@ -619,7 +616,7 @@ impl EvaluationContext<'_, '_> {
         document: Option<&Document>,
         rule: Option<&crate::science::BoundRule<'_>>,
         checked: Option<&BTreeSet<Id>>,
-    ) -> Result<(DependencyWalk, Option<DependencyWalk>)> {
+    ) -> Result<(Closure, Option<Closure>)> {
         let method = document.and_then(Document::argument_method);
         let filter_history = matches!(method, Some(Method::DefinedRule | Method::Delegated))
             || document.is_some_and(|doc| doc.kind == Kind::Derivation);
@@ -657,7 +654,7 @@ impl EvaluationContext<'_, '_> {
         } else {
             horizon.evidence_walk(&[root], budget, |_, _| false)
         };
-        let complete = full.closure.frontier.is_empty();
+        let complete = full.frontier.is_empty();
         // Comparison history is not provenance for the current inputs. Remove
         // it once from both the correction graph and the warrant graph.
         let full = if complete && history {
@@ -680,7 +677,7 @@ impl EvaluationContext<'_, '_> {
         {
             recorded = super::correction::RecordedUses::resolve(
                 docs,
-                full.closure.visited.iter().copied(),
+                full.visited.iter().copied(),
                 grants.clone(),
                 budget,
             );
@@ -703,7 +700,7 @@ impl EvaluationContext<'_, '_> {
         let mut fields = BTreeSet::new();
         let mut active =
             Archive::walk_inputs(&[root], budget, crate::store::EVIDENCE_DEPTH, |id| {
-                ensure!(full.closure.visited.contains(&id), "unavailable premise");
+                ensure!(full.visited.contains(&id), "unavailable premise");
                 let mut inputs = envelopes.get(&id).cloned().unwrap_or_default();
                 if let Some(doc) = docs.get(&id) {
                     for edge in &doc.inputs {
@@ -721,7 +718,7 @@ impl EvaluationContext<'_, '_> {
                         }
                         if recorded.fields(id, edge)
                             && let Some(headers) = envelopes.get(&edge.target)
-                            && headers.iter().all(|h| full.closure.visited.contains(h))
+                            && headers.iter().all(|h| full.visited.contains(h))
                         {
                             fields.insert(edge.target);
                             fields.extend(headers);
@@ -732,13 +729,17 @@ impl EvaluationContext<'_, '_> {
                 }
                 Ok(inputs)
             })?;
-        active.closure.visited.extend(fields);
-        for id in active.closure.frontier.keys() {
-            if full.step_budget.contains(id) {
-                active.step_budget.insert(*id);
-            }
-            if full.depth_limit.contains(id) {
-                active.depth_limit.insert(*id);
+        active.visited.extend(fields);
+        // A cut walk cannot resolve an input skipped by the full walk.
+        // Preserve both limits before classifying a read as unavailable.
+        for (id, reasons) in &mut active.frontier {
+            use crate::store::DependencyGap;
+            if let Some(original) = full.frontier.get(id) {
+                let limited = |reason| reasons.contains(&reason) || original.contains(&reason);
+                *reasons = DependencyGap::reasons(
+                    limited(DependencyGap::StepBudget),
+                    limited(DependencyGap::DepthLimit),
+                );
             }
         }
         Ok((full, Some(active)))

@@ -154,6 +154,12 @@ macro_rules! problems {
             $(#[error($code)] $plain,)*
             $(#[error($reason)] $bound(Id),)*
         }
+        /// A scientific failure without any input identifier or private context.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+        pub enum ProblemCode {
+            $(#[serde(rename = $code)] $plain,)*
+            $(#[serde(rename = $reason)] $bound,)*
+        }
         impl Problem {
             #[cfg(feature = "cli")]
             pub(crate) fn catalogue() -> serde_json::Value {
@@ -163,6 +169,12 @@ macro_rules! problems {
                 match self {
                     $(Self::$plain => $code,)*
                     $(Self::$bound(_) => $reason,)*
+                }
+            }
+            pub fn kind(self) -> ProblemCode {
+                match self {
+                    $(Self::$plain => ProblemCode::$plain,)*
+                    $(Self::$bound(_) => ProblemCode::$bound,)*
                 }
             }
             pub fn input(self) -> Option<Id> {
@@ -836,9 +848,10 @@ pub(crate) fn load_inputs(
         },
     )
     .context(Limit)?;
-    ensure!(walk.step_budget.is_empty(), Budget);
-    ensure!(walk.depth_limit.is_empty(), Depth);
-    if let Some(&id) = walk.closure.frontier.keys().next() {
+    let stopped = |reason| walk.frontier.values().any(|gaps| gaps.contains(&reason));
+    ensure!(!stopped(crate::store::DependencyGap::StepBudget), Budget);
+    ensure!(!stopped(crate::store::DependencyGap::DepthLimit), Depth);
+    if let Some(&id) = walk.frontier.keys().next() {
         bail!(Unavailable(id))
     }
     Ok(docs)

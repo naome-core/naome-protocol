@@ -310,15 +310,14 @@ impl EvaluationContext<'_, '_> {
         );
         // A correction is discovered at the notice horizon, outside the original argument.
         // Its warrant includes the laboratory evidence and the attestation actually used.
-        let walk = self.evidence.horizon.evidence_walk(
+        let premises = self.evidence.horizon.evidence_walk(
             &[id, signature],
             self.evidence.horizon.member_count(),
             |_, _| false,
         );
-        let premises = &walk.closure;
         out.frontier.extend(premises.frontier.keys());
         if !premises.frontier.is_empty() {
-            coverage.include_premises(&walk);
+            coverage.include_premises(&premises);
             out.unknown(
                 "calibration correction",
                 "correction has missing or restricted inputs",
@@ -326,7 +325,8 @@ impl EvaluationContext<'_, '_> {
             );
             return Ok(false);
         }
-        let report_blocked = self.corrections_block(report, premises, impacts, out, withdrawals)?;
+        let report_blocked =
+            self.corrections_block(report, &premises, impacts, out, withdrawals)?;
         let report_challenged = self.challenged(
             &self.evidence.inventory.documents[&id].scope,
             &premises.visited,

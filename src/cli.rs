@@ -1,13 +1,17 @@
+mod contract;
 mod custody;
 mod error;
 mod projection;
+mod report;
 mod research;
 mod science;
 mod session;
 #[cfg(windows)]
 mod windows_key;
-pub use crate::store::ArchiveLimits as FileLimits;
+use contract::{ArchiveAccess, ArgumentRules, Contract, Effect, FileRole, Retry};
 pub use error::error_report;
+use error::{CommandFailure, NextAction};
+use report::Decision;
 
 use crate::{
     evaluation, kit,
@@ -16,7 +20,7 @@ use crate::{
     wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, ensure};
-use clap::Subcommand;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -26,8 +30,85 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const ARCHIVE_ENV: &str = "NAO_ARCHIVE";
+const DEFAULT_ARCHIVE: &str = "evidence.nao";
+const AMBIGUOUS_ARCHIVE: &str = "evidence.sqlite";
+
+#[derive(Serialize)]
+struct Bootstrap {
+    profile: Id,
+    public: Id,
+}
+
+#[derive(Serialize)]
+struct WorkingArchive<'a> {
+    archive: Option<crate::store::ArchiveStatus>,
+    path: &'a str,
+}
+
+#[derive(Serialize)]
+struct DisclosureReport {
+    head: Id,
+    private_mapping: Id,
+    queries: Vec<evaluation::Query>,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "nao",
+    bin_name = "nao",
+    disable_help_subcommand = true,
+    version,
+    about = "Store, exchange and evaluate immutable research evidence",
+    after_help = "Use nao describe for the JSON command tree and nao describe COMMAND for one branch. Results carry status, next_action, effect, optional resume and data. Failures report one JSON object on stderr. Branch on status, code, next_action and typed details. The error text is for display only. The assess-session command reports individual request failures on stdout."
+)]
+struct Cli {
+    /// Working archive, ignored by commands without a local archive. Defaults to the absolute NAO_ARCHIVE path, or evidence.nao here. Select --db explicitly if evidence.sqlite exists.
+    #[arg(long, global = true)]
+    #[arg(add = FileRole::Archive)]
+    db: Option<PathBuf>,
+    #[command(subcommand)]
+    command: ArchiveCommand,
+}
+
+/// The complete CLI grammar, including the deferred command groups.
+pub fn command() -> clap::Command {
+    Cli::command()
+}
+
+/// Parse an argument vector including the program name. Help and version are
+/// returned as clap control flow so the process can choose its own exit code.
+pub fn execute(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
+    let mut parser = command();
+    let mut matches = parser.try_get_matches_from_mut(args)?;
+    let operation = contract::selected(&parser, &matches)?;
+    let args = Cli::from_arg_matches_mut(&mut matches)?;
+    let db = match args.db {
+        Some(path) => path,
+        None if operation.archive == ArchiveAccess::None => PathBuf::new(),
+        None => match std::env::var_os(ARCHIVE_ENV) {
+            Some(path) => {
+                let path = PathBuf::from(path);
+                ensure!(
+                    path.is_absolute(),
+                    crate::store::ArchiveError::AmbiguousArchivePath
+                );
+                path
+            }
+            None => {
+                ensure!(
+                    !std::path::Path::new(AMBIGUOUS_ARCHIVE).try_exists()?,
+                    crate::store::ArchiveError::AmbiguousArchivePath
+                );
+                PathBuf::from(DEFAULT_ARCHIVE)
+            }
+        },
+    };
+    dispatch(args.command, db, operation.effect, &mut parser)
+}
+
 /// Construct argument-heavy subcommands after the top-level parser releases its stack frame.
-pub struct DeferredArgs<T>(pub T);
+struct DeferredArgs<T>(T);
 impl<T: clap::Args + 'static> clap::Args for DeferredArgs<T> {
     fn augment_args(cmd: clap::Command) -> clap::Command {
         cmd.defer(T::augment_args)
@@ -44,8 +125,15 @@ impl<T: clap::FromArgMatches> clap::FromArgMatches for DeferredArgs<T> {
         self.0.update_from_arg_matches(matches)
     }
 }
+
 #[derive(clap::Args)]
-pub struct ConformanceLimits {
+struct Group<T: Subcommand> {
+    #[command(subcommand)]
+    command: T,
+}
+
+#[derive(clap::Args)]
+struct ConformanceLimits {
     /// Maximum bytes per cases file, evidence key, or serialized submission, including whitespace.
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     max_bytes: usize,
@@ -55,16 +143,6 @@ pub struct ConformanceLimits {
 }
 
 impl ConformanceLimits {
-    fn file(&self, path: &Path) -> Result<Vec<u8>> {
-        load_json(path, self.max_bytes).with_context(|| {
-            format!(
-                "reading {} with --max-bytes {}",
-                path.display(),
-                self.max_bytes
-            )
-        })
-    }
-
     fn suite_file(
         &self,
         directory: &crate::conformance::SuiteDirectory,
@@ -85,9 +163,9 @@ impl ConformanceLimits {
 }
 
 #[derive(Subcommand)]
-pub enum ArchiveCommand {
+enum ArchiveCommand {
     /// Append measurements and review pinned laboratory lineages.
-    Custody(DeferredArgs<custody::Command>),
+    Custody(DeferredArgs<Group<custody::Command>>),
     /// Apply versioned definitions. Author data types, assumptions and evaluators with put.
     /// For proofs use defined-rule with a closed goal, or name its field with
     /// a goal-type link qualifier. Explanations have no formal standing.
@@ -98,11 +176,12 @@ pub enum ArchiveCommand {
     /// Use distinct with roles to check named difference inputs by record ID or key.
     /// Link a question, plan or context directly to typed data and rule applications.
     /// Admit the rule and any units by ID.
-    Science(DeferredArgs<science::Arguments>),
+    Science(DeferredArgs<Group<science::Command>>),
     /// Verify a signed observation against a recipient-admitted plan and its artifacts.
     /// Choose a policy that admits this plan, its procedure signer and its readback signer.
     /// The signature identifies the readback attestation. A valid report can state
     /// observed or not-executed. Inspect execution before using output.
+    #[command(add = Contract::read("ExecutionEvidence"))]
     VerifyExecution {
         head: Id,
         policy: Id,
@@ -110,8 +189,22 @@ pub enum ArchiveCommand {
         signature: Id,
     },
     /// Show protocol capabilities compiled into this binary.
+    #[command(add = Contract::independent("Capabilities"))]
     Capabilities,
+    /// Return the executable command tree, or the branch at a path such as custody append.
+    /// Use the argument names as argv tokens, the positions for operands and the
+    /// resolved specification's schema definitions for typed requests and results.
+    ///
+    /// Match specification_id to the pinned index. Resolve string arguments
+    /// in shared, then fill missing fields from metadata_defaults.
+    #[command(add = Contract::independent("CommandTree"))]
+    Describe {
+        /// Command names in order after nao. Omit to inspect the complete parser.
+        path: Vec<String>,
+    },
     /// Write the versioned specification index or select offline content.
+    #[command(add = Contract::independent("Specification").raw("original_bytes")
+        .when("resource", Contract::independent("Resource").raw("original_bytes")))]
     Specification {
         /// Return a named module from the index.
         #[arg(long)]
@@ -119,18 +212,30 @@ pub enum ArchiveCommand {
         /// Merge the module and its prerequisites, or all modules if none was selected.
         #[arg(long)]
         resolve: bool,
-        /// Write an original resource by its index-relative path.
+        /// Write the original index, module or resource bytes without a result wrapper.
+        #[arg(long, conflicts_with = "resolve")]
+        raw: bool,
+        /// Return a resource by its index-relative path.
         #[arg(long, conflicts_with_all = ["module", "resolve"])]
         resource: Option<String>,
     },
     /// Run all cases in an externally pinned bootstrap package.
+    ///
+    /// On vector_mismatch, read the checked cases from data in the diagnostic on stderr.
+    #[command(add = Contract::independent("VectorResults"))]
     Kit {
         /// JSON kit file, or - for standard input.
+        #[arg(add = FileRole::Json { schema: "Kit" })]
         file: PathBuf,
         sha256: String,
     },
     /// Run public conformance queries in a clean archive per pinned .nao file.
+    #[command(add = Contract::independent("Submissions").raw("submission"))]
     Suite {
+        /// Write only the bounded submission JSON for direct input to grade.
+        #[arg(long)]
+        raw: bool,
+        #[arg(add = FileRole::Suite)]
         directory: PathBuf,
         #[command(flatten)]
         work: crate::conformance::SuiteWork,
@@ -139,10 +244,17 @@ pub enum ArchiveCommand {
     },
     /// Compare receipts with adjudicated evidence, including the full typed judgment when present.
     /// Use the published schema. Keep explicit null results and supply each set member once.
+    /// Inspect differences and evidence_failures separately. Each failed case has a typed
+    /// evidence_failures entry when the evidence comparison fails, even on a matching verdict.
+    ///
+    /// On conformance_disagreement, read the grade from data in the diagnostic on stderr.
+    #[command(add = Contract::independent("GradeReport"))]
     Grade {
         /// Directory containing the cases and their expected evidence.
+        #[arg(add = FileRole::Suite)]
         directory: PathBuf,
         /// JSON submission file, or - for standard input.
+        #[arg(add = FileRole::Json { schema: "Submissions" })]
         submission: PathBuf,
         /// Require this independently obtained conformance suite ID before grading.
         #[arg(long)]
@@ -150,12 +262,20 @@ pub enum ArchiveCommand {
         #[command(flatten)]
         limits: ConformanceLimits,
     },
-    /// Create or open a custody database.
+    /// Create a working archive or validate the existing one.
+    #[command(add = Contract::new(
+        ArchiveAccess::CreateOrWrite, Effect::ArchiveReady, Retry::RepeatIdentical, "Bootstrap"
+    ))]
     Init,
     /// Show the active archive, full snapshot and count of deposited objects awaiting a snapshot.
+    #[command(add = Contract::new(
+        ArchiveAccess::Inspect, Effect::None, Retry::ReadAgain, "WorkingArchive"
+    ))]
     Status,
     /// Capture a complete file atomically. Use its descriptor for recover or as
     /// source-input with an optional byte_range on a scientific occurrence.
+    #[command(add = Contract::deposit("Id")
+        .when("context", Contract::write(Effect::Deposited, "LinkedCapture")))]
     Capture(DeferredArgs<research::CaptureArguments>),
     /// Verify and recover a complete chunked payload into a new file.
     ///
@@ -163,32 +283,44 @@ pub enum ArchiveCommand {
     /// reports budget_bytes and required_bytes. payload_input_unavailable identifies
     /// the unreadable input. Check invalid_payload_descriptor or payload_integrity_mismatch
     /// before retrying. On output_exists, select a new path.
+    #[command(add = Contract::publish("u64"))]
     Recover {
         head: Id,
         descriptor: Id,
+        #[arg(add = FileRole::NewFile)]
         output: PathBuf,
         #[arg(long)]
         bytes: u64,
     },
     /// Generate new plans without executing them. Supply question, generator, optional
     /// named inputs, proposal limit and operation budget as JSON. The caller determines which plan to investigate.
+    #[command(add = Contract::write(Effect::Deposited, "GeneratedPlans"))]
     Propose {
         head: Id,
         policy: Id,
         /// JSON request file, or - for standard input.
+        #[arg(add = FileRole::Json { schema: "ProposalRequest" })]
         request: PathBuf,
     },
     /// Deposit exact payload bytes and return their ID and local availability.
+    #[command(add = Contract::deposit("BlobDeposit"))]
     Blob {
+        #[arg(add = FileRole::Bytes)]
         file: PathBuf,
         #[arg(long)]
         access: Option<Id>,
     },
     /// Deposit an opaque canonical wire record.
-    Wire { file: PathBuf },
+    #[command(add = Contract::deposit("Id"))]
+    Wire {
+        #[arg(add = FileRole::WireRecord)]
+        file: PathBuf,
+    },
     /// Deposit a research document from JSON with unique object keys.
+    #[command(add = Contract::deposit("Id"))]
     Put {
         /// JSON document file, or - for standard input.
+        #[arg(add = FileRole::Json { schema: "Document" })]
         file: PathBuf,
         /// Require the research profile ID reported by capabilities. All record kinds use it.
         #[arg(long)]
@@ -198,8 +330,9 @@ pub enum ArchiveCommand {
         access: Option<Id>,
     },
     /// Seal the local inventory, or the readable dependencies of selected roots.
+    #[command(add = Contract::snapshot())]
     Snapshot {
-        #[arg(required_unless_present = "continue_tip")]
+        #[arg(unless = &["continue_tip"])]
         source: Option<String>,
         #[arg(long)]
         parent: Vec<Id>,
@@ -211,13 +344,14 @@ pub enum ArchiveCommand {
         #[arg(long)]
         root: Vec<Id>,
         /// Aggregate logical byte allowance for the selected contents and policies.
-        #[arg(long, requires = "root")]
+        #[arg(long, needs = "root")]
         max_bytes: Option<u64>,
         /// Work allowance for selecting roots, policies and dependencies.
-        #[arg(long, requires = "root")]
+        #[arg(long, needs = "root")]
         max_steps: Option<u64>,
     },
     /// Inspect typed research fields at a fixed snapshot.
+    #[command(add = Contract::read("Document"))]
     Show {
         head: Id,
         id: Id,
@@ -237,17 +371,23 @@ pub enum ArchiveCommand {
     /// coverage_reasons reports candidate_budget, record_budget or dependency_budget when
     /// --budget limits the result, byte_budget at the fixed byte limit, and
     /// unavailable_record or unavailable_input when data cannot be read.
-    /// relation_unknown means a selected relation could not be decided.
+    /// For relation_unknown inspect relation_problems and the charged relation_operations.
+    #[command(add = Contract::read("QuestionView"))]
     Question(DeferredArgs<research::QuestionArguments>),
     /// Write verified, permitted bytes. The output path must be new.
+    #[command(add = Contract::publish("Empty"))]
     Resolve {
         head: Id,
         id: Id,
+        #[arg(add = FileRole::NewFile)]
         output: PathBuf,
         #[arg(long, default_value = "read")]
         purpose: String,
     },
-    /// Scan a page of record identifiers. Examined counts include filtered and unreadable records. Resume at after until it is null.
+    /// Scan a page of record identifiers. Resume at after until it is null, even on an empty page.
+    /// Examined includes all candidates. Excluded counts only unreadable records.
+    /// Accumulate excluded across pages before inferring that nothing matched.
+    #[command(add = Contract::read("RecordPage"))]
     Discover {
         head: Id,
         #[arg(long, value_enum)]
@@ -264,7 +404,10 @@ pub enum ArchiveCommand {
     },
     /// Trace required input edges and the unresolved frontier.
     /// Combine notice_targets across pages before matching against visited dependencies.
+    /// dependencies.frontier maps IDs to step_budget, depth_limit or unavailable_input
+    /// reason arrays. Increase the indicated limits or obtain readable inputs.
     /// Candidate notices identify possible uses. Use assess to establish applicability.
+    #[command(add = Contract::read("ArgumentGraph"))]
     Explain {
         head: Id,
         id: Id,
@@ -301,9 +444,12 @@ pub enum ArchiveCommand {
     ///
     /// A limit above the maximum returns assessment_limit_exceeded. If the remaining bytes
     /// cannot cover required permission checks, byte_budget_exhausted leaves no receipt.
+    #[command(add = Contract::write(Effect::ReceiptSaved, "AssessmentReport")
+        .when("explain_warrants", Contract::write(Effect::ReceiptSaved, "WarrantReport")))]
     Assess {
         head: Id,
         /// JSON query file, or - for standard input.
+        #[arg(add = FileRole::Json { schema: "AssessmentQuery" })]
         query: PathBuf,
         /// Include readable arguments, citing records and review details, keyed by ID.
         /// Source payloads can be retrieved separately with resolve.
@@ -311,77 +457,92 @@ pub enum ArchiveCommand {
         explain_warrants: bool,
     },
     /// Assess JSON lines containing head and query using one open archive.
-    /// Returns one JSON line per request with ok including coverage_reasons and notice_scan_work, or code and error.
+    /// Each request returns one result with the assessment in data or a failure diagnostic.
     /// Reuses verified record decoding while applying the same limits and checks as assess.
     /// Invalid JSON or UTF-8 returns invalid_json for that line. A request over
     /// 64 KiB including the newline ends the session with session_request_too_large on stderr.
+    #[command(add = Contract::new(
+        ArchiveAccess::Write, Effect::ReceiptSaved, Retry::InspectFrames, "AssessmentReport"
+    ).lines("SessionRequest"))]
     AssessSession,
     /// Compare the receipt with a replay on its historical horizon. Use reassess to evaluate a later snapshot.
     /// coverage_reasons describes this replay using the saved query limits.
+    #[command(add = Contract::read("ReceiptReplay"))]
     Replay(DeferredArgs<research::ReplayArguments>),
     /// Re-evaluate a saved query at the given snapshot and save a linked successor receipt.
     /// Inherit each limit unless overridden. Returns coverage_reasons as in assess.
+    #[command(add = Contract::write(Effect::ReceiptSaved, "Reassessment"))]
     Reassess(DeferredArgs<research::ReassessArguments>),
     /// Verify a .nao against an independently known snapshot, rebuilding evidence in isolation.
     /// A complete inventory does not imply full scientific disclosure or signer admission.
+    #[command(add = Contract::read("ArchiveReport"))]
     Open {
         head: Id,
         /// Check only these read-only members and their required profiles and policies.
         #[arg(long)]
         member: Vec<Id>,
         #[command(flatten)]
-        limits: FileLimits,
+        limits: ArchiveLimits,
     },
     /// Publish a fresh .nao at an exact pin. Inventory and source metadata remain visible.
+    #[command(add = Contract::publish("ArchiveReport"))]
     Extract {
         head: Id,
+        #[arg(add = FileRole::NewArchive)]
         output: PathBuf,
         /// Include roots, direct references to them, their inputs, signatures and notices.
         #[arg(long, conflicts_with = "member")]
         root: Vec<Id>,
         /// Omit specific records or payloads. Their identities remain in the pinned inventory.
-        #[arg(long,conflicts_with_all=["member","root"])]
+        #[arg(long, conflicts_with_all=["member", "root"])]
         omit: Vec<Id>,
         /// Grant point reads only. The receiver must name the same pin and members.
         #[arg(long)]
         member: Vec<Id>,
         #[command(flatten)]
-        limits: FileLimits,
+        limits: ArchiveLimits,
     },
     /// Merge pinned .nao archives in one transaction. Retry the same request after interruption.
-    /// Supply one independently known --expected-head per file in input order.
+    /// Use one --source FILE EXPECTED_HEAD pair per archive, in input order.
     /// On source failure, source_index is zero-based and expected_head identifies the requested pin.
+    #[command(add = Contract::new(
+        ArchiveAccess::CreateOrWrite, Effect::Merged, Retry::RepeatIdentical, "ArchiveReports"
+    ))]
     Merge {
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-        #[arg(long, required = true)]
-        expected_head: Vec<Id>,
+        /// The snapshot ID must come from an independent source.
+        #[arg(long, required = true, num_args = 2, value_names = ["FILE", "EXPECTED_HEAD"], add = FileRole::Archive)]
+        source: Vec<std::ffi::OsString>,
         /// Admit only these point reads from one source. No redistribution.
         #[arg(long)]
         member: Vec<Id>,
         #[command(flatten)]
-        limits: FileLimits,
+        limits: ArchiveLimits,
     },
     /// Seal a shared horizon over exactly these local and merged snapshots.
+    #[command(add = Contract::write(Effect::SnapshotSealed, "Id"))]
     Join {
         #[arg(required = true)]
         heads: Vec<Id>,
         #[command(flatten)]
-        limits: FileLimits,
+        limits: ArchiveLimits,
     },
     /// Sign a minimal scoring-hull disclosure and write a fresh .nao.
     /// Retry the same request and path after interruption. Writers coordinate through
     /// the empty .nao-project.lock file in the output directory.
+    #[command(add = Contract::write(Effect::ProjectionPublished, "DisclosureReport"))]
     Project {
         head: Id,
         receipt: Id,
+        #[arg(add = FileRole::Seed)]
         key: PathBuf,
+        #[arg(add = FileRole::NewArchive)]
         output: PathBuf,
         /// Access descriptor signed into the disclosure. Defaults to read only.
         #[arg(long)]
         access: Option<Id>,
     },
     /// Trace a correction. The report separates unresolved IDs from the unscanned snapshot suffix.
+    #[command(add = Contract::read("Impact"))]
     Impact {
         head: Id,
         notice: Id,
@@ -395,9 +556,11 @@ pub enum ArchiveCommand {
     /// Record comparison results from a registered, independently witnessed study.
     /// Use the canonical study as a single input with a registered study-check.
     /// A scheduled study can instead bind typed sequences by arm name.
+    #[command(add = Contract::write(Effect::Deposited, "Id"))]
     Compare {
         head: Id,
         /// JSON request file, or - for standard input.
+        #[arg(add = FileRole::Json { schema: "ComparisonRequest" })]
         request: PathBuf,
         controller_key: PublicKey,
         /// Recipient policy admitting the sealed study programs. Register a schedule
@@ -412,19 +575,29 @@ pub enum ArchiveCommand {
     /// Add forecast_plan to check controlled release and prior exposure. Defaults are current
     /// standing and ordinary read access. Use historical to replay under present permissions.
     /// Inspect rejection on each row.
+    #[command(add = Contract::read("Review"))]
     Review {
         /// JSON request file, or - for standard input.
+        #[arg(add = FileRole::Json { schema: "ReviewRequest" })]
         request: PathBuf,
     },
     /// Create an Ed25519 signing seed in a new private file.
-    Keygen { output: PathBuf },
+    #[command(add = Contract::new(
+        ArchiveAccess::None, Effect::FilePublished, Retry::InspectOutput, "PublicKey"
+    ))]
+    Keygen {
+        #[arg(add = FileRole::NewSeed)]
+        output: PathBuf,
+    },
     /// Attest to the exact original record under a role and scope.
     #[command(
         long_about = "Attest to the exact original record under a role and scope. Use role notice-search-exclusion and scope notice-coverage to certify that a readable record is outside direct notice discovery."
     )]
+    #[command(add = Contract::write(Effect::Deposited, "Id"))]
     Sign {
         head: Id,
         id: Id,
+        #[arg(add = FileRole::Seed)]
         key: PathBuf,
         role: String,
         scope: String,
@@ -433,6 +606,7 @@ pub enum ArchiveCommand {
     #[command(
         long_about = "Verify detached attestation bytes under an explicit trusted public key. For a notice-search-exclusion attestation, the target must be in the selected inventory and its bytes may be unavailable."
     )]
+    #[command(add = Contract::read("Empty"))]
     Verify {
         head: Id,
         attestation: Id,
@@ -442,18 +616,15 @@ pub enum ArchiveCommand {
         public_key: PublicKey,
     },
     /// Erase a payload and persist its local withdrawal marker.
+    #[command(add = Contract::write(Effect::Withdrawn, "Empty"))]
     Withdraw { id: Id },
 }
-fn json_source(path: &Path) -> Result<Box<dyn Read>> {
-    if path == Path::new("-") {
-        Ok(Box::new(std::io::stdin().lock()))
-    } else {
-        Ok(Box::new(File::open(path)?))
-    }
-}
-
 fn load_json(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    read_limited(json_source(path)?, limit)
+    if path == Path::new("-") {
+        read_limited(std::io::stdin().lock(), limit)
+    } else {
+        load(path, limit)
+    }
 }
 
 fn load(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -465,30 +636,42 @@ fn read_limited(source: impl Read, limit: usize) -> Result<Vec<u8>> {
     source
         .take((limit as u64).saturating_add(1))
         .read_to_end(&mut b)?;
-    ensure!(b.len() <= limit, "file budget exhausted");
+    ensure!(
+        b.len() <= limit,
+        CommandFailure::FileLimit {
+            maximum_bytes: limit
+        }
+    );
     Ok(b)
 }
 fn input<T: DeserializeOwned>(p: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&load_json(p, MAX_BYTES)?)?)
 }
+
+fn notice_exclusion(role: &str, scope: &str) -> Result<bool> {
+    use evaluation::notice_coverage::{ROLE, SCOPE};
+    match (role, scope) {
+        (ROLE, SCOPE) => Ok(true),
+        (ROLE, _) => Err(CommandFailure::InvalidAttestationScope.into()),
+        _ => Ok(false),
+    }
+}
+
 fn signing_key(path: &Path) -> Result<SigningKey> {
     let seed: [u8; 32] = load(path, 32)?
         .try_into()
-        .map_err(|_| anyhow::anyhow!("expected raw 32-byte signing seed"))?;
+        .map_err(|_| CommandFailure::InvalidSigningSeed)?;
     Ok(SigningKey::from_bytes(&seed))
 }
 
-fn print<T: Serialize>(v: T) -> Result<()> {
-    serde_json::to_writer_pretty(std::io::stdout().lock(), &v)?;
-    println!();
-    Ok(())
-}
-fn publish<T>(path: &Path, write: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
-    let parent = path
-        .parent()
+fn output_directory(path: &Path) -> &Path {
+    path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        .unwrap_or(Path::new("."))
+}
+
+fn publish<T>(path: &Path, write: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
+    let mut staged = tempfile::NamedTempFile::new_in(output_directory(path))?;
     let result = write(staged.as_file_mut())?;
     staged.as_file().sync_all()?;
     staged.persist_noclobber(path)?;
@@ -497,69 +680,106 @@ fn publish<T>(path: &Path, write: impl FnOnce(&mut File) -> Result<T>) -> Result
 fn output(path: &Path, data: &[u8]) -> Result<()> {
     publish(path, |f| Ok(f.write_all(data)?))
 }
-pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
+
+fn capabilities(public: Id) -> serde_json::Value {
+    json!({
+        "cli": contract::capabilities(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "specification": {"path":crate::SPECIFICATION_PATH, "id":Id::blob(crate::SPECIFICATION)},
+        "wire_limits": {"bytes":MAX_BYTES,"depth":crate::wire::MAX_DEPTH,"terms":crate::wire::MAX_TERMS,
+            "research_json_depth":crate::profile::MAX_JSON_DEPTH},
+        "archive": crate::store::archive_capabilities(),
+        "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","custody-stream-tail-extension",crate::comparison::DEFINED_STUDY],
+        "kits": {"A":kit::pin()},
+        "profile": *profile::PROFILE_ID,
+        "public": public,
+        "receipt_evaluator": evaluation::EVALUATOR_ID,
+        "science": science::capabilities(),
+        "science_problems": crate::science::Problem::catalogue(),
+        "assessment_limits": {
+            "dependency_depth": crate::store::EVIDENCE_DEPTH,
+            "max_steps": evaluation::MAX_EVALUATION_STEPS,
+            "default_bytes": evaluation::default_byte_limit(),
+            "max_bytes": evaluation::MAX_EVALUATION_BYTE_LIMIT,
+        },
+        "notice_coverage": {
+            "role": evaluation::notice_coverage::ROLE,
+            "scope": evaluation::notice_coverage::SCOPE,
+        },
+        "argument_bindings": evaluation::Method::bindings(),
+    })
+}
+
+fn dispatch(
+    command: ArchiveCommand,
+    db_path: PathBuf,
+    effect: Effect,
+    parser: &mut clap::Command,
+) -> Result<()> {
+    use ArchiveCommand::*;
     let public = Id::blob(PUBLIC);
-    let open = || Archive::open(&db_path);
+    let writer = || Archive::open_existing(&db_path);
     let reader = || Archive::open_for_read(&db_path);
     match command {
-        ArchiveCommand::Custody(DeferredArgs(command)) => custody::run(&db_path, command),
-        ArchiveCommand::Science(DeferredArgs(args)) => science::run(&db_path, args),
-        ArchiveCommand::VerifyExecution {
+        Custody(DeferredArgs(group)) => custody::run(&db_path, group.command, effect),
+        Science(DeferredArgs(group)) => science::run(&db_path, group.command, effect),
+        VerifyExecution {
             head,
             policy,
             plan,
             signature,
-        } => print(reader()?.verify_execution(head, policy, plan, signature)?),
-        ArchiveCommand::Specification {
+        } => {
+            let evidence = reader()?.verify_execution(head, policy, plan, signature)?;
+            effect.send(
+                &evidence,
+                Decision::check_results(evidence.output.is_none()),
+            )
+        }
+        Specification {
             module,
+            raw,
             resolve,
             resource,
         } => {
+            let selected = module
+                .as_deref()
+                .map(|name| {
+                    crate::specification::module(name).with_context(|| {
+                        CommandFailure::UnknownModule {
+                            module: name.to_owned(),
+                        }
+                    })
+                })
+                .transpose()?;
             if resolve {
-                return print(crate::specification::resolve(module.as_deref())?);
+                return effect.print(crate::specification::resolve(module.as_deref())?);
             }
-            let bytes = if let Some(name) = module {
-                crate::specification::module(&name).context("unknown specification module")?
-            } else if let Some(path) = resource {
-                crate::specification::resource(&path).context("unknown specification resource")?
-            } else {
-                crate::SPECIFICATION
-            };
-            Ok(std::io::stdout().lock().write_all(bytes)?)
+            if let Some(path) = resource {
+                let bytes = crate::specification::resource(&path)
+                    .context(CommandFailure::UnknownResource { resource: path })?;
+                if !raw {
+                    return effect.print(std::str::from_utf8(bytes)?);
+                }
+                return effect.encoded(bytes, true);
+            }
+            effect.encoded(selected.unwrap_or(crate::SPECIFICATION), raw)
         }
-        ArchiveCommand::Capabilities => print(json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "specification": {"path":crate::SPECIFICATION_PATH, "id":Id::blob(crate::SPECIFICATION)},
-            "wire_limits": {"bytes":MAX_BYTES,"depth":crate::wire::MAX_DEPTH,"terms":crate::wire::MAX_TERMS,
-                "research_json_depth":crate::profile::MAX_JSON_DEPTH},
-            "archive": crate::store::archive_capabilities(),
-            "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","custody-stream-tail-extension",crate::comparison::DEFINED_STUDY],
-            "kits": {"A":kit::pin()},
-            "profile": *profile::PROFILE_ID,
-            "public": public,
-            "receipt_evaluator": evaluation::EVALUATOR_ID,
-            "science": science::capabilities(),
-            "science_problems": crate::science::Problem::catalogue(),
-            "assessment_limits": {
-                "dependency_depth": crate::store::EVIDENCE_DEPTH,
-                "max_steps": evaluation::MAX_EVALUATION_STEPS,
-                "default_bytes": evaluation::default_byte_limit(),
-                "max_bytes": evaluation::MAX_EVALUATION_BYTE_LIMIT,
-            },
-            "notice_coverage": {
-                "role": evaluation::notice_coverage::ROLE,
-                "scope": evaluation::notice_coverage::SCOPE,
-            },
-            "argument_methods": evaluation::ARGUMENT_METHODS,
-            "argument_bindings": evaluation::Method::bindings(),
-        })),
-        ArchiveCommand::Kit { file, sha256 } => {
-            let cases = kit::test(&load_json(&file, MAX_BYTES)?, &sha256)?;
-            print(&cases)?;
-            ensure!(cases.iter().all(|c| c.matches), "vector mismatch");
-            Ok(())
+        Describe { path } => effect.print(contract::describe(parser, &path)?),
+        Capabilities => effect.print(capabilities(public)),
+        Kit { file, sha256 } => {
+            let cases = kit::test(&load_json(&file, MAX_BYTES)?, &sha256)
+                .context(CommandFailure::InvalidKit)?;
+            effect.checked(
+                &cases,
+                Decision::complete(),
+                cases
+                    .iter()
+                    .any(|c| !c.matches)
+                    .then_some(CommandFailure::VectorMismatch),
+            )
         }
-        ArchiveCommand::Suite {
+        Suite {
+            raw,
             directory,
             limits,
             work,
@@ -573,9 +793,9 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 &work,
                 limits.max_archive_bytes,
             )?;
-            Ok(std::io::stdout().lock().write_all(&report)?)
+            effect.encoded(&report, raw)
         }
-        ArchiveCommand::Grade {
+        Grade {
             directory,
             submission,
             expected_suite,
@@ -592,20 +812,39 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 evidence_id,
                 limits.max_archive_bytes,
             )?;
-            ensure!(
-                expected_suite.is_none_or(|id| id == suite_id),
-                "conformance suite ID differs from --expected-suite"
-            );
-            let receipts = serde_json::from_slice(&limits.file(&submission)?)?;
+            if let Some(expected_suite) = expected_suite {
+                ensure!(
+                    expected_suite == suite_id,
+                    CommandFailure::SuitePinMismatch {
+                        expected_suite,
+                        actual_suite: suite_id
+                    }
+                );
+            }
+            let receipts = {
+                let limit = limits.max_bytes;
+                let bytes = load_json(&submission, limit).with_context(|| {
+                    format!("reading {} with --max-bytes {limit}", submission.display())
+                })?;
+                serde_json::from_slice(&bytes)?
+            };
             let grade = crate::conformance::grade(&cases, &expected, &receipts)?;
-            let mut report = serde_json::to_value(&grade)?;
-            report["suite_id"] = json!(suite_id);
-            report["mode"] = json!("receipts");
-            print(report)?;
-            ensure!(grade.correct == grade.total, "conformance disagreement");
-            Ok(())
+            #[derive(Serialize)]
+            struct GradeReport<'a> {
+                suite_id: Id,
+                #[serde(flatten)]
+                grade: &'a crate::conformance::Grade,
+            }
+            effect.checked(
+                &GradeReport {
+                    suite_id,
+                    grade: &grade,
+                },
+                Decision::complete(),
+                (grade.correct != grade.total).then_some(CommandFailure::ConformanceDisagreement),
+            )
         }
-        ArchiveCommand::Keygen { output: path } => {
+        Keygen { output: path } => {
             let mut seed = [0; 32];
             getrandom::fill(&mut seed)
                 .map_err(|e| anyhow::anyhow!("operating system randomness: {e}"))?;
@@ -614,13 +853,12 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             windows_key::publish_seed(&path, &seed)?;
             #[cfg(not(windows))]
             output(&path, &seed)?;
-            print(PublicKey::from(key.verifying_key()))
+            effect.print(PublicKey::from(key.verifying_key()))
         }
-        ArchiveCommand::Capture(DeferredArgs(args)) => {
+        Capture(DeferredArgs(args)) => {
             let source = File::open(args.file)?;
-            let db = open()?;
             if let Some(target) = args.context {
-                print(db.capture_for(
+                effect.print(writer()?.capture_for(
                     source,
                     &args.media,
                     args.chunk_size,
@@ -631,22 +869,24 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                     },
                 )?)
             } else {
-                print(db.capture(
-                    source,
-                    &args.media,
-                    args.chunk_size,
-                    args.access.unwrap_or(public),
-                )?)
+                effect.print(Archive::update(&db_path, |db| {
+                    db.capture(
+                        source,
+                        &args.media,
+                        args.chunk_size,
+                        args.access.unwrap_or(public),
+                    )
+                })?)
             }
         }
-        ArchiveCommand::Recover {
+        Recover {
             head,
             descriptor,
             output: path,
             bytes,
         } => {
             let db = reader()?;
-            print(
+            effect.print(
                 publish(&path, |file| {
                     db.materialize_at(head, descriptor, bytes, file)
                 })
@@ -657,35 +897,53 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 })?,
             )
         }
-        ArchiveCommand::Propose {
+        Propose {
             head,
             policy,
             request,
-        } => print(open()?.propose(head, policy, &input(&request)?)?),
-        ArchiveCommand::Init => {
-            open()?;
-            print(json!({"profile":*profile::PROFILE_ID,"public":public}))
+        } => {
+            let request = input(&request)?;
+            effect.print(writer()?.propose(head, policy, &request)?)
         }
-        ArchiveCommand::Status => {
-            let path = std::path::absolute(&db_path)?;
-            let name = path.to_str().context("archive path is not valid UTF-8")?;
-            let state = if path.try_exists()? {
-                Some(reader()?.status()?)
+        Init => {
+            Archive::update(&db_path, |_| Ok(()))?;
+            effect.print(Bootstrap {
+                profile: *profile::PROFILE_ID,
+                public,
+            })
+        }
+        Status => {
+            let absolute = std::path::absolute(&db_path)?;
+            // Reject a path that JSON cannot represent before opening the archive
+            // or writing any part of a successful response.
+            let path = absolute
+                .to_str()
+                .context(CommandFailure::InvalidArchivePathEncoding)?;
+            let (archive, decision) = if absolute.try_exists()? {
+                (Some(reader()?.status()?), Decision::complete())
             } else {
-                None
+                (None, Decision::open(NextAction::InitializeArchive))
             };
-            print(json!({"path":name,"archive":state}))
+            effect.send(&WorkingArchive { path, archive }, decision)
         }
-        ArchiveCommand::Blob { file, access } => {
+        Blob { file, access } => {
             let bytes = load(&file, MAX_BYTES)?;
-            print(open()?.blob(&bytes, access.unwrap_or(public))?)
+            let deposit =
+                Archive::update(&db_path, |db| db.blob(&bytes, access.unwrap_or(public)))?;
+            match deposit.availability {
+                crate::store::ObjectAvailability::Withdrawn => Effect::None.send(
+                    &deposit,
+                    Decision::open(NextAction::ObtainIndependentAccess),
+                ),
+                crate::store::ObjectAvailability::Available => effect.print(deposit),
+            }
         }
-        ArchiveCommand::Wire { file } => {
+        Wire { file } => {
             let bytes = load(&file, MAX_BYTES)?;
-            let r = Record::decode(&bytes)?;
-            print(open()?.record(&r)?)
+            let r = Record::decode(&bytes).context(CommandFailure::InvalidWireRecord)?;
+            effect.print(Archive::update(&db_path, |db| db.record(&r))?)
         }
-        ArchiveCommand::Put {
+        Put {
             file,
             access,
             profile,
@@ -694,13 +952,16 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             if let Some(id) = profile {
                 ensure!(
                     document.profile.is_none_or(|pin| pin == id),
-                    "conflicting document profile"
+                    CommandFailure::ProfileConflict
                 );
                 document.profile = Some(id);
             }
-            print(open()?.document(&document, access.unwrap_or(public))?)
+            let record = document
+                .encode(access.unwrap_or(public))
+                .context(CommandFailure::InvalidDocument)?;
+            effect.print(Archive::update(&db_path, |db| db.record(&record))?)
         }
-        ArchiveCommand::Snapshot {
+        Snapshot {
             source,
             parent,
             root,
@@ -708,15 +969,15 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             max_bytes,
             max_steps,
         } => {
-            let db = open()?;
             let parents = parent.into_iter().collect();
             let head = if continue_tip {
-                db.continue_local_tip(source.as_deref())?
+                writer()?.continue_local_tip(source.as_deref())?
             } else {
                 let source = source.as_deref().context("snapshot source is required")?;
-                if root.is_empty() {
-                    db.snapshot_id(source, parents)?
-                } else {
+                Archive::update(&db_path, |db| {
+                    if root.is_empty() {
+                        return db.snapshot_id(source, parents);
+                    }
                     let defaults = ArchiveLimits::default();
                     db.selected_snapshot_with_limits(
                         source,
@@ -727,32 +988,31 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                             steps: max_steps.unwrap_or(defaults.steps),
                         },
                     )?
-                    .id()?
-                }
+                    .id()
+                })?
             };
-            print(head)
+            effect.print(head)
         }
-        ArchiveCommand::Show { head, id, purpose } => {
-            print(reader()?.read_head(head, id, &purpose)?)
-        }
-        ArchiveCommand::Question(DeferredArgs(args)) => {
+        Show { head, id, purpose } => effect.print(reader()?.read_head(head, id, &purpose)?),
+        Question(DeferredArgs(args)) => {
             let mut view =
                 reader()?.question_with_policy(args.head, args.id, args.budget, args.policy)?;
             if !args.trusted_readback_key.is_empty() {
                 view.assess_readback_signers(&args.trusted_readback_key.into_iter().collect());
             }
-            print(view)
+            effect.send(&view, Decision::question(&view, args.budget))
         }
-        ArchiveCommand::Resolve {
+        Resolve {
             head,
             id,
             output: path,
             purpose,
         } => {
             let db = reader()?;
-            output(&path, &db.resolve_head(head, id, &purpose)?)
+            output(&path, &db.resolve_head(head, id, &purpose)?)?;
+            effect.print(())
         }
-        ArchiveCommand::Discover {
+        Discover {
             head,
             kind,
             subject,
@@ -761,7 +1021,7 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             budget,
         } => {
             let db = reader()?;
-            print(db.discover_head(
+            let page = db.discover_head(
                 head,
                 kind,
                 subject.as_deref(),
@@ -769,107 +1029,121 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
                 "read",
                 budget,
                 after,
-            )?)
+            )?;
+            effect.send(&page, Decision::discovery(&page))
         }
-        ArchiveCommand::Explain {
+        Explain {
             head,
             id,
             budget,
             depth,
             purpose,
             after,
-        } => print(reader()?.argument_graph_at(head, id, &purpose, budget, depth, after)?),
-        ArchiveCommand::Assess {
+        } => {
+            let graph = reader()?.argument_graph_at(head, id, &purpose, budget, depth, after)?;
+            effect.send(&graph, Decision::graph(&graph))
+        }
+        Assess {
             head,
             query,
             explain_warrants,
         } => {
             let q = evaluation::Query::try_from(input::<evaluation::QueryInput>(&query)?)?;
             evaluation::validate_query(&q)?;
-            let db = open()?;
+            let db = writer()?;
             let report = db.assess_and_deposit_report(head, &q)?;
-            let mut output = serde_json::to_value(&report)?;
-            if explain_warrants {
-                let r = &report.receipt;
-                let mut details = std::collections::BTreeMap::new();
-                for proof in &r.argument_evidence {
-                    let ids = std::iter::once(proof.argument)
-                        .chain(
-                            proof
-                                .sources
-                                .iter()
-                                .flat_map(|source| [source.record, source.source]),
-                        )
-                        .chain(
-                            r.checks[proof.checks.clone()]
-                                .iter()
-                                .flat_map(|check| check.inputs.iter().copied()),
-                        )
-                        .chain(
-                            proof
-                                .reviews
-                                .iter()
-                                .flat_map(|review| [review.profile, review.review]),
-                        );
-                    for record in ids.filter(|id| id.is_record()) {
-                        details
-                            .entry(record)
-                            .or_insert_with(|| db.read_head(head, record, "read").ok());
-                    }
-                }
-                output["warrant_records"] = json!(details);
+            let decision = Decision::assessment(&report);
+            if !explain_warrants {
+                return effect.send(&report, decision);
             }
-            print(output)
+            #[derive(Serialize)]
+            struct WarrantReport<'a> {
+                #[serde(flatten)]
+                report: &'a evaluation::AssessmentReport,
+                warrant_records: std::collections::BTreeMap<Id, Option<Document>>,
+            }
+            let mut warrant_records = std::collections::BTreeMap::new();
+            let mut include = |id: Id| {
+                if id.is_record() {
+                    warrant_records
+                        .entry(id)
+                        .or_insert_with(|| db.read_head(head, id, "read").ok());
+                }
+            };
+            let r = &report.receipt;
+            for proof in &r.argument_evidence {
+                include(proof.argument);
+                for source in &proof.sources {
+                    include(source.record);
+                    include(source.source);
+                }
+                for check in &r.checks[proof.checks.clone()] {
+                    check.inputs.iter().copied().for_each(&mut include);
+                }
+                for review in &proof.reviews {
+                    include(review.profile);
+                    include(review.review);
+                }
+            }
+            effect.send(
+                &WarrantReport {
+                    report: &report,
+                    warrant_records,
+                },
+                decision,
+            )
         }
-        ArchiveCommand::AssessSession => session::serve(
-            &Archive::open_existing(&db_path)?,
+        AssessSession => session::serve(
+            &writer()?,
             std::io::stdin().lock(),
             std::io::stdout().lock(),
+            effect,
         ),
-        ArchiveCommand::Replay(DeferredArgs(args)) => {
+        Replay(DeferredArgs(args)) => {
             let db = reader()?;
             let report = match args.head {
                 Some(head) => db.replay_assessment_at(head, args.receipt)?,
                 None => db.replay_local_assessment(args.receipt)?,
             };
-            print(&report)?;
-            ensure!(
-                !args.require_match || report.matches,
-                "saved receipt differs from replay"
-            );
-            Ok(())
+            effect.checked(
+                &report,
+                Decision::replay(&report),
+                (args.require_match && !report.matches).then_some(CommandFailure::ReplayMismatch),
+            )
         }
-        ArchiveCommand::Reassess(DeferredArgs(args)) => {
+        Reassess(DeferredArgs(args)) => {
             let limits = args.limits;
             evaluation::validate_limits(
                 limits.budget.unwrap_or_default(),
                 limits.byte_limit.unwrap_or_default(),
             )?;
-            print(Archive::open_existing(&db_path)?.reassess_with_limits(
+            let assessment = writer()?.reassess_with_limits(
                 args.head,
                 args.receipt,
                 &args.argument,
                 args.at,
                 limits,
-            )?)
+            )?;
+            effect.send(&assessment, Decision::reassessment(&assessment))
         }
-        ArchiveCommand::Open {
+        Open {
             head,
             member,
             limits,
         } => {
-            if member.is_empty() {
-                print(Archive::open_verified(&db_path, head, limits)?.1)
+            let report = if member.is_empty() {
+                Archive::open_verified(&db_path, head, limits)?.1
             } else {
-                print(Archive::memory()?.merge_points(
+                Archive::memory()?.merge_points(
                     &reader()?,
                     head,
                     member.into_iter().collect(),
                     limits,
-                )?)
-            }
+                )?
+            };
+            effect.send(&report, Decision::exchange(std::slice::from_ref(&report)))
         }
-        ArchiveCommand::Extract {
+        Extract {
             head,
             output,
             root,
@@ -886,113 +1160,122 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             } else {
                 Selection::All
             };
-            print(reader()?.extract(head, output, &selection, limits)?)
+            let report = reader()?.extract(head, output, &selection, limits)?;
+            effect.send(&report, Decision::exchange(std::slice::from_ref(&report)))
         }
-        ArchiveCommand::Merge {
-            files,
-            expected_head,
+        Merge {
+            source,
             member,
             limits,
         } => {
+            let (pairs, rest) = source.as_chunks::<2>();
             ensure!(
-                files.len() == expected_head.len() && (member.is_empty() || files.len() == 1),
+                rest.is_empty() && (member.is_empty() || pairs.len() == 1),
                 crate::store::ArchiveFailure::InvalidSelection
             );
-            let sources = files
+            // Validate every pin before opening the first file. Paths are native OS strings.
+            let sources = pairs
                 .iter()
-                .zip(&expected_head)
-                .enumerate()
-                .map(|(source_index, (path, &expected_head))| {
-                    Archive::open_for_read(path).context(crate::store::ArchiveInput {
-                        source_index,
-                        expected_head,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let inputs: Vec<_> = sources.iter().zip(expected_head).collect();
+                .map(|[path, pin]| Some((path, pin.to_str()?.parse::<Id>().ok()?)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(error::invalid_source_head)?;
+            let mut opened = Vec::with_capacity(sources.len());
+            for (source_index, (path, expected_head)) in sources.into_iter().enumerate() {
+                let db = Archive::open_for_read(path).context(crate::store::ArchiveInput {
+                    source_index,
+                    expected_head,
+                })?;
+                opened.push((db, expected_head));
+            }
+            let inputs: Vec<_> = opened.iter().map(|(db, pin)| (db, *pin)).collect();
             let merge = |db: &Archive| {
                 if member.is_empty() {
-                    db.merge(&inputs, limits)
-                } else {
-                    Ok(vec![db.merge_points(
-                        inputs[0].0,
-                        inputs[0].1,
-                        member.into_iter().collect(),
-                        limits,
-                    )?])
+                    return db.merge(&inputs, limits);
                 }
+                let (source, head) = inputs[0];
+                Ok(vec![db.merge_points(
+                    source,
+                    head,
+                    member.into_iter().collect(),
+                    limits,
+                )?])
             };
             let results = if db_path.try_exists()? {
-                merge(&Archive::open_existing(&db_path)?)?
+                merge(&writer()?)?
             } else {
                 Archive::fresh(&db_path, merge)?
             };
-            print(results)
+            effect.send(&results, Decision::exchange(&results))
         }
-        ArchiveCommand::Join { heads, limits } => print(
-            Archive::open_existing(&db_path)?
-                .joint_snapshot_with_limits(heads.into_iter().collect(), limits)?,
-        ),
-        ArchiveCommand::Project {
+        Join { heads, limits } => {
+            effect.print(writer()?.joint_snapshot_with_limits(heads.into_iter().collect(), limits)?)
+        }
+        Project {
             head,
             receipt,
             key,
             output: path,
             access,
         } => {
-            let db = Archive::open_existing(&db_path)?;
+            let db = writer()?;
             let disclosure = projection::project(
                 &db,
                 head,
                 receipt,
                 &signing_key(&key)?,
                 &path,
-                access.unwrap_or_else(|| Id::blob(profile::PUBLIC)),
+                access.unwrap_or(public),
             )?;
-            print(
-                json!({"head":disclosure.head,"queries":disclosure.queries,"private_mapping":disclosure.private_mapping}),
-            )
+            effect.print(DisclosureReport {
+                head: disclosure.head,
+                queries: disclosure.queries,
+                private_mapping: disclosure.private_mapping,
+            })
         }
-        ArchiveCommand::Impact {
+        Impact {
             head,
             notice,
             policy,
             budget,
-        } => print(reader()?.impact_head(head, notice, budget, policy)?),
-        ArchiveCommand::Compare {
+        } => {
+            let trace = reader()?.impact_head(head, notice, budget, policy)?;
+            effect.send(&trace, Decision::impact(&trace))
+        }
+        Compare {
             head,
             request,
             controller_key,
             policy,
         } => {
-            let db = open()?;
-            let snapshot = db.head(head)?;
             let request = input(&request)?;
+            let db = writer()?;
+            let snapshot = db.head(head)?;
             let trusted = [controller_key].into();
-            print(db.compare_with_policy(&snapshot, &request, &trusted, policy)?)
+            effect.print(db.compare_with_policy(&snapshot, &request, &trusted, policy)?)
         }
-        ArchiveCommand::Review { request } => print(reader()?.review_evidence(&input(&request)?)?),
-        ArchiveCommand::Sign {
+        Review { request } => {
+            let review = reader()?.review_evidence(&input(&request)?)?;
+            let rejected = review.rows.iter().any(|row| row.rejection.is_some());
+            effect.send(&review, Decision::check_results(rejected))
+        }
+        Sign {
             head,
             id,
             key,
             role,
             scope,
         } => {
-            let db = open()?;
+            let db = writer()?;
             let snapshot = db.head(head)?;
-            if role == evaluation::notice_coverage::ROLE {
-                ensure!(
-                    scope == evaluation::notice_coverage::SCOPE,
-                    "invalid notice coverage scope"
-                );
-                return print(db.certify_notice_search_exclusion(
+            if notice_exclusion(&role, &scope)? {
+                return effect.print(db.certify_notice_search_exclusion(
                     &snapshot,
                     id,
                     &signing_key(&key)?,
                 )?);
             }
             db.resolve(&snapshot, id, "read")?;
+            ensure!(!scope.is_empty(), CommandFailure::InvalidAttestationScope);
             let attestation = profile::attest(
                 id,
                 &scope,
@@ -1009,9 +1292,9 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             } else {
                 db.document(&attestation, public)?
             };
-            print(signed)
+            effect.print(signed)
         }
-        ArchiveCommand::Verify {
+        Verify {
             head,
             attestation,
             target,
@@ -1020,28 +1303,25 @@ pub fn run(command: ArchiveCommand, db_path: PathBuf) -> Result<()> {
             public_key,
         } => {
             let db = reader()?;
-            if role == evaluation::notice_coverage::ROLE {
-                ensure!(
-                    scope == evaluation::notice_coverage::SCOPE,
-                    "invalid notice coverage scope"
-                );
+            if notice_exclusion(&role, &scope)? {
                 db.verify_notice_search_exclusion(
                     &db.head(head)?,
                     target,
                     attestation,
                     &[public_key].into(),
-                )?;
-                return print("pass");
+                )
+                .context(CommandFailure::VerificationFailed)?;
+                return effect.print(());
             }
             db.resolve_head(head, target, "read")?;
-            db.read_head(head, attestation, "read")?.attested_by(
-                target,
-                &scope,
-                &role,
-                Some(&[public_key].into()),
-            )?;
-            print("pass")
+            db.read_head(head, attestation, "read")?
+                .attested_by(target, &scope, &role, Some(&[public_key].into()))
+                .context(CommandFailure::VerificationFailed)?;
+            effect.print(())
         }
-        ArchiveCommand::Withdraw { id } => open()?.withdraw(id),
+        Withdraw { id } => {
+            writer()?.withdraw(id)?;
+            effect.print(())
+        }
     }
 }

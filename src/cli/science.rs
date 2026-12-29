@@ -1,24 +1,29 @@
-use super::{Archive, Id, Path, PathBuf, Result, Subcommand, input, print};
+use super::{Archive, Effect, Id, Path, PathBuf, Result, Subcommand, input};
+use super::{Contract, FileRole};
 use crate::{profile::PUBLIC, science::Permissions};
 
-#[derive(clap::Args)]
-pub struct Arguments {
-    #[command(subcommand)]
-    command: Command,
+crate::profile::unique_json::json_object! {
+    #[derive(serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct ScienceAdmission {
+        receiver: String,
+        definitions: Vec<Id>,
+        #[serde(default)]
+        permissions: Permissions,
+    }
 }
 
 #[derive(Subcommand)]
-enum Command {
+pub(super) enum Command {
     /// Admit definitions, arguments, auditors and bounded programs by ID.
     /// No notice keys are included. Use put for a policy with authorities.
+    #[command(add = Contract::deposit("Id"))]
     Admit {
-        receiver: String,
-        /// JSON array of distinct definition IDs, or - for stdin. Admit every type
-        /// and every function or premise used. Imports are checked
-        /// even in unselected cases. Use --require-all-imports for strict admission.
-        definitions: PathBuf,
-        #[command(flatten)]
-        permissions: Box<Permissions>,
+        /// ScienceAdmission JSON file or - for stdin. Supply receiver, distinct
+        /// definitions and optional permissions. For example
+        /// {"receiver":"lab","definitions":[],"permissions":{"require_all_imports":true}}.
+        #[arg(add = FileRole::Json { schema: "ScienceAdmission" })]
+        request: PathBuf,
         /// Access descriptor ID. Defaults to read only.
         #[arg(long)]
         access: Option<Id>,
@@ -36,6 +41,7 @@ enum Command {
     /// source. chunk_bytes partitions the selected input for an interpreter.
     /// For files, all blocks must be readable. Overlapping blocks are verified
     /// and charged in full. Only a whole read verifies the file SHA-256.
+    #[command(add = Contract::read("Calculation"))]
     Compute {
         head: Id,
         policy: Id,
@@ -50,17 +56,16 @@ enum Command {
     },
 }
 
-pub(super) fn run(path: &Path, args: Arguments) -> Result<()> {
-    match args.command {
-        Command::Admit {
-            receiver,
-            definitions,
-            permissions,
-            access,
-        } => {
-            let selected: Vec<Id> = input(&definitions)?;
-            let policy = permissions.document(&receiver, &selected)?;
-            print(Archive::open(path)?.document(&policy, access.unwrap_or(Id::blob(PUBLIC)))?)
+pub(super) fn run(path: &Path, command: Command, effect: Effect) -> Result<()> {
+    match command {
+        Command::Admit { request, access } => {
+            let request: ScienceAdmission = input(&request)?;
+            let policy = request
+                .permissions
+                .document(&request.receiver, &request.definitions)?;
+            effect.print(Archive::update(path, |db| {
+                db.document(&policy, access.unwrap_or(Id::blob(PUBLIC)))
+            })?)
         }
         Command::Compute {
             head,
@@ -68,7 +73,9 @@ pub(super) fn run(path: &Path, args: Arguments) -> Result<()> {
             input,
             unit,
             budget,
-        } => print(Archive::open_for_read(path)?.compute(head, policy, input, unit, budget)?),
+        } => {
+            effect.print(Archive::open_for_read(path)?.compute(head, policy, input, unit, budget)?)
+        }
     }
 }
 
@@ -160,6 +167,5 @@ pub(super) fn capabilities() -> serde_json::Value {
     information["max_token_bytes"] = crate::science::MAX_TOKEN_BYTES.into();
     information["max_items"] = crate::science::MAX_ITEMS.into();
     information["max_links"] = crate::science::MAX_LINKS.into();
-    information["specification"] = crate::SPECIFICATION_PATH.into();
     information
 }

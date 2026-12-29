@@ -1,5 +1,6 @@
 """Check the published schema with an independent validator and a real nao binary."""
 
+from functools import partial
 import hashlib
 import json
 import os
@@ -11,37 +12,133 @@ import subprocess
 import sys
 import tempfile
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 from independent.study_rules import COUNT, WITNESSES
-from independent.wire import Protocol, resolve
+from independent.wire import Protocol, identifier, obj, require, resolve
 from study_inputs import blind_inputs, check_transcripts, generate
+
+
+INDEX = Path(__file__).resolve().parents[2] / "spec/protocol.json"
 
 
 def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def identifier(data, kind="1"):
-    domain = {"0": b"REP-record\0", "1": b"REP-blob\0"}[kind]
-    return f"1:{kind}:" + hashlib.sha256(domain + data).hexdigest()
+def commands(tree, specification_id):
+    """Expand metadata in argv order after checking the schema and the index pin."""
+    require(tree["specification_id"] == specification_id, "unexpected CLI specification")
+    defaults, shared = tree["metadata_defaults"], tree["shared"]
+    require(all(arg["name"] == key for key, arg in shared.items()), "shared argument name mismatch")
+    result = {}
+    for entry in tree["commands"]:
+        path = tuple(entry["path"])
+        require(path not in result, f"duplicate command {path}")
+        args = [defaults["argument"] | (shared[a] if isinstance(a, str) else a) for a in entry["arguments"]]
+        result[path] = defaults["command"] | entry | {"arguments": args}
+    return result
+
+
+class Client:
+    """One trusted edition and one validator per message type for this executable."""
+
+    def __init__(self, nao, work, reader=Protocol, index=INDEX):
+        self.nao = nao
+        self.env = {k: v for k, v in os.environ.items() if k != "NAO_ARCHIVE"}
+        raw = index.read_bytes()
+        self.pin = hashlib.sha256(raw).hexdigest()
+        self.id = identifier(raw)
+        self.protocol = reader(index, self.pin)
+        self.schema = self.protocol.spec["schema"]
+        Draft202012Validator.check_schema(self.schema)
+        self.validators = {}
+        cli = self.protocol.caps["cli"]
+        self.report = cli["report"]
+        self.tree = self.result("CommandTree", self.invoke(work, "windows", *cli["discovery"]))
+        self.nodes = commands(self.tree, self.id)
+
+    def check(self, name, value, *, reject=False):
+        if name not in self.validators:
+            require(name in self.schema["$defs"], f"unknown message {name}")
+            self.validators[name] = Draft202012Validator({**self.schema, "$ref": f"#/$defs/{name}"})
+        validator = self.validators[name]
+        if reject:
+            require(not validator.is_valid(value), f"{name} accepts invalid input {value}")
+        else:
+            validator.validate(value)
+
+    def result(self, name, frame):
+        self.check(self.report["result"], frame)
+        value = frame["data"]
+        self.check(name, value)
+        if name in ("CommandTree", "Capabilities"):
+            pin = value["specification_id"] if name == "CommandTree" else value["specification"]["id"]
+            require(pin == self.id and value["version"] == self.protocol.spec["version"],
+                    "unexpected CLI edition")
+        return value
+
+    def line(self, op, frame):
+        if frame["status"] == "failed":
+            self.check(self.report["failure"], frame)
+        else:
+            self.result(op["output"], frame)
+        return frame
+
+    def select(self, args):
+        # The client emits the path first and passes the working archive separately.
+        for end in range(1, len(args) + 1):
+            node = self.nodes[tuple(args[:end])]
+            if "operation" in node:
+                break
+        else:
+            raise ValueError("missing operation")
+        variant = node.get("when_present")
+        if variant:
+            for token in args[end:]:
+                if token == "--":
+                    break
+                if str(token).partition("=")[0] == variant["argument"]:
+                    return node, variant["operation"]
+        return node, node["operation"]
+
+    def invoke(self, work, db, *args, data=None, reject=0, raw=False):
+        location = ["--db", db] if db is not None else []
+        proc = subprocess.run([self.nao, *location, *args], input=data, capture_output=True,
+                              cwd=work, env=self.env, timeout=120)
+        require(proc.returncode == reject and not (proc.stdout if reject else proc.stderr),
+                f"unexpected response to {args}: {proc.returncode} {proc.stderr[:400]}")
+        if reject:
+            error = json.loads(proc.stderr, object_pairs_hook=obj)
+            self.check(self.report["failure"], error)
+            return error
+        return proc.stdout if raw else json.loads(proc.stdout, object_pairs_hook=obj)
+
+    def run(self, work, db, *args, data=None, reject=False):
+        if reject:
+            return self.invoke(work, db, *args, data=data, reject=1)
+        node, op = self.select(args)
+        if "stdin" in op:
+            for line in data.splitlines():
+                self.check(op["stdin"], json.loads(line, object_pairs_hook=obj))
+            raw = self.invoke(work, db, *args, data=data, raw=True)
+            return [self.line(op, json.loads(line, object_pairs_hook=obj)) for line in raw.splitlines()]
+        if data is not None:
+            arg, = (a for a in node["arguments"] if a.get("stdin") in args)
+            self.check(arg["file"]["schema"], json.loads(data, object_pairs_hook=obj))
+        return self.result(op["output"], self.invoke(work, db, *args, data=data))
 
 
 def verify(nao, directory):
-    env = os.environ.copy()
-    env.pop("NAO_ARCHIVE", None)
-
-    def run(*args, data=None):
-        return subprocess.check_output([nao, *args], input=data, cwd=directory, env=env, timeout=120)
-
-    spec = json.loads(run("specification", "--resolve"))
-    schema = spec["schema"]
-    Draft202012Validator.check_schema(schema)
-    index = Path(__file__).resolve().parents[2] / "spec/protocol.json"
-    pin = hashlib.sha256(index.read_bytes()).hexdigest()
+    client = Client(nao, directory)
+    run = partial(client.run, directory, None)
+    invoke = partial(client.invoke, directory, "windows")
+    check = client.check
+    protocol = client.protocol
+    spec = protocol.spec
+    require(spec == run("specification", "--resolve"), "full module resolution disagrees")
     for name in spec["modules"]:
-        part, _, _ = resolve(index, name, pin)
-        if part != json.loads(run("specification", "--module", name, "--resolve")):
-            raise ValueError(f"module resolution disagrees for {name}")
+        part, _, _ = resolve(INDEX, name, client.pin)
+        require(part == run("specification", "--module", name, "--resolve"), f"module resolution disagrees for {name}")
         Draft202012Validator.check_schema(part["schema"])
         # Local JSON Schema pointers and named semantic references must both
         # resolve without reading any fragment outside the advertised closure.
@@ -52,30 +149,19 @@ def verify(nao, directory):
                     raise ValueError(f"{name} cannot resolve {path}")
                 node = node[key]
 
-    def check(name, value, *, reject=False):
-        validator = Draft202012Validator({**schema, "$ref": f"#/$defs/{name}"})
-        if not reject:
-            validator.validate(value)
-        elif validator.is_valid(value):
-            raise ValueError(f"{name} accepts invalid input {value}")
-
     def check_archive(path, head):
         with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
             db.execute("PRAGMA trusted_schema = OFF")
             application = spec["generated"]["capabilities"]["archive"]["application_id"]
-            if db.execute("PRAGMA application_id").fetchone() != (application,):
-                raise ValueError("wrong archive application ID")
+            require(db.execute("PRAGMA application_id").fetchone() == (application,), "wrong archive application ID")
             manifest, = db.execute("SELECT manifest FROM heads WHERE id=?", (head,)).fetchone()
             check("Manifest", json.loads(manifest))
-            if identifier(manifest) != head:
-                raise ValueError("manifest identity mismatch")
+            require(identifier(manifest) == head, "manifest identity mismatch")
             data, = db.execute("SELECT data FROM custody_heads WHERE id=?", (head,)).fetchone()
             check("Head", json.loads(data))
-            if identifier(data) != json.loads(manifest)["custody"]:
-                raise ValueError("descriptor identity mismatch")
+            require(identifier(data) == json.loads(manifest)["custody"], "descriptor identity mismatch")
             for key, raw in db.execute("SELECT id,data FROM objects WHERE data IS NOT NULL"):
-                if key != identifier(raw, key.split(":")[1]):
-                    raise ValueError(f"object identity mismatch in {path}")
+                require(key == identifier(raw, int(key.split(":")[1])), f"object identity mismatch in {path}")
         db.close()
         return identifier(path.read_bytes())
 
@@ -111,8 +197,7 @@ def verify(nao, directory):
     frames = spec["examples"]["portable_frames"]
     parts = bytes.fromhex(frames["bytes"]), struct.pack("<qq", *frames["number"])
     encoded = b"".join(struct.pack("<I", len(part)) + part for part in parts)
-    if encoded.hex() != frames["input_hex"]:
-        raise ValueError("portable frame vector differs from the little-endian encoding")
+    require(encoded.hex() == frames["input_hex"], "portable frame vector differs from the little-endian encoding")
     for endpoint in [-(1 << 127), (1 << 127) - 1]:
         check("Fraction", [endpoint, 1])
         check("Fraction", [str(endpoint), 1], reject=True)
@@ -122,19 +207,73 @@ def verify(nao, directory):
         check("Op", bad, reject=True)
 
     # Build the descriptor independently, including its exact record ID.
-    protocol = Protocol(index, pin)
     media, data = "application/octet-stream", b"\x00abcdabcd\xff"
     (directory / "sample").write_bytes(data)
 
     def cli(*args, value=None):
-        return json.loads(run("--db", "windows", *args, data=None if value is None else compact(value)))
+        return client.run(directory, "windows", *args, data=None if value is None else compact(value))
 
-    blob = cli("blob", "sample")["id"]
+    caps = cli("capabilities")
+    require(caps == protocol.caps | {"version": spec["version"], "specification": {
+        "path": "spec/protocol.json", "id": client.id}}, "capabilities differ from the trusted specification")
+    tree, nodes, report = client.tree, client.nodes, client.report
+    check("CommandTree", tree | {"shared": {}}, reject=True)
+    check("CommandTree", tree | {"commands": [tree["commands"][0] | {"arguments": ["--unknown"]}]}, reject=True)
+    for resource, raw in protocol.resources.items():
+        require(cli("specification", f"--resource={resource}").encode() == raw, "resource bytes differ")
+    operations = {path: c for path, c in nodes.items() if c["kind"] == "operation"}
+    for path, node in operations.items():
+        names = {a["name"] for a in node["arguments"]}
+        for arg in node["arguments"]:
+            if schema := arg.get("file", {}).get("schema"):
+                check(schema, False, reject=True)
+            for key in ["conflicts", "requires", "required_unless"]:
+                require(set(arg[key]) <= names, f"{path} has an unknown argument in {key}")
+        variant = node.get("when_present")
+        if variant:
+            flag = variant["argument"]
+            require(flag in names, f"{path} has an unknown selector")
+            require(client.select((*path, flag))[1] == variant["operation"]
+                    and client.select((*path, "--", flag))[1] == node["operation"], "explicit selector")
+        for op in [node["operation"]] + ([variant["operation"]] if variant else []):
+            check(op["output"], False, reject=True)
+            if "stdin" in op:
+                check(op["stdin"], False, reject=True)
+        if (report["raw"] in names) != ("raw" in node["operation"]):
+            raise ValueError(f"{path} has inconsistent raw output")
+    require(not (directory / "windows").exists(), "discovery created a working archive")
+    missing = invoke("status")
+    client.result("WorkingArchive", missing)
+    for name, value in [("WorkingArchive", False), ("CommandTree", tree | {"specification_id": caps["profile"]})]:
+        try:
+            client.result(name, missing | {"data": value})
+        except (ValueError, ValidationError):
+            continue
+        raise ValueError(f"untrusted response accepted for {name}")
+    if missing["status"] != "open" or missing["effect"] != "none" or (directory / "windows").exists():
+        raise ValueError("archive inspection did not report absence without creation")
+    for args, request, exit_code, code, required in [
+        (["put", "--unknown"], None, 2, "invalid_arguments", "reason"),
+        (["put", "-"], b"{", 1, "invalid_json", "column"),
+        (["describe", "custody", "unknown"], None, 1, "unknown_command_path", "available"),
+    ]:
+        issue = invoke(*args, data=request, reject=exit_code)
+        require(issue["code"] == code and issue["effect"] == "none", f"unexpected failure of {args}")
+        check(report["failure"], {k: v for k, v in issue.items() if k != required}, reject=True)
+        check(report["failure"], dict(issue, domain="execution"), reject=True)
+    require(not (directory / "windows").exists(), "rejected request created a working archive")
+    wrapped = invoke("blob", "sample")
+    deposit = operations[("blob",)]["operation"]
+    sample = client.result(deposit["output"], wrapped)
+    if cli("blob", "sample") != sample or wrapped["effect"] != deposit["effect"]:
+        raise ValueError("framed deposit disagrees with its contract or the repeated result")
+    blob = sample["id"]
     schema_id = cli("put", "-", value=dict(
         kind="profile", subject="octets", scope=protocol.caps["science"]["scope"],
         fields=dict(domain="*", version="1", definition=dict(type="bytes")),
         inputs=[dict(role=role, target=blob) for role in ("source-input", "responsible")]))
-    reader = cli("science", "admit", "recipient", "-", "--require-source-bytes", value=[schema_id])
+    request = dict(receiver="recipient", definitions=[schema_id], permissions={"require_source_bytes": True})
+    reader = cli("science", "admit", "-", value=request)
     for width in (2, 4):
         source = cli("capture", "sample", media, "--chunk-size", str(width))
         doc = dict(kind="descriptor", scope="ordered-chunks", subject=media,
@@ -142,15 +281,13 @@ def verify(nao, directory):
                                sha256=hashlib.sha256(data).hexdigest()),
                    inputs=[dict(role="chunk", qualifier=str(i), target=identifier(data[i:i+width]))
                            for i in range(0, len(data), width)])
-        if source != identifier(protocol.write(doc), "0"):
-            raise ValueError("capture differs from independent ordered chunks")
+        require(source == identifier(protocol.write(doc), 0), "capture differs from independent ordered chunks")
         for start, end in [(1, 9), (0, len(data))]:
             observation = cli("put", "-", value=dict(
                 kind="occurrence", subject="sample", scope="run", fields=dict(byte_range=[start, end]),
                 inputs=[dict(role="type", target=schema_id), dict(role="source-input", target=source)]))
             head = cli("snapshot", "window")
             result = cli("science", "compute", head, reader, observation)
-            check("Calculation", result)
             expected = dict(byte_range=[start, end], total_bytes=len(data),
                             payload_sha256_verified=(start == 0 and end == len(data)))
             if (result["value"]["hex"] != data[start:end].hex()
@@ -171,9 +308,10 @@ def verify(nao, directory):
         "REP-conformance-suite", identifier(catalogue), identifier(evidence), archives
     ]))
     with blind_inputs(suite) as inputs:
-        submission = run("suite", inputs)
-    check("Submissions", json.loads(submission))
-    check_transcripts(json.loads(submission))
+        submission = invoke("suite", inputs, report["raw"], raw=True)
+    submitted = json.loads(submission, object_pairs_hook=obj)
+    check("Submissions", submitted)
+    check_transcripts(submitted)
     rules = spec["rules"]["receipt"]
     tasks = rules["task_templates"]
     codes = set(tasks).union(*(t.get("codes", []) for t in tasks.values()))
@@ -185,7 +323,7 @@ def verify(nao, directory):
         return re.fullmatch("".join(".+" if p.startswith("{") else re.escape(p) for p in pieces),
                             value, flags=re.DOTALL)
 
-    for item in json.loads(submission).values():
+    for item in submitted.values():
         check("SavedQuery", item["query"])
         receipt = item["receipt"]
         for observed in receipt["checks"]:
@@ -198,16 +336,22 @@ def verify(nao, directory):
             code = task["key"]["code"]
             if code not in codes and task["message"] != code:
                 raise ValueError(f"unpublished task {code}")
-    sample = next(iter(json.loads(submission).values()))
+    sample = next(iter(submitted.values()))
     for form, key, field in [("Receipt", "receipt", "result"), ("SavedQuery", "query", "current_at")]:
         check(form, {k: v for k, v in sample[key].items() if k != field}, reject=True)
-    grade = json.loads(run("grade", suite, "-", "--expected-suite", suite_id, data=submission))
-    check("GradeReport", grade)
-    if grade["suite_id"] != suite_id:
-        raise ValueError("the grade identifies a different suite")
+    grade = run("grade", suite, "-", "--expected-suite", suite_id, data=submission)
+    require(grade["suite_id"] == suite_id, "the grade identifies a different suite")
     if grade["correct"] != len(cases) or grade["total"] != len(cases):
         raise ValueError(f"conformance disagreement in {grade['differences']}")
-    query = next(iter(cases.values()))["query"]
+    key, case = next(iter(cases.items()))
+    head, query = case["head"], case["query"]
+    cli("merge", "--source", suite / case["archive"], head)
+    request = compact(dict(head=head, query=query)) + b"\n"
+    absent = compact(dict(head=protocol.profile, query=query)) + b"\n"
+    first, failure, second = client.run(directory, "windows", "assess-session", data=request + absent + request)
+    require(failure["status"] == "failed" and failure["effect"] == "none", "session failed frame")
+    for frame in (first, second):
+        require(frame["data"]["receipt"] == submitted[key]["receipt"], "session and suite disagree")
     check("AssessmentQuery", dict(query, arguments=[query["target"]] * 2), reject=True)
     maximum = spec["generated"]["capabilities"]["assessment_limits"]["max_steps"]
     check("AssessmentQuery", dict(query, budget=maximum + 1), reject=True)
@@ -215,20 +359,19 @@ def verify(nao, directory):
     vector = spec["vectors"]["archive"]
     text = directory / "reading.txt"
     text.write_bytes(vector["text"].encode())
-    item = json.loads(run("blob", text))["id"]
-    head = json.loads(run("snapshot", vector["source"], "--root", item))
-    if item != vector["member"] or head != vector["head"]:
-        raise ValueError("archive reference vector mismatch")
-    desc = json.loads(run("custody", "head", head))
+    item = run("blob", text)["id"]
+    head = run("snapshot", vector["source"], "--root", item)
+    require(item == vector["member"] and head == vector["head"], "archive reference vector mismatch")
+    desc = run("custody", "head", head)
     if (desc["inventory"] != vector["inventory"] or desc["tree"] != vector["tree"]
             or identifier(compact(desc)) != vector["descriptor"]):
         raise ValueError("unexpected tree or custody commitment")
     for name, options in [("study.nao", []), ("point.nao", ["--member", item])]:
-        check("ArchiveReport", json.loads(run("extract", head, name, *options)))
-        report = json.loads(run("--db", name, "open", head, *options))
-        check("ArchiveReport", report)
+        run("extract", head, name, *options)
+        report = client.run(directory, name, "open", head, *options)
         check("ArchiveReport", dict(report, head="unknown"), reject=True)
-        merged, = json.loads(run("--db", "local-" + name, "merge", name, "--expected-head", head, *options))
+        check("ArchiveReport", dict(report, gaps={item: "unknown"}), reject=True)
+        merged, = client.run(directory, "local-" + name, "merge", "--source", name, head, *options)
         if merged != report or merged["point_read"] != bool(options):
             raise ValueError("pinned archive verification disagrees with merge")
     print(f"Verified schema against {len(cases)} graded cases, a pinned archive and a point disclosure")

@@ -5,11 +5,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const MAX_MANIFEST_PARENTS: usize = 64;
+/// UTF-8 bytes in the source label of a custody lineage or snapshot.
+pub const MAX_SOURCE_BYTES: usize = 256;
+
+pub(super) fn validate_source(source: &str) -> Result<()> {
+    ensure!(
+        (1..=MAX_SOURCE_BYTES).contains(&source.len()),
+        super::ArchiveError::InvalidSourceName
+    );
+    Ok(())
+}
 
 pub(super) fn validate_parents(parents: &BTreeSet<Id>) -> Result<()> {
     ensure!(
         parents.len() <= MAX_MANIFEST_PARENTS,
-        "too many snapshot parents"
+        super::ArchiveError::TooManyParents
     );
     ensure!(
         parents.iter().all(|id| id.blob_digest().is_some()),
@@ -66,10 +76,9 @@ impl Manifest {
     }
     pub fn verify(&self, id: Id) -> Result<()> {
         validate_parents(&self.parents)?;
+        validate_source(&self.source)?;
         ensure!(
-            !self.source.is_empty()
-                && self.source.len() <= 256
-                && self.inventory.blob_digest().is_some()
+            self.inventory.blob_digest().is_some()
                 && self.custody.blob_digest().is_some()
                 && self.id()? == id,
             "invalid snapshot commitment"

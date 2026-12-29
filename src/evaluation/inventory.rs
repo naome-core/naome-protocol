@@ -5,7 +5,7 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Readable records and their indexes for one snapshot in the current archive transaction.
@@ -355,6 +355,20 @@ fn coverage_report(classified: BTreeMap<Id, Id>, unresolved_records: BTreeSet<Id
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct ArgumentGraph {
+    pub arguments: Vec<Id>,
+    pub budget_per_phase: usize,
+    pub candidate_notices: Vec<Id>,
+    pub dependencies: crate::store::Closure,
+    pub notice_targets: BTreeMap<Id, BTreeSet<Id>>,
+    pub snapshot: Id,
+    pub source: String,
+    pub target: Id,
+    pub unscanned: Option<crate::store::UnscannedRecords>,
+    pub unsearched: BTreeSet<Id>,
+}
+
 impl Archive {
     /// Include arguments citing the target and candidate defeaters in the declared inventory.
     pub fn argument_graph(
@@ -379,14 +393,15 @@ impl Archive {
         after: Option<RecordCursor>,
     ) -> Result<Value> {
         self.with_read_view(|| {
-            Self::argument_graph_report(
+            let graph = Self::argument_graph_report(
                 InventoryReader::materialized(self, snapshot),
                 target,
                 purpose,
                 budget,
                 depth,
                 after,
-            )
+            )?;
+            Ok(serde_json::to_value(graph)?)
         })
     }
 
@@ -399,7 +414,7 @@ impl Archive {
         budget: usize,
         depth: usize,
         after: Option<RecordCursor>,
-    ) -> Result<Value> {
+    ) -> Result<ArgumentGraph> {
         self.with_read_view(|| {
             Self::argument_graph_report(
                 self.inventory_reader(head)?,
@@ -419,8 +434,8 @@ impl Archive {
         budget: usize,
         depth: usize,
         after: Option<RecordCursor>,
-    ) -> Result<Value> {
-        ensure!(budget > 0, "positive page budget required");
+    ) -> Result<ArgumentGraph> {
+        ensure!(budget > 0, crate::store::ArchiveError::InvalidPageBudget);
         let head = inventory.id()?;
         let mut unsearched = BTreeSet::new();
         let mut arguments = Vec::new();
@@ -455,18 +470,18 @@ impl Archive {
             .filter(|(_, targets)| !targets.is_disjoint(&graph.visited))
             .map(|(&id, _)| id)
             .collect();
-        Ok(json!({
-            "snapshot": head,
-            "source": inventory.source(),
-            "target": target,
-            "arguments": arguments,
-            "dependencies": graph,
-            "candidate_notices": contrary,
-            "unsearched": unsearched,
-            "budget_per_phase": budget,
-            "notice_targets": notices,
-            "unscanned": unscanned,
-        }))
+        Ok(ArgumentGraph {
+            snapshot: head,
+            source: inventory.source().to_owned(),
+            target,
+            arguments,
+            dependencies: graph,
+            candidate_notices: contrary,
+            unsearched,
+            budget_per_phase: budget,
+            notice_targets: notices,
+            unscanned,
+        })
     }
 }
 

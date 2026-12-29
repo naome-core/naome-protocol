@@ -4,12 +4,16 @@
 mod corpus;
 pub mod support;
 
-use support::{assert_standing, replace_input, scoped, with_argument};
+use support::{
+    assert_standing,
+    cli::{data as response_data, failure, report},
+    replace_input, scoped, with_argument,
+};
 
 use crate::support::fixture::{self, put};
 use anyhow::Result;
 use naome_protocol::{
-    conformance::{Cases, Submissions, SuiteKey, grade, run},
+    conformance::{Cases, EvidenceFailure, Submissions, SuiteKey, grade, run},
     evaluation::{self, Query, Standing, Status},
     profile::{self, Document, Kind, PUBLIC, link},
     store::Archive,
@@ -78,7 +82,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
     run(&["kit", "kit.json", &naome_protocol::kit::pin()])?;
     run(&["keygen", "seed"])?;
     corpus::generate(&root.join("trial"))?;
-    let submission = run(&["suite", "trial/conformance"])?;
+    let submission = run(&["suite", "--raw", "trial/conformance"])?;
     std::fs::write(root.join("submission.json"), submission)?;
     run(&["grade", "trial/conformance", "submission.json"])?;
 
@@ -96,12 +100,10 @@ fn capabilities_identify_the_writer_used_for_each_correction_policy() -> Result<
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
         .arg("capabilities")
         .output()?;
-    assert_success(&output);
-    let capabilities: Value = serde_json::from_slice(&output.stdout)?;
+    let capabilities = response_data(&output)?;
     assert!(capabilities.get("compiled_search_modes").is_none());
-    let methods: BTreeSet<String> =
-        serde_json::from_value(capabilities["argument_methods"].clone())?;
-    assert!(methods.contains("reviewed-warrant"));
+    assert!(capabilities.get("argument_methods").is_none());
+    assert!(capabilities["argument_bindings"]["reviewed-warrant"].is_object());
     let (archive, case) = support::seeded()?;
     let receipt = archive.read(&archive.head(case.published)?, case.receipts[2], "read")?;
     assert_eq!(receipt.fields["evaluator"], "rep-rust-rules");
@@ -163,8 +165,7 @@ fn projection_output_conflicts_leave_the_archive_and_destination_intact() -> Res
     assert!(std::fs::read(&path)? == before);
     std::fs::remove_file(&target)?;
     let output = project()?;
-    assert_success(&output);
-    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let report = response_data(&output)?;
     let head = serde_json::from_value(report["head"].clone())?;
     let (recipient, checked) = Archive::open_verified(&target, head, Default::default())?;
     assert!(checked.complete);
@@ -1733,11 +1734,10 @@ fn suite_charges_each_previous_receipt_to_its_step_and_read_budgets() -> Result<
             .output()?)
     };
     let rejected = run(&query, steps - 1, full_bytes)?;
-    assert_refused(&rejected, "--max-total-steps");
+    assert_refused(&rejected, "suite_limit", "--max-total-steps");
     for (bytes, complete) in [(full_bytes, true), (full_bytes - 1, false)] {
         let output = run(&query, steps, bytes)?;
-        assert_success(&output);
-        let results: Value = serde_json::from_slice(&output.stdout)?;
+        let results = response_data(&output)?;
         let receipt = &results["sample"]["receipt"];
         assert_eq!(receipt["horizon_complete"], complete);
         if !complete {
@@ -1850,8 +1850,9 @@ fn library_grades_current_receipts_with_the_adjudicated_key() -> Result<()> {
         }
         let mismatched = grade(&cases, &key, &reports)?;
         assert_eq!(mismatched.correct, 0, "{field}");
-        assert!(
-            mismatched.evidence_failures[case].contains("query"),
+        assert_eq!(
+            mismatched.evidence_failures[case],
+            EvidenceFailure::QueryMismatch,
             "{field}"
         );
         reports.get_mut(case).unwrap().query = original.clone();
@@ -1864,7 +1865,10 @@ fn library_grades_current_receipts_with_the_adjudicated_key() -> Result<()> {
     let saved_range = reports[case].receipt.argument_evidence[0].checks.clone();
     let end = reports[case].receipt.checks.len();
     reports.get_mut(case).unwrap().receipt.argument_evidence[0].checks = end..end + 1;
-    assert!(grade(&cases, &key, &reports)?.evidence_failures[case].contains("check ranges"));
+    assert_eq!(
+        grade(&cases, &key, &reports)?.evidence_failures[case],
+        EvidenceFailure::InvalidArgumentRanges
+    );
     reports.get_mut(case).unwrap().receipt.argument_evidence[0].checks = saved_range;
     for (complete, unresolved) in [(false, BTreeSet::new()), (true, [original.target].into())] {
         reports.get_mut(case).unwrap().receipt.notice_search = Some(evaluation::NoticeSearch {
@@ -1932,18 +1936,19 @@ fn assert_success(output: &std::process::Output) {
 }
 
 #[track_caller]
-fn assert_refused(output: &std::process::Output, reason: &str) {
-    let error = String::from_utf8_lossy(&output.stderr);
+fn assert_refused(output: &std::process::Output, code: &str, display: &str) -> Value {
+    let issue = failure(output).expect("structured rejection");
+    assert_eq!(issue["code"], code, "{issue}");
     assert!(
-        !output.status.success() && output.stdout.is_empty(),
-        "{output:?}"
+        issue["error"].as_str().unwrap().contains(display),
+        "{issue}"
     );
-    assert!(error.contains(reason), "expected {reason:?} in {error}");
+    issue
 }
 
 fn suite_command(cases: &std::path::Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nao"));
-    cmd.arg("suite").arg(cases);
+    cmd.args(["suite", "--raw"]).arg(cases);
     cmd
 }
 
@@ -1965,15 +1970,19 @@ fn trial_submission(
     Ok((cases, submission, run.stdout))
 }
 
+fn disagreement(output: &std::process::Output) -> Result<Value> {
+    let mut failure = failure(output)?;
+    assert_eq!(failure["code"], "conformance_disagreement");
+    Ok(failure["data"].take())
+}
+
 fn assert_source_failures(score: &Value, cases: &[&str]) {
     assert_eq!(score["differences"], json!({}));
     let failures = score["evidence_failures"].as_object().unwrap();
     assert_eq!(failures.len(), cases.len());
     for &case in cases {
-        assert!(
-            failures[case].as_str().unwrap().contains("source"),
-            "{case}"
-        );
+        assert_eq!(failures[case]["code"], "source_mismatch", "{case}");
+        assert!(failures[case]["argument"].is_string());
     }
 }
 
@@ -1982,8 +1991,7 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
     let dir = tempdir()?;
     let (cases, submission, _) = trial_submission(dir.path())?;
     let grade = grade_command(&cases, &submission).output()?;
-    assert!(grade.status.success());
-    let score: Value = serde_json::from_slice(&grade.stdout)?;
+    let score = response_data(&grade)?;
     use naome_protocol::conformance::{Cases, Submissions, SuiteKey};
     fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<()> {
         serde_json::from_slice::<T>(bytes).map(drop)
@@ -2014,7 +2022,7 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         );
         std::fs::write(&path, duplicate)?;
         let result = grade_command(&cases, &submission).output()?;
-        assert_refused(&result, "duplicate key");
+        assert_refused(&result, "invalid_json", "duplicate key");
         std::fs::write(path, bytes)?;
     }
     let suite_id = score["suite_id"].as_str().unwrap();
@@ -2034,14 +2042,37 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
     let archive = case["archive"].as_str().unwrap();
     let original_cases = std::fs::read(cases.join("cases.json"))?;
     let mut invalid = all_cases.clone();
-    for (field, value, message) in [
-        ("archive", archive, "inconsistent suite archive pin"),
-        ("family", "   ", "empty case family"),
+    for (field, value, code, action) in [
+        (
+            "archive",
+            archive,
+            "conflicting_suite_pins",
+            "verify_source_pin",
+        ),
+        ("family", "   ", "empty_case_family", "check_suite"),
+        (
+            "archive",
+            "invalid.txt",
+            "invalid_suite_archive_name",
+            "check_suite",
+        ),
     ] {
         invalid["rivals/above"][field] = json!(value);
         std::fs::write(cases.join("cases.json"), serde_json::to_vec(&invalid)?)?;
-        assert_refused(&suite_command(&cases).output()?, message);
-        assert_refused(&grade_command(&cases, &submission).output()?, message);
+        for output in [
+            suite_command(&cases).output()?,
+            grade_command(&cases, &submission).output()?,
+        ] {
+            let failure = failure(&output)?;
+            assert_eq!(failure["code"], code);
+            assert_eq!(failure["next_action"], action);
+            assert_eq!(failure["effect"], "none");
+            if field == "family" {
+                assert_eq!(failure["case"], "rivals/above");
+            } else {
+                assert_eq!(failure["archive"], value);
+            }
+        }
         invalid["rivals/above"] = all_cases["rivals/above"].clone();
     }
     std::fs::write(cases.join("cases.json"), original_cases)?;
@@ -2051,12 +2082,9 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         let mut changed = original.clone();
         changed.push(b' ');
         std::fs::write(&file, changed)?;
-        let refused = pinned_grade()?;
-        assert!(
-            !refused.status.success() && refused.stdout.is_empty(),
-            "{name}"
-        );
-        assert!(String::from_utf8_lossy(&refused.stderr).contains("--expected-suite"));
+        let issue = assert_refused(&pinned_grade()?, "suite_pin_mismatch", "--expected-suite");
+        assert_eq!(issue["expected_suite"], suite_id);
+        assert_ne!(issue["actual_suite"], suite_id);
         std::fs::write(&file, original)?;
 
         #[cfg(any(unix, windows))]
@@ -2077,11 +2105,15 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
                 std::fs::create_dir(&file)?;
             }
             let check = |output: std::process::Output| {
+                let issue = failure(&output).expect("structured refusal of a non-regular input");
                 assert!(
-                    !output.status.success() && output.stdout.is_empty(),
-                    "{name}"
+                    matches!(
+                        issue["code"].as_str(),
+                        Some("io_error" | "command_failed" | "permission_denied")
+                    ),
+                    "{issue}"
                 );
-                let error = String::from_utf8_lossy(&output.stderr);
+                let error = issue["error"].as_str().unwrap();
                 assert!(
                     error.contains(&format!("opening suite file {name}"))
                         || error.contains("expected a regular suite file")
@@ -2149,12 +2181,19 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
             .len(),
         2
     );
-    for (s, b, why) in [
-        (steps - 1, bytes, "--max-total-steps"),
-        (steps, bytes - 1, "--max-evaluation-bytes"),
+    for (s, b, why, limit) in [
+        (steps - 1, bytes, "--max-total-steps", "total_steps"),
+        (
+            steps,
+            bytes - 1,
+            "--max-evaluation-bytes",
+            "evaluation_bytes",
+        ),
     ] {
         let rejected = budgeted(s, b)?;
-        assert_refused(&rejected, why);
+        let failure = assert_refused(&rejected, "suite_limit", why);
+        assert_eq!(failure["limit"], limit);
+        assert_eq!(failure["next_action"], "check_limits");
     }
     let excessive = dir.path().join("excessive");
     std::fs::create_dir(&excessive)?;
@@ -2165,7 +2204,11 @@ fn receiver_binds_the_suite_files_and_caps_aggregate_work_before_evaluation() ->
         serde_json::to_vec(&json!({"sample":case}))?,
     )?;
     let refused = suite_command(&excessive).output()?;
-    assert_refused(&refused, "receipt evaluation budget");
+    assert_refused(
+        &refused,
+        "assessment_limit_exceeded",
+        "receipt evaluation budget",
+    );
     Ok(())
 }
 
@@ -2185,8 +2228,7 @@ fn grade_accepts_omitted_optional_sources_and_rejects_wrong_source_pairs() -> Re
     reports[revised]["receipt"]["argument_evidence"][0]["sources"][0]["source"] = unrelated_proof;
     std::fs::write(&submission, serde_json::to_vec(&reports)?)?;
     let grade = grade_command(&cases, &submission).output()?;
-    assert!(!grade.status.success());
-    let score: Value = serde_json::from_slice(&grade.stdout)?;
+    let score = disagreement(&grade)?;
     assert_source_failures(&score, &[theorem, revised]);
     Ok(())
 }
@@ -2206,8 +2248,7 @@ fn grade_requires_the_adjudicated_sources_of_each_argument() -> Result<()> {
     std::fs::write(&submission, serde_json::to_vec(&reports)?)?;
     let grade = || grade_command(&cases, &submission).output();
     let rejected = grade()?;
-    assert!(!rejected.status.success());
-    let score: Value = serde_json::from_slice(&rejected.stdout)?;
+    let score = disagreement(&rejected)?;
     assert_source_failures(&score, &[missing, misattributed, waived]);
     let key_path = cases.join("evidence.json");
     let mut old_key: Value = serde_json::from_slice(&std::fs::read(&key_path)?)?;
@@ -2217,7 +2258,7 @@ fn grade_requires_the_adjudicated_sources_of_each_argument() -> Result<()> {
     argument.insert("required_sources".into(), sources);
     std::fs::write(key_path, serde_json::to_vec(&old_key)?)?;
     let refused = grade()?;
-    assert_refused(&refused, "required_sources");
+    assert_refused(&refused, "invalid_json", "required_sources");
     Ok(())
 }
 
@@ -2383,7 +2424,9 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
             .clear();
         let incorrect = grade(&cases, &key, &submissions)?;
         assert_eq!(incorrect.correct, 0);
-        assert!(incorrect.evidence_failures[name].contains("source"));
+        assert!(
+            matches!(incorrect.evidence_failures[name], EvidenceFailure::SourceMismatch { argument } if argument == arg)
+        );
     }
     Ok(())
 }
@@ -2393,38 +2436,59 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     use std::process::Command;
     let dir = tempdir()?;
     let nao = env!("CARGO_BIN_EXE_nao");
-    corpus::generate(dir.path())?;
-    let cases = dir.path().join("conformance");
-    let run = suite_command(&cases).output()?;
-    assert_success(&run);
-    let submission = dir.path().join("actual.json");
-    std::fs::write(&submission, &run.stdout)?;
+    let (cases, submission, raw) = trial_submission(dir.path())?;
+    let receipts: Value = serde_json::from_slice(&raw)?;
     let grade = |key: &std::path::Path| grade_command(key, &submission).output();
     let rejected_score = |reports: &Value| -> Result<Value> {
         std::fs::write(&submission, serde_json::to_vec(reports)?)?;
         let result = grade(&cases)?;
-        assert!(!result.status.success());
-        Ok(serde_json::from_slice(&result.stdout)?)
+        disagreement(&result)
     };
+    let mut renamed = receipts.clone();
+    let records = renamed.as_object_mut().unwrap();
+    let first = records.keys().next().unwrap().clone();
+    let value = records.remove(&first).unwrap();
+    records.insert("extra".into(), value);
+    std::fs::write(&submission, serde_json::to_vec(&renamed)?)?;
+    let mismatch = failure(&grade(&cases)?)?;
+    assert_eq!(mismatch["code"], "suite_inventory_mismatch");
+    assert_eq!(mismatch["document"], "submissions");
+    assert_eq!(mismatch["missing_case"], first);
+    assert_eq!(mismatch["unexpected_case"], "extra");
+    std::fs::write(&submission, &raw)?;
     let good = grade(&cases)?;
-    assert!(good.status.success());
-    let score: Value = serde_json::from_slice(&good.stdout)?;
+    let score = response_data(&good)?;
     assert_eq!(score["correct"], 37);
     assert_eq!(score["incorrect_acceptance"], 0);
-    assert_eq!(score["mode"], "receipts");
+    assert!(score.get("mode").is_none());
     let repeated = grade(&cases)?;
     assert!(repeated.status.success());
     assert_eq!(repeated.stdout, good.stdout);
-    let capped = |budget: usize| {
-        suite_command(&cases)
-            .arg("--max-bytes")
-            .arg(budget.to_string())
-            .output()
-    };
-    assert_eq!(capped(run.stdout.len())?.stdout, run.stdout);
-    let too_small = capped(run.stdout.len() - 1)?;
-    assert_refused(&too_small, "--max-bytes");
-    let mut padded = run.stdout.clone();
+    for direct in [true, false] {
+        let capped = |budget: usize| {
+            let mut cmd = Command::new(nao);
+            cmd.arg("suite")
+                .arg(&cases)
+                .arg("--max-bytes")
+                .arg(budget.to_string());
+            if direct {
+                cmd.arg("--raw");
+            }
+            cmd.output()
+        };
+        let exact = capped(raw.len())?;
+        if direct {
+            assert_success(&exact);
+            assert_eq!(exact.stdout, raw);
+        } else {
+            let message = report(&exact)?;
+            assert_eq!(message["status"], "complete");
+            assert_eq!(message["data"], receipts);
+        }
+        let short = capped(raw.len() - 1)?;
+        assert_refused(&short, "suite_limit", "--max-bytes");
+    }
+    let mut padded = raw.clone();
     padded.resize(naome_protocol::wire::MAX_BYTES + 1, b' ');
     std::fs::write(&submission, &padded)?;
     assert!(grade(&cases)?.status.success());
@@ -2433,17 +2497,11 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         .arg((padded.len() - 1).to_string())
         .output()?;
     assert!(!rejected.status.success() && rejected.stdout.is_empty());
-    let receipts: Value = serde_json::from_slice(&run.stdout)?;
     let malformed = |submission_body: &Value| -> Result<()> {
         let bytes = serde_json::to_vec(submission_body)?;
         assert!(serde_json::from_slice::<Submissions>(&bytes).is_err());
         std::fs::write(&submission, bytes)?;
-        let rejected = grade(&cases)?;
-        assert!(!rejected.status.success() && rejected.stdout.is_empty());
-        assert_eq!(
-            serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
-            "invalid_json"
-        );
+        assert_eq!(failure(&grade(&cases)?)?["code"], "invalid_json");
         Ok(())
     };
     let item = &receipts["corrected/above"];
@@ -2525,8 +2583,8 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     assert_eq!(score["correct"], 35);
     for case in [reading, reversed] {
         assert_eq!(
-            score["evidence_failures"][case],
-            "examined arguments differ from the query"
+            score["evidence_failures"][case]["code"],
+            "examined_arguments_mismatch"
         );
     }
     // Keep every verdict and scientific check, changing only the handoff of open work.
@@ -2541,8 +2599,7 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     );
     let mut obsolete = receipts.clone();
     obsolete[open]["receipt"]["obligations"] = json!(["previous display format"]);
-    std::fs::write(&submission, serde_json::to_vec(&obsolete)?)?;
-    assert!(!grade(&cases)?.status.success());
+    malformed(&obsolete)?;
 
     let mut altered = receipts.clone();
     let tasks = altered[open]["receipt"]["open_tasks"].take();
@@ -2552,12 +2609,16 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     assert_eq!(score["correct"], 35);
     assert_eq!(score["differences"], json!({}));
     for case in [open, settled] {
-        assert!(
-            score["evidence_failures"][case]
-                .as_str()
-                .unwrap()
-                .contains("open tasks differ")
-        );
+        let detail = &score["evidence_failures"][case];
+        assert_eq!(detail["code"], "open_tasks_mismatch");
+        for (field, empty) in [("missing", case == settled), ("unexpected", case == open)] {
+            let keys = detail[field].as_array().unwrap();
+            assert_eq!(keys.is_empty(), empty);
+            assert!(
+                keys.iter()
+                    .all(|key| key["code"].is_string() && key.get("message").is_none())
+            );
+        }
     }
     let mut reordered = receipts.clone();
     reordered[open]["receipt"]["open_tasks"]
@@ -2591,9 +2652,7 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         }
         tasks.push(repeated);
         std::fs::write(&submission, serde_json::to_vec(&duplicate)?)?;
-        let rejected = grade(&cases)?;
-        assert!(!rejected.status.success());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("duplicate open task key"));
+        assert_refused(&grade(&cases)?, "invalid_json", "duplicate open task key");
     }
     translated[open]["receipt"]["open_tasks"][0]["key"]["code"] = json!("unrelated-task");
     std::fs::write(&submission, serde_json::to_vec(&translated)?)?;
@@ -2610,25 +2669,28 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     let score = rejected_score(&misattributed)?;
     assert_eq!(score["correct"], 35);
     assert_eq!(score["differences"], json!({}));
-    assert!(score["evidence_failures"]["manuscript-s0/reading"].is_string());
-    assert!(score["evidence_failures"][settled].is_string());
-    std::fs::write(&submission, &run.stdout)?;
+    for case in ["manuscript-s0/reading", settled] {
+        assert_eq!(
+            score["evidence_failures"][case]["code"],
+            "argument_mismatch"
+        );
+        assert!(score["evidence_failures"][case]["argument"].is_string());
+    }
+    std::fs::write(&submission, &raw)?;
     let evidence_path = cases.join("evidence.json");
     let evidence_bytes = std::fs::read(&evidence_path)?;
     let mut older_key: Value = serde_json::from_slice(&evidence_bytes)?;
     older_key[open].as_object_mut().unwrap().remove("tasks");
     std::fs::write(&evidence_path, serde_json::to_vec(&older_key)?)?;
-    let missing_key = grade(&cases)?;
-    assert!(!missing_key.status.success());
-    assert!(String::from_utf8_lossy(&missing_key.stderr).contains("tasks"));
+    assert_refused(&grade(&cases)?, "invalid_json", "tasks");
     std::fs::write(&evidence_path, evidence_bytes)?;
 
     let flat = Command::new(nao)
         .args(["suite", "--verdicts-only"])
         .arg(&cases)
         .output()?;
-    assert!(!flat.status.success());
-    assert!(String::from_utf8_lossy(&flat.stderr).contains("--verdicts-only"));
+    let issue = assert_refused(&flat, "invalid_arguments", "--verdicts-only");
+    assert_eq!(issue["arguments"], json!(["--verdicts-only"]));
     let verdicts: serde_json::Map<_, _> = receipts
         .as_object()
         .unwrap()
@@ -2648,31 +2710,24 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         ("household-survey/distinct-households", "supported"),
         ("household-survey/majority-completed-ballots", "supported"),
         ("household-survey/majority-all-eligible", "unresolved"),
+        ("manuscript-s0/reading", "contested"),
+        ("manuscript-s1/reading", "supported"),
+        ("manuscript-second-transcription-s0/reading", "contested"),
+        ("manuscript-second-transcription-s1/reading", "supported"),
+        ("manuscript-objection-only-s0/reading", "refuted"),
+        ("manuscript-objection-only-s1/reading", "unresolved"),
+        ("manuscript-s0/reversed-reviews", "contested"),
+        ("manuscript-s1/reversed-reviews", "supported"),
+        (
+            "manuscript-second-transcription-s0/independent-witnesses",
+            "refuted",
+        ),
+        (
+            "manuscript-second-transcription-s1/independent-witnesses",
+            "refuted",
+        ),
     ] {
         assert_eq!(verdicts[case], expected, "{case}");
-    }
-    assert_eq!(verdicts["manuscript-s0/reading"], "contested");
-    assert_eq!(verdicts["manuscript-s1/reading"], "supported");
-    assert_eq!(
-        verdicts["manuscript-second-transcription-s0/reading"],
-        "contested"
-    );
-    assert_eq!(
-        verdicts["manuscript-second-transcription-s1/reading"],
-        "supported"
-    );
-    assert_eq!(verdicts["manuscript-objection-only-s0/reading"], "refuted");
-    assert_eq!(
-        verdicts["manuscript-objection-only-s1/reading"],
-        "unresolved"
-    );
-    assert_eq!(verdicts["manuscript-s0/reversed-reviews"], "contested");
-    assert_eq!(verdicts["manuscript-s1/reversed-reviews"], "supported");
-    for key in [
-        "manuscript-second-transcription-s0/independent-witnesses",
-        "manuscript-second-transcription-s1/independent-witnesses",
-    ] {
-        assert_eq!(verdicts[key], "refuted");
     }
     let mut wrong = receipts.clone();
     let case = "household-survey/majority-all-eligible";
@@ -2682,7 +2737,10 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     assert_eq!(score["incorrect_acceptance"], 1);
     assert_eq!(score["correct"], 36);
     assert!(score["differences"][case].is_array());
-    assert!(score["evidence_failures"][case].is_string());
+    assert_eq!(
+        score["evidence_failures"][case]["code"],
+        "invalid_argument_ranges"
+    );
     assert_eq!(
         score["by_family"],
         json!({
@@ -2693,15 +2751,9 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
 
     // A truncated calculation fails decoding before grading.
     let domain = "finite-set-proof/domain-extension";
-    let mut malformed = receipts.clone();
-    malformed[domain]["receipt"]["branches"][0]["calculation"] = json!({"value":true});
-    std::fs::write(&submission, serde_json::to_vec(&malformed)?)?;
-    let rejected = grade(&cases)?;
-    assert!(!rejected.status.success() && rejected.stdout.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&rejected.stderr)?["code"],
-        "invalid_json"
-    );
+    let mut truncated = receipts.clone();
+    truncated[domain]["receipt"]["branches"][0]["calculation"] = json!({"value":true});
+    malformed(&truncated)?;
 
     // Alter the scientific observation alone, keeping its verdict, checks and source IDs.
     let mut calculation = receipts[domain]["receipt"]["branches"][0]["calculation"].clone();
@@ -2713,8 +2765,8 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     });
     let score = rejected_score(&extra)?;
     assert_eq!(
-        score["evidence_failures"][domain],
-        "scientific interpretation differs from the key"
+        score["evidence_failures"][domain]["code"],
+        "interpretation_mismatch"
     );
     calculation["value"]["value"] = json!(true);
     for (id, field, replacement) in [
@@ -2736,12 +2788,8 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
         let score = rejected_score(&altered)?;
         assert_eq!(score["correct"], 36);
         assert_eq!(score["differences"], json!({}));
-        assert!(
-            score["evidence_failures"][id]
-                .as_str()
-                .unwrap()
-                .contains("branch")
-        );
+        assert_eq!(score["evidence_failures"][id]["code"], "branch_mismatch");
+        assert!(score["evidence_failures"][id]["argument"].is_string());
     }
     let rival = "rivals/above";
     let mut reordered = receipts.clone();
@@ -2784,12 +2832,20 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     let score = rejected_score(&missing_grounds)?;
     assert_eq!(score["correct"], 34);
     assert_eq!(score["differences"], json!({}));
+    let key: Value = serde_json::from_slice(&std::fs::read(&evidence_path)?)?;
     for id in open_cases {
+        let failure = &score["evidence_failures"][id];
+        assert_eq!(failure["code"], "missing_check");
+        assert!(failure["argument"].is_string() && failure["test"].is_string());
         assert!(
-            score["evidence_failures"][id]
-                .as_str()
+            key[id]["checks"]
+                .as_array()
                 .unwrap()
-                .contains("missing")
+                .iter()
+                .any(|required| ["argument", "test", "status"]
+                    .iter()
+                    .all(|field| required[field] == failure[field])
+                    && !required["inputs"].as_array().unwrap().is_empty())
         );
     }
 
@@ -2797,10 +2853,9 @@ fn public_interchange_runs_through_cli_and_grades_external_output() -> Result<()
     let run = suite_command(&cases).output()?;
     assert!(run.status.success());
     std::fs::write(&submission, &run.stdout)?;
-    let bad = grade(&cases)?;
-    assert!(!bad.status.success());
-    let score: Value = serde_json::from_slice(&bad.stdout)?;
+    let score = disagreement(&grade(&cases)?)?;
     assert_eq!(score["correct"], 34);
+    assert_eq!(disagreement(&grade(&cases)?)?, score);
     for id in open_cases {
         assert_eq!(score["differences"][id], json!(["unresolved", "unknown"]));
     }
@@ -2911,7 +2966,16 @@ fn delegation_rejects_missing_or_inconsistent_native_evidence() -> Result<()> {
         if let Some(reason) = reason {
             match replay {
                 Ok(replayed) => assert!(!replayed.matches, "{reason}"),
-                Err(error) => assert!(error.to_string().contains(reason)),
+                Err(error) => {
+                    assert!(error.to_string().contains(reason));
+                    if !document.fields.contains_key(field) {
+                        let failure = error.downcast_ref::<evaluation::InvalidReceipt>().unwrap();
+                        assert_eq!(failure.field, field);
+                        let report = naome_protocol::cli::error_report(&error);
+                        assert_eq!(report["code"], "invalid_receipt");
+                        assert_eq!(report["field"], field);
+                    }
+                }
             }
             assert_eq!(forwarded.result, Some(Standing::Unresolved));
             assert!(

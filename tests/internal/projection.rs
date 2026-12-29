@@ -38,6 +38,8 @@ fn publication_reports_contention_and_preserves_a_competing_file() -> Result<()>
         error_report(&failed)["code"],
         "projection_publication_pending"
     );
+    assert_eq!(error_report(&failed)["effect"], "mapping_committed");
+    assert_eq!(error_report(&failed)["next_action"], "retry_publication");
     assert_eq!(fs::read(&output)?, b"other");
     Ok(())
 }

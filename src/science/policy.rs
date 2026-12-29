@@ -77,21 +77,16 @@ crate::profile::unique_json::json_object! {
     /// Bounds the recipient can tighten or widen independently of the method.
     /// The request still supplies one operation budget for the entire calculation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-    #[cfg_attr(feature = "cli", derive(clap::Args))]
     #[serde(deny_unknown_fields, default)]
     pub struct ScienceLimits {
         /// Maximum instructions or cases per native program, up to 100000.
-        #[cfg_attr(feature = "cli", arg(long = "max-program-steps", default_value_t = super::MAX_STEPS))]
         pub program_steps: usize,
         /// Maximum parameters, operands per call or constructor slots, up to 1024.
-        #[cfg_attr(feature = "cli", arg(long = "max-arity", default_value_t = super::MAX_ARITY))]
         pub arity: usize,
         /// Maximum native call and term nesting depth, up to 48. Portable modules have their own stack.
-        #[cfg_attr(feature = "cli", arg(long = "max-depth", default_value_t = super::MAX_DEPTH))]
         pub depth: usize,
         /// Limit the whole source window, including all chunks (0..134217728 bytes).
         /// Each binary value is at most 4 MiB. Read and operation budgets also apply.
-        #[cfg_attr(feature = "cli", arg(long = "max-source-bytes", default_value_t = super::MAX_ITEMS))]
         pub source_bytes: usize,
     }
 }
@@ -128,77 +123,52 @@ impl ScienceLimits {
     }
 }
 
-/// Optional additions to the recipient's research policy.
-#[derive(Default, Debug)]
-#[cfg_attr(feature = "cli", derive(clap::Args))]
-pub struct Permissions {
-    #[cfg_attr(feature = "cli", command(flatten))]
-    pub limits: ScienceLimits,
-    /// Apply this exact defined-rule argument to a claim without a pinned rule. Repeatable.
-    #[cfg_attr(feature = "cli", arg(long = "argument"))]
-    pub arguments: Vec<Id>,
-    /// Permit this exact Mapping to bring a value into its stated study. Repeatable.
-    #[cfg_attr(feature = "cli", arg(long = "mapping"))]
-    pub mappings: Vec<Id>,
-    /// Compare a correction with a declared selector or with the two byte_range offsets.
-    /// The latter takes three operands and requires a null use selector. Repeatable.
-    #[cfg_attr(feature = "cli", arg(long = "selector"))]
-    pub selectors: Vec<Id>,
-    /// Follow this admitted relation definition in a question view. Repeatable.
-    #[cfg_attr(feature = "cli", arg(long = "relation"))]
-    pub relations: Vec<Id>,
-    /// Require admission of every function and premise, even in an unused case.
-    #[cfg_attr(feature = "cli", arg(long))]
-    pub require_all_imports: bool,
-    /// Require a whole-source byte match or a recorded read for every citation.
-    /// A read may cover an excerpt. Use --require-audit to also check each value.
-    #[cfg_attr(feature = "cli", arg(long))]
-    pub require_source_bytes: bool,
-    /// Admit a Boolean checker for an audit-source derivation. Repeatable.
-    #[cfg_attr(feature = "cli", arg(long = "auditor"))]
-    pub auditors: Vec<Id>,
-    /// Require a successful admitted audit for every cited observation.
-    #[cfg_attr(feature = "cli", arg(long))]
-    pub require_audit: bool,
-    /// Admit the signed procedure in this plan for checking reported results.
-    #[cfg_attr(feature = "cli", arg(long = "procedure"))]
-    pub procedures: Vec<Id>,
-    /// Trust this public key to attest the procedure. Repeatable.
-    #[cfg_attr(feature = "cli", arg(long = "procedure-key"))]
-    pub procedure_keys: Vec<PublicKey>,
-    /// Trust this public key to attest reported outcomes. Repeatable.
-    #[cfg_attr(feature = "cli", arg(long = "readback-key"))]
-    pub readback_keys: Vec<PublicKey>,
-    /// Require every cited observation to bind the output of a verified signed report.
-    #[cfg_attr(feature = "cli", arg(long))]
-    pub require_execution: bool,
-    /// Allow an admitted machine 0 to 100000 transitions per calculation. Repeatable.
-    /// Without a grant the machine cannot run, even if its definition is admitted.
-    #[cfg_attr(feature = "cli", arg(long = "machine", value_name = "ID=LIMIT", value_parser = machine_grant))]
-    pub machines: Vec<(Id, usize)>,
-    /// Execute an admitted portable program. Allow 0..102400000 fuel per calculation
-    /// and 1..256 pages of 64 KiB per invocation. Repeatable.
-    #[cfg_attr(feature = "cli", arg(long = "wasm", value_name = "ID=FUEL,PAGES", value_parser = wasm_grant))]
-    pub wasm: Vec<(Id, WasmGrant)>,
-    /// Interpret the checked arguments separately from the primary result.
-    #[cfg_attr(feature = "cli", arg(long))]
-    pub synthesis: Option<Id>,
-    /// Use a typed derivation as the primary judgment. A synthesis cannot replace it.
-    #[cfg_attr(feature = "cli", arg(long))]
-    pub judgment: Option<Id>,
-    /// Add a named interpretation over the same arguments. Repeat for independent
-    /// methods. Each needs its own grants and receives a separate operation budget.
-    #[cfg_attr(feature = "cli", arg(long = "interpretation", value_name = "NAME=ID", value_parser = interpretation))]
-    pub interpretations: Vec<(String, Id)>,
-}
-
-#[cfg(feature = "cli")]
-fn interpretation(value: &str) -> Result<(String, Id), String> {
-    let (name, id) = value.rsplit_once('=').ok_or("expected NAME=ID")?;
-    Ok((
-        name.into(),
-        id.parse().map_err(|_| "invalid derivation ID")?,
-    ))
+crate::profile::unique_json::json_object! {
+    /// Optional additions to the recipient's research policy.
+    #[derive(Default, Debug, Serialize)]
+    #[serde(deny_unknown_fields, default)]
+    pub struct Permissions {
+        pub limits: ScienceLimits,
+        /// Apply this exact defined-rule argument to a claim without a pinned rule.
+        pub arguments: Vec<Id>,
+        /// Permit this exact Mapping to bring a value into its stated study.
+        pub mappings: Vec<Id>,
+        /// Compare a correction with a declared selector or with the two byte_range offsets.
+        /// The latter takes three operands and requires a null use selector.
+        pub selectors: Vec<Id>,
+        /// Follow this admitted relation definition in a question view.
+        pub relations: Vec<Id>,
+        /// Require admission of every function and premise, even in an unused case.
+        pub require_all_imports: bool,
+        /// Require a whole-source byte match or a recorded read for every citation.
+        /// A read may cover an excerpt. Set require_audit to also check each value.
+        pub require_source_bytes: bool,
+        /// Admit a Boolean checker for an audit-source derivation.
+        pub auditors: Vec<Id>,
+        /// Require a successful admitted audit for every cited observation.
+        pub require_audit: bool,
+        /// Admit the signed procedure in this plan for checking reported results.
+        pub procedures: Vec<Id>,
+        /// Trust this public key to attest the procedure.
+        pub procedure_keys: Vec<PublicKey>,
+        /// Trust this public key to attest reported outcomes.
+        pub readback_keys: Vec<PublicKey>,
+        /// Require every cited observation to bind the output of a verified signed report.
+        pub require_execution: bool,
+        /// Allow an admitted machine 0 to 100000 transitions per calculation.
+        /// Without a grant the machine cannot run, even if its definition is admitted.
+        pub machines: Vec<(Id, usize)>,
+        /// Execute an admitted portable program. Allow 0..102400000 fuel per calculation
+        /// and 1..256 pages of 64 KiB per invocation.
+        pub wasm: Vec<(Id, WasmGrant)>,
+        /// Interpret the checked arguments separately from the primary result.
+        pub synthesis: Option<Id>,
+        /// Use a typed derivation as the primary judgment. A synthesis cannot replace it.
+        pub judgment: Option<Id>,
+        /// Named interpretations over the same arguments use independent
+        /// methods. Each needs its own grants and receives a separate operation budget.
+        pub interpretations: Vec<(String, Id)>,
+    }
 }
 
 /// Selection order is independent of the order of the links in the policy.
@@ -243,24 +213,6 @@ impl Document {
         }
         Ok(selected)
     }
-}
-
-#[cfg(feature = "cli")]
-fn wasm_grant(value: &str) -> Result<(Id, WasmGrant), String> {
-    let (id, limits) = value.split_once('=').ok_or("expected ID=FUEL,PAGES")?;
-    Ok((
-        id.parse().map_err(|_| "invalid module ID")?,
-        WasmGrant::parse(limits).map_err(|_| "expected 0..102400000 fuel and 1..256 pages")?,
-    ))
-}
-
-#[cfg(feature = "cli")]
-fn machine_grant(value: &str) -> Result<(Id, usize), String> {
-    let (id, limit) = value.split_once('=').ok_or("expected ID=LIMIT")?;
-    Ok((
-        id.parse().map_err(|_| "invalid machine ID")?,
-        limit.parse().map_err(|_| "invalid transition limit")?,
-    ))
 }
 
 impl Permissions {

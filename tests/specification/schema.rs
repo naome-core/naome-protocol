@@ -1,5 +1,8 @@
 //! Generate structural JSON Schema for the wire declarations, not the engine's
 //! internal types. Admission, canonical bytes and dependent types live in rules.
+#[path = "cli.rs"]
+mod cli;
+
 use naome_protocol::{evaluation, profile::Kind, science};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -93,14 +96,16 @@ fn shape(file: &str, ty: &Type) -> Value {
     };
     match name.as_str() {
         "bool" => json!({"type":"boolean"}),
-        "String" | "str" | "M" => json!({"type":"string"}),
+        "String" | "str" | "M" | "PathBuf" => json!({"type":"string"}),
         // Concrete parameters of TaskEntry and suite submissions.
-        "Query" => reference("AssessmentQuery"),
+        "Query" | "QueryInput" => reference("AssessmentQuery"),
         "Json" | "IgnoredAny" => json!(true),
         "Value" if path.segments.first().unwrap().ident == "serde_json" => json!(true),
         "Value" if file.starts_with("science") => reference("ScientificValue"),
         "Value" => json!(true),
-        "Position" if file == "store/custody" => reference("StreamPosition"),
+        "Position" if matches!(file, "store/custody" | "cli/custody") => {
+            reference("StreamPosition")
+        }
         "Resources" if file == "comparison" => reference("Costs"),
         "K" => reference("OpenTaskKey"),
         "A" | "SelectedArguments" => {
@@ -367,9 +372,55 @@ pub fn generate(
     // Each exported declaration has one source file and one public module.
     for (owner, file, selected) in [
         ("encoding", "profile", "Link Document Access"),
-        ("archive", "store", "Closure ArchiveError"),
+        (
+            "archive",
+            "store",
+            "Closure DependencyGap ArchiveError InvalidScanBudget BlobDeposit ObjectAvailability ArchiveStatus WorkingSnapshot",
+        ),
+        ("cli", "store", "Page"),
+        (
+            "cli",
+            "evaluation/query",
+            "AssessmentLimitExceeded DuplicateQueryReference",
+        ),
+        ("cli", "cli", "Bootstrap WorkingArchive DisclosureReport"),
+        (
+            "cli",
+            "cli/contract",
+            "ArchiveAccess Effect Retry Operation FileRole ArchiveSelection CommandTree CommandInfo ConditionalOperation Argument ArgumentInfo ArgumentType",
+        ),
+        ("cli", "cli/session", "SessionRequest Progress"),
+        ("cli", "cli/science", "ScienceAdmission"),
+        ("cli", "science/policy", "Permissions"),
+        (
+            "cli",
+            "cli/custody",
+            "Input Locator StreamCapture StreamProgress",
+        ),
+        ("cli", "cli/report", "Completion"),
+        ("cli", "kit", "VectorResult Kit"),
+        ("encoding", "wire", "DecodeLimit"),
+        ("cli", "payload", "LinkedCapture CaptureFailure"),
+        ("cli", "evaluation/inventory", "ArgumentGraph"),
+        (
+            "cli",
+            "store/custody/review",
+            "ReviewOpenReason ReviewOutcome Review",
+        ),
+        ("cli", "store/custody", "Admission"),
+        ("cli", "store/custody/tree", "PageIo"),
         ("evidence", "store", "UnscannedRecords"),
         ("assessment", "cli/projection", "ProjectionError"),
+        (
+            "cli",
+            "cli/error",
+            "CommandFailure NextAction ArgumentIssue JsonIssue RecoveryRequest RequestFailure",
+        ),
+        (
+            "conformance",
+            "conformance",
+            "SuiteLimit SuiteDocument SuiteFailure",
+        ),
         ("archive", "store/custody/tree", "Page"),
         ("archive", "store/custody", "Member Head Position"),
         ("archive", "store/inventory", "Manifest"),
@@ -461,7 +512,7 @@ pub fn generate(
         (
             "conformance",
             "conformance",
-            "Case RequiredCheck ExpectedArgument ExpectedEvidence CaseReceipt FamilyScore Grade Verdict",
+            "Case RequiredCheck ExpectedArgument ExpectedEvidence CaseReceipt FamilyScore Grade Verdict EvidenceFailure",
         ),
         (
             "science",
@@ -482,6 +533,11 @@ pub fn generate(
         }
         for ident in selected.split_whitespace() {
             let name = match (file, ident) {
+                ("store", "Page") => "RecordPage",
+                ("cli/custody", "Input") => "CustodyInput",
+                ("cli/custody", "Locator") => "CustodySource",
+                ("cli/session", "Progress") => "SessionProgress",
+                ("store/custody/review", "Review") => "CustodyReview",
                 ("store/custody", "Position") => "StreamPosition",
                 ("conformance", "Case") => "SuiteCase",
                 ("comparison", "Comparison") => "ComparisonRequest",
@@ -493,6 +549,7 @@ pub fn generate(
             let mut body = items
                 .iter()
                 .find_map(|item| match item {
+                    Item::Type(t) if t.ident == ident => Some(shape(file, &t.ty)),
                     Item::Struct(s) if s.ident == ident => {
                         let attrs = options(&s.attrs);
                         if let Fields::Unnamed(f) = &s.fields {
@@ -564,6 +621,13 @@ pub fn generate(
             defs[name] = body;
         }
     }
+    // RecoveryRequest is inlined in each tagged failure, never sent on its own.
+    defs.as_object_mut()
+        .unwrap()
+        .remove("RecoveryRequest")
+        .unwrap();
+    owners.remove("RecoveryRequest").unwrap();
+    cli::messages(&mut defs, &mut owners, caps);
     // Grading validates verdict labels after checking the suite inventory.
     defs["ExpectedEvidence"]["properties"]["verdict"] = reference("Verdict");
     for (name, entry) in [
@@ -577,11 +641,10 @@ pub fn generate(
     // The CLI adds the checked suite identity to the public library grade.
     let mut report = defs["Grade"].clone();
     report["properties"]["suite_id"] = reference("Id");
-    report["properties"]["mode"] = json!({"const":"receipts"});
     report["required"]
         .as_array_mut()
         .unwrap()
-        .extend([json!("suite_id"), json!("mode")]);
+        .push(json!("suite_id"));
     defs["GradeReport"] = report;
     let archive = &caps["archive"];
     for (name, key) in [("Manifest", "parents"), ("Head", "origins")] {
@@ -590,6 +653,9 @@ pub fn generate(
     for key in ["delta", "unresolved"] {
         defs["Head"]["properties"][key]["maxItems"] = archive["custody"]["members"].clone();
     }
+    defs["ArchiveReport"]["properties"]["next_action"] = json!({"enum":archive["next_actions"]});
+    defs["ArchiveReport"]["properties"]["gaps"]["additionalProperties"] =
+        json!({"enum":archive["gap_reasons"]});
     defs["ArchiveReport"]["properties"]["gaps"]["maxProperties"] =
         archive["custody"]["members"].clone();
     defs["Access"]["properties"]["version"] = json!({"const":1});
@@ -629,7 +695,7 @@ pub fn generate(
             | "SignedTestClaim"
             | "SignedTestArgument"
             | "SignedTestAssessment" => "assessment",
-            "Costs" | "Fraction" => "science",
+            "Costs" | "Fraction" | "ProblemCode" => "science",
             "Cases" | "SuiteKey" | "Submissions" | "GradeReport" => "conformance",
             name => owners[name],
         };

@@ -1,5 +1,5 @@
 //! Match each submitted witness against the caller’s adjudicated evidence.
-use super::{ExpectedArgument, ExpectedEvidence};
+use super::{EvidenceFailure, ExpectedArgument, ExpectedEvidence};
 use crate::{
     evaluation::{ArgumentEvidence, Check, Method, Receipt, Status, WarrantReview},
     wire::Id,
@@ -214,7 +214,7 @@ impl ExpectedEvidence {
         &self,
         receipt: &Receipt,
         pairs: impl Iterator<Item = (&'a ExpectedArgument, &'a ArgumentEvidence)>,
-    ) -> Option<String> {
+    ) -> Option<EvidenceFailure> {
         let reported = receipt
             .notice_search
             .as_ref()
@@ -228,7 +228,7 @@ impl ExpectedEvidence {
                         .is_some_and(|s| s.contains(signature))
             })
         {
-            return Some("missing or unverified notice classification".into());
+            return Some(EvidenceFailure::NoticeClassificationMismatch);
         }
         let applied = self
             .arguments
@@ -239,7 +239,7 @@ impl ExpectedEvidence {
             || receipt.applicable_notices != applied
             || !applied.is_subset(&self.visible_notices)
         {
-            return Some("visible or applicable notices differ".into());
+            return Some(EvidenceFailure::NoticesMismatch);
         }
         let mut remaining: Vec<_> = receipt
             .checks
@@ -284,18 +284,16 @@ impl ExpectedEvidence {
                 }) || !take_check(checks, Status::NotApplicable, |check| {
                     check.test == exclusion.test && check.inputs == exclusion.inputs
                 }) {
-                    return Some(format!(
-                        "invalid notice exclusion for argument {}",
-                        expected.id
-                    ));
+                    return Some(EvidenceFailure::InvalidNoticeExclusion {
+                        argument: expected.id,
+                    });
                 }
             }
             for notice in &expected.applicable_notices {
                 if !take_check(checks, Status::Pass, |check| notice.accepts(check)) {
-                    return Some(format!(
-                        "missing or invalid notice authority for {}",
-                        notice.notice
-                    ));
+                    return Some(EvidenceFailure::InvalidNoticeAuthority {
+                        notice: notice.notice,
+                    });
                 }
             }
             if arg
@@ -305,15 +303,14 @@ impl ExpectedEvidence {
                 .any(|id| !receipt.dependencies.contains(id))
                 || !expected.review_checks(self, &arg.reviews, checks)
             {
-                return Some(format!(
-                    "wrong signed review evidence for argument {}",
-                    arg.argument
-                ));
+                return Some(EvidenceFailure::ReviewMismatch {
+                    argument: arg.argument,
+                });
             }
         }
         remaining
             .iter()
             .any(Option::is_some)
-            .then(|| "unexpected notice or review check".into())
+            .then_some(EvidenceFailure::UnexpectedWitnessCheck)
     }
 }

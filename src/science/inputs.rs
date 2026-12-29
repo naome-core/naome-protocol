@@ -4,7 +4,7 @@
 use super::{Document, Id, Kind};
 use crate::{
     profile::DependencyRole,
-    store::{Archive, DependencyWalk, EVIDENCE_DEPTH, InventoryBudgetExceeded},
+    store::{Archive, Closure, EVIDENCE_DEPTH, InventoryBudgetExceeded},
     wire::Record,
 };
 use anyhow::Result;
@@ -22,7 +22,7 @@ pub(crate) fn walk_sources(
     can_defer: impl Fn(Id) -> bool,
     mut resolve: impl FnMut(Id, Read) -> Result<Vec<u8>>,
     mut visit: impl FnMut(Id, &Record, Result<Document>) -> Result<()>,
-) -> Result<DependencyWalk> {
+) -> Result<Closure> {
     let mut required = BTreeSet::from_iter(roots.iter().copied());
     // Every use must permit deferred block reads. An interpreter needs no byte type.
     let mut readers = BTreeMap::<Id, BTreeSet<Id>>::new();
@@ -96,8 +96,9 @@ pub(crate) fn walk_sources(
             if error.is::<InventoryBudgetExceeded>() {
                 return Err(error);
             }
-            walk.closure.visited.remove(&id);
-            walk.closure.frontier.insert(id, error.to_string());
+            walk.visited.remove(&id);
+            walk.frontier
+                .insert(id, vec![crate::store::DependencyGap::UnavailableInput]);
         }
     }
     Ok(walk)

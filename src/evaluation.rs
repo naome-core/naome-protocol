@@ -26,8 +26,6 @@ mod reviewed_warrant;
 
 mod science;
 use crate::science::IntervalTest;
-#[cfg(feature = "cli")]
-pub(crate) use argument_evidence::ARGUMENT_METHODS;
 use argument_evidence::CaseWarrant;
 pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
 pub(crate) use argument_evidence::{Method, Warrants, check_operand};
@@ -38,13 +36,17 @@ use dependency_correction::{
     correction_keys,
 };
 pub use impact::Impact;
+#[cfg(feature = "cli")]
+pub(crate) use inventory::ArgumentGraph;
 pub use inventory::UnscannedRecords;
 pub(crate) use inventory::{EvidenceView, ReadInventory};
 pub use open_tasks::{OpenTaskKey, OpenTasks};
 pub use question::{
     AssessmentStatus, QuestionCoverageReason, QuestionRecord, QuestionView, ReadStatus,
 };
-pub use replay::{AssessmentScope, Reassessment, ReassessmentLimits, ReceiptReplay};
+pub use replay::{
+    AssessmentScope, InvalidReceipt, Reassessment, ReassessmentLimits, ReceiptReplay,
+};
 pub(crate) use replay::{native_assessment_query, rebuild_receipt};
 pub(crate) use reviewed_warrant::ReviewDependencies;
 pub use reviewed_warrant::WarrantReview;
@@ -979,15 +981,18 @@ impl AssessmentCoverage {
         })
     }
 
-    fn include_premises(&mut self, walk: &crate::store::DependencyWalk) {
-        self.step_budget.extend(&walk.step_budget);
-        self.depth_limit.extend(&walk.depth_limit);
-        self.unavailable_input.extend(
-            walk.closure
-                .frontier
-                .keys()
-                .filter(|id| !walk.step_budget.contains(id) && !walk.depth_limit.contains(id)),
-        );
+    fn include_premises(&mut self, walk: &crate::store::Closure) {
+        use crate::store::DependencyGap;
+        for (&id, reasons) in &walk.frontier {
+            for reason in reasons {
+                match reason {
+                    DependencyGap::StepBudget => &mut self.step_budget,
+                    DependencyGap::DepthLimit => &mut self.depth_limit,
+                    DependencyGap::UnavailableInput => &mut self.unavailable_input,
+                }
+                .insert(id);
+            }
+        }
     }
 }
 
@@ -1155,15 +1160,14 @@ fn assess_in(
                 binding.as_ref().and_then(|b| b.as_ref().ok()),
                 None,
             )?;
-            let evidence = &walk.closure;
+            let evidence = &walk;
             out.dependencies.extend(&evidence.visited);
             let mut proof =
                 ArgumentEvidence::new(arg, argument.as_ref().ok().copied(), source_required, out);
             if !score {
                 proof.result = Some(Standing::Unresolved);
             }
-            let premise_walk = recorded_premises.as_ref().unwrap_or(&walk);
-            let premises = &premise_walk.closure;
+            let premises = recorded_premises.as_ref().unwrap_or(evidence);
             if recorded_premises.is_some() && premises.frontier.is_empty() {
                 let inactive = evidence.visited.difference(&premises.visited);
                 for (id, targets) in view.evidence.inventory.matching_notices(inactive) {
@@ -1188,7 +1192,7 @@ fn assess_in(
             }
             out.frontier.extend(premises.frontier.keys());
             if !premises.frontier.is_empty() {
-                assessment.coverage_reasons.include_premises(premise_walk);
+                assessment.coverage_reasons.include_premises(premises);
                 out.unknown(
                     "argument evidence",
                     "argument has missing or restricted inputs",

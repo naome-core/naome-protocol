@@ -1,0 +1,5 @@
+kind: upgrade
+body: The science admit command accepts one closed JSON request and a separate storage access descriptor. All admission choices still use the same policy builder and checks.
+custom:
+  area: Science admission
+  action: Use science admit FILE or science admit - with receiver, definitions and optional permissions. Move limits into permissions.limits, repeated grants into arrays and flags into booleans. Use [id, limit] for machines, [id, {fuel, pages}] for wasm and [name, id] for interpretations. Split NAME=ID at the final equals sign and lowercase public keys. Keep --access on the command line. In Rust, construct or deserialize Permissions and ScienceLimits directly. Both types drop the clap Args and FromArgMatches implementations.

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// A requested assessment limit exceeds the evaluator's ceiling.
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Debug, Serialize)]
 #[error("receipt evaluation budget exceeds the limit for {field} ({requested} > {maximum})")]
 pub struct AssessmentLimitExceeded {
     pub field: &'static str,
@@ -86,7 +86,7 @@ impl SelectedArguments {
     }
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Debug, Serialize)]
 #[error("{id} occurs more than once in {field}")]
 pub struct DuplicateQueryReference {
     pub field: &'static str,

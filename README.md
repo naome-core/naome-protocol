@@ -15,15 +15,15 @@ nao capture reading.txt text/plain
 nao snapshot research
 ```
 
-Use the snapshot ID from the second command in place of `SNAPSHOT_ID`. Extract a fresh file for a second lab. The recipient checks the independently obtained ID, merges the evidence into a local archive and looks up the original descriptor.
+Use the snapshot ID in the second command’s `data` field in place of `SNAPSHOT_ID`. Extract a fresh file for a second lab. The recipient checks the independently obtained ID, merges the evidence into a local archive and looks up the original descriptor.
 
 ```sh
 nao extract SNAPSHOT_ID study.nao
 nao --db study.nao open SNAPSHOT_ID
-nao --db lab.nao merge study.nao --expected-head SNAPSHOT_ID
+nao --db lab.nao merge --source study.nao SNAPSHOT_ID
 nao --db lab.nao discover SNAPSHOT_ID --kind descriptor
 ```
 
-Select a working file with `--db` or set `NAO_ARCHIVE` to an absolute path. Use `nao --help` or `nao COMMAND --help` for options, including selective disclosure.
+Select a working file with `--db` or set `NAO_ARCHIVE` to an absolute path. Use `nao describe` for the JSON command tree, `nao describe extract` for one operation or `nao COMMAND --help` for usage and options. Read `status`, `next_action`, `effect` and `data` in each JSON result.
 
-The [specification index](spec/protocol.json) identifies the modules, reference vectors and [CBOR bootstrap kit](spec/kits/A.json). Run `nao specification --resolve` for the full edition or `nao specification --module archive --resolve` for the archive and its prerequisites. Use `nao capabilities` for the index ID and supported operations. The [whitepaper](spec/research-evidence-protocol.pdf) explains the model, assumptions and worked examples.
+The [specification index](spec/protocol.json) identifies the modules, reference vectors and [CBOR bootstrap kit](spec/kits/A.json). Run `nao specification --resolve` for the full edition or `nao specification --module archive --resolve` for the archive and its prerequisites. Use `nao capabilities` for the index ID and supported operations and `nao specification --raw` for the exact index bytes. The [whitepaper](spec/research-evidence-protocol.pdf) explains the model, assumptions and worked examples.

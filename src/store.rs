@@ -7,7 +7,7 @@ pub use portable::{ArchiveFailure, ArchiveInput, ArchiveLimits, ArchiveReport, S
 mod inventory;
 mod point;
 
-pub use inventory::{MAX_MANIFEST_PARENTS, Manifest};
+pub use inventory::{MAX_MANIFEST_PARENTS, MAX_SOURCE_BYTES, Manifest};
 pub mod custody;
 mod schema;
 mod union;
@@ -22,7 +22,7 @@ use crate::{
     profile::{Document, Kind, PROFILE, PROFILE_ID, PUBLIC, allows},
     wire::{Id, MAX_BYTES, Record},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -33,10 +33,31 @@ use std::{
     time::Duration,
 };
 
+/// A bounded dependency walk can stop on both limits at the same input.
+/// Missing, restricted and unreadable inputs share one reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyGap {
+    StepBudget,
+    DepthLimit,
+    UnavailableInput,
+}
+
+impl DependencyGap {
+    pub(crate) fn reasons(steps: bool, depth: bool) -> Vec<Self> {
+        match (steps, depth) {
+            (true, true) => vec![Self::StepBudget, Self::DepthLimit],
+            (true, false) => vec![Self::StepBudget],
+            (false, true) => vec![Self::DepthLimit],
+            (false, false) => vec![Self::UnavailableInput],
+        }
+    }
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Closure {
     pub visited: BTreeSet<Id>,
-    pub frontier: BTreeMap<Id, String>,
+    pub frontier: BTreeMap<Id, Vec<DependencyGap>>,
 }
 
 pub(crate) const EVIDENCE_DEPTH: usize = 48;
@@ -45,14 +66,6 @@ pub(crate) const EVIDENCE_DEPTH: usize = 48;
 fn grant_chain(access: Id) -> impl Iterator<Item = Id> {
     let public = Id::blob(PUBLIC);
     std::iter::once(access).chain((access != public).then_some(public))
-}
-
-/// Keep traversal limits distinct from read failures without interpreting display messages.
-#[derive(Default)]
-pub(crate) struct DependencyWalk {
-    pub closure: Closure,
-    pub step_budget: BTreeSet<Id>,
-    pub depth_limit: BTreeSet<Id>,
 }
 
 /// Follow each reachable ID once, in depth-first order. The caller checks
@@ -140,10 +153,35 @@ pub struct Page {
     pub after: Option<RecordCursor>,
     /// Record identifiers inspected on this page, including filtered and unreadable records.
     pub examined: usize,
+    /// Failed record reads on this page. Readable records dropped by filters do not count.
     pub excluded: usize,
     pub ranking: &'static str,
     pub source: String,
 }
+/// A bounded scan rejected before walking entries. Use the same range for
+/// validation, interface discovery and diagnosis.
+#[derive(thiserror::Error, Debug, Serialize)]
+#[error("scan budget {requested} must be between {minimum} and {maximum}")]
+pub struct InvalidScanBudget {
+    pub requested: usize,
+    pub minimum: usize,
+    pub maximum: usize,
+}
+
+impl InvalidScanBudget {
+    pub(crate) fn check(requested: usize, range: std::ops::RangeInclusive<usize>) -> Result<()> {
+        ensure!(
+            range.contains(&requested),
+            Self {
+                requested,
+                minimum: *range.start(),
+                maximum: *range.end(),
+            }
+        );
+        Ok(())
+    }
+}
+
 /// Archive conditions with a stable identity for automated callers.
 #[derive(thiserror::Error, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,12 +213,72 @@ pub enum ArchiveError {
     InvalidRecordCursor,
     #[error("choose the archive explicitly with --db or an absolute NAO_ARCHIVE path")]
     AmbiguousArchivePath,
+    #[error("no archive snapshot")]
+    NoSnapshot,
+    #[error("positive page budget required")]
+    InvalidPageBudget,
+    #[error("invalid tip page size")]
+    InvalidTipLimit,
+    #[error("invalid representation or chunk size")]
+    InvalidCapture,
+    #[error("expected record")]
+    ExpectedRecord,
+    #[error("unsupported profile")]
+    UnsupportedProfile,
+    #[error("expected a question record")]
+    ExpectedQuestion,
+    #[error("expected notice")]
+    ExpectedNotice,
+    #[error("missing notice target")]
+    MissingNoticeTarget,
+    #[error("unsupported review policy")]
+    UnsupportedReviewPolicy,
+    #[error("unsupported impact policy")]
+    UnsupportedImpactPolicy,
+    #[error("expected an assessment receipt")]
+    ExpectedReceipt,
+    #[error("unsupported receipt evaluator")]
+    UnsupportedReceiptEvaluator,
+    #[error("capture context must be a question, plan, occurrence or derivation")]
+    InvalidCaptureContext,
+    #[error("incompatible research context and payload access policies")]
+    CaptureAccessConflict,
+    #[error("private custody receipt not found")]
+    UnknownCustodyReceipt,
+    #[error("too many snapshot parents")]
+    TooManyParents,
+    #[error("withdraw a non-bootstrap payload")]
+    InvalidWithdrawal,
+    #[error("selected object or dependency is unavailable")]
+    UnavailableInput,
+    #[error("invalid size or access reference")]
+    InvalidObject,
+    #[error("retired record profile")]
+    RetiredProfile,
+    #[error("conflicting access or bytes for immutable object")]
+    ObjectConflict,
+    #[error("invalid source name")]
+    InvalidSourceName,
+    #[error("invalid custody batch")]
+    InvalidCustodyBatch,
+    #[error("multi-member custody batch exceeds its byte limit")]
+    CustodyBatchByteLimit,
+    #[error("source changed within lineage")]
+    CustodySourceMismatch,
+    #[error("stream block cannot be appended at this position with these bytes and access")]
+    StreamConflict,
+    #[error("invalid raw block")]
+    InvalidStreamBlock,
+    #[error("range outside stored block or offset domain")]
+    InvalidStreamRange,
+    #[error("range exceeds read budget")]
+    StreamRangeLimit,
 }
 
 /// An object is unavailable under the requested access policy.
 #[derive(thiserror::Error, Debug)]
 #[error("{0}")]
-struct NotVisible(&'static str);
+pub(crate) struct NotVisible(&'static str);
 
 // Catalog identifiers use the same canonical text as other external interfaces.
 // Decode borrowed SQLite text directly and reject malformed rows at the boundary.
@@ -363,12 +461,12 @@ impl Archive {
     pub fn withdraw(&self, id: Id) -> Result<()> {
         ensure!(
             !id.is_record() && ![Id::blob(PUBLIC), *PROFILE_ID].contains(&id),
-            "withdraw a non-bootstrap payload"
+            ArchiveError::InvalidWithdrawal
         );
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         ensure!(
             tx.execute("UPDATE objects SET data=NULL WHERE id=?", [id])? == 1,
-            "unknown payload"
+            ArchiveError::UnavailableInput
         );
         tx.commit()?;
         Ok(())
@@ -411,7 +509,7 @@ impl Archive {
     }
 
     pub(crate) fn resolve_local(&self, id: Id) -> Result<Vec<u8>> {
-        let (bytes, access) = self.raw(id)?.context("unavailable")?;
+        let (bytes, access) = self.raw(id)?.context(NotVisible("unavailable"))?;
         self.check_access(access, |policy| allows(policy, "read"))?;
         Ok(bytes)
     }
@@ -462,7 +560,7 @@ impl Archive {
         id: Id,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
-        ensure!(id.is_record(), "expected record");
+        ensure!(id.is_record(), ArchiveError::ExpectedRecord);
         let bytes = resolve(id)?;
         Self::decode_document(&bytes, resolve)
     }
@@ -472,7 +570,7 @@ impl Archive {
         resolve_profile: impl FnOnce(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
         let r = Record::decode(bytes)?;
-        ensure!(r.profile == *PROFILE_ID, "unsupported profile");
+        ensure!(r.profile == *PROFILE_ID, ArchiveError::UnsupportedProfile);
         ensure!(
             resolve_profile(r.profile)? == PROFILE,
             "inconsistent profile bytes"
@@ -497,14 +595,14 @@ impl Archive {
         depth: usize,
         value_only: impl FnMut(Id, &Record) -> bool,
         resolve: impl FnMut(Id) -> Result<Vec<u8>>,
-    ) -> DependencyWalk {
+    ) -> Closure {
         self.with_read_view(|| self.walk_dependencies(roots, budget, depth, value_only, resolve))
-            .unwrap_or_else(|error| DependencyWalk {
-                closure: Closure {
-                    visited: BTreeSet::new(),
-                    frontier: roots.iter().map(|&id| (id, error.to_string())).collect(),
-                },
-                ..Default::default()
+            .unwrap_or_else(|_| Closure {
+                visited: BTreeSet::new(),
+                frontier: roots
+                    .iter()
+                    .map(|&id| (id, vec![DependencyGap::UnavailableInput]))
+                    .collect(),
             })
     }
 
@@ -515,7 +613,7 @@ impl Archive {
         depth: usize,
         mut value_only: impl FnMut(Id, &Record) -> bool,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
-    ) -> Result<DependencyWalk> {
+    ) -> Result<Closure> {
         Self::walk_inputs(roots, budget, depth, |id| {
             let bytes = resolve(id)?;
             if !id.is_record() {
@@ -537,9 +635,8 @@ impl Archive {
         budget: usize,
         depth: usize,
         mut inputs: impl FnMut(Id) -> Result<Vec<Id>>,
-    ) -> Result<DependencyWalk> {
-        let mut walk = DependencyWalk::default();
-        let result = &mut walk.closure;
+    ) -> Result<Closure> {
+        let mut result = Closure::default();
         // The first breadth-first encounter has minimum depth. Schedule it
         // once even when many records share a source or a grant.
         let mut scheduled = BTreeSet::new();
@@ -553,13 +650,9 @@ impl Archive {
         let mut examined = 0;
         while let Some((id, d)) = queue.pop_front() {
             if examined >= budget || d > depth {
-                if examined >= budget {
-                    walk.step_budget.insert(id);
-                }
-                if d > depth {
-                    walk.depth_limit.insert(id);
-                }
-                result.frontier.insert(id, "search limit".into());
+                result
+                    .frontier
+                    .insert(id, DependencyGap::reasons(examined >= budget, d > depth));
                 continue;
             }
             examined += 1;
@@ -570,8 +663,10 @@ impl Archive {
                 Err(e) if e.is::<InventoryBudgetExceeded>() || e.is::<ArchiveFailure>() => {
                     return Err(e);
                 }
-                Err(e) => {
-                    result.frontier.insert(id, e.to_string());
+                Err(_) => {
+                    result
+                        .frontier
+                        .insert(id, vec![DependencyGap::UnavailableInput]);
                 }
             }
         }
@@ -579,7 +674,7 @@ impl Archive {
             scheduled.remove(id);
         }
         result.visited = scheduled;
-        Ok(walk)
+        Ok(result)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn discover(
@@ -620,7 +715,7 @@ impl Archive {
 fn check_object_bounds(bytes: &[u8], access: Id) -> Result<()> {
     ensure!(
         bytes.len() <= MAX_BYTES && !access.is_record(),
-        "invalid size or access reference"
+        ArchiveError::InvalidObject
     );
     Ok(())
 }
@@ -641,7 +736,7 @@ fn validate(id: Id, b: &[u8], access: Id) -> Result<Option<Record>> {
         ensure!(record.access == access, "access mismatch");
         ensure!(
             !RETIRED_PROFILES.contains(&record.profile),
-            "retired record profile"
+            ArchiveError::RetiredProfile
         );
         return Ok(Some(record));
     }
@@ -688,7 +783,7 @@ fn insert_bytes(
         )?
         .query_row(params![id, access, b], |row| row.try_into())?;
     if !same {
-        bail!("conflicting access or bytes for immutable object {id}");
+        return Err(anyhow::Error::new(ArchiveError::ObjectConflict).context(id));
     }
     if scoped && !point_only && !withdrawn {
         // Promotion is a new ordinary deposit, even if a full snapshot was

@@ -3,7 +3,7 @@ use crate::{
     execution::ReadbackAttestation,
     payload::CAPTURED_EVIDENCE_SCOPE,
     profile::{Document, Kind, Link, PublicKey},
-    science::{self, RelationMatch, Relations},
+    science::{self, ProblemCode, RelationMatch, Relations},
     store::{
         Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReader, ReadBudget, Snapshot,
     },
@@ -41,6 +41,12 @@ pub struct QuestionView {
     pub policy: Option<Id>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub relations: BTreeSet<RelationMatch>,
+    /// Interpreter work charged across the whole view, including failed attempts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation_operations: Option<usize>,
+    /// Distinct causes of relation_unknown. Never include a candidate or input ID.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub relation_problems: BTreeSet<ProblemCode>,
     pub records: Vec<QuestionRecord>,
     pub unavailable_inputs: BTreeSet<Id>,
     pub limited_coverage: bool,
@@ -49,6 +55,8 @@ pub struct QuestionView {
 }
 
 impl QuestionView {
+    pub const BUDGET: std::ops::RangeInclusive<usize> = 1..=100_000;
+
     /// Apply the recipient's readback signer policy to the signatures verified in this view.
     pub fn assess_readback_signers(&mut self, trusted: &BTreeSet<PublicKey>) {
         for signature in self
@@ -230,6 +238,7 @@ struct QuestionWalk<'a, 'db> {
     inventory: &'a InventoryReader<'db>,
     interpretation: Option<(Id, Relations<'a>)>,
     relations: BTreeSet<RelationMatch>,
+    relation_problems: BTreeSet<ProblemCode>,
     backlinks: QuestionBacklinks,
     documents: BTreeMap<Id, Document>,
     readbacks: BTreeMap<Id, ReadbackAttestation>,
@@ -353,7 +362,7 @@ impl QuestionWalk<'_, '_> {
                     && let Some(to) = self.documents.get(&target)
                 {
                     for edge in document.inputs.iter().filter(|e| e.target == target) {
-                        let result = rules.interpret(
+                        rules.interpret(
                             id,
                             document,
                             edge,
@@ -366,14 +375,23 @@ impl QuestionWalk<'_, '_> {
                                     &mut self.read_budget,
                                 )
                             },
-                            |relation| {
-                                self.relations.insert(relation);
-                                matched = true;
+                            |result| match result {
+                                Ok(relation) => {
+                                    self.relations.insert(relation);
+                                    matched = true;
+                                }
+                                Err(error) => {
+                                    self.reasons.insert(QuestionCoverageReason::RelationUnknown);
+                                    if error.is::<InventoryBudgetExceeded>() {
+                                        self.reasons.insert(QuestionCoverageReason::ByteBudget);
+                                    }
+                                    if let Some(problem) = error.downcast_ref::<science::Problem>()
+                                    {
+                                        self.relation_problems.insert(problem.kind());
+                                    }
+                                }
                             },
                         );
-                        if result.is_err() {
-                            self.reasons.insert(QuestionCoverageReason::RelationUnknown);
-                        }
                     }
                 }
                 if anchor || matched {
@@ -604,6 +622,8 @@ impl QuestionWalk<'_, '_> {
         Ok(QuestionView {
             head,
             question,
+            relation_operations: self.interpretation.as_ref().map(|(_, r)| r.operations()),
+            relation_problems: self.relation_problems,
             policy: self.interpretation.map(|(policy, _)| policy),
             relations: self.relations,
             records,
@@ -795,14 +815,14 @@ impl Archive {
         bytes: usize,
         policy: Option<Id>,
     ) -> Result<QuestionView> {
-        ensure!(
-            (1..=100_000).contains(&budget),
-            "question scan budget must be between 1 and 100000"
-        );
+        crate::store::InvalidScanBudget::check(budget, QuestionView::BUDGET)?;
         let head = inventory.id()?;
         let mut read_budget = ReadBudget::new(bytes);
         let root = inventory.read_bounded(question, &mut read_budget)?;
-        ensure!(root.kind == Kind::Question, "expected a question record");
+        ensure!(
+            root.kind == Kind::Question,
+            crate::store::ArchiveError::ExpectedQuestion
+        );
         let definitions;
         let target;
         let selected_policy;
@@ -831,6 +851,7 @@ impl Archive {
             inventory: &inventory,
             interpretation,
             relations: BTreeSet::new(),
+            relation_problems: BTreeSet::new(),
             backlinks,
             documents: BTreeMap::from([(question, root)]),
             readbacks: BTreeMap::new(),

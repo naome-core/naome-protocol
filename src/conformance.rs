@@ -30,9 +30,21 @@ crate::profile::unique_json::json_object! {
 }
 
 impl Case {
-    fn validate(&self, pin: Id) -> Result<()> {
-        ensure!(!self.family.trim().is_empty(), "empty case family");
-        ensure!(self.head == pin, "inconsistent suite archive pin");
+    fn validate(&self, id: &str, pin: Id) -> Result<()> {
+        ensure!(
+            !self.family.trim().is_empty(),
+            SuiteFailure::EmptyCaseFamily {
+                case: id.to_owned()
+            }
+        );
+        ensure!(
+            self.head == pin,
+            SuiteFailure::ConflictingSuitePins {
+                archive: self.archive.clone(),
+                expected_head: pin,
+                actual_head: self.head,
+            }
+        );
         validate_archive_name(&self.archive)?;
         validate_query(&self.query)
     }
@@ -164,16 +176,72 @@ crate::profile::unique_json::json_object! {
     }
 }
 
+/// First disagreement for one submitted case in the receiver's verification order.
+/// Indices refer to the submitted check array. Task keys exclude display messages.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum EvidenceFailure {
+    IncompleteHorizon,
+    ExaminedArgumentsMismatch,
+    QueryMismatch,
+    InvalidArgumentRanges,
+    InvalidInterpretation,
+    JudgmentMismatch,
+    InterpretationMismatch,
+    MissingDependency,
+    UnexpectedCheck {
+        index: usize,
+        test: String,
+    },
+    MissingCheck {
+        argument: Id,
+        test: String,
+        status: Status,
+    },
+    EmptyTaskMessage,
+    OpenTasksMismatch {
+        missing: Vec<OpenTaskKey>,
+        unexpected: Vec<OpenTaskKey>,
+    },
+    ArgumentMismatch {
+        argument: Id,
+    },
+    SourceMismatch {
+        argument: Id,
+    },
+    ClaimStandingMismatch,
+    BranchCountMismatch {
+        argument: Option<Id>,
+    },
+    BranchMismatch {
+        argument: Id,
+    },
+    NoticeClassificationMismatch,
+    NoticesMismatch,
+    InvalidNoticeExclusion {
+        argument: Id,
+    },
+    InvalidNoticeAuthority {
+        notice: Id,
+    },
+    ReviewMismatch {
+        argument: Id,
+    },
+    UnexpectedWitnessCheck,
+}
+
 impl ExpectedEvidence {
     fn evidence_failure(
         &self,
         id: &str,
         case: &Case,
         entry: &CaseReceipt,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<EvidenceFailure>> {
         ensure!(
             !self.checks.is_empty(),
-            "case {id} lacks adjudicated evidence"
+            SuiteFailure::MissingExpectedChecks {
+                case: id.to_owned()
+            }
         );
         let receipt = &entry.receipt;
         // An answer key can list the contributions in any order. Resolve it
@@ -186,7 +254,9 @@ impl ExpectedEvidence {
             .collect::<Vec<_>>();
         ensure!(
             order.len() == self.arguments.len() && positions.is_empty(),
-            "case {id} lacks adjudicated argument contributions"
+            SuiteFailure::InvalidExpectedArguments {
+                case: id.to_owned()
+            }
         );
         let examined = receipt.argument_evidence.iter().map(|arg| &arg.argument);
         Ok(
@@ -194,9 +264,9 @@ impl ExpectedEvidence {
                 || !receipt.frontier.is_empty()
                 || !receipt.notice_scan_complete()
             {
-                Some("incomplete evidence horizon".into())
+                Some(EvidenceFailure::IncompleteHorizon)
             } else if !examined.eq(case.query.arguments.iter()) {
-                Some("examined arguments differ from the query".into())
+                Some(EvidenceFailure::ExaminedArgumentsMismatch)
             } else if entry.head != case.head
                 || entry.head != self.head
                 || entry.query != case.query
@@ -204,18 +274,17 @@ impl ExpectedEvidence {
                     .iter()
                     .all(|id| receipt.dependencies.contains(id))
             {
-                Some("wrong snapshot or assessment query".into())
-            } else if let Err(error) = receipt
-                .validate_argument_ranges()
-                .and_then(|_| receipt.validate_interpretations())
-            {
-                Some(error.to_string())
+                Some(EvidenceFailure::QueryMismatch)
+            } else if receipt.validate_argument_ranges().is_err() {
+                Some(EvidenceFailure::InvalidArgumentRanges)
+            } else if receipt.validate_interpretations().is_err() {
+                Some(EvidenceFailure::InvalidInterpretation)
             } else if receipt.judgment != self.judgment {
-                Some("primary scientific judgment differs from the key".into())
+                Some(EvidenceFailure::JudgmentMismatch)
             } else if receipt.synthesis != self.synthesis
                 || receipt.interpretations != self.interpretations
             {
-                Some("scientific interpretation differs from the key".into())
+                Some(EvidenceFailure::InterpretationMismatch)
             } else {
                 self.check_failure(receipt)
                     .or_else(|| self.branch_failure(receipt))
@@ -225,7 +294,7 @@ impl ExpectedEvidence {
         )
     }
 
-    fn check_failure(&self, receipt: &Receipt) -> Option<String> {
+    fn check_failure(&self, receipt: &Receipt) -> Option<EvidenceFailure> {
         if receipt
             .checks
             .iter()
@@ -236,7 +305,7 @@ impl ExpectedEvidence {
                 .iter()
                 .any(|arg| !receipt.dependencies.contains(&arg.argument))
         {
-            return Some("missing check or argument dependency".into());
+            return Some(EvidenceFailure::MissingDependency);
         }
 
         // Each obligation needs a distinct observation. An observation can meet
@@ -253,18 +322,19 @@ impl ExpectedEvidence {
                 arg.checks.start <= index
                     && self.assign_check(arg.argument, &receipt.checks, index, &mut assigned)
             }) {
-                return Some(format!(
-                    "unexpected or contradictory '{}' check",
-                    check.test
-                ));
+                return Some(EvidenceFailure::UnexpectedCheck {
+                    index,
+                    test: check.test.clone(),
+                });
             }
         }
         assigned.iter().position(Option::is_none).map(|index| {
             let check = &self.checks[index];
-            format!(
-                "missing {:?} check '{}' for argument {}",
-                check.status, check.test, check.argument
-            )
+            EvidenceFailure::MissingCheck {
+                argument: check.argument,
+                test: check.test.clone(),
+                status: check.status,
+            }
         })
     }
 
@@ -306,10 +376,10 @@ impl ExpectedEvidence {
         false
     }
 
-    fn obligation_failure(&self, receipt: &Receipt) -> Option<String> {
+    fn obligation_failure(&self, receipt: &Receipt) -> Option<EvidenceFailure> {
         let tasks = &receipt.open_tasks;
         if tasks.values().any(|message| message.trim().is_empty()) {
-            return Some("a structured open task has no display message".into());
+            return Some(EvidenceFailure::EmptyTaskMessage);
         }
         if tasks.keys().eq(self.tasks.iter()) {
             return None;
@@ -318,17 +388,20 @@ impl ExpectedEvidence {
             .tasks
             .iter()
             .filter(|key| !tasks.contains_key(key))
+            .cloned()
             .collect();
-        let extra: Vec<_> = tasks
+        let unexpected: Vec<_> = tasks
             .keys()
             .filter(|key| !self.tasks.contains(key))
+            .cloned()
             .collect();
-        Some(format!(
-            "open tasks differ: missing {missing:?}, unexpected {extra:?}"
-        ))
+        Some(EvidenceFailure::OpenTasksMismatch {
+            missing,
+            unexpected,
+        })
     }
 
-    fn argument_failure(&self, receipt: &Receipt, order: &[usize]) -> Option<String> {
+    fn argument_failure(&self, receipt: &Receipt, order: &[usize]) -> Option<EvidenceFailure> {
         let pairs = self
             .arguments
             .iter()
@@ -343,10 +416,9 @@ impl ExpectedEvidence {
                 || arg.qualitative_only != expected.qualitative_only
                 || arg.report_cases_checked != expected.report_cases_checked
             {
-                return Some(format!(
-                    "wrong method, basis or standing for argument {}",
-                    expected.id
-                ));
+                return Some(EvidenceFailure::ArgumentMismatch {
+                    argument: expected.id,
+                });
             };
             let sources_match = if expected.source_required {
                 arg.sources == expected.sources
@@ -361,22 +433,21 @@ impl ExpectedEvidence {
                 })
                 || arg.uncited_required_tests != expected.uncited_required_tests
             {
-                return Some(format!(
-                    "wrong source evidence for argument {}",
-                    expected.id
-                ));
+                return Some(EvidenceFailure::SourceMismatch {
+                    argument: expected.id,
+                });
             }
         }
         if receipt
             .result
             .is_some_and(|result| receipt.claim_standing(None).ok() != Some(result))
         {
-            return Some("claim standing differs from its argument contributions".into());
+            return Some(EvidenceFailure::ClaimStandingMismatch);
         }
         self.witness_failure(receipt, pairs)
     }
 
-    fn branch_failure(&self, receipt: &Receipt) -> Option<String> {
+    fn branch_failure(&self, receipt: &Receipt) -> Option<EvidenceFailure> {
         let mut expected = BTreeMap::<Id, Vec<&ReceiptBranch>>::new();
         for check in &self.checks {
             expected
@@ -385,23 +456,21 @@ impl ExpectedEvidence {
                 .extend(&check.branches);
         }
         if expected.values().map(Vec::len).sum::<usize>() != receipt.branches.len() {
-            return Some("wrong number of scientific branches".into());
+            return Some(EvidenceFailure::BranchCountMismatch { argument: None });
         }
         for entry in &receipt.argument_evidence {
             let mut remaining = expected.remove(&entry.argument).unwrap_or_default();
             let branches = &receipt.branches[entry.branches.clone()];
             if remaining.len() != branches.len() {
-                return Some(format!(
-                    "wrong branch count for argument {}",
-                    entry.argument
-                ));
+                return Some(EvidenceFailure::BranchCountMismatch {
+                    argument: Some(entry.argument),
+                });
             }
             for branch in branches {
                 let Some(matched) = remaining.iter().position(|&wanted| wanted == branch) else {
-                    return Some(format!(
-                        "wrong scientific branch for argument {}",
-                        entry.argument
-                    ));
+                    return Some(EvidenceFailure::BranchMismatch {
+                        argument: entry.argument,
+                    });
                 };
                 remaining.swap_remove(matched);
             }
@@ -443,9 +512,89 @@ impl Default for SuiteWork {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuiteDocument {
+    Evidence,
+    Submissions,
+}
+
+/// Structural failures precede grading. A disagreement on a valid input
+/// belongs to Grade, including the per-case evidence comparison.
+#[derive(thiserror::Error, Debug, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SuiteFailure {
+    #[error("empty conformance suite")]
+    EmptySuite,
+    #[error("case inventory mismatch")]
+    SuiteInventoryMismatch {
+        document: SuiteDocument,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        missing_case: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unexpected_case: Option<String>,
+    },
+    #[error("empty case family")]
+    EmptyCaseFamily { case: String },
+    #[error("unknown outcome")]
+    UnknownVerdict { case: String },
+    #[error("case {case} lacks adjudicated evidence")]
+    MissingExpectedChecks { case: String },
+    #[error("case {case} lacks adjudicated argument contributions")]
+    InvalidExpectedArguments { case: String },
+    #[error("expected a regular suite file")]
+    InvalidSuiteFile { file: String },
+    #[error("invalid archive name")]
+    InvalidSuiteArchiveName { archive: String },
+    #[error("inconsistent suite archive pin")]
+    ConflictingSuitePins {
+        archive: String,
+        expected_head: Id,
+        actual_head: Id,
+    },
+}
+
+fn check_inventory<T>(cases: &Cases, values: &CaseMap<T>, document: SuiteDocument) -> Result<()> {
+    // Report at most the first difference in each direction, in case order.
+    ensure!(
+        cases.keys().eq(values.keys()),
+        SuiteFailure::SuiteInventoryMismatch {
+            document,
+            missing_case: cases
+                .keys()
+                .find(|name| !values.contains_key(*name))
+                .cloned(),
+            unexpected_case: values
+                .keys()
+                .find(|name| !cases.contains_key(*name))
+                .cloned(),
+        }
+    );
+    Ok(())
+}
+
+/// The exhausted work or byte allowance. Individual archives have a fixed ceiling.
+#[derive(thiserror::Error, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuiteLimit {
+    #[error("suite exceeds --max-total-steps")]
+    TotalSteps,
+    #[error("suite exceeds --max-evaluation-bytes")]
+    EvaluationBytes,
+    #[error("suite exceeds --max-archive-bytes")]
+    ArchiveBytes,
+    #[error("archive exceeds the per-file byte limit")]
+    SingleArchiveBytes,
+    #[error("conformance report exceeds --max-bytes")]
+    ReportBytes,
+}
+
+pub(crate) const MAX_SINGLE_ARCHIVE_BYTES: u64 = 256 << 20;
+
 impl SuiteWork {
     fn admit(&self, cases: &Cases) -> Result<u64> {
-        ensure!(!cases.is_empty(), "empty conformance suite");
+        ensure!(!cases.is_empty(), SuiteFailure::EmptySuite);
         let mut steps = self.max_total_steps;
         let mut bytes = self.max_evaluation_bytes;
         for case in cases.values() {
@@ -455,12 +604,10 @@ impl SuiteWork {
                 .and_then(|steps| steps.checked_add(q.previous_receipts.len() as u64))
                 .and_then(|steps| steps.checked_add(q.required_notices.len() as u64))
                 .context("suite step charge overflow")?;
-            steps = steps
-                .checked_sub(charge)
-                .context("suite exceeds --max-total-steps")?;
+            steps = steps.checked_sub(charge).context(SuiteLimit::TotalSteps)?;
             bytes = bytes
                 .checked_sub(q.byte_limit as u64)
-                .context("suite exceeds --max-evaluation-bytes")?;
+                .context(SuiteLimit::EvaluationBytes)?;
         }
         Ok(steps)
     }
@@ -485,7 +632,9 @@ impl SuiteDirectory {
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b)),
-            "invalid archive name"
+            SuiteFailure::InvalidSuiteArchiveName {
+                archive: name.to_owned()
+            }
         );
         Ok(())
     }
@@ -501,14 +650,21 @@ impl SuiteDirectory {
             .with_context(|| format!("opening suite file {name}"))?
             .into_std();
         let metadata = file.metadata()?;
-        ensure!(metadata.is_file(), "expected a regular suite file");
+        ensure!(
+            metadata.is_file(),
+            SuiteFailure::InvalidSuiteFile {
+                file: name.to_owned()
+            }
+        );
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
             ensure!(
                 metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-                "unexpected reparse point in suite"
+                SuiteFailure::InvalidSuiteFile {
+                    file: name.to_owned()
+                }
             );
         }
         Ok(file)
@@ -516,7 +672,12 @@ impl SuiteDirectory {
 }
 
 fn validate_archive_name(name: &str) -> Result<()> {
-    ensure!(name.ends_with(".nao"), "expected a .nao suite archive");
+    ensure!(
+        name.ends_with(".nao"),
+        SuiteFailure::InvalidSuiteArchiveName {
+            archive: name.to_owned()
+        }
+    );
     SuiteDirectory::validate_name(name)
 }
 
@@ -527,13 +688,17 @@ fn with_archive<T>(
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
     validate_archive_name(name)?;
-    let limit = (*remaining).min(256 << 20);
+    let limit = (*remaining).min(MAX_SINGLE_ARCHIVE_BYTES);
     let mut reader = dir.file(name)?.take(limit + 1);
     let value = read(&mut reader);
     let consumed = limit + 1 - reader.limit();
     ensure!(
         consumed <= limit,
-        "archive or aggregate archive byte limit exceeded"
+        if limit == MAX_SINGLE_ARCHIVE_BYTES {
+            SuiteLimit::SingleArchiveBytes
+        } else {
+            SuiteLimit::ArchiveBytes
+        }
     );
     *remaining -= consumed;
     value
@@ -586,9 +751,7 @@ struct ReportBuffer {
 impl Write for ReportBuffer {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if data.len() > self.limit - self.bytes.len() {
-            return Err(std::io::Error::other(
-                "conformance report exceeds --max-bytes",
-            ));
+            return Err(std::io::Error::other(SuiteLimit::ReportBytes));
         }
         self.bytes.write(data)
     }
@@ -609,13 +772,24 @@ pub(crate) fn report(
         bytes: Vec::new(),
         limit,
     };
+    // Serialization into ReportBuffer has exactly one possible I/O error.
+    // Keep input archive I/O failures separate from this output limit.
+    let writing = |error: serde_json::Error| -> anyhow::Error {
+        if error.is_io() {
+            SuiteLimit::ReportBytes.into()
+        } else {
+            error.into()
+        }
+    };
     let mut serializer = serde_json::Serializer::pretty(&mut buf);
-    let mut map = serializer.serialize_map(Some(cases.len()))?;
+    let mut map = serializer
+        .serialize_map(Some(cases.len()))
+        .map_err(writing)?;
     visit_cases(dir, cases, work, archive_budget, |key, receipt| {
-        Ok(map.serialize_entry(key, &receipt)?)
+        map.serialize_entry(key, &receipt).map_err(writing)
     })?;
-    map.end()?;
-    buf.write_all(b"\n")?;
+    map.end().map_err(writing)?;
+    buf.write_all(b"\n").context(SuiteLimit::ReportBytes)?;
     Ok(buf.bytes)
 }
 
@@ -631,7 +805,7 @@ fn visit_cases(
         let (head, queries) = groups
             .entry(&case.archive)
             .or_insert((case.head, Vec::new()));
-        case.validate(*head)?;
+        case.validate(key, *head)?;
         queries.push((key, &case.query));
     }
     let mut remaining = work.admit(cases)?;
@@ -663,7 +837,7 @@ fn visit_cases(
                 .context("suite step charge overflow")?;
             remaining = remaining
                 .checked_sub(extra)
-                .context("suite exceeds --max-total-steps")?;
+                .context(SuiteLimit::TotalSteps)?;
             let receipt = assess_with_inventory(&archive, &view, query, &mut inventory)?.receipt;
             visit(
                 key,
@@ -701,10 +875,12 @@ enum Verdict {
 }
 
 impl Verdict {
-    fn parse(name: &str) -> Result<Self> {
+    fn parse(case: &str, name: &str) -> Result<Self> {
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
             .ok()
-            .context("unknown outcome")
+            .with_context(|| SuiteFailure::UnknownVerdict {
+                case: case.to_owned(),
+            })
     }
 }
 
@@ -745,7 +921,7 @@ pub struct Grade {
     pub other_disagreements: BTreeSet<String>,
     pub differences: BTreeMap<String, (String, String)>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub evidence_failures: BTreeMap<String, String>,
+    pub evidence_failures: BTreeMap<String, EvidenceFailure>,
     pub by_family: BTreeMap<String, FamilyScore>,
 }
 #[derive(Default, Serialize)]
@@ -756,22 +932,21 @@ pub struct FamilyScore {
 
 /// Grade current-format receipts against the caller's case catalogue and trusted evidence key.
 pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Result<Grade> {
-    ensure!(
-        !cases.is_empty() && cases.keys().eq(evidence.keys()) && cases.keys().eq(submitted.keys()),
-        "case inventory mismatch"
-    );
+    ensure!(!cases.is_empty(), SuiteFailure::EmptySuite);
+    check_inventory(cases, evidence, SuiteDocument::Evidence)?;
+    check_inventory(cases, submitted, SuiteDocument::Submissions)?;
     let mut pins = BTreeMap::new();
     let mut grade = Grade {
         total: cases.len(),
         ..Grade::default()
     };
     for (id, case) in cases.iter() {
-        case.validate(*pins.entry(&case.archive).or_insert(case.head))?;
+        case.validate(id, *pins.entry(&case.archive).or_insert(case.head))?;
         let expected = &evidence[id];
         let entry = &submitted[id];
         let got = verdict(&entry.receipt);
-        Verdict::parse(&expected.verdict)?;
-        let observed = Verdict::parse(&got)?;
+        Verdict::parse(id, &expected.verdict)?;
+        let observed = Verdict::parse(id, &got)?;
         let verdict_matches = got == expected.verdict;
         let failure = expected.evidence_failure(id, case, entry)?;
         let correct = usize::from(verdict_matches && failure.is_none());

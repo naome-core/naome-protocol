@@ -87,7 +87,6 @@ impl InventoryReader<'_> {
                     Ok(Vec::new())
                 }
             })
-            .map(|walk| walk.closure)
     }
 
     pub(crate) fn projection_grant(
@@ -193,7 +192,7 @@ impl AccessUse<'_> {
             }
             _ => false,
         };
-        ensure!(!derived, "use withheld");
+        ensure!(!derived, super::NotVisible("use withheld"));
         Ok(())
     }
 }

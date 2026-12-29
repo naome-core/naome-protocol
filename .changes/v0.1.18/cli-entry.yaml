@@ -1,0 +1,5 @@
+kind: upgrade
+body: The public Rust CLI now selects the operation and its effect from the same argument parser for every invocation. It reports a confirmed write even if the response pipe closes.
+custom:
+  area: Rust CLI
+  action: Replace cli::run and direct construction of ArchiveCommand, DeferredArgs or ConformanceLimits with cli::execute using argv including the program name and --db, or use the typed library operations. Keep cli::command for inspection and cli::error_report for diagnostics. Import store::ArchiveLimits instead of cli::FileLimits.

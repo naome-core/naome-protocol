@@ -244,10 +244,13 @@ fn submitted_byte_budget_is_identical_at_genesis_and_on_a_child() -> Result<()> 
         Item::blob(vec![2; half + 1], public()),
     ];
     for parent in [None, Some(genesis)] {
-        assert!(
-            archive
-                .custody_append("batch limit", parent, &outside)
-                .is_err()
+        let error = archive
+            .custody_append("batch limit", parent, &outside)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&crate::store::ArchiveError::CustodyBatchByteLimit)
         );
     }
     Ok(())

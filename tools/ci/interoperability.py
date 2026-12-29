@@ -2,21 +2,18 @@
 
 import hashlib
 import json
-import os
 import sqlite3
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from specification import compact, identifier
+from specification import Client, INDEX, compact, identifier
 from study_inputs import blind_inputs, check_transcripts, generate
 
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
 IMPLEMENTATION = HERE / "independent"
-SPEC = ROOT / "spec/protocol.json"
 sys.path.insert(0, str(IMPLEMENTATION))
 from assessment import Horizon, replay
 from archive import inspect, write
@@ -37,7 +34,7 @@ def independent(program, work, *args):
             if program == "solve.py" and path.stem in {"run", "studies", "study_rules", "vectors"}:
                 continue
             (root / path.name).write_bytes(path.read_bytes())
-        raw = SPEC.read_bytes()
+        raw = INDEX.read_bytes()
         pin = hashlib.sha256(raw).hexdigest()
         index = json.loads(raw)
         paths = set(index["resources"]) | {m["path"] for m in index["modules"].values()}
@@ -45,7 +42,7 @@ def independent(program, work, *args):
             target = (root / "spec" / path).resolve()
             require(target.is_relative_to((root / "spec").resolve()), "external resource")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes((SPEC.parent / path).read_bytes())
+            target.write_bytes((INDEX.parent / path).read_bytes())
         spec = root / "spec/protocol.json"
         spec.write_bytes(raw)
         subprocess.run(
@@ -54,24 +51,11 @@ def independent(program, work, *args):
         )
 
 
-def invoke(nao, work, db, *args, data=None, reject=False):
-    result = subprocess.run(
-        [nao, "--db", db, *args], input=data, capture_output=True, timeout=120,
-        cwd=work, env={k: v for k, v in os.environ.items() if k != "NAO_ARCHIVE"},
-    )
-    if reject:
-        require(result.returncode == 1, f"expected rejection of {args}")
-        return json.loads(result.stderr)
-    if result.returncode:
-        raise ValueError(f"{args}: {result.stderr.decode()}")
-    return json.loads(result.stdout) if result.stdout else None
-
-
 def member_args(members):
     return [arg for key in members for arg in ("--member", key)]
 
 
-def interpretation_selection(p, nao, work):
+def interpretation_selection(p, invoke, work):
     study = Study(p, "selection")
     derivation = study.document("derivation", {"facts": {}})
     claim = study.document("claim", {"predicate": study.predicate})
@@ -91,7 +75,7 @@ def interpretation_selection(p, nao, work):
     directory.mkdir()
     write(directory / "selections.nao", study.archive)
     (directory / "cases.json").write_bytes(compact(cases))
-    native = invoke(nao, work, "unused.nao", "suite", directory)
+    native = invoke(work, "unused.nao", "suite", directory)
     require(native["primary"]["receipt"]["result"] is None and
             native["primary"]["receipt"]["judgment"] == dict(status="open", derivation=derivation),
             "an open judgment cannot yield an ordinary standing")
@@ -105,7 +89,7 @@ def interpretation_selection(p, nao, work):
             "the independent ordinary-claim reader must decline unsupported policy selections")
 
 
-def historical_absence(p, nao, work):
+def historical_absence(p, invoke, work):
     sample = entry(b"independent later deposit", p.public)
     early = Archive(p, "prior")
     missing = dict(id=sample["id"], access=p.public, position=None, absent=True)
@@ -118,8 +102,8 @@ def historical_absence(p, nao, work):
     later.pages.update(early.pages)
     source, copy = work / "later.nao", work / "later-copy.nao"
     write(source, later)
-    invoke(nao, work, "linked.nao", "merge", source, "--expected-head", now)
-    invoke(nao, work, "linked.nao", "extract", now, copy)
+    invoke(work, "linked.nao", "merge", "--source", source, now)
+    invoke(work, "linked.nao", "extract", now, copy)
     require(inspect(p, source, now)[:2] == inspect(p, copy, now)[:2], "linked history")
     db = sqlite3.connect(source)
     try:
@@ -128,10 +112,10 @@ def historical_absence(p, nao, work):
     finally:
         db.close()
     rejects(inspect, p, source, now)
-    invoke(nao, work, "missing-path.nao", "merge", source, "--expected-head", now, reject=True)
+    invoke(work, "missing-path.nao", "merge", "--source", source, now, reject=True)
 
 
-def stream_history(p, nao, work):
+def stream_history(p, invoke, work):
     history = Archive(p, "history")
     stream = entry(b"stream", p.public)
     def append(blocks):
@@ -151,7 +135,7 @@ def stream_history(p, nao, work):
             (work / item["data"].decode()).write_bytes(item["data"])
         manifest = [dict(member, file=item["data"].decode()) for member, item in zip(delta, items)]
         args = ["--parent", parent] if parent else []
-        result = invoke(nao, work, "stream.nao", "custody", "append", "history", "-", *args,
+        result = invoke(work, "stream.nao", "custody", "append", "history", "-", *args,
                         data=compact(manifest))
         require(result["head"] == pin, "positioned block changed the authenticated history")
     rejects(append, [(0, b"abcd")])
@@ -164,8 +148,8 @@ def stream_history(p, nao, work):
             (source, parents, high_water, /* same order */ withdrawal_serial);""")
     finally:
         db.close()
-    invoke(nao, work, "blocks-copy.nao", "merge", original, "--expected-head", pin)
-    invoke(nao, work, "stream.nao", "extract", pin, copied)
+    invoke(work, "blocks-copy.nao", "merge", "--source", original, pin)
+    invoke(work, "stream.nao", "extract", pin, copied)
     require(inspect(p, copied, pin)[:2] == inspect(p, original, pin)[:2], "stream exchange disagrees")
 
 
@@ -176,7 +160,7 @@ def archives(p, study, work, call):
     horizon = Horizon.from_file(p, source, head)
     for label, ids in [("study", []), ("reading", study["members"])]:
         path = directory / f"{label}.nao"
-        args = ["merge", path, "--expected-head", head, *member_args(ids)]
+        args = ["merge", "--source", path, head, *member_args(ids)]
         before = path.read_bytes()
         admitted, = call(label, *args)
         require(admitted["head"] == head and admitted["point_read"] == bool(ids), "wrong admission")
@@ -192,7 +176,7 @@ def archives(p, study, work, call):
 def assessments(p, study, work, call, horizon):
     head = study["head"]
     if partial := study.get("partial"):
-        imported, = call("partial", "merge", work / partial["path"], "--expected-head", head)
+        imported, = call("partial", "merge", "--source", work / partial["path"], head)
         require(imported["head"] == head and partial["omitted"] in imported["gaps"], "partial horizon")
         for case in partial["cases"]:
             report = call("partial", "assess", head, "-", data=compact(case["query"]))
@@ -229,7 +213,7 @@ def assessments(p, study, work, call, horizon):
             require(not call("study", "replay", changed)["matches"], "modified task replayed")
 
 
-def blind_suite(nao, work):
+def blind_suite(invoke, work):
     generate(work / "studies")
     suite = work / "studies/conformance"
     catalogue = (suite / "cases.json").read_bytes()
@@ -259,11 +243,11 @@ def blind_suite(nao, work):
         "REP-conformance-suite", identifier(catalogue), identifier((suite / "evidence.json").read_bytes()),
         dict(sorted(digests.items())),
     ]))
-    grade = invoke(nao, work, "unused.nao", "grade", suite, "-", "--expected-suite", suite_id,
+    grade = invoke(work, "unused.nao", "grade", suite, "-", "--expected-suite", suite_id,
                    data=compact(submitted))
     require(grade["correct"] == grade["total"] == len(cases) > 0, "blind grade")
     with blind_inputs(suite) as blind:
-        native = invoke(nao, work, "unused.nao", "suite", blind)
+        native = invoke(work, "unused.nao", "suite", blind)
     check_transcripts(native)
     mismatches = [key for key, value in submitted.items()
                   if json.dumps(value, sort_keys=True) != json.dumps(native[key], sort_keys=True)]
@@ -272,23 +256,24 @@ def blind_suite(nao, work):
 
 
 def verify(nao, work):
-    p = Protocol(SPEC)
+    client = Client(nao, work, Protocol)
+    p, invoke = client.protocol, client.run
     independent("run.py", work, "--out", work)
-    stream_history(p, nao, work)
-    historical_absence(p, nao, work)
-    interpretation_selection(p, nao, work)
+    stream_history(p, invoke, work)
+    historical_absence(p, invoke, work)
+    interpretation_selection(p, invoke, work)
     index = json.loads((work / "index.json").read_bytes())
     for case in index["invalid"]:
         path = work / case["path"]
         before = path.read_bytes()
-        invoke(nao, work, "reject.nao", "merge", path, "--expected-head", case["head"],
+        invoke(work, "reject.nao", "merge", "--source", path, case["head"],
                *member_args(case["members"]), reject=True)
         require(path.read_bytes() == before and not (work / "reject.nao").exists(),
                 "invalid evidence changed a file")
     count = 0
     for study in index["studies"]:
         def call(db, *args, **kwargs):
-            return invoke(nao, work, f"{study['name']}-{db}.nao", *args, **kwargs)
+            return invoke(work, f"{study['name']}-{db}.nao", *args, **kwargs)
 
         horizon = archives(p, study, work, call)
         assessments(p, study, work, call, horizon)
@@ -296,8 +281,8 @@ def verify(nao, work):
     require(count > 0 and index["invalid"], "empty interoperability corpus")
     print(f"Verified {len(index['studies'])} independent archives, {count} receipts and "
           f"{len(index['invalid'])} malformed archives")
-    blind_suite(nao, work)
-    freedom.verify(p, nao, invoke)
+    blind_suite(invoke, work)
+    freedom.verify(p, invoke)
 
 
 if __name__ == "__main__":

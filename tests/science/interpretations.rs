@@ -468,14 +468,16 @@ fn check_suite_limits(archive: &Archive, head: Id, q: &Query, receipt: &Receipt)
     };
     let steps = q.budget * (1 + q.arguments.len() + 4);
     let denied = run(steps - 1)?;
-    assert!(!denied.status.success());
+    let issue = support::cli::failure(&denied)?;
+    assert_eq!(issue["code"], "suite_limit");
+    assert_eq!(issue["limit"], "total_steps");
     assert!(
-        String::from_utf8_lossy(&denied.stderr).contains("--max-total-steps"),
-        "{denied:?}"
+        issue["error"]
+            .as_str()
+            .unwrap()
+            .contains("--max-total-steps")
     );
-    let allowed = run(steps)?;
-    assert!(allowed.status.success(), "{allowed:?}");
-    let results: Value = serde_json::from_slice(&allowed.stdout)?;
+    let results = support::cli::data(&run(steps)?)?;
     assert_eq!(results["trial"]["receipt"], json!(receipt));
     Ok(())
 }

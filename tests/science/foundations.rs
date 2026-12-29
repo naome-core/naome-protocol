@@ -502,7 +502,10 @@ fn symbolic_expressions_keep_the_units_and_sources_of_their_leaves() -> Result<(
     #[cfg(feature = "cli")]
     assert_eq!(
         naome_protocol::cli::error_report(&missing_input),
-        json!({"code":"invalid_science_record","input":null,"error":"invalid_science_record"})
+        json!({
+            "code":"invalid_science_record","input":null,"error":"invalid_science_record",
+            "domain":"science","status":"failed","next_action":"check_input","effect":"none"
+        })
     );
     assert_eq!(missing_input.downcast::<Problem>()?, Problem::Invalid);
     rejects(run(malformed), Problem::Invalid)?;

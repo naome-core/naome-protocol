@@ -37,11 +37,8 @@ impl<'a> Destination<'a> {
                 .eq_ignore_ascii_case(LOCK.as_bytes()),
             "reserved projection lock filename"
         );
-        let parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let directory = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+        let directory =
+            Dir::open_ambient_dir(output_directory(output), cap_std::ambient_authority())?;
         let mut options = OpenOptions::new();
         options.read(true).nonblock(true).follow(FollowSymlinks::No);
         // Create the lock atomically. Writers sharing a directory can reuse it read-only.

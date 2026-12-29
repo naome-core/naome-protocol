@@ -1,9 +1,11 @@
+use super::{ArgumentRules, FileRole};
 use crate::{profile::PublicKey, wire::Id};
 use clap::Args;
 use std::path::PathBuf;
 
 #[derive(Args)]
 pub struct CaptureArguments {
+    #[arg(add = FileRole::Bytes)]
     pub(super) file: PathBuf,
     pub(super) media: String,
     /// Storage block size in bytes. An interpreter partitions its input independently.
@@ -15,7 +17,7 @@ pub struct CaptureArguments {
     #[arg(long = "for", value_name = "RECORD")]
     pub(super) context: Option<Id>,
     /// Record an explicit note about this use of the evidence.
-    #[arg(long, requires = "context")]
+    #[arg(long, needs = "context")]
     pub(super) note: Option<String>,
 }
 
@@ -31,7 +33,8 @@ pub struct QuestionArguments {
     /// Use this snapshot. Defaults to the latest full local seal, then a local cut or first import.
     #[arg(long)]
     pub(super) head: Option<Id>,
-    /// Candidate limit per scan of records, incoming links, or dependencies. Payload reads share a 64 MiB limit.
+    /// Separate limits on records, indexed candidates, dependencies and each premise walk.
+    /// The relation interpreter shares one limit across the view. Reads share 64 MiB.
     #[arg(long, default_value_t = 1000)]
     pub(super) budget: usize,
 }
@@ -43,7 +46,7 @@ pub struct ReplayArguments {
     /// On receipt_inventory_outside_view, select or import a snapshot enclosing the original inventory.
     #[arg(long)]
     pub(super) head: Option<Id>,
-    /// Print the replay report and exit unsuccessfully if the receipt differs.
+    /// On replay_mismatch, exit 1 and include the replay in data on stderr.
     #[arg(long)]
     pub(super) require_match: bool,
 }

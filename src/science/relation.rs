@@ -329,6 +329,10 @@ impl<'a> Relations<'a> {
         self.by_role.contains_key(role)
     }
 
+    pub fn operations(&self) -> usize {
+        self.engine.trace.operations
+    }
+
     pub fn interpret(
         &mut self,
         id: Id,
@@ -336,8 +340,8 @@ impl<'a> Relations<'a> {
         edge: &Link,
         to: &Document,
         mut load: impl FnMut(Id, usize) -> Result<Documents>,
-        mut emit: impl FnMut(RelationMatch),
-    ) -> Result<()> {
+        mut emit: impl FnMut(Result<RelationMatch>),
+    ) {
         // A question starts with just the relation definitions. Resolve a
         // candidate's own unit only when a condition reads its value. Do not
         // make unrelated definitions in the policy required inputs.
@@ -378,7 +382,6 @@ impl<'a> Relations<'a> {
             engine.trace = reader.trace;
             result
         };
-        let mut unknown = None;
         for (definition, relation) in self.by_role.get(&edge.role).into_iter().flatten() {
             let matched = relation.matches_with_units(
                 &mut self.engine,
@@ -390,27 +393,32 @@ impl<'a> Relations<'a> {
             );
             match matched {
                 Err(error) => {
-                    if self.engine.trace.operations == self.engine.budget {
-                        return Err(error);
+                    // Report every failed interpretation. Another definition
+                    // can match the same edge without using the missing data.
+                    emit(Err(error));
+                    if self.engine.remaining() == 0 {
+                        break;
                     }
-                    // One interpretation can lack data another does not need.
-                    unknown = Some(error);
                 }
                 Ok(false) => (),
                 Ok(true) => {
-                    self.engine
-                        .spend(edge.qualifier.len().div_ceil(super::MAX_TOKEN_BYTES))?;
-                    emit(RelationMatch {
+                    if let Err(error) = self
+                        .engine
+                        .spend(edge.qualifier.len().div_ceil(super::MAX_TOKEN_BYTES))
+                    {
+                        emit(Err(error));
+                        break;
+                    }
+                    emit(Ok(RelationMatch {
                         definition: *definition,
                         from: id,
                         to: edge.target,
                         role: edge.role.clone(),
                         qualifier: edge.qualifier.clone(),
                         meaning: relation.meaning.clone(),
-                    });
+                    }));
                 }
             }
         }
-        unknown.map_or(Ok(()), Err)
     }
 }

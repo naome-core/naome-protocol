@@ -403,27 +403,14 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
     };
     let historical = a.review_evidence(&request)?;
     assert_eq!(
-        historical
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .collect::<Vec<_>>(),
+        support::accepted_receipts(&historical),
         [receipt_id],
         "{:?}",
         historical.rows
     );
     request.standing = ReviewStanding::Current;
     let current = a.review_evidence(&request)?;
-    assert!(
-        current
-            .rows
-            .iter()
-            .filter(|row| row.rejection.is_none())
-            .map(|row| row.receipt)
-            .next()
-            .is_none()
-    );
+    assert!(support::accepted_receipts(&current).is_empty());
     assert_rejected(&current.rows[0], RejectionCode::ReassessmentRequired);
     Ok(())
 }
@@ -431,7 +418,7 @@ fn later_identity_withdrawal_keeps_historical_receipt_and_blocks_required_correc
 #[cfg(feature = "cli")]
 #[test]
 fn cli_assesses_and_traces_after_merge_into_fresh_archive() -> Result<()> {
-    use std::{fs, process::Command};
+    use std::fs;
     let trial = Scenario::new()?;
     trial.confirm_local_execution()?;
     let head = trial.head()?;
@@ -442,24 +429,12 @@ fn cli_assesses_and_traces_after_merge_into_fresh_archive() -> Result<()> {
         .extract(head.id()?, &file, &Default::default(), Default::default())?;
     let query = directory.path().join("query.json");
     fs::write(&query, serde_json::to_vec(&trial.measured)?)?;
-    let cmd = |args: &[&str]| -> Result<Value> {
-        let output = Command::new(env!("CARGO_BIN_EXE_nao"))
-            .arg("--db")
-            .arg(directory.path().join("recipient.nao"))
-            .args(args)
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(serde_json::from_slice(&output.stdout)?)
-    };
+    let cmd = |args: &[&str]| support::run_json(directory.path(), "recipient.nao", args);
     let head = head.id()?.to_string();
     cmd(&[
         "merge",
+        "--source",
         file.to_str().context("archive path")?,
-        "--expected-head",
         &head,
     ])?;
     let assessment = cmd(&["assess", &head, query.to_str().context("query path")?])?;
