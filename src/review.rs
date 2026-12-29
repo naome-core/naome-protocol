@@ -708,12 +708,6 @@ impl Archive {
                 .feature_cutoff
                 .map(|id| InventoryReader::materialized(self, &after).study_cut(id))
                 .transpose()?;
-            if let Some(before) = &cutoff {
-                ensure!(
-                    before.objects.is_subset(&after.objects),
-                    "feature cutoff outside outcome history"
-                );
-            }
             // Group work by the reported horizon during the existing inventory scan.
             // This is a scheduling hint only. Each row still reads its own receipt
             // under the requested permissions and verifies the actual snapshot.

@@ -29,6 +29,48 @@ impl ComparisonRule {
         }
     }
 
+    /// Both rules pin one comparison and one horizon. Only a defined study
+    /// registers a task schedule, and only the general rule takes named inputs.
+    fn registration(self, plan: &Document, report: &Document) -> Result<(Id, usize)> {
+        use TrialRejection::TrialProtocolMismatch;
+        let study = self == Self::DefinedStudy;
+        let plan_links = plan.inputs.iter().all(|edge| match edge.role.as_str() {
+            "comparison" => edge.qualifier.is_empty(),
+            "arm" => study && name(&edge.qualifier),
+            "protected" | "study-check" | "criterion" | "question" | "source-input" => {
+                study && edge.qualifier.is_empty()
+            }
+            _ => false,
+        });
+        let evidence = report.inputs.iter().all(|edge| match edge.role.as_str() {
+            "plan" | "sealed-head" => true, // already checked as single, unqualified links
+            "input" => !study && name(&edge.qualifier),
+            "source-input" => study && edge.qualifier.is_empty(),
+            _ => false,
+        });
+        let design = plan.fields.keys().all(|k| match k.as_str() {
+            "rule" | "comparison_budget" | "design" => true,
+            "independent_roles" | "limits" | "use_range" | "reassess_when" | "schedule" => study,
+            _ => false,
+        });
+        let readings = report.fields.keys().all(|k| {
+            study
+                && matches!(
+                    k.as_str(),
+                    "concealed_until_test" | "previous_exposures" | "observations"
+                )
+        });
+        ensure!(
+            plan_links && evidence && design && readings,
+            TrialProtocolMismatch
+        );
+        Ok((
+            plan.one("comparison").context(TrialProtocolMismatch)?,
+            plan.field("comparison_budget")
+                .context(TrialProtocolMismatch)?,
+        ))
+    }
+
     fn witness(self) -> &'static str {
         match self {
             Self::DefinedStudy => "trial-controller",
@@ -221,32 +263,32 @@ impl Archive {
         policy: Id,
         rule: ComparisonRule,
     ) -> Result<Id> {
-        self.with_read_view(|| self.evaluate_comparison(view, request, keys, policy, rule))
+        let current = InventoryReader::materialized(self, view);
+        self.with_read_view(|| current.evaluate_comparison(request, keys, policy, rule))
     }
+}
 
+impl InventoryReader<'_> {
     fn evaluate_comparison(
         &self,
-        view: &Snapshot,
         request: &Comparison,
         keys: &BTreeSet<PublicKey>,
         policy: Id,
         rule: ComparisonRule,
     ) -> Result<Id> {
         use TrialRejection::*;
-        let inventory = InventoryReader::materialized(self, view);
-        let sealed = inventory
+        let sealed = self
             .study_cut(request.sealed_head)
             .context(InvalidPrecommitment)?;
         ensure!(
             sealed.objects.contains(&request.plan)
-                && sealed.objects.is_subset(&view.objects)
                 && !sealed.objects.contains(&request.observation)
                 && !sealed.objects.contains(&request.signature),
             InvalidPrecommitment
         );
-        let before = InventoryReader::materialized(self, &sealed);
+        let before = InventoryReader::materialized(self.archive, &sealed);
         let plan = before.read(request.plan).context(InvalidPrecommitment)?;
-        let report = inventory
+        let report = self
             .read(request.observation)
             .context(TrialProtocolMismatch)?;
         ensure!(
@@ -258,15 +300,12 @@ impl Archive {
                 && report.same_context(&plan),
             TrialProtocolMismatch
         );
-        let signer = inventory
+        let signer = self
             .read(request.signature)
             .context(UntrustedTrialController)?
             .attested_by(request.observation, &plan.scope, rule.witness(), Some(keys))
             .context(UntrustedTrialController)?;
-        let comparison = plan.one("comparison").context(TrialProtocolMismatch)?;
-        let budget = plan
-            .field("comparison_budget")
-            .context(TrialProtocolMismatch)?;
+        let (comparison, budget) = rule.registration(&plan, &report)?;
         let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
         let mut links = vec![
             link("plan", request.plan),
@@ -274,66 +313,27 @@ impl Archive {
             link("signature", request.signature),
             link("policy", policy),
         ];
+        let grants = |bytes: &mut ReadBudget| {
+            self.read_bounded(policy, bytes)
+                .context(Problem::Unavailable(policy))
+        };
+        let deposit = |fields, links, bytes: &mut ReadBudget| {
+            let result =
+                Document::new(Kind::Derivation, &plan.subject, &plan.scope, fields, links)?;
+            self.deposit_derived(&result, bytes, Some(&sealed))
+        };
         if rule == ComparisonRule::EvidenceComparison {
-            ensure!(
-                plan.inputs.len() == 1
-                    && plan.inputs[0].qualifier.is_empty()
-                    && plan
-                        .fields
-                        .keys()
-                        .all(|k| matches!(k.as_str(), "rule" | "comparison_budget" | "design"))
-                    && report.fields.is_empty()
-                    && report.inputs.iter().all(|edge| match edge.role.as_str() {
-                        "input" => name(&edge.qualifier),
-                        "plan" | "sealed-head" => true,
-                        _ => false,
-                    }),
-                TrialProtocolMismatch
-            );
-            let grants = inventory
-                .read_bounded(policy, &mut bytes)
-                .context(Problem::Unavailable(policy))?;
+            let grants = grants(&mut bytes)?;
             let calculation = science::compare_evidence(
-                &before, &inventory, &grants, &plan, &report, budget, &mut bytes,
+                &before, self, &grants, &plan, &report, budget, &mut bytes,
             )?;
             links.push(link("comparison", comparison));
-            let result = Document::new(
-                Kind::Derivation,
-                &plan.subject,
-                &plan.scope,
+            return deposit(
                 json!({"rule": rule.name(), "calculation": calculation}),
                 links,
-            )?;
-            return inventory.deposit_derived(&result, &mut bytes, Some(&sealed));
+                &mut bytes,
+            );
         }
-        ensure!(
-            report.inputs.iter().all(|e| matches!(
-                e.role.as_str(),
-                "sealed-head" | "plan" | "source-input"
-            ) && e.qualifier.is_empty())
-                && report.fields.keys().all(|k| matches!(
-                    k.as_str(),
-                    "concealed_until_test" | "previous_exposures" | "observations"
-                ))
-                && plan.inputs.iter().all(|e| match e.role.as_str() {
-                    "arm" => name(&e.qualifier),
-                    "protected" | "study-check" | "criterion" | "comparison" | "question"
-                    | "source-input" => e.qualifier.is_empty(),
-                    _ => false,
-                })
-                && plan.fields.keys().all(|k| matches!(
-                    k.as_str(),
-                    "rule"
-                        | "independent_roles"
-                        | "limits"
-                        | "comparison_budget"
-                        | "design"
-                        | "use_range"
-                        | "reassess_when"
-                        | "schedule"
-                )),
-            TrialProtocolMismatch
-        );
         let protected = plan.one("protected").context(InvalidTrialManifest)?;
         let manifest = before.read(protected).context(InvalidTrialManifest)?;
         let tasks = manifest.roles("task").collect::<Vec<_>>();
@@ -414,9 +414,7 @@ impl Archive {
             budget,
         };
         let (tested, mut seen) = data.validate(&held)?;
-        let grants = inventory
-            .read_bounded(policy, &mut bytes)
-            .context(Problem::Unavailable(policy))?;
+        let grants = grants(&mut bytes)?;
         let (calculation, output) =
             science::compare_study(&before, &grants, &plan, data, &mut bytes)?;
         let mut fields = json!({
@@ -434,12 +432,9 @@ impl Archive {
             }
             fields["result"] = choice.result;
         }
-        let result = Document::new(Kind::Derivation, &plan.subject, &plan.scope, fields, links)?;
-        inventory.deposit_derived(&result, &mut bytes, Some(&sealed))
+        deposit(fields, links, &mut bytes)
     }
-}
 
-impl InventoryReader<'_> {
     fn check_trial_independence(
         &self,
         plan: &Document,

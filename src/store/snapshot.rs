@@ -253,18 +253,24 @@ impl<'a> InventoryReader<'a> {
     }
 
     /// A study may refer to a separately admitted cutoff or to a manifest
-    /// inside this view. Neither route may expand this view's permissions.
+    /// inside this view. Both routes require complete membership and inherit
+    /// the current permissions before returning the cutoff to any caller.
     pub(crate) fn study_cut(&self, id: Id) -> Result<Snapshot> {
-        match self.archive.head(id) {
+        let snapshot = match self.archive.head(id) {
             Ok(mut snapshot) => {
                 self.inherit_access_into(&mut snapshot)?;
-                Ok(snapshot)
+                snapshot
             }
             Err(error) if error.downcast_ref() == Some(&ArchiveError::UnknownSnapshot) => {
-                self.linked_snapshot(id)
+                self.linked_snapshot(id)?
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        ensure!(
+            self.covers(&snapshot)?,
+            "study cutoff outside outcome history"
+        );
+        Ok(snapshot)
     }
 
     pub(crate) fn receipt_horizon(&self, id: Id) -> Result<Snapshot> {

@@ -31,6 +31,16 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     };
     let plan = register(1000)?;
     let small = register(1)?;
+    let misbound = study.put(
+        Kind::Plan,
+        json!({"rule":"evidence-comparison","comparison_budget":1000}),
+        vec![named("comparison", "selected", method)],
+    )?;
+    let mixed = study.put(
+        Kind::Plan,
+        json!({"rule":"evidence-comparison","comparison_budget":1000,"schedule":["copy"]}),
+        vec![link("comparison", method)],
+    )?;
     let sealed = study.db.snapshot("register", Default::default())?;
     let sealed_head = study.db.deposit_manifest(&sealed)?;
     let policy = study.policy(None)?;
@@ -65,6 +75,11 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     let agreement = sign(plan, &[("copy", east), ("inscription", east)], witness)?;
     let short = sign(small, &differing, witness)?;
     let other_role = sign(plan, &differing, "trial-controller")?;
+    let wrong_shape = [
+        sign(misbound, &differing, witness)?,
+        sign(mixed, &differing, witness)?,
+        sign(plan, &[("", east), ("copy", west)], witness)?,
+    ];
     let invalid = [
         sign(plan, &[("copy", east)], witness)?,
         sign(plan, &[("copy", west), ("copy", east)], witness)?,
@@ -75,6 +90,25 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
         )?,
     ];
     let view = study.db.snapshot("signed readings", [sealed_head].into())?;
+    // The chosen plan and readings remain intact. Even omitting a different
+    // plan breaks coverage of the sealed inventory for either use of the cut.
+    let mut members = view.objects.clone();
+    assert!(members.remove(&misbound));
+    let partial = study
+        .db
+        .seal_members("partial", Default::default(), members)?;
+    assert_eq!(
+        study
+            .db
+            .compare_registered(&partial, &request, &keys, policy, EvidenceComparison)
+            .unwrap_err()
+            .downcast::<TrialRejection>()?,
+        TrialRejection::InvalidPrecommitment
+    );
+    let mut review = support::review_request(sealed_head, partial.id()?, policy, vec![]);
+    assert!(study.db.review_evidence(&review).is_err());
+    review.horizon = view.id()?;
+    assert!(study.db.review_evidence(&review)?.rows.is_empty());
     let run = |req: &Comparison, grant| {
         study
             .db
@@ -93,6 +127,12 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
         assert_eq!(
             run(bad, policy).unwrap_err().downcast::<Problem>()?,
             Problem::Invalid
+        );
+    }
+    for bad in &wrong_shape {
+        assert_eq!(
+            run(bad, policy).unwrap_err().downcast::<TrialRejection>()?,
+            TrialRejection::TrialProtocolMismatch
         );
     }
     assert_eq!(
