@@ -377,6 +377,35 @@ fn recursive_evaluators_share_the_callers_limits_even_when_terms_share_storage()
 }
 
 #[test]
+fn observed_and_reported_constructors_keep_distinct_charges_and_depths() -> Result<()> {
+    let mut study = Study::new()?;
+    let tree = study.datatype(json!({"z":[],"s":["self"],"pair":["self","self"]}))?;
+    let list = study.sequence(tree)?;
+    let term = json!(["s", ["s", ["pair", ["z"], ["z"]]]]);
+    let observed = study.term(tree, term.clone())?;
+    let reported = study.term(list, json!([term]))?;
+    let mut deep = json!(["z"]);
+    for _ in 1..naome_protocol::science::MAX_DEPTH {
+        deep = json!(["s", deep]);
+    }
+    let fits = study.term(list, json!([deep]))?;
+    let too_deep = study.term(list, json!([["s", deep]]))?;
+    let policy = study.policy(None)?;
+    let head = study
+        .db
+        .snapshot_id("constructor costs", Default::default())?;
+    let run = |input, budget| study.db.compute(head, policy, input, None, budget);
+    // Five nodes cost 1 + 1 + 3 + 4 + 5 to construct. Both paths charge
+    // the occurrence and datatype. A list adds its type and five decodes.
+    for (input, cost) in [(observed, 16), (reported, 22)] {
+        assert_eq!(run(input, cost)?.operations, cost);
+        rejects(run(input, cost - 1), Problem::Budget)?;
+    }
+    run(fits, 1000)?;
+    rejects(run(too_deep, 1000), Problem::Depth)
+}
+
+#[test]
 fn symbolic_expressions_keep_the_units_and_sources_of_their_leaves() -> Result<()> {
     use naome_protocol::science::{Fraction, Value as Computed};
     let (mut s, amount, whole) = Study::with_unit([1, 1])?;
