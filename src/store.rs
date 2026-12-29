@@ -97,50 +97,57 @@ pub struct UnscannedRecords {
     pub next: Id,
 }
 
-/// An exclusive resume position in a particular snapshot's ordered record inventory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "String", try_from = "String")]
-pub struct RecordCursor {
-    pub head: Id,
-    pub record: Id,
-}
+// A continuation binds a sequence of blob pins and one exclusive record.
+// Use the same field order for display, parsing and JSON.
+macro_rules! inventory_cursor {
+    ($(#[$doc:meta])* $name:ident($($pin:ident),+), $syntax:expr, $invalid:expr) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[serde(into = "String", try_from = "String")]
+        pub struct $name {
+            $(pub $pin: Id,)+
+            pub record: Id,
+        }
 
-impl std::fmt::Display for RecordCursor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.head, self.record)
-    }
-}
+        impl std::fmt::Display for $name {
+            fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                $(write!(out, "{}/", self.$pin)?;)+
+                write!(out, "{}", self.record)
+            }
+        }
 
-impl std::str::FromStr for RecordCursor {
-    type Err = anyhow::Error;
-    fn from_str(text: &str) -> Result<Self> {
-        let (head, record) = text
-            .split_once('/')
-            .context("expected a HEAD/RECORD scan cursor")?;
-        let cursor = Self {
-            head: head.parse()?,
-            record: record.parse()?,
-        };
-        ensure!(
-            !cursor.head.is_record() && cursor.record.is_record(),
-            "expected a snapshot and record in scan cursor"
-        );
-        Ok(cursor)
-    }
-}
+        impl std::str::FromStr for $name {
+            type Err = anyhow::Error;
+            fn from_str(rest: &str) -> Result<Self> {
+                $(let ($pin, rest) = rest.split_once('/').context($syntax)?;)+
+                let cursor = Self { $($pin: $pin.parse()?,)+ record: rest.parse()? };
+                ensure!($(!cursor.$pin.is_record() &&)+ cursor.record.is_record(), $invalid);
+                Ok(cursor)
+            }
+        }
 
-impl TryFrom<String> for RecordCursor {
-    type Error = anyhow::Error;
-    fn try_from(text: String) -> Result<Self> {
-        text.parse()
-    }
-}
+        impl TryFrom<String> for $name {
+            type Error = anyhow::Error;
+            fn try_from(text: String) -> Result<Self> {
+                text.parse()
+            }
+        }
 
-impl From<RecordCursor> for String {
-    fn from(cursor: RecordCursor) -> Self {
-        cursor.to_string()
-    }
+        impl From<$name> for String {
+            fn from(cursor: $name) -> Self {
+                cursor.to_string()
+            }
+        }
+    };
 }
+use inventory_cursor;
+
+inventory_cursor!(
+    /// An exclusive resume position in a particular snapshot's ordered record inventory.
+    RecordCursor(head),
+    "expected a HEAD/RECORD scan cursor",
+    "expected a snapshot and record in scan cursor"
+);
 
 impl RecordCursor {
     pub(crate) fn resume(self, head: Id, contains: impl FnOnce(Id) -> Result<bool>) -> Result<Id> {

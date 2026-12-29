@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use planner::Planner;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{collections::BTreeMap, rc::Rc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize)]
@@ -35,61 +35,12 @@ pub enum SearchError {
     InvalidSearchIndex,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "String", try_from = "String")]
-pub struct SearchCursor {
-    pub head: Id,
-    pub query: Id,
-    pub view: Id,
-    pub record: Id,
-}
-
-impl std::fmt::Display for SearchCursor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}/{}/{}/{}",
-            self.head, self.query, self.view, self.record
-        )
-    }
-}
-
-impl std::str::FromStr for SearchCursor {
-    type Err = anyhow::Error;
-    fn from_str(text: &str) -> Result<Self> {
-        let invalid = SearchError::InvalidSearchCursor;
-        let (head, rest) = text.split_once('/').context(invalid)?;
-        let (query, rest) = rest.split_once('/').context(invalid)?;
-        let (view, record) = rest.split_once('/').context(invalid)?;
-        let cursor = Self {
-            head: head.parse()?,
-            query: query.parse()?,
-            view: view.parse()?,
-            record: record.parse()?,
-        };
-        ensure!(
-            !cursor.head.is_record()
-                && !cursor.query.is_record()
-                && !cursor.view.is_record()
-                && cursor.record.is_record(),
-            invalid
-        );
-        Ok(cursor)
-    }
-}
-
-impl From<SearchCursor> for String {
-    fn from(value: SearchCursor) -> Self {
-        value.to_string()
-    }
-}
-
-impl TryFrom<String> for SearchCursor {
-    type Error = anyhow::Error;
-    fn try_from(value: String) -> Result<Self> {
-        value.parse()
-    }
-}
+super::inventory_cursor!(
+    /// A scan position scoped to one head, structural query and readable view.
+    SearchCursor(head, query, view),
+    SearchError::InvalidSearchCursor,
+    SearchError::InvalidSearchCursor
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
