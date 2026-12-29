@@ -3,14 +3,14 @@
 use super::{
     Archive, Manifest, ObjectAvailability,
     custody::{self, Descriptor, Head, Item, tree::Tree},
-    insert, insert_bytes, inventory, point, scalar, validate,
+    insert_bytes, inventory, point, scalar, validate,
 };
 use crate::{
     profile::{Document, Kind, PROFILE_ID, PUBLIC, allows},
     wire::{Id, Record},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -199,35 +199,32 @@ impl Archive {
         mut limits: ArchiveLimits,
     ) -> Result<Vec<ArchiveReport>> {
         ensure!(!sources.is_empty(), ArchiveFailure::InvalidSelection);
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let mut guards = Vec::new();
-        for (source_index, &(src, expected_head)) in sources.iter().enumerate() {
-            if src.db.is_autocommit() {
-                guards.push(
-                    src.db
-                        .unchecked_transaction()
-                        .context(super::ArchiveError::ArchiveReadFailed)
-                        .context(ArchiveInput {
-                            source_index,
-                            expected_head,
-                        })?,
-                );
+        self.write_batch(|| {
+            let input = |source_index: usize| ArchiveInput {
+                source_index,
+                expected_head: sources[source_index].1,
+            };
+            let mut guards = Vec::new();
+            for (i, (src, _)) in sources.iter().enumerate() {
+                if src.db.is_autocommit() {
+                    guards.push(
+                        src.db
+                            .unchecked_transaction()
+                            .context(super::ArchiveError::ArchiveReadFailed)
+                            .context(input(i))?,
+                    );
+                }
             }
-        }
-        let mut results = Vec::new();
-        for (source_index, &(src, head)) in sources.iter().enumerate() {
-            results.push(
-                self.admit_view(src, head, &Selection::All, &mut limits, false)
-                    .map_err(ArchiveFailure::evidence)
-                    .context(ArchiveInput {
-                        source_index,
-                        expected_head: head,
-                    })?,
-            );
-        }
-        drop(guards);
-        tx.commit()?;
-        Ok(results)
+            sources
+                .iter()
+                .enumerate()
+                .map(|(i, &(src, head))| {
+                    self.admit_view(src, head, &Selection::All, &mut limits, false)
+                        .map_err(ArchiveFailure::evidence)
+                        .context(input(i))
+                })
+                .collect()
+        })
     }
 
     /// Admit one pin using the default resource limits. Inspect merge for gap details.
@@ -697,7 +694,7 @@ impl Admission<'_> {
                 self.reference(h, dep)?;
             }
         }
-        if insert(&self.dst.db, id, &bytes, access)? == ObjectAvailability::Withdrawn {
+        if insert_bytes(&self.dst.db, id, &bytes, access, false)? == ObjectAvailability::Withdrawn {
             return Ok(Some(Gap::LOCALLY_WITHDRAWN));
         }
         if let Some(m) = Manifest::from_blob(id, &bytes) {

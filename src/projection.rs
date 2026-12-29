@@ -309,10 +309,7 @@ impl Archive {
         access: Id,
         selection: Option<&DisclosureSelection>,
     ) -> Result<Projection> {
-        let transaction = self.db.unchecked_transaction()?;
-        let disclosure = self.prepare_projection(s, receipt, key, access, selection)?;
-        transaction.commit()?;
-        Ok(disclosure)
+        self.deferred_batch(|| self.prepare_projection(s, receipt, key, access, selection))
     }
 
     pub(crate) fn prepare_projection(

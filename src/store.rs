@@ -332,19 +332,10 @@ pub struct Archive {
     pub(crate) db: Connection,
 }
 
-/// A nested operation joins its caller's custody view. Only the owner commits or
-/// rolls back, so a failed batch cannot leave a successfully nested write behind.
-fn in_transaction<T>(
-    db: &Connection,
-    behavior: TransactionBehavior,
-    run: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    if !db.is_autocommit() {
-        return run();
-    }
-    let transaction = Transaction::new_unchecked(db, behavior)?;
+/// Dropping the owner on any error rolls the entire batch back.
+fn commit_batch<T>(owner: Transaction<'_>, run: impl FnOnce() -> Result<T>) -> Result<T> {
     let result = run()?;
-    transaction.commit()?;
+    owner.commit()?;
     Ok(result)
 }
 
@@ -423,40 +414,59 @@ impl Archive {
         // BEGIN IMMEDIATE allocates the first page even on a new database.
         let empty = db.pragma_query_value(None, "page_count", |row| row.get::<_, u32>(0))? == 0;
         let archive = Self { db };
-        let tx = Transaction::new_unchecked(&archive.db, TransactionBehavior::Immediate)?;
-        // A concurrent opener may have initialized the empty file before we took the lock.
-        let initialize = empty
-            && scalar::<bool>(
-                &tx,
-                "SELECT application_id=0 AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema)
+        archive.write_batch(|| {
+            let db = &archive.db;
+            // Another opener may have initialized the empty file before we took the lock.
+            if !empty
+                || !scalar::<bool>(
+                    db,
+                    "SELECT application_id=0 AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema)
                  FROM pragma_application_id",
-                [],
-            )?;
-        if !initialize {
-            schema::check(&tx)?;
-            tx.commit()?;
-            return Ok(archive);
-        }
-        tx.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
-        tx.execute_batch(schema::ARCHIVE)?;
-        for bytes in [PUBLIC, PROFILE] {
-            archive.blob(bytes, Id::blob(PUBLIC))?;
-        }
-        tx.commit()?;
+                    [],
+                )?
+            {
+                return schema::check(db);
+            }
+            db.pragma_update(None, "application_id", schema::APPLICATION_ID)?;
+            db.execute_batch(schema::ARCHIVE)?;
+            for bytes in [PUBLIC, PROFILE] {
+                archive.blob(bytes, Id::blob(PUBLIC))?;
+            }
+            Ok(())
+        })?;
         Ok(archive)
     }
     pub(crate) fn check_schema(&self) -> Result<()> {
         schema::check(&self.db)
     }
 
-    /// Reserve the writer before reading the inputs used by the deposit.
-    pub(crate) fn with_writer<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
-        in_transaction(&self.db, TransactionBehavior::Immediate, run)
+    /// Standalone batches must own their transaction. A nested call fails before the first write.
+    pub(crate) fn write_batch<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        commit_batch(
+            Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?,
+            run,
+        )
     }
 
-    /// Keep a stable read view and defer any writer lock until the first deposit.
+    pub(crate) fn deferred_batch<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        commit_batch(self.db.unchecked_transaction()?, run)
+    }
+
+    /// Composable operations join the caller's view. Only its owner commits or rolls back.
+    pub(crate) fn with_writer<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.db.is_autocommit() {
+            self.write_batch(run)
+        } else {
+            run()
+        }
+    }
+
     pub(crate) fn with_read_view<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
-        in_transaction(&self.db, TransactionBehavior::Deferred, run)
+        if self.db.is_autocommit() {
+            self.deferred_batch(run)
+        } else {
+            run()
+        }
     }
 
     /// Deposit bytes and report whether the archive can supply them under their original access policy.
@@ -465,7 +475,7 @@ impl Archive {
         let id = Id::blob(bytes);
         Ok(BlobDeposit {
             id,
-            availability: insert(&self.db, id, bytes, access)?,
+            availability: self.with_writer(|| insert_bytes(&self.db, id, bytes, access, false))?,
         })
     }
     pub fn document(&self, d: &Document, access: Id) -> Result<Id> {
@@ -479,20 +489,23 @@ impl Archive {
     }
     pub fn deposit(&self, id: Id, bytes: &[u8], access: Id) -> Result<()> {
         validate(id, bytes, access)?;
-        insert(&self.db, id, bytes, access).map(|_| ())
+        self.with_writer(|| insert_bytes(&self.db, id, bytes, access, false))
+            .map(|_| ())
     }
     pub fn withdraw(&self, id: Id) -> Result<()> {
         ensure!(
             !id.is_record() && ![Id::blob(PUBLIC), *PROFILE_ID].contains(&id),
             ArchiveError::InvalidWithdrawal
         );
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        ensure!(
-            tx.execute("UPDATE objects SET data=NULL WHERE id=?", [id])? == 1,
-            ArchiveError::UnavailableInput
-        );
-        tx.commit()?;
-        Ok(())
+        self.write_batch(|| {
+            ensure!(
+                self.db
+                    .execute("UPDATE objects SET data=NULL WHERE id=?", [id])?
+                    == 1,
+                ArchiveError::UnavailableInput
+            );
+            Ok(())
+        })
     }
     pub(crate) fn size(&self, id: Id) -> Result<usize> {
         Ok(usize::try_from(
@@ -773,12 +786,6 @@ pub struct BlobDeposit {
 pub enum ObjectAvailability {
     Available,
     Withdrawn,
-}
-
-fn insert(db: &Connection, id: Id, b: &[u8], access: Id) -> Result<ObjectAvailability> {
-    in_transaction(db, TransactionBehavior::Immediate, || {
-        insert_bytes(db, id, b, access, false)
-    })
 }
 
 /// Both full admission and point disclosure own a transaction around this write.

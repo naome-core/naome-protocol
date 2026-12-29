@@ -1410,21 +1410,19 @@ impl Archive {
         mut cache: Option<&mut coverage_session::CoverageCache>,
     ) -> Result<AssessmentReport> {
         validate_query(query)?;
-        let transaction = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let horizon = self.inventory_reader(head)?;
-        if let Some(cache) = cache.as_deref_mut() {
-            cache.begin(self)?;
-        }
         let mut inventory = ReadInventory::default();
-        let mut assessment = assess_in(&horizon, query, &mut inventory, cache.as_deref_mut());
-        let id = deposit_receipt_in(&horizon, query, &mut assessment, None)?;
-        if let Some(cache) = cache.as_deref_mut() {
-            cache.after_write(self)?;
-        }
-        transaction.commit()?;
+        let (id, assessment) = self.write_batch(|| {
+            let horizon = self.inventory_reader(head)?;
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.begin(self)?;
+            }
+            let mut assessment = assess_in(&horizon, query, &mut inventory, cache.as_deref_mut());
+            let id = deposit_receipt_in(&horizon, query, &mut assessment, None)?;
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.after_write(self)?;
+            }
+            Ok((id, assessment))
+        })?;
         Ok(AssessmentReport {
             id,
             receipt: assessment.receipt,

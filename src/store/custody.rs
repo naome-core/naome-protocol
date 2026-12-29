@@ -5,13 +5,13 @@ pub(super) mod tree;
 pub use review::{Federation, Review, ReviewOpenReason, ReviewOutcome};
 pub use tree::PageIo;
 
-use super::{Archive, ArchiveLimits, ObjectAvailability, insert, validate};
+use super::{Archive, ArchiveLimits, ObjectAvailability, insert_bytes, validate};
 use crate::{
     profile::{Document, PROFILE, PUBLIC, allows},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use tree::Tree;
@@ -234,29 +234,29 @@ impl Archive {
         parent: Option<Id>,
         items: &[Item],
     ) -> Result<Admission> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let admission = self.admit_batch(
-            source,
-            parent,
-            items,
-            &parent.into_iter().collect(),
-            parent.is_none(),
-            None,
-        )?;
-        self.register_local(
-            &self.custody_head(admission.head)?.manifest()?,
-            parent,
-            parent.is_none() && items.iter().all(|item| !item.member.absent),
-        )?;
-        // A local append supplies its own batch at the exact child pin.
-        // Neither the parent's omissions nor other inherited gaps are filled.
-        if self.has_omissions(admission.head)? {
-            for item in items.iter().filter(|item| !item.member.absent) {
-                self.mark_supplied(admission.head, item.member.id)?;
+        self.write_batch(|| {
+            let admission = self.admit_batch(
+                source,
+                parent,
+                items,
+                &parent.into_iter().collect(),
+                parent.is_none(),
+                None,
+            )?;
+            self.register_local(
+                &self.custody_head(admission.head)?.manifest()?,
+                parent,
+                parent.is_none() && items.iter().all(|item| !item.member.absent),
+            )?;
+            // A local append supplies its own batch at the exact child pin.
+            // Neither the parent's omissions nor other inherited gaps are filled.
+            if self.has_omissions(admission.head)? {
+                for item in items.iter().filter(|item| !item.member.absent) {
+                    self.mark_supplied(admission.head, item.member.id)?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(admission)
+            Ok(admission)
+        })
     }
 
     pub(super) fn admit_batch(
@@ -423,7 +423,8 @@ impl Archive {
                 }
             }
             ensure!(
-                insert(&self.db, id, &item.bytes, access)? == ObjectAvailability::Available,
+                insert_bytes(&self.db, id, &item.bytes, access, false)?
+                    == ObjectAvailability::Available,
                 super::NotVisible("payload withdrawn")
             );
         }

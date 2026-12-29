@@ -708,14 +708,11 @@ impl Archive {
 
     /// Continue a full local tip, inferring the source when only one is eligible.
     pub fn continue_local_tip(&self, source: Option<&str>) -> Result<Id> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        // A withdrawal may rebuild the custody tree. Full seal parents still identify
-        // the tips it continued even when the physical ancestry had to be rebuilt.
-        let mut query = self.db.prepare(
-            "WITH live_tips AS (
+        self.write_batch(|| {
+            // A withdrawal may rebuild the custody tree. Full seal parents still identify
+            // the tips it continued even when the physical ancestry had to be rebuilt.
+            let mut query = self.db.prepare(
+                "WITH live_tips AS (
                  SELECT t.head,s.high_water,s.withdrawal_serial,t.source FROM custody_tips t
                  LEFT JOIN archive_seals s ON s.id=t.head
                  WHERE (?1 IS NULL OR t.source=?1) AND NOT EXISTS (
@@ -727,37 +724,36 @@ impl Archive {
              WHERE ?1 IS NOT NULL OR source IN (
                  SELECT source FROM live_tips WHERE high_water IS NOT NULL
              )",
-        )?;
-        let mut rows = query.query([source])?;
-        let mut full = None;
-        let mut competing_append = false;
-        while let Some(row) = rows.next()? {
-            let id: Id = row.get::<_, Id>(0)?;
-            if let Some(water) = row.get::<_, Option<i64>>(1)? {
-                ensure!(full.is_none(), ArchiveError::AmbiguousTip);
-                full = Some((id, water, row.get::<_, i64>(2)?, row.get::<_, String>(3)?));
-            } else {
-                let tip = self.custody_head(id)?;
-                // Selected cuts build a new tree. Explicit custody appends bootstrap a
-                // lineage or name their physical parent as their sole origin.
-                let append = tip.bootstrap
-                    || tip.parent.is_some_and(|parent| {
-                        tip.origins.len() == 1 && tip.origins.contains(&parent)
-                    });
-                competing_append |= append;
+            )?;
+            let mut rows = query.query([source])?;
+            let mut full = None;
+            let mut competing_append = false;
+            while let Some(row) = rows.next()? {
+                let id: Id = row.get::<_, Id>(0)?;
+                if let Some(water) = row.get::<_, Option<i64>>(1)? {
+                    ensure!(full.is_none(), ArchiveError::AmbiguousTip);
+                    full = Some((id, water, row.get::<_, i64>(2)?, row.get::<_, String>(3)?));
+                } else {
+                    let tip = self.custody_head(id)?;
+                    // Selected cuts build a new tree. Explicit custody appends bootstrap a
+                    // lineage or name their physical parent as their sole origin.
+                    let append = tip.bootstrap
+                        || tip.parent.is_some_and(|parent| {
+                            tip.origins.len() == 1 && tip.origins.contains(&parent)
+                        });
+                    competing_append |= append;
+                }
             }
-        }
-        drop(rows);
-        let (parent, water, withdrawal_serial, source) = full.ok_or(ArchiveError::NoFullTip)?;
-        ensure!(!competing_append, ArchiveError::AmbiguousTip);
-        self.active_manifest(parent)?;
-        let head = if (water, withdrawal_serial) == self.archive_revision()? {
-            parent
-        } else {
-            self.snapshot_id(&source, [parent].into())?
-        };
-        tx.commit()?;
-        Ok(head)
+            drop(rows);
+            let (parent, water, withdrawal_serial, source) = full.ok_or(ArchiveError::NoFullTip)?;
+            ensure!(!competing_append, ArchiveError::AmbiguousTip);
+            self.active_manifest(parent)?;
+            if (water, withdrawal_serial) == self.archive_revision()? {
+                Ok(parent)
+            } else {
+                self.snapshot_id(&source, [parent].into())
+            }
+        })
     }
 
     pub(crate) fn archive_revision(&self) -> Result<(i64, i64)> {
@@ -930,35 +926,31 @@ impl Archive {
         mut limits: ArchiveLimits,
     ) -> Result<Snapshot> {
         ensure!(!roots.is_empty(), super::ArchiveFailure::InvalidSelection);
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let mut pending: Vec<_> = roots.iter().copied().collect();
-        let mut objects = roots;
-        while let Some(id) = pending.pop() {
-            limits.charge(self.size(id)?)?;
-            let (bytes, access) = self
-                .raw(id)?
-                .context(super::ArchiveError::UnavailableInput)?;
-            limits.charge(self.size(access)?)?;
-            self.check_access(access, |policy| allows(policy, "read"))?;
-            let record = id.is_record().then(|| Record::decode(&bytes)).transpose()?;
-            // Records carry their own grant. A blob's grant is custody metadata.
-            let blob_grant = record.is_none().then_some(access);
-            for dependency in blob_grant
-                .into_iter()
-                .chain(record.iter().flat_map(Record::inputs))
-            {
-                limits.charge(0)?;
-                if objects.insert(dependency) {
-                    pending.push(dependency);
+        self.write_batch(|| {
+            let mut pending: Vec<_> = roots.iter().copied().collect();
+            let mut objects = roots;
+            while let Some(id) = pending.pop() {
+                limits.charge(self.size(id)?)?;
+                let (bytes, access) = self
+                    .raw(id)?
+                    .context(super::ArchiveError::UnavailableInput)?;
+                limits.charge(self.size(access)?)?;
+                self.check_access(access, |policy| allows(policy, "read"))?;
+                let record = id.is_record().then(|| Record::decode(&bytes)).transpose()?;
+                // Records carry their own grant. A blob's grant is custody metadata.
+                let blob_grant = record.is_none().then_some(access);
+                for dependency in blob_grant
+                    .into_iter()
+                    .chain(record.iter().flat_map(Record::inputs))
+                {
+                    limits.charge(0)?;
+                    if objects.insert(dependency) {
+                        pending.push(dependency);
+                    }
                 }
             }
-        }
-        let snapshot = self.seal_members(source, parents, objects)?;
-        tx.commit()?;
-        Ok(snapshot)
+            self.seal_members(source, parents, objects)
+        })
     }
 
     /// Check a payload and its access descriptor through their authenticated inventory paths.
@@ -1085,6 +1077,14 @@ mod tests {
         };
         let batch = archive.db.unchecked_transaction()?;
         let (head, id) = deposit()?;
+        // A standalone operation may not join the batch, even when its input is available.
+        assert!(archive.withdraw(id).is_err());
+        assert!(
+            archive
+                .capture(&payload[..], "text/plain", 32, Id::blob(PUBLIC))
+                .is_err()
+        );
+        assert_eq!(archive.resolve_head(head, id, "read")?, payload);
         batch.rollback()?;
         assert!(archive.raw(id)?.is_none() && archive.head(head).is_err());
         let retry = archive.db.unchecked_transaction()?;

@@ -4,7 +4,6 @@ use crate::{
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -111,10 +110,7 @@ impl Archive {
         chunk_size: usize,
         access: Id,
     ) -> Result<Id> {
-        let tx = self.db.unchecked_transaction()?;
-        let id = self.capture_payload(source, media, chunk_size, access)?;
-        tx.commit()?;
-        Ok(id)
+        self.deferred_batch(|| self.capture_payload(source, media, chunk_size, access))
     }
 
     /// Capture bytes and record their use in local research in the same transaction.
@@ -125,54 +121,54 @@ impl Archive {
         chunk_size: usize,
         context: CaptureContext<'_>,
     ) -> Result<LinkedCapture> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let mut target_access = Id::blob(PUBLIC);
-        let document = Archive::read_with(context.target, |id| {
-            let (bytes, acl) = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
-            self.check_access(acl, |policy| allows(policy, "read"))?;
-            if id == context.target {
-                target_access = acl;
-            }
-            Ok(bytes)
-        })?;
-        ensure!(
-            matches!(
-                document.kind,
-                Kind::Question | Kind::Plan | Kind::Occurrence | Kind::Derivation
-            ),
-            ArchiveError::InvalidCaptureContext
-        );
-        let access = context.access.unwrap_or(target_access);
-        let public = Id::blob(PUBLIC);
-        let occurrence_access = if target_access == public {
-            access
-        } else {
+        self.write_batch(|| {
+            let mut target_access = Id::blob(PUBLIC);
+            let document = Archive::read_with(context.target, |id| {
+                let (bytes, acl) = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
+                self.check_access(acl, |policy| allows(policy, "read"))?;
+                if id == context.target {
+                    target_access = acl;
+                }
+                Ok(bytes)
+            })?;
             ensure!(
-                access == public || access == target_access,
-                ArchiveError::CaptureAccessConflict
+                matches!(
+                    document.kind,
+                    Kind::Question | Kind::Plan | Kind::Occurrence | Kind::Derivation
+                ),
+                ArchiveError::InvalidCaptureContext
             );
-            target_access
-        };
-        self.check_access(access, |policy| allows(policy, "read"))?;
-        let descriptor = self.capture_payload(source, media, chunk_size, access)?;
-        let fields = match context.note {
-            Some(note) => json!({"note":note}),
-            None => json!({}),
-        };
-        let occurrence = self.document(
-            &Document::new(
-                Kind::Occurrence,
-                &document.subject,
-                CAPTURED_EVIDENCE_SCOPE,
-                fields,
-                vec![link("context", context.target), link("payload", descriptor)],
-            )?,
-            occurrence_access,
-        )?;
-        tx.commit()?;
-        Ok(LinkedCapture {
-            descriptor,
-            occurrence,
+            let access = context.access.unwrap_or(target_access);
+            let public = Id::blob(PUBLIC);
+            let occurrence_access = if target_access == public {
+                access
+            } else {
+                ensure!(
+                    access == public || access == target_access,
+                    ArchiveError::CaptureAccessConflict
+                );
+                target_access
+            };
+            self.check_access(access, |policy| allows(policy, "read"))?;
+            let descriptor = self.capture_payload(source, media, chunk_size, access)?;
+            let fields = match context.note {
+                Some(note) => json!({"note":note}),
+                None => json!({}),
+            };
+            let occurrence = self.document(
+                &Document::new(
+                    Kind::Occurrence,
+                    &document.subject,
+                    CAPTURED_EVIDENCE_SCOPE,
+                    fields,
+                    vec![link("context", context.target), link("payload", descriptor)],
+                )?,
+                occurrence_access,
+            )?;
+            Ok(LinkedCapture {
+                descriptor,
+                occurrence,
+            })
         })
     }
 

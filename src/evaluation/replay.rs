@@ -8,7 +8,6 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Result, ensure};
-use rusqlite::{Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -481,50 +480,50 @@ impl Archive {
         current_at: Option<u64>,
         limits: ReassessmentLimits,
     ) -> Result<Reassessment> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let view = self.inventory_reader(head)?;
-        let recorded = view.read(previous)?;
-        let mut query = native_assessment_query(&recorded)?;
-        query.budget = limits.budget.unwrap_or(query.budget);
-        query.byte_limit = limits.byte_limit.unwrap_or(query.byte_limit);
-        super::validate_limits(query.budget, query.byte_limit)?;
-        let original = recorded.transcript()?;
-        query
-            .arguments
-            .include(super::SelectedArguments::try_from(arguments.to_vec())?);
-        query.current_at = current_at.or(query.current_at);
-        let original_tasks = reported_tasks(&recorded, original.open_tasks)?;
-        let mut assessment = super::assess_in(&view, &query, &mut ReadInventory::default(), None);
-        let carried_open_tasks = assessment.unchecked_tasks(&original_tasks);
-        let id = super::deposit_receipt_in(
-            &view,
-            &query,
-            &mut assessment,
-            Some((previous, &carried_open_tasks)),
-        )?;
-        let receipt = assessment.receipt;
-        let mut new_open_tasks = receipt.open_tasks.clone();
-        new_open_tasks
-            .0
-            .retain(|key, _| !original_tasks.contains_key(key));
-        let mut cleared_open_tasks = original_tasks;
-        cleared_open_tasks.0.retain(|key, _| {
-            !receipt.open_tasks.contains_key(key) && !carried_open_tasks.contains_key(key)
-        });
-        let result = Reassessment {
-            assessment_scope: AssessmentScope::new(head, &query, Some(previous)),
-            previous,
-            previous_head: recorded.one("snapshot")?,
-            previous_standing: original.result,
-            head: view.id()?,
-            id,
-            new_open_tasks,
-            cleared_open_tasks,
-            receipt,
-            coverage_reasons: assessment.coverage_reasons,
-            carried_open_tasks,
-        };
-        tx.commit()?;
-        Ok(result)
+        self.write_batch(|| {
+            let view = self.inventory_reader(head)?;
+            let recorded = view.read(previous)?;
+            let mut query = native_assessment_query(&recorded)?;
+            query.budget = limits.budget.unwrap_or(query.budget);
+            query.byte_limit = limits.byte_limit.unwrap_or(query.byte_limit);
+            super::validate_limits(query.budget, query.byte_limit)?;
+            let original = recorded.transcript()?;
+            query
+                .arguments
+                .include(super::SelectedArguments::try_from(arguments.to_vec())?);
+            query.current_at = current_at.or(query.current_at);
+            let original_tasks = reported_tasks(&recorded, original.open_tasks)?;
+            let mut assessment =
+                super::assess_in(&view, &query, &mut ReadInventory::default(), None);
+            let carried_open_tasks = assessment.unchecked_tasks(&original_tasks);
+            let id = super::deposit_receipt_in(
+                &view,
+                &query,
+                &mut assessment,
+                Some((previous, &carried_open_tasks)),
+            )?;
+            let receipt = assessment.receipt;
+            let mut new_open_tasks = receipt.open_tasks.clone();
+            new_open_tasks
+                .0
+                .retain(|key, _| !original_tasks.contains_key(key));
+            let mut cleared_open_tasks = original_tasks;
+            cleared_open_tasks.0.retain(|key, _| {
+                !receipt.open_tasks.contains_key(key) && !carried_open_tasks.contains_key(key)
+            });
+            Ok(Reassessment {
+                assessment_scope: AssessmentScope::new(head, &query, Some(previous)),
+                previous,
+                previous_head: recorded.one("snapshot")?,
+                previous_standing: original.result,
+                head: view.id()?,
+                id,
+                new_open_tasks,
+                cleared_open_tasks,
+                receipt,
+                coverage_reasons: assessment.coverage_reasons,
+                carried_open_tasks,
+            })
+        })
     }
 }

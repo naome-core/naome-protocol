@@ -4,7 +4,7 @@ use super::{
 };
 use crate::wire::Id;
 use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 use std::collections::BTreeSet;
 
 #[derive(Debug, serde::Serialize)]
@@ -115,16 +115,16 @@ impl Archive {
             request.standing == crate::review::ReviewStanding::Current,
             "joint review requires current standing"
         );
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        parents.insert(request.horizon);
-        let horizon = self.joint_snapshot(parents)?;
-        let mut check = request.clone();
-        check.horizon = horizon;
-        let review = self.review_evidence(&check)?;
-        tx.commit()?;
-        Ok(JointReview {
-            review_horizon: horizon,
-            review,
+        self.write_batch(|| {
+            parents.insert(request.horizon);
+            let horizon = self.joint_snapshot(parents)?;
+            let mut check = request.clone();
+            check.horizon = horizon;
+            let review = self.review_evidence(&check)?;
+            Ok(JointReview {
+                review_horizon: horizon,
+                review,
+            })
         })
     }
 }
