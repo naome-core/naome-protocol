@@ -100,10 +100,13 @@ fn shape(file: &str, ty: &Type) -> Value {
         "String" | "str" | "M" | "PathBuf" => json!({"type":"string"}),
         // Concrete parameters of TaskEntry and suite submissions.
         "Query" | "QueryInput" => reference("AssessmentQuery"),
-        "Json" | "IgnoredAny" => json!(true),
-        "Value" if path.segments.first().unwrap().ident == "serde_json" => json!(true),
-        "Value" if file.starts_with("science") => reference("ScientificValue"),
-        "Value" => json!(true),
+        "Value"
+            if file.starts_with("science")
+                && path.segments.first().unwrap().ident != "serde_json" =>
+        {
+            reference("ScientificValue")
+        }
+        "Json" | "IgnoredAny" | "Value" => json!(true),
         "Position" if matches!(file, "store/custody" | "cli/custody") => {
             reference("StreamPosition")
         }

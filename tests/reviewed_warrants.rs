@@ -446,7 +446,7 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
         decide(pro, &[submit(&db, &without_source, 10)?.0])?,
         "requires a cited source",
     );
-    let mut fail = valid.clone();
+    let mut fail = valid;
     fail.fields.insert("status".into(), json!("fail"));
     let rejected = decide(pro, &[submit(&db, &fail, 10)?.0])?;
     assert_eq!(rejected.result, Some(Standing::Unresolved));

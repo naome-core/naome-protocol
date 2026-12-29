@@ -503,7 +503,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
     let after = study.db.snapshot("new evidence", [issued.id()?].into())?;
     let (_, current) = study.db.assess_and_deposit(after.id()?, &q)?;
     assert!(matches!(current.judgment, Some(Judgment::Open { .. })));
-    let mut required = q.clone();
+    let mut required = q;
     required.required_notices.push(notice);
     let (reviewed, challenged) = study.db.assess_and_deposit(after.id()?, &required)?;
     assert!(challenged.horizon_complete);

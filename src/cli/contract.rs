@@ -661,9 +661,8 @@ fn unit(command: &str, arg: &str) -> Result<&'static str> {
         }
         (_, s) if s.ends_with("-bytes") => "bytes",
         (_, "--depth") => "levels",
-        (_, "--max-total-steps" | "--max-steps") => "steps",
         ("discover", "--budget") => "records",
-        (_, "--budget") => "steps",
+        (_, "--max-total-steps" | "--max-steps" | "--budget") => "steps",
         ("tips" | "history", "--limit") => "heads",
         ("reassess", "--at") => "policy_time",
         _ => anyhow::bail!("unclassified numeric argument {arg}"),

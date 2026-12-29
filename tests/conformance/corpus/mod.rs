@@ -205,7 +205,7 @@ pub fn generate(directory: &Path) -> Result<Value> {
             &full0,
             native_queries.as_slice(),
             ["pass", "pass", "supported", "supported"],
-            vec![original_branch.clone()],
+            vec![original_branch],
             vec![],
         ),
         (

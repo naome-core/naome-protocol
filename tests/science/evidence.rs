@@ -1678,7 +1678,7 @@ fn interval_endpoints_are_integers_in_both_standalone_and_nested_values() -> Res
     use naome_protocol::evaluation::MeasurementInterval;
     let pair = json!([i128::MIN, i128::MAX]);
     let nested = |hull| json!({"mode":"axis","event":0,"hull":hull,"score":"pass"});
-    let branch = nested(pair.clone());
+    let branch = nested(pair);
     let read = serde_json::from_slice::<ReceiptBranch>(&serde_json::to_vec(&branch)?)?;
     assert_eq!(json!(read), branch);
     for value in [

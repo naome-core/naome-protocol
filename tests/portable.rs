@@ -316,7 +316,7 @@ fn readings_use_the_research_envelope_and_reject_the_retired_layout() -> Result<
     assert!(Document::decode(&retired).is_err());
     let db = Archive::memory()?;
     assert!(db.record(&retired).is_err());
-    let mut previous = measurement.clone();
+    let mut previous = measurement;
     previous.profile =
         "1:1:c91fd687d45f55db9c11a22a020a0831921402bc455016fcb876eda782f5e851".parse()?;
     for kind in [4, 13, 15] {
@@ -872,7 +872,7 @@ fn research_json_requires_objects_for_documents_and_links() -> Result<()> {
     let id = Id::blob(PUBLIC);
     let doc = json!({"kind":"claim","subject":"x","scope":"s","fields":{},
                      "inputs":[{"role":"source-input","target":id}]});
-    let _: Document = serde_json::from_value(doc.clone())?;
+    let _: Document = serde_json::from_value(doc)?;
     assert!(serde_json::from_value::<Link>(json!(["source-input", id, ""])).is_err());
     assert!(serde_json::from_value::<Document>(json!([null, "claim", "x", "s", {}, []])).is_err());
     Ok(())

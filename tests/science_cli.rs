@@ -301,13 +301,7 @@ fn post_build_units_and_median_travel_by_verified_pages_and_replay() -> Result<(
         let arg = put("argument", json!({"method":"defined-rule"}), links)?;
         Ok(json!({"target":claim,"arguments":[arg],"policy":policy,"budget":1000}))
     };
-    let mut defs = vec![
-        dim,
-        kind.clone(),
-        unit.clone(),
-        method.clone(),
-        rule.clone(),
-    ];
+    let mut defs = vec![dim, kind, unit.clone(), method.clone(), rule.clone()];
     let issuer = sender.admit("sender", json!(defs), json!({}))?;
     let mut query = proposition(&sender, &rule, "中央値は3を超える", &issuer)?;
     let head = sender.call(&["snapshot", "study"])?;

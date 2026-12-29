@@ -1119,7 +1119,7 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
     )?;
     let application = |key: &str, goal: Value, kind: Id, second: bool| -> Result<_> {
         let mut fields = json!({"predicate":"graph equality","statement":"External interpretation","notes":{"confidence":null}});
-        fields[key] = goal.clone();
+        fields[key] = goal;
         if second {
             fields["goal"] = json!("Collect all accounts");
         }
@@ -1610,7 +1610,7 @@ fn assumptions_preserve_real_json_keys_instead_of_decoding_numeric_markers() -> 
             object.clone(),
             Standing::Supported,
         ),
-        (json_type, object.clone(), json!(42), Standing::Unresolved),
+        (json_type, object, json!(42), Standing::Unresolved),
     ] {
         study.definitions.truncate(schemas);
         let axiom = study.define(

@@ -625,7 +625,7 @@ fn origin_budget_counts_only_candidates_examined_before_the_witness() -> Result<
 fn only_the_current_evaluator_can_replay_reassess_or_verify_origins() -> Result<()> {
     let (archive, case) = support::seeded()?;
     let original = archive.read_head(case.published, case.receipts[2], "read")?;
-    let mut old = original.clone();
+    let mut old = original;
     old.fields
         .insert("evaluator".into(), json!("rep-rust-rules-13"));
     let id = archive.document(&old, Id::blob(PUBLIC))?;

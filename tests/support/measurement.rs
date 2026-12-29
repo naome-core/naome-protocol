@@ -80,7 +80,7 @@ pub fn predicate_rule(
     if !recorded.is_empty() {
         definition["recorded"] = json!(recorded);
     }
-    let mut canonical = steps.clone();
+    let mut canonical = steps;
     canonical.sort_all_objects();
     let bytes = serde_json::to_vec(&canonical)?;
     let source = db.blob(&bytes, Id::blob(PUBLIC))?.id;

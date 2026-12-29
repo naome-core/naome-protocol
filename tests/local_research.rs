@@ -1675,7 +1675,7 @@ fn question_distinguishes_external_and_malformed_assessments_from_native_reports
             "invalid_native",
         ));
     }
-    let mut incomplete = valid.clone();
+    let mut incomplete = valid;
     incomplete.fields.get_mut("original_transcript").unwrap()["unscanned_records_from"] =
         json!(argument);
     reports.push((
@@ -1957,7 +1957,7 @@ fn assessment_session_recovers_per_line_and_stops_at_the_byte_limit() -> Result<
         assert_eq!(err["status"], "failed");
         assert_eq!(err["next_action"], "split_request");
 
-        let mut partial = request.clone();
+        let mut partial = request;
         partial["query"]["budget"] = json!(1);
         let short = serde_json::to_vec(&partial)?;
         let input = [good.as_slice(), b"\n{\n", &short, b"\n", &line].concat();

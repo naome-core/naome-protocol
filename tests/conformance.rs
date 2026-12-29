@@ -670,7 +670,7 @@ fn certified_hulls_require_matching_coordinates_and_disclosed_rules() -> Result<
             "measurement mode",
         ),
         (
-            coordinates.clone(),
+            coordinates,
             json!({"event":1,"mode":"axial","band":[0,1]}),
             "scoring rule mismatch",
         ),
