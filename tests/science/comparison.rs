@@ -185,7 +185,7 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     let db = dir.path().join("signed.nao");
     let peer = Archive::open(&db)?;
     peer.merge_head(&study.db, published)?;
-    assert!(peer.resolve_head(published, copy, "audit").is_err());
+    assert!(peer.resolve(published, copy, "audit").is_err());
     assert_eq!(
         peer.compare_registered(
             &peer.head(published)?,
@@ -470,7 +470,7 @@ fn signed_metrics_and_two_precommitted_decision_rules_replay_after_exchange() ->
             peer.compare_with_policy(&peer.head(head)?, &request, &keys, policy)?,
             id
         );
-        assert!(peer.resolve_head(head, id, "audit").is_err());
+        assert!(peer.resolve(head, id, "audit").is_err());
     }
     Ok(())
 }
@@ -670,7 +670,7 @@ fn independent_studies_can_choose_between_three_methods_with_unequal_and_repeate
         recipient.compare_with_policy(&recipient.head(head)?, &good, &keys, grants)?,
         id
     );
-    assert!(recipient.resolve_head(head, id, "audit").is_err());
+    assert!(recipient.resolve(head, id, "audit").is_err());
     Ok(())
 }
 

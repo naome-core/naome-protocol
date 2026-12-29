@@ -11,7 +11,7 @@ Download the archive and matching SHA-256 file for your platform from [Releases]
 In an empty directory, create a file named `reading.txt` containing the word `reading`. Capture it in `evidence.nao` and take a snapshot.
 
 ```sh
-nao capture reading.txt text/plain
+nao capture file reading.txt text/plain
 nao snapshot research
 ```
 
@@ -26,4 +26,4 @@ echo '{"filter":{"kind":"descriptor"}}' | nao --db lab.nao search - --head SNAPS
 
 Select a working file with `--db` or set `NAO_ARCHIVE` to an absolute path. Use `nao describe` for the JSON command tree, `nao describe extract` for one operation or `nao COMMAND --help` for usage and options. Read `status`, `next_action`, `effect` and `data` in each JSON result.
 
-The [specification index](spec/protocol.json) identifies the modules, reference vectors and [CBOR bootstrap kit](spec/kits/A.json). Run `nao specification --resolve` for the full edition or `nao specification --module archive --resolve` for the archive and its prerequisites. Use `nao capabilities` for the index ID and supported operations and `nao specification --raw` for the exact index bytes. The [whitepaper](spec/research-evidence-protocol.pdf) explains the model, assumptions and worked examples.
+The [specification index](spec/protocol.json) identifies the modules, reference vectors and [CBOR bootstrap kit](spec/kits/A.json). Run `nao specification --resolve` for the full edition or `nao specification --module archive --resolve` for the archive and its prerequisites. Use `nao describe --capabilities` for the index ID and supported operations and `nao specification --raw` for the exact index bytes. The [whitepaper](spec/research-evidence-protocol.pdf) explains the model, assumptions and worked examples.

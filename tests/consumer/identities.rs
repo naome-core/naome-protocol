@@ -247,10 +247,7 @@ fn exact_numbers_keep_distinct_records_in_archives_and_values() -> Result<()> {
     let peer = Archive::memory()?;
     let received = peer.merge_head(&a, head.id()?)?;
     for id in ids {
-        assert_eq!(
-            peer.document(&peer.read_head(received, id, "read")?, p)?,
-            id
-        );
+        assert_eq!(peer.document(&peer.read(received, id, "read")?, p)?, id);
     }
     Ok(())
 }

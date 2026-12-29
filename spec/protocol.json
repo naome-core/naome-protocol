@@ -32,14 +32,14 @@
       "sha256": "3cc5b360c81fdb36daee0f5225eccc5e90cd31490904f76721c41a1d1955184e"
     },
     "cli": {
-      "id": "1:1:2cd69e9f8088d78b2cf8790682c2e9075f2a3adc28ad5c37439c677cbe3fed0a",
+      "id": "1:1:43377055a0028eac9cfeed7aa72f4f3b3f6705c0d4fdb2785658529b2ea8c7f5",
       "path": "modules/cli.json",
       "requires": [
         "conformance",
         "search"
       ],
       "resources": [],
-      "sha256": "3b21315aa5ce1f51d70697ed526179ab0da31ce5d90a4677e31ca9ae68f0fa03"
+      "sha256": "a819da4135d846229712b33966bfbecb02a0e3e95352206f460f51fac448647b"
     },
     "conformance": {
       "id": "1:1:9ce810ab53acc55e1d1a174d6efc6ad3f9dfe42cb2ed32843070fc59a7419ead",

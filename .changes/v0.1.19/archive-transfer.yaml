@@ -1,0 +1,5 @@
+kind: upgrade
+body: File and stream capture share block assembly and digest checks. A file commits atomically. Stream batches keep their original retry boundary. Show can return typed fields or publish verified member bytes.
+custom:
+  area: Archive access
+  action: Use capture file and recover file for descriptors. Replace custody capture and custody range with capture stream and recover stream. Replace resolve HEAD ID PATH with show HEAD ID --output PATH. In Rust pass a head ID or a scoped snapshot to read, resolve and materialize.

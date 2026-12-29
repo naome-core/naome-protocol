@@ -214,7 +214,7 @@ def verify(nao, directory):
     def cli(*args, value=None):
         return client.run(directory, "windows", *args, data=None if value is None else compact(value))
 
-    caps = cli("capabilities")
+    caps = cli(*protocol.caps["cli"]["runtime"])
     require(caps == protocol.caps | {"version": spec["version"], "specification": {
         "path": "spec/protocol.json", "id": client.id}}, "capabilities differ from the trusted specification")
     tree, nodes, report = client.tree, client.nodes, client.report
@@ -276,7 +276,7 @@ def verify(nao, directory):
     request = dict(receiver="recipient", definitions=[schema_id], permissions={"require_source_bytes": True})
     reader = cli("science", "admit", "-", value=request)
     for width in (2, 4):
-        source = cli("capture", "sample", media, "--chunk-size", str(width))
+        source = cli("capture", "file", "sample", media, "--chunk-size", str(width))
         doc = dict(kind="descriptor", scope="ordered-chunks", subject=media,
                    fields=dict(algorithm="SHA-256", media=media, length=len(data),
                                sha256=hashlib.sha256(data).hexdigest()),

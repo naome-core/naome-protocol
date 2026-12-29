@@ -192,6 +192,7 @@ impl Archive {
     }
     /// Private local branch tips for crash recovery. Historical parents stay addressable.
     pub fn custody_tips(&self, source: &str, after: Option<Id>, limit: usize) -> Result<Vec<Id>> {
+        super::inventory::validate_source(source)?;
         ensure!(
             (1..=MAX_TIPS).contains(&limit),
             super::ArchiveError::InvalidTipLimit

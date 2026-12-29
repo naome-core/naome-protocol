@@ -37,7 +37,7 @@ fn positional_cases_and_policy_limits_are_not_named_fields() -> Result<()> {
     let malformed = checker(json!([["x"], true, true]))?;
     let policy = study.policy(None)?;
     let head = study.db.snapshot_id("declared", Default::default())?;
-    let mut doc = study.db.read_head(head, policy, "read")?;
+    let mut doc = study.db.read(head, policy, "read")?;
     let mut limits = |v| {
         doc.fields.insert("science_limits".into(), v);
         study.db.document(&doc, study.access)
@@ -1659,7 +1659,7 @@ fn assumptions_preserve_real_json_keys_instead_of_decoding_numeric_markers() -> 
         )?;
         let head = study.db.snapshot_id("exact premises", Default::default())?;
         assert_eq!(
-            study.db.read_head(head, axiom, "read")?.fields["definition"]["value"],
+            study.db.read(head, axiom, "read")?.fields["definition"]["value"],
             input
         );
         checked(&study.db, head, &q, expected)?;

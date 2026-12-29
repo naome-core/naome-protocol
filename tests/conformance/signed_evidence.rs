@@ -487,7 +487,7 @@ fn another_admitted_editor_can_sign_the_same_judgement() -> Result<()> {
     )?;
     let r = &mut entry.receipt;
     let review = &mut r.argument_evidence[0].reviews[0];
-    let scope = archive.read_head(entry.head, review.review, "read")?.scope;
+    let scope = archive.read(entry.head, review.review, "read")?.scope;
     let other = fixture::sign(&archive, review.review, &scope, "editor", 11)?;
     assert_ne!(other, review.signature);
     entry.head = archive.snapshot_id("both admitted editors", [entry.head].into())?;
@@ -522,7 +522,7 @@ fn a_partial_archive_requires_the_adjudicated_classification_and_its_dependency(
     let case = cases.get_mut(name).unwrap();
     let head = case.head;
     let (archive, _) = Archive::open_verified(suite.join(&case.archive), head, Default::default())?;
-    let mut policy = archive.read_head(head, case.query.policy, "read")?;
+    let mut policy = archive.read(head, case.query.policy, "read")?;
     let signer = fixture::fixture_key(27);
     policy.fields.get_mut("keys").unwrap()["notice-search-exclusion"] =
         json!([hex::encode(signer.verifying_key().to_bytes())]);

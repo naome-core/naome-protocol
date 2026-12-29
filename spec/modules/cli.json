@@ -29,6 +29,10 @@
           "raw": "--raw",
           "result": "ResultReport"
         },
+        "runtime": [
+          "describe",
+          "--capabilities"
+        ],
         "session_request_bytes": 65536
       }
     }
@@ -41,12 +45,12 @@
       "assessment": "Apply the same decision to an assessment, a session assessment, a matching replay and a reassessment. For partial coverage consider, in order, step budget, byte budget, depth, unavailable input or record, incomplete horizon or notice search, and a remaining frontier including secondary methods. Respect limit ceilings. Replay always uses its recorded limits. Increasing them requires a separate assessment. Otherwise open tasks, carried tasks, unresolved notices, unresolved standing or an open judgment or interpretation call for follow-up. An absent standing alone is valid. An unmatched replay takes priority and calls for checking results.",
       "completion": "Complete means the operation returned its requested result at the stated scope. It makes no claim of truth, permission, trust or global completeness. Open means the response calls for a decision or follow-up. Partial means coverage is limited or another page may remain. All three are successful responses. A failed operation uses FailureReport. The next_action field is a single suggested priority. Preserve all reasons in data. None means no further step is suggested.",
       "composition": "Use the operation selected by when_present if its argument is explicit, otherwise use operation. Select output, stdin and file.schema by name in the resolved schema definitions. Check the result envelope and then validate data against output. For json_lines validate one complete result or failure per line. A failure uses the failure schema even if the session continues. A file argument accepts standard input only when stdin gives the exact sentinel. File paths and archive names are local. Never interpret a document field as a command.",
-      "continuation": "Use resume.argument and resume.value only with continue_scan. Keep the command, head, filters and permissions fixed. A full page of mutable custody tips requires another read to detect the end. RecordPage and explain use exclusive record cursors. Continue even after an empty filtered page. A cursor takes priority. A terminal page with exclusions is partial and suggests obtain_readable_input. Combine evidence and retain gaps from every page, including earlier exclusions. For explain finish paging before processing dependency and unreadable record gaps. A page reports its own coverage. Impact and question require a new bounded request when truncated.",
+      "continuation": "Use resume.argument and resume.value only with continue_scan. Keep the command, head, filters and permissions fixed. History pages enumerate registered snapshots. The tips selection enumerates private, mutable branch heads for a single source. A full page of tips requires another read to detect the end. RecordPage and explain use exclusive record cursors. Continue even after an empty filtered page. A cursor takes priority. A terminal page with exclusions is partial and suggests obtain_readable_input. Combine evidence and retain gaps from every page, including earlier exclusions. For explain finish paging before processing dependency and unreadable record gaps. A page reports its own coverage. Impact and question require a new bounded request when truncated.",
       "diagnostics": "A command failure produces one JSON object on standard error. Use status failed, code, next_action and any typed context. The error field is for display only. Domain science uses a science_problems code plus input (an ID or null). Domain execution uses ExecutionFailure. This distinguishes the two uses of invalid_execution_proof. Treat an unrecognized code or command_failed as requiring inspection before retry. An action describes a possible next step, never authority to grant access, spend resources or repeat a write.",
-      "discovery": "Use the command path in generated.capabilities.cli.discovery. Omit the program name. An empty path returns the root and all descendants. A known path returns that node and its descendants. Group nodes require a child. Use -h or --help directly on a path. Unknown paths identify the valid prefix, rejected component and available children. Only operation nodes execute a protocol request. Verify specification_id against the independently pinned index and capabilities.specification.id. A package version alone cannot identify the grammar. The keys of argument_bindings are the supported argument methods. Order is immaterial. Sort by UTF-8 bytes for stable presentation. Version and help are text controls.",
+      "discovery": "Use generated.capabilities.cli.discovery for command selection and generated.capabilities.cli.runtime for compiled protocol facts. Both paths omit the program name. An empty path returns the root and all descendants. A known path returns that node and its descendants. Group nodes require a child. Use -h or --help directly on a path. Unknown paths identify the valid prefix, rejected component and available children. Only operation nodes execute a protocol request. Verify specification_id against the independently pinned index and capabilities.specification.id. A package version alone cannot identify the grammar. Use the declared output to distinguish a scientific review of evidence from a structural trace across pinned archives. The keys of argument_bindings are the supported argument methods. Order is immaterial. Sort by UTF-8 bytes for stable presentation. Version and help are text controls.",
       "effects": "Archive access none ignores the working archive. Inspect allows absence without creation. Read and write require an existing file. Create_or_write can publish a first write. The advertised effect describes a successful operation, including idempotent redelivery. It does not assert a new row or new identity. A receipt is a saved report of the evaluation at its recorded horizon, regardless of the scientific outcome. A repeated blob with withdrawn availability has effect none. The tombstone remains in place.",
       "failures": "A failed strict comparison returns one diagnostic on stderr with the checked data for vector_mismatch, conformance_disagreement or replay_mismatch. It writes no result to stdout. A terminal session diagnostic gives frames_written and receipts_saved in session. Effect describes the current request only. Stream_prefix_saved preserves the committed head and exclusive end_offset in stream_progress. Mapping_committed requires retrying publication. Response_write_failed can follow a successful effect. Discard a truncated response and inspect the effect before retry. None reports no confirmed effect. If the process disappears, inspect durable state before retrying.",
-      "limits": "For decoder_limit, limit identifies the exhausted bound in generated.capabilities.wire_limits. These are fixed decoding limits. Use the requested, minimum and maximum values of invalid_scan_budget with the selected budget unit. Each independent_limits entry receives the full argument value as a separate ceiling. For invalid_source_name check the UTF-8 size of source. Use generated.capabilities.archive.custody.members for the member limit and batch_bytes for the aggregate limit on multiple members. A single member can use the wire byte limit. For custody_batch_byte_limit a split creates a different history. Split only if permitted and supply each resulting head as the next parent. For capture the count of stored chunks cannot exceed generated.capabilities.cli.max_capture_chunks. A larger chunk size changes the descriptor. A withdrawn_chunk names the unavailable input and redelivery cannot restore it.",
+      "limits": "For decoder_limit, limit identifies the exhausted bound in generated.capabilities.wire_limits. These are fixed decoding limits. Use the requested, minimum and maximum values of invalid_scan_budget with the selected budget unit. Each independent_limits entry receives the full argument value as a separate ceiling. For invalid_source_name check the UTF-8 size of source. Use generated.capabilities.archive.custody.members for the member limit and batch_bytes for the aggregate limit on multiple members. A single member can use the wire byte limit. For custody_batch_byte_limit a split creates a different history. Split only if permitted and supply each resulting head as the next parent. For atomic file capture the count of stored chunks cannot exceed generated.capabilities.cli.max_capture_chunks. A larger chunk size changes the descriptor. A withdrawn_chunk names the unavailable input and redelivery cannot restore it.",
       "local_references": "Only head_ref and record_ref arguments accept local abbreviations. A prefix is generated.capabilities.cli.references.minimum_digits through 64 lowercase hexadecimal digest digits, optionally prefixed by 1:1: for a head or 1:0: for a record. Full IDs are literal pins, including blob IDs where supported. Match head prefixes only among registered heads. @ selects the sole local custody tip excluding superseded full seals of its source, or the sole registered import if no local tip qualifies. @SOURCE restricts both steps to that exact source. Reject multiple matches with ambiguous_head_reference. For records use the selected snapshot, including its access and disclosure checks for the actual purpose. Local replay without a head, selected snapshot roots and capture contexts use ordinary unscoped readable records. Only readable matches compete. Reject multiple matches with ambiguous_record_reference and do not list candidates. Missing and withheld records both return unavailable_input. Exceeding a verification limit returns reference_limit. Use a longer prefix or a full ID. Neither prefixes nor working selectors are admissible in exchange pins, signed statements, queries on disk, cursors or receipts. Navigation hints use generated.capabilities.cli.references.navigation_digits digest digits if unique, otherwise the full ID. An unregistered predecessor retains its full ID. Resolve a hint again in the selected read view. Only a full ID is a durable pin.",
       "merge": "Bind each source file to its independently obtained expected head in one pair. Preserve pair order through admission, results and zero-based source_index diagnostics. Reject multiple sources with a member selection. Admit the entire request in one transaction.",
       "metadata": "Each element of arguments is an argument object or a string naming an object in shared. Resolve strings in place before interpreting positions. Require a matching name and reject missing or indirect references. Fill absent command and argument fields from metadata_defaults.command and metadata_defaults.argument respectively. These are metadata values only. Never insert an option into argv because it has a default. Preserve all explicit values and array order.",
@@ -198,9 +202,6 @@
       "ArgumentInfo": {
         "additionalProperties": false,
         "properties": {
-          "aliases": {
-            "$ref": "#/$defs/StringList"
-          },
           "choices": {
             "$ref": "#/$defs/StringList"
           },
@@ -610,9 +611,6 @@
           "about": {
             "$ref": "#/$defs/NullableString"
           },
-          "aliases": {
-            "$ref": "#/$defs/StringList"
-          },
           "arguments": {
             "items": {
               "$ref": "#/$defs/Argument"
@@ -671,7 +669,6 @@
           "metadata_defaults": {
             "const": {
               "argument": {
-                "aliases": [],
                 "choices": [],
                 "conflicts": [],
                 "defaults": [],
@@ -687,7 +684,6 @@
                 "value_names": []
               },
               "command": {
-                "aliases": [],
                 "children": []
               }
             }

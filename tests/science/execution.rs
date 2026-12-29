@@ -225,7 +225,7 @@ fn signed_attempts_keep_costs_and_traces_separate_from_observed_outputs() -> Res
         let peer = Archive::memory()?;
         peer.merge_head(&s.db, head)?;
         for db in [&s.db, &peer] {
-            assert!(db.resolve_head(head, occurrence, "audit").is_err());
+            assert!(db.resolve(head, occurrence, "audit").is_err());
             let result = db.verify_execution(head, policy, plan, proof);
             assert_eq!(result.is_ok(), valid, "{status}");
             if valid {

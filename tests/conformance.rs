@@ -78,7 +78,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
         assert!(!root.join("evidence.nao").exists(), "{args:?}");
         Ok(output.stdout)
     };
-    run(&["capabilities"])?;
+    run(&["describe", "--capabilities"])?;
     run(&["kit", "kit.json", &naome_protocol::kit::pin()])?;
     run(&["keygen", "seed"])?;
     corpus::generate(&root.join("trial"))?;
@@ -98,7 +98,7 @@ fn standalone_commands_leave_the_default_archive_absent() -> Result<()> {
 #[test]
 fn capabilities_identify_the_writer_used_for_each_correction_policy() -> Result<()> {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_nao"))
-        .arg("capabilities")
+        .args(["describe", "--capabilities"])
         .output()?;
     let capabilities = response_data(&output)?;
     assert!(capabilities.get("compiled_search_modes").is_none());
@@ -287,8 +287,8 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
                     Record::decode(&isolated.resolve(&view, record, "read")?)?.access,
                     grant
                 );
-                assert!(isolated.resolve_head(head, record, "audit").is_err());
-                assert!(isolated.resolve_head(head, record, "train").is_err());
+                assert!(isolated.resolve(head, record, "audit").is_err());
+                assert!(isolated.resolve(head, record, "train").is_err());
             }
             assert!(evaluation::assess(&isolated, &view, q)?.horizon_complete);
             if let Some(pair) = expected {
@@ -925,14 +925,14 @@ fn a_separate_warrant_can_settle_an_open_branch_or_supply_a_counterargument() ->
     use Standing::{Contested, Refuted, Supported, Unresolved};
     let (archive, case) = support::seeded()?;
     let mut q = case.queries[2].clone();
-    let mut policy = archive.read_head(case.published, q.policy, "read")?;
+    let mut policy = archive.read(case.published, q.policy, "read")?;
     policy
         .fields
         .insert("source_required_for".into(), json!(["above"]));
     q.policy = archive.document(&policy, Id::blob(PUBLIC))?;
     let decisive = fixture::notice(&archive, case.calibration, 10, 1)?;
     let open = fixture::notice(&archive, case.calibration, 40, 2)?;
-    let claim = archive.read_head(case.published, q.target, "read")?;
+    let claim = archive.read(case.published, q.target, "read")?;
     let independent_source = archive
         .blob(b"separate optical measurement", Id::blob(PUBLIC))?
         .id;
@@ -3461,7 +3461,7 @@ fn single_rule_hulls_preserve_only_the_registered_score_at_the_recipient() -> Re
             mapping
         );
         assert_eq!(
-            archive.read_head(custody.id()?, disclosure.private_mapping, "custody")?,
+            archive.read(custody.id()?, disclosure.private_mapping, "custody")?,
             mapping
         );
         assert!(

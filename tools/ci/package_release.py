@@ -188,7 +188,7 @@ def verify(nao, directory, version):
     if version_line.strip() != f"nao {version}" or not usage.startswith("Usage: nao "):
         raise ValueError(f"unexpected packaged version or help: {version_line.strip()!r}, {usage!r}")
 
-    capabilities = run("capabilities")
+    capabilities = run(*spec["generated"]["capabilities"]["cli"]["runtime"])
     interface = capabilities["cli"]
     extract, = run(*interface["discovery"], "extract")["commands"]
     if (extract["path"] != ["extract"] or extract["operation"]["output"] not in spec["schema"]["$defs"]
@@ -236,7 +236,7 @@ def verify(nao, directory, version):
                 or framed["next_action"] != checked["next_action"]):
             raise ValueError("packaged archive report disagrees with verified admission")
         resolved = f"{label} reading.txt"
-        run("--db", receiver, "resolve", head, object_id, resolved)
+        run("--db", receiver, "show", head, object_id, "--output", resolved)
         if (directory / resolved).read_bytes() != reading:
             raise ValueError("different reading after admission")
 
@@ -246,10 +246,10 @@ def verify(nao, directory, version):
     view = admit_file(run, cut, "partial.nao", "reader.nao")
     if view["omitted"] != 1 or view["complete"] or retired not in view["gaps"]:
         raise ValueError("wrong accounting for a withdrawn member")
-    run("--db", "reader.nao", "resolve", cut, object_id, "visible.txt")
+    run("--db", "reader.nao", "show", cut, object_id, "--output", "visible.txt")
     if (directory / "visible.txt").read_bytes() != reading:
         raise ValueError("selection changed the available payload")
-    unavailable = invoke("--db", "reader.nao", "resolve", cut, retired, "withdrawn.txt", capture_output=True)
+    unavailable = invoke("--db", "reader.nao", "show", cut, retired, "--output", "withdrawn.txt", capture_output=True)
     if unavailable.returncode == 0 or (directory / "withdrawn.txt").exists():
         raise ValueError("withdrawn evidence became available")
 
@@ -260,22 +260,22 @@ def verify(nao, directory, version):
     stream = run("blob", "stream.txt")["id"]
     manifest = [{"id": stream, "access": capabilities["public"], "file": "stream.txt"}]
     (directory / "members.json").write_text(json.dumps(manifest), encoding="utf-8")
-    origin = ["--db", "origin.nao", "custody"]
-    receiver = ["--db", "receiver.nao", "custody"]
-    first = run(*origin, "append", "lab", "members.json")["head"]
-    captured = run(*origin, "capture", "lab", stream, "Messung µ.txt", "--parent", first)
+    origin = ["--db", "origin.nao"]
+    receiver = ["--db", "receiver.nao"]
+    first = run(*origin, "custody", "append", "lab", "members.json")["head"]
+    captured = run(*origin, "capture", "stream", "lab", stream, "Messung µ.txt", "--parent", first)
     tip = captured["head"]
     merged = admit_file(run, tip, "measurement.nao", "receiver.nao", sender="origin.nao")
-    if not merged["complete"] or run(*receiver, "head", tip)["parent"] != first:
+    if not merged["complete"] or run(*receiver, "custody", "head", tip)["parent"] != first:
         raise ValueError("failed to reconstruct the laboratory history")
-    run(*receiver, "range", tip, stream, "0", str(len(reading)), "range.bin")
+    run(*receiver, "recover", "stream", tip, stream, "0", str(len(reading)), "range.bin")
     if (directory / "range.bin").read_bytes() != reading:
         raise ValueError("custody transfer changed the captured bytes")
     (directory / "sources.json").write_text(json.dumps([{"head": tip, "db": "receiver.nao"}]))
-    result = run(*receiver, "review", "sources.json", object_id, "--corrections", "--receipt")
+    result = run(*receiver, "custody", "trace", "sources.json", object_id, "--corrections", "--receipt")
     if result["report"]["standing"] != "outside":
         raise ValueError("custody review reported the wrong standing")
-    receipt = run(*receiver, "receipt", result["receipt"])
+    receipt = run(*receiver, "custody", "receipt", result["receipt"])
     if receipt["heads"] != [tip]:
         raise ValueError("custody receipt names a different head")
 

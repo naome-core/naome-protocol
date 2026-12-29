@@ -306,7 +306,7 @@ def controls(s, call, query, program, definitions, sources, path, original):
     call("origin.nao", "merge", "--source", "copy.nao", head)
     hidden = call("origin.nao", "assess", head, "-", data=compact(query))["receipt"]
     require(hidden["result"] == "unresolved" and source in hidden["frontier"], "access was restored")
-    call("origin.nao", "resolve", head, source, "hidden", reject=True)
+    call("origin.nao", "show", head, source, "--output", "hidden", reject=True)
     require(not (path / "hidden").exists(), "disclosed a withdrawn source")
 
     # The verifier retains the original result and the exact snapshot it used.

@@ -1,6 +1,6 @@
 //! Admission provenance for payloads received only through a point disclosure.
 use super::{
-    Archive, InventoryReader, NotVisible,
+    Archive, Inventory, InventoryReader, NotVisible,
     custody::{
         Descriptor, Head, object,
         tree::{self, Tree},
@@ -23,8 +23,14 @@ impl Archive {
         )?)
     }
 
-    pub(super) fn point_member(&self, head: Id, id: Id, purpose: &str) -> Result<(Vec<u8>, Id)> {
-        if let Some(proved) = self.point_access(head, id)?
+    pub(super) fn member(
+        &self,
+        pin: Inventory<'_>,
+        id: Id,
+        purpose: &str,
+    ) -> Result<(Vec<u8>, Id)> {
+        if let Inventory::Head(head) = pin
+            && let Some(proved) = self.point_access(head, id)?
             && !self.registered_head(head)?
         {
             ensure!(purpose == "read", super::ArchiveFailure::PointScope);
@@ -39,7 +45,7 @@ impl Archive {
             self.check_scoped_access(access, |p| allows(p, purpose))?;
             return Ok((bytes, access));
         }
-        self.inventory_reader(head)?.resolve_for(id, purpose)
+        self.inventory(pin)?.resolve_for(id, purpose)
     }
 
     pub(super) fn point_access(&self, head: Id, member: Id) -> Result<Option<Id>> {

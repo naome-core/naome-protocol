@@ -1,0 +1,5 @@
+kind: upgrade
+body: Custody trace routes structural matches across independently pinned archives. Review checks evidence for scientific claims.
+custom:
+  area: Custody
+  action: Replace custody review with custody trace. Keep the same federation file and target ID.

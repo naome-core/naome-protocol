@@ -135,11 +135,11 @@ fn one_archive_reports_pending_work_and_continues_the_full_snapshot() -> Result<
     cli.reject(&["snapshot", "--continue"], "no_full_tip")?;
 
     fs::write(root.join("reading.txt"), "original signal")?;
-    let original = cli.run(&["capture", "reading.txt", "text/plain"])?;
+    let original = cli.run(&["capture", "file", "reading.txt", "text/plain"])?;
     let first = cli.run(&["snapshot", "research"])?;
     fs::write(other.join("reading.txt"), "revised measurement")?;
     let elsewhere = Cli(&archive, &other);
-    let revised = elsewhere.run(&["capture", "reading.txt", "text/plain"])?;
+    let revised = elsewhere.run(&["capture", "file", "reading.txt", "text/plain"])?;
     assert!(!other.join("evidence.nao").exists());
     let before = fs::read(&archive)?;
     let status = elsewhere.run(&["status"])?;
@@ -440,9 +440,10 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     let unrelated = add_argument(&other_claim)?;
 
     fs::write(root.join("evidence.txt"), "Retained scratch work")?;
-    let plain = cli.run(&["capture", "evidence.txt", "text/plain"])?;
+    let plain = cli.run(&["capture", "file", "evidence.txt", "text/plain"])?;
     let linked = cli.run(&[
         "capture",
+        "file",
         "evidence.txt",
         "text/plain",
         "--for",
@@ -539,6 +540,7 @@ fn linked_capture_recovers_a_question_and_its_declared_evidence() -> Result<()> 
     cli.reject(
         &[
             "capture",
+            "file",
             "failed.txt",
             "text/plain",
             "--for",
@@ -589,7 +591,14 @@ fn question_distinguishes_unexamined_file_chunks_from_readable_chunks() -> Resul
     let archive = root.join("archive.nao");
     let cli = Cli(&archive, root);
     fs::write(root.join("samples"), b"ABCDEFGH")?;
-    let descriptor = cli.run(&["capture", "samples", "text/plain", "--chunk-size", "1"])?;
+    let descriptor = cli.run(&[
+        "capture",
+        "file",
+        "samples",
+        "text/plain",
+        "--chunk-size",
+        "1",
+    ])?;
     let question = document(
         root,
         &archive,
@@ -662,7 +671,7 @@ fn notice_exclusion_requires_the_advertised_scope_on_both_paths() -> Result<()> 
     let root = dir.path();
     let db = root.join("review.nao");
     let cli = Cli(&db, root);
-    let caps = cli.run(&["capabilities"])?;
+    let caps = cli.run(&["describe", "--capabilities"])?;
     let role = identifier(&caps["notice_coverage"]["role"]);
     let scope = identifier(&caps["notice_coverage"]["scope"]);
     let record = cli.records("source", "scope")("question", json!({}), json!([]))?;
@@ -806,10 +815,11 @@ fn capture_keeps_a_public_payloads_link_to_read_only_research_read_only() -> Res
         root.join("reading.txt"),
         "Public reading used in a read-only study",
     )?;
-    let plain = cli.run(&["capture", "reading.txt", "text/plain"])?;
+    let plain = cli.run(&["capture", "file", "reading.txt", "text/plain"])?;
     let public = Id::blob(PUBLIC).to_string();
     let capture_args = [
         "capture",
+        "file",
         "reading.txt",
         "text/plain",
         "--for",
@@ -1024,8 +1034,8 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     let archive = Archive::open(&path)?;
     assert_eq!(
         archive
-            .read_head(
-                identifier(&after_withdrawal).parse()?,
+            .read(
+                identifier(&after_withdrawal).parse::<Id>()?,
                 identifier(&previous).parse()?,
                 "read"
             )?
@@ -1106,7 +1116,7 @@ fn coverage_distinguishes_the_same_frontier_and_mixed_causes_without_changing_re
 fn coverage_keeps_argument_limits_separate_from_unavailable_inputs() -> Result<()> {
     let (archive, case) = support::seeded()?;
     let mut query = case.queries[2].clone();
-    let mut argument = archive.read_head(case.s0, query.arguments[0], "read")?;
+    let mut argument = archive.read(case.s0, query.arguments[0], "read")?;
     let public = Id::blob(PUBLIC);
     let mut chain = case.calibration;
     let mut midpoint = chain;
@@ -1498,7 +1508,7 @@ fn question_links_only_show_checked_readable_sources_within_budget() -> Result<(
         )?,
         1
     );
-    assert!(archive.resolve_head(head.id()?, second, "read").is_err());
+    assert!(archive.resolve(head.id()?, second, "read").is_err());
     let damaged = archive.question(head.id()?, question, 3, None)?;
     assert_eq!(damaged.records[0].links, [link("source-input", first)]);
     assert_eq!(damaged.unavailable_inputs, [private, second].into());
@@ -1855,7 +1865,7 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let help = cli.invoke(&["assess", "--help"])?;
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout)?;
-    let limits = &cli.run(&["capabilities"])?["assessment_limits"];
+    let limits = &cli.run(&["describe", "--capabilities"])?["assessment_limits"];
     let mib = |field: &str| limits[field].as_u64().unwrap() >> 20;
     assert!(help.contains(&format!("defaults to {} MiB", mib("default_bytes"))));
     assert!(help.contains(&format!("up to {} MiB", mib("max_bytes"))));
@@ -1867,7 +1877,7 @@ fn receipt_limits_and_strict_replay_share_the_same_cli_contract() -> Result<()> 
     let evidence = archive
         .blob(b"Independent measurement evidence", public)?
         .id;
-    let mut argument = archive.read_head(case.s0, query.arguments[0], "read")?;
+    let mut argument = archive.read(case.s0, query.arguments[0], "read")?;
     argument.inputs.push(link("evidence", evidence));
     query.arguments = archive.document(&argument, public)?.into();
     let snapshot = archive.snapshot("receipt budget", Default::default())?;
@@ -2070,8 +2080,8 @@ fn assessment_session_reuses_verified_records_at_new_heads_and_observes_withdraw
     let public = Id::blob(PUBLIC);
     let mut query = case.queries[2].clone();
     let evidence = archive.blob(b"Additional field observation", public)?.id;
-    let mut argument = archive.read_head(case.s0, query.arguments[0], "read")?;
-    let mut stability = archive.read_head(case.s0, argument.one("stability")?, "read")?;
+    let mut argument = archive.read(case.s0, query.arguments[0], "read")?;
+    let mut stability = archive.read(case.s0, argument.one("stability")?, "read")?;
     stability.inputs.push(link("source-input", evidence));
     let stability = archive.document(&stability, public)?;
     replace_input(&mut argument, "stability", stability);
@@ -2336,12 +2346,13 @@ fn recovery_publishes_only_complete_verified_payloads() -> Result<()> {
         .id;
     let private = archive.capture(&b"restricted"[..], "text/plain", 10, withheld)?;
     let head = archive.snapshot_id("capture", Default::default())?;
-    let document = archive.read_head(head, descriptor, "read")?;
+    let document = archive.read(head, descriptor, "read")?;
     assert_eq!(document.scope, "ordered-chunks");
     let chunk = document.roles("chunk").last().unwrap();
     let recover = |id: Id, name: &str, budget: &str| {
         Cli(&path, root).invoke(&[
             "recover",
+            "file",
             &head.to_string(),
             &id.to_string(),
             name,
@@ -2524,8 +2535,8 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
     let first = cli.run(&["custody", "append", "lab", "--file", "instrument"])?;
     let capture = |head: &str, offset: Option<usize>| {
         let mut args = vec![
-            "custody",
             "capture",
+            "stream",
             "lab",
             identifier(&stream["id"]),
             "part",
@@ -2561,8 +2572,8 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
     );
     assert_eq!(response_data(&capture(head, Some(3))?)?, full);
     let blocked = cli.invoke(&[
-        "custody",
         "capture",
+        "stream",
         "lab",
         identifier(&stream["id"]),
         "part",
@@ -2579,7 +2590,19 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
     assert_eq!(continued["start_offset"], BLOCK);
     assert_eq!(continued["end_offset"], BLOCK + 3);
     let final_head = identifier(&continued["head"]);
-    let stream: Id = identifier(&stream["id"]).parse()?;
+    let stream_id = identifier(&stream["id"]);
+    let offset = (BLOCK - 1).to_string();
+    let range = |length| {
+        cli.invoke(&[
+            "recover", "stream", final_head, stream_id, &offset, length, "range",
+        ])
+    };
+    assert_eq!(failure(&range("5")?)?["code"], "invalid_stream_range");
+    assert!(!root.join("range").exists());
+    assert!(response_data(&range("4")?)?.is_null());
+    assert_eq!(failure(&range("4")?)?["code"], "output_exists");
+    assert_eq!(fs::read(root.join("range"))?, b"*xyz");
+    let stream: Id = stream_id.parse()?;
     let read = Archive::open_for_read(&db)?;
     assert_eq!(read.custody_range(head.parse()?, stream, 0, 3)?, b"abc");
     assert!(read.custody_range(head.parse()?, stream, 0, 4).is_err());
@@ -2609,7 +2632,7 @@ fn put_rejects_the_retired_profile_and_uses_one_layout_for_all_observations() ->
     let root = temp.path();
     let db = root.join("observations.nao");
     let cli = Cli(&db, root);
-    let caps = cli.run(&["capabilities"])?;
+    let caps = cli.run(&["describe", "--capabilities"])?;
     let general = identifier(&caps["profile"]);
     assert!(caps.get("measurement_profile").is_none());
     let measurement = "1:1:4cc4186304700f17de71970c103911736ddee7161fa78ceb0f492cff6aef18df";
@@ -2815,7 +2838,16 @@ fn research_handoffs_include_followups_to_followups_at_the_pinned_horizon() -> R
         )?;
         let notice = put("notice", first, json!([{"role":"target","target":proof}]))?;
         fs::write(root.join("source.txt"), first)?;
-        let capture = |context| cli.run(&["capture", "source.txt", "text/plain", "--for", context]);
+        let capture = |context| {
+            cli.run(&[
+                "capture",
+                "file",
+                "source.txt",
+                "text/plain",
+                "--for",
+                context,
+            ])
+        };
         let evidence = capture(identifier(&proof))?;
         let old = cli.run(&["snapshot", field])?;
         let correction = put("notice", second, json!([{"role":"target","target":notice}]))?;
@@ -2870,8 +2902,15 @@ fn failed_inputs_leave_the_archive_absent() -> Result<()> {
         vec!["withdraw", &head],
         vec!["snapshot", "--continue"],
         vec!["snapshot", "lab", "--root", &head],
-        vec!["capture", "reading", "text/plain", "--chunk-size", "0"],
-        vec!["capture", "reading", "text/plain", "--for", &head],
+        vec![
+            "capture",
+            "file",
+            "reading",
+            "text/plain",
+            "--chunk-size",
+            "0",
+        ],
+        vec!["capture", "file", "reading", "text/plain", "--for", &head],
         vec!["custody", "append", "lab", "batch"],
         vec!["custody", "append", "lab", "--file", "missing-input"],
         vec![
@@ -2884,7 +2923,7 @@ fn failed_inputs_leave_the_archive_absent() -> Result<()> {
             &head,
         ],
         vec![
-            "custody", "capture", "lab", &head, "reading", "--parent", &head,
+            "capture", "stream", "lab", &head, "reading", "--parent", &head,
         ],
         vec!["assess-session"],
         vec!["sign", &head, &head, "missing-key", "review", "scope"],
@@ -2920,15 +2959,15 @@ fn archive_selection_is_only_required_by_local_operations() -> Result<()> {
             command.output()
         };
         for args in [
-            &["capabilities"][..],
+            &["describe", "--capabilities"][..],
             &["specification"],
-            &["custody", "review", "sources", &target],
+            &["custody", "trace", "sources", &target],
         ] {
             response_data(&call(args)?)?;
         }
         for args in [
             &["status"][..],
-            &["custody", "review", "sources", &target, "--receipt"],
+            &["custody", "trace", "sources", &target, "--receipt"],
         ] {
             assert_eq!(failure(&call(args)?)?["code"], "ambiguous_archive_path");
         }
@@ -2953,7 +2992,7 @@ fn federation_identifies_each_source_open_failure_even_with_a_saved_receipt() ->
     let second = Id::blob(b"second").to_string();
     let federation = json!([{"head":first, "db":unsupported}, {"head":second,"db":missing}]);
     let response = Cli(&root.join("review"), root).stdin(
-        &["custody", "review", "-", &first, "--receipt"],
+        &["custody", "trace", "-", &first, "--receipt"],
         &serde_json::to_vec(&federation)?,
     )?;
     let value = response_data(&response)?;
@@ -3013,7 +3052,7 @@ fn removed_commands_and_record_kinds_are_unavailable() -> Result<()> {
             assert!(!usage.contains(retired), "{name}: {usage}");
         }
     }
-    let capabilities = cli.run(&["capabilities"])?;
+    let capabilities = cli.run(&["describe", "--capabilities"])?;
     for key in [
         "compiled_search_modes",
         "search_limits",
@@ -3052,6 +3091,7 @@ fn compute_reads_captured_bytes_without_the_original_file() -> Result<()> {
     for width in ["2", "5"] {
         files.push(cli.run(&[
             "capture",
+            "file",
             "input.bin",
             "application/octet-stream",
             "--chunk-size",

@@ -290,7 +290,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
         ],
     )?;
     sign(&db, notice, SCOPE, "input-correction", 11)?;
-    let mut unverified = db.read_head(initial, policy, "read")?;
+    let mut unverified = db.read(initial, policy, "read")?;
     unverified.inputs.retain(|e| e.role != "compare-selector");
     let optional = query(opening, db.document(&unverified, public)?, &[watch_arg])?;
     let amended = db.snapshot("amended watch register", [initial].into())?;
@@ -301,7 +301,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     reader.merge_head(&db, original_head.id()?)?;
     reader.merge_head(&db, amended.id()?)?;
     assert_eq!(
-        reader.resolve_head(initial, register, "read")?,
+        reader.resolve(initial, register, "read")?,
         b"date,event\n1 June,bridge opened\n"
     );
     assert_eq!(

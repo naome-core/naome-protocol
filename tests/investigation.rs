@@ -18,6 +18,7 @@ fn failed_recovery(path: &Path, head: Id, descriptor: Id, budget: u64) -> Result
         path,
         &[
             "recover",
+            "file",
             &head.to_string(),
             &descriptor.to_string(),
             destination.to_str().unwrap(),

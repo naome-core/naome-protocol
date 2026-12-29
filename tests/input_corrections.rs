@@ -137,7 +137,7 @@ fn a_rule_cannot_read_a_corrected_observation_through_an_audit_role() -> Result<
         vec![study.use_source(source, &row), cells.pin()],
     )?;
     let base = study.correction_policy(source)?;
-    let mut policy = db.read_head(
+    let mut policy = db.read(
         db.snapshot_id("before rules", Default::default())?,
         base,
         "read",
@@ -1544,8 +1544,7 @@ fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()>
         let study = Study { archive: &db };
         let mut cells = Cells::new(&db)?;
         let old = cells.method;
-        let mut revision =
-            db.read_head(db.snapshot_id("first", Default::default())?, old, "read")?;
+        let mut revision = db.read(db.snapshot_id("first", Default::default())?, old, "read")?;
         revision.fields.insert("version".into(), json!("2"));
         revision.inputs.push(link("previous-version", old));
         cells.method = db.document(&revision, Id::blob(PUBLIC))?;

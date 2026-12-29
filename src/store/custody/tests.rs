@@ -430,10 +430,7 @@ fn qualification_sample() -> Result<()> {
                 Default::default(),
             )?;
             let b = Archive::open_for_read(&cut)?;
-            assert_eq!(
-                b.read_head(head, id, "read")?,
-                a.read_head(head, id, "read")?
-            );
+            assert_eq!(b.read(head, id, "read")?, a.read(head, id, "read")?);
             assert!(b.head(head).is_err());
             json!({"head":head,"member":id,"payload_bytes":a.size(id)?,
                 "archive_bytes":fs::metadata(&path)?.len(),"point_bytes":fs::metadata(&cut)?.len()})
@@ -757,7 +754,7 @@ fn private_mapping_links_do_not_enter_published_proofs() -> Result<()> {
     )?;
     let head = origin.snapshot_id("working", Default::default())?;
     assert_eq!(
-        origin.read_head(head, mapping, "custody")?.one("source")?,
+        origin.read(head, mapping, "custody")?.one("source")?,
         internal
     );
     for (n, selection) in [

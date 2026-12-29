@@ -56,7 +56,7 @@ struct WorkingArchive<'a> {
     disable_help_subcommand = true,
     version,
     about = "Store, exchange and evaluate immutable research evidence",
-    after_help = "Local head arguments accept a lowercase digest prefix, @ for the sole working tip or @SOURCE. Local record arguments accept readable digest prefixes at that head. Use at least four digits. Use nao describe for the JSON command tree with argument types and nao describe COMMAND for one branch. Results carry status, next_action, effect, optional resume and data. Failures report one JSON object on stderr. Branch on status, code, next_action and typed details. The error text is for display only. The assess-session command reports individual request failures on stdout."
+    after_help = "Local head arguments accept a lowercase digest prefix, @ for the sole working tip or @SOURCE. Local record arguments accept readable digest prefixes at that head. Use at least four digits. Use nao describe for the JSON command tree with argument types and nao describe COMMAND for one branch. Use nao describe --capabilities for protocol limits and identities. Results carry status, next_action, effect, optional resume and data. Failures report one JSON object on stderr. Branch on status, code, next_action and typed details. The error text is for display only. The assess-session command reports individual request failures on stdout."
 )]
 struct Cli {
     /// Working archive, ignored by commands without a local archive. Defaults to the absolute NAO_ARCHIVE path, or evidence.nao here. Select --db explicitly if evidence.sqlite exists.
@@ -135,8 +135,70 @@ impl ConformanceLimits {
 
 #[derive(Subcommand)]
 #[command(defer = true)]
+enum CaptureMode {
+    /// Capture a complete file atomically. Use its descriptor for recover file or as
+    /// source-input with an optional byte_range on a scientific occurrence.
+    #[command(add = Contract::deposit("Id")
+        .when("context", Contract::write(Effect::Deposited, "LinkedCapture")))]
+    File(research::CaptureArguments),
+    /// Capture a file in committed batches. Retry with the same file, parent and offset.
+    /// length and sha256 describe the input file. start_offset and end_offset locate its bytes.
+    #[command(add = Contract::new(
+        ArchiveAccess::Write, Effect::StreamAppended, Retry::UseOriginalParent, "StreamCapture"
+    ))]
+    Stream {
+        #[arg(add = ByteRange::SOURCE)]
+        source: String,
+        stream: Id,
+        #[arg(add = FileRole::Bytes)]
+        file: PathBuf,
+        #[arg(long)]
+        parent: HeadRef,
+        /// Continue at this exact byte offset. Without it, the stream must be empty at the parent.
+        #[arg(long, add = Quantity::BYTES, implicit = 0)]
+        append_at: Option<u64>,
+        /// Block access policy. Defaults to the stream descriptor’s policy at the parent head.
+        #[arg(long, implicit = "stream_policy")]
+        access: Option<Id>,
+    },
+}
+
+#[derive(Subcommand)]
+#[command(defer = true)]
+enum RecoverMode {
+    /// Verify and recover a complete chunked payload into a new file.
+    ///
+    /// Payload and output_exists errors identify the head, descriptor and next_action. payload_budget_exhausted
+    /// reports budget_bytes and required_bytes. payload_input_unavailable identifies
+    /// the unreadable input. Check invalid_payload_descriptor or payload_integrity_mismatch
+    /// before retrying. On output_exists, select a new path.
+    #[command(add = Contract::publish("u64"))]
+    File {
+        head: HeadRef,
+        descriptor: RecordRef,
+        #[arg(add = FileRole::NewFile)]
+        output: PathBuf,
+        #[arg(long, add = Quantity::BYTES)]
+        bytes: u64,
+    },
+    /// Read exactly the selected byte range into a new file.
+    #[command(add = Contract::publish("Empty"))]
+    Stream {
+        head: HeadRef,
+        stream: Id,
+        #[arg(add = Quantity::BYTES)]
+        offset: u64,
+        #[arg(add = Quantity("bytes", Some(0), Some(crate::store::custody::BATCH_BYTES)))]
+        length: usize,
+        #[arg(add = FileRole::NewFile)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+#[command(defer = true)]
 enum ArchiveCommand {
-    /// Append measurements and review pinned laboratory lineages.
+    /// Append measurements and trace dependencies in pinned laboratory lineages.
     #[command(subcommand)]
     Custody(custody::Command),
     /// Apply versioned definitions. Author data types, assumptions and evaluators with put.
@@ -170,19 +232,19 @@ enum ArchiveCommand {
         plan: Id,
         signature: RecordRef,
     },
-    /// Show protocol capabilities compiled into this binary.
-    #[command(add = Contract::independent("Capabilities"))]
-    Capabilities,
     /// Return the executable command tree, or the branch at a path such as custody append.
     /// Use the argument names as argv tokens, the positions for operands and the
     /// resolved specification's schema definitions for typed requests and results.
     ///
     /// Match specification_id to the pinned index. Resolve string arguments
     /// in shared, then fill missing fields from metadata_defaults.
-    #[command(add = Contract::independent("CommandTree"))]
+    #[command(add = Contract::independent("CommandTree").when("capabilities", Contract::independent("Capabilities")))]
     Describe {
         /// Command names in order after nao. Omit to inspect the complete parser.
         path: Vec<String>,
+        /// Return the compiled protocol capabilities, limits and specification identity only.
+        #[arg(long, conflicts_with = "path")]
+        capabilities: bool,
     },
     /// Write the versioned specification index or select offline content.
     #[command(add = Contract::independent("Specification").raw("original_bytes")
@@ -254,26 +316,12 @@ enum ArchiveCommand {
         ArchiveAccess::Inspect, Effect::None, Retry::ReadAgain, "WorkingArchive"
     ))]
     Status,
-    /// Capture a complete file atomically. Use its descriptor for recover or as
-    /// source-input with an optional byte_range on a scientific occurrence.
-    #[command(add = Contract::deposit("Id")
-        .when("context", Contract::write(Effect::Deposited, "LinkedCapture")))]
-    Capture(research::CaptureArguments),
-    /// Verify and recover a complete chunked payload into a new file.
-    ///
-    /// Payload and output_exists errors identify the head, descriptor and next_action. payload_budget_exhausted
-    /// reports budget_bytes and required_bytes. payload_input_unavailable identifies
-    /// the unreadable input. Check invalid_payload_descriptor or payload_integrity_mismatch
-    /// before retrying. On output_exists, select a new path.
-    #[command(add = Contract::publish("u64"))]
-    Recover {
-        head: HeadRef,
-        descriptor: RecordRef,
-        #[arg(add = FileRole::NewFile)]
-        output: PathBuf,
-        #[arg(long, add = Quantity::BYTES)]
-        bytes: u64,
-    },
+    /// Store a file atomically or append it to a stream in recoverable batches.
+    #[command(subcommand)]
+    Capture(CaptureMode),
+    /// Recover a complete file or an exact stream range into a new file.
+    #[command(subcommand)]
+    Recover(RecoverMode),
     /// Generate new plans without executing them. Supply question, generator, optional
     /// named inputs, proposal limit and operation budget as JSON. A question pins its
     /// objective as research JSON. Select integer-estimates on the question only
@@ -306,7 +354,7 @@ enum ArchiveCommand {
         /// JSON document file, or - for standard input.
         #[arg(add = FileRole::Json { schema: "Document" })]
         file: PathBuf,
-        /// Require the research profile ID reported by capabilities. All record kinds use it.
+        /// Require the research profile ID reported by describe --capabilities. All record kinds use it.
         #[arg(long, implicit = "research_profile")]
         profile: Option<Id>,
         /// Access descriptor ID. Defaults to public read access.
@@ -361,8 +409,11 @@ enum ArchiveCommand {
     /// Browse registered snapshots in ID order, including branches and declared parents.
     /// Use a full record ID or resolve its prefix against --head. Readable reports
     /// present access separately at each listed snapshot. It implies no scientific standing.
-    #[command(add = Contract::read("HistoryPage"))]
+    #[command(add = Contract::read("HistoryPage").when("tips", Contract::read("IdList")))]
     History {
+        /// List only the private, mutable branch tips of this source for local recovery.
+        #[arg(long, value_name = "SOURCE", add = ByteRange::SOURCE, conflicts_with_all = ["record","head"])]
+        tips: Option<String>,
         #[arg(long)]
         record: Option<RecordRef>,
         /// Resolve the record prefix here. Defaults to the unique working tip.
@@ -375,10 +426,13 @@ enum ArchiveCommand {
     },
     /// Inspect typed research fields at a fixed snapshot.
     /// Use a full ID or a lowercase digest prefix. @ selects the sole working tip.
-    #[command(add = Contract::read("Document"))]
+    #[command(add = Contract::read("Document").when("output", Contract::publish("Empty")))]
     Show {
         head: HeadRef,
         id: RecordRef,
+        /// Write the exact permitted bytes of a record or blob to a new file without decoding.
+        #[arg(long, add = FileRole::NewFile)]
+        output: Option<PathBuf>,
         #[arg(long, default_value = "read")]
         purpose: String,
     },
@@ -399,16 +453,6 @@ enum ArchiveCommand {
     /// For relation_unknown inspect relation_problems and the charged relation_operations.
     #[command(add = Contract::read("QuestionView"))]
     Question(research::QuestionArguments),
-    /// Write verified, permitted bytes. The output path must be new.
-    #[command(add = Contract::publish("Empty"))]
-    Resolve {
-        head: HeadRef,
-        id: RecordRef,
-        #[arg(add = FileRole::NewFile)]
-        output: PathBuf,
-        #[arg(long, default_value = "read")]
-        purpose: String,
-    },
     /// Trace required input edges and the unresolved frontier.
     /// Combine notice_targets across pages before matching against visited dependencies.
     /// dependencies.frontier maps IDs to step_budget, depth_limit or unavailable_input
@@ -459,7 +503,7 @@ enum ArchiveCommand {
         #[arg(add = FileRole::Json { schema: "AssessmentQuery" })]
         query: PathBuf,
         /// Include readable arguments, citing records and review details, keyed by ID.
-        /// Source payloads can be retrieved separately with resolve.
+        /// Source payloads can be retrieved separately with show --output.
         #[arg(long)]
         explain_warrants: bool,
     },
@@ -589,6 +633,7 @@ enum ArchiveCommand {
         policy: Id,
     },
     /// Review receipt provenance, independence, timing and corrections without writing records.
+    /// Use custody trace to route structural matches across a federation.
     /// Supply horizon, policy and cases with receipt. Each argument, including delegated
     /// evidence, needs a signed origin label. Read argument_origins or pin origin as
     /// one label for all arguments or an exact argument ID to label map.
@@ -807,8 +852,16 @@ fn dispatch(
             }
             effect.encoded(selected.unwrap_or(crate::SPECIFICATION), raw)
         }
-        Describe { path } => effect.print(contract::describe(parser, &path)?),
-        Capabilities => effect.print(capabilities(public)),
+        Describe {
+            path,
+            capabilities: facts,
+        } => {
+            if facts {
+                effect.print(capabilities(public))
+            } else {
+                effect.print(contract::describe(parser, &path)?)
+            }
+        }
         Kit { file, sha256 } => {
             let cases = kit::test(&load_json(&file, MAX_BYTES)?, &sha256)
                 .context(CommandFailure::InvalidKit)?;
@@ -898,7 +951,7 @@ fn dispatch(
             output(&path, &seed)?;
             effect.print(PublicKey::from(key.verifying_key()))
         }
-        Capture(args) => {
+        Capture(CaptureMode::File(args)) => {
             let source = File::open(args.file)?;
             if let Some(target) = args.context {
                 let db = writer()?;
@@ -924,12 +977,40 @@ fn dispatch(
                 })?)
             }
         }
-        Recover {
+        Capture(CaptureMode::Stream {
+            source,
+            parent,
+            stream,
+            file,
+            access,
+            append_at,
+        }) => {
+            let db = writer()?;
+            let parent = db.resolve_head_ref(&parent)?;
+            effect.print(custody::capture_stream(
+                &db, &source, parent, stream, &file, access, append_at,
+            )?)
+        }
+        Recover(RecoverMode::Stream {
+            head,
+            stream,
+            offset,
+            length,
+            output: path,
+        }) => {
+            let db = reader()?;
+            output(
+                &path,
+                &db.at_head(&head, |head| db.custody_range(head, stream, offset, length))?,
+            )?;
+            effect.print(())
+        }
+        Recover(RecoverMode::File {
             head,
             descriptor,
             output: path,
             bytes,
-        } => {
+        }) => {
             let db = reader()?;
             let (head, descriptor) = db.at_record(head, descriptor, "read", |h, d| Ok((h, d)))?;
             effect.print(
@@ -1062,30 +1143,42 @@ fn dispatch(
             effect.send(&report, decision)
         }
         History {
+            tips,
             record,
             head,
             after,
             limit,
         } => {
             let db = reader()?;
+            if let Some(source) = tips {
+                let tips = db.custody_tips(&source, after, limit)?;
+                let resume = tips.last().filter(|_| tips.len() == limit);
+                return effect.send(&tips, Decision::page(resume));
+            }
             let page = db.with_read_view(|| {
-                let record = record
-                    .as_ref()
-                    .map(|record| {
-                        let head = match head.as_ref() {
-                            Some(pin) => db.active_manifest_id(db.resolve_head_ref(pin)?)?,
-                            None => return db.working_record_ref(record),
-                        };
-                        db.resolve_record_ref(head, record, "read")
-                    })
-                    .transpose()?;
+                let record = record.map(|r| db.history_record(head, r)).transpose()?;
                 db.history(record, after, limit)
             })?;
             effect.send(&page, Decision::page(page.after))
         }
-        Show { head, id, purpose } => {
+        Show {
+            head,
+            id,
+            purpose,
+            output: path,
+        } => {
             let db = reader()?;
-            effect.print(db.at_record(head, id, &purpose, |h, id| db.read_head(h, id, &purpose))?)
+            if let Some(path) = path {
+                let bytes = db.at_record(head, id, &purpose, |head, id| {
+                    db.resolve(head, id, &purpose)
+                })?;
+                output(&path, &bytes)?;
+                effect.print(())
+            } else {
+                effect.print(
+                    db.at_record(head, id, &purpose, |head, id| db.read(head, id, &purpose))?,
+                )
+            }
         }
         Question(args) => {
             let db = reader()?;
@@ -1099,18 +1192,6 @@ fn dispatch(
                 view.assess_readback_signers(&args.trusted_readback_key.into_iter().collect());
             }
             effect.send(&view, Decision::question(&view, args.budget))
-        }
-        Resolve {
-            head,
-            id,
-            output: path,
-            purpose,
-        } => {
-            let db = reader()?;
-            let data =
-                db.at_record(head, id, &purpose, |h, id| db.resolve_head(h, id, &purpose))?;
-            output(&path, &data)?;
-            effect.print(())
         }
         Explain {
             head,
@@ -1151,7 +1232,7 @@ fn dispatch(
                 if id.is_record() {
                     warrant_records
                         .entry(id)
-                        .or_insert_with(|| db.read_head(head, id, "read").ok());
+                        .or_insert_with(|| db.read(head, id, "read").ok());
                 }
             };
             let r = &report.receipt;
@@ -1413,8 +1494,8 @@ fn dispatch(
                 .context(CommandFailure::VerificationFailed)?;
                 return effect.print(());
             }
-            db.resolve_head(head, target, "read")?;
-            db.read_head(head, attestation, "read")?
+            db.resolve(head, target, "read")?;
+            db.read(head, attestation, "read")?
                 .attested_by(target, &scope, &role, Some(&[public_key].into()))
                 .context(CommandFailure::VerificationFailed)?;
             effect.print(())

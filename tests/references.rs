@@ -164,6 +164,31 @@ fn cli_follows_visible_history_and_keeps_exchange_and_signatures_pinned() -> Res
     ] {
         cli.reject(args, "invalid_arguments")?;
     }
+    let literal = first.to_string();
+    assert_eq!(
+        cli.run(&["history", "--record", &literal])?["record"],
+        literal
+    );
+    cli.reject(&["history", "--tips", ""], "invalid_source_name")?;
+    for args in [
+        &["history", "--tips", "lab", "--head", head][..],
+        &["history", "--tips", "lab", "--record", &record],
+        &[
+            "history", "--tips", "lab", "--record", &record, "--head", head,
+        ],
+        &["describe", "show", "--capabilities"],
+        &["resolve", head, &literal, "output"],
+        &["custody", "tips", "lab"],
+        &["custody", "review", "path", &literal],
+        &["custody", "range", head, &literal, "0", "1", "output"],
+        &[
+            "custody", "capture", "lab", &literal, "path", "--parent", head,
+        ],
+        &["capabilities"],
+    ] {
+        cli.reject(args, "invalid_arguments")?;
+    }
+    assert!(!dir.path().join("output").exists());
     let args = [
         "history", "--record", &record, "--head", head, "--limit", "1",
     ];
@@ -195,5 +220,55 @@ fn cli_follows_visible_history_and_keeps_exchange_and_signatures_pinned() -> Res
         [(parent, true), (branch, false), (both, true)].into()
     );
     assert_eq!(before, std::fs::read(&path)?);
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn show_selects_the_same_permitted_member_for_decoding_and_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("evidence.nao");
+    let archive = Archive::open(&path)?;
+    let public = Id::blob(PUBLIC);
+    let custom = archive
+        .blob(br#"{"purposes":["analyze"],"version":1}"#, public)?
+        .id;
+    let [(a, first), (b, second)] = collision([public, custom])?;
+    archive.document(&a, public)?;
+    archive.document(&b, custom)?;
+    let snapshot = archive.snapshot("lab", Default::default())?;
+    let head = snapshot.id()?;
+    let cli = cli::Cli(&path, dir.path());
+    let both = prefix(&first);
+    for (purpose, id, doc, grant) in [("read", first, a, public), ("analyze", second, b, custom)] {
+        let args = ["show", "@", &both, "--purpose", purpose];
+        assert_eq!(cli.run(&args)?, json!(doc));
+        assert_eq!(archive.read(head, id, purpose)?, doc);
+        assert_eq!(archive.read(&snapshot, id, purpose)?, doc);
+        let write = [&args[..], &["--output", purpose]].concat();
+        assert_eq!(cli.report(&write)?["effect"], "file_published");
+        cli.reject(&write, "output_exists")?;
+        assert_eq!(
+            std::fs::read(dir.path().join(purpose))?,
+            doc.encode(grant)?.encode()
+        );
+    }
+    archive.withdraw(custom)?;
+    for selection in [&both, &second.to_string()] {
+        cli.reject(
+            &[
+                "show",
+                "@",
+                selection,
+                "--purpose",
+                "analyze",
+                "--output",
+                "hidden",
+            ],
+            "unavailable_input",
+        )?;
+    }
+    assert!(!dir.path().join("hidden").exists());
+    assert!(archive.resolve(&snapshot, second, "analyze").is_err());
     Ok(())
 }

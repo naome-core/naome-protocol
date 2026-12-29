@@ -56,8 +56,8 @@ fn research_field_names_do_not_select_a_comparison_profile() -> Result<()> {
     peer.merge_head(&db, head)?;
     for (id, fields) in ids {
         for archive in [&db, &peer] {
-            let original = archive.read_head(head, id, "read")?;
-            assert_eq!(archive.read_head(head, id, "audit")?, original);
+            let original = archive.read(head, id, "read")?;
+            assert_eq!(archive.read(head, id, "audit")?, original);
         }
         let value = support::run_json(
             dir.path(),
@@ -203,7 +203,7 @@ fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
         ..req
     };
     assert_verified(&a, &req, &[])?;
-    assert!(a.resolve_head(head, sealed, "read").is_err());
+    assert!(a.resolve(head, sealed, "read").is_err());
     Ok(())
 }
 
@@ -635,7 +635,7 @@ fn origin_budget_counts_only_candidates_examined_before_the_witness() -> Result<
 #[test]
 fn only_the_current_evaluator_can_replay_reassess_or_verify_origins() -> Result<()> {
     let (archive, case) = support::seeded()?;
-    let original = archive.read_head(case.published, case.receipts[2], "read")?;
+    let original = archive.read(case.published, case.receipts[2], "read")?;
     let mut old = original;
     old.fields
         .insert("evaluator".into(), json!("rep-rust-rules-13"));
@@ -910,7 +910,7 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
                     Id::blob(PUBLIC)
                 );
                 for decision in [id, reissued] {
-                    assert!(peer.resolve_head(view.id()?, decision, "audit").is_err());
+                    assert!(peer.resolve(view.id()?, decision, "audit").is_err());
                     let short = decision.to_string()[4..16].parse()?;
                     assert_eq!(
                         peer.resolve_record_ref(view.id()?, &short, "read")?,
@@ -925,10 +925,8 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
                     );
                 }
                 for decision in [missing_rule, unknown_rule] {
-                    assert!(peer.resolve_head(view.id()?, decision, "read").is_ok());
-                    let err = peer
-                        .resolve_head(view.id()?, decision, "audit")
-                        .unwrap_err();
+                    assert!(peer.resolve(view.id()?, decision, "read").is_ok());
+                    let err = peer.resolve(view.id()?, decision, "audit").unwrap_err();
                     assert_eq!(err.to_string(), "unsupported comparison rule");
                 }
             }
@@ -1249,9 +1247,9 @@ fn delegation_retains_outcome_exposure_without_claim_coordinates() -> Result<()>
         };
         let (mut request, _) = outcome_request(&db, early, false, storage)?;
         let original = request.cases[0].receipt;
-        let signed = db.read_head(request.horizon, original, "read")?;
+        let signed = db.read(request.horizon, original, "read")?;
         let claim = signed.one("claim")?;
-        let argument = db.read_head(request.horizon, signed.one("argument")?, "read")?;
+        let argument = db.read(request.horizon, signed.one("argument")?, "read")?;
         fixture::sign(&db, original, &signed.scope, "assessor", 4)?;
         let extra = fixture::bar(&db, Kind::Occurrence, json!({"result":"new"}), vec![])?;
         let forwarded = fixture::bar(
@@ -1845,15 +1843,15 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
         for peer in [&sender, &receiver] {
             let snapshot = peer.head(head)?;
             assert_eq!(
-                peer.resolve_head(head, source, "audit").is_ok(),
+                peer.resolve(head, source, "audit").is_ok(),
                 source_grant == audit
             );
             assert_eq!(
-                peer.resolve_head(head, outcome, "audit").is_ok(),
+                peer.resolve(head, outcome, "audit").is_ok(),
                 observation_grant == audit
             );
-            assert!(peer.resolve_head(head, broadened, "read").is_ok());
-            assert!(peer.resolve_head(head, broadened, "audit").is_err());
+            assert!(peer.resolve(head, broadened, "read").is_ok());
+            assert!(peer.resolve(head, broadened, "audit").is_err());
             assert!(peer.custody_resolve(head, broadened, "audit").is_err());
             for id in [direct, forwarded] {
                 peer.verify_origin(&snapshot, id, "synthetic")?;
@@ -1869,7 +1867,7 @@ fn derived_measurement_grants_survive_delegation_and_exchange() -> Result<()> {
                     Record::decode(&peer.resolve(&snapshot, id, "read")?)?.access,
                     expected
                 );
-                assert!(peer.resolve_head(head, id, "audit").is_err());
+                assert!(peer.resolve(head, id, "audit").is_err());
                 assert!(peer.resolve(&snapshot, id, "audit").is_err());
             }
         }
@@ -2004,7 +2002,7 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         support::accepted_receipts(&b.review_evidence(&req)?).len(),
         3
     );
-    assert!(b.resolve_head(head.id()?, withheld, "read").is_err());
+    assert!(b.resolve(head.id()?, withheld, "read").is_err());
     let query = &queries[1];
     let original_argument = a.read(&source, query.arguments[0], "read")?;
     // Keep the signed interval fixed while changing the numerical proposition.
@@ -2282,7 +2280,7 @@ fn joint_review_admits_only_members_authorized_by_a_selected_source() -> Result<
     assert_eq!(archive.blob(bytes, public)?.id, member);
     assert!(!archive.merge(&[(&source, remote)], Default::default())?[0].complete);
     assert!(archive.merge_head(&full, remote).is_err());
-    assert!(archive.resolve_head(remote, member, "read").is_err());
+    assert!(archive.resolve(remote, member, "read").is_err());
 
     let mut request = ReviewRequest {
         ..review_request(local_cut, local_cut, policy, vec![])
@@ -2299,18 +2297,18 @@ fn joint_review_admits_only_members_authorized_by_a_selected_source() -> Result<
     let view = archive.head(withheld)?;
     assert_eq!(view.parents, [local_cut].into());
     let union = archive.joint_snapshot([remote, local_cut].into())?;
-    assert!(archive.resolve_head(union, member, "read").is_err());
+    assert!(archive.resolve(union, member, "read").is_err());
     assert!(!view.objects.contains(&member));
-    assert!(archive.resolve_head(withheld, member, "read").is_err());
+    assert!(archive.resolve(withheld, member, "read").is_err());
 
     request.horizon = archive.snapshot_id("independent custody", Default::default())?;
     let admitted = archive
         .review_joint(&request, Default::default())?
         .review_horizon;
     assert_ne!(admitted, withheld);
-    assert_eq!(archive.resolve_head(admitted, member, "read")?, bytes);
+    assert_eq!(archive.resolve(admitted, member, "read")?, bytes);
     assert_eq!(archive.custody_resolve(admitted, member, "read")?, bytes);
-    assert!(archive.resolve_head(withheld, member, "audit").is_err());
+    assert!(archive.resolve(withheld, member, "audit").is_err());
     Ok(())
 }
 
@@ -3268,7 +3266,7 @@ fn current_prospective_review_binds_the_named_plan_and_live_timing_witness() -> 
     req.standing = ReviewStanding::Historical;
     assert_eq!(run(&req)?, eligible);
     // A replay with a small scan budget cannot hide a prior challenge.
-    let arg = db.read_head(req.horizon, valid, "read")?.one("argument")?;
+    let arg = db.read(req.horizon, valid, "read")?.one("argument")?;
     let origin = fixture::sign(&db, arg, scope, "data-origin", 1)?;
     let later = db.snapshot_id("challenged authority", Default::default())?;
     let mut q = fixture::query(claim, policy, &[arg])?;

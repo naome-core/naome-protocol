@@ -417,17 +417,13 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn read(&self, id: Id) -> Result<Document> {
-        self.read_for(id, "read")
+        Archive::read_with(id, |key| Ok(self.resolve(key)?.0))
     }
 
     pub(crate) fn read_with_binding(&self, id: Id) -> Result<(Document, Id)> {
         let (bytes, access) = self.resolve(id)?;
         let document = Archive::decode_document(&bytes, |key| Ok(self.resolve(key)?.0))?;
         Ok((document, access))
-    }
-
-    pub(crate) fn read_for(&self, id: Id, purpose: &str) -> Result<Document> {
-        Archive::read_document_for(id, purpose, |key, usage| self.resolve_for(key, usage))
     }
 
     pub(crate) fn read_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Document> {
@@ -970,18 +966,6 @@ impl Archive {
         self.active_manifest(head)?.id()
     }
 
-    /// Resolve and decode both the record and its profile against the same inventory and custody cut.
-    pub fn read_head(&self, head: Id, id: Id, purpose: &str) -> Result<crate::profile::Document> {
-        self.with_read_view(|| {
-            Archive::read_document_for(id, purpose, |input, usage| {
-                self.point_member(head, input, usage)
-            })
-        })
-    }
-
-    pub fn resolve_head(&self, head: Id, id: Id, purpose: &str) -> Result<Vec<u8>> {
-        self.with_read_view(|| Ok(self.point_member(head, id, purpose)?.0))
-    }
     pub fn head(&self, id: Id) -> Result<Snapshot> {
         self.active_manifest(id)?.load(&self.db)
     }
@@ -1083,7 +1067,7 @@ mod tests {
         let deposit = || -> Result<_> {
             let id = archive.blob(&payload, Id::blob(PUBLIC))?.id;
             let head = archive.snapshot_id("batch", BTreeSet::new())?;
-            assert_eq!(archive.resolve_head(head, id, "read")?, payload);
+            assert_eq!(archive.resolve(head, id, "read")?, payload);
             assert!(peer.head(head).is_err());
             Ok((head, id))
         };
@@ -1096,13 +1080,13 @@ mod tests {
                 .capture(&payload[..], "text/plain", 32, Id::blob(PUBLIC))
                 .is_err()
         );
-        assert_eq!(archive.resolve_head(head, id, "read")?, payload);
+        assert_eq!(archive.resolve(head, id, "read")?, payload);
         batch.rollback()?;
         assert!(archive.raw(id)?.is_none() && archive.head(head).is_err());
         let retry = archive.db.unchecked_transaction()?;
         assert_eq!(deposit()?, (head, id));
         retry.commit()?;
-        assert_eq!(peer.resolve_head(head, id, "read")?, payload);
+        assert_eq!(peer.resolve(head, id, "read")?, payload);
         Ok(())
     }
 

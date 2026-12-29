@@ -136,8 +136,9 @@ mod publication {
 
     fn render() -> BTreeMap<String, (&'static [u8], Vec<u8>)> {
         let mut spec: Value = serde_json::from_slice(SPECIFICATION).unwrap();
-        let mut caps =
-            serde_json::from_slice::<Value>(&run(&["capabilities"])).unwrap()["data"].take();
+        let mut caps = serde_json::from_slice::<Value>(&run(&["describe", "--capabilities"]))
+            .unwrap()["data"]
+            .take();
         assert_eq!(caps["specification"]["path"], SPECIFICATION_PATH);
         assert_eq!(
             caps["specification"]["id"],

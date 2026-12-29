@@ -175,7 +175,7 @@ mod tests {
             .head;
         archive.blob(bytes, public)?;
         assert!(archive.custody_resolve(source, member, "read").is_err());
-        assert!(archive.resolve_head(source, member, "read").is_err());
+        assert!(archive.resolve(source, member, "read").is_err());
         assert!(archive.inventory_reader(source)?.readable(member).is_err());
         assert_eq!(
             archive
@@ -185,11 +185,11 @@ mod tests {
         );
         let review = archive.joint_snapshot([source].into())?;
         assert!(archive.head(review)?.objects.contains(&member));
-        assert!(archive.resolve_head(review, member, "read").is_err());
+        assert!(archive.resolve(review, member, "read").is_err());
         assert!(archive.custody_resolve(review, member, "read").is_err());
         let local = archive.snapshot_id("separate local cut", Default::default())?;
         let combined = archive.joint_snapshot([source, local].into())?;
-        assert_eq!(archive.resolve_head(combined, member, "read")?, bytes);
+        assert_eq!(archive.resolve(combined, member, "read")?, bytes);
         Ok(())
     }
 }

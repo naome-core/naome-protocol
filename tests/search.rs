@@ -262,7 +262,7 @@ fn restored_stale_pages_and_cursors_do_not_cross_permission_changes() -> Result<
         "INSERT INTO search_indexes SELECT * FROM saved;
                        INSERT INTO search_pages SELECT * FROM pages;",
     )?;
-    db.read_head(head, cursor.record, "read")?;
+    db.read(head, cursor.record, "read")?;
     assert_eq!(
         db.search(head, &plans, Some(cursor))
             .unwrap_err()
@@ -494,9 +494,9 @@ fn method_pairs_witnesses_corrections_and_independent_changes_follow_the_graph()
         assert_eq!(hits, *expected);
         for hit in hits {
             for link in hit.links {
-                let owner = db.read_head(after, link.source, "read")?;
+                let owner = db.read(after, link.source, "read")?;
                 assert_eq!(owner.inputs[link.input].target, link.target);
-                db.resolve_head(after, link.target, "read")?;
+                db.resolve(after, link.target, "read")?;
             }
         }
     }
@@ -737,7 +737,7 @@ fn equal_size_partial_cuts_cannot_exchange_search_state() -> Result<()> {
     query.limit = 1;
     let cursor = first.search(head, &query, None)?.after.unwrap();
     assert_eq!(cursor.record, ids[0]);
-    second.read_head(head, cursor.record, "read")?;
+    second.read(head, cursor.record, "read")?;
     assert_eq!(
         second
             .search(head, &query, Some(cursor))
@@ -889,8 +889,8 @@ fn reconstructed_backlinks_do_not_widen_a_partially_admitted_parent() -> Result<
     // admission still does not supply the parent's missing owners.
     assert_eq!(db.custody_head(head)?.opaque, 0);
     for &plan in &plans {
-        assert!(db.read_head(head, plan, "read").is_err());
-        db.read_head(child, plan, "read")?;
+        assert!(db.read(head, plan, "read").is_err());
+        db.read(child, plan, "read")?;
     }
     for indexed in [false, true] {
         if indexed {

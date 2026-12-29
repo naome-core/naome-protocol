@@ -620,7 +620,7 @@ fn recorded_fields_preserve_access_to_the_input_and_rights_of_all_sources() -> R
     let peer = Archive::memory()?;
     peer.merge_head(&db, after)?;
     assert!(peer.replay_assessment(&peer.head(after)?, receipt)?.matches);
-    assert!(peer.resolve_head(after, receipt, "audit").is_err());
+    assert!(peer.resolve(after, receipt, "audit").is_err());
     let review = review_request(
         before,
         after,
@@ -757,7 +757,7 @@ fn withdrawals_need_a_surviving_notice_signature() -> Result<()> {
         json!([fixture::public_key(9), fixture::public_key(8)]);
     query.policy = a.document(&policy, Id::blob(PUBLIC))?;
     let argument = query.arguments[0];
-    let plan = a.read_head(case.s0, argument, "read")?.one("plan")?;
+    let plan = a.read(case.s0, argument, "read")?.one("plan")?;
     let origin = fixture::sign(&a, argument, SCOPE, "data-origin", 7)?;
     let notice = fixture::bar(
         &a,
@@ -1229,7 +1229,7 @@ fn correction_evidence_withdrawals_use_the_measurement_context() -> Result<()> {
 fn an_unresolved_counter_notice_is_reported_only_without_a_surviving_alternative() -> Result<()> {
     let (a, case) = support::seeded()?;
     let mut query = threshold_query(&a, &case)?;
-    let mut policy = a.read_head(
+    let mut policy = a.read(
         a.snapshot_id("new policy", Default::default())?,
         query.policy,
         "read",
@@ -1962,7 +1962,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
 {
     let (sender, case) = support::seeded()?;
     let direct = &case.queries[2];
-    let mut policy = sender.read_head(case.s0, case.policy, "read")?;
+    let mut policy = sender.read(case.s0, case.policy, "read")?;
     policy
         .fields
         .get_mut("keys")
@@ -1974,7 +1974,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
     let notice = fixture::notice(&sender, case.calibration, 80, 1)?;
     let horizon = sender.snapshot_id("same signed notice under both policies", [case.s0].into())?;
     // The recorded change cites the same gauge but uses no calibration adjustment.
-    let argument = sender.read_head(horizon, direct.arguments[0], "read")?;
+    let argument = sender.read(horizon, direct.arguments[0], "read")?;
     let raw = fixture::bar(
         &sender,
         Kind::Claim,
@@ -1982,7 +1982,7 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
         vec![],
     )?;
     let arg = raw_argument(&sender, raw, argument.roles("reading").next().unwrap(), 1)?;
-    let mut issuer = sender.read_head(case.s0, case.policy, "read")?;
+    let mut issuer = sender.read(case.s0, case.policy, "read")?;
     for p in [&mut issuer, &mut policy] {
         p.inputs.push(link("admit-argument", arg));
     }

@@ -200,7 +200,7 @@ def assessments(p, study, work, call, horizon):
     saved = call("study", "snapshot", "receipts")
     for i, case in enumerate(study["cases"]):
         path = work / study["name"] / f"receipt-{i}"
-        call("study", "resolve", saved, case["id"], path)
+        call("study", "show", saved, case["id"], "--output", path)
         raw = path.read_bytes()
         require(raw.hex() == case["receipt_hex"], f"receipt bytes: {case['name']}")
         original = entry(raw, case["access"], 0)

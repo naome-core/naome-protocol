@@ -224,7 +224,7 @@ fn post_build_units_and_median_travel_by_verified_pages_and_replay() -> Result<(
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let [sender, reader] = Client::pair(root);
-    let capabilities = sender.call(&["capabilities"])?;
+    let capabilities = sender.call(&["describe", "--capabilities"])?;
     let scope = capabilities["science"]["scope"].as_str().unwrap();
     let role = capabilities["science"]["rule_role"].as_str().unwrap();
     assert_eq!(
@@ -415,7 +415,7 @@ fn an_imported_relation_and_checker_need_independent_admission_even_after_replay
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let [sender, reader] = Client::pair(root);
-    let capabilities = sender.call(&["capabilities"])?;
+    let capabilities = sender.call(&["describe", "--capabilities"])?;
     let science = &capabilities["science"];
     for name in ["datatype", "assumption", "evaluator"] {
         assert!(
@@ -560,7 +560,7 @@ fn the_recipient_selects_the_machine_and_replays_a_typed_comparison() -> Result<
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let [sender, reader] = Client::pair(root);
-    let caps = sender.call(&["capabilities"])?;
+    let caps = sender.call(&["describe", "--capabilities"])?;
     let spec = &caps["science"];
     assert!(
         spec["definition_types"]
@@ -760,7 +760,7 @@ fn a_recipient_can_regenerate_a_theoretical_plan_without_an_action_catalog() -> 
     let [sender, reader] = Client::pair(dir.path());
     let owner = sender.blob("owner", "Research group")?;
     let source = sender.blob("method", "Study the next dimension after the observed one.")?;
-    let caps = sender.call(&["capabilities"])?;
+    let caps = sender.call(&["describe", "--capabilities"])?;
     let science = &caps["science"];
     let define = sender.definitions(
         "conjectures",
@@ -850,6 +850,7 @@ fn encoded_source_limits_are_independent_of_storage_layout() -> Result<()> {
     let blob = author.blob("sample", "xABy")?;
     let file: String = serde_json::from_value(author.call(&[
         "capture",
+        "file",
         "sample",
         "text/plain",
         "--chunk-size",

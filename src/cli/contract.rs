@@ -242,7 +242,7 @@ pub(super) fn selected(mut cmd: &Command, mut args: &ArgMatches) -> Result<Opera
 
 pub(super) fn capabilities() -> Value {
     json!({
-        "discovery": ["describe"], "module":"cli",
+        "discovery": ["describe"], "runtime": ["describe", "--capabilities"], "module":"cli",
         "report":{"result":"ResultReport","failure":"FailureReport","raw":"--raw"},
         "exits":{"success":0,"failed":1,"invalid_arguments":2},
         "references":{
@@ -285,8 +285,6 @@ struct CommandInfo {
     kind: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     children: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    aliases: Vec<String>,
     arguments: Vec<Argument>,
     about: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -328,8 +326,6 @@ struct ArgumentInfo {
     position: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     short: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    aliases: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     global: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -400,8 +396,8 @@ pub(super) fn describe(root: &mut Command, path: &[String]) -> Result<CommandTre
         shared,
         specification_id: Id::blob(crate::SPECIFICATION),
         metadata_defaults: json!({
-            "command":{"children":[],"aliases":[]},
-            "argument":{"position":null,"short":null,"aliases":[],"global":false,"required":false,
+            "command":{"children":[]},
+            "argument":{"position":null,"short":null,"global":false,"required":false,
                         "repeatable":false,"min_values":DEFAULT_COUNT,"max_values":DEFAULT_COUNT,
                         "value_names":[],"defaults":[],"choices":[],"conflicts":[],
                         "requires":[],"required_unless":[]}
@@ -462,7 +458,6 @@ fn visit(cmd: &Command, path: &mut Vec<String>, tree: &mut CommandTree) -> Resul
                 })
             })
             .collect::<Result<_>>()?,
-        aliases: cmd.get_all_aliases().map(str::to_owned).collect(),
         about: cmd.get_about().map(ToString::to_string),
         operation: contract.map(|c| c.base),
         when_present,
@@ -533,18 +528,6 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
     Ok(ArgumentInfo {
         position: arg.get_index(),
         short: arg.get_short().map(|c| format!("-{c}")),
-        aliases: arg
-            .get_all_aliases()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|n| format!("--{n}"))
-            .chain(
-                arg.get_all_short_aliases()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|n| format!("-{n}")),
-            )
-            .collect(),
         global: arg.is_global_set(),
         required: arg.is_required_set(),
         repeatable: matches!(arg.get_action(), ArgAction::Append),

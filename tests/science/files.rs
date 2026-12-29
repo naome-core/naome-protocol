@@ -547,7 +547,7 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
         checked(db, head, &q, Standing::Supported)?;
         checked(db, now, &q, Standing::Unresolved)?;
         for id in [prior, private] {
-            assert!(db.resolve_head(head, id, "audit").is_err());
+            assert!(db.resolve(head, id, "audit").is_err());
             assert_eq!(review(db, head, id, ReviewStanding::Current)?, None);
         }
         assert_eq!(

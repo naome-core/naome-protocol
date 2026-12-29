@@ -308,7 +308,7 @@ fn fresh_inventory_requires_a_surviving_attestation_and_occurrence() -> Result<(
     let head = archive.snapshot_id("inventory reissued", [head].into())?;
     assert!(archive.assess_and_deposit(head, &query)?.1.horizon_complete);
     assert!(archive.replay_local_assessment(historical)?.matches);
-    let manifest = archive.read_head(head, first, "read")?.one("inventory")?;
+    let manifest = archive.read(head, first, "read")?.one("inventory")?;
     let (manifest_withdrawal, _) = retire(manifest)?;
     required.required_notices = vec![withdrawal, signature_withdrawal, manifest_withdrawal];
     let enclosed = archive.snapshot("reissued with required notices", [head].into())?;

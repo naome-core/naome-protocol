@@ -43,13 +43,12 @@ fn inspect(
     assert_eq!(node["path"], json!(path));
     let children: Vec<_> = cmd.get_subcommands().map(clap::Command::get_name).collect();
     assert_eq!(node["children"], json!(children));
-    assert_eq!(
-        node["aliases"],
-        json!(cmd.get_all_aliases().collect::<Vec<_>>())
-    );
+    assert!(cmd.get_all_aliases().next().is_none());
     let args = node["arguments"].as_array().unwrap();
     assert_eq!(args.len(), cmd.get_arguments().count());
     for (arg, slot) in cmd.get_arguments().zip(args) {
+        assert!(arg.get_all_aliases().unwrap_or_default().is_empty());
+        assert!(arg.get_all_short_aliases().unwrap_or_default().is_empty());
         let name = arg
             .get_long()
             .map(|s| format!("--{s}"))
@@ -153,7 +152,7 @@ fn inspect(
 fn discovery_covers_the_executable_parser_and_its_resolved_contracts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let caps = client(root).run(&["capabilities"])?;
+    let caps = client(root).run(&["describe", "--capabilities"])?;
     let discovery = caps["cli"]["discovery"][0].as_str().unwrap();
     let module = caps["cli"]["module"].as_str().unwrap();
     let spec = client(root).run(&["specification", "--module", module, "--resolve"])?;
@@ -195,7 +194,7 @@ fn discovery_covers_the_executable_parser_and_its_resolved_contracts() -> Result
         failure["available"]
             .as_array()
             .unwrap()
-            .contains(&json!("review"))
+            .contains(&json!("trace"))
     );
     assert_eq!(std::fs::read_dir(root)?.count(), 0);
     Ok(())
@@ -216,7 +215,7 @@ fn discovery_exposes_selection_rules_in_argv_spelling() -> Result<()> {
     );
     assert_eq!(cmd["when_present"]["argument"], "--continue");
     assert_eq!(cmd["when_present"]["operation"]["archive"], "write");
-    let review = client(root).run(&["describe", "custody", "review"])?;
+    let review = client(root).run(&["describe", "custody", "trace"])?;
     let cmd = &review["commands"][0];
     assert_eq!(cmd["operation"]["archive"], "none");
     assert_eq!(cmd["when_present"]["argument"], "--receipt");
@@ -228,7 +227,7 @@ fn discovery_exposes_selection_rules_in_argv_spelling() -> Result<()> {
 fn report_preserves_native_values_and_directs_an_exchange_and_scan() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let caps = client(root).run(&["capabilities"])?;
+    let caps = client(root).run(&["describe", "--capabilities"])?;
     let option = caps["cli"]["report"]["raw"].as_str().unwrap();
     let run = |db: &str, args: &[&str]| client(root).report(&[&["--db", db][..], args].concat());
     let source = |args: &[&str]| run("source.nao", args);
@@ -241,7 +240,7 @@ fn report_preserves_native_values_and_directs_an_exchange_and_scan() -> Result<(
     let blob = source(&["blob", "sample"])?;
     let payload = blob["data"]["id"].as_str().unwrap();
     for media in ["text/plain", "application/octet-stream"] {
-        let captured = source(&["capture", "sample", media])?;
+        let captured = source(&["capture", "file", "sample", media])?;
         assert_eq!(captured["effect"], "deposited");
         assert_eq!(captured["status"], "complete");
     }
@@ -280,7 +279,7 @@ fn report_preserves_native_values_and_directs_an_exchange_and_scan() -> Result<(
     assert_eq!(next["data"]["examined"], 1);
     assert_ne!(first["data"]["ids"], next["data"]["ids"]);
 
-    let written = source(&["resolve", head, payload, "copy"])?;
+    let written = source(&["show", head, payload, "--output", "copy"])?;
     assert_eq!(
         written,
         json!({"status":"complete","next_action":"none","effect":"file_published","data":null})
@@ -292,7 +291,10 @@ fn report_preserves_native_values_and_directs_an_exchange_and_scan() -> Result<(
     assert_eq!(refused["status"], "open");
     assert_eq!(refused["effect"], "none");
     assert_eq!(refused["data"]["availability"], "withdrawn");
-    let peer = run("peer.nao", &["resolve", head, payload, "independent"])?;
+    let peer = run(
+        "peer.nao",
+        &["show", head, payload, "--output", "independent"],
+    )?;
     assert_eq!(peer["effect"], "file_published");
     for args in [
         &["--report", "status"][..],
@@ -379,7 +381,7 @@ fn interrupted_custody_capture_reports_the_committed_prefix_on_each_retry() -> R
     std::fs::write(root.join("input"), bytes)?;
     let capture = || -> Result<Value> {
         let error = client(root).invoke(&[
-            "--db", "lab.nao", "custody", "capture", "site", stream, "input", "--parent", parent,
+            "--db", "lab.nao", "capture", "stream", "site", stream, "input", "--parent", parent,
         ])?;
         cli::failure(&error)
     };
@@ -393,12 +395,12 @@ fn interrupted_custody_capture_reports_the_committed_prefix_on_each_retry() -> R
     assert_eq!(progress["start_offset"], 0);
     assert_eq!(progress["end_offset"], BATCH_BYTES);
     assert_eq!(capture()?["stream_progress"], *progress);
-    let tips = run(&["custody", "tips", "site", "--limit", "1"])?;
+    let tips = run(&["history", "--tips", "site", "--limit", "1"])?;
     assert_eq!(tips["data"], json!([progress["head"]]));
     assert_eq!(tips["resume"]["value"], progress["head"]);
     let last = run(&[
-        "custody",
-        "tips",
+        "history",
+        "--tips",
         "site",
         "--after",
         progress["head"].as_str().unwrap(),
@@ -466,7 +468,7 @@ fn validate_source_bytes_and_custody_batches_before_publication() -> Result<()> 
         assert!(!root.join("new.nao").exists());
         Ok(())
     };
-    let caps = client(root).run(&["capabilities"])?;
+    let caps = client(root).run(&["describe", "--capabilities"])?;
     let tree = client(root).run(&["describe", "snapshot"])?;
     let limit = argument(&tree["commands"][0], "source")["maximum_bytes"]
         .as_u64()
@@ -524,8 +526,8 @@ fn scan_failures_match_discovered_limits_and_preserve_the_snapshot() -> Result<(
     for (path, args) in [
         (&["question"][..], vec!["question", pin]),
         (
-            &["custody", "review"],
-            vec!["custody", "review", "sources", pin],
+            &["custody", "trace"],
+            vec!["custody", "trace", "sources", pin],
         ),
     ] {
         let description = run(&[&["describe"][..], path].concat())?;
@@ -558,7 +560,7 @@ fn scan_failures_match_discovered_limits_and_preserve_the_snapshot() -> Result<(
 fn wire_reports_the_limit_separately_from_invalid_encoding() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let bounds = client(root).run(&["capabilities"])?["wire_limits"].clone();
+    let bounds = client(root).run(&["describe", "--capabilities"])?["wire_limits"].clone();
     let mut nested = vec![0x81; bounds["depth"].as_u64().unwrap() as usize + 1];
     nested.push(0);
     for (bytes, code) in [

@@ -33,35 +33,6 @@ pub(super) enum Command {
         #[arg(long)]
         parent: Option<HeadRef>,
     },
-    /// Capture a file in committed batches. Retry with the same file, parent and offset.
-    /// length and sha256 describe the input file. start_offset and end_offset locate its bytes.
-    #[command(add = Contract::new(
-        ArchiveAccess::Write, Effect::StreamAppended, Retry::UseOriginalParent, "StreamCapture"
-    ))]
-    Capture {
-        #[arg(add = ByteRange::SOURCE)]
-        source: String,
-        stream: Id,
-        #[arg(add = FileRole::Bytes)]
-        file: PathBuf,
-        #[arg(long)]
-        parent: HeadRef,
-        /// Continue at this exact byte offset. Without it, the stream must be empty at the parent.
-        #[arg(long, add = Quantity::BYTES, implicit = 0)]
-        append_at: Option<u64>,
-        /// Block access policy. Defaults to the stream descriptor’s policy at the parent head.
-        #[arg(long, implicit = "stream_policy")]
-        access: Option<Id>,
-    },
-    /// List private branch tips for one local source.
-    #[command(add = Contract::read("IdList"))]
-    Tips {
-        source: String,
-        #[arg(long)]
-        after: Option<Id>,
-        #[arg(long, default_value_t = 100, add = Quantity::HEADS)]
-        limit: usize,
-    },
     /// Inspect a locally retained structural review receipt.
     #[command(add = Contract::read("CustodyReceipt"))]
     Receipt { id: Id },
@@ -73,23 +44,12 @@ pub(super) enum Command {
         #[arg(long)]
         manifest: bool,
     },
-    /// Read exactly the selected byte range into a new file.
-    #[command(add = Contract::publish("Empty"))]
-    Range {
-        head: HeadRef,
-        stream: Id,
-        #[arg(add = Quantity::BYTES)]
-        offset: u64,
-        #[arg(add = Quantity("bytes", Some(0), Some(BATCH_BYTES)))]
-        length: usize,
-        #[arg(add = FileRole::NewFile)]
-        output: PathBuf,
-    },
-    /// Trace declared dependents within a pinned federation specified as [{head,db}].
+    /// Trace structural dependencies or corrections across pinned archives [{head,db}].
+    /// Use review for the scientific assessment of a receipt.
     /// An open result gives a reason code. source_errors identifies heads whose archive could not be opened.
     #[command(add = Contract::independent("CustodyReview")
         .when("receipt", Contract::new(ArchiveAccess::CreateOrWrite, Effect::ReceiptSaved, Retry::RepeatIdentical, "SavedCustodyReview")))]
-    Review {
+    Trace {
         /// JSON federation file, or - for standard input.
         #[arg(add = FileRole::Json { schema: "CustodySources" })]
         sources: PathBuf,
@@ -130,7 +90,7 @@ struct ReviewResponse<'a> {
 }
 
 #[derive(Serialize)]
-struct StreamCapture {
+pub(super) struct StreamCapture {
     blocks: u64,
     end_offset: u64,
     head: Id,
@@ -150,7 +110,7 @@ pub(super) struct StreamProgress {
     end_offset: u64,
 }
 
-fn capture(
+pub(super) fn capture_stream(
     db: &Archive,
     source: &str,
     initial: Id,
@@ -227,7 +187,7 @@ fn capture(
 pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()> {
     let reader = || Archive::open_for_read(db_path);
     match command {
-        Command::Review {
+        Command::Trace {
             sources,
             corrections,
             receipt,
@@ -355,29 +315,6 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
                 db.custody_append(&source, parent, &items)
             })?)
         }
-        Command::Capture {
-            source,
-            parent,
-            stream,
-            file,
-            access,
-            append_at,
-        } => {
-            let db = Archive::open_existing(db_path)?;
-            let parent = db.resolve_head_ref(&parent)?;
-            effect.print(capture(
-                &db, &source, parent, stream, &file, access, append_at,
-            )?)
-        }
-        Command::Tips {
-            source,
-            after,
-            limit,
-        } => {
-            let tips = reader()?.custody_tips(&source, after, limit)?;
-            let resume = tips.last().filter(|_| tips.len() == limit);
-            effect.send(&tips, Decision::page(resume))
-        }
         Command::Receipt { id } => {
             use serde::Deserialize;
             let bytes = reader()?.custody_receipt(id)?;
@@ -403,20 +340,6 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
                 };
                 effect.send(&descriptor, decision)
             }
-        }
-        Command::Range {
-            head,
-            stream,
-            offset,
-            length,
-            output: path,
-        } => {
-            let db = reader()?;
-            output(
-                &path,
-                &db.at_head(&head, |head| db.custody_range(head, stream, offset, length))?,
-            )?;
-            effect.print(())
         }
     }
 }

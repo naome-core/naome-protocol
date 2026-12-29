@@ -99,12 +99,12 @@ fn generate_experiments_from_observations_across_archives() -> Result<()> {
         let recipient = Archive::memory()?;
         let imported = recipient.merge_head(db, revised.id()?)?;
         assert_eq!(
-            recipient.read_head(imported, original, "audit")?,
+            recipient.read(imported, original, "audit")?,
             read(question)?
         );
-        assert_eq!(recipient.read_head(imported, id, "read")?, widened);
-        assert!(recipient.read_head(imported, id, "audit").is_err());
-        assert!(recipient.read_head(imported, reissued, "audit").is_err());
+        assert_eq!(recipient.read(imported, id, "read")?, widened);
+        assert!(recipient.read(imported, id, "audit").is_err());
+        assert!(recipient.read(imported, reissued, "audit").is_err());
         ids.push((generated, trace.fields));
     }
     assert_eq!(ids[0], ids[1]);

@@ -161,13 +161,15 @@ impl Archive {
     }
 
     #[cfg(feature = "cli")]
-    pub(crate) fn working_record_ref(&self, record: &RecordRef) -> Result<Id> {
-        if let Selector::Exact(id) = record.0 {
+    pub(crate) fn history_record(&self, pin: Option<HeadRef>, record: RecordRef) -> Result<Id> {
+        // A literal ID needs no working tip. Always validate an explicit selector.
+        if pin.is_none()
+            && let Selector::Exact(id) = record.0
+        {
             return Ok(id);
         }
-        self.at_head(&HeadRef::default(), |head| {
-            self.resolve_record_ref(head, record, "read")
-        })
+        let head = self.active_manifest_id(self.resolve_head_ref(&pin.unwrap_or_default())?)?;
+        self.resolve_record_ref(head, &record, "read")
     }
 
     /// Only commands that already support unsealed local reads use this namespace.

@@ -32,14 +32,14 @@ fn a_full_parent_seals_only_new_catalog_rows_and_withdrawal_starts_a_new_cut() -
     assert_eq!(descriptor.delta.len(), 1);
     assert_eq!(descriptor.delta[0].id, added);
     assert_eq!(a.snapshot_id("lab", [continued].into())?, child);
-    assert!(a.resolve_head(base, added, "read").is_err());
-    assert_eq!(a.resolve_head(child, retained, "read")?, b"before");
+    assert!(a.resolve(base, added, "read").is_err());
+    assert_eq!(a.resolve(child, retained, "read")?, b"before");
     a.withdraw(added)?;
     let next = a.snapshot_id("lab", [child].into())?;
     assert_ne!(a.custody_head(next)?.parent, Some(child));
     assert!(!a.head(next)?.objects.contains(&added));
     assert!(a.head(child)?.objects.contains(&added));
-    assert!(a.resolve_head(child, added, "read").is_err());
+    assert!(a.resolve(child, added, "read").is_err());
 
     a.withdraw(a.blob(b"second withdrawal before sealing", public)?.id)?;
     let settled = a.continue_snapshot("lab")?;
@@ -70,7 +70,7 @@ fn cli_admits_and_transfers_a_large_single_logical_payload() -> Result<()> {
     let source = Archive::open(origin)?;
     let receiver = Archive::memory()?;
     receiver.merge_head(&source, head)?;
-    assert_eq!(receiver.resolve_head(head, id, "read")?, data);
+    assert_eq!(receiver.resolve(head, id, "read")?, data);
     Ok(())
 }
 
@@ -82,7 +82,7 @@ fn continuation_reuses_a_unique_full_tip_and_refuses_ambiguity() -> Result<()> {
     let raw = a.blob(b"second", Id::blob(PUBLIC))?.id;
     let second = a.continue_snapshot("local")?;
     assert_eq!(a.custody_head(second)?.parent, Some(first));
-    assert_eq!(a.resolve_head(second, raw, "read")?, b"second");
+    assert_eq!(a.resolve(second, raw, "read")?, b"second");
     assert_eq!(a.continue_snapshot("local")?, second);
     a.custody_append(
         "local",
@@ -125,8 +125,8 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
     let captured = run(
         "a.nao",
         &[
-            "custody",
             "capture",
+            "stream",
             "lab",
             &stream.to_string(),
             "blocks",
@@ -183,7 +183,7 @@ fn cli_captures_sixteen_blocks_in_one_child_and_exchanges_a_single_member() -> R
     assert_eq!(run("c.nao", &["merge", "--source", "a.nao", head])?, merged);
     let c = Archive::open_for_read(dir.path().join("c.nao"))?;
     assert_eq!(c.custody_range(head.parse()?, stream, 0, data.len())?, data);
-    assert_eq!(b.resolve_head(head.parse()?, stream, "read")?, payload);
+    assert_eq!(b.resolve(head.parse::<Id>()?, stream, "read")?, payload);
     assert!(b.head(head.parse()?).is_err());
     Ok(())
 }
@@ -213,9 +213,9 @@ fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -
     assert_eq!(other.ids, [denied]);
     let head = view.id()?;
     for (purpose, expected) in [("audit", vec![allowed]), ("other", vec![])] {
-        assert!(db.read_head(head, denied, purpose).is_err());
+        assert!(db.read(head, denied, purpose).is_err());
         assert_eq!(
-            db.read_head(head, allowed, purpose).is_ok(),
+            db.read(head, allowed, purpose).is_ok(),
             !expected.is_empty()
         );
         let full = db.search_records(&view, &Filter::All(vec![]), purpose, 7, None)?;
@@ -232,7 +232,7 @@ fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -
         Default::default(),
     )?;
     let peer = Archive::open_for_read(&file)?;
-    assert!(peer.read_head(head, allowed, "audit").is_err());
+    assert!(peer.read(head, allowed, "audit").is_err());
     assert_eq!(
         peer.search_records(head, &Filter::All(vec![]), "audit", 7, None)?
             .excluded,
@@ -345,7 +345,7 @@ fn continuation_follows_a_rebuilt_full_seal_but_rejects_a_real_fork() -> Result<
     let added = a.blob(b"next", public)?.id;
     let next = a.continue_snapshot("local")?;
     assert_eq!(a.custody_head(next)?.parent, Some(rebuilt));
-    assert_eq!(a.resolve_head(next, added, "read")?, b"next");
+    assert_eq!(a.resolve(next, added, "read")?, b"next");
     a.snapshot_id("local", [old].into())?;
     assert!(a.continue_snapshot("local").is_err());
     Ok(())

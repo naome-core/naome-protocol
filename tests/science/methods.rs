@@ -773,7 +773,7 @@ fn an_explicit_non_score_claim_keeps_the_ordinary_result() -> Result<()> {
         let saved = s.db.snapshot_id("receipts", Default::default())?;
         assert!(
             !s.db
-                .read_head(saved, receipt, "read")?
+                .read(saved, receipt, "read")?
                 .fields
                 .contains_key("score_only")
         );

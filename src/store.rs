@@ -538,12 +538,14 @@ impl Archive {
         }
         Ok(item)
     }
-    pub fn resolve(&self, s: &Snapshot, id: Id, purpose: &str) -> Result<Vec<u8>> {
-        self.with_read_view(|| {
-            InventoryReader::materialized(self, s)
-                .resolve_for(id, purpose)
-                .map(|(bytes, _)| bytes)
-        })
+    /// Return the verified member bytes. A point grant requires its exact head and read purpose.
+    pub fn resolve<'a>(
+        &self,
+        pin: impl Into<Inventory<'a>>,
+        id: Id,
+        purpose: &str,
+    ) -> Result<Vec<u8>> {
+        self.with_read_view(|| Ok(self.member(pin.into(), id, purpose)?.0))
     }
 
     pub(crate) fn resolve_local(&self, id: Id) -> Result<Vec<u8>> {
@@ -570,8 +572,17 @@ impl Archive {
         );
         Ok(())
     }
-    pub fn read(&self, s: &Snapshot, id: Id, purpose: &str) -> Result<Document> {
-        self.with_read_view(|| InventoryReader::materialized(self, s).read_for(id, purpose))
+    /// Decode both the record and its profile within the same access scope.
+    pub fn read<'a>(
+        &self,
+        pin: impl Into<Inventory<'a>>,
+        id: Id,
+        purpose: &str,
+    ) -> Result<Document> {
+        let pin = pin.into();
+        self.with_read_view(|| {
+            Self::read_document_for(id, purpose, |key, usage| self.member(pin, key, usage))
+        })
     }
 
     fn read_document_for(
