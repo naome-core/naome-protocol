@@ -85,13 +85,18 @@ impl Default for HeadRef {
 }
 
 impl Archive {
-    fn matching_heads(&self, prefix: &str) -> Result<Vec<Id>> {
-        let mut q = self
+    fn candidates(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<Id>> {
+        Ok(self
             .db
-            .prepare_cached("SELECT id FROM heads WHERE id>=?1 AND id<?2 ORDER BY id LIMIT 2")?;
-        Ok(
-            q.query_map(params![prefix, format!("{prefix}g")], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?,
+            .prepare_cached(sql)?
+            .query_map(values, |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn matching_heads(&self, prefix: &str) -> Result<Vec<Id>> {
+        self.candidates(
+            "SELECT id FROM heads WHERE id>=?1 AND id<?2 ORDER BY id LIMIT 2",
+            params![prefix, format!("{prefix}g")],
         )
     }
 
@@ -114,37 +119,29 @@ impl Archive {
     /// Prefixes select registered manifests, never point-only or linked receipt witnesses.
     pub fn resolve_head_ref(&self, selector: &HeadRef) -> Result<Id> {
         self.with_read_view(|| {
-            let id = match &selector.0 {
+            let (matches,missing) = match &selector.0 {
                 Selector::Exact(id) => return Ok(*id),
-                Selector::Prefix(prefix) => match self.matching_heads(prefix)?.as_slice() {
-                    [id] => *id,
-                    [] => return Err(ArchiveError::UnknownSnapshot.into()),
-                    _ => return Err(ArchiveError::AmbiguousHeadReference.into()),
-                },
+                Selector::Prefix(prefix) => (self.matching_heads(prefix)?, ArchiveError::UnknownSnapshot),
                 Selector::Tip(source) => {
                     // Partial imports are never allowed to displace a local working tip.
-                    let mut q = self.db.prepare_cached(
+                    let mut tips = self.candidates(
                         "SELECT head FROM custody_tips t
                          WHERE (?1 IS NULL OR source=?1) AND NOT EXISTS (
                            SELECT 1 FROM archive_seal_parents p
                            WHERE p.source=t.source AND p.parent=t.head
-                         ) LIMIT 2",
-                    )?;
-                    let mut ids = q.query_map([source], |row| row.get(0))?;
-                    if let Some(id) = ids.next().transpose()? {
-                        ensure!(ids.next().transpose()?.is_none(), ArchiveError::AmbiguousHeadReference);
-                        id
-                    } else {
-                        let mut q = self.db.prepare_cached(
+                         ) LIMIT 2", [source])?;
+                    if tips.is_empty() {
+                        tips=self.candidates(
                             "SELECT id FROM heads WHERE NOT local AND
-                             (?1 IS NULL OR json_extract(CAST(manifest AS TEXT),'$.source')=?1) LIMIT 2",
-                        )?;
-                        let mut imports = q.query_map([source], |row| row.get(0))?;
-                        let first = imports.next().transpose()?.context(ArchiveError::NoSnapshot)?;
-                        ensure!(imports.next().transpose()?.is_none(), ArchiveError::AmbiguousHeadReference);
-                        first
+                             (?1 IS NULL OR json_extract(CAST(manifest AS TEXT),'$.source')=?1) LIMIT 2", [source])?;
                     }
+                    (tips, ArchiveError::NoSnapshot)
                 }
+            };
+            let id = match matches.as_slice() {
+                [id]=>*id,
+                []=>return Err(missing.into()),
+                _=>return Err(ArchiveError::AmbiguousHeadReference.into()),
             };
             self.active_manifest(id)?;
             Ok(id)
@@ -176,27 +173,21 @@ impl Archive {
     /// Only commands that already support unsealed local reads use this namespace.
     #[cfg(feature = "cli")]
     pub(crate) fn local_record_ref(&self, record: &RecordRef) -> Result<Id> {
-        let Selector::Prefix(prefix) = &record.0 else {
-            let Selector::Exact(id) = record.0 else {
-                unreachable!()
-            };
-            return Ok(id);
+        let prefix = match &record.0 {
+            Selector::Exact(id) => return Ok(*id),
+            Selector::Prefix(prefix) => prefix,
+            Selector::Tip(_) => unreachable!(),
         };
         self.with_read_view(|| {
-            let mut q = self.db.prepare_cached(
+            let candidates = self.candidates(
                 "SELECT id FROM objects WHERE id>=?1 AND id<?2 AND NOT point_only
                  AND data IS NOT NULL ORDER BY id LIMIT ?3",
+                params![
+                    prefix,
+                    format!("{prefix}g"),
+                    MAX_PREFIX_CANDIDATES as i64 + 1
+                ],
             )?;
-            let candidates = q
-                .query_map(
-                    params![
-                        prefix,
-                        format!("{prefix}g"),
-                        MAX_PREFIX_CANDIDATES as i64 + 1
-                    ],
-                    |row| row.get(0),
-                )?
-                .collect::<rusqlite::Result<Vec<Id>>>()?;
             unique_record(candidates, |id, bytes| {
                 let access =
                     super::scalar(&self.db, "SELECT access FROM objects WHERE id=?", [id])?;
@@ -216,14 +207,10 @@ impl InventoryReader<'_> {
     pub(super) fn short_reference(&self, id: Id) -> Result<String> {
         let full = id.to_string();
         let prefix = &full[..4 + NAVIGATION_DIGITS];
-        let mut candidates = Vec::new();
-        self.tree.borrow_mut().prefix_after(
-            self.manifest().inventory,
-            prefix,
-            None,
-            2,
-            &mut candidates,
-        )?;
+        let candidates =
+            self.tree
+                .borrow_mut()
+                .prefix_after(self.manifest().inventory, prefix, None, 2)?;
         if candidates == [id]
             || self
                 .record_prefix(prefix, "read")
@@ -235,13 +222,11 @@ impl InventoryReader<'_> {
     }
 
     fn record_prefix(&self, prefix: &str, purpose: &str) -> Result<Id> {
-        let mut candidates = Vec::new();
-        self.tree.borrow_mut().prefix_after(
+        let candidates = self.tree.borrow_mut().prefix_after(
             self.manifest().inventory,
             prefix,
             None,
             MAX_PREFIX_CANDIDATES + 1,
-            &mut candidates,
         )?;
         unique_record(candidates, |id, bytes| {
             ensure!(
@@ -263,6 +248,18 @@ impl InventoryReader<'_> {
     }
 }
 
+/// Prefix resolution and history must conceal the same inaccessible inputs.
+fn visible<T>(read: Result<T>) -> Result<bool> {
+    match read {
+        Ok(_) => Ok(true),
+        Err(e) if e.is::<NotVisible>() => Ok(false),
+        Err(e) if e.is::<super::InventoryBudgetExceeded>() => {
+            Err(ArchiveError::ReferenceLimit.into())
+        }
+        Err(_) => Err(ArchiveError::ArchiveReadFailed.into()),
+    }
+}
+
 fn unique_record(
     candidates: Vec<Id>,
     mut verify: impl FnMut(Id, &mut ReadBudget) -> Result<()>,
@@ -274,16 +271,9 @@ fn unique_record(
     let mut budget = ReadBudget::new(REFERENCE_BYTES);
     let mut found = None;
     for id in candidates {
-        match verify(id, &mut budget) {
-            Ok(()) => {
-                ensure!(found.is_none(), ArchiveError::AmbiguousRecordReference);
-                found = Some(id);
-            }
-            Err(error) if error.is::<NotVisible>() => {}
-            Err(error) if error.is::<super::InventoryBudgetExceeded>() => {
-                return Err(ArchiveError::ReferenceLimit.into());
-            }
-            Err(_) => return Err(ArchiveError::ArchiveReadFailed.into()),
+        if visible(verify(id, &mut budget))? {
+            ensure!(found.is_none(), ArchiveError::AmbiguousRecordReference);
+            found = Some(id);
         }
     }
     found.context(ArchiveError::UnavailableInput)
@@ -352,14 +342,7 @@ impl Archive {
                 let readable = if let Some(id) = record {
                     let view = InventoryReader::paged(self, manifest.clone());
                     let mut reads = budget.shared_allowance();
-                    Some(match view.resolve_bounded(id, &mut reads) {
-                        Ok(_) => true,
-                        Err(e) if e.is::<NotVisible>() => false,
-                        Err(e) if e.is::<super::InventoryBudgetExceeded>() => {
-                            return Err(ArchiveError::ReferenceLimit.into());
-                        }
-                        Err(_) => return Err(ArchiveError::ArchiveReadFailed.into()),
-                    })
+                    Some(visible(view.resolve_bounded(id, &mut reads))?)
                 } else {
                     None
                 };

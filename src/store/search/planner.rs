@@ -136,10 +136,7 @@ impl Planner<'_, '_> {
         after: Option<Id>,
         limit: usize,
     ) -> Result<Batch> {
-        let mut ids = Vec::new();
-        let cursor = after.map(|id| format!("{prefix}{id}"));
-        self.tree
-            .prefix_after(root.id, prefix, cursor.as_deref(), limit + 1, &mut ids)?;
+        let ids = self.tree.prefix_after(root.id, prefix, after, limit + 1)?;
         Ok(Batch::sorted(ids, limit))
     }
 
@@ -153,8 +150,7 @@ impl Planner<'_, '_> {
         after: Option<Id>,
         limit: usize,
     ) -> Result<Option<Batch>> {
-        let mut ids = Vec::new();
-        self.tree.range(root.id, lo, hi, limit + 1, &mut ids)?;
+        let mut ids = self.tree.range(root.id, lo, |key| key < hi, limit + 1)?;
         if ids.len() > limit {
             return Ok(None);
         }

@@ -361,37 +361,60 @@ impl<'a> Tree<'a> {
         anyhow::bail!("tree depth limit")
     }
 
-    /// Return the values in [lower, upper), in key order. The extra row
-    /// requested by a planner lets it distinguish a complete set from a prefix.
+    /// Scan in key order. Child keys are inclusive minima. A child just
+    /// before the lower bound may still contain the first qualifying leaf.
     pub(in crate::store) fn range(
         &mut self,
         root: Id,
         lower: &str,
-        upper: &str,
+        before_end: impl Fn(&str) -> bool,
         limit: usize,
-        found: &mut Vec<Id>,
-    ) -> Result<()> {
-        let page = self.cached(root)?;
-        let rows = page.entries();
-        let start = rows.partition_point(|(key, _)| key.as_str() < lower);
-        match page.as_ref() {
-            Page::Leaf(_) => found.extend(
-                rows[start..]
-                    .iter()
-                    .take_while(|(key, _)| key.as_str() < upper)
-                    .take(limit.saturating_sub(found.len()))
-                    .map(|(_, id)| *id),
-            ),
-            Page::Branch(_) => {
-                for (key, child) in &rows[start.saturating_sub(1)..] {
-                    if key.as_str() >= upper || found.len() >= limit {
-                        break;
-                    }
-                    self.range(*child, lower, upper, limit, found)?;
+    ) -> Result<Vec<Id>> {
+        let mut found = Vec::new();
+        let mut pending = vec![(root, 0)];
+        while let Some((id, depth)) = pending.pop() {
+            if found.len() == limit {
+                break;
+            }
+            ensure!(depth <= MAX_DEPTH, "tree depth limit");
+            let page = self.cached(id)?;
+            let rows = page.entries();
+            let end = rows.partition_point(|(key, _)| before_end(key));
+            let rows = &rows[..end];
+            match page.as_ref() {
+                Page::Leaf(_) => {
+                    let start = rows.partition_point(|(key, _)| key.as_str() < lower);
+                    found.extend(rows[start..].iter().take(limit - found.len()).map(|e| e.1));
+                }
+                Page::Branch(_) => {
+                    let first = rows.partition_point(|(key, _)| key.as_str() <= lower);
+                    pending.extend(
+                        rows[first.saturating_sub(1)..]
+                            .iter()
+                            .rev()
+                            .map(|e| (e.1, depth + 1)),
+                    );
                 }
             }
         }
-        Ok(())
+        Ok(found)
+    }
+
+    /// The zero byte is the least extension of a key, so a cursor is exclusive.
+    pub(in crate::store) fn prefix_after(
+        &mut self,
+        root: Id,
+        prefix: &str,
+        after: Option<Id>,
+        limit: usize,
+    ) -> Result<Vec<Id>> {
+        let cursor = after.map(|id| format!("{prefix}{id}\0"));
+        self.range(
+            root,
+            cursor.as_deref().unwrap_or(prefix),
+            |key| key < prefix || key.starts_with(prefix),
+            limit,
+        )
     }
 
     /// Forward, reverse and correction indexes all store IDs in ascending order.
@@ -403,11 +426,7 @@ impl<'a> Tree<'a> {
         after: Option<Id>,
         limit: usize,
     ) -> Result<Vec<Id>> {
-        let prefix = format!("{direction}/{target}/");
-        let after = after.map(|id| format!("{prefix}{id}"));
-        let mut found = Vec::new();
-        self.prefix_after(root, &prefix, after.as_deref(), limit, &mut found)?;
-        Ok(found)
+        self.prefix_after(root, &format!("{direction}/{target}/"), after, limit)
     }
 
     /// Charge every hit before deduplication. Never use a partial list as a proof.
@@ -424,46 +443,6 @@ impl<'a> Tree<'a> {
         };
         *remaining = left;
         Ok(Some(hits))
-    }
-
-    /// Scan a prefix in key order, resuming after an optional full key.
-    pub(in crate::store) fn prefix_after(
-        &mut self,
-        root: Id,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-        found: &mut Vec<Id>,
-    ) -> Result<()> {
-        match self.cached(root)?.as_ref() {
-            Page::Leaf(rows) => {
-                let start = rows.partition_point(|(k, _)| {
-                    k.as_str() < prefix || after.is_some_and(|key| k.as_str() <= key)
-                });
-                for (k, id) in &rows[start..] {
-                    if !k.starts_with(prefix) || found.len() >= limit {
-                        break;
-                    }
-                    found.push(*id);
-                }
-            }
-            Page::Branch(rows) => {
-                for (i, (start, id)) in rows.iter().enumerate() {
-                    if found.len() >= limit
-                        || (start.as_str() > prefix && !start.starts_with(prefix))
-                    {
-                        break;
-                    }
-                    if rows
-                        .get(i + 1)
-                        .is_none_or(|(end, _)| end.as_str() > after.unwrap_or(prefix))
-                    {
-                        self.prefix_after(*id, prefix, after, limit, found)?;
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }
 

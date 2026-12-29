@@ -6,6 +6,50 @@ use serde_json::json;
 fn public() -> Id {
     Id::blob(PUBLIC)
 }
+
+#[test]
+fn ordered_tree_scans_match_a_sorted_map_across_page_boundaries() -> Result<()> {
+    let db = Archive::memory()?;
+    let mut tree = Tree::new(&db.db);
+    let ids = (0u32..2200)
+        .map(|i| Id::blob(&i.to_be_bytes()))
+        .collect::<BTreeSet<_>>();
+    let entries = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (format!("{}/{id}", i / 1100), *id))
+        .collect::<BTreeMap<_, _>>();
+    let root = tree.apply(None, entries.clone())?;
+    let rows: Vec<_> = entries.iter().collect();
+    for pos in [0, 1, 31, 32, 33, 1023, 1024, 1099, 1100, 1101, 2199] {
+        let (key, id) = rows[pos];
+        let prefix = &key[..2];
+        let hi = &rows[(pos + 43).min(rows.len() - 1)].0;
+        for limit in [0, 1, 32, 99, 2201] {
+            let range = entries
+                .iter()
+                .filter(|(k, _)| *k >= key && *k < *hi)
+                .map(|(_, v)| *v);
+            assert!(
+                tree.range(root, key, |k| k < hi.as_str(), limit)?
+                    .into_iter()
+                    .eq(range.take(limit))
+            );
+            for after in [None, Some(*id)] {
+                let expected = entries
+                    .iter()
+                    .filter(|(k, v)| k.starts_with(prefix) && Some(**v) > after)
+                    .map(|(_, v)| *v);
+                assert!(
+                    tree.prefix_after(root, prefix, after, limit)?
+                        .into_iter()
+                        .eq(expected.take(limit))
+                );
+            }
+        }
+    }
+    Ok(())
+}
 fn specimen(n: u64, kind: Kind, input: Option<(Id, &str)>) -> Item {
     let links = input
         .into_iter()
