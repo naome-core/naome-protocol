@@ -2,6 +2,7 @@
 //! Each invocation gets fresh memory, no host imports and a shared fuel allowance.
 use super::{
     Engine, Fraction, Id, MAX_MODULE_BYTES, MAX_VALUE_BYTES, Members, Problem::*, Type, Value,
+    check_record,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ pub(crate) const BLOCK: usize = 256;
 
 pub(super) fn decode_hex(raw: &str, max: usize) -> Result<Vec<u8>> {
     ensure!(raw.len() <= 2 * max, Limit);
-    ensure!(!raw.bytes().any(|b| b.is_ascii_uppercase()), Invalid);
+    check_record(!raw.bytes().any(|b| b.is_ascii_uppercase()))?;
     hex::decode(raw).context(Invalid)
 }
 

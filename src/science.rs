@@ -234,6 +234,18 @@ problems! {
     UnboundEvidence => "unbound_scientific_evidence",
 }
 
+// Keep malformed records and incompatible scientific types distinct, even
+// when both checks are part of the same binding or evaluation.
+fn check_record(valid: bool) -> Result<()> {
+    ensure!(valid, Invalid);
+    Ok(())
+}
+
+fn check_type(compatible: bool) -> Result<()> {
+    ensure!(compatible, Incompatible);
+    Ok(())
+}
+
 crate::profile::unique_json::exact_enum! {
     /// Numbers are in the quantity's reference scale unless a unit was requested.
     /// Groups retain their record identity. Terms have structural equality and
@@ -632,7 +644,7 @@ impl<'a> Engine<'a> {
             let Some(id) = links.optional(role)? else {
                 continue;
             };
-            ensure!(id.is_record(), Invalid);
+            check_record(id.is_record())?;
             self.spend(1)?;
             let context = self.document(id)?;
             let valid = match context.kind {
@@ -641,7 +653,7 @@ impl<'a> Engine<'a> {
                 Kind::Occurrence | Kind::Derivation => role == "context",
                 _ => false,
             };
-            ensure!(valid, Invalid);
+            check_record(valid)?;
             ensure!(context.same_context(self.target), OutsideScope);
             if context.data_context() {
                 self.contexts.insert(id);
@@ -684,7 +696,7 @@ impl<'a> Engine<'a> {
                 let inputs = links.take("input");
                 let program = self.function(method, depth + 1)?;
                 let value = self.apply_bound(&program, inputs, None, depth + 1)?;
-                ensure!(program.signature.output.is_some(), Incompatible);
+                check_type(program.signature.output.is_some())?;
                 value
             }
             Kind::Occurrence if links.contains("interpret") => {
@@ -798,14 +810,14 @@ impl<'a> Engine<'a> {
 
     fn member(&mut self, id: Id, kind: Id, depth: usize) -> Result<Value> {
         let value = self.data(id, depth)?;
-        ensure!(value.kind() == Some(kind), Incompatible);
+        check_type(value.kind() == Some(kind))?;
         Ok(value)
     }
 
     fn cite(&mut self, id: Id, links: &mut Bindings<'_>) -> Result<Id> {
         let (selector, source) = links.source()?;
         if let Some(pin) = links.optional("selector-profile")? {
-            ensure!(selector::cites_profile(selector, pin), Invalid);
+            check_record(selector::cites_profile(selector, pin))?;
         }
         if let Some(proof) = links.optional("execution-proof")? {
             self.check_execution(id, source, proof)?;
@@ -923,10 +935,7 @@ fn with_datum<T>(
     if let Some(unit) = unit {
         if value == Value::Unknown {
             let quantity = engine.datum_kind(input, &value)?;
-            ensure!(
-                engine.definition(unit, 0)?.unit()?.quantity == quantity,
-                Incompatible
-            );
+            check_type(engine.definition(unit, 0)?.unit()?.quantity == quantity)?;
         } else {
             value = engine.convert(value, unit)?;
         }
@@ -965,9 +974,9 @@ pub(crate) fn bind_rule<'a>(
     }
     let rule = argument.one(RULE_ROLE).context(Invalid)?;
     if pinned {
-        ensure!(claim.one(RULE_ROLE).context(Invalid)? == rule, Invalid);
+        check_record(claim.one(RULE_ROLE).context(Invalid)? == rule)?;
     }
-    ensure!(label(predicate), Invalid);
+    check_record(label(predicate))?;
     let goal = claim.formal_goal()?;
     let definition = engine.definition(rule, 0)?;
     let Type::Program(program) = definition else {
@@ -981,23 +990,22 @@ pub(crate) fn bind_rule<'a>(
         }
     }
     if let Some(expected) = application {
-        ensure!(
+        check_record(
             !pinned
                 && report.is_none()
                 && expected == rule
                 && evidence_rule.is_some()
                 && claim.unqualified(EVIDENCE_RULE_ROLE).is_ok(),
-            Invalid
-        );
+        )?;
     }
     if argument.calibrated() || claim.score_only() {
-        ensure!(evidence_rule.is_some() && report.is_none(), Invalid);
+        check_record(evidence_rule.is_some() && report.is_none())?;
     }
     if let Some(goal) = &goal {
-        ensure!(evidence_rule.is_none() && report.is_none(), Invalid);
+        check_record(evidence_rule.is_none() && report.is_none())?;
         engine.data_fields(claim, &["predicate", goal.name])?;
     } else if let Some(rule) = evidence_rule {
-        ensure!(rule.name == predicate, Invalid);
+        check_record(rule.name == predicate)?;
     } else if report.is_none() && !argument.has_role(CLAIM_INPUT_ROLE) {
         // An unbound numeric threshold or other structured operand must not
         // silently become explanatory text. The score control is checked separately.
@@ -1005,18 +1013,18 @@ pub(crate) fn bind_rule<'a>(
             if value.is_string() || name == "score_only" && value == false {
                 continue;
             }
-            ensure!(name == "annotations" && value.is_object(), Invalid);
+            check_record(name == "annotations" && value.is_object())?;
             engine.spend(1)?;
         }
     }
     if let Some(validator) = report {
-        ensure!(validator == rule && !pinned && goal.is_none(), Invalid);
+        check_record(validator == rule && !pinned && goal.is_none())?;
     }
     if let Some(predicate) = evidence_rule {
         for role in &predicate.observations.recorded {
             crate::evaluation::check_operand(claim, argument, role).context(Invalid)?;
             let mut ids = argument.roles(role).peekable();
-            ensure!(ids.peek().is_some(), Invalid);
+            check_record(ids.peek().is_some())?;
             for id in ids {
                 let doc = engine.document(id)?;
                 ensure!(
@@ -1071,14 +1079,13 @@ pub(crate) fn evaluate(
         reports = engine.reports(program, argument, id)?;
         Value::Truth { value: true }
     } else if let Some(predicate) = evidence_rule {
-        ensure!(
+        check_record(
             argument
                 .inputs
                 .iter()
                 .filter(|e| e.role == RULE_ROLE || e.role == "claim")
                 .all(|e| e.qualifier.is_empty()),
-            Invalid
-        );
+        )?;
         let mut roles = BTreeMap::new();
         let mut used = Vec::new();
         for (index, correction) in corrections
@@ -1108,7 +1115,7 @@ pub(crate) fn evaluate(
                 );
             }
             let result = value.standing()?;
-            ensure!(!claim.score_only() || evidence.score.is_some(), Invalid);
+            check_record(!claim.score_only() || evidence.score.is_some())?;
             // Every correction runs the same statically bound program, with
             // the same operand roles. Reject even an alias of a checked record
             // if it was supplied in an unused role.
@@ -1180,12 +1187,12 @@ pub(crate) fn evaluate(
     };
     if let Some(goal) = goal {
         let actual = program.signature.output.context(Incompatible)?;
-        ensure!(goal.schema.is_none_or(|id| id == actual), Incompatible);
+        check_type(goal.schema.is_none_or(|id| id == actual))?;
         let expected = engine.literal(actual, goal.value)?;
         if result == Value::Unknown {
             warrants.include(Standing::Unresolved);
         } else {
-            ensure!(result.closed(), Incompatible);
+            check_type(result.closed())?;
             ensure!(engine.same(&result, &expected)?, ConclusionMismatch);
             warrants.include(Standing::Supported);
         }

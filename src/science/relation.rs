@@ -1,7 +1,8 @@
 //! A relation interprets an existing directed edge. Matching it never creates
 //! an edge, an authority, a scientific warrant or a new access grant.
 use super::{
-    Bindings, Document, Documents, Engine, Fraction, Id, Kind, Problem::*, Type, Value, label,
+    Bindings, Document, Documents, Engine, Fraction, Id, Kind, Problem::*, Type, Value,
+    check_record, check_type, label,
 };
 use crate::profile::Link;
 use anyhow::{Context, Result, bail, ensure};
@@ -78,26 +79,22 @@ impl Relation {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<Self> {
-        ensure!(
+        check_record(
             label(&self.role)
                 && label(&self.meaning)
                 && self.arguments.len() <= engine.grants.limits.arity,
-            Invalid
-        );
+        )?;
         if !self.arguments.is_empty() {
             let id = links.one("when")?;
             let p = engine.function(id, depth)?;
             let parameters = p.signature.parameters_for(None)?;
-            ensure!(
+            check_type(
                 parameters.len() == self.arguments.len()
-                    && self
-                        .arguments
-                        .iter()
-                        .zip(parameters)
-                        .all(|(op, (_, ty))| !matches!(op, Operand::Qualifier)
-                            || matches!(engine.types[ty], Type::Vocabulary(_))),
-                Incompatible
-            );
+                    && self.arguments.iter().zip(parameters).all(|(op, (_, ty))| {
+                        !matches!(op, Operand::Qualifier)
+                            || matches!(engine.types[ty], Type::Vocabulary(_))
+                    }),
+            )?;
             self.condition = Some(id);
         }
         Ok(self)
@@ -150,14 +147,14 @@ impl Relation {
                         let unit = doc.one("unit").context(Invalid)?;
                         let number = doc.field("value").context(Invalid)?;
                         let value = normalize(engine, unit, number)?;
-                        ensure!(value.kind() == Some(*kind), Incompatible);
+                        check_type(value.kind() == Some(*kind))?;
                         args.push(value);
                         continue;
                     }
                     doc.fields.get(key).context(Invalid)?
                 }
                 Operand::Qualifier => {
-                    ensure!(label(qualifier), Invalid);
+                    check_record(label(qualifier))?;
                     literal = Json::String(qualifier.to_owned());
                     &literal
                 }
@@ -186,33 +183,30 @@ impl Engine<'_> {
         links: &mut Bindings<'_>,
     ) -> Result<()> {
         for (role, id) in links.take("relation-type") {
-            ensure!(
-                !matches!(
-                    role,
-                    "input"
-                        | super::CLAIM_INPUT_ROLE
-                        | "source-input"
-                        | "claim"
-                        | "reading"
-                        | "argument"
-                        | "method"
-                        | "type"
-                        | "unit"
-                        | "item"
-                        | "field"
-                        | "source-value"
-                        | "interpret"
-                        | "execution-proof"
-                        | "selector-profile"
-                        | "relation-type"
-                        | super::RULE_ROLE
-                ),
-                Invalid
-            );
-            ensure!(doc.links(role).all(|e| doc.is_premise(e)), Invalid);
+            check_record(!matches!(
+                role,
+                "input"
+                    | super::CLAIM_INPUT_ROLE
+                    | "source-input"
+                    | "claim"
+                    | "reading"
+                    | "argument"
+                    | "method"
+                    | "type"
+                    | "unit"
+                    | "item"
+                    | "field"
+                    | "source-value"
+                    | "interpret"
+                    | "execution-proof"
+                    | "selector-profile"
+                    | "relation-type"
+                    | super::RULE_ROLE
+            ))?;
+            check_record(doc.links(role).all(|e| doc.is_premise(e)))?;
             let relation = self.definition(id, 0)?.relation()?;
             let edges = links.take(role);
-            ensure!(!edges.is_empty(), Invalid);
+            check_record(!edges.is_empty())?;
             for (qualifier, target) in edges {
                 let to = self.document(target)?;
                 ensure!(
@@ -232,10 +226,7 @@ impl Engine<'_> {
         target: Id,
     ) -> Result<bool> {
         let relation = self.definition(id, 0)?.relation()?;
-        ensure!(
-            from.kind == relation.from && to.kind == relation.to,
-            Incompatible
-        );
+        check_type(from.kind == relation.from && to.kind == relation.to)?;
         let mut unknown = None;
         for edge in from
             .inputs

@@ -1,4 +1,6 @@
-use super::{Calculation, Document, Documents, Engine, Problem::*, label};
+use super::{
+    Calculation, Document, Documents, Engine, Problem::*, check_record, check_type, label,
+};
 use crate::investigation::ProposalRequest;
 use anyhow::{Context, Result, bail, ensure};
 
@@ -16,11 +18,10 @@ pub(crate) fn generate_plans<'a>(
         .unqualified(crate::profile::INTEGER_ESTIMATES)
         .context(Invalid)?;
     if let Some(id) = estimates {
-        ensure!(
+        check_record(
             id == *crate::profile::PROFILE_ID
                 && objective.is_none_or(|v| v.as_str().is_some_and(label)),
-            Invalid
-        );
+        )?;
     }
     let mut engine =
         Engine::new(docs, super::Grants::read(policy)?, question, request.budget).reading(reader);
@@ -28,13 +29,12 @@ pub(crate) fn generate_plans<'a>(
     let [(first, schema), params @ ..] = program.signature.parameters.as_slice() else {
         bail!(Incompatible)
     };
-    ensure!(
+    check_type(
         first == "question"
             && engine.types[schema].accepts_document()
             && engine.types[&program.signature.output.context(Incompatible)?].accepts_document(),
-        Incompatible
-    );
-    ensure!(params.len() == request.inputs.len(), Invalid);
+    )?;
+    check_record(params.len() == request.inputs.len())?;
     let mut args = vec![engine.json_input(*schema, &question.fields)?];
     for (name, _) in params {
         args.push(engine.data(*request.inputs.get(name).context(Invalid)?, 0)?);

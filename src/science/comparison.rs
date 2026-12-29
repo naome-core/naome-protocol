@@ -1,5 +1,5 @@
 //! Interpret the signed log under the programs committed before observation.
-use super::{Calculation, Document, Engine, Members, Problem::*};
+use super::{Calculation, Document, Engine, Members, Problem::*, check_record, check_type};
 use crate::{
     comparison::TrialRejection::{IncompleteStudy, InvalidStudySelection},
     store::{InventoryReader, ReadBudget},
@@ -19,7 +19,7 @@ pub(crate) fn compare_evidence(
     bytes: &mut ReadBudget,
 ) -> Result<Calculation> {
     let inputs = super::Bindings::select(report, |role| role == "input")?.take("input");
-    ensure!(!inputs.is_empty(), Invalid);
+    check_record(!inputs.is_empty())?;
     let method = plan.one("comparison")?;
     let mut remaining = budget;
     let mut docs = super::extend_inputs(sealed, &[method], &mut remaining, bytes)?;
@@ -35,10 +35,7 @@ pub(crate) fn compare_evidence(
         Engine::new(&docs, super::Grants::read(policy)?, plan, budget).reading(&mut reader);
     let program = engine.function(method, 0)?;
     let result = engine.apply_bound(&program, inputs, None, 0)?;
-    ensure!(
-        result.closed() || result == super::Value::Unknown,
-        Incompatible
-    );
+    check_type(result.closed() || result == super::Value::Unknown)?;
     engine.finish(result)
 }
 
@@ -72,7 +69,7 @@ pub(crate) fn compare_study(
         vec![engine.json_input(*schema, data)?]
     } else {
         let order = data.schedule.context(IncompleteStudy)?;
-        ensure!(order.len() == params.len(), Incompatible);
+        check_type(order.len() == params.len())?;
         let rows = data.observations;
         let mut args = Vec::new();
         for (arm, schema) in params {
@@ -91,7 +88,7 @@ pub(crate) fn compare_study(
     };
     if let Some(check) = check {
         let verdict = engine.call(check, &args, 0)?;
-        ensure!(program.signature.output.is_none(), Incompatible);
+        check_type(program.signature.output.is_none())?;
         ensure!(
             verdict == super::Value::Truth { value: true },
             IncompleteStudy
@@ -111,13 +108,13 @@ pub(crate) fn compare_study(
                 .iter()
                 .map(|(name, _)| arms.remove(name).context(Incompatible))
                 .collect::<Result<Vec<_>>>()?;
-            ensure!(arms.is_empty(), Incompatible);
+            check_type(arms.is_empty())?;
         }
         program = metric;
     }
     let metric = engine.run(&program, &args, 0, None)?;
     let result = if let Some(rule) = criterion {
-        ensure!(metric.kind().is_some() && metric.closed(), Incompatible);
+        check_type(metric.kind().is_some() && metric.closed())?;
         Json::Bool(
             engine
                 .call(rule, std::slice::from_ref(&metric), 0)?

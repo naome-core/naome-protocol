@@ -1,6 +1,9 @@
 //! Closed quantities use reduced signed 128-bit fractions. Exact intermediate
 //! ratios also cover cancellation across a scale and its affine offset.
-use super::Problem::{Arithmetic, Invalid};
+use super::{
+    Problem::{Arithmetic, Invalid},
+    check_record,
+};
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -141,7 +144,7 @@ impl<T: Into<i128>> TryFrom<[T; 2]> for Fraction {
     type Error = anyhow::Error;
     fn try_from([n, d]: [T; 2]) -> Result<Self> {
         let (n, d) = (n.into(), d.into());
-        ensure!(d > 0 && Self::new(n, d)? == Self(n, d), Invalid);
+        check_record(d > 0 && Self::new(n, d)? == Self(n, d))?;
         Ok(Self(n, d))
     }
 }

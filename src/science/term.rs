@@ -3,7 +3,7 @@
 use super::{
     Document, Engine, Id, MAX_ITEMS, MAX_TOKEN_BYTES,
     Problem::*,
-    Value,
+    Value, check_record, check_type,
     definition::{Bindings, Named, Type, label},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -30,18 +30,17 @@ impl Document {
         let name = match schema.map(|e| e.qualifier.as_str()) {
             Some("" | "goal") | None => "goal",
             Some(name) => {
-                ensure!(
+                check_record(
                     label(name)
                         && !matches!(
                             name,
                             "predicate" | "score_only" | "statement" | "title" | "proposition"
                         ),
-                    Invalid
-                );
+                )?;
                 name
             }
         };
-        ensure!(self.has_science_rule() || schema.is_some(), Invalid);
+        check_record(self.has_science_rule() || schema.is_some())?;
         Ok(Some(Goal {
             name,
             value: self.fields.get(name).context(Invalid)?,
@@ -101,34 +100,27 @@ impl Constructors {
             constructors,
             tokens,
         } = self;
-        ensure!((1..=MAX_ITEMS).contains(&constructors.len()), Invalid);
-        ensure!(
-            tokens.is_empty() || tokens.keys().eq(constructors.keys()),
-            Invalid
-        );
+        check_record((1..=MAX_ITEMS).contains(&constructors.len()))?;
+        check_record(tokens.is_empty() || tokens.keys().eq(constructors.keys()))?;
         let components = links.take("component-type");
         let mut used = BTreeSet::new();
         let mut bound = BTreeMap::new();
         for (name, slots) in constructors {
-            ensure!(
-                label(&name) && slots.len() <= engine.grants.limits.arity,
-                Invalid
-            );
+            check_record(label(&name) && slots.len() <= engine.grants.limits.arity)?;
             let mut types = Vec::with_capacity(slots.len());
             for slot in slots {
                 let kind = if slot == "self" {
                     id
                 } else {
-                    ensure!(label(&slot), Invalid);
+                    check_record(label(&slot))?;
                     let kind = *components.get(slot.as_str()).context(Invalid)?;
                     if used.insert(slot) {
                         let component = engine.definition(kind, depth)?;
                         component.data_type()?;
-                        ensure!(
+                        check_type(
                             tokens.is_empty()
                                 || matches!(&component, Type::Datatype(t) if t.encoded()),
-                            Incompatible
-                        );
+                        )?;
                     }
                     kind
                 };
@@ -136,7 +128,7 @@ impl Constructors {
             }
             bound.insert(name, types.into());
         }
-        ensure!(used.len() == components.len(), Invalid);
+        check_record(used.len() == components.len())?;
         Ok(Datatype {
             constructors: bound,
             tokens,
@@ -250,7 +242,7 @@ impl Engine<'_> {
     }
 
     pub(super) fn same(&mut self, left: &Value, right: &Value) -> Result<bool> {
-        ensure!(left.kind() == right.kind(), Incompatible);
+        check_type(left.kind() == right.kind())?;
         if matches!(left, Value::Term { .. }) {
             self.spend(left.size(self.grants.limits.depth)?)?;
         } else if let Value::Bytes { data, .. } | Value::Json { data, .. } = left {
@@ -277,7 +269,7 @@ impl Engine<'_> {
             .context(Invalid)?;
         let name = tag.as_str().context(Invalid)?;
         let kinds = datatype.slots(name)?.clone();
-        ensure!(kinds.len() == args.len(), Incompatible);
+        check_type(kinds.len() == args.len())?;
         Ok((
             name,
             args.iter().enumerate().map(move |(i, arg)| (arg, kinds[i])),
@@ -307,13 +299,13 @@ impl Engine<'_> {
     ) -> Result<Value> {
         let mut context = TermInputs::default();
         for (name, id) in inputs {
-            ensure!(label(name), Invalid);
+            check_record(label(name))?;
             context
                 .bindings
                 .insert(name, (self.data(id, depth)?, false));
         }
         let value = self.decode(schema, term, 0, Some(&mut context))?;
-        ensure!(context.bindings.values().all(|(_, used)| *used), Invalid);
+        check_record(context.bindings.values().all(|(_, used)| *used))?;
         Ok(value)
     }
 
@@ -339,14 +331,13 @@ impl Engine<'_> {
                 && let Some(name) = raw.as_str()
                 && let Some((value, used)) = inputs.bindings.get_mut(name)
             {
-                ensure!(value.kind() == Some(schema), Incompatible);
+                check_type(value.kind() == Some(schema))?;
                 *used = true;
                 return Ok(value.clone());
             }
-            ensure!(
+            check_record(
                 !raw.is_string() || slot.accepts_bytes() || matches!(slot, Type::Vocabulary(_)),
-                Invalid
-            );
+            )?;
         }
         if term.is_none() || !matches!(slot, Type::Datatype(_)) {
             self.spend(1)?;

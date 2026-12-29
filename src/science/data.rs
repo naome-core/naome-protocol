@@ -1,6 +1,8 @@
 //! A record can mix reported fields with independently sourced operands.
 //! Only the declared slots of its structure become program inputs.
-use super::{Bindings, Document, Engine, Id, Kind, MAX_ITEMS, Members, Problem::*, label};
+use super::{
+    Bindings, Document, Engine, Id, Kind, MAX_ITEMS, Members, Problem::*, check_record, label,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 
@@ -29,7 +31,7 @@ impl<'a> Engine<'a> {
                 Kind::Derivation => matches!(key, "value" | "fact" | "facts" | "all_arguments"),
                 _ => false,
             };
-            ensure!(label(key) && (!reserved || member), Invalid);
+            check_record(label(key) && (!reserved || member))?;
             self.spend(1)?;
         }
         Ok(())
@@ -37,13 +39,11 @@ impl<'a> Engine<'a> {
 
     pub(super) fn argument_fields(&mut self, doc: &Document) -> Result<()> {
         self.data_fields(doc, &["method", "origin"])?;
-        ensure!(
+        check_record(
             doc.fields
                 .get("origin")
                 .is_none_or(|v| v.as_str().is_some_and(label)),
-            Invalid
-        );
-        Ok(())
+        )
     }
 
     pub(super) fn structure(
@@ -72,7 +72,7 @@ impl<'a> Engine<'a> {
             };
             values.push((key, value));
         }
-        ensure!(members.is_empty(), Invalid);
+        check_record(members.is_empty())?;
         Ok(Members::Fields(values))
     }
 
@@ -95,7 +95,7 @@ impl<'a> Engine<'a> {
                 .collect::<Result<Vec<_>>>()?
         } else {
             let items = links.indexed("item")?;
-            ensure!(!items.is_empty(), Invalid);
+            check_record(!items.is_empty())?;
             items
                 .into_iter()
                 .map(|id| self.member(id, kind, depth))

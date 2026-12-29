@@ -1,6 +1,9 @@
 //! Interpret checked arguments as an additional measurement or as a typed judgment.
 //! Fact labels come from the current assessment, never from a supplied transcript.
-use super::{Calculation, Engine, Id, Kind, MAX_ITEMS, Members, Problem::*, Type, Value, label};
+use super::{
+    Calculation, Engine, Id, Kind, MAX_ITEMS, Members, Problem::*, Type, Value, check_record,
+    check_type, label,
+};
 use crate::evaluation::{ArgumentEvidence, Receipt, ReceiptBranch};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -207,7 +210,7 @@ impl Engine<'_> {
                 } else {
                     &calculation.value
                 };
-                ensure!(value.closed() && value.kind() == Some(schema), Incompatible);
+                check_type(value.closed() && value.kind() == Some(schema))?;
                 self.spend(1)?;
                 Ok(value.clone())
             }
@@ -238,7 +241,7 @@ impl Engine<'_> {
     ) -> Result<Value> {
         let item = self.types[&schema].item()?;
         let doc = self.document(record)?;
-        ensure!(doc.kind == Kind::Derivation, Invalid);
+        check_record(doc.kind == Kind::Derivation)?;
         self.data_fields(doc, &["fact"])?;
         ensure!(doc.same_context(self.target), OutsideScope);
         let name = doc.text_field("fact").context(Invalid)?;
@@ -268,7 +271,7 @@ pub(crate) fn synthesize<'r>(
     remaining: &mut usize,
 ) -> Result<Synthesis> {
     let document = engine.document(derivation)?;
-    ensure!(document.kind == Kind::Derivation, Invalid);
+    check_record(document.kind == Kind::Derivation)?;
     ensure!(document.same_context(engine.target), OutsideScope);
     engine.data_fields(document, &["facts", "all_arguments"])?;
     let all: bool = document
@@ -286,15 +289,12 @@ pub(crate) fn synthesize<'r>(
     links.finish()?;
     let proofs = &receipt.argument_evidence;
     let count = if all {
-        ensure!(selected.is_empty(), Invalid);
+        check_record(selected.is_empty())?;
         proofs.len()
     } else {
         selected.len()
     };
-    ensure!(
-        (1..=engine.grants.limits.arity).contains(&(facts.len() + series.len())),
-        Invalid
-    );
+    check_record((1..=engine.grants.limits.arity).contains(&(facts.len() + series.len())))?;
     ensure!(count <= MAX_ITEMS, Limit);
     ensure!(count > 0 && count == proofs.len(), SelectionMismatch);
 
@@ -332,7 +332,7 @@ pub(crate) fn synthesize<'r>(
     } else {
         let mut by_id: BTreeMap<_, _> = proofs.iter().map(|p| (p.argument, p)).collect();
         for (alias, id) in selected {
-            ensure!(label(alias), Invalid);
+            check_record(label(alias))?;
             let proof = by_id.remove(&id).context(SelectionMismatch)?;
             bind(Cow::Borrowed(alias), proof)?;
         }
@@ -383,13 +383,12 @@ pub(crate) fn synthesize<'r>(
         !projections.is_empty() || used.len() == evidence.len(),
         SelectionMismatch
     );
-    ensure!(
+    check_record(
         inputs.is_empty()
             && facts.is_empty()
             && used_measures.len() == measures.len()
             && series.is_empty(),
-        Invalid
-    );
+    )?;
     let value = engine.run_bound(&program, &args, 0)?;
     Ok(Synthesis {
         derivation,

@@ -3,7 +3,7 @@
 use super::{
     Engine, Fraction, Id,
     Problem::*,
-    Value,
+    Value, check_record, check_type,
     definition::{Bindings, Named, Type, label},
     evaluator::Clause,
     evidence::{Evidence, ObservationRoles, Predicate, Ranges, RecordInput, Test},
@@ -183,7 +183,7 @@ impl Signature {
         init.signature.check_inputs(self.kinds())?;
         for (function, result) in [(halt, None), (step, Some(state)), (output, self.output)] {
             let program = engine.import_function(function, depth)?;
-            ensure!(program.signature.output == result, Incompatible);
+            check_type(program.signature.output == result)?;
             program
                 .signature
                 .check_inputs(std::iter::once(Some(state)))?;
@@ -199,8 +199,7 @@ impl Signature {
     }
 
     fn check_inputs(&self, kinds: impl Iterator<Item = Option<Id>>) -> Result<()> {
-        ensure!(kinds.eq(self.kinds()), Incompatible);
-        Ok(())
+        check_type(kinds.eq(self.kinds()))
     }
 
     pub fn bind(
@@ -209,14 +208,13 @@ impl Signature {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<Self> {
-        ensure!(
+        check_record(
             names.len() <= engine.grants.limits.arity
                 && (!names.is_empty() || links.contains("result-type")),
-            Invalid
-        );
+        )?;
         let mut parameters = Vec::with_capacity(names.len());
         for name in names {
-            ensure!(label(&name), Invalid);
+            check_record(label(&name))?;
             let kind = links.named("parameter", &name)?;
             engine.definition(kind, depth)?.data_type()?;
             parameters.push((name, kind));
@@ -233,7 +231,7 @@ impl Signature {
     }
 
     pub fn parameters_for(&self, expected: Option<Id>) -> Result<&[(String, Id)]> {
-        ensure!(self.output == expected, Incompatible);
+        check_type(self.output == expected)?;
         Ok(&self.parameters)
     }
 
@@ -270,20 +268,14 @@ impl Body {
             unmeasured: std::mem::take(&mut self.unmeasured),
             ..ObservationRoles::default()
         };
-        ensure!(
-            roles.recorded.len() <= arity && roles.unmeasured.len() <= arity,
-            Invalid
-        );
+        check_record(roles.recorded.len() <= arity && roles.unmeasured.len() <= arity)?;
         // Each class admits only the reads allowed by that declaration.
         let mut reads = Test::validate(self.observations(), arity, &roles.recorded)?;
         reads.extend(self.steps.iter().filter_map(|step| match step {
             Read(input) => input.field_operand(),
             _ => None,
         }));
-        ensure!(
-            roles.recorded.iter().all(|role| reads.contains(role)),
-            Invalid
-        );
+        check_record(roles.recorded.iter().all(|role| reads.contains(role)))?;
         for step in &self.steps {
             match step {
                 Read(input) => reads.extend(input.occurrence()),
@@ -295,12 +287,12 @@ impl Body {
             }
         }
         roles.records.extend(reads.into_iter().cloned());
-        ensure!(
-            roles.unmeasured.iter().all(|role| {
-                roles.auxiliary(role) && !matches!(role.as_str(), "plan" | "release")
-            }),
-            Invalid
-        );
+        check_record(
+            roles
+                .unmeasured
+                .iter()
+                .all(|role| roles.auxiliary(role) && !matches!(role.as_str(), "plan" | "release")),
+        )?;
         Ok(roles)
     }
 
@@ -312,28 +304,21 @@ impl Body {
         depth: usize,
     ) -> Result<Type> {
         let limits = engine.grants.limits;
-        ensure!(
+        check_record(
             (1..=limits.program_steps).contains(&self.steps.len())
                 && self.requires.len() <= limits.program_steps
                 && self.parameters.len() <= limits.arity
                 && method == links.contains("result-type"),
-            Invalid
-        );
+        )?;
         let mut predicate = if let Some(name) = self.predicate.take() {
-            ensure!(
-                !method && label(&name) && self.parameters.is_empty(),
-                Invalid
-            );
+            check_record(!method && label(&name) && self.parameters.is_empty())?;
             Some(Box::new(Predicate {
                 name,
                 observations: self.take_roles(limits.arity)?,
                 ..Predicate::default()
             }))
         } else {
-            ensure!(
-                self.recorded.is_empty() && self.unmeasured.is_empty(),
-                Invalid
-            );
+            check_record(self.recorded.is_empty() && self.unmeasured.is_empty())?;
             None
         };
         let Self {
@@ -350,11 +335,11 @@ impl Body {
             .enumerate()
             .map(|(i, name)| (name.as_str(), (i, false)))
             .collect::<BTreeMap<_, _>>();
-        ensure!(positions.len() == parameters.len(), Invalid);
+        check_record(positions.len() == parameters.len())?;
         let mut score = None;
         for (index, op) in steps.iter_mut().enumerate() {
             let mut mark = |i: &usize| -> Result<()> {
-                ensure!(Some(*i) != score, Invalid);
+                check_record(Some(*i) != score)?;
                 *used.get_mut(*i).context(Invalid)? = true;
                 Ok(())
             };
@@ -365,14 +350,14 @@ impl Body {
                     *used = true;
                     *position = *i;
                 }
-                Observe(_) => ensure!(current.is_some(), Invalid),
+                Observe(_) => check_record(current.is_some())?,
                 Read(input) => input.bind(links, current.context(Invalid)?, engine, depth)?,
                 Ranges(input) => {
                     input.bind(links, current.context(Invalid)?, engine, depth)?;
                     input.args.iter().try_for_each(&mut mark)?;
                 }
                 Score { input } => {
-                    ensure!(current.is_some() && score.is_none(), Invalid);
+                    check_record(current.is_some() && score.is_none())?;
                     mark(input)?;
                     score = Some(index);
                 }
@@ -387,10 +372,9 @@ impl Body {
                     mark(no)?;
                 }
                 Open { condition, yes, no } => {
-                    ensure!(
+                    check_record(
                         current.is_some() && label(yes) && no.as_deref().is_none_or(label),
-                        Invalid
-                    );
+                    )?;
                     mark(condition)?;
                 }
                 Constant { .. } | Symbol { .. } => {}
@@ -403,7 +387,7 @@ impl Body {
                     mark(&pair.right)?;
                 }
                 Call { args } => {
-                    ensure!(args.len() <= limits.arity, Invalid);
+                    check_record(args.len() <= limits.arity)?;
                     args.iter().try_for_each(mark)?;
                 }
                 Fold {
@@ -412,12 +396,11 @@ impl Body {
                     aligned,
                     args,
                 } => {
-                    ensure!(
+                    check_record(
                         args.len() <= limits.arity
                             && (aligned.is_empty()
                                 || 2 + aligned.len() + args.len() <= limits.arity),
-                        Invalid
-                    );
+                    )?;
                     args.iter().chain(aligned.iter()).try_for_each(&mut mark)?;
                     mark(sequence)?;
                     mark(initial)?;
@@ -427,14 +410,13 @@ impl Body {
             used.push(matches!(op, Score { .. }));
         }
         for &i in &requires {
-            ensure!(Some(i) != score, Invalid);
+            check_record(Some(i) != score)?;
             *used.get_mut(i).context(Invalid)? = true;
         }
         used.pop();
-        ensure!(
+        check_record(
             used.into_iter().all(|used| used) && positions.values().all(|(_, used)| *used),
-            Invalid
-        );
+        )?;
         let signature = if predicate.is_some() {
             Signature {
                 predicate,
@@ -469,19 +451,17 @@ impl Body {
                 Ranges(_) => {
                     bind("result-kind")?.item()?;
                 }
-                Multiply(_) | Divide(_) => {
-                    ensure!(bind("result-kind")?.scalar()?.1.is_none(), Incompatible)
-                }
+                Multiply(_) | Divide(_) => check_type(bind("result-kind")?.scalar()?.1.is_none())?,
                 Call { args } | Fold { args, .. } => {
                     // Inspect the import now. A call requires its own admission.
                     let id = links.named("function", &index.to_string())?;
                     let program = engine.import_function(id, depth)?;
                     let mut count = args.len();
                     if let Fold { aligned, .. } = &op {
-                        ensure!(program.signature.output.is_some(), Incompatible);
+                        check_type(program.signature.output.is_some())?;
                         count += 2 + aligned.len();
                     }
-                    ensure!(program.signature.parameters.len() == count, Incompatible);
+                    check_type(program.signature.parameters.len() == count)?;
                     reference = Some(id);
                 }
                 _ => {}
@@ -502,7 +482,7 @@ impl Engine<'_> {
 
     pub(super) fn parameter(&mut self, id: Id, kind: Id, depth: usize) -> Result<Value> {
         let value = self.data(id, depth)?;
-        ensure!(self.datum_kind(id, &value)? == kind, Incompatible);
+        check_type(self.datum_kind(id, &value)? == kind)?;
         Ok(value)
     }
 
@@ -520,7 +500,7 @@ impl Engine<'_> {
             if let Some((target, fields)) = &mut claim
                 && let Some(id) = fields.remove(name.as_str())
             {
-                ensure!(id == *target, Invalid);
+                check_record(id == *target)?;
                 let value = match self.target.formal_goal()? {
                     Some(goal) => self.json_input(
                         *kind,
@@ -537,10 +517,7 @@ impl Engine<'_> {
                 args.push(self.parameter(id, *kind, depth + 1)?);
             }
         }
-        ensure!(
-            inputs.is_empty() && claim.is_none_or(|(_, fields)| fields.is_empty()),
-            Invalid
-        );
+        check_record(inputs.is_empty() && claim.is_none_or(|(_, fields)| fields.is_empty()))?;
         self.run_bound(program, &args, depth)
     }
 
@@ -571,10 +548,7 @@ impl Engine<'_> {
         mut evidence: Option<&mut Evidence<'_>>,
     ) -> Result<Value> {
         // Only the entry point has access to assessment evidence.
-        ensure!(
-            p.signature.predicate.is_some() == evidence.is_some(),
-            Incompatible
-        );
+        check_type(p.signature.predicate.is_some() == evidence.is_some())?;
         p.signature.check_inputs(args.iter().map(Value::kind))?;
         let result = match &p.code {
             Code::Wasm(module) => module.evaluate(self, args, p.signature.output, depth)?,
@@ -655,17 +629,14 @@ impl Engine<'_> {
                 let last = registers.pop().context(Invalid)?;
                 registers.clear();
                 self.registers = registers;
-                ensure!(last.kind() == p.signature.output, Incompatible);
+                check_type(last.kind() == p.signature.output)?;
                 match last {
                     Known(value) if !pending => value,
                     _ => Value::Unknown,
                 }
             }
         };
-        ensure!(
-            result == Value::Unknown || result.kind() == p.signature.output,
-            Incompatible
-        );
+        check_type(result == Value::Unknown || result.kind() == p.signature.output)?;
         Ok(result)
     }
 
@@ -785,15 +756,15 @@ impl Engine<'_> {
             }
             Equal(b) | Greater(b) => {
                 let (l, r) = pair(b);
-                ensure!(l.kind() == r.kind(), Incompatible);
+                check_type(l.kind() == r.kind())?;
                 let greater = matches!(op, Greater(_));
                 if greater {
                     self.types[&l.kind().context(Incompatible)?].scalar()?;
                 } else if let Some(kind) = l.kind() {
-                    ensure!(
-                        !matches!(&self.types[&kind], Type::Structure(_) | Type::Sequence(_)),
-                        Incompatible
-                    );
+                    check_type(!matches!(
+                        &self.types[&kind],
+                        Type::Structure(_) | Type::Sequence(_)
+                    ))?;
                 }
                 let (Known(l), Known(r)) = (l, r) else {
                     return Ok(Pending(None));
@@ -827,7 +798,7 @@ impl Engine<'_> {
             }
             Choose { condition, yes, no } => {
                 let (a, b) = (&registers[*yes], &registers[*no]);
-                ensure!(a.kind() == b.kind(), Incompatible);
+                check_type(a.kind() == b.kind())?;
                 return Ok(match registers[*condition].condition()? {
                     Some(true) => a.clone(),
                     Some(false) => b.clone(),
@@ -858,10 +829,7 @@ impl Engine<'_> {
                             Pending(_) => pending = true,
                         }
                     }
-                    ensure!(
-                        columns.iter().all(|c| c.len() == columns[0].len()),
-                        Incompatible
-                    );
+                    check_type(columns.iter().all(|c| c.len() == columns[0].len()))?;
                     Some(state)
                 } else {
                     None
@@ -878,7 +846,7 @@ impl Engine<'_> {
                     p.signature
                         .check_inputs(prefix.into_iter().chain(extras.map(Register::kind)))?;
                     if let Some(state) = initial {
-                        ensure!(p.signature.output == state.kind(), Incompatible);
+                        check_type(p.signature.output == state.kind())?;
                         if !pending {
                             return Ok(state.clone());
                         }
@@ -910,7 +878,7 @@ impl Engine<'_> {
                         *arg = column[index].clone();
                     }
                     let next = invoke(&params)?;
-                    ensure!(next.kind() == state.kind(), Incompatible);
+                    check_type(next.kind() == state.kind())?;
                     let Known(value) = next else { return Ok(next) };
                     params[0] = value;
                 }
@@ -968,14 +936,11 @@ impl Engine<'_> {
             Multiply(_) | Divide(_) => {
                 let kind = output.context(Invalid)?;
                 let (dim, delta) = self.types[&kind].scalar()?;
-                ensure!(
-                    delta_a.is_none() && delta_b.is_none() && delta.is_none(),
-                    Incompatible
-                );
+                check_type(delta_a.is_none() && delta_b.is_none() && delta.is_none())?;
                 let divide = matches!(op, Divide(_));
                 let mut expected = dim_a.as_ref().clone();
                 expected.add(dim_b, if divide { -1 } else { 1 })?;
-                ensure!(&expected == dim.as_ref(), Incompatible);
+                check_type(&expected == dim.as_ref())?;
                 kind
             }
             _ => bail!(Invalid),

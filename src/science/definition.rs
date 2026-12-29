@@ -3,7 +3,7 @@
 use super::{
     Document, Engine, Fraction, Id, Kind, MAX_ITEMS,
     Problem::*,
-    SCOPE, Value,
+    SCOPE, Value, check_record, check_type,
     evaluator::Equations,
     program::{Body, Code, Program, Signature},
     relation::Relation,
@@ -34,10 +34,7 @@ impl<'a> Bindings<'a> {
         let mut roles = Self(BTreeMap::new());
         for edge in doc.inputs.iter().filter(|edge| include(&edge.role)) {
             let links = roles.0.entry(&edge.role).or_default();
-            ensure!(
-                links.insert(&edge.qualifier, edge.target).is_none(),
-                Invalid
-            );
+            check_record(links.insert(&edge.qualifier, edge.target).is_none())?;
         }
         Ok(roles)
     }
@@ -65,7 +62,7 @@ impl<'a> Bindings<'a> {
     }
     pub fn source(&mut self) -> Result<(&'a str, Id)> {
         let sources = self.take("source-input");
-        ensure!(sources.len() == 1, Invalid);
+        check_record(sources.len() == 1)?;
         sources.into_iter().next().context(Invalid)
     }
     pub fn indexed(&mut self, role: &str) -> Result<Vec<Id>> {
@@ -76,8 +73,7 @@ impl<'a> Bindings<'a> {
             .collect()
     }
     pub fn finish(self) -> Result<()> {
-        ensure!(self.0.values().all(|v| v.is_empty()), Invalid);
-        Ok(())
+        check_record(self.0.values().all(|v| v.is_empty()))
     }
 }
 
@@ -157,7 +153,7 @@ impl Unit {
     }
 
     pub fn express(&self, (kind, n): (Id, Fraction)) -> Result<Fraction> {
-        ensure!(kind == self.quantity, Incompatible);
+        check_type(kind == self.quantity)?;
         n.scale(self.factor, self.offset, true)
     }
 }
@@ -207,11 +203,7 @@ impl Type {
     }
 
     pub fn check_symbol(&self, term: &str) -> Result<()> {
-        ensure!(
-            matches!(self, Self::Vocabulary(terms) if terms.contains(term)),
-            Incompatible
-        );
-        Ok(())
+        check_type(matches!(self, Self::Vocabulary(terms) if terms.contains(term)))
     }
 
     // A predicate reads assessment evidence. Only the assessment entry
@@ -220,7 +212,7 @@ impl Type {
         let Self::Program(program) = self else {
             bail!(Incompatible)
         };
-        ensure!(program.signature.predicate.is_none(), Incompatible);
+        check_type(program.signature.predicate.is_none())?;
         Ok(program)
     }
 
@@ -232,7 +224,7 @@ impl Type {
     }
 
     pub fn data_type(&self) -> Result<()> {
-        ensure!(
+        check_type(
             self.accepts_bytes()
                 || matches!(
                     self,
@@ -242,14 +234,11 @@ impl Type {
                         | Self::Sequence(_)
                         | Self::Datatype(_)
                 ),
-            Incompatible
-        );
-        Ok(())
+        )
     }
     pub(super) fn dimensionless(&self) -> Result<()> {
         let (dim, point) = self.scalar()?;
-        ensure!(point.is_none() && dim.0.is_empty(), Incompatible);
-        Ok(())
+        check_type(point.is_none() && dim.0.is_empty())
     }
 
     pub fn scalar(&self) -> Result<(&Rc<Dimension>, Option<Id>)> {
@@ -317,16 +306,15 @@ impl Engine<'_> {
 
     fn bind_definition(&mut self, id: Id, child: usize, inspect_only: bool) -> Result<Type> {
         let doc = self.document(id)?;
-        ensure!(
+        check_record(
             doc.kind == Kind::Profile
                 && doc.scope == SCOPE
                 && doc.fields.len() == 3
                 && label(&doc.subject),
-            Invalid
-        );
+        )?;
         let version: &str = doc.field("version").context(Invalid)?;
         let domain: &str = doc.field("domain").context(Invalid)?;
-        ensure!(label(version) && label(domain), Invalid);
+        check_record(label(version) && label(domain))?;
         ensure!(domain == "*" || domain == self.target.scope, OutsideScope);
         let mut links = Bindings::new(doc)?;
         links.source()?;
@@ -334,13 +322,12 @@ impl Engine<'_> {
         if let Some(id) = links.optional("previous-version")? {
             let previous = self.document(id)?;
             let old: &str = previous.field("version").context(Invalid)?;
-            ensure!(
+            check_record(
                 previous.kind == Kind::Profile
                     && previous.scope == SCOPE
                     && label(old)
                     && old != version,
-                Invalid
-            );
+            )?;
         }
         let body = doc
             .structured_field::<Definition>("definition")
@@ -349,10 +336,10 @@ impl Engine<'_> {
             Definition::BaseDimension {} => Type::Dimension(Dimension([(id, 1)].into()).into()),
             Definition::Dimension { powers } => {
                 let factors = links.indexed("factor")?;
-                ensure!(powers.len() == factors.len() && powers.len() <= 32, Invalid);
+                check_record(powers.len() == factors.len() && powers.len() <= 32)?;
                 let mut dim = Dimension::default();
                 for (id, power) in factors.into_iter().zip(powers) {
-                    ensure!(power != 0, Invalid);
+                    check_record(power != 0)?;
                     let d = self.definition(id, child)?;
                     let Type::Dimension(other) = d else {
                         bail!(Incompatible)
@@ -375,7 +362,7 @@ impl Engine<'_> {
                 let difference = links.one("difference")?;
                 let q = self.definition(difference, child)?;
                 let (dim, point) = q.scalar()?;
-                ensure!(point.is_none(), Incompatible);
+                check_type(point.is_none())?;
                 Type::Quantity {
                     dimension: dim.clone(),
                     difference: Some(difference),
@@ -389,8 +376,8 @@ impl Engine<'_> {
                 let quantity = links.one("quantity")?;
                 let q = self.definition(quantity, child)?;
                 let (_, point) = q.scalar()?;
-                ensure!(label(&symbol) && factor > Fraction::ZERO, Invalid);
-                ensure!(point.is_some() || offset == Fraction::ZERO, Incompatible);
+                check_record(label(&symbol) && factor > Fraction::ZERO)?;
+                check_type(point.is_some() || offset == Fraction::ZERO)?;
                 Type::Unit(Rc::new(Unit {
                     symbol,
                     quantity,
@@ -400,23 +387,20 @@ impl Engine<'_> {
             }
             Definition::Vocabulary { terms } => {
                 let n = terms.len();
-                ensure!(
-                    (1..=MAX_ITEMS).contains(&n) && terms.iter().all(|s| label(s)),
-                    Invalid
-                );
+                check_record((1..=MAX_ITEMS).contains(&n) && terms.iter().all(|s| label(s)))?;
                 Type::Vocabulary(terms.into())
             }
             Definition::Bytes {} => Type::Bytes,
             Definition::Json {} => Type::Json,
             Definition::Text { allow_empty } => Type::Text { allow_empty },
             Definition::Format { encoding } => {
-                ensure!(label(&encoding), Invalid);
+                check_record(label(&encoding))?;
                 let validator = links.one("validator")?;
                 let check = self.function(validator, child)?;
                 let [(_, raw)] = check.signature.parameters_for(None)? else {
                     bail!(Incompatible)
                 };
-                ensure!(matches!(&self.types[raw], Type::Bytes), Incompatible);
+                check_type(matches!(&self.types[raw], Type::Bytes))?;
                 Type::Format {
                     validator,
                     raw: *raw,
@@ -427,11 +411,11 @@ impl Engine<'_> {
                 let declared = links.take("field-type");
                 ensure!(declared.len() <= MAX_ITEMS, Limit);
                 for (key, t) in declared {
-                    ensure!(label(key), Invalid);
+                    check_record(label(key))?;
                     self.definition(t, child)?.data_type()?;
                     fields.insert(key.to_owned(), t);
                 }
-                ensure!(!fields.is_empty(), Invalid);
+                check_record(!fields.is_empty())?;
                 Type::Structure(fields.into())
             }
             Definition::Sequence {} => {
@@ -457,13 +441,13 @@ impl Engine<'_> {
                 abi,
                 module,
             } => {
-                ensure!(abi == super::WASM_ABI, Invalid);
+                check_record(abi == super::WASM_ABI)?;
                 let signature = Signature::bind(parameters, &mut links, self, child)?;
                 if let Some(output) = signature.output {
-                    ensure!(
-                        !matches!(self.types[&output], Type::Structure(_) | Type::Sequence(_)),
-                        Incompatible
-                    );
+                    check_type(!matches!(
+                        self.types[&output],
+                        Type::Structure(_) | Type::Sequence(_)
+                    ))?;
                 }
                 if !inspect_only {
                     ensure!(self.grants.wasm.contains_key(&id), UnapprovedModule(id));
@@ -487,10 +471,9 @@ impl Engine<'_> {
         let from = from.unit()?;
         let to = self.definition(target, 0)?;
         let to = to.unit()?;
-        ensure!(
+        check_type(
             from.quantity == to.quantity && self.types[&from.quantity].scalar()?.1.is_none(),
-            Incompatible
-        );
+        )?;
         to.factor.product(from.factor, true)
     }
 

@@ -2,7 +2,7 @@
 //! the cited object only. A mapping imports one value under its original scope.
 use super::{
     Bindings, Document, Documents, Engine, Fraction, Id, Kind, MAX_ITEMS, MAX_VALUE_BYTES, Members,
-    Problem::*, Type, Value,
+    Problem::*, Type, Value, check_record, check_type,
 };
 use crate::store::{InventoryBudgetExceeded, InventoryReader, ReadBudget};
 use anyhow::{Context, Result, ensure};
@@ -16,7 +16,7 @@ pub(crate) trait SourceReader {
 
 impl SourceReader for (&InventoryReader<'_>, &mut ReadBudget) {
     fn blob(&mut self, id: Id) -> Result<Vec<u8>> {
-        ensure!(!id.is_record(), Invalid);
+        check_record(!id.is_record())?;
         self.0
             .resolve_bounded(id, self.1)
             .map_err(|e| read_error(id, e))
@@ -113,19 +113,16 @@ impl<'a> Engine<'a> {
             UnadmittedAuditor(checker)
         );
         let doc = self.document(id)?;
-        ensure!(doc.kind == Kind::Occurrence, Invalid);
+        check_record(doc.kind == Kind::Occurrence)?;
         let value = self.data(id, depth)?;
         let source = doc.one("source-input").context(Invalid)?;
-        ensure!(self.trace.sources.contains(&(id, source)), Invalid);
+        check_record(self.trace.sources.contains(&(id, source)))?;
         let definition = self.function(checker, depth)?;
         let kinds = definition.signature.parameters_for(None)?;
         let [(_, raw), (_, result), extra @ ..] = kinds else {
             return Err(Incompatible.into());
         };
-        ensure!(
-            value.kind() == Some(*result) && matches!(extra.len(), 0 | 2),
-            Incompatible
-        );
+        check_type(value.kind() == Some(*result) && matches!(extra.len(), 0 | 2))?;
         let interpreter = self.trace.source_reads.get(&id).and_then(|r| r.interpreter);
         let bytes = self.read_source(id, doc, source, interpreter)?;
         // Keep the read on the observation, but own the checker's input here.
@@ -147,7 +144,7 @@ impl<'a> Engine<'a> {
             let proof = self.execution(signature)?;
             args.push(self.json_input(*metadata, &proof)?);
             let schema = self.types[sequence].item()?;
-            ensure!(self.types[&schema].accepts_bytes(), Incompatible);
+            check_type(self.types[&schema].accepts_bytes())?;
             let mut values = Vec::new();
             for &blob in proof.inputs.values() {
                 let bytes = self.reader()?.blob(blob)?;
@@ -368,11 +365,10 @@ impl<'a> Engine<'a> {
         let source = links.one("source-value")?;
         let original = self.document(source)?;
         self.data_fields(doc, &["source_subject", "source_scope", "basis"])?;
-        ensure!(
+        check_record(
             doc.text_field("basis")
                 .is_some_and(|s| !s.trim().is_empty()),
-            Invalid
-        );
+        )?;
         ensure!(
             doc.text_field("source_subject") == Some(&original.subject)
                 && doc.text_field("source_scope") == Some(&original.scope),
@@ -387,12 +383,9 @@ impl<'a> Engine<'a> {
         self.target = destination;
         self.types = destination_types;
         let program = self.function(links.one("method")?, depth)?;
-        ensure!(program.signature.output.is_some(), Incompatible);
+        check_type(program.signature.output.is_some())?;
         let mut parameters = program.signature.parameters.iter();
-        ensure!(
-            parameters.next().context(Incompatible)?.1 == kind,
-            Incompatible
-        );
+        check_type(parameters.next().context(Incompatible)?.1 == kind)?;
         let mut args = Vec::with_capacity(program.signature.parameters.len());
         args.push(imported);
         for (name, kind) in parameters {

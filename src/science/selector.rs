@@ -1,6 +1,6 @@
 //! A correction can exclude evidence only under a separately authorized,
 //! well-typed comparison. The first operand is always the correction.
-use super::{Document, Engine, Id, Problem::*, Value};
+use super::{Document, Engine, Id, Problem::*, Value, check_record};
 use crate::{evaluation::EvidenceView, store::ReadBudget};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value as Json;
@@ -60,7 +60,7 @@ impl<'a> SelectorRule<'a> {
                 let correction = engine.reported(kind, &scope.selector, 0)?;
                 Box::new(move |_, usage, doc| {
                     // A declared locator cannot override bytes the decoder actually read.
-                    ensure!(!doc.has_source_window(engine.docs), Invalid);
+                    check_record(!doc.has_source_window(engine.docs))?;
                     let value = engine.reported(kind, usage, 0)?;
                     engine
                         .call(method, &[correction.clone(), value], 0)?
@@ -76,12 +76,11 @@ impl<'a> SelectorRule<'a> {
                 let correction = engine.reported(kind, &scope.selector, 0)?;
                 let mut checked = BTreeMap::new();
                 Box::new(move |id, usage, doc| {
-                    ensure!(
+                    check_record(
                         doc.kind == super::Kind::Occurrence
                             && usage.is_null()
                             && doc.has_source_window(engine.docs),
-                        Invalid
-                    );
+                    )?;
                     // A field alone cannot attest to a read. Recompute at the exact
                     // horizon even when an indexed query omits its operands.
                     let [start, end] = checked
@@ -96,7 +95,7 @@ impl<'a> SelectorRule<'a> {
                                 &mut bytes,
                                 |check, _| {
                                     let trace = check.trace;
-                                    ensure!(trace.sources.contains(&(id, source)), Invalid);
+                                    check_record(trace.sources.contains(&(id, source)))?;
                                     Ok(trace.source_reads.get(&id).context(Invalid)?.byte_range)
                                 },
                             )

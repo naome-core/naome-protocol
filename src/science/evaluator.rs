@@ -3,11 +3,11 @@
 use super::{
     Engine, Id,
     Problem::*,
-    Value,
+    Value, check_record, check_type,
     definition::{Bindings, Type, label},
     program::{Code, Signature},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
@@ -60,10 +60,7 @@ impl Equations {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<Type> {
-        ensure!(
-            (1..=engine.grants.limits.program_steps).contains(&self.cases.len()),
-            Invalid
-        );
+        check_record((1..=engine.grants.limits.program_steps).contains(&self.cases.len()))?;
         let signature = Signature::bind(self.parameters, links, engine, depth)?;
         let mut compiler = Compiler {
             id,
@@ -74,7 +71,7 @@ impl Equations {
         };
         let mut clauses = Vec::with_capacity(self.cases.len());
         for case in &self.cases {
-            ensure!(case.when.len() == signature.parameters.len(), Invalid);
+            check_record(case.when.len() == signature.parameters.len())?;
             compiler.variables.clear();
             let when = case
                 .when
@@ -90,10 +87,10 @@ impl Equations {
         // Validate their roles, declarations and signatures in stable name order.
         for role in ["assumption", "function"] {
             for (name, import) in links.take(role) {
-                ensure!(label(name) && name != "self", Invalid);
+                check_record(label(name) && name != "self")?;
                 let bound = engine.inspect_import(import, depth)?;
                 if role == "assumption" {
-                    ensure!(matches!(bound, Type::Assumption(_)), Incompatible);
+                    check_type(matches!(bound, Type::Assumption(_)))?;
                 } else {
                     bound.function()?;
                 }
@@ -114,7 +111,7 @@ struct Compiler<'a, 'doc> {
 
 impl<'a> Compiler<'a, '_> {
     fn import(&mut self, role: &'static str, name: &'a str) -> Result<Id> {
-        ensure!(label(name) && name != "self", Invalid);
+        check_record(label(name) && name != "self")?;
         let key = (role, name);
         if let Some(id) = self.imports.get(&key) {
             return Ok(*id);
@@ -133,13 +130,13 @@ impl<'a> Compiler<'a, '_> {
     ) -> Result<Pattern> {
         engine.charge(depth)?;
         if let Some(var) = raw.as_str() {
-            ensure!(label(var), Invalid);
+            check_record(label(var))?;
             if var == "_" {
                 return Ok(Pattern::Ignore);
             }
             let next = self.variables.len();
             let &mut (position, previous) = self.variables.entry(var).or_insert((next, kind));
-            ensure!(previous == kind, Incompatible);
+            check_type(previous == kind)?;
             return Ok(Pattern::Variable(position));
         }
         let (tag, args) = engine.constructor(kind, raw)?;
@@ -160,11 +157,11 @@ impl<'a> Compiler<'a, '_> {
         match raw {
             Json::String(var) => {
                 let &(position, kind) = self.variables.get(var.as_str()).context(Invalid)?;
-                ensure!(Some(kind) == expected, Incompatible);
+                check_type(Some(kind) == expected)?;
                 Ok(Expr::Variable(position))
             }
             Json::Bool(value) => {
-                ensure!(expected.is_none(), Incompatible);
+                check_type(expected.is_none())?;
                 Ok(Expr::Truth(*value))
             }
             Json::Array(_) => {
@@ -179,7 +176,7 @@ impl<'a> Compiler<'a, '_> {
                 let Type::Assumption(value) = engine.inspect_import(id, depth)? else {
                     bail!(Incompatible)
                 };
-                ensure!(value.kind() == expected, Incompatible);
+                check_type(value.kind() == expected)?;
                 Ok(Expr::Assume(id, value))
             }
             Json::Object(map) if map.len() == 2 => {
@@ -194,7 +191,7 @@ impl<'a> Compiler<'a, '_> {
                     (id, &definition.signature)
                 };
                 let params = signature.parameters_for(expected)?;
-                ensure!(args.len() == params.len(), Invalid);
+                check_record(args.len() == params.len())?;
                 let typed = args.iter().zip(params).map(|(arg, (_, kind))| (arg, *kind));
                 Ok(Expr::Call(id, self.operands(engine, typed, depth)?))
             }

@@ -1,8 +1,8 @@
 //! Closed results of investigator-defined types. One rule checks the values in
 //! each signed occurrence. Neither the rule nor a delegate may replace them.
 use super::{
-    Bindings, Document, Engine, Id, Kind, MAX_ITEMS, MAX_RESULT_NODES, Problem::*, Value, label,
-    program::Program,
+    Bindings, Document, Engine, Id, Kind, MAX_ITEMS, MAX_RESULT_NODES, Problem::*, Value,
+    check_record, label, program::Program,
 };
 use crate::evaluation::ReceiptBranch;
 use anyhow::{Context, Result, ensure};
@@ -51,10 +51,10 @@ impl Engine<'_> {
             .get("values")
             .and_then(|v| v.as_object())
             .context(Invalid)?;
-        ensure!((1..=MAX_ITEMS).contains(&raw.len()), Invalid);
+        check_record((1..=MAX_ITEMS).contains(&raw.len()))?;
         raw.iter()
             .map(|(key, value)| {
-                ensure!(label(key), Invalid);
+                check_record(label(key))?;
                 let value = self.reported(schema, value, 0)?;
                 value.count_nodes(self.grants.limits.depth, remaining)?;
                 // Include the enclosing list when an assessment forwards this report.
@@ -86,16 +86,17 @@ impl Engine<'_> {
                 "statement",
             ],
         )?;
-        ensure!(
+        check_record(
             claim
                 .inputs
                 .iter()
                 .filter(|e| e.role != "source-input")
                 .all(|e| e.qualifier.is_empty())
-                && argument.inputs.iter().all(|e| e.qualifier.is_empty()
-                    && matches!(e.role.as_str(), "outcome" | "claim" | super::RULE_ROLE)),
-            Invalid
-        );
+                && argument.inputs.iter().all(|e| {
+                    e.qualifier.is_empty()
+                        && matches!(e.role.as_str(), "outcome" | "claim" | super::RULE_ROLE)
+                }),
+        )?;
         self.argument_fields(argument)?;
         let mut remaining = MAX_RESULT_NODES;
         let expected = claim
@@ -109,7 +110,7 @@ impl Engine<'_> {
                 .field::<crate::profile::unique_json::UniqueSet<String>>("witnesses")
                 .context(Invalid)?
                 .0;
-            ensure!(!names.is_empty(), Invalid);
+            check_record(!names.is_empty())?;
             Some(names)
         } else {
             None
@@ -132,10 +133,7 @@ impl Engine<'_> {
             let mut links = Bindings::select(doc, |role| role != "source-input")?;
             let condition = links.optional("condition")?;
             self.data_fields(doc, &["values", "mode", "event"])?;
-            ensure!(
-                conditions.remove(&condition) && links.one("type")? == schema,
-                Invalid
-            );
+            check_record(conditions.remove(&condition) && links.one("type")? == schema)?;
             self.bind_study(doc, &mut links)?;
             links.finish()?;
             let values = self.report_values(doc, schema, &mut remaining)?;
@@ -176,7 +174,7 @@ impl Engine<'_> {
                 condition,
             });
         }
-        ensure!(conditions.is_empty(), Invalid);
+        check_record(conditions.is_empty())?;
         Ok(reports)
     }
 }

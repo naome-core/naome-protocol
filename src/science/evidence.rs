@@ -2,7 +2,7 @@
 //! Roles select records, never locators or policy grants as additional observations.
 use super::{
     Bindings, Document, Engine, Fraction, Id, Kind, Members, Problem::*, Receipt, Type, Value,
-    label,
+    check_record, check_type, label,
 };
 use crate::evaluation::{
     MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
@@ -124,12 +124,11 @@ impl RecordInput {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<()> {
-        ensure!(
+        check_record(
             self.field.as_deref().is_none_or(label)
                 && self.links.iter().all(|role| !audit_role(role))
                 && (self.field.is_some() || self.index.is_none() && !self.convert && !self.int64),
-            Invalid
-        );
+        )?;
         if self.convert {
             if predicate.units.is_empty() {
                 predicate.units = links
@@ -137,29 +136,21 @@ impl RecordInput {
                     .into_iter()
                     .map(|(name, id)| (name.to_owned(), id))
                     .collect();
-                ensure!(!predicate.units.is_empty(), Invalid);
+                check_record(!predicate.units.is_empty())?;
             }
             for (symbol, &id) in &predicate.units {
-                ensure!(
-                    &engine.definition(id, depth)?.unit()?.symbol == symbol,
-                    Invalid
-                );
+                check_record(&engine.definition(id, depth)?.unit()?.symbol == symbol)?;
             }
         }
-        ensure!(
-            match self.kind {
-                Kind::Claim => self.role == "claim",
-                Kind::Calibration => self.role == "calibration" && self.field.is_some(),
-                Kind::Occurrence | Kind::Plan | Kind::Guarantee => operand(&self.role),
-                _ => false,
-            },
-            Invalid
-        );
-        ensure!(
+        check_record(match self.kind {
+            Kind::Claim => self.role == "claim",
+            Kind::Calibration => self.role == "calibration" && self.field.is_some(),
+            Kind::Occurrence | Kind::Plan | Kind::Guarantee => operand(&self.role),
+            _ => false,
+        })?;
+        check_record(
             !predicate.observations.recorded.contains(&self.role) || self.field_operand().is_some(),
-            Invalid
-        );
-        Ok(())
+        )
     }
 }
 
@@ -269,45 +260,43 @@ impl Test {
                     Some(role)
                 }
                 Embedding(spec) => {
-                    ensure!((2..=arity).contains(&spec.probe.len()), Invalid);
-                    ensure!(linked(&spec.source) && linked(&spec.target), Invalid);
+                    check_record((2..=arity).contains(&spec.probe.len()))?;
+                    check_record(linked(&spec.source) && linked(&spec.target))?;
                     Some(&spec.samples)
                 }
                 Distinct(Operands { roles, key }) => {
-                    ensure!(
+                    check_record(
                         (2..=arity).contains(&roles.len()) && key.as_deref().is_none_or(label),
-                        Invalid
-                    );
+                    )?;
                     let mut unique = BTreeSet::new();
                     for role in roles {
-                        ensure!(operand(role) && unique.insert(role), Invalid);
+                        check_record(operand(role) && unique.insert(role))?;
                     }
                     required.extend(unique);
                     None
                 }
                 Related { from, to } => {
-                    ensure!(
+                    check_record(
                         from != to && operand(from) && operand(to) && linked(from) && linked(to),
-                        Invalid
-                    );
+                    )?;
                     None
                 }
                 Registration { .. } => {
-                    ensure!(linked("plan") && linked("release"), Invalid);
+                    check_record(linked("plan") && linked("release"))?;
                     None
                 }
                 Shared { role, .. } => {
-                    ensure!(linked(role), Invalid);
+                    check_record(linked(role))?;
                     None
                 }
                 Present { .. } => None,
             };
             if let Some(role) = role {
-                ensure!(!recorded.contains(role) || operand(role), Invalid);
+                check_record(!recorded.contains(role) || operand(role))?;
                 available.insert(role);
             }
         }
-        ensure!(required.is_subset(&available), Invalid);
+        check_record(required.is_subset(&available))?;
         Ok(available)
     }
 }
@@ -475,11 +464,10 @@ impl Evidence<'_> {
                     OutsideScope
                 );
                 let field = input.field.as_deref().context(Invalid)?;
-                ensure!(
+                check_record(
                     original.fields.contains_key(field)
                         && !matches!(field, "mode" | "interval" | "action" | "unit" | "reason"),
-                    Invalid
-                );
+                )?;
                 match self.correction {
                     Some(notice) => engine.observation(notice)?,
                     None => original,
@@ -508,7 +496,7 @@ impl Evidence<'_> {
             Some(i) => raw.get(i).context(Invalid)?,
             None => raw,
         };
-        ensure!(!input.int64 || raw.as_i64().is_some(), Invalid);
+        check_record(!input.int64 || raw.as_i64().is_some())?;
         if input.convert || matches!(engine.types[&schema], Type::Unit(_)) {
             let actual = source.text_field("unit").context(Invalid)?;
             let unit = if input.convert {
@@ -521,7 +509,7 @@ impl Evidence<'_> {
                 schema
             };
             let value = engine.normalize(unit, Fraction::deserialize(raw).context(Invalid)?, 1)?;
-            ensure!(!input.convert || value.kind() == Some(schema), Incompatible);
+            check_type(!input.convert || value.kind() == Some(schema))?;
             return Ok(value);
         }
         engine.reported(schema, raw, 1)
@@ -563,14 +551,14 @@ impl Evidence<'_> {
         let argument_id = self.id;
         let recorded = &self.predicate.observations.recorded;
         let mut records = |role: &str| {
-            ensure!(operand(role), Invalid);
+            check_record(operand(role))?;
             self.bind_role(claim, role)
         };
         let mut single = |role: &str| single(records(role)?);
         let value = match test {
             Registration { matching, compare } => {
                 if let Some(expected) = compare {
-                    ensure!(claim.field::<Comparison>("compare")? == *expected, Invalid);
+                    check_record(claim.field::<Comparison>("compare")? == *expected)?;
                     expected.resolve(claim)?;
                 }
                 let (plan, release) = (single("plan")?, single("release")?);
@@ -633,7 +621,7 @@ impl Evidence<'_> {
             }
             Present { role } => {
                 // Checking membership never witnesses a read under this role.
-                ensure!(operand(role), Invalid);
+                check_record(operand(role))?;
                 check_operand(claim, argument, role).context(Invalid)?;
                 argument.has_role(role)
             }
@@ -644,10 +632,7 @@ impl Evidence<'_> {
                 count,
             } => {
                 let items = records(role)?;
-                ensure!(
-                    !items.is_empty() && count.is_none_or(|n| n == items.len()),
-                    Invalid
-                );
+                check_record(!items.is_empty() && count.is_none_or(|n| n == items.len()))?;
                 let mut all = true;
                 for &id in items.iter() {
                     let d = engine.occurrence(self.id, id)?;
@@ -680,7 +665,7 @@ impl Evidence<'_> {
                         )
                     }
                 };
-                ensure!(!items.is_empty(), Invalid);
+                check_record(!items.is_empty())?;
                 let mut known = BTreeSet::new();
                 let mut missing = Vec::new();
                 for &id in items.iter() {
@@ -731,7 +716,7 @@ impl Evidence<'_> {
                 return Ok(test.test(bounds, closed));
             }
             Shared { role, parent } => {
-                ensure!(!audit_role(parent), Invalid);
+                check_record(!audit_role(parent))?;
                 let roots = records(role)?;
                 ensure!(roots.len() >= 2, "need more witnesses");
                 let mut owners: BTreeMap<_, _> = roots.iter().map(|&id| (id, id)).collect();
@@ -775,7 +760,7 @@ impl Evidence<'_> {
                 return Ok(shared.map(|_| true).or(complete.then_some(false)));
             }
             Embedding(spec) => {
-                ensure!(!audit_role(&spec.unit), Invalid);
+                check_record(!audit_role(&spec.unit))?;
                 let mut profile = |role: &str| -> Result<_> {
                     engine.scoped_source(argument_id, single(role)?, Kind::Profile)
                 };
@@ -793,14 +778,11 @@ impl Evidence<'_> {
                 let scale = engine.linear_ratio(units)?;
                 let [ticks, denominator] = scale.into();
                 let (factor, places) = if let Some(required) = spec.ratio {
-                    ensure!(required == scale, Incompatible);
+                    check_type(required == scale)?;
                     (json!(scale), None)
                 } else {
                     let p = ticks.checked_ilog10().context(Incompatible)?;
-                    ensure!(
-                        p <= 18 && denominator == 1 && ticks == 10_i128.pow(p),
-                        Incompatible
-                    );
+                    check_type(p <= 18 && denominator == 1 && ticks == 10_i128.pow(p))?;
                     (json!(ticks), Some(p))
                 };
                 let project = |trace: &[i64]| -> Result<(u64, i128)> {
@@ -878,7 +860,7 @@ impl Evidence<'_> {
 }
 
 fn single(ids: Rc<BTreeSet<Id>>) -> Result<Id> {
-    ensure!(ids.len() == 1, Invalid);
+    check_record(ids.len() == 1)?;
     ids.first().copied().context(Invalid)
 }
 
@@ -950,15 +932,14 @@ impl Ranges {
         engine: &mut Engine<'_>,
         depth: usize,
     ) -> Result<()> {
-        ensure!(
+        check_record(
             operand(&self.role)
                 && !predicate.observations.recorded.contains(&self.role)
                 && label(&self.field)
                 && self.distinct.as_deref().is_none_or(label)
                 && self.minimum > 0
                 && self.args.len() < engine.grants.limits.arity,
-            Invalid
-        );
+        )?;
         let [lower, upper, unit] = match predicate.endpoints {
             Some(ids) => ids,
             None => *predicate.endpoints.insert([
@@ -995,11 +976,10 @@ impl Evidence<'_> {
         let quantity = engine.types[&schema].item()?;
         let [lower, upper, unit] = self.predicate.endpoints.context(Invalid)?;
         let unit = engine.types[&unit].unit()?.clone();
-        ensure!(
+        check_type(
             unit.quantity == quantity
                 && (!spec.difference || engine.types[&quantity].scalar()?.1.is_none()),
-            Incompatible
-        );
+        )?;
         ensure!(
             claim.text_field("unit") == Some(&unit.symbol),
             UnsupportedUnit
@@ -1045,11 +1025,11 @@ impl Evidence<'_> {
             args[0] = unit.normalize(value)?;
             let mut endpoint = |id| -> Result<i128> {
                 let [n, d] = unit.express(engine.call(id, &args, 1)?.number()?)?.into();
-                ensure!(d == 1, Incompatible);
+                check_type(d == 1)?;
                 Ok(n)
             };
             let pair = [endpoint(lower)?, endpoint(upper)?];
-            ensure!(pair[0] <= pair[1], Invalid);
+            check_record(pair[0] <= pair[1])?;
             intervals.push(MeasurementInterval(pair));
         }
         let mut hull = intervals[0].0;

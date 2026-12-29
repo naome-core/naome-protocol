@@ -2,7 +2,7 @@
 use super::{
     ADMISSION_ROLE, ARGUMENT_ROLE, Document, Id, Kind, MACHINE_ROLE, MAPPING_ROLE,
     Problem::Invalid, RELATION_ROLE, RESEARCH_POLICY, SELECTOR_ROLE, SYNTHESIS_ROLE, WASM_ROLE,
-    label,
+    check_record, label,
 };
 use crate::{
     evaluation::MAX_EVALUATION_STEPS,
@@ -45,12 +45,11 @@ impl WasmGrant {
             fuel: fuel.parse().context(Invalid)?,
             pages: pages.parse().context(Invalid)?,
         };
-        ensure!(
+        check_record(
             grant.fuel <= Self::MAX.fuel
                 && (1..=Self::MAX.pages).contains(&grant.pages)
                 && value == grant.qualifier(),
-            Invalid
-        );
+        )?;
         Ok(grant)
     }
 
@@ -191,20 +190,17 @@ impl Document {
             let name = edge.qualifier.as_str();
             let slot = match edge.role.as_str() {
                 super::JUDGMENT_ROLE => {
-                    ensure!(name.is_empty(), Invalid);
+                    check_record(name.is_empty())?;
                     Interpretation::Judgment
                 }
                 SYNTHESIS_ROLE if name.is_empty() => Interpretation::Synthesis,
                 SYNTHESIS_ROLE => {
-                    ensure!(label(name), Invalid);
+                    check_record(label(name))?;
                     Interpretation::Named(name.to_owned())
                 }
                 _ => continue,
             };
-            ensure!(
-                edge.target.is_record() && selected.insert(slot, edge.target).is_none(),
-                Invalid
-            );
+            check_record(edge.target.is_record() && selected.insert(slot, edge.target).is_none())?;
             ensure!(selected.len() <= super::MAX_ITEMS, super::Problem::Limit);
         }
         Ok(selected)
@@ -215,7 +211,7 @@ impl Permissions {
     /// Build a policy without notice authorities. The caller can add keys and profiles
     /// before depositing the document with Archive::document.
     pub fn document(&self, receiver: &str, definitions: &[Id]) -> Result<Document> {
-        ensure!(label(receiver), Invalid);
+        check_record(label(receiver))?;
         let mut links = Vec::new();
         for (role, records) in [
             (ADMISSION_ROLE, definitions),
@@ -243,7 +239,7 @@ impl Permissions {
             }
         }
         for (name, id) in &self.interpretations {
-            ensure!(label(name), Invalid);
+            check_record(label(name))?;
             links.push(qualified_link(SYNTHESIS_ROLE, name, *id));
         }
         links.sort_by(|a, b| {
@@ -331,26 +327,22 @@ impl Grants {
                 super::AUDITOR_ROLE => &mut grants.auditors,
                 WASM_ROLE => {
                     let limit = WasmGrant::parse(&edge.qualifier)?;
-                    ensure!(grants.wasm.insert(id, limit).is_none(), Invalid);
+                    check_record(grants.wasm.insert(id, limit).is_none())?;
                     continue;
                 }
                 MACHINE_ROLE => {
                     let limit: usize = edge.qualifier.parse().context(Invalid)?;
-                    ensure!(
+                    check_record(
                         limit <= MAX_EVALUATION_STEPS && edge.qualifier == limit.to_string(),
-                        Invalid
-                    );
-                    ensure!(grants.machines.insert(id, limit).is_none(), Invalid);
+                    )?;
+                    check_record(grants.machines.insert(id, limit).is_none())?;
                     continue;
                 }
                 _ => continue,
             };
-            ensure!(
-                edge.qualifier.is_empty() && id.is_record() && ids.insert(id),
-                Invalid
-            );
+            check_record(edge.qualifier.is_empty() && id.is_record() && ids.insert(id))?;
         }
-        ensure!(
+        check_record(
             grants
                 .selectors
                 .iter()
@@ -359,8 +351,7 @@ impl Grants {
                 .chain(grants.wasm.keys())
                 .chain(grants.machines.keys())
                 .all(|id| grants.definitions.contains(id)),
-            Invalid
-        );
+        )?;
         Ok(Rc::new(grants))
     }
 }
