@@ -21,10 +21,10 @@ use std::{
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct ArchiveLimits {
     /// Aggregate logical byte allowance for objects, policies, descriptors and inventory pages.
-    #[cfg_attr(feature = "cli", arg(value_name = "MAX_BYTES", long = "max-bytes", default_value_t = Self::default().bytes))]
+    #[cfg_attr(feature = "cli", arg(value_name = "MAX_BYTES", long = "max-bytes", default_value_t = Self::default().bytes, add = crate::cli::Quantity::BYTES))]
     pub bytes: u64,
     /// Aggregate allowance for inventory, history and dependency work.
-    #[cfg_attr(feature = "cli", arg(value_name = "MAX_STEPS", long = "max-steps", default_value_t = Self::default().steps))]
+    #[cfg_attr(feature = "cli", arg(value_name = "MAX_STEPS", long = "max-steps", default_value_t = Self::default().steps, add = crate::cli::Quantity::STEPS))]
     pub steps: u64,
 }
 impl Default for ArchiveLimits {

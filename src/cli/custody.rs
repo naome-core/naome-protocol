@@ -13,6 +13,7 @@ pub(super) enum Command {
         ArchiveAccess::CreateOrWrite, Effect::BatchAdmitted, Retry::UseOriginalParent, "Admission"
     ))]
     Append {
+        #[arg(add = ByteRange::SOURCE)]
         source: String,
         /// JSON manifest file, or - for standard input. Member paths are relative to the manifest directory or the working directory for stdin.
         #[arg(unless = &["file", "record", "access", "expected"], conflicts_with = "file")]
@@ -26,7 +27,7 @@ pub(super) enum Command {
         record: bool,
         #[arg(long, needs = "file")]
         expected: Option<Id>,
-        #[arg(long, needs = "file")]
+        #[arg(long, needs = "file", implicit = "embedded_record_or_public")]
         access: Option<Id>,
         #[arg(long)]
         parent: Option<HeadRef>,
@@ -37,6 +38,7 @@ pub(super) enum Command {
         ArchiveAccess::Write, Effect::StreamAppended, Retry::UseOriginalParent, "StreamCapture"
     ))]
     Capture {
+        #[arg(add = ByteRange::SOURCE)]
         source: String,
         stream: Id,
         #[arg(add = FileRole::Bytes)]
@@ -44,10 +46,10 @@ pub(super) enum Command {
         #[arg(long)]
         parent: HeadRef,
         /// Continue at this exact byte offset. Without it, the stream must be empty at the parent.
-        #[arg(long)]
+        #[arg(long, add = Quantity::BYTES, implicit = 0)]
         append_at: Option<u64>,
         /// Block access policy. Defaults to the stream descriptor’s policy at the parent head.
-        #[arg(long)]
+        #[arg(long, implicit = "stream_policy")]
         access: Option<Id>,
     },
     /// List private branch tips for one local source.
@@ -56,7 +58,7 @@ pub(super) enum Command {
         source: String,
         #[arg(long)]
         after: Option<Id>,
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, add = Quantity::HEADS)]
         limit: usize,
     },
     /// Inspect a locally retained structural review receipt.
@@ -75,7 +77,9 @@ pub(super) enum Command {
     Range {
         head: HeadRef,
         stream: Id,
+        #[arg(add = Quantity::BYTES)]
         offset: u64,
+        #[arg(add = Quantity("bytes", Some(0), Some(BATCH_BYTES)))]
         length: usize,
         #[arg(add = FileRole::NewFile)]
         output: PathBuf,
@@ -96,7 +100,7 @@ pub(super) enum Command {
         receipt: bool,
         target: Id,
         /// Total withdrawal checks, membership probes, graph steps and index matches across the federation.
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 1000, add = Quantity::steps(Federation::BUDGET))]
         budget: usize,
     },
 }

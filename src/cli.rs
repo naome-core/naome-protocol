@@ -9,7 +9,8 @@ mod search;
 mod session;
 #[cfg(windows)]
 mod windows_key;
-use contract::{ArchiveAccess, ArgumentRules, Contract, Effect, FileRole, Retry};
+use contract::{ArchiveAccess, ByteRange, Charges, Contract, Effect, FileRole, Retry, Single};
+pub(crate) use contract::{ArgumentRules, Quantity};
 pub use error::error_report;
 use error::{CommandFailure, NextAction};
 use report::Decision;
@@ -59,7 +60,7 @@ struct WorkingArchive<'a> {
 struct Cli {
     /// Working archive, ignored by commands without a local archive. Defaults to the absolute NAO_ARCHIVE path, or evidence.nao here. Select --db explicitly if evidence.sqlite exists.
     #[arg(long, global = true)]
-    #[arg(add = FileRole::Archive)]
+    #[arg(add = FileRole::Archive, implicit = "working_archive")]
     db: Option<PathBuf>,
     #[command(subcommand)]
     command: ArchiveCommand,
@@ -129,10 +130,10 @@ struct Group<T: Subcommand> {
 #[derive(clap::Args)]
 struct ConformanceLimits {
     /// Maximum bytes per cases file, evidence key, or serialized submission, including whitespace.
-    #[arg(long, default_value_t = 256 * 1024 * 1024)]
+    #[arg(long, default_value_t = 256 * 1024 * 1024, add = Quantity::BYTES)]
     max_bytes: usize,
     /// Maximum total bytes of distinct referenced archive files. Each file is limited to 256 MiB.
-    #[arg(long, default_value_t = crate::conformance::DEFAULT_ARCHIVE_BYTES)]
+    #[arg(long, default_value_t = crate::conformance::DEFAULT_ARCHIVE_BYTES, add = Quantity::BYTES)]
     max_archive_bytes: u64,
 }
 
@@ -291,7 +292,7 @@ enum ArchiveCommand {
         descriptor: RecordRef,
         #[arg(add = FileRole::NewFile)]
         output: PathBuf,
-        #[arg(long)]
+        #[arg(long, add = Quantity::BYTES)]
         bytes: u64,
     },
     /// Generate new plans without executing them. Supply question, generator, optional
@@ -309,9 +310,9 @@ enum ArchiveCommand {
     /// Deposit exact payload bytes and return their ID and local availability.
     #[command(add = Contract::deposit("BlobDeposit"))]
     Blob {
-        #[arg(add = FileRole::Bytes)]
+        #[arg(add = FileRole::Bytes,add = ByteRange(None, Some(MAX_BYTES)))]
         file: PathBuf,
-        #[arg(long)]
+        #[arg(long, implicit = "public")]
         access: Option<Id>,
     },
     /// Deposit an opaque canonical wire record.
@@ -327,16 +328,16 @@ enum ArchiveCommand {
         #[arg(add = FileRole::Json { schema: "Document" })]
         file: PathBuf,
         /// Require the research profile ID reported by capabilities. All record kinds use it.
-        #[arg(long)]
+        #[arg(long, implicit = "research_profile")]
         profile: Option<Id>,
         /// Access descriptor ID. Defaults to public read access.
-        #[arg(long)]
+        #[arg(long, implicit = "public")]
         access: Option<Id>,
     },
     /// Seal the local inventory, or the readable dependencies of selected roots.
     #[command(add = Contract::snapshot())]
     Snapshot {
-        #[arg(unless = &["continue_tip"])]
+        #[arg(unless = &["continue_tip"], implicit = "sole_full_tip_source", add = ByteRange::SOURCE)]
         source: Option<String>,
         #[arg(long)]
         parent: Vec<HeadRef>,
@@ -348,10 +349,10 @@ enum ArchiveCommand {
         #[arg(long)]
         root: Vec<RecordRef>,
         /// Aggregate logical byte allowance for the selected contents and policies.
-        #[arg(long, needs = "root")]
+        #[arg(long, needs = "root", add = Quantity::BYTES, implicit = ArchiveLimits::default().bytes)]
         max_bytes: Option<u64>,
         /// Work allowance for selecting roots, policies and dependencies.
-        #[arg(long, needs = "root")]
+        #[arg(long, needs = "root", add = Quantity::STEPS, implicit = ArchiveLimits::default().steps)]
         max_steps: Option<u64>,
     },
     /// Search readable research records at one snapshot using a SearchQuery JSON object.
@@ -382,11 +383,11 @@ enum ArchiveCommand {
         #[arg(long)]
         record: Option<RecordRef>,
         /// Resolve the record prefix here. Defaults to the unique working tip.
-        #[arg(long, needs = "record")]
+        #[arg(long, needs = "record", implicit = "sole_working_tip")]
         head: Option<HeadRef>,
         #[arg(long)]
         after: Option<Id>,
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, add = Quantity::HEADS)]
         limit: usize,
     },
     /// Inspect typed research fields at a fixed snapshot.
@@ -440,7 +441,7 @@ enum ArchiveCommand {
         /// Resume after the last examined record using the returned cursor.
         #[arg(long, value_name = "HEAD/RECORD")]
         after: Option<crate::store::RecordCursor>,
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 100, add = Quantity("records", Some(1), None))]
         budget: usize,
     },
     /// Trace required input edges and the unresolved frontier.
@@ -455,9 +456,9 @@ enum ArchiveCommand {
         /// Resume the record scan at the same snapshot.
         #[arg(long, value_name = "HEAD/RECORD")]
         after: Option<crate::store::RecordCursor>,
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 1000, add = Quantity("steps", Some(1), None))]
         budget: usize,
-        #[arg(long, default_value_t = 32)]
+        #[arg(long, default_value_t = 32, add = Quantity("levels", None, None))]
         depth: usize,
         #[arg(long, default_value = "read")]
         purpose: String,
@@ -554,7 +555,7 @@ enum ArchiveCommand {
         #[arg(long, required = true, num_args = 2, value_names = ["FILE", "EXPECTED_HEAD"], add = FileRole::Archive)]
         source: Vec<std::ffi::OsString>,
         /// Admit only these point reads from one source. No redistribution.
-        #[arg(long)]
+        #[arg(long, add = Single("source"))]
         member: Vec<Id>,
         #[command(flatten)]
         limits: ArchiveLimits,
@@ -587,7 +588,7 @@ enum ArchiveCommand {
         #[arg(long, add = FileRole::Json { schema: "DisclosureSelection" })]
         select: Option<PathBuf>,
         /// Access descriptor signed into the disclosure. Defaults to read only.
-        #[arg(long)]
+        #[arg(long, implicit = "public")]
         access: Option<Id>,
     },
     /// Trace a correction. The report separates unresolved IDs from the unscanned snapshot suffix.
@@ -599,7 +600,7 @@ enum ArchiveCommand {
         #[arg(long)]
         policy: Option<Id>,
         /// Bound the record scan and each proof dependency walk.
-        #[arg(long, default_value_t = 10000)]
+        #[arg(long, default_value_t = 10000, add = Quantity::STEPS)]
         budget: usize,
     },
     /// Run a registered method over signed evidence under a recipient policy.
@@ -657,6 +658,7 @@ enum ArchiveCommand {
         #[arg(add = FileRole::Seed)]
         key: PathBuf,
         role: String,
+        #[arg(add = ByteRange::NONEMPTY)]
         scope: String,
     },
     /// Verify detached attestation bytes under an explicit trusted public key.

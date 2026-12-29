@@ -140,6 +140,45 @@ impl Contract {
     }
 }
 
+// Defaults selected by the operation, after parsing. Clap supplies literal defaults.
+#[derive(Clone, Debug)]
+struct Implicit(String);
+impl ArgExt for Implicit {}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Quantity(pub &'static str, pub Option<usize>, pub Option<usize>);
+impl ArgExt for Quantity {}
+
+impl Quantity {
+    pub const BYTES: Self = Self("bytes", None, None);
+    pub const STEPS: Self = Self("steps", None, None);
+    pub const HEADS: Self = Self("heads", Some(1), Some(crate::store::custody::MAX_TIPS));
+    pub const EVALUATION: Self = Self(
+        "steps",
+        Some(0),
+        Some(crate::evaluation::MAX_EVALUATION_STEPS),
+    );
+    pub fn steps(limits: std::ops::RangeInclusive<usize>) -> Self {
+        Self("steps", Some(*limits.start()), Some(*limits.end()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ByteRange(pub Option<usize>, pub Option<usize>);
+impl ArgExt for ByteRange {}
+impl ByteRange {
+    pub const SOURCE: Self = Self(Some(1), Some(crate::store::MAX_SOURCE_BYTES));
+    pub const NONEMPTY: Self = Self(Some(1), None);
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Charges(pub &'static [&'static str]);
+impl ArgExt for Charges {}
+
+#[derive(Clone, Debug)]
+pub(super) struct Single(pub &'static str);
+impl ArgExt for Single {}
+
 #[derive(Clone, Debug)]
 struct Requires(&'static str);
 impl ArgExt for Requires {}
@@ -149,11 +188,15 @@ struct Unless(&'static [&'static str]);
 impl ArgExt for Unless {}
 
 /// Clap exposes conflicts via reflection, but not conditional requirements.
-pub(super) trait ArgumentRules {
+pub(crate) trait ArgumentRules {
+    fn implicit(self, value: impl ToString) -> Self;
     fn needs(self, id: &'static str) -> Self;
     fn unless(self, ids: &'static [&'static str]) -> Self;
 }
 impl ArgumentRules for Arg {
+    fn implicit(self, value: impl ToString) -> Self {
+        self.add(Implicit(value.to_string()))
+    }
     fn needs(self, id: &'static str) -> Self {
         self.requires(id).add(Requires(id))
     }
@@ -449,11 +492,11 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
     let count = arg.get_num_args().context("missing value count")?;
     let value_type = value_type(arg)?;
     let spelling = name(arg);
-    let command = cmd.get_name();
-    let unit = matches!(value_type, ArgumentType::Single("u64" | "usize"))
-        .then(|| unit(command, &spelling))
-        .transpose()?;
-    let (minimum, maximum) = bounds(command, &spelling);
+    let quantity = arg.get::<Quantity>();
+    anyhow::ensure!(
+        quantity.is_some() == matches!(value_type, ArgumentType::Single("u64" | "usize")),
+        "unclassified numeric argument {spelling}"
+    );
     let file = arg.get::<FileRole>().cloned();
     anyhow::ensure!(
         file.is_some()
@@ -465,25 +508,22 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
     );
     let stdin = matches!(file, Some(FileRole::Json { .. })).then_some("-");
     let mut limit_argument = None;
-    let source = spelling == "source" && matches!(command, "append" | "capture" | "snapshot");
-    let maximum_bytes = match file {
-        Some(FileRole::Json {
-            schema: "Submissions",
-        }) => {
-            limit_argument = Some(key(cmd, "max_bytes")?);
-            None
-        }
-        Some(FileRole::Json {
-            schema: "CustodyManifest" | "CustodySources",
-        }) => Some(super::custody::JSON_LIMIT),
-        Some(FileRole::Json {
-            schema: "SearchQuery",
-        }) => Some(crate::store::search::MAX_QUERY_BYTES),
-        Some(FileRole::Json { .. } | FileRole::Member | FileRole::WireRecord) => Some(MAX_BYTES),
-        Some(FileRole::Bytes) if command == "blob" => Some(MAX_BYTES),
-        Some(FileRole::Seed | FileRole::NewSeed) => Some(32),
-        _ if source => Some(crate::store::MAX_SOURCE_BYTES),
-        _ => None,
+    let ByteRange(minimum_bytes, maximum_bytes) = match file {
+        Some(FileRole::Seed | FileRole::NewSeed) => ByteRange(Some(32), Some(32)),
+        Some(FileRole::Member | FileRole::WireRecord) => ByteRange(None, Some(MAX_BYTES)),
+        Some(FileRole::Json { schema }) => ByteRange(
+            None,
+            match schema {
+                "Submissions" => {
+                    limit_argument = Some(key(cmd, "max_bytes")?);
+                    None
+                }
+                "CustodyManifest" | "CustodySources" => Some(super::custody::JSON_LIMIT),
+                "SearchQuery" => Some(crate::store::search::MAX_QUERY_BYTES),
+                _ => Some(MAX_BYTES),
+            },
+        ),
+        _ => arg.get::<ByteRange>().copied().unwrap_or_default(),
     };
     let ids = |ids: &[&str]| {
         ids.iter()
@@ -542,93 +582,16 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
         stdin,
         limit_argument,
         maximum_bytes,
-        minimum_bytes: if source
-            || matches!(
-                (command, spelling.as_str()),
-                ("sign", "scope") | ("capture", "media")
-            ) {
-            Some(1)
-        } else if matches!(file, Some(FileRole::Seed | FileRole::NewSeed)) {
-            Some(32)
-        } else {
-            None
-        },
+        minimum_bytes,
         file,
-        unit,
-        independent_limits: match (command, spelling.as_str()) {
-            ("question", "--budget") => vec![
-                "records",
-                "indexed_candidates",
-                "distinct_dependencies",
-                "premises_per_walk",
-                "relation_operations",
-            ],
-            ("compute", "--budget") => vec!["dependencies", "interpreter_operations"],
-            _ => vec![],
-        },
-        minimum,
-        maximum,
-        implicit: implicit(cmd, &spelling),
-        requires_single: (command == "merge" && spelling == "--member")
-            .then(|| key(cmd, "source"))
-            .transpose()?,
+        unit: quantity.map(|q| q.0),
+        independent_limits: arg.get::<Charges>().map_or_else(Vec::new, |v| v.0.to_vec()),
+        minimum: quantity.and_then(|q| q.1),
+        maximum: quantity.and_then(|q| q.2),
+        implicit: arg.get::<Implicit>().map(|v| v.0.clone()),
+        requires_single: arg.get::<Single>().map(|v| key(cmd, v.0)).transpose()?,
         name: spelling,
     })
-}
-
-fn bounds(cmd: &str, arg: &str) -> (Option<usize>, Option<usize>) {
-    match (cmd, arg) {
-        ("review" | "question", "--budget") => {
-            let limits = if cmd == "question" {
-                crate::evaluation::QuestionView::BUDGET
-            } else {
-                crate::store::custody::Federation::BUDGET
-            };
-            (Some(*limits.start()), Some(*limits.end()))
-        }
-        ("tips" | "history", "--limit") => (Some(1), Some(crate::store::custody::MAX_TIPS)),
-        ("range", "length") => (Some(0), Some(crate::store::custody::BATCH_BYTES)),
-        ("discover" | "explain", "--budget") => (Some(1), None),
-        ("capture", "--chunk-size") => (Some(1), Some(MAX_BYTES)),
-        ("compute" | "reassess", "--budget") => {
-            (Some(0), Some(crate::evaluation::MAX_EVALUATION_STEPS))
-        }
-        ("reassess", "--byte-limit") => {
-            (Some(0), Some(crate::evaluation::MAX_EVALUATION_BYTE_LIMIT))
-        }
-        _ => (None, None),
-    }
-}
-
-// Defaults selected by the operation, after parsing. They are separate from
-// literal defaults that clap itself supplies.
-fn implicit(command: &Command, arg: &str) -> Option<String> {
-    Some(
-        match (command.get_name(), arg) {
-            (_, "--db") => "working_archive",
-            ("snapshot", "--max-bytes") => {
-                return Some(crate::store::ArchiveLimits::default().bytes.to_string());
-            }
-            ("snapshot", "--max-steps") => {
-                return Some(crate::store::ArchiveLimits::default().steps.to_string());
-            }
-            ("snapshot", "source") => "sole_full_tip_source",
-            ("question" | "history", "--head") => "sole_working_tip",
-            ("replay", "--head") => "local_receipt",
-            ("reassess", "--budget" | "--byte-limit" | "--at") => "saved_query",
-            ("capture", "--append-at") => "0",
-            ("capture", "--access") if command.get_arguments().any(|a| a.get_id() == "stream") => {
-                "stream_policy"
-            }
-            ("capture", "--access") => "target_policy_or_public",
-            ("append", "--access") => "embedded_record_or_public",
-            ("put", "--profile") => "research_profile",
-            ("compute", "--unit") => "reference_scale",
-            (_, "--access") => "public",
-            _ => return None,
-        }
-        .into(),
-    )
 }
 
 fn value_type(arg: &Arg) -> Result<ArgumentType> {
@@ -636,7 +599,9 @@ fn value_type(arg: &Arg) -> Result<ArgumentType> {
         return Ok(ArgumentType::Single("flag"));
     }
     let id = arg.get_value_parser().type_id();
-    if id == TypeId::of::<std::ffi::OsString>() && arg.get_id() == "source" {
+    if id == TypeId::of::<std::ffi::OsString>()
+        && arg.get_value_names().is_some_and(|v| v.len() == 2)
+    {
         return Ok(ArgumentType::Pair(["path", "id"]));
     }
     macro_rules! types {
@@ -652,19 +617,4 @@ fn value_type(arg: &Arg) -> Result<ArgumentType> {
         PublicKey=>"public_key",Kind=>"kind",crate::store::RecordCursor=>"record_cursor",
     );
     anyhow::bail!("unclassified parser type for {}", arg.get_id())
-}
-
-fn unit(command: &str, arg: &str) -> Result<&'static str> {
-    Ok(match (command, arg) {
-        (_, "--chunk-size" | "--append-at" | "offset" | "length" | "--byte-limit" | "--bytes") => {
-            "bytes"
-        }
-        (_, s) if s.ends_with("-bytes") => "bytes",
-        (_, "--depth") => "levels",
-        ("discover", "--budget") => "records",
-        (_, "--max-total-steps" | "--max-steps" | "--budget") => "steps",
-        ("tips" | "history", "--limit") => "heads",
-        ("reassess", "--at") => "policy_time",
-        _ => anyhow::bail!("unclassified numeric argument {arg}"),
-    })
 }

@@ -1,5 +1,5 @@
 use super::{Archive, Effect, Id, Path, PathBuf, Result, Subcommand, input};
-use super::{Contract, FileRole};
+use super::{ArgumentRules, Contract, FileRole, Quantity};
 use crate::{profile::PUBLIC, science::Permissions};
 
 crate::profile::unique_json::json_object! {
@@ -23,7 +23,7 @@ pub(super) enum Command {
         #[arg(add = FileRole::Json { schema: "ScienceAdmission" })]
         request: PathBuf,
         /// Access descriptor ID. Defaults to read only.
-        #[arg(long)]
+        #[arg(long, implicit = "public")]
         access: Option<Id>,
     },
     /// Recompute a reported value or an evaluator's conclusion without issuing a verdict.
@@ -47,10 +47,11 @@ pub(super) enum Command {
         /// Occurrence, derivation or explicitly authorized Mapping ID.
         input: super::RecordRef,
         /// Convert a numeric result to this exact unit definition. Default is the reference scale.
-        #[arg(long)]
+        #[arg(long, implicit = "reference_scale")]
         unit: Option<Id>,
         /// Limit dependency traversal and interpreter work separately. Maximum 100000.
-        #[arg(long, default_value_t = 10000)]
+        #[arg(long, default_value_t = 10000, add = Quantity::EVALUATION)]
+        #[arg(add = super::Charges(&["dependencies", "interpreter_operations"]))]
         budget: usize,
     },
 }

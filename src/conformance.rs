@@ -487,10 +487,10 @@ pub type Submissions = CaseMap<CaseReceipt>;
 pub struct SuiteWork {
     /// Maximum evaluation steps for scans, arguments and selected syntheses,
     /// plus one per previous receipt or required notice.
-    #[arg(long, default_value_t = Self::default().max_total_steps)]
+    #[arg(long, default_value_t = Self::default().max_total_steps, add = crate::cli::Quantity::STEPS)]
     max_total_steps: u64,
     /// Maximum sum of declared evaluation byte budgets for all cases.
-    #[arg(long, default_value_t = Self::default().max_evaluation_bytes)]
+    #[arg(long, default_value_t = Self::default().max_evaluation_bytes, add = crate::cli::Quantity::BYTES)]
     max_evaluation_bytes: u64,
 }
 

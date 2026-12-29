@@ -2,6 +2,8 @@ use super::{
     Assessment, AssessmentCoverage, OpenTaskKey, OpenTasks, Query, ReadInventory, Receipt,
     Standing, assess_with_inventory, receipt_document, validate_query,
 };
+#[cfg(feature = "cli")]
+use crate::cli::{ArgumentRules, Quantity};
 use crate::{
     profile::{Document, Kind},
     store::{Archive, ArchiveError, InventoryReader, Snapshot},
@@ -60,10 +62,10 @@ pub struct ReceiptReplay {
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct ReassessmentLimits {
     /// Override the saved step budget for the successor only (maximum 100000).
-    #[cfg_attr(feature = "cli", arg(long))]
+    #[cfg_attr(feature = "cli", arg(long, add = Quantity::EVALUATION, implicit = "saved_query"))]
     pub budget: Option<usize>,
     /// Override the saved byte limit for the successor only (maximum 134217728 bytes, 128 MiB).
-    #[cfg_attr(feature = "cli", arg(long))]
+    #[cfg_attr(feature = "cli", arg(long, add = Quantity("bytes", Some(0), Some(super::MAX_EVALUATION_BYTE_LIMIT)), implicit = "saved_query"))]
     pub byte_limit: Option<usize>,
 }
 
