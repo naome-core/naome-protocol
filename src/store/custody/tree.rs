@@ -19,6 +19,10 @@ type Entry = (String, Id);
 #[error("missing inventory page {0}")]
 pub(in crate::store) struct MissingPage(pub Id);
 
+#[derive(thiserror::Error, Debug)]
+#[error("{0}")]
+pub(in crate::store) struct InvalidInventory(pub(in crate::store) &'static str);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Page {
     Leaf(Vec<Entry>),
@@ -26,12 +30,6 @@ pub enum Page {
 }
 
 impl Page {
-    pub(in crate::store) fn entries(&self) -> &[Entry] {
-        match self {
-            Self::Leaf(rows) | Self::Branch(rows) => rows,
-        }
-    }
-
     /// Store a new or imported page under its canonical identity. Admission
     /// checks the expected ID and charges logical bytes even on a duplicate.
     pub(in crate::store) fn store(
@@ -68,15 +66,22 @@ impl Page {
     }
 
     /// The lower key names this subtree. The next sibling's key is exclusive.
-    pub(in crate::store) fn keys_in_interval(
-        &self,
-        lower: Option<&str>,
-        upper: Option<&str>,
-    ) -> bool {
-        let rows = self.entries();
-        rows.windows(2).all(|w| w[0].0 < w[1].0)
-            && lower.is_none_or(|low| rows.first().is_some_and(|(k, _)| k == low))
-            && upper.is_none_or(|high| rows.last().is_none_or(|(k, _)| k.as_str() < high))
+    fn entries(&self, lower: Option<&str>, upper: Option<&str>) -> Result<&[Entry]> {
+        let rows = match self {
+            Self::Leaf(rows) | Self::Branch(rows) => rows,
+        };
+        ensure!(
+            rows.len() <= FANOUT
+                && (!rows.is_empty() || lower.is_none() && matches!(self, Self::Leaf(_))),
+            InvalidInventory("invalid inventory page size")
+        );
+        ensure!(
+            rows.windows(2).all(|w| w[0].0 < w[1].0)
+                && lower.is_none_or(|low| rows[0].0 == low)
+                && upper.is_none_or(|high| rows.last().is_none_or(|(k, _)| k.as_str() < high)),
+            InvalidInventory("invalid inventory key bounds")
+        );
+        Ok(rows)
     }
 }
 
@@ -330,39 +335,22 @@ impl<'a> Tree<'a> {
         Ok(found)
     }
     pub fn get(&mut self, root: Id, key: &str) -> Result<Option<Id>> {
-        Ok(self
-            .seek(root, key, |(found, value)| (found == key).then_some(*value))?
-            .flatten())
+        lookup(root, key, |id| self.cached(id))
     }
 
-    /// Seek the greatest key at or below an inclusive upper bound.
     pub(super) fn last_at_or_before(&mut self, root: Id, upper: &str) -> Result<Option<Entry>> {
-        self.seek(root, upper, Entry::clone)
+        let mut found = None;
+        Scan::Floor(upper).visit(
+            root,
+            |id| self.cached(id),
+            |row| {
+                found = Some(row.clone());
+                Ok(false)
+            },
+        )?;
+        Ok(found)
     }
 
-    fn seek<T>(
-        &mut self,
-        mut root: Id,
-        upper: &str,
-        select: impl FnOnce(&Entry) -> T,
-    ) -> Result<Option<T>> {
-        for _ in 0..=MAX_DEPTH {
-            let page = self.cached(root)?;
-            let entries = page.entries();
-            let end = entries.partition_point(|(key, _)| key.as_str() <= upper);
-            let Some(entry) = entries[..end].last() else {
-                return Ok(None);
-            };
-            if matches!(page.as_ref(), Page::Leaf(_)) {
-                return Ok(Some(select(entry)));
-            }
-            root = entry.1;
-        }
-        anyhow::bail!("tree depth limit")
-    }
-
-    /// Scan in key order. Child keys are inclusive minima. A child just
-    /// before the lower bound may still contain the first qualifying leaf.
     pub(in crate::store) fn range(
         &mut self,
         root: Id,
@@ -371,31 +359,15 @@ impl<'a> Tree<'a> {
         limit: usize,
     ) -> Result<Vec<Id>> {
         let mut found = Vec::new();
-        let mut pending = vec![(root, 0)];
-        while let Some((id, depth)) = pending.pop() {
-            if found.len() == limit {
-                break;
-            }
-            ensure!(depth <= MAX_DEPTH, "tree depth limit");
-            let page = self.cached(id)?;
-            let rows = page.entries();
-            let end = rows.partition_point(|(key, _)| before_end(key));
-            let rows = &rows[..end];
-            match page.as_ref() {
-                Page::Leaf(_) => {
-                    let start = rows.partition_point(|(key, _)| key.as_str() < lower);
-                    found.extend(rows[start..].iter().take(limit - found.len()).map(|e| e.1));
-                }
-                Page::Branch(_) => {
-                    let first = rows.partition_point(|(key, _)| key.as_str() <= lower);
-                    pending.extend(
-                        rows[first.saturating_sub(1)..]
-                            .iter()
-                            .rev()
-                            .map(|e| (e.1, depth + 1)),
-                    );
-                }
-            }
+        if limit != 0 {
+            Scan::Range(lower, &before_end).visit(
+                root,
+                |id| self.cached(id),
+                |(_, value)| {
+                    found.push(*value);
+                    Ok(found.len() < limit)
+                },
+            )?;
         }
         Ok(found)
     }
@@ -444,6 +416,89 @@ impl<'a> Tree<'a> {
         *remaining = left;
         Ok(Some(hits))
     }
+}
+
+/// Floor selects the greatest key at or below the probe. Range starts at
+/// the probe and stops at the first key outside its monotone upper bound.
+#[derive(Clone, Copy)]
+pub(in crate::store) enum Scan<'a> {
+    Floor(&'a str),
+    Range(&'a str, &'a dyn Fn(&str) -> bool),
+}
+
+impl Scan<'_> {
+    /// Borrow the enclosing keys from the path. A child just before the
+    /// lower bound may still contain the first qualifying leaf.
+    pub(in crate::store) fn visit<P: std::borrow::Borrow<Page>>(
+        self,
+        root: Id,
+        mut load: impl FnMut(Id) -> Result<P>,
+        mut accept: impl FnMut(&Entry) -> Result<bool>,
+    ) -> Result<bool> {
+        self.descend(root, 0, None, None, &mut load, &mut accept)
+    }
+
+    fn descend<P: std::borrow::Borrow<Page>>(
+        self,
+        id: Id,
+        depth: usize,
+        lower: Option<&str>,
+        upper: Option<&str>,
+        load: &mut impl FnMut(Id) -> Result<P>,
+        accept: &mut impl FnMut(&Entry) -> Result<bool>,
+    ) -> Result<bool> {
+        ensure!(
+            depth <= MAX_DEPTH,
+            InvalidInventory("inventory depth limit")
+        );
+        let page = load(id)?;
+        let page = page.borrow();
+        let rows = page.entries(lower, upper)?;
+        let leaf = matches!(page, Page::Leaf(_));
+        let selected = match self {
+            Self::Floor(key) => {
+                let end = rows.partition_point(|(k, _)| k.as_str() <= key);
+                end.saturating_sub(1)..end
+            }
+            Self::Range(start, before_end) => {
+                let end = rows.partition_point(|(k, _)| before_end(k));
+                let rows = &rows[..end];
+                let first = if leaf {
+                    rows.partition_point(|(k, _)| k.as_str() < start)
+                } else {
+                    rows.partition_point(|(k, _)| k.as_str() <= start)
+                        .saturating_sub(1)
+                };
+                first..end
+            }
+        };
+        for i in selected {
+            let item = &rows[i];
+            let more = if leaf {
+                accept(item)?
+            } else {
+                let high = rows.get(i + 1).map(|row| row.0.as_str()).or(upper);
+                self.descend(item.1, depth + 1, Some(&item.0), high, load, accept)?
+            };
+            if !more {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(in crate::store) fn lookup(
+    root: Id,
+    key: &str,
+    load: impl FnMut(Id) -> Result<Rc<Page>>,
+) -> Result<Option<Id>> {
+    let mut found = None;
+    Scan::Floor(key).visit(root, load, |(k, id)| {
+        found = (k == key).then_some(*id);
+        Ok(false)
+    })?;
+    Ok(found)
 }
 
 impl std::ops::AddAssign for PageIo {

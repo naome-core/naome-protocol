@@ -92,18 +92,16 @@ use super::custody::tree::{self, Tree};
 
 use rusqlite::Connection;
 
-#[derive(thiserror::Error, Debug)]
-#[error("{0}")]
-pub(super) struct InvalidInventory(&'static str);
+use tree::InvalidInventory;
 
-fn check_leaf(page: &Page) -> Result<()> {
-    if let Page::Leaf(rows) = page {
+fn check_leaf<P: std::borrow::Borrow<Page>>(page: P) -> Result<P> {
+    if let Page::Leaf(rows) = page.borrow() {
         ensure!(
             rows.iter().all(|(key, value)| key == &value.to_string()),
             InvalidInventory("invalid or repeated inventory member")
         );
     }
-    Ok(())
+    Ok(page)
 }
 
 pub(super) fn prove(
@@ -111,58 +109,9 @@ pub(super) fn prove(
     member: Id,
     mut load: impl FnMut(Id) -> Result<std::rc::Rc<Page>>,
 ) -> Result<Id> {
-    super::point::path(root, &member.to_string(), |id| {
-        let page = load(id)?;
-        check_leaf(&page)?;
-        Ok(page)
-    })
+    super::point::path(root, &member.to_string(), |id| check_leaf(load(id)?))
 }
 
-fn visit(
-    id: Id,
-    depth: usize,
-    upper: Option<&str>,
-    lower: Option<&str>,
-    after: Option<&str>,
-    page: &mut impl FnMut(Id) -> Result<Page>,
-    member: &mut impl FnMut(Id) -> Result<bool>,
-) -> Result<bool> {
-    ensure!(
-        depth <= tree::MAX_DEPTH,
-        InvalidInventory("inventory depth limit")
-    );
-    let node = page(id)?;
-    let leaf = matches!(node, Page::Leaf(_));
-    let entries = node.entries();
-    ensure!(
-        entries.len() <= tree::FANOUT && (!entries.is_empty() || leaf && depth == 0),
-        InvalidInventory("invalid inventory page size")
-    );
-    ensure!(
-        node.keys_in_interval(lower, upper),
-        InvalidInventory("invalid inventory key bounds")
-    );
-    check_leaf(&node)?;
-    for (i, (key, value)) in entries.iter().enumerate() {
-        if leaf {
-            if after.is_none_or(|cursor| key.as_str() > cursor) && !member(*value)? {
-                return Ok(false);
-            }
-        } else {
-            let end = entries.get(i + 1).map(|e| e.0.as_str()).or(upper);
-            if after
-                .zip(end)
-                .is_some_and(|(cursor, limit)| cursor >= limit)
-            {
-                continue;
-            }
-            if !visit(*value, depth + 1, end, Some(key), after, page, member)? {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
 impl Manifest {
     pub(in crate::store) fn scan_with(
         &self,
@@ -170,15 +119,11 @@ impl Manifest {
         mut page: impl FnMut(Id) -> Result<Page>,
         mut member: impl FnMut(Id) -> Result<bool>,
     ) -> Result<bool> {
-        let cursor = after.map(|id| id.to_string());
-        visit(
+        let lower = after.map_or_else(String::new, |id| format!("{id}\0"));
+        tree::Scan::Range(&lower, &|_| true).visit(
             self.inventory,
-            0,
-            None,
-            None,
-            cursor.as_deref(),
-            &mut page,
-            &mut member,
+            |id| check_leaf(page(id)?),
+            |(_, id)| member(*id),
         )
     }
 

@@ -48,8 +48,48 @@ fn ordered_tree_scans_match_a_sorted_map_across_page_boundaries() -> Result<()> 
             }
         }
     }
+    for probe in entries
+        .keys()
+        .step_by(13)
+        .flat_map(|key| [key.clone(), format!("{key}!")])
+        .chain(["", "!", "z"].map(str::to_owned))
+    {
+        let expected = entries
+            .range(..=probe.clone())
+            .next_back()
+            .map(|(k, v)| (k.clone(), *v));
+        assert_eq!(tree.last_at_or_before(root, &probe)?, expected);
+        assert_eq!(tree.get(root, &probe)?, entries.get(&probe).copied());
+    }
+    let empty = tree.apply(None, BTreeMap::new())?;
+    assert_eq!(tree.get(empty, "a")?, None);
+    assert!(tree.range(empty, "", |_| true, 1)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn tree_reads_reject_an_invalid_leaf_before_returning_its_first_match() -> Result<()> {
+    use tree::Page;
+    let db = Archive::memory()?;
+    let mut tree = Tree::new(&db.db);
+    let save = |page: Page| page.store(&db.db, |_, _| Ok(())).map(|triple| triple.0);
+    let id = public();
+    // The upper bound is inherited from the grandparent. A sibling after
+    // the requested interval is deliberately unavailable.
+    for keys in [vec!["a", "z"], vec!["a", "a"], vec!["b"], vec![]] {
+        let leaf = save(Page::Leaf(
+            keys.into_iter().map(|k| (k.into(), id)).collect(),
+        ))?;
+        let branch = save(Page::Branch(vec![("a".into(), leaf)]))?;
+        let root = save(Page::Branch(vec![("a".into(), branch), ("z".into(), id)]))?;
+        assert!(tree.range(root, "a", |k| k < "b", 1).is_err());
+        assert!(tree.get(root, "a").is_err());
+        assert!(tree.last_at_or_before(root, "a").is_err());
+        assert!(crate::store::point::path(root, "a", |p| tree.cached(p)).is_err());
+    }
+    Ok(())
+}
+
 fn specimen(n: u64, kind: Kind, input: Option<(Id, &str)>) -> Item {
     let links = input
         .into_iter()

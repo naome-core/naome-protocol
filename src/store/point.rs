@@ -163,34 +163,11 @@ impl Tree<'_> {
         Ok(())
     }
 }
-/// Verify just the selected search path, including each inherited key interval.
+/// A proof requires an exact match, even if a predecessor exists.
 pub(super) fn path(
-    mut root: Id,
+    root: Id,
     key: &str,
-    mut load: impl FnMut(Id) -> Result<std::rc::Rc<Page>>,
+    load: impl FnMut(Id) -> Result<std::rc::Rc<Page>>,
 ) -> Result<Id> {
-    let (mut low, mut high) = (None::<String>, None::<String>);
-    for _ in 0..=tree::MAX_DEPTH {
-        let page = load(root)?;
-        // Tree::cached verifies the page ID and canonical encoding before caching.
-        let rows = page.entries();
-        ensure!(
-            (1..=tree::FANOUT).contains(&rows.len())
-                && page.keys_in_interval(low.as_deref(), high.as_deref()),
-            "invalid path interval"
-        );
-        let n = rows.partition_point(|(k, _)| k.as_str() <= key);
-        ensure!(n > 0, crate::store::NotVisible("key outside proven path"));
-        let (first, value) = &rows[n - 1];
-        if matches!(page.as_ref(), Page::Leaf(_)) {
-            ensure!(first == key, crate::store::NotVisible("missing proven key"));
-            return Ok(*value);
-        }
-        low = Some(first.clone());
-        if let Some((next, _)) = rows.get(n) {
-            high = Some(next.clone());
-        }
-        root = *value;
-    }
-    anyhow::bail!("membership proof depth limit")
+    tree::lookup(root, key, load)?.context(NotVisible("missing proven key"))
 }
