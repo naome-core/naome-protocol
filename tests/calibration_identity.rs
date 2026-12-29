@@ -472,13 +472,7 @@ fn an_attestation_withdrawal_crosses_calibrations_only_for_an_admitted_signer() 
         let head = trial.head()?;
         let impact = a.impact_with_policy(&head, withdrawal, 1000, Some(trial.measured.policy))?;
         assert!(impact.unscanned.is_none() && impact.frontier.is_empty());
-        assert_eq!(
-            impact
-                .by_kind
-                .get("argument")
-                .is_some_and(|ids| ids.contains(&trial.measured.arguments[0])),
-            affected
-        );
+        support::assert_impact(&impact, "argument", trial.measured.arguments[0], affected);
         let receipt = assess(a, &head, &trial.measured)?;
         assert_eq!(
             receipt.result,
@@ -545,12 +539,7 @@ fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<
     assert!(outside.horizon_complete && outside.applicable_notices.is_empty());
     let impact = a.impact_with_policy(&head, withdrawal, 10_000, Some(query.policy))?;
     assert_eq!(impact.by_kind["argument"], [query.arguments[0]].into());
-    assert!(
-        !impact
-            .by_kind
-            .get("assessment")
-            .is_some_and(|ids| ids.contains(&identity))
-    );
+    support::assert_impact(&impact, "assessment", identity, false);
     Ok(())
 }
 
@@ -587,12 +576,7 @@ fn foreign_withdrawal_reaches_local_receipt() -> Result<()> {
     assert!(current.applicable_notices.contains(&withdrawal));
     let impact = archive.impact_with_policy(&head, withdrawal, 10_000, Some(query.policy))?;
     assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
-    assert!(
-        impact
-            .by_kind
-            .get("assessment")
-            .is_some_and(|ids| ids.contains(&receipt))
-    );
+    support::assert_impact(&impact, "assessment", receipt, true);
     Ok(())
 }
 

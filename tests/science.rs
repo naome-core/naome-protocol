@@ -38,13 +38,7 @@ fn imported_impact(db: &Archive, head: Id, q: &Query, withdrawn: Id, unrelated: 
             db.impact_head(head, notice, 1000, policy)?,
         ] {
             assert!(result.frontier.is_empty() && result.unscanned.is_none());
-            assert_eq!(
-                result
-                    .by_kind
-                    .get("argument")
-                    .is_some_and(|ids| ids.contains(&q.arguments[0])),
-                affected
-            );
+            support::assert_impact(&result, "argument", q.arguments[0], affected);
         }
     }
     Ok(())

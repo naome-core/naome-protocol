@@ -388,11 +388,7 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
     };
     let denied = |result: naome_protocol::evaluation::Receipt, reason: &str| {
         assert_eq!(result.result, Some(Standing::Unresolved));
-        assert!(
-            result.obligations().iter().any(|s| s.contains(reason)),
-            "{:?}",
-            result.obligations()
-        );
+        support::assert_obligation(&result, reason);
     };
     let alien = profile(&db, "pro", json!({"dating":"Different edition criteria."}))?;
     denied(
@@ -1196,12 +1192,7 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
             unsigned.argument_evidence[0].conditional_result,
             Some(if a == "pro" { Supported } else { Refuted })
         );
-        assert!(
-            unsigned
-                .obligations()
-                .iter()
-                .any(|s| s.contains("no admissible archivist signature"))
-        );
+        support::assert_obligation(&unsigned, "no admissible archivist signature");
         let (signed_second, _) = submit(&db, &second_review, 10)?;
         assert_eq!(
             decide(&[signed_first, signed_second])?.result,
@@ -1235,13 +1226,14 @@ fn a_review_is_valid_only_for_its_signed_case_and_declared_polarity() -> Result<
                 assert_eq!(rejected.result, Some(Unresolved));
                 assert_eq!(rejected.argument_evidence[0].conditional_result, None);
                 assert!(rejected.branches.is_empty());
-                assert!(rejected.obligations().iter().any(|s| s.contains(
+                support::assert_obligation(
+                    &rejected,
                     if condition == Some(first) {
                         "duplicate criterion review"
                     } else {
                         "does not match the declared alternatives"
-                    }
-                )));
+                    },
+                );
             }
         }
     }
@@ -1810,12 +1802,7 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             assert!(!peer.replay_assessment(&later, signed)?.matches);
             let received = assess(&peer, &later, &query(claim, policy, &[forwarded])?)?;
             assert_eq!(received.result, Some(Standing::Unresolved));
-            assert!(
-                received
-                    .obligations()
-                    .iter()
-                    .any(|s| s.contains("source witness"))
-            );
+            support::assert_obligation(&received, "source witness");
         }
         let peer = Archive::memory()?;
         peer.merge_head(&db, cut.id()?)?;

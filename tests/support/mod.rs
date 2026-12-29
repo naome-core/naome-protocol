@@ -7,7 +7,7 @@ pub mod proof;
 use anyhow::Result;
 use fixture::Investigation;
 use naome_protocol::{
-    evaluation::{Check, OpenTaskKey, Query, Receipt, Standing, assess},
+    evaluation::{Check, Impact, OpenTaskKey, Query, Receipt, Standing, assess},
     profile::{Document, Kind, Link},
     review::{RejectionCode, Review, ReviewRequest, ReviewRow},
     store::{Archive, Snapshot},
@@ -38,6 +38,27 @@ pub fn assert_task(receipt: &Receipt, matches: impl FnMut(&OpenTaskKey) -> bool)
 #[track_caller]
 pub fn assert_check(receipt: &Receipt, matches: impl FnMut(&Check) -> bool) {
     assert!(receipt.checks.iter().any(matches), "{receipt:?}");
+}
+
+#[track_caller]
+pub fn assert_obligation(receipt: &Receipt, fragment: &str) {
+    let obligations = receipt.obligations();
+    assert!(
+        obligations.iter().any(|message| message.contains(fragment)),
+        "missing {fragment:?} in {obligations:?}"
+    );
+}
+
+#[track_caller]
+pub fn assert_impact(impact: &Impact, kind: &str, target: Id, expected: bool) {
+    assert_eq!(
+        impact
+            .by_kind
+            .get(kind)
+            .is_some_and(|ids| ids.contains(&target)),
+        expected,
+        "{kind} {target} in {impact:?}"
+    );
 }
 
 #[track_caller]

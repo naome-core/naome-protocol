@@ -3570,13 +3570,7 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
                 assert_eq!(result.applicable_notices.contains(&notice), affected);
             }
             assert_eq!(routed(forwarded), open || affected);
-            assert_eq!(
-                impact
-                    .by_kind
-                    .get("assessment")
-                    .is_some_and(|ids| ids.contains(receipt)),
-                open || affected
-            );
+            support::assert_impact(&impact, "assessment", *receipt, open || affected);
             assert!(db.replay_assessment(&horizon, *receipt)?.matches);
         }
         if target == missing && at == 1 {

@@ -1014,12 +1014,7 @@ fn scoped_withdrawal_preserves_other_measurement_modes_and_events() -> Result<()
     let after = archive.snapshot("limited withdrawal", [before.id()?].into())?;
     let impact = archive.impact(&after, notice, after.objects.len())?;
     assert!(impact.frontier.is_empty());
-    assert!(
-        !impact
-            .by_kind
-            .get("occurrence")
-            .is_some_and(|ids| ids.contains(&outside_scope))
-    );
+    support::assert_impact(&impact, "occurrence", outside_scope, false);
     for (mut query, affected) in measurements {
         assert_eq!(
             impact.by_kind["argument"].contains(&query.arguments[0]),
@@ -1112,12 +1107,7 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
 
     let impact = archive.impact(&after, notice, after.objects.len())?;
     assert!(impact.frontier.is_empty());
-    assert!(
-        impact
-            .by_kind
-            .get("argument")
-            .is_some_and(|ids| ids.contains(&argument))
-    );
+    support::assert_impact(&impact, "argument", argument, true);
     assert!(!impact.by_kind["argument"].contains(&radial.arguments[0]));
     assert!(impact.by_kind["assessment"].contains(&delegated_receipt));
     assert!(!impact.by_kind["assessment"].contains(&receipt));
@@ -1177,13 +1167,7 @@ fn direct_withdrawal_routes_affected_claims_and_arguments_without_a_prior_receip
         let after = archive.seal_members(&before.source, before.parents.clone(), members)?;
         let impact = archive.impact(&after, notice, after.objects.len())?;
         assert!(impact.frontier.is_empty());
-        assert_eq!(
-            impact
-                .by_kind
-                .get(kind)
-                .is_some_and(|ids| ids.contains(&target)),
-            affected
-        );
+        support::assert_impact(&impact, kind, target, affected);
 
         let required = Query {
             required_notices: vec![notice],

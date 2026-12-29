@@ -414,22 +414,16 @@ fn foreign_relation_endpoints_keep_their_own_withdrawals() -> Result<()> {
     let positive = study.above(count, unit, 0)?;
     let question = study.put(Kind::Question, json!({}), vec![])?;
     let raw = study.db.blob(b"original reading", study.access)?.id;
-    let foreign = fixture::put(
-        &study.db,
+    let station = |study: &Study, kind, fields, links| {
+        fixture::put(&study.db, kind, "station", "field", fields, links)
+    };
+    let foreign = station(
+        &study,
         Kind::Occurrence,
-        "station",
-        "field",
         json!({"value":[1,1]}),
         vec![link("investigates", question), link("source-input", raw)],
     )?;
-    let other = fixture::put(
-        &study.db,
-        Kind::Occurrence,
-        "station",
-        "field",
-        json!({"value":[0,1]}),
-        vec![],
-    )?;
+    let other = station(&study, Kind::Occurrence, json!({"value":[0,1]}), vec![])?;
     let relevance = study.define(
         json!({"type":"relation","role":"investigates",
         "meaning":"observed","from":"occurrence","to":"question",
@@ -473,11 +467,9 @@ fn foreign_relation_endpoints_keep_their_own_withdrawals() -> Result<()> {
     )?;
     let typed = study.query(positive, local, policy)?;
     let withdraw = |id| -> Result<_> {
-        let notice = fixture::put(
-            &study.db,
+        let notice = station(
+            &study,
             Kind::Notice,
-            "station",
-            "field",
             json!({"action":"withdraw","reason":"Incorrect observation"}),
             vec![link("target", id)],
         )?;

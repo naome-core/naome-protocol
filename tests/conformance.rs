@@ -625,14 +625,7 @@ fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Resul
                 },
             )?;
             assert!(result.branches.is_empty());
-            assert!(
-                result
-                    .obligations()
-                    .iter()
-                    .any(|why| why.contains("event or mode")),
-                "{:?}",
-                result.obligations()
-            );
+            support::assert_obligation(&result, "event or mode");
         }
         release = receiver.project_hull(&issued, id, &key)?;
     }
@@ -709,14 +702,7 @@ fn certified_hulls_require_matching_coordinates_and_disclosed_rules() -> Result<
         let (id, receipt) = archive.assess_and_deposit(head, &query)?;
         assert!(receipt.horizon_complete);
         assert!(receipt.branches.is_empty());
-        assert!(
-            receipt
-                .obligations()
-                .iter()
-                .any(|reason| reason.contains(diagnostic)),
-            "{:?}",
-            receipt.obligations()
-        );
+        support::assert_obligation(&receipt, diagnostic);
         let issued = archive.snapshot("recorded receipt", [head].into())?;
         assert!(archive.replay_assessment(&issued, id)?.matches);
         assert!(
@@ -815,7 +801,7 @@ fn measurement_uses_the_declared_guarantee_unit() -> Result<()> {
             assert_eq!(json!(receipt.branches[0])["joint"], json!(bounds));
         } else {
             assert!(receipt.branches.is_empty());
-            assert!(receipt.obligations().iter().any(|s| s.contains("unit")));
+            support::assert_obligation(&receipt, "unit");
         }
     }
     Ok(())
@@ -1077,12 +1063,7 @@ fn a_saved_one_sided_verdict_with_an_open_alternative_requires_reassessment() ->
     );
     let forwarded = evaluation::assess(&archive, &published, &with_argument(query, delegated))?;
     assert_eq!(forwarded.result, Some(Standing::Unresolved));
-    assert!(
-        forwarded
-            .obligations()
-            .iter()
-            .any(|reason| reason.contains("reassess"))
-    );
+    support::assert_obligation(&forwarded, "reassess");
     let current = archive.reassess(published.id()?, previous, &[], None)?;
     assert_eq!(current.previous, previous);
     assert_eq!(current.receipt.result, Some(Standing::Unresolved));
@@ -2992,12 +2973,7 @@ fn delegation_rejects_missing_or_inconsistent_native_evidence() -> Result<()> {
                 }
             }
             assert_eq!(forwarded.result, Some(Standing::Unresolved));
-            assert!(
-                forwarded
-                    .obligations()
-                    .iter()
-                    .any(|message| message.contains(reason))
-            );
+            support::assert_obligation(&forwarded, reason);
         } else {
             assert!(replay?.matches);
             assert_eq!(forwarded.result, Some(Standing::Supported));
@@ -3031,12 +3007,7 @@ fn delegation_rejects_missing_or_inconsistent_native_evidence() -> Result<()> {
                     assert!(forwarded.obligations().is_empty());
                 } else {
                     assert_eq!(forwarded.result, Some(Standing::Unresolved));
-                    assert!(
-                        forwarded
-                            .obligations()
-                            .iter()
-                            .any(|message| message.contains("recorded warrant differs"))
-                    );
+                    support::assert_obligation(&forwarded, "recorded warrant differs");
                 }
             }
         }
