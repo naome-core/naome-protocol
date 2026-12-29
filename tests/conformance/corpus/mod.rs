@@ -167,7 +167,13 @@ pub fn generate(directory: &Path) -> Result<Value> {
         Standing::Supported,
         &[([220, 290], "pass")],
     )?;
-    let disclosure = b.project_hull(&s2, new_receipts[0], &fixture_key(3))?;
+    let disclosure = b.project(
+        &s2,
+        new_receipts[0],
+        &fixture_key(3),
+        Id::blob(naome_protocol::profile::PUBLIC),
+        None,
+    )?;
     p.merge_head(&disclosure.archive, disclosure.head)?;
     let restricted = p.head(disclosure.head)?;
     let qs = disclosure.queries;

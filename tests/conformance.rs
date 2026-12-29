@@ -188,7 +188,13 @@ fn projection_uses_only_the_selected_receipt_horizon() -> Result<()> {
     let snapshot_id = original.one("snapshot")?;
     let historical = archive.head(snapshot_id)?;
     let project = |view: &naome_protocol::store::Snapshot| {
-        archive.project_hull(view, receipt, &fixture::fixture_key(3))
+        archive.project(
+            view,
+            receipt,
+            &fixture::fixture_key(3),
+            Id::blob(PUBLIC),
+            None,
+        )
     };
     project(&full)?;
     let mut members = full.objects.clone();
@@ -234,13 +240,13 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
     receiver.merge_head(&sender, source.id()?)?;
     for peer in [&sender, &receiver] {
         let view = peer.head(source.id()?)?;
-        peer.project_hull(&view, restricted_receipt, &key)?;
+        peer.project(&view, restricted_receipt, &key, Id::blob(PUBLIC), None)?;
         assert!(
-            peer.project_hull_with_access(&view, restricted_receipt, &key, obsolete)
+            peer.project(&view, restricted_receipt, &key, obsolete, None)
                 .is_err()
         );
         assert!(
-            peer.project_hull_with_access(&view, restricted_receipt, &key, broader)
+            peer.project(&view, restricted_receipt, &key, broader, None)
                 .err()
                 .expect("broader grant must be rejected")
                 .to_string()
@@ -253,11 +259,7 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
         let mut expected = None;
         for peer in [&sender, &receiver] {
             let source = peer.head(source.id()?)?;
-            let disclosure = if grant == public {
-                peer.project_hull(&source, trial.receipts[0], &key)?
-            } else {
-                peer.project_hull_with_access(&source, trial.receipts[0], &key, grant)?
-            };
+            let disclosure = peer.project(&source, trial.receipts[0], &key, grant, None)?;
             let isolated = Archive::memory()?;
             let head = isolated.merge_head(&disclosure.archive, disclosure.head)?;
             let view = isolated.head(head)?;
@@ -585,11 +587,89 @@ fn stability_and_error_guarantees_match_the_measured_event_and_mode() -> Result<
 }
 
 #[test]
+fn selecting_the_registered_fields_does_not_transfer_the_registration() -> Result<()> {
+    use naome_protocol::projection::{DisclosureSelection, SELECTED_FIELDS};
+    let (source, trial) = support::seeded()?;
+    let key = fixture::fixture_key(3);
+    let public = Id::blob(PUBLIC);
+    let cut = source.head(trial.published)?;
+    let receipt = trial.receipts[0];
+    let certified = source.project(&cut, receipt, &key, public, None)?;
+    let receiver = Archive::memory()?;
+    let head = receiver.merge_head(&certified.archive, certified.head)?;
+    let statement = receiver.read(head, certified.projection, "read")?;
+    let mut fields = serde_json::Map::new();
+    for name in ["unit", "threshold", "band"] {
+        fields.insert(name.into(), json!({"source":"claim","path":[name]}));
+    }
+    for name in ["event", "mode", "hull"] {
+        fields.insert(
+            name.into(),
+            json!({"source":"receipt","path":["original_transcript","branches",0,name]}),
+        );
+    }
+    let request: DisclosureSelection = serde_json::from_value(
+        json!({"subject":statement.subject,"scope":statement.scope,"fields":fields}),
+    )?;
+    let excerpt = source.project(&cut, receipt, &key, public, Some(&request))?;
+    assert!(excerpt.queries.is_empty());
+    let selected = receiver.merge_head(&excerpt.archive, excerpt.head)?;
+    let values = receiver.read(selected, excerpt.projection, "read")?.fields["values"].clone();
+    let mut expected = statement.fields.clone();
+    expected.remove("omissions");
+    assert_eq!(values, json!(expected));
+    assert_ne!(excerpt.private_mapping, certified.private_mapping);
+    // Even the original signer, signing a flat copy under the selection role,
+    // cannot bind that copy to the independent registered-score policy.
+    let flat = fixture::put(
+        &receiver,
+        Kind::Projection,
+        &statement.subject,
+        &statement.scope,
+        values,
+        vec![],
+    )?;
+    fixture::sign(&receiver, flat, &statement.scope, SELECTED_FIELDS, 3)?;
+    for q in &certified.queries {
+        for target in [excerpt.projection, flat] {
+            let mut argument = receiver.read(head, q.arguments[0], "read")?;
+            replace_input(&mut argument, "projection", target);
+            let id = receiver.document(&argument, public)?;
+            let cut = receiver.snapshot_id("field selection", [head, selected].into())?;
+            let query = Query {
+                arguments: id.into(),
+                ..q.clone()
+            };
+            let (id, result) = receiver.assess_and_deposit(cut, &query)?;
+            assert!(result.branches.is_empty());
+            assert!(result.argument_evidence[0].sources.is_empty());
+            support::assert_obligation(
+                &result,
+                if target == flat {
+                    "projection signature"
+                } else {
+                    "measurement mode"
+                },
+            );
+            assert!(receiver.replay_local_assessment(id)?.matches);
+            let issued = receiver.snapshot("review", [cut].into())?;
+            assert!(receiver.project(&issued, id, &key, public, None).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Result<()> {
     let (source, trial) = support::seeded()?;
     let key = fixture::fixture_key(3);
-    let mut release =
-        source.project_hull(&source.head(trial.published)?, trial.receipts[0], &key)?;
+    let mut release = source.project(
+        &source.head(trial.published)?,
+        trial.receipts[0],
+        &key,
+        Id::blob(PUBLIC),
+        None,
+    )?;
     for _ in 0..2 {
         let receiver = Archive::memory()?;
         let head = receiver.merge_head(&release.archive, release.head)?;
@@ -626,7 +706,7 @@ fn signed_hulls_preserve_the_measurement_context_through_reprojection() -> Resul
             assert!(result.branches.is_empty());
             support::assert_obligation(&result, "event or mode");
         }
-        release = receiver.project_hull(&issued, id, &key)?;
+        release = receiver.project(&issued, id, &key, Id::blob(PUBLIC), None)?;
     }
     Ok(())
 }
@@ -706,7 +786,13 @@ fn certified_hulls_require_matching_coordinates_and_disclosed_rules() -> Result<
         assert!(archive.replay_assessment(&issued, id)?.matches);
         assert!(
             archive
-                .project_hull(&issued, id, &fixture::fixture_key(3))
+                .project(
+                    &issued,
+                    id,
+                    &fixture::fixture_key(3),
+                    Id::blob(PUBLIC),
+                    None
+                )
                 .is_err()
         );
     }
@@ -3451,7 +3537,13 @@ fn single_rule_hulls_preserve_only_the_registered_score_at_the_recipient() -> Re
         let query = fixture::query(claim, policy, &[arg])?;
         let (receipt, _) = archive.assess_and_deposit(head, &query)?;
         let issued = archive.snapshot("assessed", [head].into())?;
-        let disclosure = archive.project_hull(&issued, receipt, &fixture::fixture_key(3))?;
+        let disclosure = archive.project(
+            &issued,
+            receipt,
+            &fixture::fixture_key(3),
+            Id::blob(PUBLIC),
+            None,
+        )?;
         let custody = archive.snapshot("mapped", [issued.id()?].into())?;
         let mapping = archive.resolve(&custody, disclosure.private_mapping, "custody")?;
         let mapping = Document::decode(&naome_protocol::wire::Record::decode(&mapping)?)?;
@@ -3471,7 +3563,13 @@ fn single_rule_hulls_preserve_only_the_registered_score_at_the_recipient() -> Re
         );
         archive.withdraw(Id::blob(br#"{"purposes":["custody"],"version":1}"#))?;
         let denied = archive
-            .project_hull(&issued, receipt, &fixture::fixture_key(3))
+            .project(
+                &issued,
+                receipt,
+                &fixture::fixture_key(3),
+                Id::blob(PUBLIC),
+                None,
+            )
             .err()
             .expect("withdrawn mapping access must reject a projection");
         assert_eq!(

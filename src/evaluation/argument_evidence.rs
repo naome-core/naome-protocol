@@ -62,7 +62,7 @@ macro_rules! methods {
 
 methods! {
     DefinedRule => crate::science::METHOD, Computed, &[crate::science::RULE_ROLE, "input", "reading", "outcome", crate::science::CLAIM_INPUT_ROLE];
-    CertifiedHull => "certified-hull", Attested, &["projection"];
+    CertifiedHull => crate::projection::REGISTERED, Attested, &["projection"];
     SignedTests => "signed-tests", Attested, &["test"];
     ReviewedWarrant => super::reviewed_warrant::METHOD, Reviewed, &["warrant-profile", "review"];
     Delegated => "delegated", Delegated, &["receipt"];
