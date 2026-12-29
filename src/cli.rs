@@ -5,6 +5,7 @@ mod projection;
 mod report;
 mod research;
 mod science;
+mod search;
 mod session;
 #[cfg(windows)]
 mod windows_key;
@@ -16,7 +17,7 @@ use report::Decision;
 use crate::{
     evaluation, kit,
     profile::{self, Document, Kind, PUBLIC, PublicKey},
-    store::{Archive, ArchiveLimits, Selection},
+    store::{Archive, ArchiveLimits, HeadRef, RecordRef, Selection},
     wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, ensure};
@@ -60,7 +61,7 @@ struct DisclosureReport {
     disable_help_subcommand = true,
     version,
     about = "Store, exchange and evaluate immutable research evidence",
-    after_help = "Use nao describe for the JSON command tree and nao describe COMMAND for one branch. Results carry status, next_action, effect, optional resume and data. Failures report one JSON object on stderr. Branch on status, code, next_action and typed details. The error text is for display only. The assess-session command reports individual request failures on stdout."
+    after_help = "Local head arguments accept a lowercase digest prefix, @ for the sole working tip or @SOURCE. Local record arguments accept readable digest prefixes at that head. Use at least four digits. Use nao describe for the JSON command tree with argument types and nao describe COMMAND for one branch. Results carry status, next_action, effect, optional resume and data. Failures report one JSON object on stderr. Branch on status, code, next_action and typed details. The error text is for display only. The assess-session command reports individual request failures on stdout."
 )]
 struct Cli {
     /// Working archive, ignored by commands without a local archive. Defaults to the absolute NAO_ARCHIVE path, or evidence.nao here. Select --db explicitly if evidence.sqlite exists.
@@ -183,10 +184,10 @@ enum ArchiveCommand {
     /// observed or not-executed. Inspect execution before using output.
     #[command(add = Contract::read("ExecutionEvidence"))]
     VerifyExecution {
-        head: Id,
+        head: HeadRef,
         policy: Id,
         plan: Id,
-        signature: Id,
+        signature: RecordRef,
     },
     /// Show protocol capabilities compiled into this binary.
     #[command(add = Contract::independent("Capabilities"))]
@@ -285,8 +286,8 @@ enum ArchiveCommand {
     /// before retrying. On output_exists, select a new path.
     #[command(add = Contract::publish("u64"))]
     Recover {
-        head: Id,
-        descriptor: Id,
+        head: HeadRef,
+        descriptor: RecordRef,
         #[arg(add = FileRole::NewFile)]
         output: PathBuf,
         #[arg(long)]
@@ -296,7 +297,7 @@ enum ArchiveCommand {
     /// named inputs, proposal limit and operation budget as JSON. The caller determines which plan to investigate.
     #[command(add = Contract::write(Effect::Deposited, "GeneratedPlans"))]
     Propose {
-        head: Id,
+        head: HeadRef,
         policy: Id,
         /// JSON request file, or - for standard input.
         #[arg(add = FileRole::Json { schema: "ProposalRequest" })]
@@ -335,14 +336,14 @@ enum ArchiveCommand {
         #[arg(unless = &["continue_tip"])]
         source: Option<String>,
         #[arg(long)]
-        parent: Vec<Id>,
+        parent: Vec<HeadRef>,
         /// Continue the sole full local tip, inferring the source if omitted. On no_full_tip,
         /// create a full snapshot. On ambiguous_tip, choose a source or an explicit parent.
         #[arg(long = "continue", conflicts_with_all = ["parent", "root"])]
         continue_tip: bool,
         /// Select an object and its transitive inputs. Repeat for multiple roots.
         #[arg(long)]
-        root: Vec<Id>,
+        root: Vec<RecordRef>,
         /// Aggregate logical byte allowance for the selected contents and policies.
         #[arg(long, needs = "root")]
         max_bytes: Option<u64>,
@@ -350,11 +351,47 @@ enum ArchiveCommand {
         #[arg(long, needs = "root")]
         max_steps: Option<u64>,
     },
+    /// Search readable research records at one snapshot using a SearchQuery JSON object.
+    /// For example {"filter":{"text":{"phrase":"mass balance"}},"limit":10}.
+    /// Combine all, any, not, kind, subject, scope, id, text, field and link.
+    /// For a field use {"field":{"path":["samples",0,"mass"],"test":{"range":{"min":1}}}}.
+    /// For navigation use {"link":{"direction":"out","role":"method","filter":{"subject":"control"}}}.
+    /// Hits are structural candidates. Check limited and finish all pages before
+    /// drawing conclusions about coverage. Use index for repeated searches.
+    #[command(add = Contract::read("SearchPage"))]
+    Search(DeferredArgs<search::SearchArguments>),
+    /// Build a local search index for one snapshot, reusing verified append batches.
+    /// An incomplete disclosure stays limited. No search data travels with exchange.
+    #[command(add = Contract::new(ArchiveAccess::Write, Effect::Indexed, Retry::RepeatIdentical, "SearchIndexReport"))]
+    Index {
+        /// Full snapshot ID, unique digest prefix, @ or @SOURCE.
+        #[arg(long, default_value = "@")]
+        head: HeadRef,
+        /// Discard incremental work and regenerate every posting for the selected snapshot.
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// Browse registered snapshots in ID order, including branches and declared parents.
+    /// Use a full record ID or resolve its prefix against --head. Readable reports
+    /// present access separately at each listed snapshot. It implies no scientific standing.
+    #[command(add = Contract::read("HistoryPage"))]
+    History {
+        #[arg(long)]
+        record: Option<RecordRef>,
+        /// Resolve the record prefix here. Defaults to the unique working tip.
+        #[arg(long, needs = "record")]
+        head: Option<HeadRef>,
+        #[arg(long)]
+        after: Option<Id>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     /// Inspect typed research fields at a fixed snapshot.
+    /// Use a full ID or a lowercase digest prefix. @ selects the sole working tip.
     #[command(add = Contract::read("Document"))]
     Show {
-        head: Id,
-        id: Id,
+        head: HeadRef,
+        id: RecordRef,
         #[arg(long, default_value = "read")]
         purpose: String,
     },
@@ -377,8 +414,8 @@ enum ArchiveCommand {
     /// Write verified, permitted bytes. The output path must be new.
     #[command(add = Contract::publish("Empty"))]
     Resolve {
-        head: Id,
-        id: Id,
+        head: HeadRef,
+        id: RecordRef,
         #[arg(add = FileRole::NewFile)]
         output: PathBuf,
         #[arg(long, default_value = "read")]
@@ -389,7 +426,7 @@ enum ArchiveCommand {
     /// Accumulate excluded across pages before inferring that nothing matched.
     #[command(add = Contract::read("RecordPage"))]
     Discover {
-        head: Id,
+        head: HeadRef,
         #[arg(long, value_enum)]
         kind: Option<Kind>,
         #[arg(long)]
@@ -409,8 +446,8 @@ enum ArchiveCommand {
     /// Candidate notices identify possible uses. Use assess to establish applicability.
     #[command(add = Contract::read("ArgumentGraph"))]
     Explain {
-        head: Id,
-        id: Id,
+        head: HeadRef,
+        id: RecordRef,
         /// Resume the record scan at the same snapshot.
         #[arg(long, value_name = "HEAD/RECORD")]
         after: Option<crate::store::RecordCursor>,
@@ -447,7 +484,7 @@ enum ArchiveCommand {
     #[command(add = Contract::write(Effect::ReceiptSaved, "AssessmentReport")
         .when("explain_warrants", Contract::write(Effect::ReceiptSaved, "WarrantReport")))]
     Assess {
-        head: Id,
+        head: HeadRef,
         /// JSON query file, or - for standard input.
         #[arg(add = FileRole::Json { schema: "AssessmentQuery" })]
         query: PathBuf,
@@ -522,7 +559,7 @@ enum ArchiveCommand {
     #[command(add = Contract::write(Effect::SnapshotSealed, "Id"))]
     Join {
         #[arg(required = true)]
-        heads: Vec<Id>,
+        heads: Vec<HeadRef>,
         #[command(flatten)]
         limits: ArchiveLimits,
     },
@@ -544,8 +581,8 @@ enum ArchiveCommand {
     /// Trace a correction. The report separates unresolved IDs from the unscanned snapshot suffix.
     #[command(add = Contract::read("Impact"))]
     Impact {
-        head: Id,
-        notice: Id,
+        head: HeadRef,
+        notice: RecordRef,
         /// Check cross-archive identity or input correction authority under a recipient policy.
         #[arg(long)]
         policy: Option<Id>,
@@ -558,7 +595,7 @@ enum ArchiveCommand {
     /// A scheduled study can instead bind typed sequences by arm name.
     #[command(add = Contract::write(Effect::Deposited, "Id"))]
     Compare {
-        head: Id,
+        head: HeadRef,
         /// JSON request file, or - for standard input.
         #[arg(add = FileRole::Json { schema: "ComparisonRequest" })]
         request: PathBuf,
@@ -684,6 +721,7 @@ fn output(path: &Path, data: &[u8]) -> Result<()> {
 fn capabilities(public: Id) -> serde_json::Value {
     json!({
         "cli": contract::capabilities(),
+        "search": search::capabilities(),
         "version": env!("CARGO_PKG_VERSION"),
         "specification": {"path":crate::SPECIFICATION_PATH, "id":Id::blob(crate::SPECIFICATION)},
         "wire_limits": {"bytes":MAX_BYTES,"depth":crate::wire::MAX_DEPTH,"terms":crate::wire::MAX_TERMS,
@@ -729,7 +767,11 @@ fn dispatch(
             plan,
             signature,
         } => {
-            let evidence = reader()?.verify_execution(head, policy, plan, signature)?;
+            let db = reader()?;
+            let evidence = db.at_head(&head, |head| {
+                let signature = db.resolve_record_ref(head, &signature, "read")?;
+                db.verify_execution(head, policy, plan, signature)
+            })?;
             effect.send(
                 &evidence,
                 Decision::check_results(evidence.output.is_none()),
@@ -858,7 +900,9 @@ fn dispatch(
         Capture(DeferredArgs(args)) => {
             let source = File::open(args.file)?;
             if let Some(target) = args.context {
-                effect.print(writer()?.capture_for(
+                let db = writer()?;
+                let target = db.local_record_ref(&target)?;
+                effect.print(db.capture_for(
                     source,
                     &args.media,
                     args.chunk_size,
@@ -886,6 +930,9 @@ fn dispatch(
             bytes,
         } => {
             let db = reader()?;
+            let (head, descriptor) = db.at_head(&head, |head| {
+                Ok((head, db.resolve_record_ref(head, &descriptor, "read")?))
+            })?;
             effect.print(
                 publish(&path, |file| {
                     db.materialize_at(head, descriptor, bytes, file)
@@ -903,7 +950,8 @@ fn dispatch(
             request,
         } => {
             let request = input(&request)?;
-            effect.print(writer()?.propose(head, policy, &request)?)
+            let db = writer()?;
+            effect.print(db.propose(db.resolve_head_ref(&head)?, policy, &request)?)
         }
         Init => {
             Archive::update(&db_path, |_| Ok(()))?;
@@ -969,12 +1017,17 @@ fn dispatch(
             max_bytes,
             max_steps,
         } => {
-            let parents = parent.into_iter().collect();
             let head = if continue_tip {
                 writer()?.continue_local_tip(source.as_deref())?
             } else {
                 let source = source.as_deref().context("snapshot source is required")?;
                 Archive::update(&db_path, |db| {
+                    let parents = db.with_read_view(|| {
+                        parent
+                            .iter()
+                            .map(|r| db.resolve_head_ref(r))
+                            .collect::<Result<_>>()
+                    })?;
                     if root.is_empty() {
                         return db.snapshot_id(source, parents);
                     }
@@ -982,7 +1035,11 @@ fn dispatch(
                     db.selected_snapshot_with_limits(
                         source,
                         parents,
-                        root.into_iter().collect(),
+                        db.with_read_view(|| {
+                            root.iter()
+                                .map(|r| db.local_record_ref(r))
+                                .collect::<Result<_>>()
+                        })?,
                         ArchiveLimits {
                             bytes: max_bytes.unwrap_or(defaults.bytes),
                             steps: max_steps.unwrap_or(defaults.steps),
@@ -993,10 +1050,52 @@ fn dispatch(
             };
             effect.print(head)
         }
-        Show { head, id, purpose } => effect.print(reader()?.read_head(head, id, &purpose)?),
+        Search(DeferredArgs(args)) => search::run(&reader()?, args, effect),
+        Index { head, rebuild } => {
+            let db = writer()?;
+            let report =
+                db.with_writer(|| db.index_search(db.resolve_head_ref(&head)?, rebuild))?;
+            let decision = if report.limited {
+                Decision::partial(NextAction::ObtainReadableInput)
+            } else {
+                Decision::complete()
+            };
+            effect.send(&report, decision)
+        }
+        History {
+            record,
+            head,
+            after,
+            limit,
+        } => {
+            let db = reader()?;
+            let page = db.with_read_view(|| {
+                let record = record
+                    .as_ref()
+                    .map(|record| {
+                        let head = match head.as_ref() {
+                            Some(pin) => db.active_manifest_id(db.resolve_head_ref(pin)?)?,
+                            None => return db.working_record_ref(record),
+                        };
+                        db.resolve_record_ref(head, record, "read")
+                    })
+                    .transpose()?;
+                db.history(record, after, limit)
+            })?;
+            effect.send(&page, Decision::page(page.after))
+        }
+        Show { head, id, purpose } => {
+            let db = reader()?;
+            effect.print(db.at_head(&head, |head| {
+                db.read_head(head, db.resolve_record_ref(head, &id, &purpose)?, &purpose)
+            })?)
+        }
         Question(DeferredArgs(args)) => {
-            let mut view =
-                reader()?.question_with_policy(args.head, args.id, args.budget, args.policy)?;
+            let db = reader()?;
+            let mut view = db.at_head(&args.head.unwrap_or_default(), |head| {
+                let id = db.resolve_record_ref(head, &args.id, "read")?;
+                db.question_with_policy(Some(head), id, args.budget, args.policy)
+            })?;
             if !args.trusted_readback_key.is_empty() {
                 view.assess_readback_signers(&args.trusted_readback_key.into_iter().collect());
             }
@@ -1009,7 +1108,10 @@ fn dispatch(
             purpose,
         } => {
             let db = reader()?;
-            output(&path, &db.resolve_head(head, id, &purpose)?)?;
+            let data = db.at_head(&head, |head| {
+                db.resolve_head(head, db.resolve_record_ref(head, &id, &purpose)?, &purpose)
+            })?;
+            output(&path, &data)?;
             effect.print(())
         }
         Discover {
@@ -1021,15 +1123,17 @@ fn dispatch(
             budget,
         } => {
             let db = reader()?;
-            let page = db.discover_head(
-                head,
-                kind,
-                subject.as_deref(),
-                scope.as_deref(),
-                "read",
-                budget,
-                after,
-            )?;
+            let page = db.at_head(&head, |head| {
+                db.discover_head(
+                    head,
+                    kind,
+                    subject.as_deref(),
+                    scope.as_deref(),
+                    "read",
+                    budget,
+                    after,
+                )
+            })?;
             effect.send(&page, Decision::discovery(&page))
         }
         Explain {
@@ -1040,7 +1144,11 @@ fn dispatch(
             purpose,
             after,
         } => {
-            let graph = reader()?.argument_graph_at(head, id, &purpose, budget, depth, after)?;
+            let db = reader()?;
+            let graph = db.at_head(&head, |head| {
+                let id = db.resolve_record_ref(head, &id, &purpose)?;
+                db.argument_graph_at(head, id, &purpose, budget, depth, after)
+            })?;
             effect.send(&graph, Decision::graph(&graph))
         }
         Assess {
@@ -1051,6 +1159,7 @@ fn dispatch(
             let q = evaluation::Query::try_from(input::<evaluation::QueryInput>(&query)?)?;
             evaluation::validate_query(&q)?;
             let db = writer()?;
+            let head = db.resolve_head_ref(&head)?;
             let report = db.assess_and_deposit_report(head, &q)?;
             let decision = Decision::assessment(&report);
             if !explain_warrants {
@@ -1101,10 +1210,15 @@ fn dispatch(
         ),
         Replay(DeferredArgs(args)) => {
             let db = reader()?;
-            let report = match args.head {
-                Some(head) => db.replay_assessment_at(head, args.receipt)?,
-                None => db.replay_local_assessment(args.receipt)?,
-            };
+            let report = db.with_read_view(|| match args.head {
+                Some(pin) => db.at_head(&pin, |head| {
+                    db.replay_assessment_at(
+                        head,
+                        db.resolve_record_ref(head, &args.receipt, "read")?,
+                    )
+                }),
+                None => db.replay_local_assessment(db.local_record_ref(&args.receipt)?),
+            })?;
             effect.checked(
                 &report,
                 Decision::replay(&report),
@@ -1117,13 +1231,19 @@ fn dispatch(
                 limits.budget.unwrap_or_default(),
                 limits.byte_limit.unwrap_or_default(),
             )?;
-            let assessment = writer()?.reassess_with_limits(
-                args.head,
-                args.receipt,
-                &args.argument,
-                args.at,
-                limits,
-            )?;
+            let db = writer()?;
+            let (head, receipt, arguments) = db.at_head(&args.head, |head| {
+                let resolve = |r| db.resolve_record_ref(head, r, "read");
+                Ok((
+                    head,
+                    resolve(&args.receipt)?,
+                    args.argument
+                        .iter()
+                        .map(resolve)
+                        .collect::<Result<Vec<_>>>()?,
+                ))
+            })?;
+            let assessment = db.reassess_with_limits(head, receipt, &arguments, args.at, limits)?;
             effect.send(&assessment, Decision::reassessment(&assessment))
         }
         Open {
@@ -1208,7 +1328,14 @@ fn dispatch(
             effect.send(&results, Decision::exchange(&results))
         }
         Join { heads, limits } => {
-            effect.print(writer()?.joint_snapshot_with_limits(heads.into_iter().collect(), limits)?)
+            let db = writer()?;
+            let heads = db.with_read_view(|| {
+                heads
+                    .iter()
+                    .map(|r| db.resolve_head_ref(r))
+                    .collect::<Result<_>>()
+            })?;
+            effect.print(db.joint_snapshot_with_limits(heads, limits)?)
         }
         Project {
             head,
@@ -1238,7 +1365,15 @@ fn dispatch(
             policy,
             budget,
         } => {
-            let trace = reader()?.impact_head(head, notice, budget, policy)?;
+            let db = reader()?;
+            let trace = db.at_head(&head, |head| {
+                db.impact_head(
+                    head,
+                    db.resolve_record_ref(head, &notice, "read")?,
+                    budget,
+                    policy,
+                )
+            })?;
             effect.send(&trace, Decision::impact(&trace))
         }
         Compare {
@@ -1249,7 +1384,7 @@ fn dispatch(
         } => {
             let request = input(&request)?;
             let db = writer()?;
-            let snapshot = db.head(head)?;
+            let snapshot = db.head(db.resolve_head_ref(&head)?)?;
             let trusted = [controller_key].into();
             effect.print(db.compare_with_policy(&snapshot, &request, &trusted, policy)?)
         }

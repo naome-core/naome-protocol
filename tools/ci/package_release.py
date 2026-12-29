@@ -60,7 +60,18 @@ def verify_research_handoff(run, invoke, inputs):
     admit_file(run, corrected, "first-correction.nao", receiver, sender=inputs / "west.nao")
     current = run("--db", origin, "snapshot", "release correction review")
     admit_file(run, current, "corrected-research.nao", receiver, sender=origin)
-    impact = run("--db", receiver, "impact", current, study["N"])
+    run("--db", receiver, "index", "--head", current)
+    criteria = {"all": [
+        {"kind": "notice"},
+        {"link": {"direction": "out", "role": "calibration", "filter": {"id": fixture["calibration"]}}},
+    ]}
+    page = run("--db", receiver, "search", "-", "--head", current,
+               data=json.dumps({"filter": criteria, "since": initial}).encode())
+    notices = {hit["id"]: hit["reference"] for hit in page["hits"]}
+    if (page["index"] != "ready" or page["limited"] or page["stop"] is not None
+            or set(notices) != {study["N"], study["M"]}):
+        raise ValueError("packaged search did not identify both new calibration notices")
+    impact = run("--db", receiver, "impact", page["head_reference"], notices[study["N"]])
     affected = {item for ids in impact["by_kind"].values() for item in ids}
     if not set(fixture["receipts"]) <= affected or fixture["control"] in affected:
         raise ValueError("received correction did not route original assessments")

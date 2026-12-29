@@ -20,6 +20,7 @@ pub(super) enum NextAction {
     InspectResponses,
     CheckArguments,
     CheckInput,
+    ExtendReference,
     CheckJson,
     CheckDescriptor,
     CheckPolicy,
@@ -41,6 +42,7 @@ pub(super) enum NextAction {
     ObtainReadableInput,
     ResolveAccessConflict,
     RestartRecordScan,
+    RebuildSearchIndex,
     RetryPublication,
     RetryRequest,
     SelectArchiveExplicitly,
@@ -305,6 +307,16 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
     if let Some(limit) = error.downcast_ref::<store::InvalidScanBudget>() {
         return (json!(InvalidScanBudget(limit)), CheckLimits);
     }
+    if let Some(reason) = error.downcast_ref::<store::search::SearchError>() {
+        use store::search::SearchError::*;
+        let action = match reason {
+            InvalidSearch => CheckInput,
+            SearchLimit => CheckLimits,
+            InvalidSearchCursor => RestartRecordScan,
+            InvalidSearchIndex => RebuildSearchIndex,
+        };
+        return (json!({"code":reason}), action);
+    }
     if let Some(reason) = error.downcast_ref::<store::ArchiveFailure>() {
         use store::ArchiveFailure::*;
         let action = match reason {
@@ -328,6 +340,9 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
             AmbiguousArchivePath | ArchiveNotFound => SelectArchiveExplicitly,
             ArchiveReadFailed | UnsupportedArchiveSchema => VerifySourceArchive,
             UnknownSnapshot | InvalidSnapshotParent => VerifySourcePin,
+            AmbiguousHeadReference => SelectSnapshotExplicitly,
+            AmbiguousRecordReference => ExtendReference,
+            ReferenceLimit => CheckLimits,
             UnknownCustodyReceipt => CheckArchiveSelection,
             UnsupportedReviewPolicy | UnsupportedImpactPolicy => CheckPolicy,
             TooManyParents => CheckLimits,

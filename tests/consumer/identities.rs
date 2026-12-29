@@ -254,3 +254,30 @@ fn exact_numbers_keep_distinct_records_in_archives_and_values() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn structural_search_uses_the_same_exact_numbers_with_consumer_features() -> Result<()> {
+    use naome_protocol::store::search::SearchQuery;
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let doc: Document = serde_json::from_str(&raw(
+        r#"{"meta":{"a":[18446744073709551617],"z":"naïve trial"}}"#,
+    ))?;
+    let id = db.document(&doc, public)?;
+    let pin = db.snapshot_id("consumer", Default::default())?;
+    let q: SearchQuery = serde_json::from_str(
+        r#"{"filter":{"all":[
+        {"field":{"path":["meta","a",0],"test":{"range":{"min":18446744073709551616,"min_exclusive":true}}}},
+        {"field":{"path":["meta"],"test":{"eq":{"z":"naïve trial","a":[18446744073709551617]}}}},
+        {"text":{"phrase":"NAÏVE TRIAL"}}
+    ]}}"#,
+    )?;
+    let first = db.search(pin, &q, None)?;
+    assert_eq!(first.hits[0].id, id);
+    db.index_search(pin, false)?;
+    let decoded = serde_json::from_slice(&serde_json::to_vec(&q)?)?;
+    let again = db.search(pin, &decoded, None)?;
+    assert_eq!(first.query, again.query);
+    assert_eq!(first.hits, again.hits);
+    Ok(())
+}

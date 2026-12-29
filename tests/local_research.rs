@@ -850,7 +850,7 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     let archive = Archive::open(&path)?;
     let unrelated = archive.blob(b"unrelated observation", Id::blob(PUBLIC))?.id;
     let case = fixture::seed(&archive)?;
-    fixture::notice(&archive, case.calibration, 80, 1)?;
+    let correction = fixture::notice(&archive, case.calibration, 80, 1)?;
     let corrected = archive.snapshot_id("local review", [case.published].into())?;
     let corrected = corrected.to_string();
     let receipt = case.receipts[2].to_string();
@@ -870,7 +870,38 @@ fn replay_uses_the_saved_evaluator_and_reassessment_records_changed_standing() -
     assert_eq!(replay["assessment_scope"]["reassessed_from"], Value::Null);
     assert_eq!(fs::read(&path)?, before);
 
-    let changed = cli.run(&["reassess", &receipt, "--head", &corrected])?;
+    // Locate the newly recorded correction, follow the structural witness and
+    // replay the affected receipt at its historical, independently bound horizon.
+    let pin = &corrected[4..16];
+    let short = &receipt[4..16];
+    let request = json!({"filter":{"all":[
+        {"kind":"notice"},
+        {"link":{"direction":"out","role":"calibration","filter":{"id":case.calibration}}},
+        {"link":{"direction":"out","role":"evidence","filter":{"text":{"phrase":"reference comparison"}}}}
+    ]},"since":case.published});
+    cli.run(&["index", "--head", pin])?;
+    let indexed = fs::read(&path)?;
+    let result = response_data(&cli.stdin(
+        &["search", "-", "--head", pin],
+        &serde_json::to_vec(&request)?,
+    )?)?;
+    let hits = result["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], json!(correction));
+    let impact = cli.run(&["impact", pin, identifier(&hits[0]["reference"])])?;
+    assert!(
+        impact["by_kind"]["assessment"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(receipt))
+    );
+    assert_eq!(
+        cli.run(&["replay", short, "--head", pin, "--require-match"])?,
+        replay
+    );
+    assert_eq!(cli.run(&["replay", short, "--require-match"])?, replay);
+    assert_eq!(fs::read(&path)?, indexed);
+    let changed = cli.run(&["reassess", short, "--head", pin])?;
     assert_eq!(changed["previous_standing"], "supported");
     assert_eq!(changed["receipt"]["result"], "refuted");
     assert_eq!(changed["assessment_scope"]["evidence_head"], corrected);

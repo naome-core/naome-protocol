@@ -96,6 +96,7 @@ fn shape(file: &str, ty: &Type) -> Value {
     };
     match name.as_str() {
         "bool" => json!({"type":"boolean"}),
+        "Decimal" if file == "store/search/query" => json!({"type":"number"}),
         "String" | "str" | "M" | "PathBuf" => json!({"type":"string"}),
         // Concrete parameters of TaskEntry and suite submissions.
         "Query" | "QueryInput" => reference("AssessmentQuery"),
@@ -193,6 +194,11 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
             match default.as_str() {
                 "zero" => ty["default"] = json!(science::Fraction::ZERO),
                 "always" => ty = json!({"default":true}),
+                "default_budget" | "default_byte_limit" | "default_limit"
+                    if file == "store/search/query" =>
+                {
+                    // Fill these properties from search capabilities below.
+                }
                 "default_byte_limit" => ty["default"] = json!(evaluation::default_byte_limit()),
                 "" => (),
                 _ => panic!("unknown default {default}"),
@@ -378,6 +384,18 @@ pub fn generate(
             "Closure DependencyGap ArchiveError InvalidScanBudget BlobDeposit ObjectAvailability ArchiveStatus WorkingSnapshot",
         ),
         ("cli", "store", "Page"),
+        ("archive", "store/references", "HistoryEntry HistoryPage"),
+        (
+            "search",
+            "store/search/query",
+            "SearchQuery Filter LinkFilter Direction TextTest FieldFilter FieldPart FieldTest JsonType NumberRange",
+        ),
+        ("search", "store/search/index", "SearchIndexReport"),
+        (
+            "search",
+            "store/search",
+            "SearchError SearchIndex SearchStop SearchHit SearchPage LinkWitness",
+        ),
         (
             "cli",
             "evaluation/query",
@@ -646,6 +664,30 @@ pub fn generate(
         .unwrap()
         .push(json!("suite_id"));
     defs["GradeReport"] = report;
+    owners.insert("SearchCursor", "search");
+    defs["SearchCursor"] =
+        json!({"type":"string","pattern":"^(1:1:[0-9a-f]{64}/){3}1:0:[0-9a-f]{64}$"});
+    let limits = &caps["search"];
+    for (name, maximum) in [
+        ("budget", "max_steps"),
+        ("byte_limit", "max_read_bytes"),
+        ("limit", "max_hits"),
+    ] {
+        defs["SearchQuery"]["properties"][name] = json!({
+            "type":"integer","minimum":1,"maximum":limits[maximum],
+            "default":limits[format!("default_{name}")]
+        });
+    }
+    defs["FieldFilter"]["properties"]["path"]["prefixItems"] = json!([{"type":"string"}]);
+    defs["FieldFilter"]["properties"]["path"]["minItems"] = json!(1);
+    defs["FieldFilter"]["properties"]["path"]["maxItems"] =
+        caps["wire_limits"]["research_json_depth"].clone();
+    defs["LinkFilter"]["properties"]["role"]["minLength"] = json!(1);
+    defs["NumberRange"]["anyOf"] = json!([
+        {"required":["min"],"properties":{"min":{"type":"number"}}},
+        {"required":["max"],"properties":{"max":{"type":"number"}}}
+    ]);
+    defs["SearchPage"]["properties"]["hits"]["maxItems"] = limits["max_hits"].clone();
     let archive = &caps["archive"];
     for (name, key) in [("Manifest", "parents"), ("Head", "origins")] {
         defs[name]["properties"][key]["maxItems"] = archive["parents"].clone();

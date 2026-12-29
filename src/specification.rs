@@ -19,6 +19,7 @@ macro_rules! modules {
 modules!(
     "encoding",
     "archive",
+    "search",
     "evidence",
     "science",
     "corrections",

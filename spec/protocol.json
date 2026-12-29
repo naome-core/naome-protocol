@@ -13,13 +13,13 @@
   "format": "naome-protocol/1",
   "modules": {
     "archive": {
-      "id": "1:1:2aee942c805e3f74dab60beef35efcb7bdaabf3acf899e592c07a2c6145c4049",
+      "id": "1:1:266400849257d2aa718b43f8dfc174b6c925c0515bdde14b53c90b481d20b834",
       "path": "modules/archive.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "285ec9cfdbf150541790395b4a876ad3e51933e19ea5a3d4836c6adf1570cf9c"
+      "sha256": "2c3840c08d065382dfd583ef2f9ebca055becfbc0cec2e446c27ffa09012c749"
     },
     "assessment": {
       "id": "1:1:af98c32e49986a5643e5d7ae32c9d659597dcafc1f7976e1a832bdbd4d4c12df",
@@ -32,13 +32,14 @@
       "sha256": "243f2f92936e268b495ff9472f4575892c7da54697b2fcf8d3a96cd356228db2"
     },
     "cli": {
-      "id": "1:1:dc41dc6f17a34aaacf7ac5ada17e1205a0f500fde3f6b202934207f698aa7219",
+      "id": "1:1:4fe9513debcc91f7884744a67c80fe9f2add7da80369ac3dd68bf3acc5f25e86",
       "path": "modules/cli.json",
       "requires": [
-        "conformance"
+        "conformance",
+        "search"
       ],
       "resources": [],
-      "sha256": "4f886b878d96c84b33c940db09ffcb56b5ac541e17fabc8b964a28e97e17608f"
+      "sha256": "7ff120afcb4f7b0085d2b4b83f7dd4b0ff85f46a08aae89ac32e0a472efad7ec"
     },
     "conformance": {
       "id": "1:1:2add97c8bbf9de4e3d17bb84dc2951a5f1a41895d01f7ca469cdf2bfb653135a",
@@ -85,6 +86,15 @@
       ],
       "resources": [],
       "sha256": "c03b224ecf04b489cc664f870ceaf4291111098fd510d8d8703b3e546a2d666f"
+    },
+    "search": {
+      "id": "1:1:4035213907528709426b40bbf202ff644e806085a67cdca0f7544f620170cbb0",
+      "path": "modules/search.json",
+      "requires": [
+        "archive"
+      ],
+      "resources": [],
+      "sha256": "e9e67fd2e26e131bc60fa586396bd88c5b75e61c11c5d9a8fe26ac75c5cb7614"
     }
   },
   "resources": {

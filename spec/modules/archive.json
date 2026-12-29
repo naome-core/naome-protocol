@@ -1,6 +1,6 @@
 {
   "generated": {
-    "archive_schema": "CREATE TABLE objects(\n    serial INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, access TEXT NOT NULL,\n    point_only INTEGER NOT NULL DEFAULT 0 CHECK(point_only IN (0,1)), data BLOB\n);\nCREATE TABLE heads(id TEXT PRIMARY KEY, manifest BLOB NOT NULL,local INTEGER NOT NULL);\nCREATE TABLE archive_groups(id TEXT PRIMARY KEY,manifest BLOB NOT NULL) WITHOUT ROWID;\nCREATE TABLE custody_pages(id TEXT PRIMARY KEY NOT NULL, data BLOB NOT NULL);\nCREATE TABLE custody_heads(id TEXT PRIMARY KEY, data BLOB NOT NULL,rebuilt INTEGER NOT NULL) WITHOUT ROWID;\nCREATE TABLE custody_jumps(head TEXT,level INTEGER,ancestor TEXT NOT NULL,PRIMARY KEY(head,level)) WITHOUT ROWID;\nCREATE TABLE custody_receipts(id TEXT PRIMARY KEY,data BLOB NOT NULL) WITHOUT ROWID;\nCREATE TABLE custody_tips(source TEXT,head TEXT,PRIMARY KEY(source,head)) WITHOUT ROWID;\nCREATE TABLE archive_seals(\n    id TEXT PRIMARY KEY,source TEXT NOT NULL,parents TEXT NOT NULL,\n    high_water INTEGER NOT NULL,withdrawal_serial INTEGER NOT NULL\n);\nCREATE INDEX archive_seals_lookup ON archive_seals(source,parents,high_water,withdrawal_serial);\nCREATE TABLE archive_seal_parents(source TEXT NOT NULL,parent TEXT NOT NULL,PRIMARY KEY(source,parent)) WITHOUT ROWID;\nCREATE TRIGGER archive_seal_index_parents AFTER INSERT ON archive_seals\nBEGIN INSERT OR IGNORE INTO archive_seal_parents SELECT NEW.source,value FROM json_each(NEW.parents); END;\nCREATE TABLE custody_withdrawal_log(serial INTEGER PRIMARY KEY,object TEXT UNIQUE NOT NULL);\nCREATE TRIGGER custody_log_withdrawal AFTER UPDATE OF data ON objects\nWHEN OLD.data IS NOT NULL AND NEW.data IS NULL\nBEGIN INSERT OR IGNORE INTO custody_withdrawal_log(object) VALUES(NEW.id); END;\nCREATE TRIGGER custody_log_absence AFTER INSERT ON objects WHEN NEW.data IS NULL\nBEGIN INSERT OR IGNORE INTO custody_withdrawal_log(object) VALUES(NEW.id); END;\nCREATE TABLE archive_point_access(head TEXT NOT NULL,member TEXT NOT NULL,access TEXT NOT NULL,issued INTEGER NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;\nCREATE TABLE archive_omissions(head TEXT NOT NULL,member TEXT NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;\n",
+    "archive_schema": "CREATE TABLE objects(\n    serial INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, access TEXT NOT NULL,\n    point_only INTEGER NOT NULL DEFAULT 0 CHECK(point_only IN (0,1)), data BLOB\n);\nCREATE TABLE heads(id TEXT PRIMARY KEY, manifest BLOB NOT NULL,local INTEGER NOT NULL);\nCREATE TABLE archive_groups(id TEXT PRIMARY KEY,manifest BLOB NOT NULL) WITHOUT ROWID;\nCREATE TABLE custody_pages(id TEXT PRIMARY KEY NOT NULL, data BLOB NOT NULL);\nCREATE TABLE custody_heads(id TEXT PRIMARY KEY, data BLOB NOT NULL,rebuilt INTEGER NOT NULL) WITHOUT ROWID;\nCREATE TABLE custody_jumps(head TEXT,level INTEGER,ancestor TEXT NOT NULL,PRIMARY KEY(head,level)) WITHOUT ROWID;\nCREATE TABLE custody_receipts(id TEXT PRIMARY KEY,data BLOB NOT NULL) WITHOUT ROWID;\nCREATE TABLE custody_tips(source TEXT,head TEXT,PRIMARY KEY(source,head)) WITHOUT ROWID;\nCREATE TABLE archive_seals(\n    id TEXT PRIMARY KEY,source TEXT NOT NULL,parents TEXT NOT NULL,\n    high_water INTEGER NOT NULL,withdrawal_serial INTEGER NOT NULL\n);\nCREATE INDEX archive_seals_lookup ON archive_seals(source,parents,high_water,withdrawal_serial);\nCREATE TABLE archive_seal_parents(source TEXT NOT NULL,parent TEXT NOT NULL,PRIMARY KEY(source,parent)) WITHOUT ROWID;\nCREATE TRIGGER archive_seal_index_parents AFTER INSERT ON archive_seals\nBEGIN INSERT OR IGNORE INTO archive_seal_parents SELECT NEW.source,value FROM json_each(NEW.parents); END;\nCREATE TABLE custody_withdrawal_log(serial INTEGER PRIMARY KEY,object TEXT UNIQUE NOT NULL);\nCREATE TRIGGER custody_log_withdrawal AFTER UPDATE OF data ON objects\nWHEN OLD.data IS NOT NULL AND NEW.data IS NULL\nBEGIN INSERT OR IGNORE INTO custody_withdrawal_log(object) VALUES(NEW.id); END;\nCREATE TRIGGER custody_log_absence AFTER INSERT ON objects WHEN NEW.data IS NULL\nBEGIN INSERT OR IGNORE INTO custody_withdrawal_log(object) VALUES(NEW.id); END;\nCREATE TABLE archive_point_access(head TEXT NOT NULL,member TEXT NOT NULL,access TEXT NOT NULL,issued INTEGER NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;\nCREATE TABLE archive_omissions(head TEXT NOT NULL,member TEXT NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;\nCREATE TABLE search_pages(id TEXT PRIMARY KEY NOT NULL, data BLOB NOT NULL);\nCREATE TABLE search_indexes(\n    head TEXT PRIMARY KEY, root TEXT NOT NULL, records INTEGER NOT NULL,\n    limited INTEGER NOT NULL, checksum TEXT NOT NULL\n) WITHOUT ROWID;\nCREATE TABLE archive_read_views(\n    scope TEXT PRIMARY KEY, token BLOB NOT NULL CHECK(length(token)=16)\n) WITHOUT ROWID;\nCREATE TRIGGER search_revoke AFTER UPDATE OF data,access,point_only ON objects\nBEGIN\n    INSERT INTO archive_read_views VALUES('',randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;\n    DELETE FROM search_indexes;\n    DELETE FROM search_pages;\nEND;\nCREATE TRIGGER search_remove AFTER DELETE ON objects\nBEGIN\n    INSERT INTO archive_read_views VALUES('',randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;\n    DELETE FROM search_indexes;\n    DELETE FROM search_pages;\nEND;\nCREATE TRIGGER search_withhold AFTER INSERT ON archive_omissions\nWHEN EXISTS(SELECT 1 FROM search_indexes WHERE head=NEW.head)\nBEGIN DELETE FROM search_indexes; DELETE FROM search_pages; END;\nCREATE TRIGGER search_mask AFTER INSERT ON archive_omissions\nBEGIN\n    INSERT INTO archive_read_views VALUES(NEW.head,randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;\nEND;\nCREATE TRIGGER search_supply AFTER DELETE ON archive_omissions\nBEGIN\n    INSERT INTO archive_read_views VALUES(OLD.head,randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;\n    DELETE FROM search_indexes WHERE head=OLD.head;\nEND;\nCREATE TRIGGER search_disclose AFTER INSERT ON archive_point_access\nBEGIN\n    INSERT INTO archive_read_views VALUES(NEW.head,randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;\n    DELETE FROM search_indexes WHERE head=NEW.head;\nEND;\nCREATE TRIGGER search_restrict AFTER DELETE ON archive_point_access\nBEGIN\n    INSERT INTO archive_read_views VALUES(OLD.head,randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;\n    DELETE FROM search_indexes;\n    DELETE FROM search_pages;\nEND;\n",
     "capabilities": {
       "archive": {
         "application_id": 1312902989,
@@ -111,7 +111,7 @@
       "grants": [
         "{\"purposes\":[\"read\"],\"version\":1}"
       ],
-      "history": "A supplied manifest may carry a historical inventory. Report missing history for an absent descriptor or a descriptor alone. Otherwise verify its canonical descriptor, complete inventory and access paths. Reject missing or inconsistent pages of a supplied witness. A linked witness does not register a separate replay horizon. Check that the enclosing inventory covers the earlier one for replay. Enforce the intersection of historical and enclosing permissions, including in caches. Replaying a receipt directly needs its explicitly admitted original cut. Recompute at that cut under the current evaluator. Current joint review seals the exact union of explicitly chosen horizons. Use only permissions independently established by a selected parent. Preserve unavailable members as absent. Sort the parent IDs and group consecutive runs of at most archive.parents into intermediate joint cuts when necessary, carrying a final singleton unchanged. Retain the intermediate canonical manifests in archive_groups by their blob IDs. For a non-point view follow these headers recursively from its parents, verifying the ID and size of each supplied manifest. Their only purpose is tracing the original parents. A header grants no access, establishes no judgment and cannot serve as an independently admitted replay horizon. A parent without a header remains a reference.",
+      "history": "List registered snapshots in ascending full ID order with an exclusive last-head cursor. Record the manifest source and all declared parents, including forks, joins and parents not admitted locally. Local means independently sealed here. For an optional record test present readability at each pin. False includes absence, withheld bytes and unavailable permissions. Parentage alone implies neither inclusion nor scientific succession. Keep the catalogue fixed across pages or repeat the listing.",
       "merge": "The caller supplies one independent pin per input and chooses full or point admission. Use stable source read views and one destination transaction across all selected files. Commit only after every input verifies. On failure roll back all changes. Identify a failing source with ArchiveInput, giving the zero-based source_index and its expected_head alongside the error code and next_action. After interruption recover the SQLite transaction and repeat the same request. Repeating an admitted view cannot widen permissions. Newly supplied compatible evidence can fill gaps. Local working tips never advance on merge. Automatic synchronization, delivery and network operation are outside the protocol.",
       "point": "The recipient chooses a point read explicitly and independently pins both the head and the requested member IDs. Accept one through custody.members distinct requested IDs. Check the descriptor and authenticate exact inventory and o/ paths for each ID, required profile, policy and the public root. Check the object, signature and policy as in admission. No entire inventory is necessary. A point file contains only those objects, their proofs and the bootstrap. It conveys no assertion about completeness. Record only read access under the exact head. Do not use the disclosed data to authorize other purposes, new horizons, derived rights or onward disclosure. A local independent grant remains separate.",
       "report": "ArchiveReport describes the selected input. parents names its direct logical origins. supplied and omitted partition inventory. external_references counts cited record inputs and positioned stream references outside it, missing_histories counts unavailable linked descriptors. gaps samples up to custody.members distinct IDs using generated.capabilities.archive.gap_reasons. Distinguish an absent member, an unselected member (not_selected), withheld bytes, a missing_policy binding, unavailable_policy bytes, a withdrawn source, a locally_withdrawn copy, missing_history and an external_reference. Withheld covers intentional omission, point-only access and lack of read permission. Samples do not confer access. gaps_truncated signals further gaps. complete requires a full selection with every inventory member supplied, no missing historical descriptor and no external reference. It makes no claim of global completeness or scientific validity. Inspect next_action before use. used is the cost of this input. Return one report per input in order on merge.",
@@ -137,6 +137,15 @@
           },
           {
             "const": "unknown_snapshot"
+          },
+          {
+            "const": "ambiguous_head_reference"
+          },
+          {
+            "const": "ambiguous_record_reference"
+          },
+          {
+            "const": "reference_limit"
           },
           {
             "const": "receipt_horizon_not_admitted"
@@ -582,6 +591,83 @@
           "unresolved",
           "opaque",
           "restricted"
+        ],
+        "type": "object"
+      },
+      "HistoryEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "head": {
+            "$ref": "#/$defs/Id"
+          },
+          "local": {
+            "type": "boolean"
+          },
+          "parents": {
+            "items": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "readable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reference": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "head",
+          "reference",
+          "source",
+          "parents",
+          "local"
+        ],
+        "type": "object"
+      },
+      "HistoryPage": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/$defs/HistoryEntry"
+            },
+            "type": "array"
+          },
+          "record": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "entries"
         ],
         "type": "object"
       },

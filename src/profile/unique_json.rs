@@ -327,7 +327,7 @@ pub(crate) fn fits_depth(value: &Value, levels: usize) -> bool {
     }
 }
 
-pub(super) fn normalize(value: &mut Value) -> serde_json::Result<()> {
+pub(crate) fn normalize(value: &mut Value) -> serde_json::Result<()> {
     match value {
         Value::Number(n) => canonical_number(n)?,
         Value::Array(values) => values.iter_mut().try_for_each(normalize)?,

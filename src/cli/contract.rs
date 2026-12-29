@@ -25,6 +25,7 @@ pub(super) enum ArchiveAccess {
 pub(super) enum Effect {
     None,
     ArchiveReady,
+    Indexed,
     Deposited,
     SnapshotSealed,
     Merged,
@@ -201,6 +202,13 @@ pub(super) fn capabilities() -> Value {
         "discovery": ["describe"], "module":"cli",
         "report":{"result":"ResultReport","failure":"FailureReport","raw":"--raw"},
         "exits":{"success":0,"failed":1,"invalid_arguments":2},
+        "references":{
+            "minimum_digits":crate::store::MIN_PREFIX,
+            "navigation_digits":crate::store::NAVIGATION_DIGITS,
+            "max_candidates":crate::store::MAX_PREFIX_CANDIDATES,
+            "max_bytes":crate::store::REFERENCE_BYTES,
+            "head":"head_ref","record":"record_ref","tip":"@"
+        },
         "max_capture_chunks":crate::payload::MAX_CAPTURE_CHUNKS,
         "max_federation_heads":crate::store::custody::Federation::MAX_HEADS,
         "max_custody_json_bytes":super::custody::JSON_LIMIT,
@@ -468,6 +476,9 @@ fn argument(cmd: &Command, arg: &Arg) -> Result<ArgumentInfo> {
         Some(FileRole::Json {
             schema: "CustodyManifest" | "CustodySources",
         }) => Some(super::custody::JSON_LIMIT),
+        Some(FileRole::Json {
+            schema: "SearchQuery",
+        }) => Some(crate::store::search::MAX_QUERY_BYTES),
         Some(FileRole::Json { .. } | FileRole::Member | FileRole::WireRecord) => Some(MAX_BYTES),
         Some(FileRole::Bytes) if command == "blob" => Some(MAX_BYTES),
         Some(FileRole::Seed | FileRole::NewSeed) => Some(32),
@@ -575,7 +586,7 @@ fn bounds(cmd: &str, arg: &str) -> (Option<usize>, Option<usize>) {
             };
             (Some(*limits.start()), Some(*limits.end()))
         }
-        ("tips", "--limit") => (Some(1), Some(crate::store::custody::MAX_TIPS)),
+        ("tips" | "history", "--limit") => (Some(1), Some(crate::store::custody::MAX_TIPS)),
         ("range", "length") => (Some(0), Some(crate::store::custody::BATCH_BYTES)),
         ("discover" | "explain", "--budget") => (Some(1), None),
         ("capture", "--chunk-size") => (Some(1), Some(MAX_BYTES)),
@@ -602,7 +613,7 @@ fn implicit(command: &Command, arg: &str) -> Option<String> {
                 return Some(crate::store::ArchiveLimits::default().steps.to_string());
             }
             ("snapshot", "source") => "sole_full_tip_source",
-            ("question", "--head") => "latest_full_then_local_then_first_import",
+            ("question" | "history", "--head") => "sole_working_tip",
             ("replay", "--head") => "local_receipt",
             ("reassess", "--budget" | "--byte-limit" | "--at") => "saved_query",
             ("capture", "--append-at") => "0",
@@ -634,6 +645,8 @@ fn value_type(arg: &Arg) -> Result<ArgumentType> {
         }
     }
     types!(
+        crate::store::search::SearchCursor=>"search_cursor",
+        super::HeadRef=>"head_ref",super::RecordRef=>"record_ref",
         Id=>"id",String=>"string",std::path::PathBuf=>"path",u64=>"u64",usize=>"usize",
         PublicKey=>"public_key",Kind=>"kind",crate::store::RecordCursor=>"record_cursor",
     );
@@ -650,7 +663,7 @@ fn unit(command: &str, arg: &str) -> Result<&'static str> {
         (_, "--max-total-steps" | "--max-steps") => "steps",
         ("discover", "--budget") => "records",
         (_, "--budget") => "steps",
-        ("tips", "--limit") => "heads",
+        ("tips" | "history", "--limit") => "heads",
         ("reassess", "--at") => "policy_time",
         _ => anyhow::bail!("unclassified numeric argument {arg}"),
     })

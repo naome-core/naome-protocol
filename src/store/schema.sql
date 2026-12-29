@@ -25,3 +25,46 @@ CREATE TRIGGER custody_log_absence AFTER INSERT ON objects WHEN NEW.data IS NULL
 BEGIN INSERT OR IGNORE INTO custody_withdrawal_log(object) VALUES(NEW.id); END;
 CREATE TABLE archive_point_access(head TEXT NOT NULL,member TEXT NOT NULL,access TEXT NOT NULL,issued INTEGER NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;
 CREATE TABLE archive_omissions(head TEXT NOT NULL,member TEXT NOT NULL,PRIMARY KEY(head,member)) WITHOUT ROWID;
+CREATE TABLE search_pages(id TEXT PRIMARY KEY NOT NULL, data BLOB NOT NULL);
+CREATE TABLE search_indexes(
+    head TEXT PRIMARY KEY, root TEXT NOT NULL, records INTEGER NOT NULL,
+    limited INTEGER NOT NULL, checksum TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE archive_read_views(
+    scope TEXT PRIMARY KEY, token BLOB NOT NULL CHECK(length(token)=16)
+) WITHOUT ROWID;
+CREATE TRIGGER search_revoke AFTER UPDATE OF data,access,point_only ON objects
+BEGIN
+    INSERT INTO archive_read_views VALUES('',randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;
+    DELETE FROM search_indexes;
+    DELETE FROM search_pages;
+END;
+CREATE TRIGGER search_remove AFTER DELETE ON objects
+BEGIN
+    INSERT INTO archive_read_views VALUES('',randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;
+    DELETE FROM search_indexes;
+    DELETE FROM search_pages;
+END;
+CREATE TRIGGER search_withhold AFTER INSERT ON archive_omissions
+WHEN EXISTS(SELECT 1 FROM search_indexes WHERE head=NEW.head)
+BEGIN DELETE FROM search_indexes; DELETE FROM search_pages; END;
+CREATE TRIGGER search_mask AFTER INSERT ON archive_omissions
+BEGIN
+    INSERT INTO archive_read_views VALUES(NEW.head,randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER search_supply AFTER DELETE ON archive_omissions
+BEGIN
+    INSERT INTO archive_read_views VALUES(OLD.head,randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;
+    DELETE FROM search_indexes WHERE head=OLD.head;
+END;
+CREATE TRIGGER search_disclose AFTER INSERT ON archive_point_access
+BEGIN
+    INSERT INTO archive_read_views VALUES(NEW.head,randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;
+    DELETE FROM search_indexes WHERE head=NEW.head;
+END;
+CREATE TRIGGER search_restrict AFTER DELETE ON archive_point_access
+BEGIN
+    INSERT INTO archive_read_views VALUES(OLD.head,randomblob(16)) ON CONFLICT(scope) DO UPDATE SET token=excluded.token;
+    DELETE FROM search_indexes;
+    DELETE FROM search_pages;
+END;

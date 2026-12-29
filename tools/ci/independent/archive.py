@@ -177,9 +177,9 @@ def write(path, archive, *, omit=(), members=()):
 
 
 def schema(db):
-    # This edition's entire schema uses only bare words, integers and punctuation.
-    # Preserve token boundaries. Reject other syntax, including quoted names.
-    tokens = re.compile(r"--[^\n]*|/\*.*?\*/|[ \t\r\n\f]+|([A-Za-z0-9_]+|[.,();])|(.)", re.S)
+    # The only string literal is the empty scope of the archive-wide read view.
+    # Keep it as one token. Reject quoted names and all other literal text.
+    tokens = re.compile(r"--[^\n]*|/\*.*?\*/|[ \t\r\n\f]+|([A-Za-z0-9_]+|''|[.,();=])|(.)", re.S)
     query = "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name COLLATE NOCASE"
     for sql, in db.execute(query):
         require(isinstance(sql, str), "missing schema definition")

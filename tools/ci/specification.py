@@ -295,6 +295,44 @@ def verify(nao, directory):
                     or result["source_reads"] != {observation: expected}):
                 raise ValueError("source read differs from independent byte slice")
 
+    # Exercise the published agent grammar on independently checked observations.
+    search = protocol.caps["search"]
+    query = {"filter": {"all": [
+        {"text": {"term": "sample"}},
+        {"field": {"path": ["byte_range", 0], "test": {"range": {"min": 0, "max": 0}}}},
+        {"link": {"direction": "out", "role": "type", "filter": {"id": schema_id}}},
+    ]}, "limit": 1}
+    check(search["query"], query)
+    check(search["query"], dict(query, limit=0), reject=True)
+    check(search["query"], dict(query, filter={"field": {"path": [0], "test": {"eq": None}}}), reject=True)
+    check(search["query"], dict(query, filter={"id": schema_id[4:12]}), reject=True)
+    before = cli(search["command"], "-", "--head", head, value=query)
+    built = cli(search["index_command"], "--head", head[4:16])
+    require(built["head"] == head and not built["limited"], "unexpected projection scope")
+    page = cli(search["command"], "-", "--head", head, value=query)
+    scanned = cli(search["command"], "-", "--head", head, "--scan", value=query)
+    require(scanned["index"] == "bypassed" and scanned["hits"] == before["hits"],
+            "explicit scan used the local projection")
+    head_ref = page["head_reference"]
+    require(before["hits"] == page["hits"] and page["index"] == "ready" and page["after"],
+            "the indexed and scanned first pages differ")
+    hits = list(page["hits"])
+    while page["after"]:
+        page = cli(search["command"], "-", "--head", head, "--after", page["after"], value=query)
+        hits.extend(page["hits"])
+    require(len(hits) == 2 and observation in {hit["id"] for hit in hits}, "search lost an observation")
+    for hit in hits:
+        retrieved = cli("show", head_ref, hit["reference"])
+        witness, = hit["links"]
+        require(retrieved["inputs"][witness["input"]]["target"] == schema_id, "wrong navigation witness")
+    require(cli("history", "--record", observation)["record"] == observation, "wrong history selection")
+    require(cli("search", "-", "--head", head, "--since", head, value=query)["hits"] == [],
+            "self comparison yielded changes")
+    example = Path(__file__).resolve().parents[1] / "examples/search.py"
+    demo = json.loads(subprocess.check_output([sys.executable, example, nao], cwd=directory, timeout=120))
+    require(demo["combinations"] == 3 and all(not row["coverage_complete"] for row in demo["plan_omitted"]),
+            "combination search example lost its coverage boundary")
+
     generate(directory / "studies")
     suite = directory / "studies/conformance"
     catalogue = (suite / "cases.json").read_bytes()

@@ -1,4 +1,4 @@
-use super::{ArgumentRules, FileRole};
+use super::{ArgumentRules, FileRole, HeadRef, RecordRef};
 use crate::{profile::PublicKey, wire::Id};
 use clap::Args;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ pub struct CaptureArguments {
     pub(super) access: Option<Id>,
     /// Link the captured evidence to a local question, plan, occurrence or derivation.
     #[arg(long = "for", value_name = "RECORD")]
-    pub(super) context: Option<Id>,
+    pub(super) context: Option<RecordRef>,
     /// Record an explicit note about this use of the evidence.
     #[arg(long, needs = "context")]
     pub(super) note: Option<String>,
@@ -23,16 +23,16 @@ pub struct CaptureArguments {
 
 #[derive(Args)]
 pub struct QuestionArguments {
-    pub(super) id: Id,
+    pub(super) id: RecordRef,
     /// Also follow the incoming relations selected by this recipient policy.
     #[arg(long)]
     pub(super) policy: Option<Id>,
     /// Public key accepted for readback in this question. Repeat for each trusted signer.
     #[arg(long)]
     pub(super) trusted_readback_key: Vec<PublicKey>,
-    /// Use this snapshot. Defaults to the latest full local seal, then a local cut or first import.
+    /// Use this snapshot. Defaults to the sole working tip (@). Choose @SOURCE or an explicit head on ambiguity.
     #[arg(long)]
-    pub(super) head: Option<Id>,
+    pub(super) head: Option<HeadRef>,
     /// Separate limits on records, indexed candidates, dependencies and each premise walk.
     /// The relation interpreter shares one limit across the view. Reads share 64 MiB.
     #[arg(long, default_value_t = 1000)]
@@ -41,11 +41,11 @@ pub struct QuestionArguments {
 
 #[derive(Args)]
 pub struct ReplayArguments {
-    pub(super) receipt: Id,
+    pub(super) receipt: RecordRef,
     /// Select the enclosing snapshot. On receipt_horizon_not_admitted, supply this option.
     /// On receipt_inventory_outside_view, select or import a snapshot enclosing the original inventory.
     #[arg(long)]
-    pub(super) head: Option<Id>,
+    pub(super) head: Option<HeadRef>,
     /// On replay_mismatch, exit 1 and include the replay in data on stderr.
     #[arg(long)]
     pub(super) require_match: bool,
@@ -53,12 +53,12 @@ pub struct ReplayArguments {
 
 #[derive(Args)]
 pub struct ReassessArguments {
-    pub(super) receipt: Id,
+    pub(super) receipt: RecordRef,
     #[arg(long)]
-    pub(super) head: Id,
+    pub(super) head: HeadRef,
     /// Add an argument to the saved query. Repeat for additional arguments.
     #[arg(long)]
-    pub(super) argument: Vec<Id>,
+    pub(super) argument: Vec<RecordRef>,
     /// Override the saved query time for freshness checks.
     #[arg(long)]
     pub(super) at: Option<u64>,

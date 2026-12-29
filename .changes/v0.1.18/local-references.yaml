@@ -1,0 +1,5 @@
+kind: upgrade
+body: Local navigation accepts unique snapshot and readable record prefixes. History lists registered snapshots, their declared parents and optional record visibility. A question without an explicit snapshot stops on competing working tips.
+custom:
+  area: Local navigation
+  action: Use an explicit snapshot or @SOURCE on ambiguity. Keep full IDs for verification, exchange and saved queries.

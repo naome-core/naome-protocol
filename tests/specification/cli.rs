@@ -57,7 +57,7 @@ pub(super) fn messages(
                 "next_action":{"anyOf":[reference("NextAction"),{"$ref":"#/$defs/ArchiveReport/properties/next_action"}]},
                 "effect":reference("Effect"),
                 "resume":{"type":"object","additionalProperties":false,"required":["argument","value"],
-                    "properties":{"argument":{"const":"--after"},"value":{"anyOf":[reference("Id"),reference("RecordCursor")]}}},
+                    "properties":{"argument":{"const":"--after"},"value":{"anyOf":[reference("Id"),reference("RecordCursor"),reference("SearchCursor")]}}},
                 "data":true
             },
             "if":{"properties":{"next_action":{"const":"continue_scan"}}},
@@ -197,7 +197,7 @@ fn failures(defs: &mut Value, caps: &Value) {
         }
     }
     cases.push(json!({"properties":{"code":{"anyOf":[
-        reference("ArchiveError"),reference("ArchiveFailure"),reference("ProjectionError"),{"enum":simple}
+        reference("ArchiveError"),reference("ArchiveFailure"),reference("SearchError"),reference("ProjectionError"),{"enum":simple}
     ]}}}));
     let execution = defs["ExecutionFailure"]["oneOf"]
         .as_array()

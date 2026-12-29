@@ -43,10 +43,10 @@ pub(super) enum Command {
     /// and charged in full. Only a whole read verifies the file SHA-256.
     #[command(add = Contract::read("Calculation"))]
     Compute {
-        head: Id,
+        head: super::HeadRef,
         policy: Id,
         /// Occurrence, derivation or explicitly authorized Mapping ID.
-        input: Id,
+        input: super::RecordRef,
         /// Convert a numeric result to this exact unit definition. Default is the reference scale.
         #[arg(long)]
         unit: Option<Id>,
@@ -74,7 +74,11 @@ pub(super) fn run(path: &Path, command: Command, effect: Effect) -> Result<()> {
             unit,
             budget,
         } => {
-            effect.print(Archive::open_for_read(path)?.compute(head, policy, input, unit, budget)?)
+            let db = Archive::open_for_read(path)?;
+            effect.print(db.at_head(&head, |head| {
+                let input = db.resolve_record_ref(head, &input, "read")?;
+                db.compute(head, policy, input, unit, budget)
+            })?)
         }
     }
 }

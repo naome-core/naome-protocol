@@ -29,7 +29,7 @@ pub(super) enum Command {
         #[arg(long, needs = "file")]
         access: Option<Id>,
         #[arg(long)]
-        parent: Option<Id>,
+        parent: Option<HeadRef>,
     },
     /// Capture a file in committed batches. Retry with the same file, parent and offset.
     /// length and sha256 describe the input file. start_offset and end_offset locate its bytes.
@@ -42,7 +42,7 @@ pub(super) enum Command {
         #[arg(add = FileRole::Bytes)]
         file: PathBuf,
         #[arg(long)]
-        parent: Id,
+        parent: HeadRef,
         /// Continue at this exact byte offset. Without it, the stream must be empty at the parent.
         #[arg(long)]
         append_at: Option<u64>,
@@ -65,7 +65,7 @@ pub(super) enum Command {
     /// Inspect a locally reconstructed custody descriptor.
     #[command(add = Contract::read("Head").when("manifest", Contract::read("Manifest")))]
     Head {
-        head: Id,
+        head: HeadRef,
         /// Verify only the snapshot manifest, including intermediate parents of a joint view.
         #[arg(long)]
         manifest: bool,
@@ -73,7 +73,7 @@ pub(super) enum Command {
     /// Read exactly the selected byte range into a new file.
     #[command(add = Contract::publish("Empty"))]
     Range {
-        head: Id,
+        head: HeadRef,
         stream: Id,
         offset: u64,
         length: usize,
@@ -356,6 +356,10 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
                 items.push(item);
             }
             effect.print(Archive::update(db_path, |db| {
+                let parent = parent
+                    .as_ref()
+                    .map(|pin| db.resolve_head_ref(pin))
+                    .transpose()?;
                 db.custody_append(&source, parent, &items)
             })?)
         }
@@ -366,15 +370,13 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
             file,
             access,
             append_at,
-        } => effect.print(capture(
-            &Archive::open_existing(db_path)?,
-            &source,
-            parent,
-            stream,
-            &file,
-            access,
-            append_at,
-        )?),
+        } => {
+            let db = Archive::open_existing(db_path)?;
+            let parent = db.resolve_head_ref(&parent)?;
+            effect.print(capture(
+                &db, &source, parent, stream, &file, access, append_at,
+            )?)
+        }
         Command::Tips {
             source,
             after,
@@ -395,10 +397,11 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
             effect.send(&data, Decision::routing(outcome, budget))
         }
         Command::Head { head, manifest } => {
+            let db = reader()?;
             if manifest {
-                effect.print(reader()?.snapshot_manifest(head)?)
+                effect.print(db.at_head(&head, |head| db.snapshot_manifest(head))?)
             } else {
-                let descriptor = reader()?.custody_head(head)?;
+                let descriptor = db.at_head(&head, |head| db.custody_head(head))?;
                 let decision = if descriptor.missing > 0
                     || !descriptor.unresolved.is_empty()
                     || descriptor.opaque > 0
@@ -418,9 +421,10 @@ pub(super) fn run(db_path: &Path, command: Command, effect: Effect) -> Result<()
             length,
             output: path,
         } => {
+            let db = reader()?;
             output(
                 &path,
-                &reader()?.custody_range(head, stream, offset, length)?,
+                &db.at_head(&head, |head| db.custody_range(head, stream, offset, length))?,
             )?;
             effect.print(())
         }

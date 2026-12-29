@@ -781,22 +781,11 @@ impl Archive {
             .optional()?)
     }
 
-    /// Prefer a full local seal. A new archive may only have a partial or imported cut.
     pub(crate) fn question_head(&self, head: Option<Id>) -> Result<Id> {
-        if let Some(head) = head {
-            return Ok(head);
+        match head {
+            Some(head) => Ok(head),
+            None => self.resolve_head_ref(&super::HeadRef::default()),
         }
-        if let Some((head, ..)) = self.latest_full_seal()? {
-            return Ok(head);
-        }
-        scalar::<Option<Id>>(
-            &self.db,
-            "SELECT coalesce(
-                (SELECT id FROM heads WHERE local ORDER BY rowid DESC LIMIT 1),
-                (SELECT id FROM heads ORDER BY rowid LIMIT 1))",
-            [],
-        )?
-        .context(super::ArchiveError::NoSnapshot)
     }
 
     /// Describe the current local work without sealing a new snapshot.

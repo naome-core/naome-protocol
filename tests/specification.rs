@@ -179,6 +179,7 @@ mod publication {
             let owner = match key.as_str() {
                 "public" | "kits" | "wire_limits" | "profile" => "encoding",
                 "archive" => "archive",
+                "search" => "search",
                 "cli" => "cli",
                 "science" | "science_problems" => "science",
                 "assessment_limits" | "notice_coverage" | "argument_bindings" => "evidence",

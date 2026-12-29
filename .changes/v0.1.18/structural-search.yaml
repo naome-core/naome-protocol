@@ -1,0 +1,4 @@
+kind: change
+body: Search finds readable records by terms, phrases, prefixes, typed field paths and exact number ranges. Boolean filters and nested links can trace method combinations, corrections and differences between snapshots. Results include witnesses, coverage and a continuation bound to the query and read view. Use --scan to bypass local search pages.
+custom:
+  area: Rust API and CLI

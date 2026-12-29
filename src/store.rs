@@ -6,6 +6,12 @@ pub(crate) use portable::archive_capabilities;
 pub use portable::{ArchiveFailure, ArchiveInput, ArchiveLimits, ArchiveReport, Selection};
 mod inventory;
 mod point;
+mod references;
+pub mod search;
+pub use references::{
+    HeadRef, HistoryEntry, HistoryPage, MAX_PREFIX_CANDIDATES, MIN_PREFIX, NAVIGATION_DIGITS,
+    REFERENCE_BYTES, RecordRef,
+};
 
 pub use inventory::{MAX_MANIFEST_PARENTS, MAX_SOURCE_BYTES, Manifest};
 pub mod custody;
@@ -195,6 +201,12 @@ pub enum ArchiveError {
     ArchiveReadFailed,
     #[error("unknown snapshot")]
     UnknownSnapshot,
+    #[error("multiple registered snapshots match the reference")]
+    AmbiguousHeadReference,
+    #[error("multiple readable records match the reference")]
+    AmbiguousRecordReference,
+    #[error("reference verification exceeds the work allowance")]
+    ReferenceLimit,
     #[error("receipt horizon was not independently admitted; specify its enclosing snapshot")]
     ReceiptHorizonNotAdmitted,
     #[error("receipt inventory outside the selected horizon")]

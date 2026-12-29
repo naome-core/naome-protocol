@@ -7,9 +7,24 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct BacklinkIndex {
     root: Id,
     pub(crate) complete: bool,
+    pub(crate) missing: bool,
 }
 
 impl BacklinkIndex {
+    /// The forward side of the same authenticated index. As with reverse
+    /// candidates, verify the input tuple on its readable owner before use.
+    pub(crate) fn inputs(
+        &self,
+        inventory: &InventoryReader<'_>,
+        owner: Id,
+        limit: usize,
+    ) -> Result<Vec<Id>> {
+        inventory
+            .tree
+            .borrow_mut()
+            .links(self.root, "f", owner, None, limit)
+    }
+
     /// The caller checks each candidate against the snapshot and its declared roles.
     pub(crate) fn candidates(
         &self,
@@ -57,6 +72,7 @@ impl Archive {
             .map(|proof| BacklinkIndex {
                 root: proof.tree,
                 complete: proof.opaque == 0,
+                missing: proof.missing != 0,
             }))
     }
 }

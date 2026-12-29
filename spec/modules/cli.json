@@ -15,6 +15,15 @@
         "max_federation_heads": 64,
         "max_single_suite_archive_bytes": 268435456,
         "module": "cli",
+        "references": {
+          "head": "head_ref",
+          "max_bytes": 67108864,
+          "max_candidates": 4096,
+          "minimum_digits": 4,
+          "navigation_digits": 12,
+          "record": "record_ref",
+          "tip": "@"
+        },
         "report": {
           "failure": "FailureReport",
           "raw": "--raw",
@@ -38,6 +47,7 @@
       "effects": "Archive access none ignores the working archive. Inspect allows absence without creation. Read and write require an existing file. Create_or_write can publish a first write. The advertised effect describes a successful operation, including idempotent redelivery. It does not assert a new row or new identity. A receipt is a saved report of the evaluation at its recorded horizon, regardless of the scientific outcome. A repeated blob with withdrawn availability has effect none. The tombstone remains in place.",
       "failures": "A failed strict comparison returns one diagnostic on stderr with the checked data for vector_mismatch, conformance_disagreement or replay_mismatch. It writes no result to stdout. A terminal session diagnostic gives frames_written and receipts_saved in session. Effect describes the current request only. Stream_prefix_saved preserves the committed head and exclusive end_offset in stream_progress. Mapping_committed requires retrying publication. Response_write_failed can follow a successful effect. Discard a truncated response and inspect the effect before retry. None reports no confirmed effect. If the process disappears, inspect durable state before retrying.",
       "limits": "For decoder_limit, limit identifies the exhausted bound in generated.capabilities.wire_limits. These are fixed decoding limits. Use the requested, minimum and maximum values of invalid_scan_budget with the selected budget unit. Each independent_limits entry receives the full argument value as a separate ceiling. For invalid_source_name check the UTF-8 size of source. Use generated.capabilities.archive.custody.members for the member limit and batch_bytes for the aggregate limit on multiple members. A single member can use the wire byte limit. For custody_batch_byte_limit a split creates a different history. Split only if permitted and supply each resulting head as the next parent. For capture the count of stored chunks cannot exceed generated.capabilities.cli.max_capture_chunks. A larger chunk size changes the descriptor. A withdrawn_chunk names the unavailable input and redelivery cannot restore it.",
+      "local_references": "Only head_ref and record_ref arguments accept local abbreviations. A prefix is generated.capabilities.cli.references.minimum_digits through 64 lowercase hexadecimal digest digits, optionally prefixed by 1:1: for a head or 1:0: for a record. Full IDs are literal pins, including blob IDs where supported. Match head prefixes only among registered heads. @ selects the sole local custody tip excluding superseded full seals of its source, or the sole registered import if no local tip qualifies. @SOURCE restricts both steps to that exact source. Reject multiple matches with ambiguous_head_reference. For records use the selected snapshot, including its access and disclosure checks for the actual purpose. Local replay without a head, selected snapshot roots and capture contexts use ordinary unscoped readable records. Only readable matches compete. Reject multiple matches with ambiguous_record_reference and do not list candidates. Missing and withheld records both return unavailable_input. Exceeding a verification limit returns reference_limit. Use a longer prefix or a full ID. Neither prefixes nor working selectors are admissible in exchange pins, signed statements, queries on disk, cursors or receipts. Navigation hints use generated.capabilities.cli.references.navigation_digits digest digits if unique, otherwise the full ID. An unregistered predecessor retains its full ID. Resolve a hint again in the selected read view. Only a full ID is a durable pin.",
       "merge": "Bind each source file to its independently obtained expected head in one pair. Preserve pair order through admission, results and zero-based source_index diagnostics. Reject multiple sources with a member selection. Admit the entire request in one transaction.",
       "metadata": "Each element of arguments is an argument object or a string naming an object in shared. Resolve strings in place before interpreting positions. Require a matching name and reject missing or indirect references. Fill absent command and argument fields from metadata_defaults.command and metadata_defaults.argument respectively. These are metadata values only. Never insert an option into argv because it has a default. Preserve all explicit values and array order.",
       "operands": "Use option names including their leading dashes and positional names at their one-based positions. The value bounds min_values and max_values apply per occurrence, with null for no upper bound. Only repeatable options accumulate. Literal defaults are argv spellings. Implicit values describe selection after parsing. Conflicts exclude a pair in either order. Include all requires entries. A nonempty required_unless list requires this operand when none of the listed operands occur. A scalar type applies to each value. An array of types assigns one type to each position within a single occurrence, in order. File metadata applies to the path position. A requires_single reference must occur exactly once if the dependent operand is supplied. A minimum_bytes or maximum_bytes bound counts the raw file content for path arguments and UTF-8 bytes for literal string arguments.",
@@ -47,6 +57,7 @@
       "report": "Use generated.capabilities.cli.report.result on success and report.failure on failure. Empty data is null. A resource is its exact UTF-8 string even when the resource contains JSON. Only operations with raw permit the report.raw option. In original_bytes mode write the exact pinned index, module or resource bytes without framing. Do not reserialize data to recover these bytes. In submission mode write the bounded Submissions JSON directly for grade. Charge the suite byte limit on this submission including its final newline before framing. Framing adds no work to evaluation budgets.",
       "requests": "A runtime failure exits with code 1. An invalid_json diagnostic distinguishes syntax, incomplete and invalid_data. Line and column identify the decoder position when available. For invalid_receipt the field names the part that could not be decoded. A suite_limit diagnostic identifies the SuiteLimit. An assessment session returns individual request failures as JSON lines on standard output and can continue. A terminal session_request_too_large on standard error ends the process before any more requests run.",
       "routing": "For exchange use the first incomplete input for the summary, or the first input if all are complete. Preserve each ArchiveReport and its action. Limited question coverage, unfinished impact searches, missing or opaque or restricted custody coverage, and a structural review with standing open are partial. Follow up on a missing working archive, a withdrawn deposit, reported nonexecution, rejected review rows, impact requiring reassessment and structural review matches. A complete suite submission can contain open scientific cases.",
+      "search": "Use the search module for SearchQuery and SearchPage. The CLI accepts since in the query or as a local head argument, never both. Prefer the returned full head and since for continuation. A cursor requests continue_scan. Otherwise a work or byte stop requests a higher allowance if available. A terminal visibility gap requests readable evidence. An invalid projection with a successful fallback invites a rebuild. A missing index alone is ordinary inventory search. Index returns the head, reusable physical base or null, newly indexed readable documents, total readable records and the disclosure limitation. The indexed effect changes only local search data.",
       "vocabulary": "Use lowercase kebab case for long options and command components and snake case for control fields. Use exact Id, PublicKey and RecordCursor strings in their respective domains. Preserve all protocol identifiers, wire labels, role and scope strings, named methods, field names and user data literally. Bytes count octets. Offsets start at zero. A policy_time is expressed on the same scale as the recorded freshness times. A step, record count, page count and byte are different quantities."
     }
   },
@@ -539,6 +550,7 @@
           "receipt_evaluator",
           "science",
           "science_problems",
+          "search",
           "specification",
           "version",
           "wire_limits"
@@ -1406,6 +1418,9 @@
             "const": "archive_ready"
           },
           {
+            "const": "indexed"
+          },
+          {
             "const": "deposited"
           },
           {
@@ -2158,6 +2173,9 @@
                         "$ref": "#/$defs/ArchiveFailure"
                       },
                       {
+                        "$ref": "#/$defs/SearchError"
+                      },
+                      {
                         "$ref": "#/$defs/ProjectionError"
                       },
                       {
@@ -2578,6 +2596,9 @@
             "const": "check_input"
           },
           {
+            "const": "extend_reference"
+          },
+          {
             "const": "check_json"
           },
           {
@@ -2639,6 +2660,9 @@
           },
           {
             "const": "restart_record_scan"
+          },
+          {
+            "const": "rebuild_search_index"
           },
           {
             "const": "retry_publication"
@@ -3405,6 +3429,9 @@
                   },
                   {
                     "$ref": "#/$defs/RecordCursor"
+                  },
+                  {
+                    "$ref": "#/$defs/SearchCursor"
                   }
                 ]
               }

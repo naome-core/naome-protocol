@@ -39,15 +39,31 @@ impl Page {
         db: &Connection,
         check: impl FnOnce(Id, usize) -> Result<()>,
     ) -> Result<(Id, usize, usize)> {
+        self.store_in(db, Storage::Custody, check)
+    }
+
+    fn store_in(
+        &self,
+        db: &Connection,
+        storage: Storage,
+        check: impl FnOnce(Id, usize) -> Result<()>,
+    ) -> Result<(Id, usize, usize)> {
         let bytes = serde_json::to_vec(self)?;
         ensure!(bytes.len() <= MAX_PAGE, "oversized inventory page");
         let id = Id::blob(&bytes);
         let size = bytes.len();
         check(id, size)?;
         let stored = encode_page(self, bytes);
-        let added = db
-            .prepare_cached("INSERT OR IGNORE INTO custody_pages VALUES(?,?)")?
-            .execute(params![id, stored])?;
+        let sql = match storage {
+            Storage::Custody => "INSERT OR IGNORE INTO custody_pages VALUES(?,?)",
+            // Retry without rewriting identical pages. A rebuild still heals
+            // a damaged physical encoding stored under the right identity.
+            Storage::Search => {
+                "INSERT INTO search_pages VALUES(?,?) ON CONFLICT(id) DO UPDATE
+                 SET data=excluded.data WHERE data IS NOT excluded.data"
+            }
+        };
+        let added = db.prepare_cached(sql)?.execute(params![id, stored])?;
         Ok((id, size, added * stored.len()))
     }
 
@@ -92,7 +108,15 @@ fn encode_page(page: &Page, bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+// Derived pages must never be accepted as custody witnesses or travel with a cut.
+#[derive(Clone, Copy)]
+enum Storage {
+    Custody,
+    Search,
+}
+
 pub(in crate::store) struct Tree<'a> {
+    storage: Storage,
     pub db: &'a Connection,
     pub io: PageIo,
     // Per-operation immutable pages. Each encoded page is at most MAX_PAGE bytes.
@@ -103,19 +127,26 @@ pub(in crate::store) struct Tree<'a> {
 impl<'a> Tree<'a> {
     pub fn new(db: &'a Connection) -> Self {
         Self {
+            storage: Storage::Custody,
             db,
             io: PageIo::default(),
             cache: BTreeMap::new(),
             order: VecDeque::new(),
         }
     }
+    pub(in crate::store) fn search(db: &'a Connection) -> Self {
+        Self {
+            storage: Storage::Search,
+            ..Self::new(db)
+        }
+    }
     fn backing(&mut self, id: Id) -> Result<Vec<u8>> {
-        let stored: Option<Vec<u8>> = scalar(
-            self.db,
-            "SELECT data FROM custody_pages WHERE id=? AND length(data)<=?",
-            params![id, MAX_PAGE as i64],
-        )
-        .optional()?;
+        let sql = match self.storage {
+            Storage::Custody => "SELECT data FROM custody_pages WHERE id=? AND length(data)<=?",
+            Storage::Search => "SELECT data FROM search_pages WHERE id=? AND length(data)<=?",
+        };
+        let stored: Option<Vec<u8>> =
+            scalar(self.db, sql, params![id, MAX_PAGE as i64]).optional()?;
         let stored = stored.with_context(|| MissingPage(id))?;
         ensure!(stored.len() <= MAX_PAGE, "oversized backing page");
         self.io.backing_reads += 1;
@@ -152,10 +183,13 @@ impl<'a> Tree<'a> {
             }
         }
     }
-    fn save(&mut self, rows: Vec<Entry>, branch: bool) -> Result<Vec<Entry>> {
+    fn save(
+        &mut self,
+        mut rows: impl ExactSizeIterator<Item = Entry>,
+        branch: bool,
+    ) -> Result<Vec<Entry>> {
         let groups = rows.len().div_ceil(FANOUT);
         let mut result = Vec::with_capacity(groups);
-        let mut rows = rows.into_iter();
         for remaining in (1..=groups).rev() {
             let take = rows.len().div_ceil(remaining);
             let chunk: Vec<_> = rows.by_ref().take(take).collect();
@@ -165,7 +199,7 @@ impl<'a> Tree<'a> {
             } else {
                 Page::Leaf(chunk)
             };
-            let (id, logical, written) = page.store(self.db, |_, _| Ok(()))?;
+            let (id, logical, written) = page.store_in(self.db, self.storage, |_, _| Ok(()))?;
             if written != 0 {
                 self.io.writes += 1;
                 self.io.backing_written_bytes += written as u64;
@@ -186,20 +220,35 @@ impl<'a> Tree<'a> {
         changes: BTreeMap<String, Id>,
         previous_values: &BTreeMap<String, Id>,
     ) -> Result<Id> {
+        let Some(id) = root else {
+            return self.build_sorted(changes.into_iter());
+        };
         if changes.is_empty() {
-            if let Some(id) = root {
-                return Ok(id);
-            }
-            let (id, _, _) = Page::Leaf(Vec::new()).store(self.db, |_, _| Ok(()))?;
             return Ok(id);
         }
         let keys: Vec<_> = changes.into_iter().collect();
-        let mut row = match root {
-            Some(id) => self.update(id, &keys, previous_values)?,
-            None => self.save(keys, false)?,
-        };
+        let row = self.update(id, &keys, previous_values)?;
+        self.finish(row)
+    }
+
+    /// Bulk load strictly increasing unique keys, retaining only the current
+    /// leaf and the next level. Preserve the same balanced page boundaries.
+    pub(in crate::store) fn build_sorted(
+        &mut self,
+        entries: impl ExactSizeIterator<Item = Entry>,
+    ) -> Result<Id> {
+        if entries.len() == 0 {
+            let (id, _, _) =
+                Page::Leaf(Vec::new()).store_in(self.db, self.storage, |_, _| Ok(()))?;
+            return Ok(id);
+        }
+        let row = self.save(entries, false)?;
+        self.finish(row)
+    }
+
+    fn finish(&mut self, mut row: Vec<Entry>) -> Result<Id> {
         while row.len() > 1 {
-            row = self.save(row, true)?;
+            row = self.save(row.into_iter(), true)?;
         }
         Ok(row[0].1)
     }
@@ -227,7 +276,7 @@ impl<'a> Tree<'a> {
                 if !changed {
                     return Ok(vec![(entries.first_key_value().unwrap().0.clone(), id)]);
                 }
-                self.save(entries.into_iter().collect(), false)
+                self.save(entries.into_iter(), false)
             }
             Page::Branch(children) => {
                 let mut cursor = 0;
@@ -246,7 +295,7 @@ impl<'a> Tree<'a> {
                 if children == next {
                     return Ok(vec![(children[0].0.clone(), id)]);
                 }
-                self.save(next, true)
+                self.save(next.into_iter(), true)
             }
         }
     }
@@ -312,6 +361,39 @@ impl<'a> Tree<'a> {
         anyhow::bail!("tree depth limit")
     }
 
+    /// Return the values in [lower, upper), in key order. The extra row
+    /// requested by a planner lets it distinguish a complete set from a prefix.
+    pub(in crate::store) fn range(
+        &mut self,
+        root: Id,
+        lower: &str,
+        upper: &str,
+        limit: usize,
+        found: &mut Vec<Id>,
+    ) -> Result<()> {
+        let page = self.cached(root)?;
+        let rows = page.entries();
+        let start = rows.partition_point(|(key, _)| key.as_str() < lower);
+        match page.as_ref() {
+            Page::Leaf(_) => found.extend(
+                rows[start..]
+                    .iter()
+                    .take_while(|(key, _)| key.as_str() < upper)
+                    .take(limit.saturating_sub(found.len()))
+                    .map(|(_, id)| *id),
+            ),
+            Page::Branch(_) => {
+                for (key, child) in &rows[start.saturating_sub(1)..] {
+                    if key.as_str() >= upper || found.len() >= limit {
+                        break;
+                    }
+                    self.range(*child, lower, upper, limit, found)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Forward, reverse and correction indexes all store IDs in ascending order.
     pub(in crate::store) fn links(
         &mut self,
@@ -345,7 +427,7 @@ impl<'a> Tree<'a> {
     }
 
     /// Scan a prefix in key order, resuming after an optional full key.
-    fn prefix_after(
+    pub(in crate::store) fn prefix_after(
         &mut self,
         root: Id,
         prefix: &str,
