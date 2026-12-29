@@ -1,11 +1,10 @@
 //! Rights of scientific values derived from a pinned evidence graph.
 use super::{Archive, Closure, InventoryReader, ObjectAvailability, ReadBudget, Snapshot};
 use crate::{
-    profile::{Access, AccessUse, Document, Kind, PROFILE_ID, PUBLIC, allows},
+    profile::{Access, AccessUse, Document, Kind, PROFILE_ID, PUBLIC},
     wire::{Id, Record},
 };
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeSet;
+use anyhow::{Result, ensure};
 
 const NO_GRANT: &[u8] = br#"{"purposes":[],"version":1}"#;
 
@@ -57,24 +56,12 @@ impl InventoryReader<'_> {
         budget: &mut ReadBudget,
         value_only: impl Fn(Id, &Record) -> bool,
     ) -> Result<Closure> {
-        let mut checked = BTreeSet::new();
+        // A transfer gets a fresh policy check, still charged to the caller.
+        let mut grants = budget.shared_allowance();
         Archive::walk_dependencies(sources, 100_000, super::EVIDENCE_DEPTH, value_only, |id| {
-            // A head-specific point disclosure cannot confer transferable rights.
-            let acl = self.read_access(id, false)?;
-            if !checked.contains(&acl) {
-                budget.charge(self.archive.size(acl)?)?;
-                self.archive
-                    .check_access(acl, |policy| allows(policy, "read"))?;
-                // Only successful checks can be reused by another path.
-                checked.insert(acl);
-            }
+            self.check_read(id, &mut grants, false)?;
             if id.is_record() {
-                budget.charge(self.archive.size(id)?)?;
-                Ok(self
-                    .archive
-                    .raw(id)?
-                    .context("unavailable source record")?
-                    .0)
+                self.read_payload(id, &grants)
             } else {
                 // Blob contents are unnecessary to establish their rights.
                 Ok(Vec::new())
@@ -95,11 +82,7 @@ impl InventoryReader<'_> {
                 !requested.is_record() && self.read_access(requested, false)? == Id::blob(PUBLIC),
                 "expected an admitted public access descriptor"
             );
-            budget.charge(self.archive.size(requested)?)?;
-            self.archive
-                .raw(requested)?
-                .context("unavailable projection access descriptor")?
-                .0
+            self.read_payload(requested, budget)?
         };
         let sources = self.derived_access(&[receipt], budget, None)?;
         Access::check_projection(&policy, &sources)?;

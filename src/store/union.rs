@@ -31,7 +31,7 @@ impl Archive {
                     }
                     let access = reader.read_access(id, false).and_then(|acl| {
                         limits.charge(self.size(acl)?)?;
-                        self.check_access(acl, |_| true)
+                        self.check_scoped_access(acl, |_| true)
                     });
                     match access {
                         Ok(()) => {

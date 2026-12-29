@@ -425,6 +425,11 @@ impl<'a> InventoryReader<'a> {
     /// Check membership and permission, then charge before reading and verifying the bytes.
     pub(crate) fn resolve_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Vec<u8>> {
         self.readable_bounded(id, budget)?;
+        self.read_payload(id, budget)
+    }
+
+    /// The caller has just verified the grant in this read view.
+    pub(super) fn read_payload(&self, id: Id, budget: &ReadBudget) -> Result<Vec<u8>> {
         budget.charge(self.archive.size(id)?)?;
         Ok(self
             .archive
@@ -434,17 +439,29 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn readable_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<()> {
-        let access = self.read_access(id, true)?;
-        let permitted = if let Some(&permitted) = budget.read_policies.get(&access) {
-            permitted
+        self.check_read(id, budget, true)
+    }
+
+    pub(super) fn check_read(
+        &self,
+        id: Id,
+        budget: &mut ReadBudget,
+        point_read: bool,
+    ) -> Result<()> {
+        let access = self.read_access(id, point_read)?;
+        let permitted = if let Some(&prior) = budget.read_policies.get(&access) {
+            prior
         } else {
             budget.charge(self.archive.size(access)?)?;
-            let permitted = self
+            let grant = self
                 .archive
-                .check_scoped_access(access, |policy| allows(policy, "read"))
-                .is_ok();
-            budget.read_policies.insert(access, permitted);
-            permitted
+                .check_scoped_access(access, |policy| allows(policy, "read"));
+            // Only successful checks can discount subsequent transfer checks.
+            if !point_read && grant.is_err() {
+                return grant;
+            }
+            budget.read_policies.insert(access, grant.is_ok());
+            grant.is_ok()
         };
         ensure!(permitted, super::NotVisible("use withheld"));
         Ok(())
@@ -474,16 +491,13 @@ impl<'a> InventoryReader<'a> {
     pub(crate) fn authorize(&self, id: Id, usage: AccessUse<'_>) -> Result<Id> {
         let point_read = matches!(usage, AccessUse::Purpose("read"));
         let access = self.read_access(id, point_read)?;
-        if point_read {
-            self.archive
-                .check_scoped_access(access, |policy| usage.permits(policy))?;
-        } else {
-            self.archive
-                .check_access(access, |policy| usage.permits(policy))?;
-        }
+        self.archive
+            .check_scoped_access(access, |policy| usage.permits(policy))?;
         Ok(access)
     }
 
+    /// Verify the member and its access descriptor together, including point
+    /// restrictions in this and every enclosing view, before checking the policy.
     pub(crate) fn read_access(&self, id: Id, point_read: bool) -> Result<Id> {
         use super::NotVisible;
         ensure!(self.contains(id)?, NotVisible("outside snapshot"));

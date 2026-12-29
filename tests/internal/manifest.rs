@@ -9,6 +9,61 @@ use anyhow::Result;
 use serde_json::json;
 
 #[test]
+fn derived_rights_recheck_scoped_grants_with_the_same_byte_allowance() -> Result<()> {
+    use crate::{
+        profile::allows,
+        store::{InventoryBudgetExceeded, ReadBudget, Selection},
+    };
+    let archive = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let grant = br#"{"purposes":["read","audit"],"version":1}"#;
+    let refusal = br#"{"purposes":[],"version":1}"#;
+    let pair = |policy, a: &[u8], b: &[u8]| -> Result<_> {
+        let acl = archive.blob(policy, public)?.id;
+        Ok([archive.blob(a, acl)?.id, archive.blob(b, acl)?.id])
+    };
+    let shared = pair(grant, b"one", b"two")?;
+    let blocked = pair(refusal, b"three", b"four")?;
+    let head = archive.snapshot_id("distinct grants", Default::default())?;
+    let full = archive.inventory_reader(head)?;
+    let mut budget = ReadBudget::new(2 * grant.len());
+    full.readable_bounded(shared[0], &mut budget)?;
+    assert_eq!(budget.remaining(), grant.len());
+    assert_eq!(full.derived_access(&shared, &mut budget, None)?, PUBLIC);
+    assert_eq!(budget.remaining(), 0);
+
+    // A denied transfer cannot discount another attempt on the same policy.
+    let denied = |limit| full.derived_access(&blocked, &mut ReadBudget::new(limit), None);
+    assert!(
+        denied(2 * refusal.len() - 1)
+            .unwrap_err()
+            .is::<InventoryBudgetExceeded>()
+    );
+    assert!(!allows(&denied(2 * refusal.len())?, "read"));
+
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("partial.nao");
+    let first = shared[0];
+    archive.extract(
+        head,
+        &file,
+        &Selection::Except([first].into()),
+        Default::default(),
+    )?;
+    let peer = Archive::open(file)?;
+    peer.merge_points(&archive, head, [first].into(), Default::default())?;
+    let partial = peer.inventory_reader(head)?;
+    let mut budget = ReadBudget::new(2 * grant.len());
+    partial.readable_bounded(first, &mut budget)?;
+    assert!(!allows(
+        &partial.derived_access(&[first], &mut budget, None)?,
+        "read"
+    ));
+    assert_eq!(budget.remaining(), grant.len());
+    Ok(())
+}
+
+#[test]
 fn nested_delegation_checks_each_calibration_condition_against_its_source() -> Result<()> {
     use super::{ReceiptBranch, Status};
 

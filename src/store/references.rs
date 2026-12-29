@@ -238,10 +238,10 @@ impl InventoryReader<'_> {
             } else {
                 let access = self.read_access(id, false)?;
                 bytes.charge(self.archive.size(access)?)?;
+                let usage = super::AccessUse::Purpose(purpose);
                 self.archive
-                    .check_access(access, |policy| allows(policy, purpose))?;
-                bytes.charge(self.archive.size(id)?)?;
-                self.resolve_for(id, purpose)?;
+                    .check_scoped_access(access, |policy| usage.permits(policy))?;
+                usage.check_derivative(id, &self.read_payload(id, bytes)?)?;
             }
             Ok(())
         })

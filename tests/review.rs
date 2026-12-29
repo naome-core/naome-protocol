@@ -911,6 +911,18 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
                 );
                 for decision in [id, reissued] {
                     assert!(peer.resolve_head(view.id()?, decision, "audit").is_err());
+                    let short = decision.to_string()[4..16].parse()?;
+                    assert_eq!(
+                        peer.resolve_record_ref(view.id()?, &short, "read")?,
+                        decision
+                    );
+                    let hidden = peer
+                        .resolve_record_ref(view.id()?, &short, "audit")
+                        .unwrap_err();
+                    assert_eq!(
+                        hidden.downcast_ref(),
+                        Some(&naome_protocol::store::ArchiveError::UnavailableInput)
+                    );
                 }
                 for decision in [missing_rule, unknown_rule] {
                     assert!(peer.resolve_head(view.id()?, decision, "read").is_ok());
