@@ -499,19 +499,11 @@ impl Reviewer<'_> {
             }
         }
         let horizon = &self.after.reader;
-        let closure = crate::science::walk_sources(
+        let closure = horizon.walk_sources(
             &roots,
             after.objects.len(),
+            crate::science::SourceAccess::For(AccessUse::ReviewRead),
             |id| reads.contains(&id),
-            |id, mode| {
-                if mode == crate::science::Read::ChunkAccess {
-                    let acl = horizon.read_access(id, false)?;
-                    store.check_access(acl, |policy| AccessUse::ReviewRead.permits(policy))?;
-                    Ok(vec![])
-                } else {
-                    self.after.resolve(id)
-                }
-            },
             |id, record, doc| {
                 if check_notices || !roles.is_empty() {
                     include(id, record, doc);

@@ -616,18 +616,11 @@ impl EvaluationContext<'_, '_> {
         let docs = &self.evidence.inventory.documents;
         let horizon = self.evidence.horizon;
         let full = if filter_history {
-            crate::science::walk_sources(
+            horizon.walk_sources(
                 &[root],
                 budget,
+                crate::science::SourceAccess::For(crate::profile::AccessUse::Purpose("read")),
                 |_| true,
-                |id, mode| {
-                    if mode == crate::science::Read::ChunkAccess {
-                        horizon.readable(id)?;
-                        Ok(vec![])
-                    } else {
-                        Ok(horizon.resolve(id)?.0)
-                    }
-                },
                 |id, record, _| {
                     let mut inputs = vec![record.profile, record.access];
                     if let Some(doc) = docs.get(&id) {

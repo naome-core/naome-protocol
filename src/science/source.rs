@@ -16,20 +16,25 @@ pub(crate) trait SourceReader {
 
 impl SourceReader for (&InventoryReader<'_>, &mut ReadBudget) {
     fn blob(&mut self, id: Id) -> Result<Vec<u8>> {
-        self.0.resolve_bounded(id, self.1)
+        ensure!(!id.is_record(), Invalid);
+        self.0
+            .resolve_bounded(id, self.1)
+            .map_err(|e| read_error(id, e))
     }
 
     fn length(&mut self, id: Id) -> Result<usize> {
-        self.0.readable_bounded(id, self.1)?;
-        self.0.archive.size(id)
+        self.0
+            .readable_bounded(id, self.1)
+            .and_then(|_| self.0.archive.size(id))
+            .map_err(|e| read_error(id, e))
     }
 }
 
-fn read_error(id: Id, error: anyhow::Error) -> super::Problem {
+fn read_error(id: Id, error: anyhow::Error) -> anyhow::Error {
     if error.is::<InventoryBudgetExceeded>() {
-        ByteBudget(id)
+        ByteBudget(id).into()
     } else {
-        Unavailable(id)
+        Unavailable(id).into()
     }
 }
 
@@ -139,17 +144,13 @@ impl<'a> Engine<'a> {
                 .executions
                 .get(&id)
                 .context(UnverifiedExecution(id))?;
-            let proof = self
-                .grants
-                .execution
-                .check(self.docs, signature)
-                .map_err(|_| InvalidExecution(signature))?;
+            let proof = self.execution(signature)?;
             args.push(self.json_input(*metadata, &proof)?);
             let schema = self.types[sequence].item()?;
             ensure!(self.types[&schema].accepts_bytes(), Incompatible);
             let mut values = Vec::new();
             for &blob in proof.inputs.values() {
-                let bytes = self.source_blob(blob)?;
+                let bytes = self.reader()?.blob(blob)?;
                 self.check_source_bytes(bytes.len())?;
                 values.push(self.typed_bytes(schema, bytes.into(), depth)?);
             }
@@ -160,12 +161,15 @@ impl<'a> Engine<'a> {
         Ok(value)
     }
 
-    pub(super) fn check_execution(&mut self, id: Id, source: Id, signature: Id) -> Result<()> {
-        let proof = self
-            .grants
+    fn execution(&self, signature: Id) -> Result<crate::execution::ExecutionEvidence> {
+        self.grants
             .execution
             .check(self.docs, signature)
-            .map_err(|_| InvalidExecution(signature))?;
+            .map_err(|_| InvalidExecution(signature).into())
+    }
+
+    pub(super) fn check_execution(&mut self, id: Id, source: Id, signature: Id) -> Result<()> {
+        let proof = self.execution(signature)?;
         ensure!(
             proof.output == Some(source)
                 && self.document(proof.occurrence)?.same_context(self.target),
@@ -180,29 +184,14 @@ impl<'a> Engine<'a> {
             .chain(proof.trace)
             .collect::<std::collections::BTreeSet<_>>()
         {
-            self.source_blob(blob)?;
+            self.reader()?.blob(blob)?;
         }
         self.trace.executions.insert(id, signature);
         Ok(())
     }
 
-    fn source_blob(&mut self, source: Id) -> Result<Vec<u8>> {
-        ensure!(!source.is_record(), Invalid);
-        Ok(self
-            .reader
-            .as_mut()
-            .context(Invalid)?
-            .blob(source)
-            .map_err(|error| read_error(source, error))?)
-    }
-
-    fn source_length(&mut self, source: Id) -> Result<usize> {
-        Ok(self
-            .reader
-            .as_mut()
-            .context(Invalid)?
-            .length(source)
-            .map_err(|error| read_error(source, error))?)
+    fn reader(&mut self) -> Result<&mut (dyn SourceReader + 'a)> {
+        self.reader.as_deref_mut().context(Invalid)
     }
 
     /// Limit what the method sees. The reader separately charges each
@@ -242,12 +231,12 @@ impl<'a> Engine<'a> {
         let mut offset = 0usize;
         for edge in &file.inputs {
             let chunk = Document::chunk_at(edge, offset as u64).context(invalid)?;
-            let size = self.source_length(chunk)?;
+            let size = self.reader()?.length(chunk)?;
             ensure!((1..=crate::wire::MAX_BYTES).contains(&size), invalid);
             let next = offset.checked_add(size).context(invalid)?;
             ensure!(next <= total, invalid);
             if offset < end && start < next {
-                let block = self.source_blob(chunk)?;
+                let block = self.reader()?.blob(chunk)?;
                 ensure!(block.len() == size, invalid);
                 bytes.extend_from_slice(
                     &block[start.saturating_sub(offset)..end.min(next) - offset],
@@ -272,9 +261,9 @@ impl<'a> Engine<'a> {
         let (bytes, total_bytes, byte_range) = if source.is_record() {
             self.file_window(source, doc, id)?
         } else {
-            let total = self.source_length(source)?;
+            let total = self.reader()?.length(source)?;
             let [start, end] = self.source_window(doc, id, total)?;
-            let mut bytes = self.source_blob(source)?;
+            let mut bytes = self.reader()?.blob(source)?;
             ensure!(bytes.len() == total, InvalidPayload(source));
             bytes.copy_within(start..end, 0);
             bytes.truncate(end - start);

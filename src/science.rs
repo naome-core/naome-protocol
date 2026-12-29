@@ -49,7 +49,7 @@ use definition::{Bindings, Type};
 #[cfg(feature = "cli")]
 pub(crate) use evidence::OBSERVATIONS;
 pub(crate) use evidence::{Comparison, IntervalTest, ObservationRoles};
-pub(crate) use inputs::{Read, walk_sources};
+pub(crate) use inputs::SourceAccess;
 pub use number::Fraction;
 pub(crate) use policy::{Grants, Interpretation};
 pub use policy::{MachineUse, Permissions, ScienceLimits, WasmGrant, WasmUse};
@@ -835,24 +835,18 @@ fn extend_inputs(
     let budget = *remaining;
     ensure!(budget <= crate::evaluation::MAX_EVALUATION_STEPS, Limit);
     let mut docs = Documents::new();
-    let walk = walk_sources(
-        roots,
-        budget,
-        |_| true,
-        |id, mode| {
-            if mode == Read::ChunkAccess {
-                horizon.readable_bounded(id, bytes)?;
-                Ok(vec![])
-            } else {
-                horizon.resolve_bounded(id, bytes)
-            }
-        },
-        |id, _, doc| {
-            docs.insert(id, doc?);
-            Ok(())
-        },
-    )
-    .context(Limit)?;
+    let walk = horizon
+        .walk_sources(
+            roots,
+            budget,
+            SourceAccess::Budgeted(bytes),
+            |_| true,
+            |id, _, doc| {
+                docs.insert(id, doc?);
+                Ok(())
+            },
+        )
+        .context(Limit)?;
     let stopped = |reason| walk.frontier.values().any(|gaps| gaps.contains(&reason));
     ensure!(!stopped(crate::store::DependencyGap::StepBudget), Budget);
     ensure!(!stopped(crate::store::DependencyGap::DepthLimit), Depth);

@@ -341,12 +341,7 @@ impl<'a> InventoryReader<'a> {
         };
         ensure!(!id.is_record(), InvalidDescriptor);
         self.archive.with_read_view(|| {
-            let access = self
-                .read_access(id, matches!(usage, super::AccessUse::Purpose("read")))
-                .context(InputUnavailable)?;
-            self.archive
-                .check_scoped_access(access, |policy| usage.permits(policy))
-                .context(InputUnavailable)?;
+            self.authorize(id, usage).context(InputUnavailable)?;
             ensure!(
                 self.archive.size(id).context(InputUnavailable)? as u64 <= remaining,
                 IntegrityMismatch
@@ -468,9 +463,20 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn readable(&self, id: Id) -> Result<Id> {
-        let access = self.read_access(id, true)?;
-        self.archive
-            .check_scoped_access(access, |policy| allows(policy, "read"))?;
+        self.authorize(id, AccessUse::Purpose("read"))
+    }
+
+    /// Check membership and the exact purpose without fetching the payload.
+    pub(crate) fn authorize(&self, id: Id, usage: AccessUse<'_>) -> Result<Id> {
+        let point_read = matches!(usage, AccessUse::Purpose("read"));
+        let access = self.read_access(id, point_read)?;
+        if point_read {
+            self.archive
+                .check_scoped_access(access, |policy| usage.permits(policy))?;
+        } else {
+            self.archive
+                .check_access(access, |policy| usage.permits(policy))?;
+        }
         Ok(access)
     }
 
