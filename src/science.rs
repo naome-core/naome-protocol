@@ -41,7 +41,7 @@ use crate::{
 };
 use Problem::*;
 use anyhow::{Context, Result, bail, ensure};
-pub(crate) use comparison::compare_study;
+pub(crate) use comparison::{compare_evidence, compare_study};
 #[cfg(feature = "cli")]
 pub(crate) use definition::DEFINITION_TYPES;
 pub(crate) use definition::label;
@@ -825,9 +825,19 @@ impl<'a> Engine<'a> {
 pub(crate) fn load_inputs(
     horizon: &crate::store::InventoryReader<'_>,
     roots: &[Id],
-    budget: usize,
+    mut budget: usize,
     bytes: &mut ReadBudget,
 ) -> Result<Documents> {
+    extend_inputs(horizon, roots, &mut budget, bytes)
+}
+
+fn extend_inputs(
+    horizon: &crate::store::InventoryReader<'_>,
+    roots: &[Id],
+    remaining: &mut usize,
+    bytes: &mut ReadBudget,
+) -> Result<Documents> {
+    let budget = *remaining;
     ensure!(budget <= crate::evaluation::MAX_EVALUATION_STEPS, Limit);
     let mut docs = Documents::new();
     let walk = walk_sources(
@@ -854,6 +864,7 @@ pub(crate) fn load_inputs(
     if let Some(&id) = walk.frontier.keys().next() {
         bail!(Unavailable(id))
     }
+    *remaining = budget.checked_sub(walk.visited.len()).context(Budget)?;
     Ok(docs)
 }
 

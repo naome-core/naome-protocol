@@ -7,6 +7,49 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::Value as Json;
 
+/// Load the registered program and all its imports at the sealed cut. Only
+/// the named evidence operands may originate at the later observation cut.
+pub(crate) fn compare_evidence(
+    sealed: &InventoryReader<'_>,
+    horizon: &InventoryReader<'_>,
+    policy: &Document,
+    plan: &Document,
+    report: &Document,
+    budget: usize,
+    bytes: &mut ReadBudget,
+) -> Result<Calculation> {
+    let inputs = super::Bindings::select(report, |role| role == "input")?.take("input");
+    ensure!(!inputs.is_empty(), Invalid);
+    let method = plan.one("comparison")?;
+    let mut remaining = budget;
+    let mut docs = super::extend_inputs(sealed, &[method], &mut remaining, bytes)?;
+    let roots = inputs.values().copied().collect::<Vec<_>>();
+    docs.extend(super::extend_inputs(
+        horizon,
+        &roots,
+        &mut remaining,
+        bytes,
+    )?);
+    let mut reader = (horizon, bytes);
+    let mut engine = Engine::new(
+        Inputs {
+            docs: &docs,
+            reader: Some(&mut reader),
+        },
+        super::Grants::read(policy)?,
+        plan,
+        budget,
+    );
+    let program = engine.function(method, 0)?;
+    ensure!(program.signature.predicate.is_none(), Incompatible);
+    let result = engine.apply_bound(&program, inputs, None, 0)?;
+    ensure!(
+        result.closed() || result == super::Value::Unknown,
+        Incompatible
+    );
+    engine.finish(result)
+}
+
 pub(crate) fn compare_study(
     sealed: &InventoryReader<'_>,
     policy: &Document,

@@ -160,6 +160,12 @@
             "const": "projection_mapping_access_withdrawn"
           },
           {
+            "const": "invalid_disclosure_selection"
+          },
+          {
+            "const": "disclosure_limit"
+          },
+          {
             "const": "invalid_snapshot_parent"
           },
           {

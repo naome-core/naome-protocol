@@ -1550,9 +1550,12 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
         .map(|row| row.rejection.as_ref().map(|rejection| rejection.code))
         .collect();
     assert_eq!(
-        decisions, expected,
+        decisions,
+        expected,
         "cutoff {}, result head {}, policy {}",
-        request.feature_cutoff, request.horizon, request.policy
+        request.feature_cutoff.unwrap(),
+        request.horizon,
+        request.policy
     );
     Ok(())
 }
@@ -1700,7 +1703,9 @@ fn check_feature_withdrawal_rows(
         .collect();
     eprintln!(
         "cutoff {}, result head {}, policy {}, historical {historical}, current {decisions:?}",
-        request.feature_cutoff, request.horizon, request.policy
+        request.feature_cutoff.unwrap(),
+        request.horizon,
+        request.policy
     );
     assert_eq!(decisions, expected);
     Ok(())

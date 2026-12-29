@@ -1,4 +1,4 @@
-//! Registered studies share one signed log, exposure checks and recipient policy.
+//! Signed comparisons share a sealed method, a witness and a recipient policy.
 use crate::{
     profile::{Document, Kind, Link, PublicKey, link},
     science::{self, MAX_ITEMS, Problem, label as name},
@@ -11,26 +11,52 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DEFINED_STUDY: &str = "defined-study";
+pub const EVIDENCE_COMPARISON: &str = "evidence-comparison";
+
+/// The recipient selects the required guarantees independently of the sender.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub enum ComparisonRule {
+    DefinedStudy,
+    EvidenceComparison,
+}
+
+impl ComparisonRule {
+    fn name(self) -> &'static str {
+        match self {
+            Self::DefinedStudy => DEFINED_STUDY,
+            Self::EvidenceComparison => EVIDENCE_COMPARISON,
+        }
+    }
+
+    fn witness(self) -> &'static str {
+        match self {
+            Self::DefinedStudy => "trial-controller",
+            Self::EvidenceComparison => "comparison-witness",
+        }
+    }
+}
 
 pub(crate) fn is_trial_result(report: &Document) -> Result<bool> {
-    let metric = report.fields.contains_key("criterion_met");
-    let registered = report.text_field("rule") == Some(DEFINED_STUDY);
-    if !metric && !registered && report.roles("assessment-evidence").next().is_none() {
-        return Ok(false);
-    }
-    ensure!(registered, "unsupported comparison rule");
+    // A comparison declares its rule and binds the signed observation.
+    // Keep rejecting reissued evidence with a missing or unknown rule.
+    let study = match report.text_field("rule") {
+        Some(DEFINED_STUDY) => true,
+        Some(EVIDENCE_COMPARISON) => false,
+        _ if report.roles("assessment-evidence").next().is_none() => return Ok(false),
+        _ => anyhow::bail!("unsupported comparison rule"),
+    };
     for role in [
         "plan",
         "policy",
         "comparison",
-        "protected",
         "signature",
         "assessment-evidence",
     ] {
         report.one(role)?;
     }
-    if !metric {
-        report.one("study-check")?;
+    if study {
+        report.one("protected")?;
     }
     Ok(true)
 }
@@ -193,15 +219,29 @@ impl Archive {
         keys: &BTreeSet<PublicKey>,
         policy: Id,
     ) -> Result<Id> {
-        self.with_read_view(|| self.evaluate_study(view, request, keys, policy))
+        self.compare_registered(view, request, keys, policy, ComparisonRule::DefinedStudy)
     }
 
-    fn evaluate_study(
+    /// Require the exact rule on the sealed plan. A general comparison makes
+    /// no assertion of concealment, independence or equal resource use.
+    pub fn compare_registered(
         &self,
         view: &Snapshot,
         request: &Comparison,
         keys: &BTreeSet<PublicKey>,
         policy: Id,
+        rule: ComparisonRule,
+    ) -> Result<Id> {
+        self.with_read_view(|| self.evaluate_comparison(view, request, keys, policy, rule))
+    }
+
+    fn evaluate_comparison(
+        &self,
+        view: &Snapshot,
+        request: &Comparison,
+        keys: &BTreeSet<PublicKey>,
+        policy: Id,
+        rule: ComparisonRule,
     ) -> Result<Id> {
         use TrialRejection::*;
         let inventory = InventoryReader::materialized(self, view);
@@ -222,15 +262,66 @@ impl Archive {
             .context(TrialProtocolMismatch)?;
         ensure!(
             plan.kind == Kind::Plan
-                && plan.text_field("rule") == Some(DEFINED_STUDY)
+                && plan.text_field("rule") == Some(rule.name())
                 && report.kind == Kind::Occurrence
-                && report.one("plan").ok() == Some(request.plan)
-                && report.one("sealed-head").ok() == Some(request.sealed_head)
-                && report.same_context(&plan)
-                && report.inputs.iter().all(|e| matches!(
-                    e.role.as_str(),
-                    "sealed-head" | "plan" | "source-input"
-                ) && e.qualifier.is_empty())
+                && report.unqualified("plan").ok().flatten() == Some(request.plan)
+                && report.unqualified("sealed-head").ok().flatten() == Some(request.sealed_head)
+                && report.same_context(&plan),
+            TrialProtocolMismatch
+        );
+        let signer = inventory
+            .read(request.signature)
+            .context(UntrustedTrialController)?
+            .attested_by(request.observation, &plan.scope, rule.witness(), Some(keys))
+            .context(UntrustedTrialController)?;
+        let comparison = plan.one("comparison").context(TrialProtocolMismatch)?;
+        let budget = plan
+            .field("comparison_budget")
+            .context(TrialProtocolMismatch)?;
+        let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
+        let mut links = vec![
+            link("plan", request.plan),
+            link("assessment-evidence", request.observation),
+            link("signature", request.signature),
+            link("policy", policy),
+        ];
+        if rule == ComparisonRule::EvidenceComparison {
+            ensure!(
+                plan.inputs.len() == 1
+                    && plan.inputs[0].qualifier.is_empty()
+                    && plan
+                        .fields
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "rule" | "comparison_budget" | "design"))
+                    && report.fields.is_empty()
+                    && report.inputs.iter().all(|edge| match edge.role.as_str() {
+                        "input" => name(&edge.qualifier),
+                        "plan" | "sealed-head" => true,
+                        _ => false,
+                    }),
+                TrialProtocolMismatch
+            );
+            let grants = inventory
+                .read_bounded(policy, &mut bytes)
+                .context(Problem::Unavailable(policy))?;
+            let calculation = science::compare_evidence(
+                &before, &inventory, &grants, &plan, &report, budget, &mut bytes,
+            )?;
+            links.push(link("comparison", comparison));
+            let result = Document::new(
+                Kind::Derivation,
+                &plan.subject,
+                &plan.scope,
+                json!({"rule": rule.name(), "calculation": calculation}),
+                links,
+            )?;
+            return inventory.deposit_derived(&result, &mut bytes, Some(&sealed));
+        }
+        ensure!(
+            report.inputs.iter().all(|e| matches!(
+                e.role.as_str(),
+                "sealed-head" | "plan" | "source-input"
+            ) && e.qualifier.is_empty())
                 && report.fields.keys().all(|k| matches!(
                     k.as_str(),
                     "concealed_until_test" | "previous_exposures" | "observations"
@@ -254,16 +345,6 @@ impl Archive {
                 )),
             TrialProtocolMismatch
         );
-        let signer = inventory
-            .read(request.signature)
-            .context(UntrustedTrialController)?
-            .attested_by(
-                request.observation,
-                &plan.scope,
-                "trial-controller",
-                Some(keys),
-            )
-            .context(UntrustedTrialController)?;
         let protected = plan.one("protected").context(InvalidTrialManifest)?;
         let manifest = before.read(protected).context(InvalidTrialManifest)?;
         let tasks = manifest.roles("task").collect::<Vec<_>>();
@@ -301,19 +382,11 @@ impl Archive {
             .map(Vec::<&str>::deserialize)
             .transpose()
             .context(TrialPairingMismatch)?;
-        let comparison = plan.one("comparison").context(TrialProtocolMismatch)?;
         let check = plan
             .optional("study-check")
             .context(TrialProtocolMismatch)?;
         let criterion = plan.optional("criterion").context(TrialProtocolMismatch)?;
-        let mut links = vec![
-            link("plan", request.plan),
-            link("assessment-evidence", request.observation),
-            link("signature", request.signature),
-            link("policy", policy),
-            link("protected", protected),
-            link("comparison", comparison),
-        ];
+        links.extend([link("protected", protected), link("comparison", comparison)]);
         links.extend(check.map(|id| link("study-check", id)));
         links.extend(criterion.map(|id| link("criterion", id)));
         let rows = report
@@ -322,9 +395,6 @@ impl Archive {
             .and_then(Value::as_array)
             .context(IncompleteStudy)?;
         let design = plan.fields.get("design").context(TrialProtocolMismatch)?;
-        let budget = plan
-            .field("comparison_budget")
-            .context(TrialProtocolMismatch)?;
         ensure!(
             arms.keys().eq(caps.keys())
                 && caps
@@ -355,7 +425,6 @@ impl Archive {
             budget,
         };
         let (tested, mut seen) = data.validate(&held)?;
-        let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
         let grants = inventory
             .read_bounded(policy, &mut bytes)
             .context(Problem::Unavailable(policy))?;

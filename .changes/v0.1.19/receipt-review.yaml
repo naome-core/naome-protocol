@@ -1,0 +1,5 @@
+kind: upgrade
+body: Review checks receipt origin, replay and current standing without requiring features or partitions. Cutoff inputs and controlled release checks remain available.
+custom:
+  area: Evidence review
+  action: In Rust, wrap a supplied Case.partition and ReviewRequest.feature_cutoff in Some. In JSON, omit unused fields. Supply a cutoff for features and label every case when checking partitions.

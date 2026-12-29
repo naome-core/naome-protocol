@@ -120,7 +120,7 @@ pub fn review_case(feature: Id, receipt: Id, partition: &str) -> naome_protocol:
         origin: "synthetic".into(),
         condition: None,
         origin_attestations: Default::default(),
-        partition: partition.into(),
+        partition: Some(partition.into()),
     }
 }
 
@@ -131,7 +131,7 @@ pub fn review_request(
     cases: Vec<naome_protocol::review::Case>,
 ) -> ReviewRequest {
     ReviewRequest {
-        feature_cutoff,
+        feature_cutoff: Some(feature_cutoff),
         horizon,
         policy,
         cases,

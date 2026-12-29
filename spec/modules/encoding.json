@@ -75,6 +75,7 @@
       ]
     },
     "research": {
+      "field_path": "Start at the fields object. Use a nonempty array of at most wire_limits.research_json_depth components. Each string selects a literal object key, including empty strings, dots, slashes and digits. Each unsigned integer selects a zero-based array index. The first component must be a string. A missing key, out-of-range index or mismatched container produces no value. A present null is a value.",
       "json": "Bound the nesting of the complete research body by wire_limits.research_json_depth. Count each array or object as one level, including the body array and the fields object. Scalars and strings take zero levels. Emit compact UTF-8 without BOM, whitespace between tokens or trailing newline. Preserve array and edge order. Sort unique decoded object names recursively by UTF-8 bytes. Quote with ASCII double quotes. Escape double quote and backslash as \\\" and \\\\. Use \\b, \\t, \\n, \\f, \\r for the five short controls and \\u00hh with lowercase hex for all remaining U+0000 through U+001F. Emit every other scalar literally including slash, with no Unicode normalization.",
       "numbers": "Keep integer tokens exactly except -0. For -0, a decimal point or exponent, preserve sign, remove insignificant leading and trailing zeros, and adjust the power of ten exactly. Zero becomes 0.0 or -0.0. Require a signed 32-bit input exponent, including for zero. For nonzero decimals the normalized scientific exponent must also fit signed 32 bits. For exponent -5 through 15 inclusive use ordinary notation with .0 on integral decimals. Otherwise write one leading digit, optional fractional digits, e, explicit sign and unpadded exponent. Never round through a binary float. A decimal and an integer may denote the same quantity and identify different records.",
       "payload": "An ordered-chunks Descriptor has a required media field equal to its subject, algorithm SHA-256, unsigned length and sha256 equal to the lowercase raw digest of the concatenation. Require only chunk edges in byte order to nonempty blobs with the running unsigned byte offset as canonical decimal qualifier, starting at zero. Check each ID, total length and digest within budget before accepting the result. A zero-length payload has no chunks. An Occurrence in captured-evidence links its payload as an outcome input.",
@@ -161,6 +162,16 @@
           "fields"
         ],
         "type": "object"
+      },
+      "FieldPart": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/usize"
+          }
+        ]
       },
       "Hex": {
         "pattern": "^([0-9a-f]{2})*$",

@@ -56,7 +56,7 @@ fn interrupted_projection_resumes_with_the_same_mapping() -> Result<()> {
         let receipt = env::var("NAO_TEST_PROJECT_RECEIPT")?.parse()?;
         let output = root.join("projection.nao");
         let transaction = db.db.unchecked_transaction()?;
-        let mut disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, &key, access)?;
+        let mut disclosure = db.prepare_projection(&db.head(head)?, receipt, &key, access, None)?;
         let destination = Destination::lock(&output)?;
         destination.publish(&disclosure.archive.db.serialize(rusqlite::MAIN_DB)?, || {
             if env::var("NAO_TEST_PROJECT_BOUNDARY")? == "before" {
@@ -115,6 +115,7 @@ fn interrupted_projection_resumes_with_the_same_mapping() -> Result<()> {
                 &key,
                 &output,
                 access,
+                None,
             )
         };
         let mut finished = retry()?;

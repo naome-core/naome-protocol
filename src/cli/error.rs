@@ -342,7 +342,7 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
             UnknownSnapshot | InvalidSnapshotParent => VerifySourcePin,
             AmbiguousHeadReference => SelectSnapshotExplicitly,
             AmbiguousRecordReference => ExtendReference,
-            ReferenceLimit => CheckLimits,
+            ReferenceLimit | DisclosureLimit => CheckLimits,
             UnknownCustodyReceipt => CheckArchiveSelection,
             UnsupportedReviewPolicy | UnsupportedImpactPolicy => CheckPolicy,
             TooManyParents => CheckLimits,
@@ -353,7 +353,8 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
             | ExpectedQuestion
             | ExpectedNotice
             | MissingNoticeTarget
-            | InvalidCaptureContext => CheckInput,
+            | InvalidCaptureContext
+            | InvalidDisclosureSelection => CheckInput,
             ReceiptHorizonNotAdmitted => SpecifyEnclosingSnapshot,
             ReceiptInventoryOutsideView | SnapshotManifestWithdrawn => ObtainMissingEvidence,
             ProjectionMappingAccessWithdrawn => ObtainIndependentAccess,

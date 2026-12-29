@@ -394,6 +394,31 @@ def verify(nao, directory):
     maximum = spec["generated"]["capabilities"]["assessment_limits"]["max_steps"]
     check("AssessmentQuery", dict(query, budget=maximum + 1), reject=True)
 
+    # Check the minimal contracts using a receipt already graded against the
+    # independent corpus. Verification must use the separately held public key.
+    receipt_id = first["data"]["id"]
+    issued = cli("snapshot", "disclosure")
+    basic = dict(horizon=issued, policy=query["policy"], cases=[dict(receipt=receipt_id, origin="observed")])
+    check("ReviewRequest", basic)
+    review = cli("review", "-", value=basic)
+    require(len(review["rows"]) == 1 and review["rows"][0]["receipt"] == receipt_id, "missing review row")
+    selected = dict(subject="sample", scope="excerpt", fields=dict(
+        state=dict(source="receipt", path=["original_transcript", "result"])))
+    check("DisclosureSelection", dict(selected, fields={}), reject=True)
+    check("DisclosureSelection", dict(selected, fields=dict(bad=dict(source="claim", path=[0]))), reject=True)
+    signer = cli("keygen", "signer")
+    result = cli("project", issued, receipt_id, "signer", "excerpt.nao", "--select", "-", value=selected)
+    require(not result["queries"], "field selection supplied a scoring rule")
+    recipient = partial(client.run, directory, "excerpt.nao")
+    recipient("verify", result["head"], result["attestation"], result["projection"],
+              "selected-fields", selected["scope"], signer)
+    excerpt = recipient("show", result["head"], result["projection"])
+    require(excerpt["fields"] == dict(method="selected-fields", values=dict(state=submitted[key]["receipt"]["result"]))
+            and not excerpt["inputs"], "field selection differs from the original assessment")
+    rules = nodes[("compare",)]["arguments"]
+    rule, = (arg for arg in rules if arg["name"] == "--rule")
+    require(rule["choices"] == caps["science"]["comparison_rules"], "inconsistent comparison rule discovery")
+
     vector = spec["vectors"]["archive"]
     text = directory / "reading.txt"
     text.write_bytes(vector["text"].encode())

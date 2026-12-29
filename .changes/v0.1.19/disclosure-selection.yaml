@@ -1,0 +1,4 @@
+kind: change
+body: Project can publish named values from a replayed receipt, its claim and recorded dependencies. The new archive contains a signed selection. Its source mapping stays with the custodian. The existing scoring hull retains its separate signature role and queries.
+custom:
+  area: Evidence disclosure

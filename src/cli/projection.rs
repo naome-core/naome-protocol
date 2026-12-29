@@ -154,6 +154,7 @@ pub(super) fn project(
     key: &SigningKey,
     output: &Path,
     access: Id,
+    selection: Option<&crate::projection::DisclosureSelection>,
 ) -> Result<crate::projection::Projection> {
     ensure!(
         output.extension().is_some_and(|ext| ext == "nao"),
@@ -161,7 +162,7 @@ pub(super) fn project(
     );
     let transaction =
         rusqlite::Transaction::new_unchecked(&db.db, rusqlite::TransactionBehavior::Exclusive)?;
-    let mut disclosure = db.prepare_hull_projection(&db.head(head)?, receipt, key, access)?;
+    let mut disclosure = db.prepare_projection(&db.head(head)?, receipt, key, access, selection)?;
     let bytes = disclosure.archive.db.serialize(rusqlite::MAIN_DB)?;
     let destination = Destination::lock(output)?;
     Archive::check_destination(output)?;

@@ -645,6 +645,7 @@ fn value_type(arg: &Arg) -> Result<ArgumentType> {
         }
     }
     types!(
+        crate::comparison::ComparisonRule=>"string",
         crate::store::search::SearchCursor=>"search_cursor",
         super::HeadRef=>"head_ref",super::RecordRef=>"record_ref",
         Id=>"id",String=>"string",std::path::PathBuf=>"path",u64=>"u64",usize=>"usize",

@@ -1,0 +1,4 @@
+kind: change
+body: A field named criterion_met on an ordinary derivation no longer blocks a separately granted use. Comparison results remain restricted to reading even when reissued under a broader grant.
+custom:
+  area: Evidence access

@@ -217,6 +217,9 @@ pub(super) fn witnesses(
     let Some(plan) = request.forecast_plan else {
         return Ok(BTreeSet::new());
     };
+    let before = before
+        .as_ref()
+        .context(InvalidCase.reason("missing forecast cutoff"))?;
     let (_, historical, historical_inventory) =
         historical.as_ref().context("missing receipt inventory")?;
     let historical = ReviewView::new(before.reader.archive, historical);
@@ -300,7 +303,7 @@ pub(super) fn witnesses(
                 && witness.scope == receipt.scope
                 && argument.roles("plan").all(|declared| declared == plan)
                 && witness.one("plan")? == plan
-                && witness.one("feature-cutoff")? == request.feature_cutoff
+                && Some(witness.one("feature-cutoff")?) == request.feature_cutoff
                 && witness.field::<bool>("concealed")?
                 && witness.field::<u64>("sealed")? < witness.field::<u64>("released")?,
             ReleaseUnverified.reason("missing controlled pre-outcome cutoff")

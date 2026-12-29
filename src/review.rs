@@ -24,6 +24,8 @@ crate::profile::unique_json::json_object! {
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
     #[serde(deny_unknown_fields)]
     pub struct Case {
+        /// Extra inputs to verify at the independently supplied cutoff.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub features: Vec<Id>,
         pub receipt: Id,
         pub origin: String,
@@ -33,14 +35,17 @@ crate::profile::unique_json::json_object! {
         #[serde(default)]
         #[serde(deserialize_with = "crate::profile::unique_json::set")]
         pub origin_attestations: BTreeSet<Id>,
-        pub partition: String,
+        /// Declare on every row to request cross-partition independence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub partition: Option<String>,
     }
 }
 crate::profile::unique_json::json_object! {
     #[derive(Debug, Clone, Serialize)]
     #[serde(deny_unknown_fields)]
     pub struct ReviewRequest {
-        pub feature_cutoff: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub feature_cutoff: Option<Id>,
         #[serde(default)]
         pub forecast_plan: Option<Id>,
         pub horizon: Id,
@@ -49,6 +54,7 @@ crate::profile::unique_json::json_object! {
         #[serde(default)]
         pub standing: ReviewStanding,
         pub cases: Vec<Case>,
+        #[serde(default)]
         #[serde(deserialize_with = "crate::profile::unique_json::set")]
         pub independent_roles: BTreeSet<String>,
     }
@@ -284,8 +290,9 @@ impl<'a> ReviewView<'a> {
 }
 
 struct Reviewer<'a> {
-    before: ReviewView<'a>,
+    before: Option<ReviewView<'a>>,
     after: ReviewView<'a>,
+    partitioned: bool,
     request: &'a ReviewRequest,
     trust: ReviewTrust,
     checked_at: u64,
@@ -344,8 +351,16 @@ impl Reviewer<'_> {
         let receipt_id = ex.receipt;
         let condition = ex.condition;
         ensure!(
-            !ex.features.is_empty() && !ex.partition.trim().is_empty(),
-            InvalidCase.reason("empty inputs or partition")
+            ex.features.is_empty() || request.feature_cutoff.is_some(),
+            InvalidCase.reason("features require a feature cutoff")
+        );
+        ensure!(
+            request.forecast_plan.is_none() || !ex.features.is_empty(),
+            InvalidCase.reason("a forecast requires cutoff inputs")
+        );
+        ensure!(
+            !self.partitioned || ex.partition.as_ref().is_some_and(|s| !s.trim().is_empty()),
+            InvalidCase.reason("every partitioned case needs a nonblank partition")
         );
         let receipt = self
             .after
@@ -428,18 +443,23 @@ impl Reviewer<'_> {
             });
             active.insert(id, links);
         };
-        let features = store.dependency_walk(
-            &ex.features,
-            self.before.snapshot.objects.len(),
-            crate::store::EVIDENCE_DEPTH,
-            |id, record| {
-                if !roles.is_empty() {
-                    include(id, record, Document::decode(record));
-                }
-                false
-            },
-            |id| self.before.resolve(id),
-        );
+        let features = self
+            .before
+            .as_ref()
+            .map_or_else(Default::default, |before| {
+                store.dependency_walk(
+                    &ex.features,
+                    before.snapshot.objects.len(),
+                    crate::store::EVIDENCE_DEPTH,
+                    |id, record| {
+                        if !roles.is_empty() {
+                            include(id, record, Document::decode(record));
+                        }
+                        false
+                    },
+                    |id| before.resolve(id),
+                )
+            });
         // The replay just reverified these exact reads. The review still needs
         // fresh read permission for every block.
         let mut reads = BTreeSet::new();
@@ -618,12 +638,16 @@ impl Reviewer<'_> {
             }
             ensure!(
                 feature_notices.is_empty()
-                    || !self.before.feature_notice_blocks(
-                        &ex.features,
-                        &features.visited,
-                        &feature_notices,
-                        trust,
-                    )?,
+                    || !self
+                        .before
+                        .as_ref()
+                        .context("missing feature cutoff")?
+                        .feature_notice_blocks(
+                            &ex.features,
+                            &features.visited,
+                            &feature_notices,
+                            trust,
+                        )?,
                 ReassessmentRequired.reason("an admitted notice affects a review dependency")
             );
         }
@@ -661,12 +685,16 @@ impl Archive {
     pub fn review_evidence(&self, request: &ReviewRequest) -> Result<Review> {
         self.with_read_view(|| {
             let after = self.head(request.horizon)?;
-            let before = crate::store::InventoryReader::materialized(self, &after)
-                .study_cut(request.feature_cutoff)?;
-            ensure!(
-                before.objects.is_subset(&after.objects),
-                "feature cutoff outside outcome history"
-            );
+            let cutoff = request
+                .feature_cutoff
+                .map(|id| InventoryReader::materialized(self, &after).study_cut(id))
+                .transpose()?;
+            if let Some(before) = &cutoff {
+                ensure!(
+                    before.objects.is_subset(&after.objects),
+                    "feature cutoff outside outcome history"
+                );
+            }
             // Group work by the reported horizon during the existing inventory scan.
             // This is a scheduling hint only. Each row still reads its own receipt
             // under the requested permissions and verifies the actual snapshot.
@@ -696,13 +724,14 @@ impl Archive {
             let checked_at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            let before = ReviewView::new(self, &before);
+            let before = cutoff.as_ref().map(|cut| ReviewView::new(self, cut));
             let mut review = Reviewer {
-                cutoff_payloads: if request.forecast_plan.is_some() && !request.cases.is_empty() {
-                    prospective::CutoffPayloads::load(&before)
-                } else {
-                    Default::default()
-                },
+                partitioned: request.cases.iter().any(|case| case.partition.is_some()),
+                cutoff_payloads: before
+                    .as_ref()
+                    .filter(|_| request.forecast_plan.is_some() && !request.cases.is_empty())
+                    .map(prospective::CutoffPayloads::load)
+                    .unwrap_or_default(),
                 before,
                 after: ReviewView::new(self, &after),
                 checked_at,
@@ -721,9 +750,9 @@ impl Archive {
                     continue;
                 };
                 let row = review.validate(ex).map_err(Rejection::from_error);
-                if let Ok(case) = &row {
+                if let (Ok(case), Some(name)) = (&row, ex.partition.as_deref()) {
                     for group in &case.groups {
-                        let partition = Some(ex.partition.as_str());
+                        let partition = Some(name);
                         let assigned = partitions.entry(group.clone()).or_insert(partition);
                         if *assigned != partition {
                             *assigned = None;
@@ -737,9 +766,11 @@ impl Archive {
             for ex in &request.cases {
                 let rejection = match &validated[ex] {
                     Err(error) => Some(error.clone()),
-                    Ok(case) if case.groups.iter().any(|g| partitions[g].is_none()) => Some(
-                        PartitionConflict.reason("shared ancestor crosses declared partitions"),
-                    ),
+                    Ok(case) if case.groups.iter().any(|g| partitions.get(g) == Some(&None)) => {
+                        Some(
+                            PartitionConflict.reason("shared ancestor crosses declared partitions"),
+                        )
+                    }
                     Ok(_) if !exact_rows.insert((ex.receipt, ex.condition, &ex.features)) => {
                         Some(DuplicateCase.reason("duplicate review case"))
                     }

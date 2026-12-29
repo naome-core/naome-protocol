@@ -377,7 +377,7 @@ pub fn generate(
     let mut order = json!({});
     // Each exported declaration has one source file and one public module.
     for (owner, file, selected) in [
-        ("encoding", "profile", "Link Document Access"),
+        ("encoding", "profile", "Link Document Access FieldPart"),
         (
             "archive",
             "store",
@@ -388,7 +388,7 @@ pub fn generate(
         (
             "search",
             "store/search/query",
-            "SearchQuery Filter LinkFilter Direction TextTest FieldFilter FieldPart FieldTest JsonType NumberRange",
+            "SearchQuery Filter LinkFilter Direction TextTest FieldFilter FieldTest JsonType NumberRange",
         ),
         ("search", "store/search/index", "SearchIndexReport"),
         (
@@ -429,6 +429,11 @@ pub fn generate(
         ("cli", "store/custody/tree", "PageIo"),
         ("evidence", "store", "UnscannedRecords"),
         ("assessment", "cli/projection", "ProjectionError"),
+        (
+            "assessment",
+            "projection",
+            "DisclosureSelection DisclosureField DisclosureSource",
+        ),
         (
             "cli",
             "cli/error",
@@ -678,10 +683,15 @@ pub fn generate(
             "default":limits[format!("default_{name}")]
         });
     }
-    defs["FieldFilter"]["properties"]["path"]["prefixItems"] = json!([{"type":"string"}]);
-    defs["FieldFilter"]["properties"]["path"]["minItems"] = json!(1);
-    defs["FieldFilter"]["properties"]["path"]["maxItems"] =
-        caps["wire_limits"]["research_json_depth"].clone();
+    for kind in ["FieldFilter", "DisclosureField"] {
+        let path = &mut defs[kind]["properties"]["path"];
+        path["prefixItems"] = json!([{"type":"string"}]);
+        path["minItems"] = json!(1);
+        path["maxItems"] = caps["wire_limits"]["research_json_depth"].clone();
+    }
+    let fields = &mut defs["DisclosureSelection"]["properties"]["fields"];
+    fields["minProperties"] = json!(1);
+    fields["maxProperties"] = json!(science::MAX_ITEMS);
     defs["LinkFilter"]["properties"]["role"]["minLength"] = json!(1);
     defs["NumberRange"]["anyOf"] = json!([
         {"required":["min"],"properties":{"min":{"type":"number"}}},

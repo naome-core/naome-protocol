@@ -215,6 +215,10 @@ pub enum ArchiveError {
     SnapshotManifestWithdrawn,
     #[error("the private projection mapping access descriptor was withdrawn")]
     ProjectionMappingAccessWithdrawn,
+    #[error("invalid disclosure selection or missing field at the recorded horizon")]
+    InvalidDisclosureSelection,
+    #[error("disclosure exceeds the selection or record size limit")]
+    DisclosureLimit,
     #[error("snapshot parents must be manifest blob identifiers")]
     InvalidSnapshotParent,
     #[error("no full local tip to continue")]

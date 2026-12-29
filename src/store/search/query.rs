@@ -106,13 +106,7 @@ json_object! {
     }
 }
 
-/// String keys are literal, including dots, slashes, empty strings and digits.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum FieldPart {
-    Key(String),
-    Index(usize),
-}
+pub use crate::profile::FieldPart;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -292,22 +286,8 @@ impl TextTest {
 }
 
 impl FieldFilter {
-    fn select<'a>(&self, doc: &'a Document) -> Option<&'a Value> {
-        let (FieldPart::Key(first), tail) = self.path.split_first()? else {
-            return None;
-        };
-        let mut v = doc.fields.get(first)?;
-        for part in tail {
-            v = match part {
-                FieldPart::Key(key) => v.as_object()?.get(key)?,
-                FieldPart::Index(i) => v.as_array()?.get(*i)?,
-            };
-        }
-        Some(v)
-    }
-
     pub(super) fn matches(&self, doc: &Document) -> Result<bool> {
-        let Some(value) = self.select(doc) else {
+        let Some(value) = doc.field_at(&self.path) else {
             return Ok(false);
         };
         Ok(match &self.test {

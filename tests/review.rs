@@ -15,6 +15,118 @@ use naome_protocol::{
 use serde_json::json;
 use std::collections::BTreeSet;
 
+#[cfg(feature = "cli")]
+#[test]
+fn research_field_names_do_not_select_a_comparison_profile() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("unrelated.nao");
+    let db = Archive::open(&path)?;
+    let audit = support::audit_grant(&db)?;
+    let mut ids = Vec::new();
+    for kind in [Kind::Derivation, Kind::Occurrence] {
+        for field in ["criterion_passed", "criterion_met"] {
+            let doc = Document::new(kind, "catalogue", "history", json!({(field):false}), vec![])?;
+            ids.push((db.document(&doc, audit)?, field));
+        }
+    }
+    let head = db.snapshot_id("field names", Default::default())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&db, head)?;
+    for (id, field) in ids {
+        for archive in [&db, &peer] {
+            let original = archive.read_head(head, id, "read")?;
+            assert_eq!(archive.read_head(head, id, "audit")?, original);
+        }
+        let value = support::run_json(
+            dir.path(),
+            &path,
+            &[
+                "show",
+                &head.to_string(),
+                &id.to_string(),
+                "--purpose",
+                "audit",
+            ],
+        )?;
+        assert_eq!(value["fields"][field], false);
+    }
+    Ok(())
+}
+
+#[test]
+fn evidence_review_needs_no_prediction_inputs_and_still_checks_origin_and_corrections() -> Result<()>
+{
+    let (db, case) = support::seeded()?;
+    let receipt = case.receipts[2];
+    let mut request = json!({
+        "horizon":case.published, "policy":case.policy,
+        "cases":[{"receipt":receipt,"origin":"synthetic"}]
+    });
+    let review =
+        |body: &serde_json::Value| db.review_evidence(&serde_json::from_value(body.clone())?);
+    let verified = review(&request)?;
+    assert_eq!(support::accepted_receipts(&verified), [receipt]);
+    assert!(!verified.rows[0].origin_attestations.is_empty());
+    assert!(verified.rows[0].release_attestations.is_empty());
+    request["cases"][0]["origin"] = json!("observed");
+    assert_rejected(&review(&request)?.rows[0], RejectionCode::OriginUnverified);
+    request["cases"][0]["origin"] = json!("synthetic");
+    fixture::notice(&db, case.calibration, 80, 1)?;
+    request["horizon"] = json!(db.snapshot_id("correction", [case.published].into())?);
+    assert_rejected(
+        &review(&request)?.rows[0],
+        RejectionCode::ReassessmentRequired,
+    );
+    request["standing"] = json!("historical");
+    assert_eq!(support::accepted_receipts(&review(&request)?), [receipt]);
+    Ok(())
+}
+
+#[test]
+fn feature_and_partition_checks_cannot_silently_drop_missing_inputs() -> Result<()> {
+    let (db, case) = support::seeded()?;
+    let mut request = review_request(
+        case.feature_cutoff,
+        case.published,
+        case.policy,
+        vec![review_case(case.control, case.receipts[2], "A")],
+    );
+    request.feature_cutoff = None;
+    let invalid = |req: &ReviewRequest| -> Result<()> {
+        assert_rejected(
+            &db.review_evidence(req)?.rows[0],
+            RejectionCode::InvalidCase,
+        );
+        Ok(())
+    };
+    invalid(&request)?;
+    request.cases[0].features.clear();
+    request.forecast_plan = Some(case.control);
+    invalid(&request)?;
+    request.forecast_plan = None;
+    request.cases[0].partition = Some(" ".into());
+    invalid(&request)?;
+    request.cases[0].partition = None;
+    let mut second = request.cases[0].clone();
+    second.partition = Some("B".into());
+    request.cases.push(second);
+    invalid(&request)?;
+    request.cases[0].partition = Some("A".into());
+    for row in db.review_evidence(&request)?.rows {
+        assert_rejected(&row, RejectionCode::PartitionConflict);
+    }
+    request.cases[1].partition = None;
+    request.cases[0].partition = None;
+    let rows = db.review_evidence(&request)?.rows;
+    assert!(rows[0].rejection.is_none());
+    assert_rejected(&rows[1], RejectionCode::DuplicateCase);
+    request.independent_roles.insert("absent-axis".into());
+    for row in db.review_evidence(&request)?.rows {
+        assert_rejected(&row, RejectionCode::MissingIndependenceAxis);
+    }
+    Ok(())
+}
+
 #[test]
 fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
     let (a, i) = support::seeded()?;
@@ -49,7 +161,7 @@ fn review_cutoff_permissions_independence_and_forged_receipts() -> Result<()> {
     let sealed = a.document(&a.read(&s, plan, "read")?, deny)?;
     let head = a.snapshot("later", [s.id()?].into())?.id()?;
     let req = ReviewRequest {
-        feature_cutoff: head,
+        feature_cutoff: Some(head),
         horizon: head,
         cases: vec![
             review_case(plan, wrong, "first"),
@@ -109,6 +221,16 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
     assert_eq!(row["receipt"], json!(trial.receipts[2]));
     assert!(row.get("rejection").is_none());
     assert!(!row["origin_attestations"].as_array().unwrap().is_empty());
+    let basic = json!({
+        "horizon":trial.published, "policy":trial.policy,
+        "cases":[{"receipt":trial.receipts[2],"origin":"synthetic"}]
+    });
+    let mut command = support::cli::explicit(dir.path(), &path, &["review", "-"]);
+    let simple = support::cli::data(&support::cli::pipe(
+        &mut command,
+        &serde_json::to_vec(&basic)?,
+    )?)?;
+    assert_eq!(simple["rows"], report["rows"]);
     assert_eq!(std::fs::read(&path)?, before);
     for (field, value) in [
         ("purpose", "train"),
@@ -801,7 +923,7 @@ fn review_rejects_duplicate_targets_false_origins_and_superseded_receipts() -> R
     let split = a.review_evidence(&req)?;
     assert!(split.rows.iter().all(|row| row.rejection.is_some()));
     assert_rejected(&split.rows[0], RejectionCode::PartitionConflict);
-    req.cases[1].partition = "first".into();
+    req.cases[1].partition = Some("first".into());
     let repeated = a.review_evidence(&req)?;
     assert_eq!(support::accepted_receipts(&repeated), [i.receipts[2]]);
     assert_rejected(&repeated.rows[1], RejectionCode::DuplicateCase);
@@ -1250,7 +1372,7 @@ fn withdrawing_a_cutoff_copy_cannot_make_a_json_outcome_prospective() -> Result<
         let archive = Archive::open(&path)?;
         // The baseline stays readable so this isolates the effect of the missing outcome copy.
         let (mut request, earlier) = outcome_request(&archive, true, false, storage)?;
-        let cutoff = archive.head(request.feature_cutoff)?;
+        let cutoff = archive.head(request.feature_cutoff.unwrap())?;
         let withdrawn = if earlier.is_record() {
             archive
                 .read(&cutoff, earlier, "read")?
@@ -1306,7 +1428,7 @@ fn a_gap_at_the_cutoff_only_blocks_inconclusive_json_comparisons() -> Result<()>
         let (request, _) = outcome_request(&archive, early, false, storage)?;
         assert!(
             archive
-                .head(request.feature_cutoff)?
+                .head(request.feature_cutoff.unwrap())?
                 .objects
                 .contains(&unrelated)
         );
@@ -1344,7 +1466,7 @@ fn cutoff_file_comparisons_distinguish_missing_bytes_from_invalid_descriptors() 
             later: RawJson::Compact(b""),
         };
         let (request, _) = outcome_request(&archive, true, false, storage)?;
-        let cutoff = archive.head(request.feature_cutoff)?;
+        let cutoff = archive.head(request.feature_cutoff.unwrap())?;
         assert!(cutoff.objects.contains(&id));
         assert_eq!(cutoff.objects.contains(&first), !missing);
         let result = archive.review_evidence(&request)?;
@@ -2648,7 +2770,7 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
                 origin: "observed".into(),
                 condition: None,
                 origin_attestations: db.verify_origin(&evidence, receipt, "observed")?,
-                partition: partition.into(),
+                partition: Some(partition.into()),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2762,7 +2884,7 @@ fn current_review_rechecks_time_bound_notices() -> Result<()> {
             origin: "synthetic".into(),
             condition: None,
             origin_attestations: Default::default(),
-            partition: "first".into(),
+            partition: Some("first".into()),
         }],
     );
     let stale = archive.review_evidence(&request)?;

@@ -13,33 +13,33 @@
   "format": "naome-protocol/1",
   "modules": {
     "archive": {
-      "id": "1:1:266400849257d2aa718b43f8dfc174b6c925c0515bdde14b53c90b481d20b834",
+      "id": "1:1:c5942c81af7cff2659ddf178c8b5314ff2c9df9df40ab7db89738cc9cf73aac9",
       "path": "modules/archive.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "2c3840c08d065382dfd583ef2f9ebca055becfbc0cec2e446c27ffa09012c749"
+      "sha256": "718867c7a153ad23fa80b4fa949ea475dc90fc10e1ee17f32a7dbf9ca2d4a943"
     },
     "assessment": {
-      "id": "1:1:af98c32e49986a5643e5d7ae32c9d659597dcafc1f7976e1a832bdbd4d4c12df",
+      "id": "1:1:672247551d12c300f8a3a65b13b35befea3be941cfd2943706123b03d0f62045",
       "path": "modules/assessment.json",
       "requires": [
         "corrections",
         "archive"
       ],
       "resources": [],
-      "sha256": "243f2f92936e268b495ff9472f4575892c7da54697b2fcf8d3a96cd356228db2"
+      "sha256": "a7b566481f0a40146f276089f23184faaeb32b61707ccdfdf27b0bd8c716d55e"
     },
     "cli": {
-      "id": "1:1:4fe9513debcc91f7884744a67c80fe9f2add7da80369ac3dd68bf3acc5f25e86",
+      "id": "1:1:8f8cb0b611270baab571ed9ef99d6b81ef38fc25d9167a45828fe01cc2f32ba8",
       "path": "modules/cli.json",
       "requires": [
         "conformance",
         "search"
       ],
       "resources": [],
-      "sha256": "7ff120afcb4f7b0085d2b4b83f7dd4b0ff85f46a08aae89ac32e0a472efad7ec"
+      "sha256": "871c695f350d111acacb6cfc04f78eceaa641e29c3affb9162f01dff3c8b5e24"
     },
     "conformance": {
       "id": "1:1:2add97c8bbf9de4e3d17bb84dc2951a5f1a41895d01f7ca469cdf2bfb653135a",
@@ -60,14 +60,14 @@
       "sha256": "8754605ece87ce5fae71b24b693da8f67b4d27eeedec0632022910adf251a533"
     },
     "encoding": {
-      "id": "1:1:480758a1e25b5f25826b79d678b8944daf144a2c99017b944ccd2134a27713fd",
+      "id": "1:1:0b0ee046633de51949af1597d731d1d896b2045baf3166aed9503c55b6eef6d0",
       "path": "modules/encoding.json",
       "requires": [],
       "resources": [
         "kits/A.json",
         "kits/research-profile.txt"
       ],
-      "sha256": "9d935c18904b5906043e5de010216c92706f97095a9e13bc2d230bd28382459d"
+      "sha256": "6b8ddd6cb062145f61739267e846da4aa1629b71394440622b6e007783b9e95a"
     },
     "evidence": {
       "id": "1:1:eecd115a0bc533194f6cfe04ae9a1f86f53dc07052631f27f144e64ae635526b",
@@ -79,22 +79,22 @@
       "sha256": "aec8801d0ca11e67768d4b3105d377bd0acdf896671ad237e1ad6e7a3439d0db"
     },
     "science": {
-      "id": "1:1:a46bddc6a40fc4624c647b9718d24d924ea22f6f4153256382acd8e05d719dae",
+      "id": "1:1:05ef18dd910aab9c6e95aaf3af18df5a5c3607f2befca8051aa215a4f51de476",
       "path": "modules/science.json",
       "requires": [
         "evidence"
       ],
       "resources": [],
-      "sha256": "c03b224ecf04b489cc664f870ceaf4291111098fd510d8d8703b3e546a2d666f"
+      "sha256": "11e43c5db06406df8a4fb070ee8d82b6daf56056a38296707ac3a1a3de6282f8"
     },
     "search": {
-      "id": "1:1:4035213907528709426b40bbf202ff644e806085a67cdca0f7544f620170cbb0",
+      "id": "1:1:3746ff446c8d430c0158ca35835e2bbf3bcb1284c25bc36fe9a77a9013850396",
       "path": "modules/search.json",
       "requires": [
         "archive"
       ],
       "resources": [],
-      "sha256": "e9e67fd2e26e131bc60fa586396bd88c5b75e61c11c5d9a8fe26ac75c5cb7614"
+      "sha256": "a0a1658331ab4f7e85b3c05da34d4f4ae341517960a5dd7a50249e608288cbec"
     }
   },
   "resources": {

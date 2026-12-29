@@ -128,7 +128,8 @@
         "evaluator",
         "assessment-session",
         "custody-stream-tail-extension",
-        "defined-study"
+        "defined-study",
+        "evidence-comparison"
       ],
       "receipt_evaluator": "rep-rust-rules"
     }
@@ -167,6 +168,12 @@
       "evidence": "Use QuestionView.coverage_reasons for inquiry, Impact.frontier and unscanned for correction routing and ReviewRow.rejection for reuse. Never infer absence from an open search. In a QuestionView follow a readback backlink and its notices only after verifying the signature on the exact Occurrence in its scope and research-policy context. Report trust separately. A separately referenced premise can still be visible without a verified readback.",
       "science": "Use generated.capabilities.science_problems. The with_input group identifies a specific record in input. The without_input group has null input. For procedure verification use ExecutionFailure, for comparisons use TrialRejection.",
       "scope": "Inspect structured fields before using a partial result. Select only the fields of the relevant tagged domain error when validating its payload. The transport can include separate routing, source and display fields. A command failure and an unfinished scientific check have different meanings."
+    },
+    "disclosure": {
+      "custody": "Retain the selection only in a Mapping under the custody grant in the source archive. Use the signing public key as subject and the public scope. Set method to selected-fields, profile to the research profile ID and selection to the exact DisclosureSelection. Link source-inventory, target-inventory, source and target in that order to the requested head, new head, receipt and Projection. A custodian holding the original evidence can repeat the selection and check the published identity. Never copy private mapping or source links into the disclosure.",
+      "selection": "For a DisclosureSelection require a nonblank public subject and scope, and one through max_items distinct field labels. Each label names a DisclosureField. Select receipt from the original verified Assessment fields, claim from its target Claim or dependency by full record ID from the replayed dependencies. Read claim and dependency records at the receipt horizon. Group the requested paths by source, reading receipt, claim and then distinct dependencies in ascending ID order as requested. Share the remaining replay byte limit with the grant check and additional source reads. Resolve each path by rules.research.field_path. Reject a missing value or an unrelated record with invalid_disclosure_selection. Copy each selected subtree exactly, including nested values and IDs. Count repeated values in full against wire_limits.bytes. Enforce the ordinary record and depth bounds on the published result and private mapping.",
+      "signature": "Issue a Projection under the public subject and scope with no inputs. Give it only method equal to selected-fields and values mapping public labels to selected JSON. Sign this Projection under selected-fields in its public scope with the research-policy context. Seal the Projection and Attestation with their required bootstrap and access objects in a fresh snapshot named selected-fields with no parents. Return the new head, projection, attestation, private_mapping and an empty queries list. Verify the target identity and signature with an independently admitted public key. The signature authenticates the selected values and labels. It does not certify completeness, a claim, current standing or a scoring hull.",
+      "source": "Verify the native receipt at the requested inventory by replay at its recorded horizon, requiring the same identity. Derive a grant for disclosure from the receipt dependency closure under current permissions. A point read alone cannot authorize disclosure. Require a nonempty grant containing only read. Bind that grant into every disclosed scientific record. The custodian explicitly authorizes publication. Without a field selection use rules.metrology.projection."
     },
     "methods": {
       "certified-hull": "Require a single projection edge to a Projection with a surviving projection attestation. Require matching subject, scope, declared event and mode, a nonblank unit equal to Claim.unit and equality of each threshold or band present on the Claim. Decode its nonempty ordered hull and use Claim.compare as specified by rules.metrology. A physical claim stays unresolved without the joint warrant.",
@@ -241,7 +248,7 @@
         "For certified-hull verify signature, context, unit and registered scores, then nonempty hull. Cite [argument,projection]. Append just the CertifiedHull branch. For a score-only Claim emit certified hull score with computed status. Otherwise emit physical warrant unknown and joint-bound-warrant as in the catalogue. Both checks use [projection,signature] and the task uses only projection. Never infer physical standing from the certified score."
       ],
       "execution": "Run the predicate program once per case selected by rules.metrology.corrections, in ascending notice ID order for corrections. Share the engine, operation meter and source set across runs. Reset ranges and score before each run. Each final truth gives one physical standing. Retain all standings for aggregation and use the common returned value for Calculation or unknown on disagreement. On the first run for a calibrated Argument or Claim binding evidence-rule require every Argument input except claim and science-rule to have empty qualifier, a role actually selected by read, ranges or an observation operand and a target cited from this Argument, otherwise unbound evidence even if the same target was read under another role. On that first run also require each Claim input other than science-rule, evidence-rule, question or plan to bind an actually read operand role and a cited target. For other predicate applications check every recorded operand and every outcome edge on the Argument against the selected roles and actual citations as well. For calibrated Arguments emit scope and exposure once with these targets in link order after all runs. Check operands against the original horizon throughout. Run the already bound entry program at depth zero with no new admission or lookup of the entry definition between cases. Spend again for each executed step and each source read even for an already cited source. The defined-rule check is unknown if any individual standing is unresolved and pass otherwise, even for opposing determinate standings and for score-only Claims. The verdict and check are distinct.",
-      "projection": "For hull disclosure require a replayed complete receipt with one argument. Accept one CertifiedHull branch alone, or a single Measurement with non-null calibration, event and mode followed by Calculation. In the latter case require a passing acquisition policy check on the single release ID and one plan matching all threshold, band and unit fields supplied by the Claim. Require a nonblank unit and at least one valid registered comparison in scores. Bind mode, event, unit, ordered hull and all supplied registered criteria in the signed Projection. Omit readings, guarantees, calibration and physical verdicts. Supply separate score_only and ordinary Claims for each disclosed comparison. Use the same disclosure grant on all records. The recipient separately admits the projection signer. Keep the mapping with source-inventory, target-inventory, source receipt and target projection private.",
+      "projection": "For hull disclosure require a replayed complete receipt with one argument. Accept one CertifiedHull branch alone, or a single Measurement with non-null calibration, event and mode followed by Calculation. In the latter case require a passing acquisition policy check on the single release ID and one plan matching all threshold, band and unit fields supplied by the Claim. Require a nonblank unit and at least one valid registered comparison in scores. Bind mode, event, unit, ordered hull and all supplied registered criteria in the signed Projection. Omit readings, guarantees, calibration and physical verdicts. Supply separate score_only and ordinary Claims for each disclosed comparison. The recipient separately admits the projection signer. Keep the mapping with source-inventory, target-inventory, source receipt and target projection private.",
       "receipt": "A Claim with Boolean score_only true has null result and requires a score instruction in every predicate run. After each such run emit the forecast score check with recorded score and all plan IDs. Buffer the following branch per run and append the buffered branches on successful finish, before the defined-rule check and Calculation. Immediate diagnostic branches and checks retain execution order. With ranges emit Measurement with original calibration ID and mode, Argument event, Claim unit, correction ID as notice or null, final physical standing, intervals, hull, joint, and score (not_applicable if absent). Without calibration emit explicit null for calibration, event, mode and notice. Without ranges but with score emit Score with the Argument ID as argument, predicate as criterion, correction as condition, score, and result equal to null if score_only else the run standing. With neither, emit Review only for an active correction. Encode endpoints as signed 128-bit JSON integers.",
       "scores": {
         "above": "pass if hull.low > Claim.threshold (i64), else fail",
@@ -1172,6 +1179,79 @@
           }
         },
         "type": "object"
+      },
+      "DisclosureField": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "items": {
+              "$ref": "#/$defs/FieldPart"
+            },
+            "maxItems": 127,
+            "minItems": 1,
+            "prefixItems": [
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "source": {
+            "$ref": "#/$defs/DisclosureSource"
+          }
+        },
+        "required": [
+          "source",
+          "path"
+        ],
+        "type": "object"
+      },
+      "DisclosureSelection": {
+        "additionalProperties": false,
+        "properties": {
+          "fields": {
+            "additionalProperties": {
+              "$ref": "#/$defs/DisclosureField"
+            },
+            "maxProperties": 1024,
+            "minProperties": 1,
+            "type": "object"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "scope",
+          "fields"
+        ],
+        "type": "object"
+      },
+      "DisclosureSource": {
+        "oneOf": [
+          {
+            "const": "receipt"
+          },
+          {
+            "const": "claim"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "dependency": {
+                "$ref": "#/$defs/Id"
+              }
+            },
+            "required": [
+              "dependency"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "MeasurementInterval": {
         "items": {

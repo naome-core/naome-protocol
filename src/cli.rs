@@ -50,6 +50,8 @@ struct WorkingArchive<'a> {
 #[derive(Serialize)]
 struct DisclosureReport {
     head: Id,
+    projection: Id,
+    attestation: Id,
     private_mapping: Id,
     queries: Vec<evaluation::Query>,
 }
@@ -563,7 +565,9 @@ enum ArchiveCommand {
         #[command(flatten)]
         limits: ArchiveLimits,
     },
-    /// Sign a minimal scoring-hull disclosure and write a fresh .nao.
+    /// Sign a disclosure from a replayed receipt and write a fresh .nao.
+    /// Use --select for named values. Otherwise disclose a registered scoring hull.
+    /// Verify the returned attestation under an independently admitted public key.
     /// Retry the same request and path after interruption. Writers coordinate through
     /// the empty .nao-project.lock file in the output directory.
     #[command(add = Contract::write(Effect::ProjectionPublished, "DisclosureReport"))]
@@ -574,6 +578,12 @@ enum ArchiveCommand {
         key: PathBuf,
         #[arg(add = FileRole::NewArchive)]
         output: PathBuf,
+        /// DisclosureSelection JSON file or - for stdin. Publish only the supplied
+        /// subject, scope and named values from receipt, claim or a replay dependency.
+        /// Each path selects a whole value, including any nested data. The signature
+        /// role is selected-fields. No score or scientific judgment is inferred.
+        #[arg(long, add = FileRole::Json { schema: "DisclosureSelection" })]
+        select: Option<PathBuf>,
         /// Access descriptor signed into the disclosure. Defaults to read only.
         #[arg(long)]
         access: Option<Id>,
@@ -590,26 +600,32 @@ enum ArchiveCommand {
         #[arg(long, default_value_t = 10000)]
         budget: usize,
     },
-    /// Record comparison results from a registered, independently witnessed study.
-    /// Use the canonical study as a single input with a registered study-check.
-    /// A scheduled study can instead bind typed sequences by arm name.
+    /// Run a registered method over signed evidence under a recipient policy.
+    /// A defined-study requires a trial-controller signature and protected tasks.
+    /// Bind the whole study with a study-check or use scheduled sequences by arm.
+    /// An evidence-comparison takes named input links from a signed Occurrence
+    /// and returns the calculation without a claim about exposure or equal costs.
     #[command(add = Contract::write(Effect::Deposited, "Id"))]
     Compare {
         head: HeadRef,
         /// JSON request file, or - for standard input.
         #[arg(add = FileRole::Json { schema: "ComparisonRequest" })]
         request: PathBuf,
+        /// Independently trusted trial-controller or comparison-witness public key.
         controller_key: PublicKey,
-        /// Recipient policy admitting the sealed study programs. Register a schedule
-        /// for exact coverage and resource accounting per task and arm.
+        /// Require this rule on the sealed plan. No fallback to a weaker rule.
+        #[arg(long, value_enum, default_value = crate::comparison::DEFINED_STUDY)]
+        rule: crate::comparison::ComparisonRule,
+        /// Recipient policy admitting the sealed programs and required inputs.
         #[arg(long)]
         policy: Id,
     },
     /// Review receipt provenance, independence, timing and corrections without writing records.
-    /// Supply feature_cutoff, horizon, policy, independent_roles and cases.
-    /// List each independent role and each origin attestation per case once. Each case names
-    /// features, receipt, origin, partition and optionally condition and origin_attestations.
-    /// Add forecast_plan to check controlled release and prior exposure. Defaults are current
+    /// Supply horizon, policy and cases with receipt and origin. Each case may also
+    /// name a condition and distinct origin_attestations. Request independent_roles
+    /// to check specific dependencies. For partition checks label every case.
+    /// Extra features require feature_cutoff. Add forecast_plan with cutoff and features
+    /// to check controlled release and prior exposure. Defaults are current
     /// standing and ordinary read access. Use historical to replay under present permissions.
     /// Inspect rejection on each row.
     #[command(add = Contract::read("Review"))]
@@ -727,7 +743,7 @@ fn capabilities(public: Id) -> serde_json::Value {
         "wire_limits": {"bytes":MAX_BYTES,"depth":crate::wire::MAX_DEPTH,"terms":crate::wire::MAX_TERMS,
             "research_json_depth":crate::profile::MAX_JSON_DEPTH},
         "archive": crate::store::archive_capabilities(),
-        "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","custody-stream-tail-extension",crate::comparison::DEFINED_STUDY],
+        "capabilities": ["carrier","archive-custody","profile-reader","evaluator","assessment-session","custody-stream-tail-extension",crate::comparison::DEFINED_STUDY,crate::comparison::EVIDENCE_COMPARISON],
         "kits": {"A":kit::pin()},
         "profile": *profile::PROFILE_ID,
         "public": public,
@@ -1342,8 +1358,10 @@ fn dispatch(
             receipt,
             key,
             output: path,
+            select,
             access,
         } => {
+            let selection = select.as_deref().map(input).transpose()?;
             let db = writer()?;
             let disclosure = projection::project(
                 &db,
@@ -1352,9 +1370,12 @@ fn dispatch(
                 &signing_key(&key)?,
                 &path,
                 access.unwrap_or(public),
+                selection.as_ref(),
             )?;
             effect.print(DisclosureReport {
                 head: disclosure.head,
+                projection: disclosure.projection,
+                attestation: disclosure.attestation,
                 queries: disclosure.queries,
                 private_mapping: disclosure.private_mapping,
             })
@@ -1380,13 +1401,14 @@ fn dispatch(
             head,
             request,
             controller_key,
+            rule,
             policy,
         } => {
             let request = input(&request)?;
             let db = writer()?;
             let snapshot = db.head(db.resolve_head_ref(&head)?)?;
             let trusted = [controller_key].into();
-            effect.print(db.compare_with_policy(&snapshot, &request, &trusted, policy)?)
+            effect.print(db.compare_registered(&snapshot, &request, &trusted, policy, rule)?)
         }
         Review { request } => {
             let review = reader()?.review_evidence(&input(&request)?)?;

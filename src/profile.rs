@@ -12,6 +12,14 @@ pub const PROFILE: &[u8] = include_bytes!("../spec/kits/research-profile.txt");
 /// Maximum nested arrays and objects readable by the research JSON decoder.
 pub const MAX_JSON_DEPTH: usize = 127;
 
+/// Object keys are literal, including dots, slashes, empty strings and digits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FieldPart {
+    Key(String),
+    Index(usize),
+}
+
 pub(crate) static PROFILE_ID: std::sync::LazyLock<Id> =
     std::sync::LazyLock::new(|| Id::blob(PROFILE));
 
@@ -345,6 +353,21 @@ impl Document {
         self.fields
             .get(key)
             .with_context(|| format!("missing {key}"))
+    }
+
+    /// Resolve a field path without converting object keys to array indices.
+    pub fn field_at(&self, path: &[FieldPart]) -> Option<&Value> {
+        let (FieldPart::Key(first), tail) = path.split_first()? else {
+            return None;
+        };
+        let mut value = self.fields.get(first)?;
+        for part in tail {
+            value = match part {
+                FieldPart::Key(key) => value.as_object()?.get(key)?,
+                FieldPart::Index(i) => value.as_array()?.get(*i)?,
+            };
+        }
+        Some(value)
     }
 
     /// Serde buffers tagged enums in a format that cannot carry i128.

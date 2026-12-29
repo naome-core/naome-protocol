@@ -92,7 +92,7 @@ pub(super) fn capabilities() -> serde_json::Value {
         "admission_role": crate::science::ADMISSION_ROLE,
         "argument_admission_role": crate::science::ARGUMENT_ROLE,
         "mapping_role": crate::science::MAPPING_ROLE,
-        "comparison_rules":[crate::comparison::DEFINED_STUDY],
+        "comparison_rules":[crate::comparison::DEFINED_STUDY,crate::comparison::EVIDENCE_COMPARISON],
         "relation_role": crate::science::RELATION_ROLE,
         "selector_role": crate::science::SELECTOR_ROLE,
         "selector_operands":[["correction","use"],["correction","byte_start","byte_end"]],

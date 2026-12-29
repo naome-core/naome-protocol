@@ -1373,10 +1373,16 @@
       "DisclosureReport": {
         "additionalProperties": false,
         "properties": {
+          "attestation": {
+            "$ref": "#/$defs/Id"
+          },
           "head": {
             "$ref": "#/$defs/Id"
           },
           "private_mapping": {
+            "$ref": "#/$defs/Id"
+          },
+          "projection": {
             "$ref": "#/$defs/Id"
           },
           "queries": {
@@ -1388,6 +1394,8 @@
         },
         "required": [
           "head",
+          "projection",
+          "attestation",
           "private_mapping",
           "queries"
         ],

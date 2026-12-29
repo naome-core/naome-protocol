@@ -2,6 +2,191 @@ use super::*;
 use ed25519_dalek::SigningKey;
 use naome_protocol::{comparison::Comparison, profile::attest};
 
+#[test]
+fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
+    use naome_protocol::comparison::{ComparisonRule::EvidenceComparison, TrialRejection};
+    use naome_protocol::profile::PublicKey;
+    let mut study = Study::new()?;
+    let vocabulary = study.define(
+        json!({"type":"vocabulary","terms":["east","west","disputed"]}),
+        vec![],
+    )?;
+    let method = study.define(
+        json!({"type":"method","parameters":["inscription","copy"],"steps":[
+            {"op":"input","name":"inscription"},{"op":"input","name":"copy"},
+            {"op":"equal","left":0,"right":1},{"op":"symbol","term":"disputed"},
+            {"op":"choose","condition":2,"yes":0,"no":3}
+        ]}),
+        vec![
+            named("parameter", "copy", vocabulary),
+            named("parameter", "inscription", vocabulary),
+            named("vocabulary", "3", vocabulary),
+            link("result-type", vocabulary),
+        ],
+    )?;
+    let register = |budget| {
+        study.put(Kind::Plan,
+        json!({"rule":"evidence-comparison","comparison_budget":budget,"design":{"corpus":"inscriptions"}}),
+        vec![link("comparison",method)])
+    };
+    let plan = register(1000)?;
+    let small = register(1)?;
+    let sealed = study.db.snapshot("register", Default::default())?;
+    let sealed_head = study.db.deposit_manifest(&sealed)?;
+    let policy = study.policy(None)?;
+    let restricted = study.policy(Some(method))?;
+    let key = SigningKey::from_bytes(&[18; 32]);
+    let signer = PublicKey::from(key.verifying_key());
+    let keys = [signer].into();
+    let record = |text: &str| {
+        let source = study.db.blob(text.as_bytes(), study.access)?.id;
+        study.put(
+            Kind::Occurrence,
+            json!({"value":text}),
+            vec![link("type", vocabulary), link("source-input", source)],
+        )
+    };
+    let east = record("east")?;
+    let west = record("west")?;
+    let sign = |plan, args: &[(&str, Id)], role| -> Result<_> {
+        let mut edges = vec![link("plan", plan), link("sealed-head", sealed_head)];
+        edges.extend(args.iter().map(|(name, id)| named("input", name, *id)));
+        let observation = study.put(Kind::Occurrence, json!({}), edges)?;
+        let signature = study.db.document(
+            &attest(observation, SCOPE, role, "research-policy", &key)?,
+            study.access,
+        )?;
+        Ok(Comparison {
+            plan,
+            sealed_head,
+            observation,
+            signature,
+        })
+    };
+    let witness = "comparison-witness";
+    let differing = [("copy", west), ("inscription", east)];
+    let request = sign(plan, &differing, witness)?;
+    let agreement = sign(plan, &[("copy", east), ("inscription", east)], witness)?;
+    let short = sign(small, &differing, witness)?;
+    let other_role = sign(plan, &differing, "trial-controller")?;
+    let invalid = [
+        sign(plan, &[("copy", east)], witness)?,
+        sign(plan, &[("copy", west), ("copy", east)], witness)?,
+        sign(
+            plan,
+            &[("copy", east), ("inscription", west), ("extra", east)],
+            witness,
+        )?,
+    ];
+    let view = study.db.snapshot("signed readings", [sealed_head].into())?;
+    let run = |req: &Comparison, grant| {
+        study
+            .db
+            .compare_registered(&view, req, &keys, grant, EvidenceComparison)
+    };
+    let before = study.db.status()?.pending_objects;
+    assert_eq!(
+        study
+            .db
+            .compare_with_policy(&view, &request, &keys, policy)
+            .unwrap_err()
+            .downcast::<TrialRejection>()?,
+        TrialRejection::TrialProtocolMismatch
+    );
+    for bad in &invalid {
+        assert_eq!(
+            run(bad, policy).unwrap_err().downcast::<Problem>()?,
+            Problem::Invalid
+        );
+    }
+    assert_eq!(
+        run(&other_role, policy)
+            .unwrap_err()
+            .downcast::<TrialRejection>()?,
+        TrialRejection::UntrustedTrialController
+    );
+    assert_eq!(
+        run(&short, policy).unwrap_err().downcast::<Problem>()?,
+        Problem::Budget
+    );
+    assert_eq!(
+        run(&request, restricted)
+            .unwrap_err()
+            .downcast::<Problem>()?,
+        Problem::Unadmitted(method)
+    );
+    assert_eq!(study.db.status()?.pending_objects, before);
+    let id = run(&request, policy)?;
+    let same = run(&agreement, policy)?;
+    let results = study.db.snapshot("comparisons", [view.id()?].into())?;
+    let result = study.db.read(&results, id, "read")?;
+    assert_eq!(
+        result.fields["calculation"]["value"],
+        json!({"type":"symbol","vocabulary":vocabulary,"term":"disputed"})
+    );
+    assert_eq!(
+        study.db.read(&results, same, "read")?.fields["calculation"]["value"]["term"],
+        "east"
+    );
+    assert_eq!(
+        result.fields["calculation"]["sources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(result.one("assessment-evidence")?, request.observation);
+    assert_eq!(result.one("signature")?, request.signature);
+    assert_eq!(result.one("policy")?, policy);
+    assert!(!result.fields.contains_key("criterion_met"));
+    let audit = support::audit_grant(&study.db)?;
+    let copy = study.db.document(&result, audit)?;
+    let published = study
+        .db
+        .snapshot("reissued", [results.id()?].into())?
+        .id()?;
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("signed.nao");
+    let peer = Archive::open(&db)?;
+    peer.merge_head(&study.db, published)?;
+    assert!(peer.resolve_head(published, copy, "audit").is_err());
+    assert_eq!(
+        peer.compare_registered(
+            &peer.head(published)?,
+            &request,
+            &keys,
+            policy,
+            EvidenceComparison
+        )?,
+        id
+    );
+    #[cfg(feature = "cli")]
+    {
+        let cli = support::cli::Cli(&db, dir.path());
+        let head = published.to_string();
+        let signer = signer.to_string();
+        let policy = policy.to_string();
+        let mut args = vec!["compare", &head, "-", &signer, "--policy", &policy];
+        let bytes = serde_json::to_vec(&request)?;
+        let issue = support::cli::failure(&cli.stdin(&args, &bytes)?)?;
+        assert_eq!(issue["code"], "trial_protocol_mismatch");
+        args.extend(["--rule", "evidence-comparison"]);
+        assert_eq!(support::cli::data(&cli.stdin(&args, &bytes)?)?, json!(id));
+    }
+    peer.withdraw(Id::blob(b"west"))?;
+    assert!(
+        peer.compare_registered(
+            &peer.head(published)?,
+            &request,
+            &keys,
+            policy,
+            EvidenceComparison
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
 impl Study {
     fn signed_trial(
         &self,
