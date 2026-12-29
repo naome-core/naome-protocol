@@ -123,7 +123,8 @@ class Client:
             raw = self.invoke(work, db, *args, data=data, raw=True)
             return [self.line(op, json.loads(line, object_pairs_hook=obj)) for line in raw.splitlines()]
         if data is not None:
-            arg, = (a for a in node["arguments"] if a.get("stdin") in args)
+            sources = [a for a in node["arguments"] if a.get("stdin") in args]
+            arg, = ([a for a in sources if a["name"] in args] or [a for a in sources if a["position"]])
             self.check(arg["file"]["schema"], json.loads(data, object_pairs_hook=obj))
         return self.result(op["output"], self.invoke(work, db, *args, data=data))
 
@@ -307,12 +308,18 @@ def verify(nao, directory):
     check(search["query"], dict(query, filter={"field": {"path": [0], "test": {"eq": None}}}), reject=True)
     check(search["query"], dict(query, filter={"id": schema_id[4:12]}), reject=True)
     before = cli(search["command"], "-", "--head", head, value=query)
+    inventory = cli(search["command"], "--inventory", "100", "--head", head, "--filter", "-",
+                    value={"all": query["filter"]["all"][:2]})
+    require(not inventory["after"] and not inventory["excluded"] and observation in inventory["ids"],
+            "incomplete record inventory or incorrect local predicate")
     built = cli(search["index_command"], "--head", head[4:16])
     require(built["head"] == head and not built["limited"], "unexpected projection scope")
     page = cli(search["command"], "-", "--head", head, value=query)
     scanned = cli(search["command"], "-", "--head", head, "--scan", value=query)
     require(scanned["index"] == "bypassed" and scanned["hits"] == before["hits"],
             "explicit scan used the local projection")
+    require(cli(search["command"], "-", "--head", head, value=dict(query, scan=True)) == scanned,
+            "the scan option did not select the same path as the query")
     head_ref = page["head_reference"]
     require(before["hits"] == page["hits"] and page["index"] == "ready" and page["after"],
             "the indexed and scanned first pages differ")

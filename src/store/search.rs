@@ -125,6 +125,50 @@ impl Proof {
 }
 
 impl Filter {
+    fn evaluate(
+        &self,
+        clause: usize,
+        id: Id,
+        doc: &Document,
+        mut graph: Option<&mut Search<'_, '_>>,
+    ) -> Result<Option<Proof>> {
+        let hit = match self {
+            Filter::All(children) | Filter::Any(children) => {
+                let all = matches!(self, Filter::All(_));
+                let mut proof = Proof::default();
+                let mut index = clause + 1;
+                for child in children {
+                    match child.evaluate(index, id, doc, graph.as_deref_mut())? {
+                        Some(found) if !all => return Ok(Some(found)),
+                        Some(found) => proof.append(found),
+                        None if all => return Ok(None),
+                        None => {}
+                    }
+                    index += child.width();
+                }
+                if children.is_empty() {
+                    proof.matched.push(clause);
+                }
+                return Ok(all.then_some(proof));
+            }
+            Filter::Not(child) => child.evaluate(clause + 1, id, doc, graph)?.is_none(),
+            Filter::Id(wanted) => id == *wanted,
+            Filter::Kind(k) => doc.kind == *k,
+            Filter::Subject(s) => doc.subject == *s,
+            Filter::Scope(s) => doc.scope == *s,
+            Filter::Text(t) => t.document(doc),
+            Filter::Field(f) => f.matches(doc)?,
+            Filter::Link(link) => {
+                let graph = graph.context(SearchError::InvalidSearch)?;
+                return match link.direction {
+                    Direction::Out => graph.edges(link, clause, id, doc, None),
+                    Direction::In => graph.incoming(link, clause, id),
+                };
+            }
+        };
+        Ok(hit.then(|| Proof::single(clause)))
+    }
+
     fn width(&self) -> usize {
         1 + match self {
             Self::All(children) | Self::Any(children) => children.iter().map(Self::width).sum(),
@@ -152,6 +196,43 @@ struct Search<'view, 'db> {
 }
 
 impl Archive {
+    /// Search up to the requested number of inventory positions, even when some records
+    /// are unreadable. A local predicate cannot traverse into another grant.
+    pub fn search_records<'a>(
+        &'a self,
+        pin: impl Into<super::Inventory<'a>>,
+        filter: &Filter,
+        purpose: &str,
+        budget: usize,
+        after: Option<super::RecordCursor>,
+    ) -> Result<super::Page> {
+        ensure!(budget > 0, super::ArchiveError::InvalidPageBudget);
+        let filter = filter.local()?;
+        self.with_read_view(|| {
+            let view = self.inventory(pin)?;
+            let mut page = super::Page {
+                head: view.id()?,
+                ids: vec![],
+                after: None,
+                examined: 0,
+                excluded: 0,
+                ranking: "ascending content identifier",
+                source: view.source().into(),
+            };
+            let rest = view.scan_documents(after, budget, purpose, |id, doc| {
+                page.examined += 1;
+                match doc {
+                    Err(_) => page.excluded += 1,
+                    Ok(doc) if filter.evaluate(0, id, &doc, None)?.is_some() => page.ids.push(id),
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            page.after = rest.and_then(|suffix| suffix.after);
+            Ok(page)
+        })
+    }
+
     // A fully admitted descendant can reconstruct a predecessor's custody
     // tree without disclosing the missing records at that earlier pin.
     // Never use those raw owners, even as a source of candidate positions.
@@ -171,27 +252,6 @@ impl Archive {
         head: Id,
         query: &SearchQuery,
         after: Option<SearchCursor>,
-    ) -> Result<SearchPage> {
-        self.search_at(head, query, after, true)
-    }
-
-    /// Bypass all local search pages, including reverse postings. Verified
-    /// custody backlinks remain available for following incoming edges.
-    pub fn search_inventory(
-        &self,
-        head: Id,
-        query: &SearchQuery,
-        after: Option<SearchCursor>,
-    ) -> Result<SearchPage> {
-        self.search_at(head, query, after, false)
-    }
-
-    fn search_at(
-        &self,
-        head: Id,
-        query: &SearchQuery,
-        after: Option<SearchCursor>,
-        use_index: bool,
     ) -> Result<SearchPage> {
         let (identity, filter) = query.canonical_filter()?;
         let query = &SearchQuery {
@@ -235,7 +295,7 @@ impl Archive {
                 None
             };
             let mut tree = Tree::search(&self.db);
-            let (root, mut index) = if use_index {
+            let (root, mut index) = if !query.scan {
                 match index::Root::load(&mut tree, head, backlinks.is_none()) {
                     Ok(Some(root)) => (Some(root), SearchIndex::Ready),
                     Ok(None) => (None, SearchIndex::Missing),
@@ -408,7 +468,7 @@ impl Search<'_, '_> {
                 Err(_) => return Err(super::ArchiveError::ArchiveReadFailed.into()),
             }
         }
-        if !skip && let Some(proof) = self.evaluate(&self.query.filter, 0, id, &doc)? {
+        if !skip && let Some(proof) = self.query.filter.evaluate(0, id, &doc, Some(self))? {
             let label = |s: &str| (s.len() <= LABEL_BYTES).then(|| s.to_owned());
             self.page.hits.push(SearchHit {
                 id,
@@ -422,47 +482,6 @@ impl Search<'_, '_> {
         }
         self.last = Some(id);
         Ok(())
-    }
-
-    fn evaluate(
-        &mut self,
-        node: &Filter,
-        clause: usize,
-        id: Id,
-        doc: &Document,
-    ) -> Result<Option<Proof>> {
-        let hit = match node {
-            Filter::All(children) | Filter::Any(children) => {
-                let all = matches!(node, Filter::All(_));
-                let mut proof = Proof::default();
-                let mut index = clause + 1;
-                for child in children {
-                    match self.evaluate(child, index, id, doc)? {
-                        Some(found) if !all => return Ok(Some(found)),
-                        Some(found) => proof.append(found),
-                        None if all => return Ok(None),
-                        None => {}
-                    }
-                    index += child.width();
-                }
-                if children.is_empty() {
-                    proof.matched.push(clause);
-                }
-                return Ok(all.then_some(proof));
-            }
-            Filter::Not(child) => self.evaluate(child, clause + 1, id, doc)?.is_none(),
-            Filter::Id(wanted) => id == *wanted,
-            Filter::Kind(k) => doc.kind == *k,
-            Filter::Subject(s) => doc.subject == *s,
-            Filter::Scope(s) => doc.scope == *s,
-            Filter::Text(t) => t.document(doc),
-            Filter::Field(f) => f.matches(doc)?,
-            Filter::Link(link) => match link.direction {
-                Direction::Out => return self.edges(link, clause, id, doc, None),
-                Direction::In => return self.incoming(link, clause, id),
-            },
-        };
-        Ok(hit.then(|| Proof::single(clause)))
     }
 
     fn edges(
@@ -510,7 +529,7 @@ impl Search<'_, '_> {
             };
             let witness = match (link.filter.as_deref(), endpoint) {
                 (None, _) => Some(Proof::default()),
-                (Some(filter), Some(doc)) => self.evaluate(filter, clause + 1, id, doc)?,
+                (Some(filter), Some(doc)) => filter.evaluate(clause + 1, id, doc, Some(self))?,
                 (Some(Filter::Id(wanted)), None) if *wanted == id => {
                     Some(Proof::single(clause + 1))
                 }

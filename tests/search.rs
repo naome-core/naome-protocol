@@ -20,6 +20,13 @@ fn request(filter: Value) -> Result<SearchQuery> {
     Ok(serde_json::from_value(json!({"filter":filter}))?)
 }
 
+fn unindexed(query: &SearchQuery) -> SearchQuery {
+    SearchQuery {
+        scan: true,
+        ..query.clone()
+    }
+}
+
 fn full(db: &Archive, head: Id) -> Result<BTreeMap<Id, Document>> {
     let inventory = db.head(head)?;
     Ok(inventory
@@ -160,6 +167,10 @@ fn independent_full_reference_and_pages_agree_on_typed_filters() -> Result<()> {
             .collect::<BTreeSet<_>>();
         let hits = collect(&db, head, &query, SearchIndex::Missing)?;
         assert_eq!(ids(&hits), expected, "{filter}");
+        let inventory = db.search_records(head, &query.filter, "read", docs.len(), None)?;
+        assert!(inventory.after.is_none());
+        assert_eq!((inventory.examined, inventory.excluded), (docs.len(), 0));
+        assert!(inventory.ids.iter().eq(&expected), "{filter}");
         baseline.push((query, hits));
     }
     assert_eq!(db.index_search(head, false)?.records, docs.len());
@@ -200,7 +211,7 @@ fn independent_full_reference_and_pages_agree_on_typed_filters() -> Result<()> {
     let q = request(json!({"text":{"term":"row217"}}))?;
     let page = db.search(head, &q, None)?;
     assert_eq!((page.examined, page.hits.len()), (1, 1));
-    let scan = db.search_inventory(head, &q, None)?;
+    let scan = db.search(head, &unindexed(&q), None)?;
     assert_eq!(scan.index, SearchIndex::Bypassed);
     assert_eq!(scan.examined, docs.len());
     assert_eq!(scan.hits, page.hits);
@@ -242,7 +253,7 @@ fn restored_stale_pages_and_cursors_do_not_cross_permission_changes() -> Result<
     plans.limit = 1;
     let cursor = db.search(head, &plans, None)?.after.unwrap();
     assert!(
-        db.search_inventory(head, &plans, Some(cursor))?
+        db.search(head, &unindexed(&plans), Some(cursor))?
             .after
             .is_some()
     );
@@ -389,7 +400,7 @@ fn nested_rust_and_json_predicates_share_the_same_values_and_positions() -> Resu
         {"any":[{"field":{"test":{"eq":{"data":[1.0],"$serde_json::private::Number":"17"}},"path":["state"]}}]}]}}"#,
     )?;
     assert_eq!(query.identity()?, wire.identity()?);
-    let from_wire = db.search_inventory(head, &wire, None)?;
+    let from_wire = db.search(head, &unindexed(&wire), None)?;
     assert_eq!(ids(&from_wire.hits), [expected].into());
     assert_eq!(from_wire.hits[0].matched, [1, 4]);
     db.index_search(head, false)?;
@@ -494,7 +505,7 @@ fn method_pairs_witnesses_corrections_and_independent_changes_follow_the_graph()
     q.since = Some(before);
     let recent = db.search(after, &q, None)?;
     assert_eq!(recent.examined, 3);
-    assert_eq!(db.search_inventory(after, &q, None)?.hits, recent.hits);
+    assert_eq!(db.search(after, &unindexed(&q), None)?.hits, recent.hits);
     assert_eq!(
         ids(&collect(&db, after, &q, SearchIndex::Ready)?),
         [event, notice, single].into()
@@ -1034,6 +1045,37 @@ fn cli_reports_scans_index_and_navigation_with_typed_failures() -> Result<()> {
     let head_ref = page["data"]["head_reference"].as_str().unwrap();
     assert_eq!(head_ref, &pin[4..16]);
     let after = page["resume"]["value"].as_str().unwrap();
+    let inventory = |args: &[&str], filter: Value| {
+        cli.stdin(
+            &[&["search", "--inventory", "1", "--filter", "-"][..], args].concat(),
+            &serde_json::to_vec(&filter)?,
+        )
+    };
+    let local = cli::data(&inventory(&[], query["filter"].clone())?)?;
+    assert_eq!(local["ids"][0], page["data"]["hits"][0]["id"]);
+    let record = local["after"].as_str().unwrap();
+    assert_eq!(
+        cli::failure(&search(&["--after", record], query.clone())?)?["code"],
+        "invalid_search_cursor"
+    );
+    assert_eq!(
+        cli::failure(&inventory(&["--after", after], query["filter"].clone())?)?["code"],
+        "invalid_search_cursor"
+    );
+    let hidden_link = json!({"any":[{"all":[]},{"not":{"link":{"direction":"out"}}}]});
+    assert_eq!(
+        cli::failure(&inventory(&[], hidden_link)?)?["code"],
+        "invalid_search"
+    );
+    for extra in ["--scan", "--since", "--filter"] {
+        let args = match extra {
+            "--scan" => vec!["search", "--inventory", "2", extra],
+            "--since" => vec!["search", "--inventory", "2", extra, "@"],
+            _ => vec!["search", "-", "--filter", "unused"],
+        };
+        cli.reject(&args, "invalid_arguments")?;
+    }
+    cli.reject(&["discover", &pin], "invalid_arguments")?;
     let scanned = cli::data(&search(&["--scan"], query.clone())?)?;
     assert_eq!(scanned["index"], "bypassed");
     assert_eq!(scanned["hits"], page["data"]["hits"]);

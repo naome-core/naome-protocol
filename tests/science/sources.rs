@@ -262,7 +262,7 @@ fn a_mapping_is_an_exact_independently_admitted_computation() -> Result<()> {
     let direct = s.query(rule, original, p)?;
     let before = s.db.snapshot("mapped", Default::default())?;
     let head = before.id()?;
-    let view = s.db.question_at(Some(head), question, 1000)?;
+    let view = s.db.question(head, question, 1000, None)?;
     assert!(view.records.iter().any(|r| r.id == good));
     assert!(view.records.iter().any(|r| r.id == original));
     let compute = |id| s.db.compute(head, p, id, None, 1000);
@@ -415,13 +415,13 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
     let peer = Archive::memory()?;
     peer.merge_head(&s.db, view.id()?)?;
     for db in [&s.db, &peer] {
-        let impact = db.impact_head(head, notice, 1000, Some(admitted))?;
+        let impact = db.impact(head, notice, 1000, Some(admitted))?;
         assert_eq!(impact.correction_authority, Some(signature));
         assert_eq!(impact.by_kind["occurrence"], [inside].into());
         assert_eq!(impact.outside_scope["occurrence"], [adjacent].into());
         assert_eq!(impact.needs_reassessment["occurrence"], [invalid].into());
         for policy in [plain, partial] {
-            let report = db.impact_head(head, notice, 1000, Some(policy))?;
+            let report = db.impact(head, notice, 1000, Some(policy))?;
             assert!(report.outside_scope.is_empty());
             assert!(report.by_kind.is_empty());
             checked(
@@ -444,7 +444,7 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
     fixture::sign(&s.db, withdrawal, SCOPE, "notice", 9)?;
     let after = s.db.snapshot_id("withdrawn selector", Default::default())?;
     assert!(
-        s.db.impact_head(after, notice, 1000, Some(admitted))?
+        s.db.impact(after, notice, 1000, Some(admitted))?
             .outside_scope
             .is_empty()
     );
@@ -524,7 +524,7 @@ fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -
     let peer = Archive::memory()?;
     peer.merge_head(&study.db, view.id()?)?;
     for db in [&study.db, &peer] {
-        let impact = db.impact_head(head, change, 1000, Some(policy))?;
+        let impact = db.impact(head, change, 1000, Some(policy))?;
         assert_eq!(impact.by_kind["occurrence"], [second].into());
         assert_eq!(impact.outside_scope["occurrence"], [first].into());
         assert_eq!(
@@ -538,7 +538,7 @@ fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -
     }
     let other = correct(declared)?;
     let next = study.db.snapshot_id("declared extent", [head].into())?;
-    let impact = study.db.impact_head(next, other, 1000, Some(policy))?;
+    let impact = study.db.impact(next, other, 1000, Some(policy))?;
     assert!(impact.outside_scope.is_empty());
     assert!(impact.needs_reassessment["occurrence"].contains(&unbound));
     Ok(())
@@ -673,9 +673,9 @@ fn check_whole_source(file: bool) -> Result<()> {
         checked(db, head, &query, Standing::Unresolved)?;
         checked(db, head, &audit_query, Standing::Unresolved)?;
         checked(db, head, &copy_query, Standing::Unresolved)?;
-        let copy_impact = db.impact_head(head, copied, 1000, Some(copy_policy))?;
+        let copy_impact = db.impact(head, copied, 1000, Some(copy_policy))?;
         assert!(copy_impact.needs_reassessment["occurrence"].contains(&copy));
-        let impact = db.impact_head(head, notice, 1000, Some(policy))?;
+        let impact = db.impact(head, notice, 1000, Some(policy))?;
         assert_eq!(impact.outside_scope["occurrence"], [reported, copy].into());
         assert!(impact.needs_reassessment["derivation"].contains(&audit));
         assert_eq!(

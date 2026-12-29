@@ -239,12 +239,9 @@ impl Scenario {
     }
 
     fn impact(&self, head: &Snapshot) -> Result<BTreeSet<Id>> {
-        let result = self.archive.impact_with_policy(
-            head,
-            self.correction,
-            10_000,
-            Some(self.measured.policy),
-        )?;
+        let result =
+            self.archive
+                .impact(head, self.correction, 10_000, Some(self.measured.policy))?;
         assert!(result.frontier.is_empty());
         Ok(result.by_kind.get("argument").cloned().unwrap_or_default())
     }
@@ -294,7 +291,7 @@ fn admitted_identity_changes_only_the_dependent_in_interval_use() -> Result<()> 
     assert_eq!(json!(current.branches[0])["joint"], json!([150, 200]));
     assert_eq!(trial.impact(&after)?, [trial.measured.arguments[0]].into());
     assert!(
-        !a.impact(&after, trial.correction, 10_000)?
+        !a.impact(&after, trial.correction, 10_000, None)?
             .by_kind
             .contains_key("argument")
     );
@@ -470,7 +467,7 @@ fn an_attestation_withdrawal_crosses_calibrations_only_for_an_admitted_signer() 
         )?;
         fixture::sign(a, withdrawal, FOREIGN, "notice", 9)?;
         let head = trial.head()?;
-        let impact = a.impact_with_policy(&head, withdrawal, 1000, Some(trial.measured.policy))?;
+        let impact = a.impact(&head, withdrawal, 1000, Some(trial.measured.policy))?;
         assert!(impact.unscanned.is_none() && impact.frontier.is_empty());
         support::assert_impact(&impact, "argument", trial.measured.arguments[0], affected);
         let receipt = assess(a, &head, &trial.measured)?;
@@ -537,7 +534,7 @@ fn source_withdrawal_preserves_the_identity_and_excludes_other_uses() -> Result<
     let outside = assess(a, &head, &outside)?;
     assert_eq!(outside.result, Some(Standing::Supported));
     assert!(outside.horizon_complete && outside.applicable_notices.is_empty());
-    let impact = a.impact_with_policy(&head, withdrawal, 10_000, Some(query.policy))?;
+    let impact = a.impact(&head, withdrawal, 10_000, Some(query.policy))?;
     assert_eq!(impact.by_kind["argument"], [query.arguments[0]].into());
     support::assert_impact(&impact, "assessment", identity, false);
     Ok(())
@@ -574,7 +571,7 @@ fn foreign_withdrawal_reaches_local_receipt() -> Result<()> {
     let current = assess(archive, &head, &query)?;
     assert_eq!(current.result, Some(Standing::Unresolved));
     assert!(current.applicable_notices.contains(&withdrawal));
-    let impact = archive.impact_with_policy(&head, withdrawal, 10_000, Some(query.policy))?;
+    let impact = archive.impact(&head, withdrawal, 10_000, Some(query.policy))?;
     assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
     support::assert_impact(&impact, "assessment", receipt, true);
     Ok(())

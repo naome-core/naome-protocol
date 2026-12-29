@@ -522,14 +522,14 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
             db.compute(head, no_method, input, None, 1000),
             Problem::Unadmitted(method),
         )?;
-        let report = db.impact_head(head, outside, 1000, Some(policy))?;
+        let report = db.impact(head, outside, 1000, Some(policy))?;
         assert_eq!(report.outside_scope["occurrence"], [input].into());
         assert!(report.outside_scope["assessment"].contains(&prior));
         for id in [fake, whole, false_report] {
             assert!(report.needs_reassessment["occurrence"].contains(&id));
         }
         for policy in [no_selector, no_method] {
-            let open = db.impact_head(head, outside, 1000, Some(policy))?;
+            let open = db.impact(head, outside, 1000, Some(policy))?;
             assert!(open.needs_reassessment["occurrence"].contains(&input));
             checked(
                 db,
@@ -541,7 +541,7 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
                 Standing::Unresolved,
             )?;
         }
-        let hit = db.impact_head(now, inside, 1000, Some(policy))?;
+        let hit = db.impact(now, inside, 1000, Some(policy))?;
         assert!(hit.by_kind["occurrence"].contains(&input));
         assert!(hit.by_kind["assessment"].contains(&prior));
         checked(db, head, &q, Standing::Supported)?;
@@ -565,7 +565,7 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
         peer.compute(head, policy, input, None, 1000),
         Problem::Unavailable(lost),
     )?;
-    let open = peer.impact_head(head, outside, 1000, Some(policy))?;
+    let open = peer.impact(head, outside, 1000, Some(policy))?;
     assert!(open.needs_reassessment["occurrence"].contains(&input));
     assert!(open.needs_reassessment["assessment"].contains(&prior));
     assert!(review(&peer, head, prior, ReviewStanding::Historical)?.is_some());

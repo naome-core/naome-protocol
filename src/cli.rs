@@ -18,7 +18,7 @@ use report::Decision;
 
 use crate::{
     evaluation, kit,
-    profile::{self, Document, Kind, PUBLIC, PublicKey},
+    profile::{self, Document, PUBLIC, PublicKey},
     store::{Archive, ArchiveLimits, HeadRef, RecordRef, Selection},
     wire::{Id, MAX_BYTES, Record},
 };
@@ -341,7 +341,11 @@ enum ArchiveCommand {
     /// For navigation use {"link":{"direction":"out","role":"method","filter":{"subject":"control"}}}.
     /// Hits are structural candidates. Check limited and finish all pages before
     /// drawing conclusions about coverage. Use index for repeated searches.
-    #[command(add = Contract::read("SearchPage"))]
+    ///
+    /// For an inventory page use --inventory COUNT instead of QUERY, optionally
+    /// with --filter FILE. Count every record position and report unreadable ones
+    /// separately. Accumulate excluded across all pages, including empty ones.
+    #[command(add = Contract::read("SearchPage").when("inventory", Contract::read("RecordPage")))]
     Search(search::SearchArguments),
     /// Build a local search index for one snapshot, reusing verified append batches.
     /// An incomplete disclosure stays limited. No search data travels with exchange.
@@ -404,24 +408,6 @@ enum ArchiveCommand {
         output: PathBuf,
         #[arg(long, default_value = "read")]
         purpose: String,
-    },
-    /// Scan a page of record identifiers. Resume at after until it is null, even on an empty page.
-    /// Examined includes all candidates. Excluded counts only unreadable records.
-    /// Accumulate excluded across pages before inferring that nothing matched.
-    #[command(add = Contract::read("RecordPage"))]
-    Discover {
-        head: HeadRef,
-        #[arg(long, value_enum)]
-        kind: Option<Kind>,
-        #[arg(long)]
-        subject: Option<String>,
-        #[arg(long)]
-        scope: Option<String>,
-        /// Resume after the last examined record using the returned cursor.
-        #[arg(long, value_name = "HEAD/RECORD")]
-        after: Option<crate::store::RecordCursor>,
-        #[arg(long, default_value_t = 100, add = Quantity("records", Some(1), None))]
-        budget: usize,
     },
     /// Trace required input edges and the unresolved frontier.
     /// Combine notice_targets across pages before matching against visited dependencies.
@@ -1107,7 +1093,7 @@ fn dispatch(
                 args.head.unwrap_or_default(),
                 args.id,
                 "read",
-                |head, id| db.question_with_policy(Some(head), id, args.budget, args.policy),
+                |head, id| db.question(head, id, args.budget, args.policy),
             )?;
             if !args.trusted_readback_key.is_empty() {
                 view.assess_readback_signers(&args.trusted_readback_key.into_iter().collect());
@@ -1126,28 +1112,6 @@ fn dispatch(
             output(&path, &data)?;
             effect.print(())
         }
-        Discover {
-            head,
-            kind,
-            subject,
-            scope,
-            after,
-            budget,
-        } => {
-            let db = reader()?;
-            let page = db.at_head(&head, |head| {
-                db.discover_head(
-                    head,
-                    kind,
-                    subject.as_deref(),
-                    scope.as_deref(),
-                    "read",
-                    budget,
-                    after,
-                )
-            })?;
-            effect.send(&page, Decision::discovery(&page))
-        }
         Explain {
             head,
             id,
@@ -1158,8 +1122,7 @@ fn dispatch(
         } => {
             let db = reader()?;
             let graph = db.at_record(head, id, &purpose, |head, id| {
-                db.inventory_reader(head)?
-                    .argument_graph(id, &purpose, budget, depth, after)
+                db.argument_graph(head, id, &purpose, budget, depth, after)
             })?;
             effect.send(&graph, Decision::graph(&graph))
         }
@@ -1373,7 +1336,7 @@ fn dispatch(
         } => {
             let db = reader()?;
             let trace = db.at_record(head, notice, "read", |head, id| {
-                db.impact_head(head, id, budget, policy)
+                db.impact(head, id, budget, policy)
             })?;
             effect.send(&trace, Decision::impact(&trace))
         }

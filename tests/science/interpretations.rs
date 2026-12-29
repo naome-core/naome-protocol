@@ -185,7 +185,7 @@ fn a_primary_judgment_and_independent_readings_survive_transfer_and_separate_cha
     assert!(s.db.replay_local_assessment(id)?.matches);
     assert!(s.db.replay_local_assessment(successor.id)?.matches);
     let visible = s.db.snapshot("both", [after.id()?].into())?;
-    let view = s.db.question_view(&visible, question, 1000)?;
+    let view = s.db.question(&visible, question, 1000, None)?;
     let record = view.records.iter().find(|r| r.id == successor.id).unwrap();
     assert_eq!(record.interpretations, r.interpretations);
     assert!(record.judgment.as_ref().unwrap().issued().is_some());

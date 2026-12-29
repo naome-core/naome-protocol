@@ -507,7 +507,7 @@ fn a_signed_objection_competes_with_a_computation_and_a_withdrawn_interpretation
             .any(|k| k.code == "synthesis"
                 && k.criterion.as_deref() == Some("synthesis_premise_challenged"))
     );
-    let view = s.db.question_view(&next, q, 1000)?;
+    let view = s.db.question(&next, q, 1000, None)?;
     let record = view.records.iter().find(|r| r.id == id).unwrap();
     assert_eq!(record.synthesis, r.synthesis);
     assert!(s.db.replay_local_assessment(id)?.matches);

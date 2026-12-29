@@ -643,7 +643,7 @@ fn question_reports_a_known_missing_chunk_after_the_dependency_budget_is_spent()
     let missing = Id::blob(b"M");
     archive.withdraw(missing)?;
     // Two descriptors and the two chunks of whichever descriptor sorts first fill the budget.
-    let view = archive.question_view(&head, question, 4)?;
+    let view = archive.question(&head, question, 4, None)?;
     assert_eq!(view.unavailable_inputs, [missing].into());
     for descriptor in [first, second] {
         let file = view.records.iter().find(|r| r.id == descriptor).unwrap();
@@ -1458,7 +1458,7 @@ fn question_links_only_show_checked_readable_sources_within_budget() -> Result<(
         ],
     )?;
     let head = archive.snapshot("samples", Default::default())?;
-    let limited = archive.question_view(&head, question, 1)?;
+    let limited = archive.question(&head, question, 1, None)?;
     assert_eq!(limited.records[0].links, [link("source-input", first)]);
     assert!(
         limited
@@ -1466,13 +1466,13 @@ fn question_links_only_show_checked_readable_sources_within_budget() -> Result<(
             .contains(&QuestionCoverageReason::DependencyBudget)
     );
     assert!(limited.unavailable_inputs.is_empty());
-    let checked = archive.question_at(Some(head.id()?), question, 3)?;
+    let checked = archive.question(head.id()?, question, 3, None)?;
     assert_eq!(
         checked.records[0].links,
         [link("source-input", first), link("source-input", second)]
     );
     assert_eq!(checked.unavailable_inputs, [private].into());
-    let inspect = || archive.question_at(Some(head.id()?), mixed, 16);
+    let inspect = || archive.question(head.id()?, mixed, 16, None);
     let before = inspect()?;
     assert!(!before.limited_coverage);
     assert_eq!(
@@ -1499,7 +1499,7 @@ fn question_links_only_show_checked_readable_sources_within_budget() -> Result<(
         1
     );
     assert!(archive.resolve_head(head.id()?, second, "read").is_err());
-    let damaged = archive.question_at(Some(head.id()?), question, 3)?;
+    let damaged = archive.question(head.id()?, question, 3, None)?;
     assert_eq!(damaged.records[0].links, [link("source-input", first)]);
     assert_eq!(damaged.unavailable_inputs, [private, second].into());
     let after = inspect()?;
@@ -1566,7 +1566,7 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
             cells.grants().to_vec(),
         )?;
         let corrected = archive.snapshot_id("measurements", [old].into())?;
-        let impact = archive.impact_head(corrected, notice, 100, Some(policy))?;
+        let impact = archive.impact(corrected, notice, 100, Some(policy))?;
         assert_eq!(impact.correction_authority, Some(signature));
         assert_eq!(impact.by_kind["occurrence"], [observation].into());
         let inspect = |head: Id, budget| {
@@ -2246,11 +2246,19 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
     let head = snapshot.id()?.to_string();
     let target = claim.to_string();
     let before = fs::read(&path)?;
-    let page = cli.run(&["discover", &head, "--budget", "3"])?;
+    let page = cli.run(&["search", "--head", &head, "--inventory", "3"])?;
     let graph = cli.run(&["explain", &head, &target, "--budget", "3"])?;
     assert_eq!(page["after"], graph["unscanned"]["after"]);
     let cursor = page["after"].as_str().unwrap();
-    let next = cli.run(&["discover", &head, "--budget", "3", "--after", cursor])?;
+    let next = cli.run(&[
+        "search",
+        "--head",
+        &head,
+        "--inventory",
+        "3",
+        "--after",
+        cursor,
+    ])?;
     let graph = cli.run(&[
         "explain", &head, &target, "--budget", "3", "--after", cursor,
     ])?;
@@ -2276,8 +2284,8 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
                 command.extend(["--after", cursor]);
             }
             let received = cli.run(&command)?;
-            let expected = archive.argument_graph_page(&snapshot, claim, purpose, 3, 32, after)?;
-            assert_eq!(received, expected);
+            let expected = archive.argument_graph(&snapshot, claim, purpose, 3, 32, after)?;
+            assert_eq!(received, json!(expected));
             if received["unsearched"]
                 .as_array()
                 .unwrap()
@@ -2300,7 +2308,7 @@ fn compact_explanation_reads_the_same_records_as_the_materialized_view() -> Resu
     assert!(String::from_utf8_lossy(&zero.stderr).contains("positive page budget"));
     assert!(
         archive
-            .argument_graph(&snapshot, claim, "read", 0, 32)
+            .argument_graph(&snapshot, claim, "read", 0, 32, None)
             .is_err()
     );
     let invalid = cli.invoke(&["explain", &head, &target, "--after", &public.to_string()])?;
@@ -2878,10 +2886,10 @@ fn failed_inputs_leave_the_archive_absent() -> Result<()> {
         vec!["propose", &head, &head, "batch"],
         vec!["wire", "missing-input"],
         vec!["custody", "pull", "missing-origin", &head],
-        vec!["discover", &head, "--kind", "typo"],
+        vec!["search", "--head", &head, "--inventory", "typo"],
     ] {
         let issue = failure(&cli.invoke(&args)?)?;
-        if args.contains(&"--kind") {
+        if args.contains(&"--inventory") {
             assert_eq!(issue["code"], "invalid_arguments");
         }
         assert!(!db.exists(), "{args:?}");

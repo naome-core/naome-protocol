@@ -147,7 +147,10 @@ fn cli_follows_visible_history_and_keeps_exchange_and_signatures_pinned() -> Res
     let question = cli.run(&["question", &record, "--head", head])?;
     assert_eq!(question["head"], pinned);
     cli.reject(&["question", &record], "ambiguous_head_reference")?;
-    assert_eq!(cli.run(&["discover", head])?["ids"], json!([first]));
+    assert_eq!(
+        cli.run(&["search", "--head", head, "--inventory", "100"])?["ids"],
+        json!([first])
+    );
     assert_eq!(
         cli.run(&["custody", "head", head, "--manifest"])?["source"],
         "lab"

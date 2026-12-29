@@ -146,7 +146,7 @@ fn withdrawing_the_only_correction_report_leaves_the_claim_unresolved() -> Resul
     assert_eq!(receipt.result, Some(Standing::Unresolved));
     assert!(receipt.horizon_complete && receipt.frontier.is_empty());
     assert_eq!(receipt.applicable_notices, [correction, withdrawal].into());
-    let impact = archive.impact_head(current.id()?, withdrawal, 1000, Some(query.policy))?;
+    let impact = archive.impact(current.id()?, withdrawal, 1000, Some(query.policy))?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
     let head = current.id()?;
@@ -200,7 +200,7 @@ fn correction_warrants_follow_the_surviving_attestation_and_route_each_withdrawa
         [correction, first, second, correction_withdrawal].into()
     );
     for withdrawal in [first, second, correction_withdrawal] {
-        let impact = archive.impact_head(head, withdrawal, 1000, Some(query.policy))?;
+        let impact = archive.impact(head, withdrawal, 1000, Some(query.policy))?;
         assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
         assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
     }
@@ -231,7 +231,7 @@ fn question_follows_only_scoped_calibration_signatures_of_correction_notices() -
     let after = archive.snapshot("withdrawn signature", [before.id()?].into())?;
 
     for (head, withdrawn) in [(&before, false), (&after, true)] {
-        let view = archive.question_at(Some(head.id()?), question, 1000)?;
+        let view = archive.question(head.id()?, question, 1000, None)?;
         assert!(!view.limited_coverage);
         let contains = |id| view.records.iter().any(|row| row.id == id);
         assert!(contains(correction) && contains(valid));
@@ -525,7 +525,7 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
     let blocked = assess(&peer, &view, &separate)?;
     assert!(blocked.synthesis.is_none());
     assert!(blocked.applicable_notices.contains(&notice));
-    let impact = peer.impact_head(after, notice, 1000, Some(admitted))?;
+    let impact = peer.impact(after, notice, 1000, Some(admitted))?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     for id in [argument, receipt, delegated.arguments[0]] {
         assert!(
@@ -534,7 +534,7 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
         );
     }
     // Without admission the recipient has no basis for pruning the graph.
-    let conservative = peer.impact_head(after, notice, 1000, Some(declined))?;
+    let conservative = peer.impact(after, notice, 1000, Some(declined))?;
     assert!(conservative.by_kind["argument"].contains(&argument));
     let mut review = review_request(
         before,
@@ -557,7 +557,7 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
     let input_notice = withdraw(&db, reading)?;
     let gone = db.snapshot_id("withdrawn input", [after].into())?;
     peer.merge_head(&db, gone)?;
-    let affected = peer.impact_head(gone, input_notice, 1000, Some(admitted))?;
+    let affected = peer.impact(gone, input_notice, 1000, Some(admitted))?;
     for id in [argument, receipt, delegated.arguments[0]] {
         assert!(
             affected.by_kind.values().any(|ids| ids.contains(&id)),
@@ -709,7 +709,7 @@ fn ambiguous_calibration_cannot_decide_a_measurement() -> Result<()> {
     let assessment = assess(&archive, &head, query)?;
     assert_eq!(assessment.result, Some(Standing::Unresolved));
     assert!(!assessment.applicable_notices.contains(&notice));
-    let impact = archive.impact(&head, notice, 1000)?;
+    let impact = archive.impact(&head, notice, 1000, None)?;
     assert_eq!(impact.frontier, [notice].into());
     assert!(impact.by_kind.is_empty());
     Ok(())
@@ -736,7 +736,7 @@ fn shared_guarantees_do_not_extend_a_calibration_correction_to_a_later_event() -
     let head = archive.snapshot("corrected first event", [before.id()?].into())?;
     assert_standing(&archive, &head, first, Standing::Refuted)?;
     assert_standing(&archive, &head, &later, Standing::Supported)?;
-    let impact = archive.impact_head(head.id()?, correction, 1000, Some(first.policy))?;
+    let impact = archive.impact(head.id()?, correction, 1000, Some(first.policy))?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     assert!(impact.by_kind["argument"].contains(&first.arguments[0]));
     assert!(!impact.by_kind["argument"].contains(&later.arguments[0]));
@@ -1012,7 +1012,7 @@ fn scoped_withdrawal_preserves_other_measurement_modes_and_events() -> Result<()
         json!({"mode":"axial","interval":[3,5]}),
     )?;
     let after = archive.snapshot("limited withdrawal", [before.id()?].into())?;
-    let impact = archive.impact(&after, notice, after.objects.len())?;
+    let impact = archive.impact(&after, notice, after.objects.len(), None)?;
     assert!(impact.frontier.is_empty());
     support::assert_impact(&impact, "occurrence", outside_scope, false);
     for (mut query, affected) in measurements {
@@ -1105,7 +1105,7 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
             .contains("required notice applicability unknown")
     );
 
-    let impact = archive.impact(&after, notice, after.objects.len())?;
+    let impact = archive.impact(&after, notice, after.objects.len(), None)?;
     assert!(impact.frontier.is_empty());
     support::assert_impact(&impact, "argument", argument, true);
     assert!(!impact.by_kind["argument"].contains(&radial.arguments[0]));
@@ -1165,7 +1165,7 @@ fn direct_withdrawal_routes_affected_claims_and_arguments_without_a_prior_receip
         let mut members = before.objects.clone();
         members.extend([notice, signature]);
         let after = archive.seal_members(&before.source, before.parents.clone(), members)?;
-        let impact = archive.impact(&after, notice, after.objects.len())?;
+        let impact = archive.impact(&after, notice, after.objects.len(), None)?;
         assert!(impact.frontier.is_empty());
         support::assert_impact(&impact, kind, target, affected);
 
@@ -1204,7 +1204,7 @@ fn correction_evidence_withdrawals_use_the_measurement_context() -> Result<()> {
     assert_eq!(retained.applicable_notices, [correction].into());
     assert!(retained.visible_notices.contains(&outside));
 
-    let impact = archive.impact(&radial, outside, 1000)?;
+    let impact = archive.impact(&radial, outside, 1000, None)?;
     assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
     assert!(
         !impact
@@ -1299,7 +1299,7 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
     ] {
         let notice = withdrawal(&archive, reading, "restricted use", limits)?;
         let head = archive.snapshot("limited notice", [before.id()?].into())?;
-        let impact = archive.impact(&head, notice, head.objects.len())?;
+        let impact = archive.impact(&head, notice, head.objects.len(), None)?;
         assert!(impact.by_kind["argument"].contains(&query.arguments[0]));
         unresolved.insert(notice);
         let report = archive.assess_and_deposit_report(head.id()?, &query)?;
@@ -2127,9 +2127,9 @@ fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
         assert_eq!(receipt.applicable_notices.len(), 0, "surviving witness {i}");
         let notice = withdraw(&archive, *witness)?;
         let changed = archive.snapshot("published withdrawal", Default::default())?;
-        let impact = archive.impact_with_policy(&changed, notice, 1000, Some(policy))?;
+        let impact = archive.impact(&changed, notice, 1000, Some(policy))?;
         assert!(impact.frontier.is_empty() && impact.by_kind["argument"].contains(&arg));
-        let view = archive.question_view(&changed, question, 1000)?;
+        let view = archive.question(&changed, question, 1000, None)?;
         assert!(!view.limited_coverage);
         assert!(view.records.iter().any(|row| row.id == *witness));
         assert!(view.records.iter().any(|row| row.id == notice));
@@ -2222,7 +2222,7 @@ fn a_delegated_claim_cannot_reclassify_an_input_by_name() -> Result<()> {
             query.required_notices.push(notice);
             assert_standing(&peer, &after, &query, Standing::Unresolved)?;
         }
-        let impact = peer.impact(&after, notice, 1000)?;
+        let impact = peer.impact(&after, notice, 1000, None)?;
         assert!(impact.by_kind["argument"].contains(&argument));
         assert!(impact.by_kind["assessment"].contains(&receipt));
         let request = review_request(

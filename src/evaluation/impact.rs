@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind},
-    store::{Archive, InventoryReader, ReadBudget, Snapshot},
+    store::{Archive, InventoryReader, ReadBudget},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -17,37 +17,16 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Archive {
-    /// Route an exact-version input correction from a pinned head. Other notice types,
-    /// aliases and incompletely indexed horizons retain the general bounded scan.
-    pub fn impact_head(
-        &self,
-        head: Id,
+    /// Trace the scientific effects of a correction. Only an explicit recipient
+    /// policy can admit links between independently recorded calibrations.
+    pub fn impact<'a>(
+        &'a self,
+        pin: impl Into<crate::store::Inventory<'a>>,
         notice: Id,
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Impact> {
-        self.with_read_view(|| {
-            self.inventory_reader(head)?
-                .notice_impact(notice, budget, policy)
-        })
-    }
-
-    pub fn impact(&self, s: &Snapshot, notice: Id, budget: usize) -> Result<Impact> {
-        self.impact_with_policy(s, notice, budget, None)
-    }
-
-    /// Trace a correction. An explicit recipient policy admits physical identity
-    /// links between independently recorded calibrations at this snapshot.
-    pub fn impact_with_policy(
-        &self,
-        s: &Snapshot,
-        notice: Id,
-        budget: usize,
-        policy: Option<Id>,
-    ) -> Result<Impact> {
-        self.with_read_view(|| {
-            InventoryReader::materialized(self, s).notice_impact(notice, budget, policy)
-        })
+        self.with_read_view(|| self.inventory(pin)?.notice_impact(notice, budget, policy))
     }
 }
 

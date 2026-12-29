@@ -351,11 +351,9 @@ fn the_erratum_alone_cannot_establish_the_positive_reading() -> Result<()> {
         let imported = reader.merge_head(&author, head.id()?)?;
         let receipt = reader.assess_and_deposit(imported, &edition.query)?.1;
         assert!(receipt.horizon_complete && receipt.frontier.is_empty());
-        let reviews = reader.discover(
+        let reviews = reader.search_records(
             head,
-            Some(Kind::Assessment),
-            None,
-            None,
+            &naome_protocol::store::search::Filter::Kind(Kind::Assessment),
             "read",
             head.objects.len(),
             None,

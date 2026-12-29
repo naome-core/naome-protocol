@@ -404,9 +404,9 @@ fn impact_at_a_head_reads_only_the_needed_inventory_pages() -> Result<()> {
             .reset_status(rusqlite::StatementStatus::Run))
     };
     page_reads()?;
-    let materialized = archive.impact_with_policy(&archive.head(head)?, notice, 1, None)?;
+    let materialized = archive.impact(&archive.head(head)?, notice, 1, None)?;
     let full_reads = page_reads()?;
-    let paged = archive.impact_head(head, notice, 1, None)?;
+    let paged = archive.impact(head, notice, 1, None)?;
     let bounded_reads = page_reads()?;
     eprintln!("Impact inventory page reads: {bounded_reads} paged, {full_reads} materialized");
     assert_eq!(materialized, paged);

@@ -2777,7 +2777,7 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
         } else {
             assert_eq!(r.claim_standing(None)?, standing);
         }
-        let view = peer.question_view(&published, question, 1000)?;
+        let view = peer.question(&published, question, 1000, None)?;
         let entry = |id| view.records.iter().find(|r| r.id == id).unwrap();
         assert_eq!(entry(claim).text.as_deref(), Some(claim_text));
         assert_eq!(
@@ -2956,7 +2956,7 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
     assert!(result.applicable_notices.is_empty());
     assert!(result.dependencies.contains(&replacement));
     assert!(!result.dependencies.contains(&superseded));
-    let impact = db.impact_with_policy(&signed, notice, 10_000, Some(policy))?;
+    let impact = db.impact(&signed, notice, 10_000, Some(policy))?;
     assert!(!impact.by_kind["argument"].contains(&forwarded.arguments[0]));
     assert!(impact.by_kind["argument"].contains(&reused.arguments[0]));
     assert!(!impact.by_kind["assessment"].contains(&expected[0]));
@@ -3538,7 +3538,7 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
                 .chain([authority])
                 .collect(),
         )?;
-        let impact = db.impact_with_policy(&horizon, notice, 10_000, Some(admitted))?;
+        let impact = db.impact(&horizon, notice, 10_000, Some(admitted))?;
         assert!(impact.frontier.is_empty());
         Ok((notice, horizon, impact))
     };

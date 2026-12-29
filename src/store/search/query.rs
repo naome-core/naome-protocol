@@ -37,6 +37,10 @@ json_object! {
     #[derive(Debug, Clone)]
     pub struct SearchQuery {
         pub filter: Filter,
+        /// Bypass the local projection while retaining verified custody links.
+        /// Like the page budget this can change between calls.
+        #[serde(default, skip_serializing_if="std::ops::Not::not")]
+        pub scan: bool,
         /// Omit records already readable at this independently selected snapshot.
         #[serde(default, skip_serializing_if="Option::is_none")]
         pub since: Option<Id>,
@@ -310,7 +314,22 @@ impl FieldFilter {
 }
 
 impl Filter {
-    fn validate(&self, depth: usize, total: &mut usize) -> Result<()> {
+    pub(super) fn local(&self) -> Result<Self> {
+        self.validate(1, &mut 0, false)?;
+        ensure!(
+            serde_json::to_vec(self)?.len() <= crate::wire::MAX_BYTES,
+            SearchError::SearchLimit
+        );
+        serde_json::from_value(self.normalized()?).map_err(Into::into)
+    }
+
+    fn normalized(&self) -> Result<Value> {
+        let mut filter = serde_json::to_value(self)?;
+        unique_json::normalize(&mut filter)?;
+        Ok(filter)
+    }
+
+    fn validate(&self, depth: usize, total: &mut usize, links: bool) -> Result<()> {
         *total += 1;
         ensure!(
             depth <= MAX_DEPTH && *total <= MAX_CLAUSES,
@@ -323,14 +342,17 @@ impl Filter {
                     SearchError::InvalidSearch
                 );
                 for node in nodes {
-                    node.validate(depth + 1, total)?;
+                    node.validate(depth + 1, total, links)?;
                 }
             }
-            Self::Not(node) => node.validate(depth + 1, total)?,
+            Self::Not(node) => node.validate(depth + 1, total, links)?,
             Self::Link(link) => {
-                ensure!(link.role.as_deref() != Some(""), SearchError::InvalidSearch);
+                ensure!(
+                    links && link.role.as_deref() != Some(""),
+                    SearchError::InvalidSearch
+                );
                 if let Some(node) = &link.filter {
-                    node.validate(depth + 1, total)?;
+                    node.validate(depth + 1, total, links)?;
                 }
             }
             Self::Field(field) => {
@@ -360,6 +382,7 @@ impl SearchQuery {
     pub fn new(filter: Filter) -> Self {
         Self {
             filter,
+            scan: false,
             since: None,
             budget: default_budget(),
             byte_limit: default_byte_limit(),
@@ -378,7 +401,7 @@ impl SearchQuery {
                 && (1..=MAX_READ_BYTES).contains(&self.byte_limit),
             SearchError::SearchLimit
         );
-        self.filter.validate(1, &mut 0)?;
+        self.filter.validate(1, &mut 0, true)?;
         ensure!(
             serde_json::to_vec(self)?.len() <= MAX_QUERY_BYTES,
             SearchError::SearchLimit
@@ -395,8 +418,7 @@ impl SearchQuery {
     // directly by Rust callers, to the same canonical value as the cursor.
     pub(super) fn canonical_filter(&self) -> Result<(Id, Value)> {
         self.validate()?;
-        let mut filter = serde_json::to_value(&self.filter)?;
-        unique_json::normalize(&mut filter)?;
+        let filter = self.filter.normalized()?;
         let bytes = serde_json::to_vec(&("structural-search", &filter, self.since))?;
         Ok((Id::blob(&bytes), filter))
     }

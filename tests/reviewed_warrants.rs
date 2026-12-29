@@ -224,7 +224,7 @@ fn the_same_assess_command_explains_a_measurement_and_two_distinct_historical_cl
     )?;
     let mixed_query = query(opening, policy, &[watch_arg, uncited])?;
     let initial = db.snapshot_id("sources", Default::default())?;
-    let view = db.question_view(&db.head(initial)?, question, 1000)?;
+    let view = db.question(&db.head(initial)?, question, 1000, None)?;
     for (id, proposition) in [
         (order, "The council ordered the bridge opened on 1 June."),
         (opening, "The bridge opened on 1 June."),

@@ -383,7 +383,13 @@ fn opaque_records_travel_partial_search_reports_frontier_and_withdrawal_survives
     assert!(b.read(&s, id, "read").is_err());
     let limited = b.explain(&s, &[id], "read", 1, 10);
     assert!(limited.frontier.contains_key(&r.profile));
-    let page = b.discover(&s, None, None, None, "read", 1, None)?;
+    let page = b.search_records(
+        &s,
+        &naome_protocol::store::search::Filter::All(vec![]),
+        "read",
+        1,
+        None,
+    )?;
     assert_eq!((page.examined, page.excluded, page.after), (1, 1, None));
     assert!(page.ids.is_empty());
     b.withdraw(blob)?;

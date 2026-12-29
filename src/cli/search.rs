@@ -1,4 +1,8 @@
-use super::{Archive, Decision, Effect, FileRole, HeadRef, NextAction, PathBuf, load_json};
+use super::{
+    Archive, ArgumentRules, Decision, Effect, FileRole, HeadRef, NextAction, PathBuf, Quantity,
+    load_json,
+};
+use crate::store::RecordCursor;
 use crate::store::search::*;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -6,8 +10,14 @@ use serde_json::{Value, json};
 #[derive(clap::Args)]
 pub(super) struct SearchArguments {
     /// JSON file or - for stdin. Use specification --module search --resolve for the schema.
-    #[arg(add = FileRole::Json { schema: "SearchQuery" })]
-    query: PathBuf,
+    #[arg(add = FileRole::Json { schema: "SearchQuery" }, unless = &["inventory"], conflicts_with_all = ["inventory", "filter"])]
+    query: Option<PathBuf>,
+    /// Scan up to this many inventory records in ID order, including unreadable entries.
+    #[arg(long, add = Quantity("records", Some(1), None), conflicts_with_all = ["scan", "since"])]
+    inventory: Option<usize>,
+    /// Filter JSON file or - for stdin. Inventory pages allow all document-local tests, no links.
+    #[arg(long, needs = "inventory", add = FileRole::Json { schema: "Filter" })]
+    filter: Option<PathBuf>,
     /// Full head ID, unique registered prefix, @ or @SOURCE.
     #[arg(long, default_value = "@")]
     head: HeadRef,
@@ -16,25 +26,60 @@ pub(super) struct SearchArguments {
     #[arg(long)]
     since: Option<HeadRef>,
     /// Continue with the same search and pins, even after an empty filtered page.
-    #[arg(long, value_name = "HEAD/QUERY/VIEW/RECORD")]
-    after: Option<SearchCursor>,
+    #[arg(long, value_name = "CURSOR")]
+    after: Option<Position>,
     /// Scan the pinned inventory directly, ignoring all local search pages.
     #[arg(long)]
     scan: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Position {
+    Record(RecordCursor),
+    Hit(SearchCursor),
+}
+
+impl std::str::FromStr for Position {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        if s.matches('/').count() == 1 {
+            s.parse().map(Self::Record)
+        } else {
+            s.parse().map(Self::Hit)
+        }
+    }
+}
+
 pub(super) fn run(db: &Archive, args: SearchArguments, effect: Effect) -> Result<()> {
-    let mut query: SearchQuery = serde_json::from_slice(&load_json(&args.query, MAX_QUERY_BYTES)?)?;
+    if let Some(budget) = args.inventory {
+        let after = match args.after {
+            Some(Position::Record(cursor)) => Some(cursor),
+            None => None,
+            _ => return Err(SearchError::InvalidSearchCursor.into()),
+        };
+        let filter = match args.filter {
+            Some(path) => super::input(&path)?,
+            None => Filter::All(vec![]),
+        };
+        let page = db.at_head(&args.head, |head| {
+            db.search_records(head, &filter, "read", budget, after)
+        })?;
+        return effect.send(&page, Decision::inventory(&page));
+    }
+    let after = match args.after {
+        Some(Position::Hit(cursor)) => Some(cursor),
+        None => None,
+        _ => return Err(SearchError::InvalidSearchCursor.into()),
+    };
+    let path = args.query.ok_or(SearchError::InvalidSearch)?;
+    let mut query: SearchQuery = serde_json::from_slice(&load_json(&path, MAX_QUERY_BYTES)?)?;
     let page = db.at_head(&args.head, |head| {
         if let Some(since) = args.since {
             ensure!(query.since.is_none(), SearchError::InvalidSearch);
             query.since = Some(db.resolve_head_ref(&since)?);
         }
-        if args.scan {
-            db.search_inventory(head, &query, args.after)
-        } else {
-            db.search(head, &query, args.after)
-        }
+        query.scan |= args.scan;
+        db.search(head, &query, after)
     })?;
     let decision = if page.after.is_some() {
         Decision::page(page.after)

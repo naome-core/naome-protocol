@@ -73,7 +73,7 @@ impl Decision {
         }
     }
 
-    pub fn discovery(page: &store::Page) -> Self {
+    pub fn inventory(page: &store::Page) -> Self {
         if page.after.is_none() && page.excluded > 0 {
             Self::partial(NextAction::ObtainReadableInput)
         } else {

@@ -1,4 +1,5 @@
 #![cfg(feature = "cli")]
+use naome_protocol::store::search::Filter;
 pub mod support;
 
 use anyhow::Result;
@@ -203,6 +204,13 @@ fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -
     let allowed = db.document(&claim(1)?, support::audit_grant(&db)?)?;
     let denied = db.document(&claim(2)?, Id::blob(PUBLIC))?;
     let view = db.snapshot("discovery", Default::default())?;
+    db.index_search(view.id()?, false)?;
+    let local = Filter::Not(Box::new(Filter::Id(allowed)));
+    let denied_only = db.search_records(&view, &local, "audit", 7, None)?;
+    assert!(denied_only.ids.is_empty());
+    assert_eq!((denied_only.examined, denied_only.excluded), (2, 1));
+    let other = db.search_records(view.id()?, &local, "read", 7, None)?;
+    assert_eq!(other.ids, [denied]);
     let head = view.id()?;
     for (purpose, expected) in [("audit", vec![allowed]), ("other", vec![])] {
         assert!(db.read_head(head, denied, purpose).is_err());
@@ -210,9 +218,9 @@ fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -
             db.read_head(head, allowed, purpose).is_ok(),
             !expected.is_empty()
         );
-        let full = db.discover(&view, None, None, None, purpose, 7, None)?;
+        let full = db.search_records(&view, &Filter::All(vec![]), purpose, 7, None)?;
         assert_eq!(full.ids, expected);
-        let page = db.discover_head(head, None, None, None, purpose, 7, None)?;
+        let page = db.search_records(head, &Filter::All(vec![]), purpose, 7, None)?;
         assert_eq!(serde_json::to_value(page)?, serde_json::to_value(full)?);
     }
     let dir = tempfile::tempdir()?;
@@ -226,7 +234,7 @@ fn paged_and_materialized_discovery_apply_the_same_record_and_profile_rights() -
     let peer = Archive::open_for_read(&file)?;
     assert!(peer.read_head(head, allowed, "audit").is_err());
     assert_eq!(
-        peer.discover_head(head, None, None, None, "audit", 7, None)?
+        peer.search_records(head, &Filter::All(vec![]), "audit", 7, None)?
             .excluded,
         2
     );
@@ -253,12 +261,16 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
     let mut records_examined = 0;
     let mut pages = 0;
     loop {
-        let full = db.discover(&snapshot, None, Some("point page"), None, "read", 7, cursor)?;
-        let page = db.discover_head(
+        let full = db.search_records(
+            &snapshot,
+            &Filter::Subject("point page".into()),
+            "read",
+            7,
+            cursor,
+        )?;
+        let page = db.search_records(
             snapshot.id()?,
-            None,
-            Some("point page"),
-            None,
+            &Filter::Subject("point page".into()),
             "read",
             7,
             cursor,
@@ -281,7 +293,7 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
         .rfind(|id| id.is_record())
         .unwrap();
     let cursor = naome_protocol::store::RecordCursor { head, record: last };
-    let page = db.discover_head(head, None, None, None, "read", 1, Some(cursor))?;
+    let page = db.search_records(head, &Filter::All(vec![]), "read", 1, Some(cursor))?;
     assert_eq!((page.examined, page.after), (0, None));
     for invalid in [
         naome_protocol::store::RecordCursor {
@@ -298,11 +310,11 @@ fn bounded_discovery_matches_the_materialized_inventory_at_every_cursor() -> Res
         },
     ] {
         for error in [
-            db.discover_head(head, None, None, None, "read", 1, Some(invalid))
+            db.search_records(head, &Filter::All(vec![]), "read", 1, Some(invalid))
                 .unwrap_err(),
-            db.discover(&snapshot, None, None, None, "read", 1, Some(invalid))
+            db.search_records(&snapshot, &Filter::All(vec![]), "read", 1, Some(invalid))
                 .unwrap_err(),
-            db.argument_graph_page(&snapshot, last, "read", 1, 4, Some(invalid))
+            db.argument_graph(&snapshot, last, "read", 1, 4, Some(invalid))
                 .unwrap_err(),
         ] {
             assert_eq!(

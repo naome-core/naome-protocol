@@ -21,7 +21,7 @@ Use the snapshot ID in the second command’s `data` field in place of `SNAPSHOT
 nao extract SNAPSHOT_ID study.nao
 nao --db study.nao open SNAPSHOT_ID
 nao --db lab.nao merge --source study.nao SNAPSHOT_ID
-nao --db lab.nao discover SNAPSHOT_ID --kind descriptor
+echo '{"filter":{"kind":"descriptor"}}' | nao --db lab.nao search - --head SNAPSHOT_ID
 ```
 
 Select a working file with `--db` or set `NAO_ARCHIVE` to an absolute path. Use `nao describe` for the JSON command tree, `nao describe extract` for one operation or `nao COMMAND --help` for usage and options. Read `status`, `next_action`, `effect` and `data` in each JSON result.

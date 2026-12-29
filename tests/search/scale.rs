@@ -156,8 +156,14 @@ fn measure() -> Result<()> {
             json!({"scan":case.name,"hits":case.expected.len(),"examined":examined,"calls":calls})
         );
     }
-    sample(&path, "discover", rounds, |db| {
-        let page = db.discover_head(head, None, Some("trial 19"), None, "read", size, None)?;
+    sample(&path, "inventory", rounds, |db| {
+        let page = db.search_records(
+            head,
+            &Filter::Subject("trial 19".into()),
+            "read",
+            size,
+            None,
+        )?;
         assert!(page.after.is_none() && page.excluded == 0);
         assert_eq!(page.ids, cases[0].expected);
         Ok((page.examined, 1))

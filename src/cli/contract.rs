@@ -1,5 +1,5 @@
 //! Attach semantics to the same parser nodes that accept each invocation.
-use super::{CommandFailure, Id, Kind, MAX_BYTES, PublicKey, session};
+use super::{CommandFailure, Id, MAX_BYTES, PublicKey, session};
 use anyhow::{Context, Result};
 use clap::{
     Arg, ArgAction, ArgMatches, Command,
@@ -611,10 +611,10 @@ fn value_type(arg: &Arg) -> Result<ArgumentType> {
     }
     types!(
         crate::comparison::ComparisonRule=>"string",
-        crate::store::search::SearchCursor=>"search_cursor",
+        super::search::Position=>"search_position",
         super::HeadRef=>"head_ref",super::RecordRef=>"record_ref",
         Id=>"id",String=>"string",std::path::PathBuf=>"path",u64=>"u64",usize=>"usize",
-        PublicKey=>"public_key",Kind=>"kind",crate::store::RecordCursor=>"record_cursor",
+        PublicKey=>"public_key",crate::store::RecordCursor=>"record_cursor",
     );
     anyhow::bail!("unclassified parser type for {}", arg.get_id())
 }

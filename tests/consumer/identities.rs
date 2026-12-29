@@ -275,8 +275,18 @@ fn structural_search_uses_the_same_exact_numbers_with_consumer_features() -> Res
     let first = db.search(pin, &q, None)?;
     assert_eq!(first.hits[0].id, id);
     db.index_search(pin, false)?;
-    let decoded = serde_json::from_slice(&serde_json::to_vec(&q)?)?;
+    let mut decoded: SearchQuery = serde_json::from_slice(&serde_json::to_vec(&q)?)?;
     let again = db.search(pin, &decoded, None)?;
+    let snapshot = db.head(pin)?;
+    let records = db.search_records(&snapshot, &decoded.filter, "read", 1, None)?;
+    assert_eq!(
+        (records.ids, records.excluded, records.after),
+        (vec![id], 0, None)
+    );
+    decoded.scan = true;
+    let direct = db.search(pin, &decoded, None)?;
+    assert_eq!(direct.query, again.query);
+    assert_eq!(direct.hits, again.hits);
     assert_eq!(first.query, again.query);
     assert_eq!(first.hits, again.hits);
     Ok(())

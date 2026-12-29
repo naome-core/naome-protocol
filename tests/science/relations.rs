@@ -172,9 +172,9 @@ fn one_relation_filters_navigation_binds_typed_data_and_tests_an_edge() -> Resul
     let other = Archive::memory()?;
     other.merge_head(&study.db, view.id()?)?;
     for db in [&study.db, &other] {
-        let plain = db.question_at(Some(head), question, 1000)?;
+        let plain = db.question(head, question, 1000, None)?;
         assert_eq!(plain.records.len(), 1);
-        let selected = db.question_with_policy(Some(head), question, 1000, Some(policy))?;
+        let selected = db.question(head, question, 1000, Some(policy))?;
         assert!(!selected.limited_coverage);
         assert_eq!(selected.relations.len(), 3);
         assert!(
@@ -221,7 +221,7 @@ fn one_relation_filters_navigation_binds_typed_data_and_tests_an_edge() -> Resul
         .snapshot_id("invalid quantity", Default::default())?;
     let view = study
         .db
-        .question_with_policy(Some(incomplete), question, 1000, Some(policy))?;
+        .question(incomplete, question, 1000, Some(policy))?;
     assert!(view.limited_coverage && view.relations.len() == 3);
     assert_eq!(view.relation_problems, [ProblemCode::Invalid].into());
     #[cfg(feature = "cli")]
@@ -390,7 +390,7 @@ fn independent_readings_of_the_same_role_and_linked_responses() -> Result<()> {
     let peer = Archive::memory()?;
     peer.merge_head(&study.db, snapshot.id()?)?;
     for db in [&study.db, &peer] {
-        let view = db.question_with_policy(Some(head), question, 1000, Some(policy))?;
+        let view = db.question(head, question, 1000, Some(policy))?;
         assert!(view.limited_coverage);
         assert!(view.records.iter().any(|r| r.id == answer));
         let count = |id| view.relations.iter().filter(|m| m.definition == id).count();
@@ -528,13 +528,13 @@ fn an_observation_unit_uses_the_question_definition_cache() -> Result<()> {
             // Six definition requests, candidate, condition and numeric field,
             // unit, three instructions and constant unit. A new unit also
             // requests the already bound quantity once.
-            let limited = db.question_with_policy(Some(head), q, operations - 1, Some(policy))?;
+            let limited = db.question(head, q, operations - 1, Some(policy))?;
             assert!(
                 limited.relations.is_empty() && limited.coverage_reasons.contains(&RelationUnknown)
             );
             assert_eq!(limited.relation_problems, [ProblemCode::Budget].into());
             assert_eq!(limited.relation_operations, Some(operations - 1));
-            let exact = db.question_with_policy(Some(head), q, operations, Some(policy))?;
+            let exact = db.question(head, q, operations, Some(policy))?;
             assert!(
                 !exact.coverage_reasons.contains(&RelationUnknown),
                 "{value} at {operations}"
@@ -554,9 +554,7 @@ fn an_observation_unit_uses_the_question_definition_cache() -> Result<()> {
         )?;
         let head = study.db.snapshot_id("count twice", [head].into())?;
         // The second edge costs eight operations in either unit.
-        let two = study
-            .db
-            .question_with_policy(Some(head), q, operations + 8, Some(policy))?;
+        let two = study.db.question(head, q, operations + 8, Some(policy))?;
         assert_eq!(two.relation_operations, Some(operations + 8));
         assert!(!two.coverage_reasons.contains(&RelationUnknown));
         assert_eq!(
@@ -566,9 +564,7 @@ fn an_observation_unit_uses_the_question_definition_cache() -> Result<()> {
                 .collect::<std::collections::BTreeSet<_>>(),
             [sample, second].into()
         );
-        let short = study
-            .db
-            .question_with_policy(Some(head), q, operations + 7, Some(policy))?;
+        let short = study.db.question(head, q, operations + 7, Some(policy))?;
         assert!(short.coverage_reasons.contains(&RelationUnknown) && short.relations.len() == 1);
         #[cfg(feature = "cli")]
         check_routing(&study.db, &short, operations + 7, "increase_budget")?;

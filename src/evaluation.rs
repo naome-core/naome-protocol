@@ -36,9 +36,7 @@ use dependency_correction::{
     correction_keys,
 };
 pub use impact::Impact;
-#[cfg(feature = "cli")]
-pub(crate) use inventory::ArgumentGraph;
-pub use inventory::UnscannedRecords;
+pub use inventory::{ArgumentGraph, UnscannedRecords};
 pub(crate) use inventory::{EvidenceView, ReadInventory};
 pub use open_tasks::{OpenTaskKey, OpenTasks};
 pub use question::{

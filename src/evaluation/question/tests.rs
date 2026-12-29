@@ -52,10 +52,10 @@ fn question_budget_bounds_forward_blob_probes() -> Result<()> {
     )?;
     let question = archive.document(&document, Id::blob(PUBLIC))?;
     let snapshot = archive.snapshot("dependency budget", Default::default())?;
-    let report = archive.question_view(&snapshot, question, 1)?;
+    let report = archive.question(&snapshot, question, 1, None)?;
     assert_eq!(report.unavailable_inputs, [members[0]].into());
     assert!(report.limited_coverage);
-    let report = archive.question_view(&snapshot, question, members.len())?;
+    let report = archive.question(&snapshot, question, members.len(), None)?;
     assert_eq!(report.unavailable_inputs, members.into_iter().collect());
     Ok(())
 }

@@ -196,7 +196,7 @@ fn signed_native_links_must_match_the_recorded_query_and_evidence() -> Result<()
     let peer = Archive::memory()?;
     peer.merge_head(&db, cut)?;
     let view = peer.head(cut)?;
-    let reports = peer.question_view(&view, question, 1000)?;
+    let reports = peer.question(&view, question, 1000, None)?;
     for (change, id, delegated) in cases {
         assert_eq!(
             peer.replay_assessment(&view, id)?.matches,

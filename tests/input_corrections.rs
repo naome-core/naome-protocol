@@ -188,7 +188,7 @@ fn a_rule_cannot_read_a_corrected_observation_through_an_audit_role() -> Result<
             assert_eq!(old.result, Some(Standing::Supported));
             assert_eq!(current.applicable_notices, [notice].into());
             assert!(old.dependencies.contains(&source));
-            let impact = db.impact_head(after, notice, 1000, Some(policy))?;
+            let impact = db.impact(after, notice, 1000, Some(policy))?;
             assert!(impact.by_kind["argument"].contains(&arg));
         } else {
             for result in [old, current] {
@@ -332,8 +332,8 @@ fn mixed_notice_impact_keeps_explicit_targets_independent_of_calibration_limits(
             vec![link("target", target), link("calibration", calibration)],
         )?;
         let head = archive.snapshot("instrument correction", Default::default())?;
-        let impact = archive.impact_head(head.id()?, notice, 1000, None)?;
-        assert_eq!(impact, archive.impact(&head, notice, 1000)?);
+        let impact = archive.impact(head.id()?, notice, 1000, None)?;
+        assert_eq!(impact, archive.impact(&head, notice, 1000, None)?);
         assert!(impact.frontier.is_empty() && impact.unscanned.is_none());
         let mut expected = std::collections::BTreeMap::from([
             ("claim".into(), [target].into()),
@@ -401,7 +401,7 @@ fn input_corrections_always_use_source_version_authority() -> Result<()> {
         peer.merge_head(&archive, head.id()?)?;
         let expected_authority = (expected == Standing::Unresolved).then_some(signature);
         for db in [&archive, &peer] {
-            let impact = db.impact_head(head.id()?, notice, query.budget, Some(query.policy))?;
+            let impact = db.impact(head.id()?, notice, query.budget, Some(query.policy))?;
             assert_eq!(impact.correction_authority, expected_authority);
         }
         assert!(receipt.horizon_complete && receipt.visible_notices.contains(&notice));
@@ -598,7 +598,7 @@ fn run_profile(archive: &Archive, mut grants: Vec<Link>, cases: [Value; 4]) -> R
         assert!(!result.applicable_notices.contains(&notice));
         assert_eq!(
             archive
-                .impact_with_policy(&untrusted, notice, 1000, Some(policy))?
+                .impact(&untrusted, notice, 1000, Some(policy))?
                 .correction_authority,
             None
         );
@@ -632,9 +632,9 @@ fn run_profile(archive: &Archive, mut grants: Vec<Link>, cases: [Value; 4]) -> R
         .collect(),
     )?;
     assert!(!amended_head.objects.contains(&missing));
-    let impact = archive.impact_with_policy(&amended_head, admitted, 1000, Some(policy))?;
+    let impact = archive.impact(&amended_head, admitted, 1000, Some(policy))?;
     assert_eq!(
-        archive.impact_head(amended_head.id()?, admitted, 1000, Some(policy))?,
+        archive.impact(amended_head.id()?, admitted, 1000, Some(policy))?,
         impact
     );
     assert!(impact.frontier.is_empty());
@@ -775,7 +775,7 @@ fn malformed_authorized_notice_cannot_block_unrelated_assessment() -> Result<()>
     let result = assess(&archive, &after, &query)?;
     assert_eq!(result.result, Some(Standing::Supported));
     assert!(result.horizon_complete && result.frontier.is_empty());
-    let impact = archive.impact_with_policy(&after, notice, 1000, Some(query.policy))?;
+    let impact = archive.impact(&after, notice, 1000, Some(query.policy))?;
     assert!(impact.by_kind.is_empty());
     assert_eq!(
         impact.needs_reassessment["argument"],
@@ -871,13 +871,13 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
         let receipt = assess(&archive, snapshot, query)?;
         assert_eq!(receipt.result, Some(Standing::Supported));
         assert!(receipt.horizon_complete && receipt.frontier.is_empty());
-        let impact =
-            archive.impact_with_policy(snapshot, notice, query.budget, Some(query.policy))?;
+        let impact = archive.impact(snapshot, notice, query.budget, Some(query.policy))?;
         assert_eq!(impact.correction_authority, Some(signature));
         assert!(impact.frontier.is_empty());
         assert!(impact.outside_scope["argument"].contains(&query.arguments[0]));
-        let graph = archive.argument_graph(snapshot, query.target, "read", query.budget, 48)?;
-        assert_eq!(graph["unsearched"], json!([]));
+        let graph =
+            archive.argument_graph(snapshot, query.target, "read", query.budget, 48, None)?;
+        assert!(graph.unsearched.is_empty());
         Ok(())
     };
     verify(&original, &query)?;
@@ -905,7 +905,7 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
     assert_eq!(limited.frontier.len(), 1);
     assert!(limited.frontier.iter().all(|id| id.is_record()));
     let next = *limited.frontier.first().unwrap();
-    let routed = archive.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?;
+    let routed = archive.impact(&larger, notice, query.budget, Some(query.policy))?;
     assert!(
         routed.unscanned.is_none()
             && routed.outside_scope["argument"].contains(&query.arguments[0])
@@ -913,13 +913,13 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
     let peer = Archive::memory()?;
     peer.merge_head(&archive, larger.id()?)?;
     assert_eq!(
-        peer.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?,
+        peer.impact(&larger, notice, query.budget, Some(query.policy))?,
         routed
     );
     // An incomplete disclosure cannot assume complete reverse links. Exercise every
     // prefix of its unindexed scan without removing any scientific record.
     let peer = support::without(&archive, &larger, &[omitted])?;
-    let impact = peer.impact_with_policy(&larger, notice, query.budget, Some(query.policy))?;
+    let impact = peer.impact(&larger, notice, query.budget, Some(query.policy))?;
     assert_eq!(impact.snapshot, larger.id()?);
     assert_eq!(impact.unscanned.unwrap().next, next);
     // ID order can change as the cited definitions change. Derive the
@@ -932,7 +932,7 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
         .filter(|id| id.is_record())
         .enumerate()
     {
-        let partial = peer.impact_with_policy(&larger, notice, n, Some(query.policy))?;
+        let partial = peer.impact(&larger, notice, n, Some(query.policy))?;
         assert_eq!(partial.unscanned.unwrap().next, id);
         assert_eq!(partial.frontier, pending);
         assert!(partial.correction_authority.is_none() && partial.outside_scope.is_empty());
@@ -951,16 +951,23 @@ fn unrelated_payloads_do_not_spend_the_notice_and_impact_record_budget() -> Resu
     assert!(impact.outside_scope.is_empty());
     assert!(impact.correction_authority.is_none());
 
-    let page =
-        archive.argument_graph_page(&larger, query.target, "read", query.budget, 48, None)?;
-    assert_eq!(page["unsearched"], json!([]));
-    assert_eq!(page["unscanned"]["next"], json!(next));
-    let after = serde_json::from_value(page["unscanned"]["after"].clone())?;
-    let rest = archive.argument_graph_page(&larger, query.target, "read", 1, 48, Some(after))?;
-    assert_eq!(rest["unsearched"], json!([]));
-    assert!(rest["unscanned"].is_null());
-    let graph = archive.argument_graph(&larger, query.target, "read", query.budget, 48)?;
-    assert_eq!(graph, page);
+    let page = archive.argument_graph(&larger, query.target, "read", query.budget, 48, None)?;
+    assert!(page.unsearched.is_empty());
+    let rest = page.unscanned.unwrap();
+    assert_eq!(rest.next, next);
+    let tail = archive.argument_graph(
+        &larger,
+        query.target,
+        "read",
+        1,
+        48,
+        Some(rest.after.unwrap()),
+    )?;
+    assert!(tail.unsearched.is_empty());
+    assert!(tail.unscanned.is_none());
+    let graph =
+        archive.argument_graph(larger.id()?, query.target, "read", query.budget, 48, None)?;
+    assert_eq!(json!(graph), json!(page));
     Ok(())
 }
 
@@ -993,34 +1000,31 @@ fn indexed_input_review_stays_inside_the_candidate_budget() -> Result<()> {
     let rebuilt = Archive::memory()?;
     rebuilt.merge_head(&a, s.id()?)?;
     assert!(offline.custody_head(s.id()?).is_err());
-    let expected = offline.impact_with_policy(&s, notice, 2000, Some(policy))?;
-    assert!(a.impact(&s, notice, 16)?.needs_reassessment["occurrence"].contains(&read));
+    let expected = offline.impact(&s, notice, 2000, Some(policy))?;
+    assert!(a.impact(&s, notice, 16, None)?.needs_reassessment["occurrence"].contains(&read));
     assert!(
         offline
-            .impact_head(s.id()?, notice, 1000, Some(policy))?
+            .impact(s.id()?, notice, 1000, Some(policy))?
             .unscanned
             .is_some()
     );
     assert!(expected.by_kind["occurrence"].contains(&read));
     for budget in [0, 1, 16, 1000] {
         assert_eq!(
-            offline.impact_head(s.id()?, notice, budget, None)?,
-            offline.impact(&s, notice, budget)?
+            offline.impact(s.id()?, notice, budget, None)?,
+            offline.impact(&s, notice, budget, None)?
         );
     }
     for budget in [16, 1000] {
-        let routed = a.impact_head(s.id()?, notice, budget, Some(policy))?;
+        let routed = a.impact(s.id()?, notice, budget, Some(policy))?;
         assert_eq!(routed, expected);
         assert_eq!(
-            rebuilt.impact_head(s.id()?, notice, budget, Some(policy))?,
+            rebuilt.impact(s.id()?, notice, budget, Some(policy))?,
             expected
         );
-        assert_eq!(
-            routed,
-            a.impact_with_policy(&s, notice, budget, Some(policy))?
-        );
+        assert_eq!(routed, a.impact(&s, notice, budget, Some(policy))?);
     }
-    assert!(offline.impact(&s, notice, 16)?.unscanned.is_some());
+    assert!(offline.impact(&s, notice, 16, None)?.unscanned.is_some());
     Ok(())
 }
 
@@ -1057,12 +1061,9 @@ fn compact_explanation_pages_can_match_notices_to_other_pages_dependencies() -> 
         ],
     )?;
     let snapshot = a.snapshot("study", Default::default())?;
-    let full = a.argument_graph(&snapshot, claim, "read", 100, 48)?;
-    assert_eq!(full["candidate_notices"], json!(expected));
-    assert_eq!(
-        full["notice_targets"][citation.to_string()],
-        json!([unrelated])
-    );
+    let full = a.argument_graph(&snapshot, claim, "read", 100, 48, None)?;
+    assert!(full.candidate_notices.iter().eq(&expected));
+    assert_eq!(full.notice_targets[&citation], [unrelated].into());
     #[cfg(feature = "cli")]
     {
         let cli = support::run_json(
@@ -1078,30 +1079,26 @@ fn compact_explanation_pages_can_match_notices_to_other_pages_dependencies() -> 
                 "48",
             ],
         )?;
-        assert_eq!(cli, full);
+        assert_eq!(cli, json!(full));
     }
     let mut visited = BTreeSet::<Id>::new();
     let mut links = BTreeMap::<Id, BTreeSet<Id>>::new();
     let mut after = None;
     loop {
-        let page = a.argument_graph_page(&snapshot, claim, "read", 8, 48, after)?;
-        visited.extend(serde_json::from_value::<Vec<Id>>(
-            page["dependencies"]["visited"].clone(),
-        )?);
-        links.extend(serde_json::from_value::<BTreeMap<Id, BTreeSet<Id>>>(
-            page["notice_targets"].clone(),
-        )?);
-        if page["unscanned"].is_null() {
+        let page = a.argument_graph(&snapshot, claim, "read", 8, 48, after)?;
+        visited.extend(page.dependencies.visited);
+        links.extend(page.notice_targets);
+        let Some(rest) = page.unscanned else {
             break;
-        }
-        after = serde_json::from_value(page["unscanned"]["after"].clone())?;
+        };
+        after = rest.after;
     }
     let matches: Vec<_> = links
         .iter()
         .filter(|(_, targets)| !targets.is_disjoint(&visited))
-        .map(|(id, _)| id)
+        .map(|(id, _)| *id)
         .collect();
-    assert_eq!(json!(matches), full["candidate_notices"]);
+    assert_eq!(matches, full.candidate_notices);
     Ok(())
 }
 
@@ -1267,7 +1264,7 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
         Some(&coverage_signature)
     );
 
-    let impact = receiver.impact_with_policy(
+    let impact = receiver.impact(
         &pinned,
         notice,
         outside_query.budget,
@@ -1342,7 +1339,7 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
     )?;
     let malformed_head = archive.snapshot("selector forms", Default::default())?;
     for (notice, input) in [(row_notice, malformed), (invalid_notice, disjoint)] {
-        let impact = archive.impact_with_policy(&malformed_head, notice, 1000, Some(policy))?;
+        let impact = archive.impact(&malformed_head, notice, 1000, Some(policy))?;
         assert!(
             impact
                 .needs_reassessment
@@ -1382,19 +1379,23 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
         b"Folio and column coordinates in the critical edition."
     );
     for db in [&archive, &receiver] {
-        assert!(db.impact(&head, row_notice, 1000)?.outside_scope.is_empty());
-        let impact = db.impact_with_policy(&head, row_notice, 1000, Some(policy))?;
+        assert!(
+            db.impact(&head, row_notice, 1000, None)?
+                .outside_scope
+                .is_empty()
+        );
+        let impact = db.impact(&head, row_notice, 1000, Some(policy))?;
         assert_eq!(impact.by_kind["occurrence"], [row].into());
         assert_eq!(impact.outside_scope["occurrence"], [disjoint].into());
         assert_eq!(
             impact.needs_reassessment["occurrence"],
             [unbound, misbound, local, other, custom].into()
         );
-        let impact = db.impact_with_policy(&head, time_notice, 1000, Some(policy))?;
+        let impact = db.impact(&head, time_notice, 1000, Some(policy))?;
         assert_eq!(impact.by_kind["occurrence"], [local].into());
         assert!(impact.needs_reassessment["occurrence"].contains(&other));
         for notice in [custom_notice, misbound_notice] {
-            let impact = db.impact_with_policy(&head, notice, 1000, Some(policy))?;
+            let impact = db.impact(&head, notice, 1000, Some(policy))?;
             assert!(impact.by_kind.is_empty() && impact.outside_scope.is_empty());
             assert_eq!(impact.needs_reassessment["occurrence"].len(), 7);
         }
@@ -1402,7 +1403,7 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
 
     // A definition record is immutable. Withdraw its actual source material.
     receiver.withdraw(receiver.read(&head, rows, "read")?.one("source-input")?)?;
-    let impact = receiver.impact_with_policy(&head, row_notice, 1000, Some(policy))?;
+    let impact = receiver.impact(&head, row_notice, 1000, Some(policy))?;
     assert!(impact.by_kind.is_empty() && impact.outside_scope.is_empty());
     assert!(impact.needs_reassessment["occurrence"].contains(&disjoint));
     Ok(())
@@ -1487,7 +1488,7 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     let after = db.snapshot("corrected chart", [original.id()?].into())?;
     let peer = Archive::memory()?;
     peer.merge_head(&db, after.id()?)?;
-    let impact = peer.impact_with_policy(&after, notice, 1000, Some(policy))?;
+    let impact = peer.impact(&after, notice, 1000, Some(policy))?;
     assert_eq!(impact.correction_authority, Some(signature));
     assert!(impact.frontier.is_empty());
     // Withdrawing the whole source also follows mappings in the unscoped report.
@@ -1499,7 +1500,7 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     sign(&db, withdrawal, SCOPE, "notice", ISSUER)?;
     let withdrawn = db.snapshot("withdrawn chart", [after.id()?].into())?;
     peer.merge_head(&db, withdrawn.id()?)?;
-    let whole_table = peer.impact_with_policy(&withdrawn, withdrawal, 1000, Some(policy))?;
+    let whole_table = peer.impact(&withdrawn, withdrawal, 1000, Some(policy))?;
     for (n, transform, query, count_query) in cases {
         let arg = query.arguments[0];
         let reading = peer.read(&after, arg, "read")?.one("reading")?;
@@ -1607,11 +1608,8 @@ fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()>
                 )?;
                 let peer = Archive::memory()?;
                 peer.merge_head(&db, checked.id()?)?;
-                let routed = db.impact_head(checked.id()?, notice, 1000, Some(policy))?;
-                assert_eq!(
-                    routed,
-                    peer.impact_with_policy(&checked, notice, 1000, Some(policy))?
-                );
+                let routed = db.impact(checked.id()?, notice, 1000, Some(policy))?;
+                assert_eq!(routed, peer.impact(&checked, notice, 1000, Some(policy))?);
                 let active = seed == ISSUER && input != old;
                 let group = if active {
                     &routed.needs_reassessment
@@ -1673,11 +1671,8 @@ fn the_steps_for_all_uses_of_a_correction_share_one_bound() -> Result<()> {
         // Three definition requests and one reported correction. Each
         // use takes one reported value, one call and three instructions.
         for steps in [bound - 1, bound] {
-            let impact = a.impact_head(head.id()?, notice, steps, Some(policy))?;
-            assert_eq!(
-                impact,
-                b.impact_with_policy(&head, notice, steps, Some(policy))?
-            );
+            let impact = a.impact(head.id()?, notice, steps, Some(policy))?;
+            assert_eq!(impact, b.impact(&head, notice, steps, Some(policy))?);
             assert!(impact.unscanned.is_none() && impact.by_kind.is_empty());
             assert_eq!(impact.needs_reassessment.is_empty(), steps == bound);
             let uses = impact

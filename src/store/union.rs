@@ -179,7 +179,7 @@ mod tests {
         assert!(archive.inventory_reader(source)?.readable(member).is_err());
         assert_eq!(
             archive
-                .question_at(Some(source), question, 16)?
+                .question(source, question, 16, None)?
                 .unavailable_inputs,
             [member].into()
         );

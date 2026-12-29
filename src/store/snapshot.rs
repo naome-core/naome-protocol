@@ -1,6 +1,6 @@
 //! Snapshot identity, local catalog storage, and scoped manifest reads.
 use super::{
-    AccessUse, Archive, ArchiveError, ArchiveLimits, ObjectAvailability, Page, RecordCursor,
+    AccessUse, Archive, ArchiveError, ArchiveLimits, ObjectAvailability, RecordCursor,
     UnscannedRecords,
 };
 use crate::store::scalar;
@@ -106,6 +106,25 @@ impl Snapshot {
             .into_iter()
             .flatten()
             .copied()
+    }
+}
+
+/// Select a paged head or use a verified snapshot with its enclosing access constraints.
+#[derive(Clone, Copy)]
+pub enum Inventory<'a> {
+    Head(Id),
+    Snapshot(&'a Snapshot),
+}
+
+impl From<Id> for Inventory<'_> {
+    fn from(head: Id) -> Self {
+        Self::Head(head)
+    }
+}
+
+impl<'a> From<&'a Snapshot> for Inventory<'a> {
+    fn from(view: &'a Snapshot) -> Self {
+        Self::Snapshot(view)
     }
 }
 
@@ -570,57 +589,40 @@ impl<'a> InventoryReader<'a> {
         Ok(unscanned)
     }
 
-    pub(super) fn discover(
+    /// Visit each authenticated position once, including unreadable records.
+    /// The profile is a separate member and must prove its own access.
+    pub(crate) fn scan_documents(
         &self,
-        kind: Option<crate::profile::Kind>,
-        subject: Option<&str>,
-        scope: Option<&str>,
-        purpose: &str,
-        budget: usize,
         after: Option<RecordCursor>,
-    ) -> Result<Page> {
-        ensure!(budget > 0, super::ArchiveError::InvalidPageBudget);
-        let mut page = Page {
-            head: self.id()?,
-            ids: Vec::new(),
-            after: None,
-            examined: 0,
-            excluded: 0,
-            ranking: "ascending content identifier",
-            source: self.source().to_owned(),
-        };
-        let unscanned = self.scan_records(after, budget, |id| {
-            page.examined += 1;
-            match self.read_discovered(id, purpose) {
-                Ok(d)
-                    if kind.is_none_or(|k| k == d.kind)
-                        && subject.is_none_or(|t| t == d.subject)
-                        && scope.is_none_or(|t| t == d.scope) =>
-                {
-                    page.ids.push(id)
+        budget: usize,
+        purpose: &str,
+        mut visit: impl FnMut(Id, Result<Document>) -> Result<()>,
+    ) -> Result<Option<UnscannedRecords>> {
+        self.scan_records(after, budget, |id| {
+            let read = Archive::read_document_for(id, purpose, |key, usage| {
+                if key == id {
+                    self.resolve_visited(key, AccessUse::Purpose(usage))
+                } else {
+                    self.resolve_for(key, usage)
                 }
-                Err(_) => page.excluded += 1,
-                _ => {}
-            }
+            });
+            visit(id, read)?;
             Ok(true)
-        })?;
-        page.after = unscanned.and_then(|suffix| suffix.after);
-        Ok(page)
-    }
-
-    // The scan has already verified the record's membership, not the profile's.
-    fn read_discovered(&self, id: Id, purpose: &str) -> Result<Document> {
-        Archive::read_document_for(id, purpose, |key, usage| {
-            if key == id {
-                self.resolve_visited(key, AccessUse::Purpose(usage))
-            } else {
-                self.resolve_for(key, usage)
-            }
         })
     }
 }
 
 impl Archive {
+    pub(crate) fn inventory<'a>(
+        &'a self,
+        pin: impl Into<Inventory<'a>>,
+    ) -> Result<InventoryReader<'a>> {
+        match pin.into() {
+            Inventory::Head(head) => self.inventory_reader(head),
+            Inventory::Snapshot(snapshot) => Ok(InventoryReader::materialized(self, snapshot)),
+        }
+    }
+
     pub(crate) fn inventory_reader(&self, head: Id) -> Result<InventoryReader<'_>> {
         Ok(InventoryReader::paged(self, self.active_manifest(head)?))
     }
@@ -791,13 +793,6 @@ impl Archive {
                 |row| row.try_into(),
             )
             .optional()?)
-    }
-
-    pub(crate) fn question_head(&self, head: Option<Id>) -> Result<Id> {
-        match head {
-            Some(head) => Ok(head),
-            None => self.resolve_head_ref(&super::HeadRef::default()),
-        }
     }
 
     /// Describe the current local work without sealing a new snapshot.

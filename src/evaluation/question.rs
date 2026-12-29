@@ -4,9 +4,7 @@ use crate::{
     payload::CAPTURED_EVIDENCE_SCOPE,
     profile::{Document, Kind, Link, PublicKey},
     science::{self, ProblemCode, RelationMatch, Relations},
-    store::{
-        Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReader, ReadBudget, Snapshot,
-    },
+    store::{Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReader, ReadBudget},
     wire::Id,
 };
 use anyhow::{Result, ensure};
@@ -794,45 +792,22 @@ fn question_record(
 }
 
 impl Archive {
-    /// Inspect a question in the selected snapshot or the default archive view.
-    pub fn question_at(
-        &self,
-        head: Option<Id>,
-        question: Id,
-        budget: usize,
-    ) -> Result<QuestionView> {
-        self.question_with_policy(head, question, budget, None)
-    }
-
-    /// Follow additional incoming edges under exact relation definitions
-    /// selected by the recipient. This view makes no scientific assessment.
-    pub fn question_with_policy(
-        &self,
-        head: Option<Id>,
+    /// Inspect a question at a pinned inventory. An optional recipient policy
+    /// selects additional relations. This view makes no scientific assessment.
+    pub fn question<'a>(
+        &'a self,
+        pin: impl Into<crate::store::Inventory<'a>>,
         question: Id,
         budget: usize,
         policy: Option<Id>,
     ) -> Result<QuestionView> {
         self.with_read_view(|| {
-            let inventory = self.inventory_reader(self.question_head(head)?)?;
-            self.inspect_question(inventory, question, budget, default_byte_limit(), policy)
-        })
-    }
-
-    /// Find the declared research around a question within a readable, bounded snapshot.
-    pub fn question_view(
-        &self,
-        snapshot: &Snapshot,
-        question: Id,
-        budget: usize,
-    ) -> Result<QuestionView> {
-        self.with_read_view(|| {
             self.inspect_question(
-                InventoryReader::materialized(self, snapshot),
+                self.inventory(pin)?,
                 question,
                 budget,
                 default_byte_limit(),
-                None,
+                policy,
             )
         })
     }

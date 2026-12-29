@@ -2,7 +2,7 @@
 
 python3 tools/scale/search.py target/release/nao --before path/to/previous/nao
 
-The default control is discover and show in the same build. Each sample starts
+The default control is inventory search and show in the same build. Each sample starts
 a process. Timing excludes fixture setup, Python parsing and comparisons. No
 system caches are cleared. Use tests/search/scale.rs for open-handle timings.
 """
@@ -88,7 +88,7 @@ def quantiles(times):
 def reference(before, head, methods, ids):
     # One exhaustive pass answers all eight requests. Interpret every returned
     # document outside both the search engine and the fixture writer.
-    page, initial = call(before, "discover", head, "--budget", str(len(ids)))
+    page, initial = call(before, "search", "--head", head, "--inventory", str(len(ids)))
     require(not page["after"] and not page["excluded"] and page["ids"] == ids, "incomplete control")
     expected = {key: [] for key in ("subject", "term", "phrase", "prefix", "range", "pair", "absent", "reverse")}
     reads = []
@@ -134,8 +134,8 @@ def run(before, after, size, rounds):
             costs, hits, resume = [], [], []
             examined = 0
             while True:
-                if mode == "discover":
-                    page, cost = call(before, "discover", head, "--subject", "trial 19", "--budget", str(size))
+                if mode == "inventory":
+                    page, cost = call(before, "search", "--head", head, "--inventory", str(size), "--filter", "-", request=filters[key])
                     require(not page["after"] and not page["excluded"], "incomplete discovery")
                     hits.extend(page["ids"])
                 else:
@@ -159,7 +159,7 @@ def run(before, after, size, rounds):
                               peak_rss_bytes=max(t["peak_rss_bytes"] for t in totals),
                               **quantiles(t["total_us"] for t in totals))), flush=True)
 
-    sample("discover", "subject")
+    sample("inventory", "subject")
     sample("bypassed", "subject")
     initial = after[1].stat().st_size
     report, build = call(after, "index", "--head", head, "--rebuild")

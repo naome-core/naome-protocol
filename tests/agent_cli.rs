@@ -257,7 +257,7 @@ fn report_preserves_native_values_and_directs_an_exchange_and_scan() -> Result<(
     assert_eq!(admitted["effect"], "merged");
     assert_eq!(admitted["next_action"], admitted["data"][0]["next_action"]);
     assert_eq!(admitted["data"][0]["head"], head);
-    let first = run("peer.nao", &["discover", head, "--budget", "1"])?;
+    let first = run("peer.nao", &["search", "--head", head, "--inventory", "1"])?;
     assert_eq!(first["status"], "partial");
     assert_eq!(first["effect"], "none");
     assert_eq!(first["next_action"], "continue_scan");
@@ -266,8 +266,11 @@ fn report_preserves_native_values_and_directs_an_exchange_and_scan() -> Result<(
     let next = run(
         "peer.nao",
         &[
-            "discover",
+            "search",
+            "--head",
             head,
+            "--inventory",
+            "100",
             resume["argument"].as_str().unwrap(),
             resume["value"].as_str().unwrap(),
         ],
@@ -319,12 +322,16 @@ fn discovery_distinguishes_filtered_records_from_unreadable_inputs() -> Result<(
     std::fs::write(root.join("question"), serde_json::to_vec(&document)?)?;
     run(&["put", "question"])?;
     let first = run(&["snapshot", "local"])?;
+    std::fs::write(root.join("filter"), br#"{"kind":"descriptor"}"#)?;
     let scan = |head: &Value| {
         run(&[
-            "discover",
+            "search",
+            "--head",
             head["data"].as_str().unwrap(),
-            "--kind",
-            "descriptor",
+            "--inventory",
+            "100",
+            "--filter",
+            "filter",
         ])
     };
     let filtered = scan(&first)?;
@@ -431,8 +438,15 @@ fn response_failure_preserves_the_committed_effect_and_a_retry_finds_it() -> Res
         assert_eq!(failure["effect"], "deposited");
         assert_eq!(failure["next_action"], "inspect_responses");
         let head = client(root).run(&["--db", "local.nao", "snapshot", "recovery"])?;
-        let records =
-            client(root).run(&["--db", "local.nao", "discover", head.as_str().unwrap()])?;
+        let records = client(root).run(&[
+            "--db",
+            "local.nao",
+            "search",
+            "--head",
+            head.as_str().unwrap(),
+            "--inventory",
+            "100",
+        ])?;
         assert_eq!(records["ids"], json!([expected]));
     }
     Ok(())

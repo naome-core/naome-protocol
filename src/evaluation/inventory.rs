@@ -5,7 +5,7 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Result, ensure};
-use serde_json::Value;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Readable records and their indexes for one snapshot in the current archive transaction.
@@ -64,11 +64,11 @@ impl ReadInventory {
     ) -> Result<(Self, BTreeSet<Id>, Option<UnscannedRecords>)> {
         let mut inventory = Self::default();
         let mut frontier = BTreeSet::new();
-        let unscanned = horizon.scan_records(None, budget, |id| {
-            if !inventory.read(horizon, id) {
+        let unscanned = horizon.scan_documents(None, budget, "read", |id, read| {
+            if !inventory.record_read(horizon, id, read, None) {
                 frontier.insert(id);
             }
-            Ok(true)
+            Ok(())
         })?;
         Ok((inventory, frontier, unscanned))
     }
@@ -380,8 +380,8 @@ fn coverage_report(classified: BTreeMap<Id, Id>, unresolved_records: BTreeSet<Id
     }
 }
 
-#[derive(serde::Serialize)]
-pub(crate) struct ArgumentGraph {
+#[derive(Debug, serde::Serialize)]
+pub struct ArgumentGraph {
     pub arguments: Vec<Id>,
     pub budget_per_phase: usize,
     pub candidate_notices: Vec<Id>,
@@ -396,87 +396,61 @@ pub(crate) struct ArgumentGraph {
 
 impl Archive {
     /// Include arguments citing the target and candidate defeaters in the declared inventory.
-    pub fn argument_graph(
-        &self,
-        snapshot: &Snapshot,
-        target: Id,
-        purpose: &str,
-        budget: usize,
-        depth: usize,
-    ) -> Result<Value> {
-        self.argument_graph_page(snapshot, target, purpose, budget, depth, None)
-    }
-
-    /// Use a compact record frontier. The returned cursor can resume the scan at the same snapshot.
-    pub fn argument_graph_page(
-        &self,
-        snapshot: &Snapshot,
-        target: Id,
-        purpose: &str,
-        budget: usize,
-        depth: usize,
-        after: Option<RecordCursor>,
-    ) -> Result<Value> {
-        self.with_read_view(|| {
-            let graph = InventoryReader::materialized(self, snapshot)
-                .argument_graph(target, purpose, budget, depth, after)?;
-            Ok(serde_json::to_value(graph)?)
-        })
-    }
-}
-
-impl InventoryReader<'_> {
-    pub(crate) fn argument_graph(
-        &self,
+    pub fn argument_graph<'a>(
+        &'a self,
+        pin: impl Into<crate::store::Inventory<'a>>,
         target: Id,
         purpose: &str,
         budget: usize,
         depth: usize,
         after: Option<RecordCursor>,
     ) -> Result<ArgumentGraph> {
-        ensure!(budget > 0, crate::store::ArchiveError::InvalidPageBudget);
-        let head = self.id()?;
-        let mut unsearched = BTreeSet::new();
-        let mut arguments = Vec::new();
-        let mut notices: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-        let unscanned = self.scan_records(after, budget, |id| {
-            match self.read_for(id, purpose) {
-                Ok(doc) if doc.kind == Kind::Argument && doc.links_to("claim", target) => {
-                    arguments.push(id);
+        self.with_read_view(|| {
+            let view = self.inventory(pin)?;
+            ensure!(budget > 0, crate::store::ArchiveError::InvalidPageBudget);
+            let head = view.id()?;
+            let mut unsearched = BTreeSet::new();
+            let mut arguments = Vec::new();
+            let mut notices: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+            let unscanned = view.scan_documents(after, budget, purpose, |id, read| {
+                match read {
+                    Ok(doc) if doc.kind == Kind::Argument && doc.links_to("claim", target) => {
+                        arguments.push(id);
+                    }
+                    Ok(doc) if doc.kind == Kind::Notice => {
+                        let endpoints = doc
+                            .inputs
+                            .iter()
+                            .filter(|edge| crate::profile::notice_endpoint(&edge.role))
+                            .map(|edge| edge.target);
+                        notices.insert(id, endpoints.collect());
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        unsearched.insert(id);
+                    }
                 }
-                Ok(doc) if doc.kind == Kind::Notice => {
-                    let endpoints = doc
-                        .inputs
-                        .iter()
-                        .filter(|edge| crate::profile::notice_endpoint(&edge.role))
-                        .map(|edge| edge.target);
-                    notices.insert(id, endpoints.collect());
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    unsearched.insert(id);
-                }
-            }
-            Ok(true)
-        })?;
-        let roots: Vec<_> = arguments.iter().copied().chain([target]).collect();
-        let graph = self.explain(&roots, purpose, budget, depth);
-        let contrary: Vec<_> = notices
-            .iter()
-            .filter(|(_, targets)| !targets.is_disjoint(&graph.visited))
-            .map(|(&id, _)| id)
-            .collect();
-        Ok(ArgumentGraph {
-            snapshot: head,
-            source: self.source().to_owned(),
-            target,
-            arguments,
-            dependencies: graph,
-            candidate_notices: contrary,
-            unsearched,
-            budget_per_phase: budget,
-            notice_targets: notices,
-            unscanned,
+                Ok(())
+            })?;
+            let roots: Vec<_> = arguments.iter().copied().chain([target]).collect();
+            let graph = view.explain(&roots, purpose, budget, depth);
+            let contrary: Vec<_> = notices
+                .iter()
+                .filter(|(_, targets)| !targets.is_disjoint(&graph.visited))
+                .map(|(&id, _)| id)
+                .collect();
+            Ok(ArgumentGraph {
+                snapshot: head,
+                source: view.source().to_owned(),
+                target,
+                arguments,
+                dependencies: graph,
+                candidate_notices: contrary,
+                unsearched,
+                budget_per_phase: budget,
+                notice_targets: notices,
+                unscanned,
+            })
         })
     }
 }

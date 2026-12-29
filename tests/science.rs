@@ -34,8 +34,8 @@ fn imported_impact(db: &Archive, head: Id, q: &Query, withdrawn: Id, unrelated: 
     for (notice, affected) in [(unrelated, false), (withdrawn, true)] {
         let policy = Some(q.policy);
         for result in [
-            db.impact_with_policy(&snapshot, notice, 1000, policy)?,
-            db.impact_head(head, notice, 1000, policy)?,
+            db.impact(&snapshot, notice, 1000, policy)?,
+            db.impact(head, notice, 1000, policy)?,
         ] {
             assert!(result.frontier.is_empty() && result.unscanned.is_none());
             support::assert_impact(&result, "argument", q.arguments[0], affected);
@@ -409,9 +409,7 @@ fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Resu
     let (_, blocked) = study.db.assess_and_deposit(next, &active)?;
     assert_eq!(blocked.result, Some(Standing::Unresolved));
     assert!(blocked.applicable_notices.contains(&notice));
-    let impact = study
-        .db
-        .impact_head(next, notice, 1000, Some(current.policy))?;
+    let impact = study.db.impact(next, notice, 1000, Some(current.policy))?;
     let affected = &impact.by_kind["argument"];
     assert!(affected.contains(&q.arguments[0]));
     assert!(affected.contains(&active.arguments[0]));
@@ -712,7 +710,7 @@ fn the_rule_controls_the_claim_even_when_its_name_matches_a_builtin() -> Result<
         receipt.checks
     );
     let assessment = study.db.snapshot("assessed", [cut].into())?;
-    let view = study.db.question_view(&assessment, question, 1000)?;
+    let view = study.db.question(&assessment, question, 1000, None)?;
     let displayed = view.records.iter().find(|r| r.id == claim).unwrap();
     assert_eq!(displayed.text.as_deref(), Some("training-target"));
     assert_eq!(displayed.authored_text.as_deref(), Some(statement));

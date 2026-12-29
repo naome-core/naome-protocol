@@ -568,7 +568,7 @@ fn a_plan_only_reopens_the_argument_that_depends_on_it() -> Result<()> {
     let notice = s.withdraw(plan, "Design revised.")?;
     sign(&s.db, notice, SCOPE, "notice", 10)?;
     let next = s.db.snapshot("after", [before].into())?;
-    let view = s.db.question_view(&next, question, 1000)?;
+    let view = s.db.question(&next, question, 1000, None)?;
     assert!(!view.limited_coverage);
     for target in [plan, note, q.target, q.arguments[0], other, first, sum] {
         assert!(view.records.iter().any(|r| r.id == target), "{target}");
@@ -1284,8 +1284,7 @@ fn an_extra_binding_never_removes_the_source_of_a_checked_operand() -> Result<()
     crate::support::fixture::sign(&s.db, withdrawal, SCOPE, "notice", 10)?;
     let revoked =
         s.db.snapshot("signed withdrawal", [complete.id()?].into())?;
-    let impact =
-        s.db.impact_with_policy(&revoked, withdrawal, 1000, Some(policy))?;
+    let impact = s.db.impact(&revoked, withdrawal, 1000, Some(policy))?;
     for q in &queries {
         let current = naome_protocol::evaluation::assess(&s.db, &revoked, q)?;
         assert_eq!(current.result, Some(Standing::Unresolved));
@@ -1356,7 +1355,7 @@ fn scoped_impact_recovers_operands_above_the_default_arity() -> Result<()> {
     let head = study.db.snapshot_id("wide rule", Default::default())?;
     checked(&study.db, head, &current, Standing::Supported)?;
     checked(&study.db, head, &affected, Standing::Unresolved)?;
-    let impact = study.db.impact_head(head, notice, 1000, Some(policy))?;
+    let impact = study.db.impact(head, notice, 1000, Some(policy))?;
     assert!(impact.by_kind["argument"].contains(&affected.arguments[0]));
     assert!(!impact.by_kind["argument"].contains(&current.arguments[0]));
     Ok(())
@@ -1406,7 +1405,7 @@ fn scoped_withdrawals_follow_all_observations_regardless_of_operand_name() -> Re
         )?;
         crate::support::fixture::sign(&s.db, notice, SCOPE, "notice", 10)?;
         let after = s.db.snapshot_id("scoped withdrawal", [before].into())?;
-        let impact = s.db.impact_head(after, notice, 1000, Some(policy))?;
+        let impact = s.db.impact(after, notice, 1000, Some(policy))?;
         assert!(impact.by_kind["argument"].contains(&mixed.arguments[0]));
         assert!(!impact.by_kind["argument"].contains(&disjoint.arguments[0]));
         checked(&s.db, after, &mixed, Standing::Unresolved)?;

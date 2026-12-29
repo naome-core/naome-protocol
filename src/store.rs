@@ -20,12 +20,12 @@ mod union;
 pub use union::JointReview;
 mod snapshot;
 pub(crate) use backlinks::BacklinkIndex;
-pub use snapshot::{InventoryBudgetExceeded, Snapshot};
+pub use snapshot::{Inventory, InventoryBudgetExceeded, Snapshot};
 pub(crate) use snapshot::{InventoryReader, ReadBudget};
 
 pub(crate) use crate::profile::AccessUse;
 use crate::{
-    profile::{Document, Kind, PROFILE, PROFILE_ID, PUBLIC, allows},
+    profile::{Document, PROFILE, PROFILE_ID, PUBLIC, allows},
     wire::{Id, MAX_BYTES, Record},
 };
 use anyhow::{Context, Result, ensure};
@@ -710,40 +710,6 @@ impl Archive {
         }
         result.visited = scheduled;
         Ok(result)
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub fn discover(
-        &self,
-        s: &Snapshot,
-        kind: Option<Kind>,
-        subject: Option<&str>,
-        scope: Option<&str>,
-        purpose: &str,
-        budget: usize,
-        after: Option<RecordCursor>,
-    ) -> Result<Page> {
-        self.with_read_view(|| {
-            InventoryReader::materialized(self, s)
-                .discover(kind, subject, scope, purpose, budget, after)
-        })
-    }
-
-    /// Enumerate the requested part of the authenticated inventory without hydrating the cut.
-    #[allow(clippy::too_many_arguments)]
-    pub fn discover_head(
-        &self,
-        head: Id,
-        kind: Option<Kind>,
-        subject: Option<&str>,
-        scope: Option<&str>,
-        purpose: &str,
-        budget: usize,
-        after: Option<RecordCursor>,
-    ) -> Result<Page> {
-        self.with_read_view(|| {
-            self.inventory_reader(head)?
-                .discover(kind, subject, scope, purpose, budget, after)
-        })
     }
 }
 

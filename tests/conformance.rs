@@ -48,7 +48,7 @@ fn help_uses_nao_with_an_exe_filename() -> Result<()> {
     std::fs::copy(env!("CARGO_BIN_EXE_nao"), &executable)?;
     for (args, usage) in [
         (&["--help"][..], "Usage: nao "),
-        (&["discover", "--help"][..], "Usage: nao discover "),
+        (&["search", "--help"][..], "Usage: nao search "),
     ] {
         let output = std::process::Command::new(&executable)
             .args(args)
@@ -265,11 +265,9 @@ fn projection_permissions_are_bound_to_the_attested_record_on_both_peers() -> Re
             let argument = isolated.read(&view, q.arguments[0], "read")?;
             let projection = argument.one("projection")?;
             let sig = isolated
-                .discover(
+                .search_records(
                     &view,
-                    Some(Kind::Attestation),
-                    None,
-                    None,
+                    &naome_protocol::store::search::Filter::Kind(Kind::Attestation),
                     "read",
                     100,
                     None,
@@ -464,10 +462,11 @@ fn measurement_question_renders_the_evaluated_predicate() -> Result<()> {
         json!({"detail":"Inventory","values":{"entry":7},"execution":"observed"}),
         vec![link("question", question), link("type", question)],
     )?;
-    let view = db.question_view(
+    let view = db.question(
         &db.snapshot("measurement claims", Default::default())?,
         question,
         1000,
+        None,
     )?;
     for (id, wording) in expected {
         let record = view.records.iter().find(|record| record.id == id).unwrap();
@@ -729,11 +728,9 @@ fn full_exchange_is_reproducible_from_reopened_databases() -> Result<()> {
     assert_standing(&west, &old, &original[2], Standing::Supported)?;
     let id: Id = serde_json::from_value(results["fixture"]["receipts"][2].clone())?;
     let sig = west
-        .discover(
+        .search_records(
             &s1,
-            Some(Kind::Attestation),
-            None,
-            None,
+            &naome_protocol::store::search::Filter::Kind(Kind::Attestation),
             "read",
             10000,
             None,
@@ -852,7 +849,7 @@ fn partition_rivals_scope_unknown_and_budget() -> Result<()> {
     assert_eq!(r.result, Some(Standing::Contested));
     assert_eq!(r.applicable_notices.len(), 2);
     assert!(!r.obligations().is_empty());
-    let impact = a.impact(&both, n, both.objects.len())?;
+    let impact = a.impact(&both, n, both.objects.len(), None)?;
     assert!(
         i.receipts
             .iter()
@@ -1218,7 +1215,7 @@ fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Res
                 "least"
             );
         }
-        let view = db.question_view(&cut, question, 1000)?;
+        let view = db.question(&cut, question, 1000, None)?;
         let record = view.records.iter().find(|r| r.id == q.target).unwrap();
         assert_eq!(record.text.as_ref(), Some(&goal.to_string()));
         assert_eq!(record.authored_text.as_deref(), statement);
@@ -1271,7 +1268,7 @@ fn a_survey_count_depends_on_the_possible_identities() -> Result<()> {
         let head = db.snapshot("forms", Default::default())?;
         let q = fixture::query(target, policy, &[arg])?;
         assert_standing(&db, &head, &q, expected)?;
-        let view = db.question_view(&head, question, 1000)?;
+        let view = db.question(&head, question, 1000, None)?;
         let reviewed = view.records.iter().find(|r| r.id == target).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(reviewed.text.as_deref().unwrap())?,

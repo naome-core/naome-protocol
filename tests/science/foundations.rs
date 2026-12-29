@@ -1186,7 +1186,7 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
     let peer = Archive::memory()?;
     peer.merge_head(&study.db, head)?;
     for db in [&study.db, &peer] {
-        let view = db.question_at(Some(head), question, 1000)?;
+        let view = db.question(head, question, 1000, None)?;
         let row = view
             .records
             .iter()

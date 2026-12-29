@@ -253,7 +253,7 @@ fn phonetic_pitch_claims_display_and_verify_the_checked_direction() -> Result<()
             assess_on_both(&db, &head, &fixture::query(claim, policy, &[arg])?)?;
         assert_eq!(receipt.result, Some(expected), "{statement:?}");
         let assessed = peer.snapshot("assessed", [head.id()?].into())?;
-        let view = peer.question_view(&assessed, question, 1000)?;
+        let view = peer.question(&assessed, question, 1000, None)?;
         assert!(!view.limited_coverage);
         let shown = view.records.iter().find(|r| r.id == claim).unwrap();
         assert_eq!(

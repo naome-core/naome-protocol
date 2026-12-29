@@ -149,7 +149,7 @@ pub fn generate(directory: &Path) -> Result<Value> {
             }
         }
     }
-    let impact = a.impact(&s2, n, 10000)?;
+    let impact = a.impact(&s2, n, 10000, None)?;
     for id in &i.receipts {
         ensure!(
             impact.by_kind.values().any(|ids| ids.contains(id)),
