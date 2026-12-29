@@ -29,7 +29,7 @@ impl Document {
 
     fn report_sources(&self) -> BTreeMap<String, BTreeSet<Id>> {
         let mut sources = BTreeMap::<_, BTreeSet<_>>::new();
-        for edge in self.inputs.iter().filter(|e| e.role == "source-input") {
+        for edge in self.links("source-input") {
             sources
                 .entry(edge.qualifier.clone())
                 .or_default()

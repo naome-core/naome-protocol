@@ -344,7 +344,7 @@ impl Archive {
         );
         let mut arms = BTreeMap::new();
         let mut unique = BTreeSet::new();
-        for edge in plan.inputs.iter().filter(|e| e.role == "arm") {
+        for edge in plan.links("arm") {
             ensure!(
                 arms.insert(edge.qualifier.as_str(), edge.target).is_none()
                     && unique.insert(edge.target),

@@ -23,12 +23,7 @@ pub(crate) struct Goal<'a> {
 
 impl Document {
     pub(crate) fn formal_goal(&self) -> Result<Option<Goal<'_>>> {
-        let mut types = self
-            .inputs
-            .iter()
-            .filter(|e| e.role == super::GOAL_TYPE_ROLE);
-        let schema = types.next();
-        ensure!(types.next().is_none(), Invalid);
+        let schema = self.optional_link(super::GOAL_TYPE_ROLE).context(Invalid)?;
         if schema.is_none() && self.text_field("predicate") != Some(super::GOAL_PREDICATE) {
             return Ok(None);
         }

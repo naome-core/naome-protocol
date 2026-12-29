@@ -11,7 +11,7 @@ use crate::{
         },
         rebuild_receipt,
     },
-    profile::{Document, Kind, RESEARCH_POLICY},
+    profile::{Document, Kind},
     store::{AccessUse, Archive, InventoryReader, Snapshot},
     wire::Id,
 };
@@ -168,7 +168,7 @@ struct ReviewTrust {
 
 fn policy_keys(policy: &Document) -> Result<crate::profile::RoleKeys> {
     ensure!(
-        policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
+        policy.is_research_policy(),
         crate::store::ArchiveError::UnsupportedReviewPolicy
     );
     policy.role_keys()

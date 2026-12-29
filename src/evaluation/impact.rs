@@ -8,7 +8,7 @@ use super::{
     inventory::UnscannedRecords,
 };
 use crate::{
-    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind, RESEARCH_POLICY},
+    profile::{CALIBRATION_EVENT_IDENTITY, Document, Kind},
     store::{Archive, InventoryReader, ReadBudget, Snapshot},
     wire::Id,
 };
@@ -64,7 +64,7 @@ impl InventoryReader<'_> {
         let Some(id) = id else { return Ok(None) };
         let policy = self.read(id)?;
         ensure!(
-            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
+            policy.is_research_policy(),
             crate::store::ArchiveError::UnsupportedImpactPolicy
         );
         Ok(Some(policy))

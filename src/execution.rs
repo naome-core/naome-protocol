@@ -1,7 +1,7 @@
 //! Check signed descriptions of procedures and observations, including after exchange.
 //! The signatures attest claims about a run. They cannot establish physical execution.
 use crate::{
-    profile::{Document, Kind, PublicKey, RESEARCH_POLICY},
+    profile::{Document, Kind, PublicKey},
     science::{self, Problem},
     store::{Archive, ReadBudget},
     wire::Id,
@@ -118,16 +118,9 @@ pub(crate) struct ExecutionTrust {
 
 impl ExecutionTrust {
     pub fn read(policy: &Document) -> Result<Self> {
-        ensure!(
-            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-            Problem::Invalid
-        );
+        ensure!(policy.is_research_policy(), Problem::Invalid);
         let mut trust = Self::default();
-        for edge in policy
-            .inputs
-            .iter()
-            .filter(|e| e.role == science::EXECUTION_ROLE)
-        {
+        for edge in policy.links(science::EXECUTION_ROLE) {
             ensure!(
                 edge.target.is_record()
                     && edge.qualifier.is_empty()

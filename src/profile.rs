@@ -317,11 +317,18 @@ impl Document {
             .map(|link| link.target)
     }
 
+    pub(crate) fn links(&self, role: &str) -> impl Iterator<Item = &Link> {
+        self.inputs.iter().filter(move |l| l.role == role)
+    }
+
+    pub(crate) fn role_bindings(&self, role: &str) -> BTreeSet<(Id, &str)> {
+        self.links(role)
+            .map(|l| (l.target, l.qualifier.as_str()))
+            .collect()
+    }
+
     pub fn roles<'a>(&'a self, role: &'a str) -> impl Iterator<Item = Id> + 'a {
-        self.inputs
-            .iter()
-            .filter(move |l| l.role == role)
-            .map(|l| l.target)
+        self.links(role).map(|l| l.target)
     }
     pub(crate) fn has_role(&self, role: &str) -> bool {
         self.roles(role).next().is_some()
@@ -343,6 +350,10 @@ impl Document {
         self.subject == other.subject && self.scope == other.scope
     }
 
+    pub(crate) fn is_research_policy(&self) -> bool {
+        self.kind == Kind::Policy && self.scope == RESEARCH_POLICY
+    }
+
     pub(crate) fn role_keys(&self) -> Result<RoleKeys> {
         unique_json::sets(self.raw_field("keys")?).context("invalid keys")
     }
@@ -352,18 +363,20 @@ impl Document {
             .with_context(|| format!("missing {role}"))
     }
 
+    pub(crate) fn optional_link(&self, role: &str) -> Result<Option<&Link>> {
+        let mut edges = self.links(role);
+        let edge = edges.next();
+        ensure!(edges.next().is_none(), "ambiguous {role}");
+        Ok(edge)
+    }
     pub(crate) fn optional(&self, role: &str) -> Result<Option<Id>> {
-        let mut r = self.roles(role);
-        let id = r.next();
-        ensure!(r.next().is_none(), "ambiguous {role}");
-        Ok(id)
+        Ok(self.optional_link(role)?.map(|e| e.target))
     }
     /// A single optional binding with no selector or parameter name.
     pub(crate) fn unqualified(&self, role: &str) -> Result<Option<Id>> {
-        let mut edges = self.inputs.iter().filter(|e| e.role == role);
-        let edge = edges.next();
+        let edge = self.optional_link(role)?;
         ensure!(
-            edges.next().is_none() && edge.is_none_or(|e| e.qualifier.is_empty()),
+            edge.is_none_or(|e| e.qualifier.is_empty()),
             "ambiguous {role}"
         );
         Ok(edge.map(|e| e.target))

@@ -64,11 +64,7 @@ fn declared_cases(profile: &Document) -> Result<BTreeMap<Option<Id>, ReviewCase<
                 !profile.fields.contains_key("polarity"),
                 "an alternative declares its own review polarity"
             );
-            for edge in profile
-                .inputs
-                .iter()
-                .filter(|edge| edge.role == "alternative")
-            {
+            for edge in profile.links("alternative") {
                 let case = ReviewCase::new(&edge.qualifier)?;
                 ensure!(
                     cases.insert(Some(edge.target), case).is_none(),

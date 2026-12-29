@@ -231,12 +231,7 @@ pub(super) fn witnesses(
         )?;
     // Only the precommitted plan can identify common inputs. An annotation
     // added to an outcome after the cutoff cannot exempt its payload.
-    let baselines = registered
-        .inputs
-        .iter()
-        .filter(|edge| edge.role == "baseline")
-        .map(|edge| (edge.target, edge.qualifier.as_str()))
-        .collect::<BTreeSet<_>>();
+    let baselines = registered.role_bindings("baseline");
     for &(id, _) in &baselines {
         before.resolve(id).map_err(|e| InputUnavailable.reason(e))?;
     }
@@ -305,8 +300,7 @@ pub(super) fn witnesses(
                 && measurements
                     .iter()
                     .all(|m| m.matches_declared_coordinates(&witness))
-                && witness.subject == receipt.subject
-                && witness.scope == receipt.scope
+                && witness.same_context(receipt)
                 && argument.roles("plan").all(|declared| declared == plan)
                 && witness.one("plan")? == plan
                 && Some(witness.one("feature-cutoff")?) == request.feature_cutoff

@@ -124,9 +124,7 @@ impl Document {
     }
 
     pub(crate) fn science_rules(&self) -> impl Iterator<Item = &crate::profile::Link> {
-        self.inputs
-            .iter()
-            .filter(|e| e.role == RULE_ROLE && e.qualifier.is_empty())
+        self.links(RULE_ROLE).filter(|e| e.qualifier.is_empty())
     }
 
     pub(crate) fn has_science_rule(&self) -> bool {

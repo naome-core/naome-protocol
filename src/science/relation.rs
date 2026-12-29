@@ -24,9 +24,7 @@ impl Document {
             return;
         }
         let mut roles: BTreeSet<_> = self
-            .inputs
-            .iter()
-            .filter(|edge| edge.role == "relation-type")
+            .links("relation-type")
             .map(|edge| edge.qualifier.clone())
             .collect();
         if self.kind == Kind::Mapping {
@@ -212,13 +210,7 @@ impl Engine<'_> {
                 ),
                 Invalid
             );
-            ensure!(
-                doc.inputs
-                    .iter()
-                    .filter(|e| e.role == role)
-                    .all(|e| doc.is_premise(e)),
-                Invalid
-            );
+            ensure!(doc.links(role).all(|e| doc.is_premise(e)), Invalid);
             let relation = self.definition(id, 0)?.relation()?;
             let edges = links.take(role);
             ensure!(!edges.is_empty(), Invalid);

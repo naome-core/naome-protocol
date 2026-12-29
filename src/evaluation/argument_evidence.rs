@@ -94,16 +94,9 @@ impl Document {
 }
 
 pub(crate) fn check_operand(claim: &Document, argument: &Document, role: &str) -> Result<()> {
-    fn bindings<'a>(doc: &'a Document, role: &str) -> BTreeSet<(Id, &'a str)> {
-        doc.inputs
-            .iter()
-            .filter(|edge| edge.role == role)
-            .map(|edge| (edge.target, edge.qualifier.as_str()))
-            .collect()
-    }
     if claim.has_role(role) {
         ensure!(
-            bindings(claim, role) == bindings(argument, role),
+            claim.role_bindings(role) == argument.role_bindings(role),
             "argument {role} differs from the claim"
         );
     }
@@ -932,9 +925,7 @@ impl EvaluationContext<'_, '_> {
                 && receipt.one("claim")? == argument.one("claim")?
                 && (!receipt.fields.contains_key("original_transcript")
                     || receipt
-                        .inputs
-                        .iter()
-                        .filter(|link| link.role == crate::science::RULE_ROLE)
+                        .links(crate::science::RULE_ROLE)
                         .eq(claim.science_rules()))
                 && receipt.score_only() == claim.score_only()
                 && receipt.field::<&str>("predicate")? == claim.field::<&str>("predicate")?,
@@ -956,7 +947,7 @@ impl EvaluationContext<'_, '_> {
         // Each signed witness identifies the original citing document. Following that record
         // keeps scoped corrections and private locators attached to their original edge.
         let mut witnesses: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
-        for edge in receipt.inputs.iter().filter(|e| e.role == "source-witness") {
+        for edge in receipt.links("source-witness") {
             witnesses
                 .entry(edge.target)
                 .or_default()

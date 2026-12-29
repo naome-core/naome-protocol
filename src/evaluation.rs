@@ -54,9 +54,7 @@ pub use reviewed_warrant::WarrantReview;
 pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules";
 
 use crate::{
-    profile::{
-        Document, Kind, Link, PublicKey, RESEARCH_POLICY, RoleKeys, link, unique_json::UniqueSet,
-    },
+    profile::{Document, Kind, Link, PublicKey, RoleKeys, link, unique_json::UniqueSet},
     store::{Archive, InventoryReader, ReadBudget, Snapshot},
     wire::Id,
 };
@@ -1045,10 +1043,7 @@ fn assess_in(
         let policy = assessment
             .coverage_reasons
             .query_input(q.policy, horizon.read(q.policy))?;
-        ensure!(
-            policy.kind == Kind::Policy && policy.scope == RESEARCH_POLICY,
-            "unsupported query policy"
-        );
+        ensure!(policy.is_research_policy(), "unsupported query policy");
         let primary = policy.roles(crate::science::JUDGMENT_ROLE).next();
         if let Some(derivation) = primary {
             assessment.receipt.result = None;
