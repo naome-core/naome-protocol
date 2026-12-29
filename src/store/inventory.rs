@@ -94,6 +94,13 @@ use rusqlite::Connection;
 
 use tree::InvalidInventory;
 
+impl Tree<'_> {
+    /// Inventory keys are complete IDs and must name the same member as the value.
+    pub(super) fn contains_member(&mut self, root: Id, member: Id) -> Result<bool> {
+        Ok(self.get(root, &member.to_string())? == Some(member))
+    }
+}
+
 fn check_leaf<P: std::borrow::Borrow<Page>>(page: P) -> Result<P> {
     if let Page::Leaf(rows) = page.borrow() {
         ensure!(

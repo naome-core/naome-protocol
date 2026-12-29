@@ -404,19 +404,6 @@ struct Admission<'a> {
 }
 
 impl Admission<'_> {
-    fn keep_descriptor(&self, h: &Head, evidence: Descriptor) -> Result<()> {
-        let (manifest, data) = h.commitment()?;
-        self.dst
-            .db
-            .prepare_cached(
-                "INSERT INTO custody_heads VALUES(?,?,?)
-                ON CONFLICT(id) DO UPDATE SET rebuilt=excluded.rebuilt
-                WHERE rebuilt < excluded.rebuilt",
-            )?
-            .execute(params![manifest.id()?, data, evidence as i64])?;
-        Ok(())
-    }
-
     /// Validate every ordered inventory page, including inherited key intervals.
     fn inventory(&mut self, manifest: &Manifest) -> Result<()> {
         manifest.pages(
@@ -427,7 +414,7 @@ impl Admission<'_> {
     }
 
     fn access(&mut self, h: &Head, id: Id) -> Result<Id> {
-        point::path(h.tree, &format!("o/{id}"), |key| {
+        point::path(h.tree, &custody::object(id), |key| {
             let previous = self.tree.io.read_bytes;
             let page = self.tree.cached(key)?;
             if self.tree.io.read_bytes != previous {
@@ -471,7 +458,7 @@ impl Admission<'_> {
             (1..=custody::MEMBERS).contains(&ids.len()),
             ArchiveFailure::InvalidSelection
         );
-        self.keep_descriptor(h, Descriptor::Header)?;
+        self.dst.keep_descriptor(h, Descriptor::Header)?;
         let head = self.report.head;
         let native = self.src.registered_head(head)?;
         super::reachable(ids.iter().copied(), |id, pending| {
@@ -534,7 +521,7 @@ impl Admission<'_> {
             return Ok(());
         };
         self.limits.charge(serde_json::to_vec(&h)?.len())?;
-        self.keep_descriptor(&h, Descriptor::Inventory)?;
+        self.dst.keep_descriptor(&h, Descriptor::Inventory)?;
         self.inventory(manifest)?;
         let admitted = self.dst.registered_head(id)?;
         manifest.pages(
@@ -588,7 +575,7 @@ impl Admission<'_> {
                 for &id in ids {
                     self.limits.charge(0)?;
                     ensure!(
-                        self.tree.get(h.inventory, &id.to_string())? == Some(id),
+                        self.tree.contains_member(h.inventory, id)?,
                         ArchiveFailure::InvalidSelection
                     );
                 }
@@ -651,7 +638,7 @@ impl Admission<'_> {
     fn grant_issue(&mut self, h: &Head, access: Id) -> Result<Option<Gap>> {
         let head = self.report.head;
         for grant in super::grant_chain(access) {
-            if self.tree.get(h.inventory, &grant.to_string())? != Some(grant)
+            if !self.tree.contains_member(h.inventory, grant)?
                 || self.src.omitted(head, grant)?
                 || self.src.point_only(grant)?
             {
@@ -705,7 +692,7 @@ impl Admission<'_> {
 
     fn reference(&mut self, h: &Head, dep: Id) -> Result<()> {
         self.limits.charge(0)?;
-        if self.tree.get(h.inventory, &dep.to_string())? != Some(dep) {
+        if !self.tree.contains_member(h.inventory, dep)? {
             self.report.external_references += 1;
             self.report.gap(dep, Gap::EXTERNAL_REFERENCE);
         }
@@ -743,7 +730,7 @@ impl Admission<'_> {
                 } else {
                     Descriptor::Header
                 };
-                self.keep_descriptor(&desc, evidence)?;
+                self.dst.keep_descriptor(&desc, evidence)?;
             }
             next = desc.parent;
             chain.push(id);
@@ -761,8 +748,7 @@ impl Admission<'_> {
             let mut total = 0;
             for member in d.delta {
                 ensure!(
-                    !member.absent
-                        && self.tree.get(h.inventory, &member.id.to_string())? == Some(member.id),
+                    !member.absent && self.tree.contains_member(h.inventory, member.id)?,
                     "unexpected history member"
                 );
                 self.limits.charge(self.dst.size(member.id)?)?;
@@ -837,7 +823,7 @@ impl Admission<'_> {
             if let Some(ids) = reverse.remove(&id) {
                 todo.extend(ids);
             }
-            if self.tree.get(h.inventory, &id.to_string())? != Some(id) {
+            if !self.tree.contains_member(h.inventory, id)? {
                 ensure!(!roots.contains(&id), ArchiveFailure::InvalidSelection);
                 return Ok(());
             }

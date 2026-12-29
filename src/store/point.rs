@@ -2,7 +2,7 @@
 use super::{
     Archive, InventoryReader, NotVisible,
     custody::{
-        Descriptor, Head,
+        Descriptor, Head, object,
         tree::{self, Tree},
     },
     inventory::Page,
@@ -150,13 +150,13 @@ impl Tree<'_> {
         };
         ensure!(
             super::inventory::prove(h.inventory, id, &mut load)? == id
-                && path(h.tree, &format!("o/{id}"), &mut load)? == access,
+                && path(h.tree, &object(id), &mut load)? == access,
             NotVisible("object or policy differs from the custody commitment")
         );
         for grant in super::grant_chain(access) {
             ensure!(
                 super::inventory::prove(h.inventory, grant, &mut load)? == grant
-                    && path(h.tree, &format!("o/{grant}"), &mut load)? == Id::blob(PUBLIC),
+                    && path(h.tree, &object(grant), &mut load)? == Id::blob(PUBLIC),
                 NotVisible("policy differs from the custody commitment")
             );
         }

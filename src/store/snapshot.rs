@@ -227,11 +227,10 @@ impl<'a> InventoryReader<'a> {
     pub(crate) fn contains(&self, id: Id) -> Result<bool> {
         match &self.view {
             InventoryView::Materialized(snapshot) => Ok(snapshot.objects.contains(&id)),
-            InventoryView::Paged(manifest) => Ok(self
+            InventoryView::Paged(manifest) => self
                 .tree
                 .borrow_mut()
-                .get(manifest.inventory, &id.to_string())?
-                == Some(id)),
+                .contains_member(manifest.inventory, id),
         }
     }
 

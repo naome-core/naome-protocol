@@ -100,7 +100,7 @@ impl Head {
         Ok(self.commitment()?.0)
     }
 
-    pub(super) fn commitment(&self) -> Result<(super::Manifest, Vec<u8>)> {
+    fn commitment(&self) -> Result<(super::Manifest, Vec<u8>)> {
         super::inventory::validate_parents(&self.origins)?;
         let bytes = serde_json::to_vec(self)?;
         let manifest = super::Manifest {
@@ -121,7 +121,7 @@ pub struct Admission {
     pub io: PageIo,
 }
 
-fn object(id: Id) -> String {
+pub(super) fn object(id: Id) -> String {
     format!("o/{id}")
 }
 fn required(id: Id) -> String {
@@ -471,29 +471,38 @@ impl Archive {
             opaque,
             restricted,
         };
+        Ok(Admission {
+            head: self.keep_descriptor(&head, Descriptor::Rebuilt)?,
+            sequence,
+            io: tree.io,
+        })
+    }
+
+    /// Redelivery may strengthen a header to a checked inventory or a full
+    /// reconstruction. Only the reconstruction installs the ancestor index.
+    pub(super) fn keep_descriptor(&self, head: &Head, evidence: Descriptor) -> Result<Id> {
         let (manifest, bytes) = head.commitment()?;
         ensure!(
             bytes.len() <= MAX_DESCRIPTOR_BYTES,
             "oversized custody descriptor"
         );
         let id = manifest.id()?;
-        if self.db.execute(
-            "INSERT INTO custody_heads VALUES(?,?,1)
-             ON CONFLICT(id) DO UPDATE SET rebuilt=1 WHERE rebuilt<1",
-            params![id, bytes],
-        )? != 0
-        {
+        let changed = self
+            .db
+            .prepare_cached(
+                "INSERT INTO custody_heads VALUES(?,?,?)
+                 ON CONFLICT(id) DO UPDATE SET rebuilt=excluded.rebuilt
+                 WHERE rebuilt < excluded.rebuilt",
+            )?
+            .execute(params![id, bytes, evidence as i64])?;
+        if changed != 0 && matches!(evidence, Descriptor::Rebuilt) {
             for (level, ancestor) in head.ancestors.iter().enumerate() {
                 self.db
                     .prepare_cached("INSERT INTO custody_jumps VALUES(?,?,?)")?
                     .execute(params![id, level as i64, ancestor])?;
             }
         }
-        Ok(Admission {
-            head: id,
-            sequence,
-            io: tree.io,
-        })
+        Ok(id)
     }
 
     fn read_member(

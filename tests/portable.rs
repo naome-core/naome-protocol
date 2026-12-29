@@ -1155,7 +1155,16 @@ fn complementary_selections_restore_a_multi_page_study_without_a_source_catalog(
     restricted.merge_head(&origin, head)?;
     assert!(restricted.resolve_head(head, ids[1], "read").is_err());
     assert!(restricted.custody_head(head).is_err());
+    // A point proof can be extended to a partial inventory and finally to
+    // a reconstructed lineage. Only an ordinary supply grants audit access.
+    destination.merge_points(&origin, head, [ids[1]].into(), Default::default())?;
+    assert!(destination.head(head).is_err());
+    assert!(destination.resolve_head(head, ids[1], "audit").is_err());
     destination.merge_head(&one, head)?;
+    assert_eq!(
+        destination.resolve_head(head, ids[1], "audit")?,
+        1u32.to_be_bytes()
+    );
     assert!(destination.resolve_head(head, ids[0], "read").is_err());
     assert!(destination.custody_head(head).is_err());
     // Completing a cut also charges the recipient for batch reconstruction.
@@ -1170,6 +1179,14 @@ fn complementary_selections_restore_a_multi_page_study_without_a_source_catalog(
     assert!(!completed.complete && completed.used.bytes > standalone.used.bytes);
     destination.merge_head(&one, head)?;
     assert_eq!(destination.custody_head(head)?, origin.custody_head(head)?);
+    // A subsequent append commits every ancestor jump, including those
+    // that were inadmissible while only the header was known.
+    let append = |db: &Archive| {
+        let next = naome_protocol::store::custody::Item::blob(b"next".to_vec(), Id::blob(PUBLIC));
+        db.custody_append("observe", Some(head), &[next])
+            .map(|a| a.head)
+    };
+    assert_eq!(append(&destination)?, append(&origin)?);
     for (n, &id) in ids.iter().enumerate() {
         assert_eq!(
             destination.resolve_head(head, id, "read")?,
