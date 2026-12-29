@@ -1,0 +1,1 @@
+Agents can search a local archive for evidence, trace how methods were used together and follow corrections across snapshots. The CLI describes its commands and reports the outcome and next step of each request. This release changes the archive layout and CLI responses. Preserve existing archives with their matching reader before upgrading.
