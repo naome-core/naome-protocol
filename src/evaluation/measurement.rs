@@ -523,6 +523,7 @@ impl EvaluationContext<'_, '_> {
         &self,
         claim: &Document,
         argument: &Document,
+        observations: Option<&crate::science::ObservationRoles>,
         out: &mut Receipt,
         withdrawals: &mut WithdrawalChecks,
         coverage: &mut AssessmentCoverage,
@@ -556,9 +557,11 @@ impl EvaluationContext<'_, '_> {
                 .documents
                 .get(&edge.target)
                 .context(crate::science::Problem::Unavailable(edge.target))?;
+            let signal = observations.is_some_and(|roles| roles.auxiliary(argument, edge))
+                && doc.unmeasured_signal();
             ensure!(
                 doc.same_context(claim)
-                    && coordinates.agrees_with(doc)
+                    && (signal || coordinates.agrees_with(doc))
                     && doc.roles("calibration").all(|cal| cal == id),
                 crate::science::Problem::OutsideScope
             );

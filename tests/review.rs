@@ -3041,15 +3041,17 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
     release.fields.insert("event".into(), json!(1));
     let timing = db.document(&release, Id::blob(PUBLIC))?;
     fixture::sign(&db, timing, &release.scope, "release", 6)?;
+    let stability = Some(argument.one("stability")?);
     let readings = argument
         .roles("reading")
-        .chain(argument.roles("stability"))
-        .map(|id| (Some(id), 2, None));
+        .map(|id| (Some(id), Some(2), None));
     for (changed, event, extra) in readings.chain([
-        (None, 1, None),
-        (Some(argument.one("stability")?), 1, None),
-        (None, 1, Some(1)),
-        (None, 1, Some(2)),
+        (None, None, None),
+        (stability, None, None),
+        (stability, Some(1), None),
+        (stability, Some(2), None),
+        (None, None, Some(1)),
+        (None, None, Some(2)),
     ]) {
         let mut current = argument.clone();
         if let Some(event) = extra {
@@ -3061,7 +3063,15 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
                 edge.target = timing;
             } else if Some(edge.target) == changed {
                 let mut reading = db.read(&base, edge.target, "read")?;
-                reading.fields.insert("event".into(), json!(event));
+                // The same auxiliary event number is metadata until explicitly bound.
+                reading
+                    .fields
+                    .insert("event".into(), json!(event.unwrap_or(2)));
+                if changed == stability && event.is_some() {
+                    reading
+                        .inputs
+                        .push(naome_protocol::profile::measurement_profile());
+                }
                 edge.target = db.document(&reading, Id::blob(PUBLIC))?;
             }
         }
@@ -3070,7 +3080,14 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
         query.arguments = arg.into();
         let head = db.snapshot_id("paired readings", Default::default())?;
         let (receipt, result) = db.assess_and_deposit(head, &query)?;
-        if extra.is_some() {
+        if changed == stability {
+            let expected = if event == Some(2) {
+                Standing::Unresolved
+            } else {
+                Standing::Supported
+            };
+            assert_eq!(result.result, Some(expected), "auxiliary {event:?}");
+        } else if extra.is_some() {
             assert_eq!(result.result, Some(Standing::Unresolved));
             let code = if extra == Some(1) {
                 "unbound_scientific_evidence"
@@ -3091,8 +3108,8 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
         let review = db.review_evidence(&request)?;
         assert_eq!(
             review.rows[0].rejection.as_ref().map(|r| r.code),
-            (event == 2 || extra == Some(2)).then_some(RejectionCode::ReleaseUnverified),
-            "changed={changed:?}, event={event}, extra={extra:?}"
+            (event == Some(2) || extra == Some(2)).then_some(RejectionCode::ReleaseUnverified),
+            "changed={changed:?}, event={event:?}, extra={extra:?}"
         );
     }
     Ok(())

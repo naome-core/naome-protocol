@@ -1265,7 +1265,8 @@ fn assess_in(
                 let inputs = binding
                     .as_ref()
                     .and_then(|b| b.as_ref().ok())
-                    .and_then(crate::science::BoundRule::observation_inputs)
+                    .and_then(crate::science::BoundRule::observations)
+                    .map(|roles| roles.inputs(a))
                     .unwrap_or_else(|| MeasurementUse::coordinate_inputs(a, lookup));
                 let measurement = MeasurementUse::for_inputs(a, inputs, lookup).unwrap_or_default();
                 let reports = std::cell::LazyCell::new(|| {

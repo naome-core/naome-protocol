@@ -8,7 +8,7 @@ use crate::evaluation::{
     MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
     correction::CoordinateInput,
 };
-use crate::profile::audit_role;
+use crate::profile::{DependencyRole, Link, audit_role};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
@@ -52,12 +52,10 @@ pub(crate) struct ObservationRoles {
 impl ObservationRoles {
     /// Concealment covers auxiliary observations even when only a certificate
     /// or the ranged readings determine the coordinates of a withdrawal.
-    pub(crate) fn auxiliary<'a>(&'a self, argument: &'a Document) -> impl Iterator<Item = Id> + 'a {
-        argument
-            .inputs
-            .iter()
-            .filter(|edge| self.records.contains(&edge.role) && !self.ranges.contains(&edge.role))
-            .map(|edge| edge.target)
+    pub(crate) fn auxiliary(&self, argument: &Document, edge: &Link) -> bool {
+        self.records.contains(&edge.role)
+            && !self.ranges.contains(&edge.role)
+            && argument.dependency_role(edge) != DependencyRole::Outcome
     }
 
     pub(crate) fn inputs(&self, argument: &Document) -> Vec<(Id, CoordinateInput)> {

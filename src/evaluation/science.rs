@@ -150,7 +150,12 @@ impl super::EvaluationContext<'_, '_> {
                 );
             }
         }
-        let corrections = self.calibration_cases(claim, argument, out, withdrawals, coverage)?;
+        let observations = binding
+            .as_ref()
+            .ok()
+            .and_then(science::BoundRule::observations);
+        let corrections =
+            self.calibration_cases(claim, argument, observations, out, withdrawals, coverage)?;
         let (calculation, verdict, inspected_only) = science::evaluate(
             binding?,
             &mut (self.evidence.horizon, bytes),

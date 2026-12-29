@@ -48,7 +48,7 @@ pub(crate) use definition::label;
 use definition::{Bindings, Type};
 #[cfg(feature = "cli")]
 pub(crate) use evidence::OBSERVATIONS;
-pub(crate) use evidence::{Comparison, IntervalTest};
+pub(crate) use evidence::{Comparison, IntervalTest, ObservationRoles};
 pub(crate) use inputs::{Read, walk_sources};
 pub use number::Fraction;
 pub(crate) use policy::{Grants, Interpretation};
@@ -1053,14 +1053,12 @@ pub(crate) fn bind_rule<'a>(
 }
 
 impl BoundRule<'_> {
-    pub(crate) fn observation_inputs(
-        &self,
-    ) -> Option<Vec<(Id, crate::evaluation::correction::CoordinateInput)>> {
+    pub(crate) fn observations(&self) -> Option<&ObservationRoles> {
         self.program
             .signature
             .predicate
             .as_ref()
-            .map(|p| p.observations.inputs(self.argument))
+            .map(|p| &p.observations)
     }
 
     pub(crate) fn binding_cost(&self) -> usize {

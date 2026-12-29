@@ -263,12 +263,9 @@ pub(super) fn witnesses(
                         .and_then(Document::observation_roles)
                 {
                     let mut readings = roles.inputs(arg);
-                    for id in roles.auxiliary(arg) {
-                        // A signal without measurement coordinates still has
-                        // to be concealed. It adds no event to the release.
-                        if lookup(id).is_some_and(|doc| {
-                            !doc.fields.contains_key("mode") && !doc.fields.contains_key("event")
-                        }) {
+                    for edge in arg.inputs.iter().filter(|e| roles.auxiliary(arg, e)) {
+                        let id = edge.target;
+                        if lookup(id).is_some_and(Document::unmeasured_signal) {
                             outcomes.push(id);
                         } else {
                             readings.push((id, CoordinateInput::CalibratedReading));
