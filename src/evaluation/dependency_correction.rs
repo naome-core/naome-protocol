@@ -134,23 +134,10 @@ impl<'a> DependencyCorrection<'a> {
         let Ok(keys) = policy.role_keys() else {
             return;
         };
-        if let Some(trusted) = keys.get("notice") {
-            for (id, _) in view.inventory.matching_notices(&inputs) {
-                let challenge = &view.inventory.documents[&id];
-                if !Self::is_correction(challenge)
-                    && challenge.scope == notice.scope
-                    && !matches!(
-                        view.inventory.notice_signature(
-                            id,
-                            Some(trusted),
-                            super::MeasurementUse::default()
-                        ),
-                        Ok(None)
-                    )
-                {
-                    return;
-                }
-            }
+        if view.inventory.challenged(&inputs, &keys, |challenge, _| {
+            !Self::is_correction(challenge) && challenge.scope == notice.scope
+        }) {
+            return;
         }
         // The premise walk and the calculation have separate step limits,
         // as in standalone calculations. All uses share one program budget.

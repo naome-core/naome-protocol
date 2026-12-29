@@ -309,10 +309,7 @@ pub(super) fn witnesses(
                             let notice = Notice(&inventory.documents[&id]);
                             measurements.iter().any(|&m| {
                                 notice.blocks_use(&witness.scope, m)
-                                    && !matches!(
-                                        inventory.notice_signature(id, trust.keys.get("notice"), m),
-                                        Ok(None)
-                                    )
+                                    && inventory.may_have_authority(id, &trust.keys, m)
                             })
                         })
                 };

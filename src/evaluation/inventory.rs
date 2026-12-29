@@ -1,6 +1,6 @@
 use super::{Assessment, NoticeSearch, Query, coverage_session::CoverageCache, notice_coverage};
 use crate::{
-    profile::{Document, Kind, PublicKey},
+    profile::{Document, Kind, PublicKey, RoleKeys},
     store::{Archive, InventoryReader, RecordCursor, Snapshot},
     wire::Id,
 };
@@ -93,8 +93,36 @@ impl ReadInventory {
             })
     }
 
+    /// A review or proof of disjointness can only dismiss an issuer when
+    /// every candidate is absent or defeated. An unresolved signer still matters.
+    pub(crate) fn may_have_authority(
+        &self,
+        id: Id,
+        keys: &RoleKeys,
+        measurement: super::MeasurementUse<'_>,
+    ) -> bool {
+        !matches!(
+            self.notice_signature(id, keys.get("notice"), measurement),
+            Ok(None)
+        )
+    }
+
+    /// A selector or identity proof has no measurement of its own.
+    pub(super) fn challenged(
+        &self,
+        inputs: &BTreeSet<Id>,
+        keys: &RoleKeys,
+        relevant: impl Fn(&Document, &[Id]) -> bool,
+    ) -> bool {
+        keys.contains_key("notice")
+            && self.matching_notices(inputs).any(|(id, targets)| {
+                relevant(&self.documents[&id], &targets)
+                    && self.may_have_authority(id, keys, super::MeasurementUse::default())
+            })
+    }
+
     /// Rejected alternatives must not add notice dependencies to the receipt.
-    pub(crate) fn notice_signature(
+    pub(super) fn notice_signature(
         &self,
         id: Id,
         trusted: Option<&BTreeSet<PublicKey>>,
@@ -109,16 +137,13 @@ impl ReadInventory {
                 let mut blockers = vec![];
                 for (other, _) in self.matching_notices(&[witness]) {
                     let notice = super::Notice(&self.documents[&other]);
-                    if !notice.in_scope(scope) {
-                        continue;
-                    }
-                    let mut signers = self
-                        .verified_signatures(other, scope, "notice", keys)
-                        .peekable();
-                    if signers.peek().is_some()
+                    if notice.in_scope(scope)
                         && let Some(effect) = notice.signature_challenge(other, measurement)
                     {
-                        blockers.extend(signers.map(|id| (id, effect)));
+                        blockers.extend(
+                            self.verified_signatures(other, scope, "notice", keys)
+                                .map(|id| (id, effect)),
+                        );
                     }
                 }
                 Ok(blockers)

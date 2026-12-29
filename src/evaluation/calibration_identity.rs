@@ -108,8 +108,19 @@ impl CalibrationIdentities {
             if to.as_ref().is_ok_and(|to| to.scope != assertion.scope) || source == recipient {
                 continue;
             }
-            let scope = [&from.scope, &assertion.scope];
             let endpoints = [source, recipient];
+            let challenged = |inputs: &BTreeSet<Id>| {
+                evidence
+                    .inventory
+                    .challenged(inputs, &keys, |notice, targets| {
+                        (notice.scope == from.scope || notice.scope == assertion.scope)
+                            && matches!(
+                                notice.text_field("action"),
+                                Some("withdraw" | "challenge" | "replace")
+                            )
+                            && targets.iter().any(|target| !endpoints.contains(target))
+                    })
+            };
             let Some(signature) = evidence
                 .signatures(
                     check,
@@ -117,15 +128,7 @@ impl CalibrationIdentities {
                     "calibration-identity",
                     identity_keys,
                 )
-                .find(|&signature| {
-                    !challenged(
-                        evidence,
-                        scope,
-                        endpoints,
-                        &[check, signature, claim].into(),
-                        &keys,
-                    )
-                })
+                .find(|&signature| !challenged(&[check, signature, claim].into()))
             else {
                 continue;
             };
@@ -139,9 +142,7 @@ impl CalibrationIdentities {
                 Ok(Status::Unknown) => slot.pending = true,
                 Ok(Status::Pass) => {
                     match verify_check(evidence, [check, signature], endpoints, assertion, budget) {
-                        Ok(proof)
-                            if !challenged(evidence, scope, endpoints, &proof.inputs, &keys) =>
-                        {
+                        Ok(proof) if !challenged(&proof.inputs) => {
                             slot.support.get_or_insert(proof);
                         }
                         _ => slot.pending = true,
@@ -339,35 +340,4 @@ fn verify_check(
         mode,
         inputs: proof.visited,
     })
-}
-
-fn challenged(
-    view: &EvidenceView<'_, '_>,
-    scopes: [&String; 2],
-    endpoints: [Id; 2],
-    inputs: &BTreeSet<Id>,
-    keys: &RoleKeys,
-) -> bool {
-    let Some(trusted) = keys.get("notice") else {
-        return false;
-    };
-    view.inventory
-        .matching_notices(inputs)
-        .any(|(id, targets)| {
-            let notice = &view.inventory.documents[&id];
-            scopes.contains(&&notice.scope)
-                && matches!(
-                    notice.text_field("action"),
-                    Some("withdraw" | "challenge" | "replace")
-                )
-                && targets.iter().any(|target| !endpoints.contains(target))
-                && !matches!(
-                    view.inventory.notice_signature(
-                        id,
-                        Some(trusted),
-                        super::MeasurementUse::default()
-                    ),
-                    Ok(None)
-                )
-        })
 }

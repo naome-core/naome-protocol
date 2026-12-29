@@ -175,14 +175,6 @@ fn policy_keys(policy: &Document) -> Result<crate::profile::RoleKeys> {
 }
 
 impl ReviewTrust {
-    fn admits_notice(&self, id: Id, usage: MeasurementUse<'_>) -> bool {
-        !matches!(
-            self.inventory
-                .notice_signature(id, self.keys.get("notice"), usage),
-            Ok(None)
-        )
-    }
-
     fn signatures<'a>(
         &'a self,
         inventory: &'a ReadInventory,
@@ -295,7 +287,9 @@ impl<'a> ReviewView<'a> {
                         let notice = Notice(&trust.inventory.documents[&id]);
                         let scope = owner.map_or(notice.0.scope.as_str(), |doc| doc.scope.as_str());
                         notice.blocks_use(scope, measurement)
-                            && trust.admits_notice(id, measurement)
+                            && trust
+                                .inventory
+                                .may_have_authority(id, &trust.keys, measurement)
                     })
                 }) {
                     return Ok(true);
@@ -636,7 +630,9 @@ impl<'a> Reviewer<'a> {
                         })
                         .unwrap_or_default();
                     (!origin || correction.blocks_use(&receipt.scope, measurement))
-                        && trust.admits_notice(id, measurement)
+                        && trust
+                            .inventory
+                            .may_have_authority(id, &trust.keys, measurement)
                 };
                 let affects_evidence =
                     correction.in_scope(&receipt.scope) && hits.iter().any(affects_target);
