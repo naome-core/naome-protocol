@@ -166,6 +166,7 @@ fn discovery_covers_the_executable_parser_and_its_resolved_contracts() -> Result
     // The short help shown by each parent must survive construction of
     // deferred arguments, including flattened types with their own Rust docs.
     for node in nodes.clone() {
+        assert_eq!(node["arguments"][0], "--db", "{}", node["path"]);
         let mut command = &parser;
         for word in node["path"].as_array().unwrap() {
             command = command.find_subcommand(word.as_str().unwrap()).unwrap();
