@@ -28,7 +28,8 @@ impl RecordedUses {
         argument: &Document,
         rule: &crate::science::BoundRule<'_>,
     ) {
-        if let Some(roles) = rule.recorded()
+        if let Some(roles) = rule.observations().map(|r| &r.recorded)
+            && !roles.is_empty()
             && let Ok(claim) = argument.one("claim")
         {
             self.roles.insert(id, roles.clone());

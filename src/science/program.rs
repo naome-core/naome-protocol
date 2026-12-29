@@ -264,40 +264,43 @@ impl Body {
 
     /// Keep a single description of which instructions actually read records
     /// for binding, scoped notices, impact and review of signed arguments.
-    pub(super) fn observation_roles(&self, arity: usize) -> Result<ObservationRoles> {
-        let mut fields = Test::validate(self.observations(), arity, &self.recorded)?;
-        fields.extend(self.steps.iter().filter_map(|step| match step {
+    pub(super) fn take_roles(&mut self, arity: usize) -> Result<ObservationRoles> {
+        let mut roles = ObservationRoles {
+            recorded: std::mem::take(&mut self.recorded),
+            unmeasured: std::mem::take(&mut self.unmeasured),
+            ..ObservationRoles::default()
+        };
+        ensure!(
+            roles.recorded.len() <= arity && roles.unmeasured.len() <= arity,
+            Invalid
+        );
+        // Each class admits only the reads allowed by that declaration.
+        let mut reads = Test::validate(self.observations(), arity, &roles.recorded)?;
+        reads.extend(self.steps.iter().filter_map(|step| match step {
             Read(input) => input.field_operand(),
             _ => None,
         }));
         ensure!(
-            self.recorded.len() <= arity
-                && self
-                    .recorded
-                    .iter()
-                    .all(|role| fields.contains(role.as_str())),
+            roles.recorded.iter().all(|role| reads.contains(role)),
             Invalid
         );
-        let mut roles = ObservationRoles::default();
         for step in &self.steps {
             match step {
-                Read(input) => fields.extend(input.occurrence()),
+                Read(input) => reads.extend(input.occurrence()),
                 Ranges(input) => {
                     roles.ranges.insert(input.role.clone());
-                    fields.insert(&input.role);
+                    reads.insert(&input.role);
                 }
                 _ => {}
             }
         }
-        roles.records.extend(fields.into_iter().map(str::to_owned));
+        roles.records.extend(reads.into_iter().cloned());
         ensure!(
-            self.unmeasured.len() <= arity
-                && self.unmeasured.iter().all(|role| {
-                    roles.auxiliary(role) && !matches!(role.as_str(), "plan" | "release")
-                }),
+            roles.unmeasured.iter().all(|role| {
+                roles.auxiliary(role) && !matches!(role.as_str(), "plan" | "release")
+            }),
             Invalid
         );
-        roles.unmeasured.clone_from(&self.unmeasured);
         Ok(roles)
     }
 
@@ -321,8 +324,11 @@ impl Body {
                 !method && label(&name) && self.parameters.is_empty(),
                 Invalid
             );
-            let observations = self.observation_roles(limits.arity)?;
-            Some(Predicate::new(name, self.recorded, observations))
+            Some(Box::new(Predicate {
+                name,
+                observations: self.take_roles(limits.arity)?,
+                ..Predicate::default()
+            }))
         } else {
             ensure!(
                 self.recorded.is_empty() && self.unmeasured.is_empty(),

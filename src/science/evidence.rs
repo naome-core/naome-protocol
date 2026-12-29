@@ -20,25 +20,9 @@ use std::rc::Rc;
 #[derive(Default)]
 pub(super) struct Predicate {
     pub name: String,
-    pub recorded: BTreeSet<String>,
     pub observations: ObservationRoles,
-    units: BTreeMap<String, Id>,
-    endpoints: Option<[Id; 3]>,
-}
-
-impl Predicate {
-    pub fn new(
-        name: String,
-        recorded: BTreeSet<String>,
-        observations: ObservationRoles,
-    ) -> Box<Self> {
-        Box::new(Self {
-            name,
-            recorded,
-            observations,
-            ..Self::default()
-        })
-    }
+    pub units: BTreeMap<String, Id>,
+    pub endpoints: Option<[Id; 3]>,
 }
 
 /// Registration witnesses and tests of mere presence are not observations.
@@ -46,6 +30,7 @@ impl Predicate {
 #[derive(Default)]
 pub(crate) struct ObservationRoles {
     pub(super) records: BTreeSet<String>,
+    pub(crate) recorded: BTreeSet<String>,
     pub(super) ranges: BTreeSet<String>,
     pub(super) unmeasured: BTreeSet<String>,
 }
@@ -123,13 +108,13 @@ pub(super) struct RecordInput {
 }
 
 impl RecordInput {
-    pub fn occurrence(&self) -> Option<&str> {
+    pub fn occurrence(&self) -> Option<&String> {
         (self.kind == Kind::Occurrence).then_some(&self.role)
     }
 
-    pub fn field_operand(&self) -> Option<&str> {
-        (self.kind == Kind::Occurrence && self.field.is_some() && self.links.is_empty())
-            .then_some(&self.role)
+    pub fn field_operand(&self) -> Option<&String> {
+        self.occurrence()
+            .filter(|_| self.field.is_some() && self.links.is_empty())
     }
 
     pub fn bind(
@@ -171,7 +156,7 @@ impl RecordInput {
             Invalid
         );
         ensure!(
-            !predicate.recorded.contains(&self.role) || self.field_operand().is_some(),
+            !predicate.observations.recorded.contains(&self.role) || self.field_operand().is_some(),
             Invalid
         );
         Ok(())
@@ -270,7 +255,7 @@ impl Test {
         tests: impl Iterator<Item = &'a Self>,
         arity: usize,
         recorded: &BTreeSet<String>,
-    ) -> Result<BTreeSet<&'a str>> {
+    ) -> Result<BTreeSet<&'a String>> {
         use Identities::*;
         use Test::*;
         let mut available = BTreeSet::new();
@@ -295,7 +280,7 @@ impl Test {
                     );
                     let mut unique = BTreeSet::new();
                     for role in roles {
-                        ensure!(operand(role) && unique.insert(role.as_str()), Invalid);
+                        ensure!(operand(role) && unique.insert(role), Invalid);
                     }
                     required.extend(unique);
                     None
@@ -319,7 +304,7 @@ impl Test {
             };
             if let Some(role) = role {
                 ensure!(!recorded.contains(role) || operand(role), Invalid);
-                available.insert(role.as_str());
+                available.insert(role);
             }
         }
         ensure!(required.is_subset(&available), Invalid);
@@ -543,7 +528,7 @@ impl Evidence<'_> {
     }
 
     fn check_origin(&self, engine: &mut Engine<'_>, source: &Document, role: &str) -> Result<()> {
-        if self.predicate.recorded.contains(role) {
+        if self.predicate.observations.recorded.contains(role) {
             return Ok(());
         }
         // A field on a summary does not verify its underlying observations.
@@ -576,7 +561,7 @@ impl Evidence<'_> {
         let claim = engine.target;
         let argument = self.argument;
         let argument_id = self.id;
-        let recorded = &self.predicate.recorded;
+        let recorded = &self.predicate.observations.recorded;
         let mut records = |role: &str| {
             ensure!(operand(role), Invalid);
             self.bind_role(claim, role)
@@ -967,7 +952,7 @@ impl Ranges {
     ) -> Result<()> {
         ensure!(
             operand(&self.role)
-                && !predicate.recorded.contains(&self.role)
+                && !predicate.observations.recorded.contains(&self.role)
                 && label(&self.field)
                 && self.distinct.as_deref().is_none_or(label)
                 && self.minimum > 0

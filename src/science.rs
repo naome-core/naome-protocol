@@ -134,12 +134,13 @@ impl Document {
     /// Recover the same operand declarations when tracing a stored argument.
     /// This does not admit a program or authorize a shorter evidence walk.
     pub(crate) fn observation_roles(&self) -> Option<evidence::ObservationRoles> {
-        let definition::Definition::Rule(body) = self.structured_field("definition").ok()? else {
+        let definition::Definition::Rule(mut body) = self.structured_field("definition").ok()?
+        else {
             return None;
         };
         // This reconstructs the recorded use, even if a different recipient
         // admitted a wider rule. Execution checks the recipient's own limit.
-        body.observation_roles(ScienceLimits::CEILINGS.arity).ok()
+        body.take_roles(ScienceLimits::CEILINGS.arity).ok()
     }
 }
 
@@ -1018,7 +1019,7 @@ pub(crate) fn bind_rule<'a>(
         ensure!(validator == rule && !pinned && goal.is_none(), Invalid);
     }
     if let Some(predicate) = evidence_rule {
-        for role in &predicate.recorded {
+        for role in &predicate.observations.recorded {
             crate::evaluation::check_operand(claim, argument, role).context(Invalid)?;
             let mut ids = argument.roles(role).peekable();
             ensure!(ids.peek().is_some(), Invalid);
@@ -1050,15 +1051,6 @@ impl BoundRule<'_> {
 
     pub(crate) fn binding_cost(&self) -> usize {
         self.engine.trace.operations
-    }
-
-    pub(crate) fn recorded(&self) -> Option<&BTreeSet<String>> {
-        self.program
-            .signature
-            .predicate
-            .as_ref()
-            .map(|p| &p.recorded)
-            .filter(|roles| !roles.is_empty())
     }
 }
 
@@ -1160,7 +1152,7 @@ pub(crate) fn evaluate(
                         used.push(edge.target);
                     } else if argument.dependency_role(edge)
                         == crate::profile::DependencyRole::Outcome
-                        || predicate.recorded.contains(&edge.role)
+                        || predicate.observations.recorded.contains(&edge.role)
                     {
                         check(edge)?;
                     }
