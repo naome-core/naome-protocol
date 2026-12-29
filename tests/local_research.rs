@@ -2554,6 +2554,11 @@ fn stream_capture_continues_short_and_full_blocks_and_retries_from_the_pinned_pa
     let full = response_data(&capture(head, Some(3))?)?;
     assert_eq!(full["end_offset"], BLOCK);
     assert_eq!(full["length"], BLOCK - 3);
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        full["sha256"],
+        hex::encode(Sha256::digest(vec![42; BLOCK - 3]))
+    );
     assert_eq!(response_data(&capture(head, Some(3))?)?, full);
     let blocked = cli.invoke(&[
         "custody",

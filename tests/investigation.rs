@@ -31,6 +31,51 @@ fn failed_recovery(path: &Path, head: Id, descriptor: Id, budget: u64) -> Result
 }
 
 #[test]
+fn short_reads_and_interruption_preserve_atomic_capture_boundaries() -> Result<()> {
+    use std::io::{self, Read};
+    struct Fragmented<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+        fail: bool,
+    }
+    impl Read for Fragmented<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if self.fail && self.bytes.is_empty() {
+                return Err(io::Error::other("stopped"));
+            }
+            self.bytes.read(&mut buf[..1])
+        }
+    }
+    let db = Archive::memory()?;
+    let public = Id::blob(PUBLIC);
+    let bytes = b"0123456789";
+    let parts = |fail| Fragmented {
+        bytes,
+        interrupt: false,
+        fail,
+    };
+    let root = db.snapshot_id("empty", Default::default())?;
+    assert!(db.capture(parts(true), "data", 4, public).is_err());
+    assert_eq!(db.snapshot_id("empty", Default::default())?, root);
+    for width in [1, 4, 5, 12] {
+        let captured = db.capture(parts(false), "data", width, public)?;
+        assert_eq!(db.capture(&bytes[..], "data", width, public)?, captured);
+        let head = db.snapshot_id("complete", Default::default())?;
+        let mut output = vec![];
+        assert_eq!(db.materialize(head, captured, "read", 10, &mut output)?, 10);
+        assert_eq!(output, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn capture_rolls_back_when_a_chunk_has_been_withdrawn() -> Result<()> {
     let dir = tempdir()?;
     let db = dir.path().join("archive.nao");

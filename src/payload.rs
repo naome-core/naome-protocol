@@ -1,6 +1,6 @@
 use crate::{
     profile::{Document, Kind, PUBLIC, allows, link, qualified_link},
-    store::{AccessUse, Archive, ArchiveError, InventoryReader, ObjectAvailability, Snapshot},
+    store::{AccessUse, Archive, ArchiveError, Inventory, ObjectAvailability},
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
@@ -68,7 +68,6 @@ pub(crate) fn input_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// Retry information for file recovery, kept out of signed execution reports.
-#[cfg(feature = "cli")]
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum RecoveryDetail {
     #[error("reading payload input {0}")]
@@ -89,18 +88,39 @@ pub struct LinkedCapture {
     pub occurrence: Id,
 }
 
-/// Fill a fixed-size logical block across interrupted or short underlying reads.
-pub(crate) fn read_block(source: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut count = 0;
-    while count < buffer.len() {
-        match source.read(&mut buffer[count..]) {
-            Ok(0) => break,
-            Ok(n) => count += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+/// Deliver each complete block and the final short one. The range and digest
+/// cover only new bytes. A prefix completes a previous stream's last block.
+/// The sink may take the buffer for a pending batch or allow it to be reused.
+pub(crate) fn capture_blocks(
+    mut source: impl Read,
+    width: usize,
+    mut block: Vec<u8>,
+    mut store: impl FnMut(&mut Vec<u8>, std::ops::Range<u64>) -> Result<()>,
+) -> Result<(u64, String)> {
+    let mut digest = Sha256::new();
+    let mut length = 0u64;
+    loop {
+        let prior = block.len();
+        let count = source
+            .by_ref()
+            .take((width - prior) as u64)
+            .read_to_end(&mut block)?;
+        if count == 0 {
+            break;
         }
+        digest.update(&block[prior..]);
+        let short = block.len() < width;
+        let end = length
+            .checked_add(count as u64)
+            .context("payload length overflow")?;
+        store(&mut block, length..end)?;
+        length = end;
+        if short {
+            break;
+        }
+        block.clear();
     }
-    Ok(count)
+    Ok((length, hex::encode(digest.finalize())))
 }
 
 impl Archive {
@@ -176,7 +196,7 @@ impl Archive {
 
     fn capture_payload(
         &self,
-        mut source: impl Read,
+        source: impl Read,
         media: &str,
         chunk_size: usize,
         access: Id,
@@ -185,97 +205,67 @@ impl Archive {
             !media.is_empty() && (1..=MAX_BYTES).contains(&chunk_size),
             ArchiveError::InvalidCapture
         );
-        let mut buf = vec![0; chunk_size];
-        let mut digest = Sha256::new();
-        let mut offset = 0u64;
         let mut chunks = Vec::new();
-        loop {
-            let count = read_block(&mut source, &mut buf)?;
-            if count == 0 {
-                break;
-            }
-            ensure!(
-                chunks.len() < MAX_CAPTURE_CHUNKS,
-                CaptureFailure::ChunkLimit {
-                    maximum_chunks: MAX_CAPTURE_CHUNKS
-                }
-            );
-            let chunk = &buf[..count];
-            let crate::store::BlobDeposit { id, availability } = self.blob(chunk, access)?;
-            ensure!(
-                availability == ObjectAvailability::Available,
-                CaptureFailure::WithdrawnChunk { input: id }
-            );
-            digest.update(chunk);
-            chunks.push(qualified_link("chunk", offset.to_string(), id));
-            offset = offset
-                .checked_add(count as u64)
-                .context("payload length overflow")?;
-            if count < chunk_size {
-                break;
-            }
-        }
+        let (length, sha256) = capture_blocks(
+            source,
+            chunk_size,
+            Vec::with_capacity(chunk_size),
+            |chunk, range| {
+                ensure!(
+                    chunks.len() < MAX_CAPTURE_CHUNKS,
+                    CaptureFailure::ChunkLimit {
+                        maximum_chunks: MAX_CAPTURE_CHUNKS
+                    }
+                );
+                let crate::store::BlobDeposit { id, availability } = self.blob(chunk, access)?;
+                ensure!(
+                    availability == ObjectAvailability::Available,
+                    CaptureFailure::WithdrawnChunk { input: id }
+                );
+                chunks.push(qualified_link("chunk", range.start.to_string(), id));
+                Ok(())
+            },
+        )?;
         let d = Document::new(
             Kind::Descriptor,
             media,
             ORDERED_CHUNKS_SCOPE,
-            json!({"algorithm":"SHA-256","sha256":hex::encode(digest.finalize()),"length":offset,"media":media}),
+            json!({"algorithm":"SHA-256","sha256":sha256,"length":length,"media":media}),
             chunks,
         )?;
         self.document(&d, access)
     }
-    fn payload_descriptor(
-        id: Id,
-        mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
-    ) -> Result<Document> {
-        Archive::read_with(id, |input| resolve(input).map_err(input_error)).map_err(|error| {
-            if error.is::<PayloadCheckOutcome>() {
-                error
-            } else {
-                error.context(PayloadCheckOutcome::InvalidDescriptor)
-            }
-        })
-    }
-
-    /// Write into an unpublished staging destination. Success certifies the complete sequence.
-    pub fn materialize(
-        &self,
-        s: &Snapshot,
+    /// Write verified chunks into an unpublished staging destination. Success
+    /// certifies the complete sequence. Recheck access after every output write.
+    pub fn materialize<'a>(
+        &'a self,
+        pin: impl Into<Inventory<'a>>,
         id: Id,
         purpose: &str,
         budget: u64,
         output: impl Write,
     ) -> Result<u64> {
-        let inventory = InventoryReader::materialized(self, s);
         let usage = AccessUse::Purpose(purpose);
-        let descriptor = self.with_read_view(|| {
-            Self::payload_descriptor(id, |input| {
-                inventory.resolve_with(input, usage).map(|p| p.0)
-            })
-        })?;
-        descriptor.materialize(budget, output, inventory.chunk_reader(usage))
-    }
-
-    #[cfg(feature = "cli")]
-    pub(crate) fn materialize_at(
-        &self,
-        head: Id,
-        id: Id,
-        budget: u64,
-        output: impl Write,
-    ) -> Result<u64> {
         let (inventory, descriptor) = self.with_read_view(|| {
-            let inventory = self.inventory_reader(head)?;
-            let descriptor = Self::payload_descriptor(id, |input| {
+            let inventory = self.inventory(pin)?;
+            let descriptor = Self::read_with(id, |input| {
                 inventory
-                    .resolve(input)
+                    .resolve_with(input, usage)
                     .map(|p| p.0)
+                    .map_err(input_error)
                     .context(RecoveryDetail::Input(input))
+            })
+            .map_err(|error| {
+                if error.is::<PayloadCheckOutcome>() {
+                    error
+                } else {
+                    error.context(PayloadCheckOutcome::InvalidDescriptor)
+                }
             })?;
             Ok((inventory, descriptor))
         })?;
         // Output I/O can take arbitrarily long. Release each read view before writing.
-        let read = inventory.chunk_reader(AccessUse::Purpose("read"));
+        let read = inventory.chunk_reader(usage);
         descriptor
             .materialize(budget, output, |chunk, remaining| {
                 read(chunk, remaining).context(RecoveryDetail::Input(chunk))
@@ -409,7 +399,7 @@ mod tests {
             };
 
             let error = if paged {
-                reader.materialize_at(head, descriptor, 9, &mut sink)
+                reader.materialize(head, descriptor, "read", 9, &mut sink)
             } else {
                 reader.materialize(&reader.head(head)?, descriptor, "read", 9, &mut sink)
             }

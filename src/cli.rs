@@ -934,7 +934,7 @@ fn dispatch(
             let (head, descriptor) = db.at_record(head, descriptor, "read", |h, d| Ok((h, d)))?;
             effect.print(
                 publish(&path, |file| {
-                    db.materialize_at(head, descriptor, bytes, file)
+                    db.materialize(head, descriptor, "read", bytes, file)
                 })
                 .context(error::RecoveryRequest {
                     head,

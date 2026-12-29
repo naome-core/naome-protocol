@@ -159,8 +159,6 @@ fn capture(
     access: Option<Id>,
     append_at: Option<u64>,
 ) -> Result<StreamCapture> {
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
     let mut parent = initial;
     let stream_access = db.custody_stream_access(initial, stream)?;
     let access = access.unwrap_or(stream_access);
@@ -173,53 +171,46 @@ fn capture(
             end_offset: start
         }
     );
-    let mut reader = BufReader::new(File::open(file)?);
-    let mut end = start;
-    let first_block = start / BLOCK as u64;
+    let reader = BufReader::new(File::open(file)?);
     let partial = (start % BLOCK as u64) as usize;
-    let mut prefix = if partial == 0 {
+    let prefix = if partial == 0 {
         Vec::new()
     } else {
         db.custody_range(initial, stream, start - partial as u64, partial)?
     };
-    let mut block = first_block;
-    let mut items = Vec::new();
     let mut committed = start;
-    let result = (|| loop {
-        let mut data = std::mem::take(&mut prefix);
-        let prior = data.len();
-        data.resize(BLOCK, 0);
-        let used = crate::payload::read_block(&mut reader, &mut data[prior..])?;
-        data.truncate(prior + used);
-        let eof = data.len() < BLOCK;
-        if used > 0 {
-            digest.update(&data[prior..]);
-            end = end
-                .checked_add(used as u64)
-                .context("stream offset overflow")?;
-            let mut item = Item::blob(data, access);
-            item.member.position = Some(Position { stream, block });
-            items.push(item);
-            block += 1;
+    let result = (|| {
+        let mut items = Vec::new();
+        let mut block = start / BLOCK as u64;
+        let (length, sha256) =
+            crate::payload::capture_blocks(reader, BLOCK, prefix, |data, range| {
+                let end = start
+                    .checked_add(range.end)
+                    .context("stream offset overflow")?;
+                let mut item = Item::blob(std::mem::take(data), access);
+                item.member.position = Some(Position { stream, block });
+                items.push(item);
+                block += 1;
+                if items.len() == BATCH_BYTES / BLOCK {
+                    parent = db.custody_append(source, Some(parent), &items)?.head;
+                    committed = end;
+                    items.clear();
+                }
+                Ok(())
+            })?;
+        ensure!(length > 0, CommandFailure::EmptyStream);
+        if !items.is_empty() {
+            parent = db.custody_append(source, Some(parent), &items)?.head;
         }
-        if !items.is_empty() && (eof || items.len() == BATCH_BYTES / BLOCK) {
-            let admitted = db.custody_append(source, Some(parent), &items)?;
-            parent = admitted.head;
-            committed = end;
-            items.clear();
-        }
-        if eof {
-            ensure!(end > start, CommandFailure::EmptyStream);
-            return Ok(StreamCapture {
-                head: parent,
-                stream,
-                length: end - start,
-                sha256: hex::encode(digest.finalize()),
-                blocks: block - first_block,
-                start_offset: start,
-                end_offset: end,
-            });
-        }
+        Ok(StreamCapture {
+            head: parent,
+            stream,
+            length,
+            sha256,
+            blocks: block - start / BLOCK as u64,
+            start_offset: start,
+            end_offset: start + length,
+        })
     })();
     if committed > start {
         result.context(StreamProgress {
