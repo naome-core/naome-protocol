@@ -781,12 +781,9 @@ fn withdrawals_need_a_surviving_notice_signature() -> Result<()> {
         )?;
         let result = assess(&a, &a.snapshot("withdrawal", Default::default())?, &query)?;
         assert_eq!(result.result, Some(Standing::Unresolved));
-        assert!(
-            result
-                .checks
-                .iter()
-                .any(|c| c.test == "scoped notice" && c.inputs == [notice, signature])
-        );
+        support::assert_check(&result, |c| {
+            c.test == "scoped notice" && c.inputs == [notice, signature]
+        });
         last = withdraw(&a, signature)?;
     }
     let head = a.snapshot("no notice authority", Default::default())?;
@@ -1090,12 +1087,9 @@ fn scoped_withdrawal_reaches_delegated_use_of_an_unaffected_receipt() -> Result<
     assert!(!radial_recheck.applicable_notices.contains(&notice));
     let delegated_recheck = assess(&archive, &after, &delegated)?;
     assert_eq!(delegated_recheck.result, Some(Standing::Unresolved));
-    assert!(
-        delegated_recheck
-            .checks
-            .iter()
-            .any(|check| { check.status == Status::Unknown && check.inputs.contains(&notice) })
-    );
+    support::assert_check(&delegated_recheck, |check| {
+        check.status == Status::Unknown && check.inputs.contains(&notice)
+    });
 
     let mixed = Query {
         arguments: vec![radial.arguments[0], argument].try_into()?,
@@ -1340,14 +1334,11 @@ fn incomplete_applicability_keeps_the_warrant_open() -> Result<()> {
         assert_eq!(receipt.result, Some(Standing::Unresolved));
         assert!(!receipt.horizon_complete);
         assert!(!receipt.applicable_notices.contains(&notice));
-        assert!(
-            receipt
-                .checks
-                .iter()
-                .any(|c| c.status == naome_protocol::evaluation::Status::Unknown
-                    && c.inputs.contains(&notice)
-                    && c.basis == reason)
-        );
+        support::assert_check(&receipt, |c| {
+            c.status == naome_protocol::evaluation::Status::Unknown
+                && c.inputs.contains(&notice)
+                && c.basis == reason
+        });
     }
     Ok(())
 }
@@ -1818,12 +1809,9 @@ fn delegated_measurement_checks_bound_coordinates_and_new_calibration_authority(
     let corrected = db.snapshot("admitted correction", [unsigned].into())?;
     let stale = assess(&db, &corrected, &old)?;
     assert_eq!(stale.result, Some(Standing::Unresolved));
-    assert!(
-        stale
-            .checks
-            .iter()
-            .any(|c| c.status == Status::Unknown && c.inputs.contains(&correction))
-    );
+    support::assert_check(&stale, |c| {
+        c.status == Status::Unknown && c.inputs.contains(&correction)
+    });
     let (updated, _, revised) = delegate(&db, corrected.id()?, &direct)?;
     assert_eq!(revised, Standing::Refuted);
     fixture::sign(&db, correction, SCOPE, "calibration", 2)?;
@@ -1975,15 +1963,12 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
     let result = assess(&archive, &after, &query)?;
     assert!(result.horizon_complete);
     assert_eq!(result.applicable_notices, [correction, erratum].into());
-    assert!(
-        result
-            .checks
-            .iter()
-            .any(|check| check.test == "input correction applicability"
-                && check.status == Status::Pass
-                && check.inputs.contains(&erratum)
-                && check.inputs.contains(&report))
-    );
+    support::assert_check(&result, |check| {
+        check.test == "input correction applicability"
+            && check.status == Status::Pass
+            && check.inputs.contains(&erratum)
+            && check.inputs.contains(&report)
+    });
     assert!(!result.obligations().is_empty());
     assert_eq!(result.result, Some(Standing::Unresolved));
     Ok(())
@@ -2075,14 +2060,11 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
             changed.applicable_notices.contains(&notice),
             local == case.policy
         );
-        assert!(
-            changed
-                .checks
-                .iter()
-                .any(|check| check.status == Status::Unknown
-                    && check.inputs.contains(&receipt)
-                    && check.inputs.contains(&notice))
-        );
+        support::assert_check(&changed, |check| {
+            check.status == Status::Unknown
+                && check.inputs.contains(&receipt)
+                && check.inputs.contains(&notice)
+        });
         // The next recipient can verify the reason the first recipient accepted or excluded the notice.
         let (second, _, forwarded) = delegate(&recipient, signed.id()?, &delegation)?;
         assert_eq!(forwarded, expected);

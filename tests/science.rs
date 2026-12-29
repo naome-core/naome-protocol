@@ -52,9 +52,9 @@ fn imported_impact(db: &Archive, head: Id, q: &Query, withdrawn: Id, unrelated: 
 
 fn unresolved(db: &Archive, head: Id, q: &Query, problem: Problem) -> Result<Receipt> {
     let receipt = checked(db, head, q, Standing::Unresolved)?;
-    assert!(receipt.open_tasks.keys().any(
-        |key| key.code == problem.code() && key.inputs.iter().copied().eq(problem.input())
-    ), "{:?}",receipt.open_tasks);
+    support::assert_task(&receipt, |key| {
+        key.code == problem.code() && key.inputs.iter().copied().eq(problem.input())
+    });
     Ok(receipt)
 }
 
@@ -406,12 +406,9 @@ fn a_new_conversion_needs_its_own_admission_and_preserves_old_receipts() -> Resu
     assert_eq!(prior.receipt.result, Some(Standing::Unresolved));
     assert!(prior.receipt.applicable_notices.contains(&notice));
     let (_, unadmitted) = study.db.assess_and_deposit(next, &unauthorized)?;
-    assert!(
-        unadmitted
-            .open_tasks
-            .keys()
-            .any(|key| key.code == "unadmitted_definition" && key.inputs.contains(&new))
-    );
+    support::assert_task(&unadmitted, |key| {
+        key.code == "unadmitted_definition" && key.inputs.contains(&new)
+    });
     let (revised, assessment) = study.db.assess_and_deposit(next, &current)?;
     assert_eq!(assessment.result, Some(Standing::Refuted));
     assert!(!assessment.applicable_notices.contains(&notice));
@@ -1191,11 +1188,7 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
     assert_eq!(old.result, Some(Unresolved));
     assert!(old.branches.is_empty());
     let open = study.grid(rule, source, target, &[], study.policy(Some(tick))?)?;
-    assert!(
-        open.open_tasks
-            .keys()
-            .any(|k| k.code == "unadmitted_definition")
-    );
+    support::assert_task(&open, |k| k.code == "unadmitted_definition");
     let other = study.define(
         json!({"type":"quantity"}),
         vec![
@@ -1207,11 +1200,7 @@ fn unit_mapping_requires_definitions_and_distinguishing_evidence() -> Result<()>
         let target = study.grid_profile(unit, ENDPOINTS, 1000, None)?;
         let r = study.grid(rule, source, target, &[], study.policy(None)?)?;
         assert_eq!(r.result, Some(Unresolved));
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|k| k.code == "incompatible_science_types")
-        );
+        support::assert_task(&r, |k| k.code == "incompatible_science_types");
     }
     Ok(())
 }
@@ -1248,12 +1237,9 @@ fn the_rule_proposes_a_boundary_trace_but_both_projections_must_verify_it() -> R
         let r = study.grid(rule, from, to, &[], study.policy(None)?)?;
         assert_eq!(r.result, Some(expected), "{r:?}");
         if !(2..=32).contains(&probe.as_array().unwrap().len()) {
-            assert!(
-                r.open_tasks
-                    .keys()
-                    .any(|k| k.code == Problem::InvalidDefinition(rule).code()
-                        && k.inputs.contains(&rule))
-            );
+            support::assert_task(&r, |k| {
+                k.code == Problem::InvalidDefinition(rule).code() && k.inputs.contains(&rule)
+            });
         } else if expected == Standing::Refuted {
             assert_eq!(
                 json!(r.branches[1])["witness"],
@@ -1358,11 +1344,7 @@ fn implicit_decimal_grid_scales_end_at_eighteen_places() -> Result<()> {
         assert_eq!(r.result, Some(expected), "{r:?}");
         if expected == Standing::Unresolved {
             assert!(r.branches.is_empty());
-            assert!(
-                r.open_tasks
-                    .keys()
-                    .any(|k| k.code == Problem::Incompatible.code())
-            );
+            support::assert_task(&r, |k| k.code == Problem::Incompatible.code());
         } else {
             assert_eq!(
                 json!(r.branches[0])["reference_cases"][0]["target"],
@@ -1391,11 +1373,9 @@ fn frame_rates_require_the_declared_exact_ratio_and_keep_wide_results() -> Resul
     let (from, to) = (timeline(frame)?, timeline(other)?);
     let implicit = study.mapping(json!({}))?;
     let old = study.grid(implicit, from, to, &[], study.policy(None)?)?;
-    assert!(
-        old.open_tasks
-            .keys()
-            .any(|k| k.code == "invalid_science_definition" && k.inputs.contains(&implicit))
-    );
+    support::assert_task(&old, |k| {
+        k.code == "invalid_science_definition" && k.inputs.contains(&implicit)
+    });
     for (ratio, expected) in [
         ([4, 5], Standing::Supported),
         ([5, 4], Standing::Unresolved),
@@ -1518,9 +1498,11 @@ fn build_logs_distinguish_builders_from_common_inputs() -> Result<()> {
                     json!(r.branches[1])["parents"],
                     if parent == rev { 1 } else { 2 }
                 );
-                assert!(r.checks.iter().any(|c| c.test == "built-from"
-                    && c.status == naome_protocol::evaluation::Status::Unknown
-                    && c.inputs == [child, id]));
+                support::assert_check(&r, |c| {
+                    c.test == "built-from"
+                        && c.status == naome_protocol::evaluation::Status::Unknown
+                        && c.inputs == [child, id]
+                });
             }
         }
     }

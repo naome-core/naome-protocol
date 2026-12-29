@@ -2625,9 +2625,9 @@ fn signed_reports_check_and_meter_their_own_study_links() -> Result<()> {
     ] {
         let receipt = check(edges)?;
         assert_eq!(receipt.result, Some(Standing::Unresolved));
-        assert!(receipt.open_tasks.keys().any(
-            |key| key.code == problem.code() && key.inputs.iter().copied().eq(problem.input())
-        ));
+        support::assert_task(&receipt, |key| {
+            key.code == problem.code() && key.inputs.iter().copied().eq(problem.input())
+        });
     }
     Ok(())
 }
@@ -3085,7 +3085,7 @@ fn check_timed_release(signals: &[&str]) -> Result<()> {
             } else {
                 "outside_science_scope"
             };
-            assert!(result.open_tasks.keys().any(|k| k.code == code));
+            support::assert_task(&result, |k| k.code == code);
         }
         let request = ReviewRequest {
             forecast_plan: Some(plan),

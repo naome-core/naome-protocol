@@ -452,20 +452,14 @@ fn interpretations_type_check_undecided_auxiliary_inputs() -> Result<()> {
             waiting.interpretations.get("total"),
             Some(Judgment::Open { .. })
         ));
-        assert!(
-            waiting
-                .open_tasks
-                .keys()
-                .any(|k| k.criterion.as_deref() == Some(Problem::JudgmentIncomplete.code()))
-        );
+        support::assert_task(&waiting, |k| {
+            k.criterion.as_deref() == Some(Problem::JudgmentIncomplete.code())
+        });
         let wrong = assess(incompatible)?;
         assert!(wrong.synthesis.is_none());
-        assert!(
-            wrong
-                .open_tasks
-                .keys()
-                .any(|k| k.criterion.as_deref() == Some(Problem::Incompatible.code()))
-        );
+        support::assert_task(&wrong, |k| {
+            k.criterion.as_deref() == Some(Problem::Incompatible.code())
+        });
     }
     Ok(())
 }

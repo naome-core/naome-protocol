@@ -211,9 +211,9 @@ fn one_relation_filters_navigation_binds_typed_data_and_tests_an_edge() -> Resul
         // A structural test still cites records, so it cannot bypass an
         // execution requirement just by avoiding the typed input path.
         let report = checked(db, head, &strict, Standing::Unresolved)?;
-        assert!(report.open_tasks.keys().any(|key| {
+        support::assert_task(&report, |key| {
             key.code == "execution_proof_required" && key.argument == Some(strict.arguments[0])
-        }));
+        });
     }
     sample(json!([0, 2]), false)?;
     let incomplete = study

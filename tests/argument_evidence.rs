@@ -94,7 +94,7 @@ fn signed_rules_reject_duplicate_members_before_they_can_supply_a_warrant() -> R
     let head = db.snapshot_id("noncanonical policy", Default::default())?;
     let (_, receipt) = db.assess_and_deposit(head, &query(target, grant, &[arg])?)?;
     assert_eq!(receipt.result, Some(Standing::Unresolved));
-    assert!(receipt.checks.iter().any(|c| c.basis == "invalid keys"));
+    support::assert_check(&receipt, |c| c.basis == "invalid keys");
     for (field, path, diagnostic) in [
         ("rules", "/date/required", "invalid rules"),
         ("rules", "/date/scientific", "invalid rules"),

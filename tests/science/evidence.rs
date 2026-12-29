@@ -22,13 +22,9 @@ fn a_rule_cannot_exempt_outcomes_or_unknown_roles_from_measurement_checks() -> R
         )?;
         let report = study.reports(rule, vec![link(role, signal)], &[])?;
         assert_eq!(report.result, Some(Standing::Unresolved), "{names:?}");
-        assert!(
-            report
-                .open_tasks
-                .keys()
-                .any(|task| task.code == Problem::InvalidDefinition(rule).code()
-                    && task.inputs.contains(&rule))
-        );
+        support::assert_task(&report, |task| {
+            task.code == Problem::InvalidDefinition(rule).code() && task.inputs.contains(&rule)
+        });
     }
     Ok(())
 }
@@ -245,12 +241,7 @@ fn unknown_conditions_retain_the_original_obligation_and_choose_neither_arm() ->
         let rule = study.observation_rule(steps, &requires, vec![named("unit", "1", unit)])?;
         let r = study.reports(rule, records.to_vec(), &records)?;
         assert_eq!(r.result, Some(Standing::Unresolved));
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|k| k.code == Problem::Incompatible.code()),
-            "{r:?}"
-        );
+        support::assert_task(&r, |k| k.code == Problem::Incompatible.code());
     }
     Ok(())
 }
@@ -289,11 +280,7 @@ fn over_budget_traces_still_distinguish_malformed_positions() -> Result<()> {
         q.budget = 64;
         let head = study.db.snapshot_id("over budget", Default::default())?;
         let r = checked(&study.db, head, &q, Standing::Unresolved)?;
-        assert!(
-            r.checks
-                .iter()
-                .any(|c| c.test == "argument warrant" && c.basis == problem)
-        );
+        support::assert_check(&r, |c| c.test == "argument warrant" && c.basis == problem);
     }
     Ok(())
 }
@@ -364,11 +351,7 @@ fn a_missing_identity_cannot_rescue_a_known_duplicate() -> Result<()> {
         let r = study.reports(rule, inputs, &[])?;
         assert_eq!(r.result, Some(Standing::Unresolved));
         assert_eq!(json!(r.branches[3])["missing"], 1);
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|k| k.code == "check" && k.inputs.contains(&missing))
-        );
+        support::assert_task(&r, |k| k.code == "check" && k.inputs.contains(&missing));
         assert_eq!(
             r.open_tasks
                 .keys()
@@ -423,11 +406,7 @@ fn a_distinctness_requirement_checks_the_actual_operands_even_with_a_different_r
         if second == missing {
             missing_identity(&r, missing);
         } else if result == Standing::Unresolved {
-            assert!(
-                r.open_tasks
-                    .keys()
-                    .any(|k| k.code == Problem::Prerequisite.code())
-            );
+            support::assert_task(&r, |k| k.code == Problem::Prerequisite.code());
         } else {
             let cited: std::collections::BTreeSet<_> = r.argument_evidence[0]
                 .sources
@@ -448,11 +427,7 @@ fn a_distinctness_requirement_checks_the_actual_operands_even_with_a_different_r
     ] {
         let r = study.reports(people, bindings, &fixed)?;
         assert_eq!(r.result, Some(Standing::Unresolved), "{r:?}");
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|k| k.code == Problem::Invalid.code())
-        );
+        support::assert_task(&r, |k| k.code == Problem::Invalid.code());
     }
     Ok(())
 }
@@ -483,9 +458,9 @@ fn identity_guards_bind_single_occurrences_even_without_numeric_measurements() -
     steps[2] = json!({"op":"observe","test":"present","role":"entry"});
     let invalid = study.observation_rule(steps, &[0], vec![])?;
     let r = study.reports(invalid, vec![link("log", a), link("entry", b)], &[])?;
-    assert!(r.open_tasks.keys().any(
-        |k| k.code == Problem::InvalidDefinition(invalid).code() && k.inputs.contains(&invalid)
-    ));
+    support::assert_task(&r, |k| {
+        k.code == Problem::InvalidDefinition(invalid).code() && k.inputs.contains(&invalid)
+    });
     Ok(())
 }
 
@@ -521,14 +496,9 @@ fn identity_guards_reject_unrelated_ambiguous_or_malformed_selections() -> Resul
         test["test"] = json!("distinct");
         let rule = study.observation_rule(changes(test), &[2], vec![])?;
         let receipt = study.reports(rule, bindings.clone(), &[])?;
-        assert!(
-            receipt
-                .open_tasks
-                .keys()
-                .any(|k| k.code == Problem::InvalidDefinition(rule).code()
-                    && k.inputs.contains(&rule)),
-            "{receipt:?}"
-        );
+        support::assert_task(&receipt, |k| {
+            k.code == Problem::InvalidDefinition(rule).code() && k.inputs.contains(&rule)
+        });
     }
     Ok(())
 }
@@ -740,8 +710,9 @@ fn an_unchecked_summary_cannot_substitute_for_original_evidence() -> Result<()> 
         for (original, q) in &queries {
             let r = checked(db, head.id()?, q, Standing::Unresolved)?;
             assert!(r.branches.is_empty());
-            assert!(r.open_tasks.keys().any(|k|
-                k.code == "unbound_scientific_evidence" && k.inputs.contains(original)));
+            support::assert_task(&r, |k| {
+                k.code == "unbound_scientific_evidence" && k.inputs.contains(original)
+            });
         }
     }
     Ok(())
@@ -789,11 +760,9 @@ fn checking_a_device_id_cannot_validate_a_contradictory_copy() -> Result<()> {
         )?;
         assert_eq!(r.result, Some(expected));
         if expected == Standing::Unresolved {
-            assert!(
-                r.open_tasks.keys().any(
-                    |k| k.code == "unbound_scientific_evidence" && k.inputs.contains(&original)
-                )
-            );
+            support::assert_task(&r, |k| {
+                k.code == "unbound_scientific_evidence" && k.inputs.contains(&original)
+            });
         }
     }
     Ok(())
@@ -824,11 +793,9 @@ fn a_count_checks_the_identity_through_intermediate_copies() -> Result<()> {
         let r = study.reports(count, vec![link("entry", quoted), link("entry", b)], &[])?;
         assert_eq!(r.result, Some(expected));
         if expected == Standing::Unresolved {
-            assert!(
-                r.open_tasks
-                    .keys()
-                    .any(|k| k.code == "unbound_scientific_evidence" && k.inputs.contains(&a))
-            );
+            support::assert_task(&r, |k| {
+                k.code == "unbound_scientific_evidence" && k.inputs.contains(&a)
+            });
         }
     }
     Ok(())
@@ -846,12 +813,9 @@ fn named_differences_check_the_original_behind_each_record() -> Result<()> {
     )?;
     let report = study.reports(difference, vec![link("sample", sample)], &[])?;
     assert_eq!(report.result, Some(Standing::Unresolved));
-    assert!(
-        report
-            .open_tasks
-            .keys()
-            .any(|k| k.code == "unbound_scientific_evidence" && k.inputs.contains(&control))
-    );
+    support::assert_task(&report, |k| {
+        k.code == "unbound_scientific_evidence" && k.inputs.contains(&control)
+    });
     Ok(())
 }
 
@@ -1702,12 +1666,9 @@ fn recording_a_score_never_asserts_a_fact_or_fulfils_a_missing_condition() -> Re
         let invalid = study.observation_rule(steps, &requires, vec![])?;
         let report = study.reports(invalid, records.clone(), &[])?;
         assert_eq!(report.result, Some(Standing::Unresolved));
-        assert!(
-            report
-                .open_tasks
-                .keys()
-                .any(|k| k.code == Problem::InvalidDefinition(invalid).code())
-        );
+        support::assert_task(&report, |k| {
+            k.code == Problem::InvalidDefinition(invalid).code()
+        });
     }
     Ok(())
 }

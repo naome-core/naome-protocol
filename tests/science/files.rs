@@ -151,12 +151,7 @@ fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -
         let (receipt, gaps) = assess_with_coverage(&study.db, &head, &q)?;
         assert_eq!(receipt.result, Some(Standing::Unresolved), "{charge}");
         assert!(gaps.byte_budget.contains(&block), "{charge}: {gaps:?}");
-        assert!(
-            receipt
-                .open_tasks
-                .keys()
-                .any(|key| key.code == "source_byte_budget_exhausted")
-        );
+        support::assert_task(&receipt, |key| key.code == "source_byte_budget_exhausted");
         q.byte_limit += 1;
         let actual = assess(&study.db, &head, &q)?;
         assert_eq!(actual.result, Some(Standing::Supported), "{charge}");

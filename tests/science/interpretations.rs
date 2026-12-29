@@ -113,19 +113,11 @@ fn a_primary_judgment_and_independent_readings_survive_transfer_and_separate_cha
         tag(report.interpretations["availability"].issued().unwrap()),
         "yes"
     );
-    assert!(
-        report
-            .open_tasks
-            .keys()
-            .any(|task| task.code == "adjudicate-conflict")
-    );
-    assert!(
-        report
-            .open_tasks
-            .keys()
-            .any(|task| task.code == "compare-interpretations"
-                && task.inputs == [positive, negative, pending, diagnostic].into())
-    );
+    support::assert_task(&report, |task| task.code == "adjudicate-conflict");
+    support::assert_task(&report, |task| {
+        task.code == "compare-interpretations"
+            && task.inputs == [positive, negative, pending, diagnostic].into()
+    });
     assert_eq!(
         report.argument_evidence[0].result,
         Some(Standing::Supported)
@@ -302,7 +294,7 @@ fn an_intermediate_measure_can_fill_two_slots_and_each_reference_is_checked() ->
     ] {
         let r = inspect(ids, policy)?;
         assert!(r.synthesis.is_none());
-        assert!(r.open_tasks.keys().any(|k| k.code == "synthesis"));
+        support::assert_task(&r, |k| k.code == "synthesis");
     }
     Ok(())
 }
@@ -418,7 +410,7 @@ fn an_extra_interpretation_cannot_multiply_the_retained_term_budget() -> Result<
     let head = s.db.snapshot_id("expanded", Default::default())?;
     let (id, r) =
         s.db.assess_and_deposit(head, &budgeted_query(claim, policy, &[arg], 10_000)?)?;
-    assert!(r.judgment.unwrap().issued().is_some());
+    assert!(r.judgment.as_ref().unwrap().issued().is_some());
     assert_eq!(
         r.interpretations
             .values()
@@ -434,7 +426,9 @@ fn an_extra_interpretation_cannot_multiply_the_retained_term_budget() -> Result<
             .issued()
             .is_none()
     );
-    assert!(r.open_tasks.keys().any(|k| k.code=="synthesis" && k.criterion.as_deref()==Some(Problem::Limit.code())));
+    support::assert_task(&r, |k| {
+        k.code == "synthesis" && k.criterion.as_deref() == Some(Problem::Limit.code())
+    });
     assert!(s.db.replay_local_assessment(id)?.matches);
     Ok(())
 }

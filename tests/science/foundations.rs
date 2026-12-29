@@ -161,11 +161,7 @@ fn a_recipient_rechecks_a_recursive_proof_and_admits_each_axiom_separately() -> 
         (swapped, "conclusion_mismatch"),
     ] {
         let open = checked(&peer, head, &query, Standing::Unresolved)?;
-        assert!(
-            open.open_tasks.keys().any(|k| k.code == reason),
-            "{:?}",
-            open.open_tasks
-        );
+        support::assert_task(&open, |k| k.code == reason);
     }
     Ok(())
 }
@@ -290,7 +286,7 @@ fn an_interpretation_checks_the_exact_source_and_can_abstain() -> Result<()> {
         let head = s.db.snapshot_id("reading", Default::default())?;
         let result = checked(&s.db, head, &query, expected)?;
         if let Some(code) = code {
-            assert!(result.open_tasks.keys().any(|key| key.code == code));
+            support::assert_task(&result, |key| key.code == code);
         }
         let calc = s.db.compute(head, policy, input, None, 1000);
         if input == incorrect {
@@ -834,10 +830,7 @@ fn a_boolean_cannot_establish_a_goal_and_a_gloss_cannot_change_it() -> Result<()
             checked(&s.db, h, &q, Standing::Supported)?;
         } else {
             let result = checked(&s.db, h, &q, Standing::Unresolved)?;
-            assert!(
-                result.open_tasks.keys().any(|k| k.code == expected),
-                "{result:?}"
-            );
+            support::assert_task(&result, |k| k.code == expected);
         }
     }
     Ok(())
@@ -1183,11 +1176,9 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
         unresolved(db, head, &swapped, Problem::Incompatible)?;
         checked(db, head, &annotated, Standing::Supported)?;
         let open = checked(db, head, &withheld, Standing::Unresolved)?;
-        assert!(
-            open.open_tasks.keys().any(
-                |k| k.code == "unadmitted_argument" && k.argument == Some(correct.arguments[0])
-            )
-        );
+        support::assert_task(&open, |k| {
+            k.code == "unadmitted_argument" && k.argument == Some(correct.arguments[0])
+        });
     }
     Ok(())
 }

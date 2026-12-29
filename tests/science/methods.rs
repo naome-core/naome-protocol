@@ -172,22 +172,21 @@ fn interpretations_bind_the_selected_arguments_and_preserve_each_result() -> Res
             "revisit-threshold"
         );
         assert!(r.dependencies.contains(&interpret));
-        assert!(r.open_tasks.keys().any(|k| k.code == "adjudicate-conflict"));
+        support::assert_task(&r, |k| k.code == "adjudicate-conflict");
     }
     for ids in [vec![a], vec![a, replacement]] {
         let q = query(claim, &ids, policy)?;
         let r = checked(&study.db, head, &q, Standing::Supported)?;
         assert!(r.synthesis.is_none());
-        assert!(r.open_tasks.keys().any(|k| k.code == "synthesis"
-            && k.criterion.as_deref() == Some("synthesis_argument_mismatch")));
+        support::assert_task(&r, |k| {
+            k.code == "synthesis" && k.criterion.as_deref() == Some("synthesis_argument_mismatch")
+        });
     }
     let q = query(claim, &[a], none)?;
     let r = checked(&study.db, head, &q, Standing::Unresolved)?;
-    assert!(
-        r.open_tasks
-            .keys()
-            .any(|k| k.code == "unadmitted_argument" && k.argument == Some(a))
-    );
+    support::assert_task(&r, |k| {
+        k.code == "unadmitted_argument" && k.argument == Some(a)
+    });
     assert!(
         study
             .db
@@ -543,11 +542,9 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
             };
             assert_eq!(proof.result, Some(expected));
         }
-        assert!(
-            r.open_tasks
-                .keys()
-                .any(|task| task.code == "machine_transition_limit" && task.argument == Some(a))
-        );
+        support::assert_task(&r, |task| {
+            task.code == "machine_transition_limit" && task.argument == Some(a)
+        });
     }
     for (selected, budget, expected) in [
         (full, total, None),
@@ -560,7 +557,7 @@ fn forwarding_checks_the_computations_sources_and_shared_recipient_budget() -> R
         let (id, r) = study.db.assess_and_deposit(next, &q)?;
         if let Some(code) = expected {
             assert_eq!(r.result, Some(Standing::Unresolved), "{r:?}");
-            assert!(r.open_tasks.keys().any(|k| k.code == code), "{r:?}");
+            support::assert_task(&r, |k| k.code == code);
         } else {
             assert_eq!(r.result, Some(Standing::Supported), "{r:?}");
             assert_eq!(r.argument_evidence[0].sources.len(), 2);
@@ -624,22 +621,20 @@ fn an_interpretation_cannot_borrow_future_data_or_change_the_evidence_standing()
         assess_with_coverage(&study.db, &before, &query(claim, &[a], rejected)?)?;
     assert_eq!(unsupported.result, Some(Standing::Supported));
     assert!(unsupported.synthesis.is_none());
-    assert!(
-        unsupported
-            .open_tasks
-            .keys()
-            .any(|key| key.code == "synthesis"
-                && key.criterion.as_deref() == Some("invalid_science_record"))
-    );
+    support::assert_task(&unsupported, |key| {
+        key.code == "synthesis" && key.criterion.as_deref() == Some("invalid_science_record")
+    });
     let mut q = query(claim, &[a], policy)?;
     let (pending, reasons) = assess_with_coverage(&study.db, &before, &q)?;
     assert_eq!(pending.result, Some(Standing::Supported));
     assert!(pending.synthesis.is_none());
     assert!(pending.frontier.contains(&source));
     assert!(reasons.unavailable_input.contains(&source));
-    assert!(pending.open_tasks.keys().any(|key| key.code == "synthesis"
-        && key.criterion.as_deref() == Some("science_input_unavailable")
-        && key.inputs.contains(&source)));
+    support::assert_task(&pending, |key| {
+        key.code == "synthesis"
+            && key.criterion.as_deref() == Some("science_input_unavailable")
+            && key.inputs.contains(&source)
+    });
     assert_eq!(
         study.db.blob(b"available later", Id::blob(PUBLIC))?.id,
         source
@@ -728,9 +723,11 @@ fn an_explicit_non_score_claim_keeps_the_ordinary_result() -> Result<()> {
     }
     unresolved(&s.db, head, &extra, Problem::Invalid)?;
     let invalid = checked(&s.db, head, &malformed, Standing::Unresolved)?;
-    assert!(invalid.checks.iter().any(|c| c.test == "query completeness"
-        && c.basis == "invalid score request"
-        && c.status == naome_protocol::evaluation::Status::Unknown));
+    support::assert_check(&invalid, |c| {
+        c.test == "query completeness"
+            && c.basis == "invalid score request"
+            && c.status == naome_protocol::evaluation::Status::Unknown
+    });
     let (_, refused) = s.db.assess_and_deposit(head, &score)?;
     assert!(refused.result.is_none());
     assert!(!refused.open_tasks.is_empty());

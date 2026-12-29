@@ -233,8 +233,10 @@ fn rejected_calculations_can_be_diagnosed_but_cannot_supply_a_checked_result() -
     assert!(assess(permitted, Standing::Supported)?.synthesis.is_some());
     let denied = assess(blocked, Standing::Unresolved)?;
     assert!(denied.synthesis.is_none());
-    assert!(denied.open_tasks.keys().any(|key| key.inputs.contains(&arg)
-        && key.criterion.as_deref() == Some(Problem::UncheckedArgument(arg).code())));
+    support::assert_task(&denied, |key| {
+        key.inputs.contains(&arg)
+            && key.criterion.as_deref() == Some(Problem::UncheckedArgument(arg).code())
+    });
     let evidence = assess(diagnostics, Standing::Unresolved)?
         .synthesis
         .unwrap();
@@ -447,7 +449,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
         assert_eq!(report.result, None);
         assert!(report.claim_standing(None).is_err());
         assert!(matches!(report.judgment, Some(Judgment::Open { .. })));
-        assert!(report.open_tasks.keys().any(|key| key.code == "judgment"));
+        support::assert_task(&report, |key| key.code == "judgment");
         assert!(study.db.replay_local_assessment(open)?.matches);
         assert!(report.judgment.as_ref().unwrap().issued().is_none());
     }

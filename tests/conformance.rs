@@ -1229,11 +1229,7 @@ fn finite_set_proofs_bind_the_displayed_claim_and_the_kernel_conclusion() -> Res
         if let Some(code) = error {
             assert_eq!(result.result, Some(Standing::Unresolved));
             assert!(result.branches.is_empty());
-            assert!(
-                result.open_tasks.keys().any(|k| k.code == code),
-                "{:?}",
-                result.open_tasks
-            );
+            support::assert_task(&result, |k| k.code == code);
         } else {
             assert_eq!(result.result, Some(Standing::Supported));
             assert_eq!(
@@ -1476,12 +1472,9 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         assert_eq!(receipt.result, Some(expected));
         if arg == mixed {
             assert_eq!(json!(receipt.branches[0])["shared"], json!(original));
-            assert!(
-                receipt
-                    .checks
-                    .iter()
-                    .any(|c| c.test == "manuscript" && c.inputs.contains(&open))
-            );
+            support::assert_check(&receipt, |c| {
+                c.test == "manuscript" && c.inputs.contains(&open)
+            });
         }
         let id = evaluation::deposit_receipt(&peer, &head, &q, &receipt)?;
         assert!(peer.replay_local_assessment(id)?.matches);
@@ -1577,7 +1570,7 @@ fn manuscript_and_survey_evidence_observes_shared_origins() -> Result<()> {
         assert_eq!(r.result, Some(want));
         if let Some(code) = gap {
             for reason in [code, "causal-comparison"] {
-                assert!(r.open_tasks.keys().any(|key| key.code == reason));
+                support::assert_task(&r, |key| key.code == reason);
             }
         }
         assert_eq!(json!(r.branches[0])["distinct"], 2);

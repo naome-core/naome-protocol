@@ -779,9 +779,9 @@ fn delegation_reassesses_only_the_use_affected_by_a_linked_correction() -> Resul
     let current = assess(archive, &head, &affected)?;
     assert_eq!(current.result, Some(Standing::Unresolved));
     assert!(current.applicable_notices.contains(&trial.correction));
-    assert!(current.checks.iter().any(|check| {
+    support::assert_check(&current, |check| {
         check.test == "delegated calibration applicability" && check.status == Status::Unknown
-    }));
+    });
     assert_standing(archive, &head, &outside, Standing::Supported)?;
     assert_standing(archive, &before_identity, &affected, Standing::Supported)?;
 

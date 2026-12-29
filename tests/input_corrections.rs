@@ -192,12 +192,7 @@ fn a_rule_cannot_read_a_corrected_observation_through_an_audit_role() -> Result<
             assert!(impact.by_kind["argument"].contains(&arg));
         } else {
             for result in [old, current] {
-                assert!(
-                    result
-                        .open_tasks
-                        .keys()
-                        .any(|k| k.code == "invalid_science_record")
-                );
+                support::assert_task(&result, |k| k.code == "invalid_science_record");
                 assert!(result.branches.is_empty());
             }
         }
@@ -614,12 +609,9 @@ fn run_profile(archive: &Archive, mut grants: Vec<Link>, cases: [Value; 4]) -> R
         archive.snapshot("unavailable correction evidence", [untrusted.id()?].into())?;
     let result = assess(archive, &missing_head, &outside_query)?;
     assert_eq!(result.result, Some(Standing::Unresolved));
-    assert!(
-        result
-            .checks
-            .iter()
-            .any(|c| c.status == Status::Unknown && c.inputs.contains(&missing))
-    );
+    support::assert_check(&result, |c| {
+        c.status == Status::Unknown && c.inputs.contains(&missing)
+    });
     // Exclude the incomplete candidate from the complete correction branch.
     let (admitted, authority) = study.notice(old, changed, evidence, ISSUER)?;
     let amended_head = archive.selected_snapshot(
@@ -685,12 +677,9 @@ fn run_profile(archive: &Archive, mut grants: Vec<Link>, cases: [Value; 4]) -> R
             "{:?}",
             receipt.obligations()
         );
-        assert!(
-            receipt
-                .checks
-                .iter()
-                .any(|c| c.status == status && c.inputs.contains(&authority))
-        );
+        support::assert_check(&receipt, |c| {
+            c.status == status && c.inputs.contains(&authority)
+        });
     }
     let exact_old = archive.head(original_id)?;
     let replayed = assess(archive, &exact_old, &affected_query)?;
@@ -794,11 +783,11 @@ fn malformed_authorized_notice_cannot_block_unrelated_assessment() -> Result<()>
     );
     let result = assess(&archive, &after, &dependent)?;
     assert_eq!(result.result, Some(Standing::Unresolved));
-    assert!(result.checks.iter().any(|check| {
+    support::assert_check(&result, |check| {
         check.test == "input correction applicability"
             && check.status == Status::Unknown
             && check.inputs.contains(&notice)
-    }));
+    });
     Ok(())
 }
 
@@ -853,11 +842,11 @@ fn missing_provenance_record_keeps_possible_correction_exposure_open() -> Result
     let current = assess(&archive, &after, &query)?;
     assert_eq!(current.result, Some(Standing::Unresolved));
     assert!(current.frontier.contains(&derivation));
-    assert!(current.checks.iter().any(|check| {
+    support::assert_check(&current, |check| {
         check.test == "input correction applicability"
             && check.status == Status::Unknown
             && check.inputs.contains(&notice)
-    }));
+    });
     Ok(())
 }
 
@@ -1212,20 +1201,12 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     assert_eq!(receipt.result, Some(Standing::Unresolved));
     assert!(receipt.horizon_complete);
     assert_eq!(receipt.frontier, [omitted].into());
-    assert!(
-        receipt
-            .checks
-            .iter()
-            .any(|check| check.test == "argument evidence")
-    );
-    assert!(
-        receipt
-            .checks
-            .iter()
-            .any(|check| check.test == "input correction authority"
-                && check.status == Status::Pass
-                && check.inputs.contains(&correction_signature))
-    );
+    support::assert_check(&receipt, |check| check.test == "argument evidence");
+    support::assert_check(&receipt, |check| {
+        check.test == "input correction authority"
+            && check.status == Status::Pass
+            && check.inputs.contains(&correction_signature)
+    });
 
     let (receipt, reasons) = assess_with_coverage(&receiver, &pinned, &outside_query)?;
     assert_eq!(reasons, Default::default());
@@ -1239,14 +1220,11 @@ fn partial_exchange_separates_notice_coverage_from_a_missing_reading() -> Result
     );
     assert!(search.unresolved_records.is_empty());
     assert!(receipt.dependencies.contains(&coverage_signature));
-    assert!(
-        receipt
-            .checks
-            .iter()
-            .any(|check| check.test == "input correction applicability"
-                && check.status == Status::NotApplicable
-                && check.inputs.contains(&notice))
-    );
+    support::assert_check(&receipt, |check| {
+        check.test == "input correction applicability"
+            && check.status == Status::NotApplicable
+            && check.inputs.contains(&notice)
+    });
     let receipt_id = deposit_receipt(&receiver, &pinned, &outside_query, &receipt)?;
     assert!(receiver.replay_local_assessment(receipt_id)?.matches);
     let publication = receiver.snapshot("partial evidence", [pinned.id()?].into())?;
@@ -1657,14 +1635,16 @@ fn selector_challenges_cover_the_rule_its_type_and_their_sources() -> Result<()>
                             Standing::Supported
                         })
                     );
-                    assert!(result.checks.iter().any(|c| c.test == "selector admission"
-                        && c.inputs.contains(&notice)
-                        && c.status
-                            == if active {
-                                Status::Unknown
-                            } else {
-                                Status::Pass
-                            }));
+                    support::assert_check(&result, |c| {
+                        c.test == "selector admission"
+                            && c.inputs.contains(&notice)
+                            && c.status
+                                == if active {
+                                    Status::Unknown
+                                } else {
+                                    Status::Pass
+                                }
+                    });
                 }
             }
         }

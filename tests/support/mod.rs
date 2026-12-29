@@ -7,7 +7,7 @@ pub mod proof;
 use anyhow::Result;
 use fixture::Investigation;
 use naome_protocol::{
-    evaluation::{Query, Standing, assess},
+    evaluation::{Check, OpenTaskKey, Query, Receipt, Standing, assess},
     profile::{Document, Kind, Link},
     review::{RejectionCode, Review, ReviewRequest, ReviewRow},
     store::{Archive, Snapshot},
@@ -28,6 +28,16 @@ pub fn scoped<'a>(
     scope: &'a str,
 ) -> impl Fn(Kind, Value, Vec<Link>) -> Result<Id> + Copy + 'a {
     move |kind, fields, links| fixture::put(db, kind, subject, scope, fields, links)
+}
+
+#[track_caller]
+pub fn assert_task(receipt: &Receipt, matches: impl FnMut(&OpenTaskKey) -> bool) {
+    assert!(receipt.open_tasks.keys().any(matches), "{receipt:?}");
+}
+
+#[track_caller]
+pub fn assert_check(receipt: &Receipt, matches: impl FnMut(&Check) -> bool) {
+    assert!(receipt.checks.iter().any(matches), "{receipt:?}");
 }
 
 #[track_caller]

@@ -560,14 +560,11 @@ fn yarn_extension_excludes_required_corrections_outside_the_load_cycle() -> Resu
             );
             if expected == Supported {
                 assert_eq!(json!(receipt.branches[0])["joint"], json!([129, 137]));
-                assert!(
-                    receipt
-                        .checks
-                        .iter()
-                        .any(|c| c.test == "notice applicability"
-                            && c.inputs.contains(&notice)
-                            && c.status == Status::NotApplicable)
-                );
+                support::assert_check(&receipt, |c| {
+                    c.test == "notice applicability"
+                        && c.inputs.contains(&notice)
+                        && c.status == Status::NotApplicable
+                });
             } else {
                 assert_eq!(json!(receipt.branches[0])["joint"], json!([79, 87]));
             }
@@ -603,12 +600,7 @@ fn the_rule_budget_covers_all_replacements_and_is_replayed_on_both_archives() ->
         bounded.budget -= 1;
         let (_, _, below) = assess_on_both(&db, view, &bounded)?;
         assert_eq!(below.result, Some(Standing::Unresolved));
-        assert!(
-            below
-                .open_tasks
-                .keys()
-                .any(|k| k.code == "science_budget_exhausted")
-        );
+        support::assert_task(&below, |k| k.code == "science_budget_exhausted");
         assert!(below.branches.is_empty());
     }
     Ok(())
