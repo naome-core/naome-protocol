@@ -373,6 +373,12 @@ pub(super) fn delegated_transcript(document: &Document) -> Result<Option<Receipt
     Ok(report)
 }
 
+impl InventoryReader<'_> {
+    pub(crate) fn replay(self, id: Id) -> Result<ReceiptReplay> {
+        self.archive.replay_receipt(Some(self), id)
+    }
+}
+
 impl Archive {
     // The local path uses the independently admitted horizon. An enclosing
     // view also constrains every read by that view's grants.
@@ -422,15 +428,7 @@ impl Archive {
 
     /// Re-run the recorded evaluator with its saved limits on the original evidence horizon.
     pub fn replay_assessment(&self, view: &Snapshot, id: Id) -> Result<ReceiptReplay> {
-        self.replay_receipt(Some(InventoryReader::materialized(self, view)), id)
-    }
-
-    #[cfg(feature = "cli")]
-    pub(crate) fn replay_assessment_at(&self, head: Id, id: Id) -> Result<ReceiptReplay> {
-        self.with_read_view(|| {
-            let view = self.inventory_reader(head)?;
-            self.replay_receipt(Some(view), id)
-        })
+        InventoryReader::materialized(self, view).replay(id)
     }
 
     /// Replay a local receipt against its independently admitted original horizon.

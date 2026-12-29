@@ -777,6 +777,21 @@ fn capabilities(public: Id) -> serde_json::Value {
     })
 }
 
+impl Archive {
+    /// Resolve both selectors and run the caller's operation within one read view.
+    fn at_record<T>(
+        &self,
+        head: HeadRef,
+        record: RecordRef,
+        purpose: &str,
+        read: impl FnOnce(Id, Id) -> Result<T>,
+    ) -> Result<T> {
+        self.at_head(&head, |id| {
+            read(id, self.resolve_record_ref(id, &record, purpose)?)
+        })
+    }
+}
+
 fn dispatch(
     command: ArchiveCommand,
     db_path: PathBuf,
@@ -797,8 +812,7 @@ fn dispatch(
             signature,
         } => {
             let db = reader()?;
-            let evidence = db.at_head(&head, |head| {
-                let signature = db.resolve_record_ref(head, &signature, "read")?;
+            let evidence = db.at_record(head, signature, "read", |head, signature| {
                 db.verify_execution(head, policy, plan, signature)
             })?;
             effect.send(
@@ -959,9 +973,7 @@ fn dispatch(
             bytes,
         } => {
             let db = reader()?;
-            let (head, descriptor) = db.at_head(&head, |head| {
-                Ok((head, db.resolve_record_ref(head, &descriptor, "read")?))
-            })?;
+            let (head, descriptor) = db.at_record(head, descriptor, "read", |h, d| Ok((h, d)))?;
             effect.print(
                 publish(&path, |file| {
                     db.materialize_at(head, descriptor, bytes, file)
@@ -1115,16 +1127,16 @@ fn dispatch(
         }
         Show { head, id, purpose } => {
             let db = reader()?;
-            effect.print(db.at_head(&head, |head| {
-                db.read_head(head, db.resolve_record_ref(head, &id, &purpose)?, &purpose)
-            })?)
+            effect.print(db.at_record(head, id, &purpose, |h, id| db.read_head(h, id, &purpose))?)
         }
         Question(DeferredArgs(args)) => {
             let db = reader()?;
-            let mut view = db.at_head(&args.head.unwrap_or_default(), |head| {
-                let id = db.resolve_record_ref(head, &args.id, "read")?;
-                db.question_with_policy(Some(head), id, args.budget, args.policy)
-            })?;
+            let mut view = db.at_record(
+                args.head.unwrap_or_default(),
+                args.id,
+                "read",
+                |head, id| db.question_with_policy(Some(head), id, args.budget, args.policy),
+            )?;
             if !args.trusted_readback_key.is_empty() {
                 view.assess_readback_signers(&args.trusted_readback_key.into_iter().collect());
             }
@@ -1137,9 +1149,8 @@ fn dispatch(
             purpose,
         } => {
             let db = reader()?;
-            let data = db.at_head(&head, |head| {
-                db.resolve_head(head, db.resolve_record_ref(head, &id, &purpose)?, &purpose)
-            })?;
+            let data =
+                db.at_record(head, id, &purpose, |h, id| db.resolve_head(h, id, &purpose))?;
             output(&path, &data)?;
             effect.print(())
         }
@@ -1174,9 +1185,9 @@ fn dispatch(
             after,
         } => {
             let db = reader()?;
-            let graph = db.at_head(&head, |head| {
-                let id = db.resolve_record_ref(head, &id, &purpose)?;
-                db.argument_graph_at(head, id, &purpose, budget, depth, after)
+            let graph = db.at_record(head, id, &purpose, |head, id| {
+                db.inventory_reader(head)?
+                    .argument_graph(id, &purpose, budget, depth, after)
             })?;
             effect.send(&graph, Decision::graph(&graph))
         }
@@ -1239,15 +1250,14 @@ fn dispatch(
         ),
         Replay(DeferredArgs(args)) => {
             let db = reader()?;
-            let report = db.with_read_view(|| match args.head {
-                Some(pin) => db.at_head(&pin, |head| {
-                    db.replay_assessment_at(
-                        head,
-                        db.resolve_record_ref(head, &args.receipt, "read")?,
-                    )
+            let report = match args.head {
+                Some(pin) => db.at_record(pin, args.receipt, "read", |head, id| {
+                    db.inventory_reader(head)?.replay(id)
                 }),
-                None => db.replay_local_assessment(db.local_record_ref(&args.receipt)?),
-            })?;
+                None => db.with_read_view(|| {
+                    db.replay_local_assessment(db.local_record_ref(&args.receipt)?)
+                }),
+            }?;
             effect.checked(
                 &report,
                 Decision::replay(&report),
@@ -1261,17 +1271,15 @@ fn dispatch(
                 limits.byte_limit.unwrap_or_default(),
             )?;
             let db = writer()?;
-            let (head, receipt, arguments) = db.at_head(&args.head, |head| {
-                let resolve = |r| db.resolve_record_ref(head, r, "read");
-                Ok((
-                    head,
-                    resolve(&args.receipt)?,
-                    args.argument
+            let (head, receipt, arguments) =
+                db.at_record(args.head, args.receipt, "read", |head, receipt| {
+                    let arguments = args
+                        .argument
                         .iter()
-                        .map(resolve)
-                        .collect::<Result<Vec<_>>>()?,
-                ))
-            })?;
+                        .map(|r| db.resolve_record_ref(head, r, "read"))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok((head, receipt, arguments))
+                })?;
             let assessment = db.reassess_with_limits(head, receipt, &arguments, args.at, limits)?;
             effect.send(&assessment, Decision::reassessment(&assessment))
         }
@@ -1400,13 +1408,8 @@ fn dispatch(
             budget,
         } => {
             let db = reader()?;
-            let trace = db.at_head(&head, |head| {
-                db.impact_head(
-                    head,
-                    db.resolve_record_ref(head, &notice, "read")?,
-                    budget,
-                    policy,
-                )
+            let trace = db.at_record(head, notice, "read", |head, id| {
+                db.impact_head(head, id, budget, policy)
             })?;
             effect.send(&trace, Decision::impact(&trace))
         }

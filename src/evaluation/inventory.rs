@@ -393,42 +393,16 @@ impl Archive {
         after: Option<RecordCursor>,
     ) -> Result<Value> {
         self.with_read_view(|| {
-            let graph = Self::argument_graph_report(
-                InventoryReader::materialized(self, snapshot),
-                target,
-                purpose,
-                budget,
-                depth,
-                after,
-            )?;
+            let graph = InventoryReader::materialized(self, snapshot)
+                .argument_graph(target, purpose, budget, depth, after)?;
             Ok(serde_json::to_value(graph)?)
         })
     }
+}
 
-    #[cfg(feature = "cli")]
-    pub(crate) fn argument_graph_at(
+impl InventoryReader<'_> {
+    pub(crate) fn argument_graph(
         &self,
-        head: Id,
-        target: Id,
-        purpose: &str,
-        budget: usize,
-        depth: usize,
-        after: Option<RecordCursor>,
-    ) -> Result<ArgumentGraph> {
-        self.with_read_view(|| {
-            Self::argument_graph_report(
-                self.inventory_reader(head)?,
-                target,
-                purpose,
-                budget,
-                depth,
-                after,
-            )
-        })
-    }
-
-    fn argument_graph_report(
-        inventory: InventoryReader<'_>,
         target: Id,
         purpose: &str,
         budget: usize,
@@ -436,12 +410,12 @@ impl Archive {
         after: Option<RecordCursor>,
     ) -> Result<ArgumentGraph> {
         ensure!(budget > 0, crate::store::ArchiveError::InvalidPageBudget);
-        let head = inventory.id()?;
+        let head = self.id()?;
         let mut unsearched = BTreeSet::new();
         let mut arguments = Vec::new();
         let mut notices: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-        let unscanned = inventory.scan_records(after, budget, |id| {
-            match inventory.read_for(id, purpose) {
+        let unscanned = self.scan_records(after, budget, |id| {
+            match self.read_for(id, purpose) {
                 Ok(doc)
                     if doc.kind == Kind::Argument
                         && doc.roles("claim").any(|claim| claim == target) =>
@@ -464,7 +438,7 @@ impl Archive {
             Ok(true)
         })?;
         let roots: Vec<_> = arguments.iter().copied().chain([target]).collect();
-        let graph = inventory.explain(&roots, purpose, budget, depth);
+        let graph = self.explain(&roots, purpose, budget, depth);
         let contrary: Vec<_> = notices
             .iter()
             .filter(|(_, targets)| !targets.is_disjoint(&graph.visited))
@@ -472,7 +446,7 @@ impl Archive {
             .collect();
         Ok(ArgumentGraph {
             snapshot: head,
-            source: inventory.source().to_owned(),
+            source: self.source().to_owned(),
             target,
             arguments,
             dependencies: graph,

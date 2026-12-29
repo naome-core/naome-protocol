@@ -74,8 +74,7 @@ pub(super) fn run(path: &Path, command: Command, effect: Effect) -> Result<()> {
             budget,
         } => {
             let db = Archive::open_for_read(path)?;
-            effect.print(db.at_head(&head, |head| {
-                let input = db.resolve_record_ref(head, &input, "read")?;
+            effect.print(db.at_record(head, input, "read", |head, input| {
                 db.compute(head, policy, input, unit, budget)
             })?)
         }
