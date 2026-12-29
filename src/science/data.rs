@@ -1,12 +1,12 @@
 //! A record can mix reported fields with independently sourced operands.
 //! Only the declared slots of its structure become program inputs.
 use super::{
-    Bindings, Document, Engine, Id, Kind, MAX_ITEMS, Members, Problem::*, check_record, label,
+    Bindings, Document, Engine, Id, Kind, MAX_ITEMS, Problem::*, Value, check_record,
+    definition::Fields, label,
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::BTreeMap;
 
-impl<'a> Engine<'a> {
+impl Engine<'_> {
     /// Reject inactive controls instead of treating them as descriptive fields.
     pub(super) fn data_fields(&mut self, doc: &Document, active: &[&str]) -> Result<()> {
         self.check_fields(doc, active, None)
@@ -16,7 +16,7 @@ impl<'a> Engine<'a> {
         &mut self,
         doc: &Document,
         active: &[&str],
-        structure: Option<&BTreeMap<String, Id>>,
+        structure: Option<&Fields>,
     ) -> Result<()> {
         ensure!(doc.fields.len() <= MAX_ITEMS, Limit);
         for key in doc.fields.keys().map(String::as_str) {
@@ -49,31 +49,28 @@ impl<'a> Engine<'a> {
     pub(super) fn structure(
         &mut self,
         id: Id,
-        doc: &'a Document,
-        fields: &BTreeMap<String, Id>,
-        links: &mut Bindings<'a>,
+        doc: &Document,
+        fields: &Fields,
+        links: &mut Bindings<'_>,
         depth: usize,
-    ) -> Result<Members<'a>> {
+    ) -> Result<Vec<Value>> {
         self.check_fields(doc, &[], Some(fields))?;
         let mut members = links.take("field");
-        // The declared field map already supplies canonical name order.
         let mut values = Vec::with_capacity(fields.len());
         if members.len() < fields.len() {
             self.cite(id, links)?;
         }
-        for (name, &kind) in fields {
-            let (key, value) = match (
-                members.remove_entry(name.as_str()),
-                doc.fields.get_key_value(name),
-            ) {
-                (Some((key, child)), None) => (key, self.member(child, kind, depth)?),
-                (None, Some((key, raw))) => (key.as_str(), self.reported(kind, raw, depth)?),
-                _ => bail!(Invalid),
-            };
-            values.push((key, value));
+        for (name, &(_, kind)) in fields {
+            values.push(
+                match (members.remove(name.as_str()), doc.fields.get(name)) {
+                    (Some(child), None) => self.member(child, kind, depth)?,
+                    (None, Some(raw)) => self.reported(kind, raw, depth)?,
+                    _ => bail!(Invalid),
+                },
+            );
         }
         check_record(members.is_empty())?;
-        Ok(Members::Fields(values))
+        Ok(values)
     }
 
     pub(super) fn items(
@@ -83,24 +80,23 @@ impl<'a> Engine<'a> {
         kind: Id,
         links: &mut Bindings<'_>,
         depth: usize,
-    ) -> Result<Members<'a>> {
+    ) -> Result<Vec<Value>> {
         self.data_fields(doc, &["value"])?;
-        let members = if let Some(raw) = doc.fields.get("value") {
+        if let Some(raw) = doc.fields.get("value") {
             let items = raw.as_array().context(Invalid)?;
             ensure!(items.len() <= MAX_ITEMS, Limit);
             self.cite(id, links)?;
             items
                 .iter()
                 .map(|item| self.reported(kind, item, depth))
-                .collect::<Result<Vec<_>>>()?
+                .collect()
         } else {
             let items = links.indexed("item")?;
             check_record(!items.is_empty())?;
             items
                 .into_iter()
                 .map(|id| self.member(id, kind, depth))
-                .collect::<Result<Vec<_>>>()?
-        };
-        Ok(Members::Items(members.into()))
+                .collect()
+        }
     }
 }

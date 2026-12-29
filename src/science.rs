@@ -450,12 +450,6 @@ impl Calculation {
 
 type Documents = BTreeMap<Id, Document>;
 
-// A projected series can supply different declared types to several parameters.
-enum Members<'a> {
-    Fields(Vec<(&'a str, Value)>),
-    Items(Rc<Vec<Value>>),
-}
-
 /// One independent evaluation. Admission and caches never survive a change
 /// of policy, horizon, subject or scope.
 pub(crate) struct Engine<'a> {
@@ -470,7 +464,8 @@ pub(crate) struct Engine<'a> {
     /// A completed computation may legitimately return Some(Value::Unknown).
     operands: BTreeMap<Id, Option<Value>>,
     contexts: BTreeSet<Id>,
-    groups: BTreeMap<(Id, Id), Members<'a>>,
+    // A projected series can supply different declared types to several parameters.
+    groups: BTreeMap<(Id, Id), Rc<Vec<Value>>>,
     registers: Vec<program::Register>,
     budget: usize,
     trace: Calculation,
@@ -568,8 +563,8 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn group_value(&mut self, schema: Id, record: Id, members: Members<'a>) -> Value {
-        self.groups.insert((schema, record), members);
+    fn group_value(&mut self, schema: Id, record: Id, members: Vec<Value>) -> Value {
+        self.groups.insert((schema, record), Rc::new(members));
         Value::Group { schema, record }
     }
 

@@ -1,8 +1,8 @@
 //! Interpret checked arguments as an additional measurement or as a typed judgment.
 //! Fact labels come from the current assessment, never from a supplied transcript.
 use super::{
-    Calculation, Engine, Id, Kind, MAX_ITEMS, Members, Problem::*, Type, Value, check_record,
-    check_type, label,
+    Calculation, Engine, Id, Kind, MAX_ITEMS, Problem::*, Type, Value, check_record, check_type,
+    label,
 };
 use crate::evaluation::{ArgumentEvidence, Receipt, ReceiptBranch};
 use anyhow::{Context, Result, bail, ensure};
@@ -257,7 +257,7 @@ impl Engine<'_> {
             values.push(self.project(receipt, argument, fact, item)?);
         }
         links.finish()?;
-        Ok(self.group_value(schema, record, Members::Items(values.into())))
+        Ok(self.group_value(schema, record, values))
     }
 }
 

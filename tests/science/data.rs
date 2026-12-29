@@ -50,6 +50,57 @@ fn declared_structure_members_cannot_select_source_windows_or_reports() -> Resul
 }
 
 #[test]
+fn structure_slots_follow_the_schema_without_becoming_a_sequence() -> Result<()> {
+    let mut study = Study::new()?;
+    let count = study.count()?;
+    let row = study.define(
+        json!({"type":"structure"}),
+        vec![
+            named("field-type", "z", count),
+            named("field-type", "a", count),
+        ],
+    )?;
+    let list = study.sequence(count)?;
+    let named_row = study.typed_reading(row, study.source, json!({"z":12,"a":7}))?;
+    let ordered = study.typed_reading(list, study.source, json!({"value":[12,7]}))?;
+    // The second fraction follows the group length, one framed fraction and its own length.
+    let second = "local.get $ptr i32.const 28 i32.add i64.extend_i32_u
+                  i64.const 32 i64.shl i64.const 16 i64.or";
+    let last_name = study.wasm(&[("x", row)], Some(count), second)?;
+    let last_item = study.wasm(&[("x", list)], Some(count), second)?;
+    let mut read = |schema, op: Value| {
+        study.program(
+            &[("x", schema)],
+            json!({"type":"method","steps":[{"op":"input","name":"x"},op]}),
+            vec![link("result-type", count)],
+        )
+    };
+    let field = json!({"op":"field","record":0,"name":"z"});
+    let index = json!({"op":"at","sequence":0,"index":1});
+    let named = read(row, field.clone())?;
+    let indexed = read(list, index.clone())?;
+    let invalid_index = read(row, index)?;
+    let invalid_field = read(list, field)?;
+    let policy = study.permit(&[last_name, last_item])?;
+    for (data, native, portable, invalid, expected) in [
+        (named_row, named, last_name, invalid_index, 12),
+        (ordered, indexed, last_item, invalid_field, 7),
+    ] {
+        let apply = |method| study.derive(method, &[("x", data)]);
+        let direct = apply(native)?;
+        let framed = apply(portable)?;
+        let wrong_kind = apply(invalid)?;
+        let head = study.db.snapshot_id("field order", Default::default())?;
+        let compute = |input| study.db.compute(head, policy, input, None, 1000);
+        let value = compute(direct)?.value;
+        assert_eq!(json!(value)["value"], json!([expected, 1]));
+        assert_eq!(compute(framed)?.value, value);
+        rejects(compute(wrong_kind), Problem::Incompatible)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn inline_fields_mix_with_linked_readings_without_inheriting_their_provenance() -> Result<()> {
     let (mut s, amount, unit) = Study::with_unit([1, 2])?;
     let status = s.define(json!({"type":"vocabulary","terms":["ok","absent"]}), vec![])?;

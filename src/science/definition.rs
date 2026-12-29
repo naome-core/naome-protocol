@@ -22,6 +22,9 @@ pub(crate) fn label(s: &str) -> bool {
 
 pub(super) type Named<'a> = BTreeMap<&'a str, Id>;
 
+/// Names, positions and types belong to the schema. Each row stores only the values.
+pub(super) type Fields = BTreeMap<String, (usize, Id)>;
+
 /// Consuming a binding makes duplicate, missing and unused operands errors.
 pub(super) struct Bindings<'a>(BTreeMap<&'a str, Named<'a>>);
 impl<'a> Bindings<'a> {
@@ -178,7 +181,7 @@ pub(super) enum Type {
         validator: Id,
         raw: Id,
     },
-    Structure(Rc<BTreeMap<String, Id>>),
+    Structure(Rc<Fields>),
     Sequence(Id),
     Datatype(Rc<Datatype>),
     Assumption(Rc<Value>),
@@ -410,10 +413,11 @@ impl Engine<'_> {
                 let mut fields = BTreeMap::new();
                 let declared = links.take("field-type");
                 ensure!(declared.len() <= MAX_ITEMS, Limit);
-                for (key, t) in declared {
+                // Bind the slots once in canonical name order.
+                for (index, (key, t)) in declared.into_iter().enumerate() {
                     check_record(label(key))?;
                     self.definition(t, child)?.data_type()?;
-                    fields.insert(key.to_owned(), t);
+                    fields.insert(key.to_owned(), (index, t));
                 }
                 check_record(!fields.is_empty())?;
                 Type::Structure(fields.into())

@@ -1,8 +1,7 @@
 //! Closed, deterministic functions on the same typed boundary as native programs.
 //! Each invocation gets fresh memory, no host imports and a shared fuel allowance.
 use super::{
-    Engine, Fraction, Id, MAX_MODULE_BYTES, MAX_VALUE_BYTES, Members, Problem::*, Type, Value,
-    check_record,
+    Engine, Fraction, Id, MAX_MODULE_BYTES, MAX_VALUE_BYTES, Problem::*, Type, Value, check_record,
 };
 use crate::profile::unique_json;
 use anyhow::{Context, Result, bail, ensure};
@@ -360,18 +359,11 @@ impl Frames {
                     self.frame(engine, child, depth.checked_sub(1).context(Depth)?)?;
                 }
             }
-            Value::Group { .. } => match engine.group(value)? {
-                Members::Fields(fields) => {
-                    for (_, item) in fields {
-                        self.frame(engine, item, depth.checked_sub(1).context(Depth)?)?;
-                    }
+            Value::Group { .. } => {
+                for item in engine.group(value)?.iter() {
+                    self.frame(engine, item, depth.checked_sub(1).context(Depth)?)?;
                 }
-                Members::Items(items) => {
-                    for item in items.iter() {
-                        self.frame(engine, item, depth.checked_sub(1).context(Depth)?)?;
-                    }
-                }
-            },
+            }
             _ => bail!(Incompatible),
         }
         let len = (self.data.len() - start - 4) as u32;

@@ -1,8 +1,8 @@
 //! Evidence operands are read only inside an assessment at its checked horizon.
 //! Roles select records, never locators or policy grants as additional observations.
 use super::{
-    Bindings, Document, Engine, Fraction, Id, Kind, Members, Problem::*, Receipt, Type, Value,
-    check_record, check_type, label,
+    Bindings, Document, Engine, Fraction, Id, Kind, Problem::*, Receipt, Type, Value, check_record,
+    check_type, label,
 };
 use crate::evaluation::{
     MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
@@ -1055,7 +1055,7 @@ impl Evidence<'_> {
         // transient sequence by its contents so later calls cannot replace
         // an earlier register. Only the observations are cited as evidence.
         let sequence = Id::blob(&serde_json::to_vec(&values)?);
-        Ok(engine.group_value(schema, sequence, Members::Items(values.into())))
+        Ok(engine.group_value(schema, sequence, values))
     }
 
     pub fn score(&mut self, outcome: Option<bool>) {

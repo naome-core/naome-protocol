@@ -1,7 +1,7 @@
 //! Two explicit boundaries for typed data. A source interpreter sees bytes of
 //! the cited object only. A mapping imports one value under its original scope.
 use super::{
-    Bindings, Document, Documents, Engine, Fraction, Id, Kind, MAX_ITEMS, MAX_VALUE_BYTES, Members,
+    Bindings, Document, Documents, Engine, Fraction, Id, Kind, MAX_ITEMS, MAX_VALUE_BYTES,
     Problem::*, Type, Value, check_record, check_type,
 };
 use crate::store::{InventoryBudgetExceeded, InventoryReader, ReadBudget};
@@ -145,7 +145,7 @@ impl<'a> Engine<'a> {
                 self.check_source_bytes(bytes.len())?;
                 values.push(self.typed_bytes(schema, bytes.into(), depth)?);
             }
-            args.push(self.group_value(*sequence, signature, Members::Items(values.into())));
+            args.push(self.group_value(*sequence, signature, values));
         }
         ensure!(self.call(checker, &args, depth)?.truth()?, AuditFailed(id));
         self.trace.audits.entry(id).or_default().insert(checker);
@@ -336,7 +336,7 @@ impl<'a> Engine<'a> {
             }
             _ => return Err(Incompatible.into()),
         };
-        Ok(self.group_value(schema, owner, Members::Items(values.into())))
+        Ok(self.group_value(schema, owner, values))
     }
 
     pub(super) fn mapped(

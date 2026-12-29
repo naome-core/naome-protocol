@@ -1,5 +1,5 @@
 //! Interpret the signed log under the programs committed before observation.
-use super::{Calculation, Document, Engine, Members, Problem::*, check_record, check_type};
+use super::{Calculation, Document, Engine, Problem::*, check_record, check_type};
 use crate::{
     comparison::TrialRejection::{IncompleteStudy, InvalidStudySelection},
     store::{InventoryReader, ReadBudget},
@@ -82,7 +82,7 @@ pub(crate) fn compare_study(
                 .step_by(order.len())
                 .map(|row| engine.reported(kind, &row["value"], 0))
                 .collect::<Result<Vec<_>>>()?;
-            args.push(engine.group_value(*schema, record, Members::Items(values.into())));
+            args.push(engine.group_value(*schema, record, values));
         }
         args
     };

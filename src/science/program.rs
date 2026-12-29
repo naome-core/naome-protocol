@@ -713,41 +713,33 @@ impl Engine<'_> {
             Symbol { term } => self.symbol(binding()?, term)?,
             Field { record, name } => {
                 let record = &registers[*record];
-                let Known(value) = record else {
-                    let Type::Structure(fields) =
-                        &self.types[&record.kind().context(Incompatible)?]
-                    else {
-                        bail!(Incompatible)
-                    };
-                    return Ok(Pending(Some(*fields.get(name).context(Invalid)?)));
-                };
-                let super::Members::Fields(fields) = self.group(value)? else {
+                let Type::Structure(fields) = self.register_type(record)? else {
                     bail!(Incompatible)
                 };
-                let pos = fields
-                    .binary_search_by_key(&name.as_str(), |&(key, _)| key)
-                    .ok()
-                    .context(Invalid)?;
-                fields[pos].1.clone()
+                let &(index, kind) = fields.get(name).context(Invalid)?;
+                let Known(value) = record else {
+                    return Ok(Pending(Some(kind)));
+                };
+                self.group(value)?.get(index).context(Invalid)?.clone()
             }
             At { sequence, index } => {
                 let sequence = &registers[*sequence];
+                let kind = self.register_type(sequence)?.item()?;
                 let Known(value) = sequence else {
-                    return Ok(Pending(Some(self.item_kind(sequence)?)));
+                    return Ok(Pending(Some(kind)));
                 };
-                let items = self.sequence(value)?;
-                items.get(*index).context(Invalid)?.clone()
+                self.group(value)?.get(*index).context(Invalid)?.clone()
             }
             Length { sequence } => {
                 let quantity = binding()?;
                 let seq = &registers[*sequence];
-                self.item_kind(seq)?;
+                self.register_type(seq)?.item()?;
                 let Known(value) = seq else {
                     return Ok(Pending(Some(quantity)));
                 };
                 Value::normalized(
                     quantity,
-                    Fraction::integer(self.sequence(value)?.len() as i128),
+                    Fraction::integer(self.group(value)?.len() as i128),
                 )
             }
             Add(b) | Subtract(b) | Multiply(b) | Divide(b) => {
@@ -759,7 +751,7 @@ impl Engine<'_> {
                 check_type(l.kind() == r.kind())?;
                 let greater = matches!(op, Greater(_));
                 if greater {
-                    self.types[&l.kind().context(Incompatible)?].scalar()?;
+                    self.register_type(l)?.scalar()?;
                 } else if let Some(kind) = l.kind() {
                     check_type(!matches!(
                         &self.types[&kind],
@@ -786,7 +778,7 @@ impl Engine<'_> {
             }
             IsInteger { input } => {
                 let v = &registers[*input];
-                self.types[&v.kind().context(Incompatible)?].scalar()?;
+                self.register_type(v)?.scalar()?;
                 let Known(v) = v else {
                     return Ok(Pending(None));
                 };
@@ -823,9 +815,9 @@ impl Engine<'_> {
                     prefix.push(state.kind());
                     for &index in std::iter::once(sequence).chain(aligned) {
                         let group = &registers[index];
-                        prefix.push(Some(self.item_kind(group)?));
+                        prefix.push(Some(self.register_type(group)?.item()?));
                         match group {
-                            Known(value) => columns.push(self.sequence(value)?),
+                            Known(value) => columns.push(self.group(value)?.clone()),
                             Pending(_) => pending = true,
                         }
                     }
@@ -893,22 +885,17 @@ impl Engine<'_> {
         })
     }
 
-    fn item_kind(&self, sequence: &Register) -> Result<Id> {
-        self.types[&sequence.kind().context(Incompatible)?].item()
+    fn register_type(&self, register: &Register) -> Result<&Type> {
+        self.types
+            .get(&register.kind().context(Incompatible)?)
+            .context(Incompatible)
     }
 
-    pub(super) fn group(&self, value: &Value) -> Result<&super::Members<'_>> {
+    pub(super) fn group(&self, value: &Value) -> Result<&Rc<Vec<Value>>> {
         let Value::Group { record, schema } = value else {
             bail!(Incompatible)
         };
         self.groups.get(&(*schema, *record)).context(Invalid)
-    }
-
-    fn sequence(&self, value: &Value) -> Result<Rc<Vec<Value>>> {
-        let super::Members::Items(items) = self.group(value)? else {
-            bail!(Incompatible)
-        };
-        Ok(items.clone())
     }
 
     fn arithmetic(
