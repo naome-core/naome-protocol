@@ -252,29 +252,34 @@ pub(super) fn witnesses(
         MeasurementUse::visit_arguments(&argument, lookup, |arg| {
             // A delegated claim can omit coordinates, and an open warrant
             // can leave declared outcomes unused. Neither conceals them.
-            let mut observed =
-                if arg.argument_method() == Some(crate::evaluation::Method::Delegated) {
-                    vec![]
-                } else if arg.calibrated()
-                    && let Some(roles) = arg
-                        .one(crate::science::RULE_ROLE)
-                        .ok()
-                        .and_then(lookup)
-                        .and_then(Document::observation_roles)
-                {
-                    let mut readings = roles.inputs(arg);
-                    for edge in arg.inputs.iter().filter(|e| roles.auxiliary(arg, e)) {
-                        let id = edge.target;
-                        if lookup(id).is_some_and(Document::unmeasured_signal) {
-                            outcomes.push(id);
-                        } else {
-                            readings.push((id, CoordinateInput::CalibratedReading));
-                        }
+            let mut observed = if arg.argument_method()
+                == Some(crate::evaluation::Method::Delegated)
+            {
+                vec![]
+            } else if arg.calibrated()
+                && let Ok(rule) = arg.one(crate::science::RULE_ROLE)
+                && let Some(roles) = lookup(rule).and_then(Document::observation_roles)
+            {
+                let mut readings = roles.inputs(arg);
+                let admitted = trust
+                    .policy
+                    .roles(crate::science::ADMISSION_ROLE)
+                    .any(|id| id == rule);
+                for edge in arg.inputs.iter().filter(|e| roles.auxiliary(&e.role)) {
+                    let id = edge.target;
+                    if lookup(id).is_some_and(|doc| {
+                        (admitted && roles.signal(&edge.role, doc))
+                            || !doc.fields.contains_key("mode") && !doc.fields.contains_key("event")
+                    }) {
+                        outcomes.push(id);
+                    } else {
+                        readings.push((id, CoordinateInput::CalibratedReading));
                     }
-                    readings
-                } else {
-                    MeasurementUse::coordinate_inputs(arg, lookup)
-                };
+                }
+                readings
+            } else {
+                MeasurementUse::coordinate_inputs(arg, lookup)
+            };
             let kind = if arg.calibrated() {
                 CoordinateInput::CalibratedReading
             } else {

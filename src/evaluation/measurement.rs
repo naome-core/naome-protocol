@@ -557,8 +557,7 @@ impl EvaluationContext<'_, '_> {
                 .documents
                 .get(&edge.target)
                 .context(crate::science::Problem::Unavailable(edge.target))?;
-            let signal = observations.is_some_and(|roles| roles.auxiliary(argument, edge))
-                && doc.unmeasured_signal();
+            let signal = observations.is_some_and(|roles| roles.signal(&edge.role, doc));
             ensure!(
                 doc.same_context(claim)
                     && (signal || coordinates.agrees_with(doc))

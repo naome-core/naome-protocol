@@ -109,7 +109,7 @@ fn criterion(predicate: &str) -> Value {
     }
 }
 
-pub fn measurement_rules(db: &Archive) -> Result<(Vec<Link>, Vec<Id>)> {
+pub fn measurement_rules(db: &Archive, signals: &[&str]) -> Result<(Vec<Link>, Vec<Id>)> {
     let source = db.blob(b"Shared offset with simultaneous absolute bounds. Score the envelope and test the intersection.",Id::blob(PUBLIC))?.id;
     let author = db.blob(b"Trial investigators", Id::blob(PUBLIC))?.id;
     let named = |role, name: &str, id| Link {
@@ -243,12 +243,12 @@ pub fn measurement_rules(db: &Archive) -> Result<(Vec<Link>, Vec<Id>)> {
         };
         push(json!({"op":"score","input":score}));
         push(json!({"op":"decide","when":consistent,"support":support,"refute":refute}));
-        rules.push(definition(
-            predicate,
-            json!({"type":"rule","parameters":[],"predicate":predicate,
-            "steps":steps,"requires":[0,1,6]}),
-            links,
-        )?);
+        let mut body = json!({"type":"rule","parameters":[],"predicate":predicate,
+            "steps":steps,"requires":[0,1,6]});
+        if !signals.is_empty() {
+            body["unmeasured"] = json!(signals);
+        }
+        rules.push(definition(predicate, body, links)?);
     }
     Ok((grants, rules))
 }
@@ -281,7 +281,11 @@ pub struct Investigation {
     pub control: Id,
 }
 pub fn seed(store: &Archive) -> Result<Investigation> {
-    let (grants, rules) = measurement_rules(store)?;
+    seed_with_signals(store, &[])
+}
+
+pub fn seed_with_signals(store: &Archive, signals: &[&str]) -> Result<Investigation> {
+    let (grants, rules) = measurement_rules(store, signals)?;
     let policy = laboratory_policy(store, grants)?;
     let question = bar(
         store,

@@ -960,6 +960,9 @@ class Calculation:
         if not body["parameters"] and ("result-type", "") not in bound:
             check(body.get("predicate") == self.ev.predicate)
         names = body.get("recorded", [])
+        signals = body.get("unmeasured", [])
+        check(not signals or body.get("predicate") and len(signals) == len(set(signals)) <= self.limits["arity"],
+              "invalid_science_definition", rule)
         check(not names or body.get("predicate") and len(names) == len(set(names)) <= self.limits["arity"],
               "invalid_science_definition", rule)
         if body.get("predicate"):
@@ -984,6 +987,8 @@ class Calculation:
                 elif test == "registration":
                     linked.update(["plan", "release"])
             check(set(names) <= reads - linked, "invalid_science_definition", rule)
+            auxiliary = (reads | occurrences) - ranges - {"reading", "outcome", "outcome-input", "plan", "release"}
+            check(set(signals) <= auxiliary, "invalid_science_definition", rule)
             for role in names:
                 def edges(doc):
                     return {(e["target"], e["qualifier"]) for e in doc["inputs"] if e["role"] == role}

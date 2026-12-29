@@ -177,6 +177,9 @@ enum ArchiveCommand {
     /// parents and compare projected sequences on decimal or exact rational grids.
     /// Name each difference operand with role. In a predicate rule, list operands
     /// in recorded only when the claim concerns the fields as documented.
+    /// A calibrated rule may list auxiliary observation roles in unmeasured.
+    /// This keeps their metadata independent of the measurement while retaining
+    /// concealment and any explicit measurement or calibration on the record.
     /// To declare measurement coordinates on ordinary observations and reports,
     /// add the exact capabilities.science.measurement_profile link. Free-form
     /// report explanations remain separate from the checked values.

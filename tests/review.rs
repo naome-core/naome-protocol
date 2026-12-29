@@ -3032,7 +3032,13 @@ fn current_review_rechecks_time_bound_notices() -> Result<()> {
 
 #[test]
 fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
-    let (db, case) = support::seeded()?;
+    check_timed_release(&[])?;
+    check_timed_release(&["stability"])
+}
+
+fn check_timed_release(signals: &[&str]) -> Result<()> {
+    let db = Archive::memory()?;
+    let case = fixture::seed_with_signals(&db, signals)?;
     let base = db.head(case.s0)?;
     let mut query = case.queries[2].clone();
     let argument = db.read(&base, query.arguments[0], "read")?;
@@ -3081,7 +3087,7 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
         let head = db.snapshot_id("paired readings", Default::default())?;
         let (receipt, result) = db.assess_and_deposit(head, &query)?;
         if changed == stability {
-            let expected = if event == Some(2) {
+            let expected = if event == Some(2) || event.is_none() && signals.is_empty() {
                 Standing::Unresolved
             } else {
                 Standing::Supported
@@ -3108,7 +3114,10 @@ fn a_timed_release_must_cover_every_reading_in_the_review_case() -> Result<()> {
         let review = db.review_evidence(&request)?;
         assert_eq!(
             review.rows[0].rejection.as_ref().map(|r| r.code),
-            (event == Some(2) || extra == Some(2)).then_some(RejectionCode::ReleaseUnverified),
+            (event == Some(2)
+                || extra == Some(2)
+                || changed == stability && event.is_none() && signals.is_empty())
+            .then_some(RejectionCode::ReleaseUnverified),
             "changed={changed:?}, event={event:?}, extra={extra:?}"
         );
     }
@@ -3785,7 +3794,13 @@ fn precommitted_common_inputs_cannot_hide_a_second_use_as_an_outcome() -> Result
 
 #[test]
 fn a_calibrated_forecast_cannot_use_an_early_observation_as_an_auxiliary_test() -> Result<()> {
-    let (db, case) = support::seeded()?;
+    check_early_observation(&[])?;
+    check_early_observation(&["stability"])
+}
+
+fn check_early_observation(signals: &[&str]) -> Result<()> {
+    let db = Archive::memory()?;
+    let case = fixture::seed_with_signals(&db, signals)?;
     let base = db.head(case.s0)?;
     let early = db.head(case.feature_cutoff)?;
     let mut query = case.queries[2].clone();

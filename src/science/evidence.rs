@@ -8,7 +8,7 @@ use crate::evaluation::{
     MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
     correction::CoordinateInput,
 };
-use crate::profile::{DependencyRole, Link, audit_role};
+use crate::profile::{audit_role, outcome_role};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
@@ -47,15 +47,23 @@ impl Predicate {
 pub(crate) struct ObservationRoles {
     pub(super) records: BTreeSet<String>,
     pub(super) ranges: BTreeSet<String>,
+    pub(super) unmeasured: BTreeSet<String>,
 }
 
 impl ObservationRoles {
     /// Concealment covers auxiliary observations even when only a certificate
     /// or the ranged readings determine the coordinates of a withdrawal.
-    pub(crate) fn auxiliary(&self, argument: &Document, edge: &Link) -> bool {
-        self.records.contains(&edge.role)
-            && !self.ranges.contains(&edge.role)
-            && argument.dependency_role(edge) != DependencyRole::Outcome
+    pub(crate) fn auxiliary(&self, role: &str) -> bool {
+        self.records.contains(role) && !self.ranges.contains(role) && !outcome_role(role)
+    }
+
+    /// Only a pinned rule can classify an auxiliary role as a signal.
+    /// A measurement or calibration on the record still takes precedence.
+    pub(crate) fn signal(&self, role: &str, doc: &Document) -> bool {
+        self.unmeasured.contains(role)
+            && doc.kind == Kind::Occurrence
+            && !doc.has_role("calibration")
+            && !doc.has_role(crate::profile::MEASUREMENT_PROFILE)
     }
 
     pub(crate) fn inputs(&self, argument: &Document) -> Vec<(Id, CoordinateInput)> {

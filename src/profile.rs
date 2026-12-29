@@ -135,6 +135,9 @@ pub(crate) enum DependencyRole {
 pub(crate) fn audit_role(role: &str) -> bool {
     matches!(role, "correction" | "previous-result" | "previous-version")
 }
+pub(crate) fn outcome_role(role: &str) -> bool {
+    matches!(role, "reading" | "outcome" | "outcome-input")
+}
 
 /// Candidate endpoints for discovery. Admission and scope depend on the notice action.
 pub(crate) fn notice_endpoint(role: &str) -> bool {
@@ -262,7 +265,7 @@ impl Document {
     }
     pub(crate) fn dependency_role(&self, link: &Link) -> DependencyRole {
         match link.role.as_str() {
-            "reading" | "outcome" | "outcome-input" => DependencyRole::Outcome,
+            role if outcome_role(role) => DependencyRole::Outcome,
             "previous-version"
                 if self.kind == Kind::Profile
                     && self.scope == crate::science::SCOPE

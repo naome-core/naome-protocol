@@ -1,14 +1,6 @@
 use super::Method;
 
 impl Document {
-    /// An additional signal such as a stability check is not itself a
-    /// measurement unless the observation binds a profile or calibration.
-    pub(crate) fn unmeasured_signal(&self) -> bool {
-        self.kind == Kind::Occurrence
-            && !self.has_role("calibration")
-            && !self.has_role(crate::profile::MEASUREMENT_PROFILE)
-    }
-
     pub(crate) fn calibrated(&self) -> bool {
         matches!(self.argument_method(), Some(Method::DefinedRule)) && self.has_role("calibration")
     }

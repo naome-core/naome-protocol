@@ -28,7 +28,7 @@ fn paired_measurement(
 ) -> Result<Query> {
     let record = scoped(db, subject, scope);
     let policy = fixture::policy(db)?;
-    let rule = fixture::measurement_rules(db)?.1[2];
+    let rule = fixture::measurement_rules(db, &[])?.1[2];
     let plan = record(Kind::Plan, json!({"unit":"um","threshold":100}), vec![])?;
     let release = record(
         Kind::Occurrence,

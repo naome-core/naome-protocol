@@ -32,6 +32,6 @@ pub fn independence(db: &Archive) -> Result<Id> {
 }
 
 pub fn policy(store: &Archive) -> Result<Id> {
-    let (grants, _) = measurement_rules(store)?;
+    let (grants, _) = measurement_rules(store, &[])?;
     super::measurement::laboratory_policy(store, grants)
 }

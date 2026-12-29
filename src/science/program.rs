@@ -25,6 +25,8 @@ pub(super) struct Body {
     requires: Vec<usize>,
     #[serde(default, deserialize_with = "crate::profile::unique_json::set")]
     recorded: BTreeSet<String>,
+    #[serde(default, deserialize_with = "crate::profile::unique_json::set")]
+    unmeasured: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -292,6 +294,14 @@ impl Body {
             }
         }
         roles.records.extend(fields.into_iter().map(str::to_owned));
+        ensure!(
+            self.unmeasured.len() <= arity
+                && self.unmeasured.iter().all(|role| {
+                    roles.auxiliary(role) && !matches!(role.as_str(), "plan" | "release")
+                }),
+            Invalid
+        );
+        roles.unmeasured.clone_from(&self.unmeasured);
         Ok(roles)
     }
 
@@ -317,7 +327,10 @@ impl Body {
             );
             self.observation_roles(limits.arity)?
         } else {
-            ensure!(self.recorded.is_empty(), Invalid);
+            ensure!(
+                self.recorded.is_empty() && self.unmeasured.is_empty(),
+                Invalid
+            );
             ObservationRoles::default()
         };
         let Self {
@@ -326,6 +339,7 @@ impl Body {
             mut steps,
             requires,
             recorded,
+            ..
         } = self;
         // A step can use only earlier results. Resolve all references, including
         // those in unselected arms, before executing the first instruction.

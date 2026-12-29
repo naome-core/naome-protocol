@@ -3,6 +3,37 @@ use naome_protocol::evaluation::ReceiptBranch;
 use naome_protocol::science::Value as ScientificValue;
 
 #[test]
+fn a_rule_cannot_exempt_outcomes_or_unknown_roles_from_measurement_checks() -> Result<()> {
+    let mut study = Study::new()?;
+    let signal = study.diary("control", 0, 1)?;
+    for (role, names) in [
+        ("reading", vec!["reading"]),
+        ("outcome", vec!["outcome"]),
+        ("release", vec!["release"]),
+        ("signal", vec!["other"]),
+        ("signal", vec!["signal", "signal"]),
+    ] {
+        let rule = study.define(
+            json!({"type":"rule","parameters":[],
+                "predicate":"reports","unmeasured":names,
+                "steps":[{"op":"observe","test":"all","role":role,"field":"unit","value":"days"}]
+            }),
+            vec![],
+        )?;
+        let report = study.reports(rule, vec![link(role, signal)], &[])?;
+        assert_eq!(report.result, Some(Standing::Unresolved), "{names:?}");
+        assert!(
+            report
+                .open_tasks
+                .keys()
+                .any(|task| task.code == Problem::InvalidDefinition(rule).code()
+                    && task.inputs.contains(&rule))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_sources_follow_every_branch_and_preserve_missing_evidence_under_negation() -> Result<()> {
     use Standing::*;
     let mut study = Study::new()?;
