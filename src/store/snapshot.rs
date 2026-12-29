@@ -157,7 +157,7 @@ impl ReadBudget {
         self.remaining.get()
     }
 
-    pub(crate) fn charge(&mut self, size: usize) -> Result<()> {
+    pub(crate) fn charge(&self, size: usize) -> Result<()> {
         self.remaining.set(
             self.remaining()
                 .checked_sub(size)
@@ -417,12 +417,11 @@ impl<'a> InventoryReader<'a> {
     }
 
     pub(crate) fn read_for(&self, id: Id, purpose: &str) -> Result<Document> {
-        self.archive
-            .read_document_for(id, purpose, |key, usage| self.resolve_for(key, usage))
+        Archive::read_document_for(id, purpose, |key, usage| self.resolve_for(key, usage))
     }
 
     pub(crate) fn read_bounded(&self, id: Id, budget: &mut ReadBudget) -> Result<Document> {
-        self.archive.read_with(id, |key| {
+        Archive::read_with(id, |key| {
             if key == *PROFILE_ID && budget.profile_read {
                 return Ok(PROFILE.to_vec());
             }
@@ -594,7 +593,7 @@ impl<'a> InventoryReader<'a> {
 
     // The scan has already verified the record's membership, not the profile's.
     fn read_discovered(&self, id: Id, purpose: &str) -> Result<Document> {
-        self.archive.read_document_for(id, purpose, |key, usage| {
+        Archive::read_document_for(id, purpose, |key, usage| {
             if key == id {
                 self.resolve_visited(key, AccessUse::Purpose(usage))
             } else {
@@ -970,7 +969,7 @@ impl Archive {
     /// Resolve and decode both the record and its profile against the same inventory and custody cut.
     pub fn read_head(&self, head: Id, id: Id, purpose: &str) -> Result<crate::profile::Document> {
         self.with_read_view(|| {
-            self.read_document_for(id, purpose, |input, usage| {
+            Archive::read_document_for(id, purpose, |input, usage| {
                 self.point_member(head, input, usage)
             })
         })

@@ -259,24 +259,24 @@ struct QuestionWalk<'a, 'db> {
 }
 
 impl QuestionWalk<'_, '_> {
-    fn examine(&mut self, id: Id) -> Result<ReadStatus> {
+    fn examine(&mut self, id: Id) -> ReadStatus {
         if self.records_left == 0 {
             self.reasons.insert(QuestionCoverageReason::RecordBudget);
-            return Ok(ReadStatus::Unexamined);
+            return ReadStatus::Unexamined;
         }
         self.records_left -= 1;
         match self.inventory.read_bounded(id, &mut self.read_budget) {
             Ok(document) => {
                 self.documents.insert(id, document);
-                Ok(ReadStatus::Readable)
+                ReadStatus::Readable
             }
             Err(error) if error.is::<InventoryBudgetExceeded>() => {
                 self.reasons.insert(QuestionCoverageReason::ByteBudget);
-                Ok(ReadStatus::Unexamined)
+                ReadStatus::Unexamined
             }
             Err(_) => {
                 self.unavailable.insert(id);
-                Ok(ReadStatus::Unavailable)
+                ReadStatus::Unavailable
             }
         }
     }
@@ -289,7 +289,7 @@ impl QuestionWalk<'_, '_> {
             return Ok(ReadStatus::Unavailable);
         }
         match self.backlinks {
-            QuestionBacklinks::Indexed { .. } => self.examine(id),
+            QuestionBacklinks::Indexed { .. } => Ok(self.examine(id)),
             QuestionBacklinks::Scanned(_) => {
                 if self.unscanned_from.is_some_and(|start| id >= start)
                     && self.inventory.contains(id)?
@@ -311,7 +311,7 @@ impl QuestionWalk<'_, '_> {
             .scan_records(None, usize::MAX, |id| {
                 Ok(self.documents.contains_key(&id)
                     || self.unavailable.contains(&id)
-                    || self.examine(id)? != ReadStatus::Unexamined)
+                    || self.examine(id) != ReadStatus::Unexamined)
             })?
             .map(|suffix| suffix.next);
         let mut backlinks: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();

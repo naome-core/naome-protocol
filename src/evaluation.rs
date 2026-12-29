@@ -942,7 +942,7 @@ pub fn assess_with_coverage(
 ) -> Result<(Receipt, AssessmentCoverage)> {
     validate_query(q)?;
     store.with_read_view(|| {
-        let assessment = assess_with_inventory(store, s, q, &mut ReadInventory::default())?;
+        let assessment = assess_with_inventory(store, s, q, &mut ReadInventory::default());
         Ok((assessment.receipt, assessment.coverage_reasons))
     })
 }
@@ -1021,7 +1021,7 @@ pub(crate) fn assess_with_inventory(
     s: &Snapshot,
     q: &Query,
     inventory: &mut ReadInventory,
-) -> Result<Assessment> {
+) -> Assessment {
     assess_in(&InventoryReader::materialized(store, s), q, inventory, None)
 }
 
@@ -1030,7 +1030,7 @@ fn assess_in(
     q: &Query,
     inventory: &mut ReadInventory,
     cache: Option<&mut coverage_session::CoverageCache>,
-) -> Result<Assessment> {
+) -> Assessment {
     let mut assessment = Assessment {
         receipt: Receipt::default(),
         coverage_reasons: AssessmentCoverage::default(),
@@ -1396,7 +1396,7 @@ fn assess_in(
         .coverage_reasons
         .unresolved_notice
         .append(&mut assessment.withdrawals.unresolved_notices);
-    Ok(assessment)
+    assessment
 }
 impl Archive {
     /// Assess the selected head using bounded inventory pages and store its receipt atomically.
@@ -1426,7 +1426,7 @@ impl Archive {
             cache.begin(self)?;
         }
         let mut inventory = ReadInventory::default();
-        let mut assessment = assess_in(&horizon, query, &mut inventory, cache.as_deref_mut())?;
+        let mut assessment = assess_in(&horizon, query, &mut inventory, cache.as_deref_mut());
         let id = deposit_receipt_in(&horizon, query, &mut assessment, None)?;
         if let Some(cache) = cache.as_deref_mut() {
             cache.after_write(self)?;
@@ -1447,7 +1447,7 @@ pub fn deposit_receipt(store: &Archive, s: &Snapshot, q: &Query, r: &Receipt) ->
     store.with_writer(|| {
         let horizon = InventoryReader::materialized(store, s);
         // Only the evaluator can supply both the authoritative transcript and its remaining budget.
-        let mut assessment = assess_in(&horizon, q, &mut ReadInventory::default(), None)?;
+        let mut assessment = assess_in(&horizon, q, &mut ReadInventory::default(), None);
         ensure!(
             assessment.receipt == *r,
             "supplied receipt differs from the evaluated evidence"

@@ -407,7 +407,7 @@ struct Admission<'a> {
 }
 
 impl Admission<'_> {
-    fn keep_descriptor(&mut self, h: &Head, evidence: Descriptor) -> Result<()> {
+    fn keep_descriptor(&self, h: &Head, evidence: Descriptor) -> Result<()> {
         let (manifest, data) = h.commitment()?;
         self.dst
             .db

@@ -166,7 +166,7 @@ pub(crate) fn rebuild_receipt(
         "receipt horizon differs from the pinned head"
     );
     recorded.transcript()?;
-    let assessment = assess_with_inventory(store, historical, &query, inventory)?;
+    let assessment = assess_with_inventory(store, historical, &query, inventory);
     let predecessor = recorded.optional("reassessed-from")?;
     let carried_open_tasks = if let Some(predecessor) = predecessor {
         let prior = store.read(historical, predecessor, "read")?;
@@ -384,7 +384,7 @@ impl Archive {
         debug_assert!(!self.db.is_autocommit());
         let recorded = match view.as_mut() {
             Some(view) => view.read(id)?,
-            None => self.read_with(id, |key| self.resolve_local(key))?,
+            None => Archive::read_with(id, |key| self.resolve_local(key))?,
         };
         let query = native_assessment_query(&recorded)?;
         let head = recorded.one("snapshot").map_err(|detail| InvalidReceipt {
@@ -496,7 +496,7 @@ impl Archive {
             .include(super::SelectedArguments::try_from(arguments.to_vec())?);
         query.current_at = current_at.or(query.current_at);
         let original_tasks = reported_tasks(&recorded, original.open_tasks)?;
-        let mut assessment = super::assess_in(&view, &query, &mut ReadInventory::default(), None)?;
+        let mut assessment = super::assess_in(&view, &query, &mut ReadInventory::default(), None);
         let carried_open_tasks = assessment.unchecked_tasks(&original_tasks);
         let id = super::deposit_receipt_in(
             &view,

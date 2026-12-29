@@ -838,7 +838,7 @@ fn visit_cases(
             remaining = remaining
                 .checked_sub(extra)
                 .context(SuiteLimit::TotalSteps)?;
-            let receipt = assess_with_inventory(&archive, &view, query, &mut inventory)?.receipt;
+            let receipt = assess_with_inventory(&archive, &view, query, &mut inventory).receipt;
             visit(
                 key,
                 CaseReceipt {

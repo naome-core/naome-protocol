@@ -219,7 +219,7 @@ impl<'a> ReviewView<'a> {
     }
 
     fn read(&self, id: Id) -> Result<Document> {
-        self.reader.archive.read_with(id, |key| self.resolve(key))
+        Archive::read_with(id, |key| self.resolve(key))
     }
 
     fn chunk(&self, id: Id, remaining: u64) -> Result<Vec<u8>> {
@@ -564,7 +564,7 @@ impl Reviewer<'_> {
                 receipt: current,
                 withdrawals,
                 ..
-            } = assess_with_inventory(store, after, &original, &mut trust.inventory)?;
+            } = assess_with_inventory(store, after, &original, &mut trust.inventory);
             ensure!(
                 current.horizon_complete
                     && current.frontier.is_empty()

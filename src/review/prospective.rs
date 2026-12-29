@@ -3,7 +3,7 @@ use crate::evaluation::correction::{CoordinateInput, MeasurementUse, Notice};
 use crate::{
     payload::PayloadCheckOutcome,
     profile::{Document, Kind},
-    store::AccessUse,
+    store::{AccessUse, Archive},
     wire::{Id, MAX_BYTES},
 };
 use anyhow::{Context, Result, ensure};
@@ -86,10 +86,7 @@ impl CutoffPayloads {
     pub(super) fn load(before: &ReviewView<'_>) -> Self {
         let mut index = Self::default();
         for id in before.snapshot.records() {
-            if let Ok(doc) = before
-                .reader
-                .archive
-                .read_with(id, |key| before.visible_at_cutoff(key))
+            if let Ok(doc) = Archive::read_with(id, |key| before.visible_at_cutoff(key))
                 && doc.is_chunk_descriptor()
                 && let Ok(digest) = doc.field::<String>("sha256")
             {
@@ -143,7 +140,7 @@ impl CutoffPayloads {
             JsonComparisons::scan(self.json_descriptors.iter().map(|&id| {
                 let mut bytes = Vec::new();
                 let resolve = |key| before.visible_at_cutoff(key);
-                before.reader.archive.read_with(id, resolve)?.materialize(
+                Archive::read_with(id, resolve)?.materialize(
                     MAX_BYTES as u64,
                     &mut bytes,
                     |chunk, remaining| {

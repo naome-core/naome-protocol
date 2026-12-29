@@ -58,35 +58,34 @@ impl InventoryReader<'_> {
         value_only: impl Fn(Id, &Record) -> bool,
     ) -> Result<Closure> {
         let mut checked = BTreeSet::new();
-        self.archive
-            .walk_dependencies(sources, 100_000, super::EVIDENCE_DEPTH, value_only, |id| {
-                // A head-specific point disclosure cannot confer transferable rights.
-                let acl = self.read_access(id, false)?;
-                if !checked.contains(&acl) {
-                    budget.charge(self.archive.size(acl)?)?;
-                    let (bytes, parent) = self
-                        .archive
-                        .raw(acl)?
-                        .context("missing source access policy")?;
-                    ensure!(
-                        !acl.is_record() && parent == Id::blob(PUBLIC),
-                        "invalid source access policy"
-                    );
-                    ensure!(allows(&bytes, "read"), "source is unavailable for reading");
-                    checked.insert(acl);
-                }
-                if id.is_record() {
-                    budget.charge(self.archive.size(id)?)?;
-                    Ok(self
-                        .archive
-                        .raw(id)?
-                        .context("unavailable source record")?
-                        .0)
-                } else {
-                    // Blob contents are unnecessary to establish their rights.
-                    Ok(Vec::new())
-                }
-            })
+        Archive::walk_dependencies(sources, 100_000, super::EVIDENCE_DEPTH, value_only, |id| {
+            // A head-specific point disclosure cannot confer transferable rights.
+            let acl = self.read_access(id, false)?;
+            if !checked.contains(&acl) {
+                budget.charge(self.archive.size(acl)?)?;
+                let (bytes, parent) = self
+                    .archive
+                    .raw(acl)?
+                    .context("missing source access policy")?;
+                ensure!(
+                    !acl.is_record() && parent == Id::blob(PUBLIC),
+                    "invalid source access policy"
+                );
+                ensure!(allows(&bytes, "read"), "source is unavailable for reading");
+                checked.insert(acl);
+            }
+            if id.is_record() {
+                budget.charge(self.archive.size(id)?)?;
+                Ok(self
+                    .archive
+                    .raw(id)?
+                    .context("unavailable source record")?
+                    .0)
+            } else {
+                // Blob contents are unnecessary to establish their rights.
+                Ok(Vec::new())
+            }
+        })
     }
 
     pub(crate) fn projection_grant(

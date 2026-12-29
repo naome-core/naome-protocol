@@ -553,12 +553,11 @@ impl Archive {
     }
 
     fn read_document_for(
-        &self,
         id: Id,
         purpose: &str,
         mut resolve: impl FnMut(Id, &str) -> Result<(Vec<u8>, Id)>,
     ) -> Result<Document> {
-        self.read_with(id, |input| {
+        Self::read_with(id, |input| {
             // decode_document only requests a supported profile after resolving the record.
             // Public syntax is readable when interpreting a record for a custom purpose.
             if input != id
@@ -572,7 +571,6 @@ impl Archive {
         })
     }
     pub(crate) fn read_with(
-        &self,
         id: Id,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
@@ -612,7 +610,7 @@ impl Archive {
         value_only: impl FnMut(Id, &Record) -> bool,
         resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Closure {
-        self.with_read_view(|| self.walk_dependencies(roots, budget, depth, value_only, resolve))
+        self.with_read_view(|| Self::walk_dependencies(roots, budget, depth, value_only, resolve))
             .unwrap_or_else(|_| Closure {
                 visited: BTreeSet::new(),
                 frontier: roots
@@ -623,7 +621,6 @@ impl Archive {
     }
 
     fn walk_dependencies(
-        &self,
         roots: &[Id],
         budget: usize,
         depth: usize,

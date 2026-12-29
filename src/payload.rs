@@ -127,7 +127,7 @@ impl Archive {
     ) -> Result<LinkedCapture> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut target_access = Id::blob(PUBLIC);
-        let document = self.read_with(context.target, |id| {
+        let document = Archive::read_with(context.target, |id| {
             let (bytes, acl) = self.raw(id)?.context(ArchiveError::UnavailableInput)?;
             self.check_access(acl, |policy| allows(policy, "read"))?;
             if id == context.target {
@@ -233,14 +233,13 @@ impl Archive {
         id: Id,
         mut resolve: impl FnMut(Id) -> Result<Vec<u8>>,
     ) -> Result<Document> {
-        self.read_with(id, |input| resolve(input).map_err(input_error))
-            .map_err(|error| {
-                if error.is::<PayloadCheckOutcome>() {
-                    error
-                } else {
-                    error.context(PayloadCheckOutcome::InvalidDescriptor)
-                }
-            })
+        Archive::read_with(id, |input| resolve(input).map_err(input_error)).map_err(|error| {
+            if error.is::<PayloadCheckOutcome>() {
+                error
+            } else {
+                error.context(PayloadCheckOutcome::InvalidDescriptor)
+            }
+        })
     }
 
     /// Write into an unpublished staging destination. Success certifies the complete sequence.

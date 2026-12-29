@@ -340,13 +340,13 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
             AmbiguousArchivePath | ArchiveNotFound => SelectArchiveExplicitly,
             ArchiveReadFailed | UnsupportedArchiveSchema => VerifySourceArchive,
             UnknownSnapshot | InvalidSnapshotParent => VerifySourcePin,
-            AmbiguousHeadReference => SelectSnapshotExplicitly,
+            AmbiguousHeadReference | AmbiguousTip => SelectSnapshotExplicitly,
             AmbiguousRecordReference => ExtendReference,
-            ReferenceLimit | DisclosureLimit => CheckLimits,
+            ReferenceLimit | DisclosureLimit | TooManyParents | InvalidPageBudget
+            | InvalidTipLimit => CheckLimits,
             UnknownCustodyReceipt => CheckArchiveSelection,
             UnsupportedReviewPolicy | UnsupportedImpactPolicy => CheckPolicy,
-            TooManyParents => CheckLimits,
-            CaptureAccessConflict => ResolveAccessConflict,
+            CaptureAccessConflict | ObjectConflict => ResolveAccessConflict,
             UnsupportedReceiptEvaluator
             | UnsupportedProfile
             | ExpectedReceipt
@@ -354,15 +354,8 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
             | ExpectedNotice
             | MissingNoticeTarget
             | InvalidCaptureContext
-            | InvalidDisclosureSelection => CheckInput,
-            ReceiptHorizonNotAdmitted => SpecifyEnclosingSnapshot,
-            ReceiptInventoryOutsideView | SnapshotManifestWithdrawn => ObtainMissingEvidence,
-            ProjectionMappingAccessWithdrawn => ObtainIndependentAccess,
-            AmbiguousTip => SelectSnapshotExplicitly,
-            NoFullTip | NoSnapshot => CreateSnapshot,
-            InvalidRecordCursor => RestartRecordScan,
-            InvalidPageBudget | InvalidTipLimit => CheckLimits,
-            InvalidWithdrawal
+            | InvalidDisclosureSelection
+            | InvalidWithdrawal
             | ExpectedRecord
             | InvalidCapture
             | InvalidObject
@@ -372,9 +365,13 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
             | CustodySourceMismatch
             | InvalidStreamBlock
             | InvalidStreamRange => CheckInput,
+            ReceiptHorizonNotAdmitted => SpecifyEnclosingSnapshot,
+            ReceiptInventoryOutsideView | SnapshotManifestWithdrawn => ObtainMissingEvidence,
+            ProjectionMappingAccessWithdrawn => ObtainIndependentAccess,
+            NoFullTip | NoSnapshot => CreateSnapshot,
+            InvalidRecordCursor => RestartRecordScan,
             StreamConflict => CheckStreamOffset,
             StreamRangeLimit | CustodyBatchByteLimit => SplitRequest,
-            ObjectConflict => ResolveAccessConflict,
             UnavailableInput => ObtainReadableInput,
         };
         return (json!({"code":condition}), action);
