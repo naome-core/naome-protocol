@@ -121,46 +121,22 @@
         "additionalProperties": false,
         "properties": {
           "byte_budget": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "depth_limit": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "step_budget": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "unavailable_input": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "unavailable_record": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "unresolved_notice": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [],
@@ -170,11 +146,7 @@
         "additionalProperties": false,
         "properties": {
           "arguments": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "budget": {
             "$ref": "#/$defs/usize",
@@ -199,18 +171,10 @@
             "$ref": "#/$defs/Id"
           },
           "previous_receipts": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "required_notices": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "target": {
             "$ref": "#/$defs/Id"
@@ -231,10 +195,7 @@
             "type": "string"
           },
           "inputs": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           },
           "status": {
             "$ref": "#/$defs/Status"
@@ -298,11 +259,7 @@
             "type": "boolean"
           },
           "unresolved_records": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [
@@ -311,58 +268,36 @@
         ],
         "type": "object"
       },
+      "NullableStanding": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Standing"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "OpenTaskKey": {
         "additionalProperties": false,
         "properties": {
           "argument": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "authority": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "code": {
             "type": "string"
           },
           "condition": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "criterion": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "inputs": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [
@@ -410,35 +345,19 @@
         "type": "object"
       },
       "Standing": {
-        "oneOf": [
-          {
-            "const": "supported"
-          },
-          {
-            "const": "refuted"
-          },
-          {
-            "const": "unresolved"
-          },
-          {
-            "const": "contested"
-          }
+        "enum": [
+          "supported",
+          "refuted",
+          "unresolved",
+          "contested"
         ]
       },
       "Status": {
-        "oneOf": [
-          {
-            "const": "pass"
-          },
-          {
-            "const": "fail"
-          },
-          {
-            "const": "unknown"
-          },
-          {
-            "const": "not_applicable"
-          }
+        "enum": [
+          "pass",
+          "fail",
+          "unknown",
+          "not_applicable"
         ]
       },
       "TaskEntry": {
@@ -480,19 +399,11 @@
         "type": "object"
       },
       "WarrantBasis": {
-        "oneOf": [
-          {
-            "const": "computed"
-          },
-          {
-            "const": "reviewed"
-          },
-          {
-            "const": "attested"
-          },
-          {
-            "const": "delegated"
-          }
+        "enum": [
+          "computed",
+          "reviewed",
+          "attested",
+          "delegated"
         ]
       },
       "WarrantReview": {
@@ -502,14 +413,7 @@
             "$ref": "#/$defs/Id"
           },
           "condition": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "criterion": {
             "type": "string"
@@ -527,10 +431,7 @@
             "$ref": "#/$defs/Id"
           },
           "sources": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           },
           "status": {
             "$ref": "#/$defs/Status"

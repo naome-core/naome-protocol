@@ -125,182 +125,68 @@
   "schema": {
     "$defs": {
       "ArchiveError": {
-        "oneOf": [
-          {
-            "const": "unsupported_archive_schema"
-          },
-          {
-            "const": "archive_not_found"
-          },
-          {
-            "const": "archive_read_failed"
-          },
-          {
-            "const": "unknown_snapshot"
-          },
-          {
-            "const": "ambiguous_head_reference"
-          },
-          {
-            "const": "ambiguous_record_reference"
-          },
-          {
-            "const": "reference_limit"
-          },
-          {
-            "const": "receipt_horizon_not_admitted"
-          },
-          {
-            "const": "receipt_inventory_outside_view"
-          },
-          {
-            "const": "snapshot_manifest_withdrawn"
-          },
-          {
-            "const": "projection_mapping_access_withdrawn"
-          },
-          {
-            "const": "invalid_disclosure_selection"
-          },
-          {
-            "const": "disclosure_limit"
-          },
-          {
-            "const": "invalid_snapshot_parent"
-          },
-          {
-            "const": "no_full_tip"
-          },
-          {
-            "const": "ambiguous_tip"
-          },
-          {
-            "const": "invalid_record_cursor"
-          },
-          {
-            "const": "ambiguous_archive_path"
-          },
-          {
-            "const": "no_snapshot"
-          },
-          {
-            "const": "invalid_page_budget"
-          },
-          {
-            "const": "invalid_tip_limit"
-          },
-          {
-            "const": "invalid_capture"
-          },
-          {
-            "const": "expected_record"
-          },
-          {
-            "const": "unsupported_profile"
-          },
-          {
-            "const": "expected_question"
-          },
-          {
-            "const": "expected_notice"
-          },
-          {
-            "const": "missing_notice_target"
-          },
-          {
-            "const": "unsupported_review_policy"
-          },
-          {
-            "const": "unsupported_impact_policy"
-          },
-          {
-            "const": "expected_receipt"
-          },
-          {
-            "const": "unsupported_receipt_evaluator"
-          },
-          {
-            "const": "invalid_capture_context"
-          },
-          {
-            "const": "capture_access_conflict"
-          },
-          {
-            "const": "unknown_custody_receipt"
-          },
-          {
-            "const": "too_many_parents"
-          },
-          {
-            "const": "invalid_withdrawal"
-          },
-          {
-            "const": "unavailable_input"
-          },
-          {
-            "const": "invalid_object"
-          },
-          {
-            "const": "retired_profile"
-          },
-          {
-            "const": "object_conflict"
-          },
-          {
-            "const": "invalid_source_name"
-          },
-          {
-            "const": "invalid_custody_batch"
-          },
-          {
-            "const": "custody_batch_byte_limit"
-          },
-          {
-            "const": "custody_source_mismatch"
-          },
-          {
-            "const": "stream_conflict"
-          },
-          {
-            "const": "invalid_stream_block"
-          },
-          {
-            "const": "invalid_stream_range"
-          },
-          {
-            "const": "stream_range_limit"
-          }
+        "enum": [
+          "unsupported_archive_schema",
+          "archive_not_found",
+          "archive_read_failed",
+          "unknown_snapshot",
+          "ambiguous_head_reference",
+          "ambiguous_record_reference",
+          "reference_limit",
+          "receipt_horizon_not_admitted",
+          "receipt_inventory_outside_view",
+          "snapshot_manifest_withdrawn",
+          "projection_mapping_access_withdrawn",
+          "invalid_disclosure_selection",
+          "disclosure_limit",
+          "invalid_snapshot_parent",
+          "no_full_tip",
+          "ambiguous_tip",
+          "invalid_record_cursor",
+          "ambiguous_archive_path",
+          "no_snapshot",
+          "invalid_page_budget",
+          "invalid_tip_limit",
+          "invalid_capture",
+          "expected_record",
+          "unsupported_profile",
+          "expected_question",
+          "expected_notice",
+          "missing_notice_target",
+          "unsupported_review_policy",
+          "unsupported_impact_policy",
+          "expected_receipt",
+          "unsupported_receipt_evaluator",
+          "invalid_capture_context",
+          "capture_access_conflict",
+          "unknown_custody_receipt",
+          "too_many_parents",
+          "invalid_withdrawal",
+          "unavailable_input",
+          "invalid_object",
+          "retired_profile",
+          "object_conflict",
+          "invalid_source_name",
+          "invalid_custody_batch",
+          "custody_batch_byte_limit",
+          "custody_source_mismatch",
+          "stream_conflict",
+          "invalid_stream_block",
+          "invalid_stream_range",
+          "stream_range_limit"
         ]
       },
       "ArchiveFailure": {
-        "oneOf": [
-          {
-            "const": "byte_limit"
-          },
-          {
-            "const": "step_limit"
-          },
-          {
-            "const": "pin_mismatch"
-          },
-          {
-            "const": "invalid_selection"
-          },
-          {
-            "const": "point_scope"
-          },
-          {
-            "const": "invalid_evidence"
-          },
-          {
-            "const": "access_conflict"
-          },
-          {
-            "const": "output_exists"
-          },
-          {
-            "const": "invalid_output"
-          }
+        "enum": [
+          "byte_limit",
+          "step_limit",
+          "pin_mismatch",
+          "invalid_selection",
+          "point_scope",
+          "invalid_evidence",
+          "access_conflict",
+          "output_exists",
+          "invalid_output"
         ]
       },
       "ArchiveInput": {
@@ -387,11 +273,7 @@
             "$ref": "#/$defs/u64"
           },
           "parents": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "point_read": {
             "type": "boolean"
@@ -474,11 +356,7 @@
             "type": "object"
           },
           "visited": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [
@@ -488,16 +366,10 @@
         "type": "object"
       },
       "DependencyGap": {
-        "oneOf": [
-          {
-            "const": "step_budget"
-          },
-          {
-            "const": "depth_limit"
-          },
-          {
-            "const": "unavailable_input"
-          }
+        "enum": [
+          "step_budget",
+          "depth_limit",
+          "unavailable_input"
         ]
       },
       "Entry": {
@@ -517,10 +389,7 @@
         "additionalProperties": false,
         "properties": {
           "ancestors": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           },
           "bootstrap": {
             "type": "boolean"
@@ -553,14 +422,7 @@
             "uniqueItems": true
           },
           "parent": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "restricted": {
             "type": "boolean"
@@ -610,11 +472,7 @@
             "type": "boolean"
           },
           "parents": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "readable": {
             "anyOf": [
@@ -646,14 +504,7 @@
         "additionalProperties": false,
         "properties": {
           "after": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "entries": {
             "items": {
@@ -662,14 +513,7 @@
             "type": "array"
           },
           "record": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           }
         },
         "required": [
@@ -761,13 +605,9 @@
         "type": "object"
       },
       "ObjectAvailability": {
-        "oneOf": [
-          {
-            "const": "available"
-          },
-          {
-            "const": "withdrawn"
-          }
+        "enum": [
+          "available",
+          "withdrawn"
         ]
       },
       "Page": {

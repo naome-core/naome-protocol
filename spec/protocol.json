@@ -13,88 +13,88 @@
   "format": "naome-protocol/1",
   "modules": {
     "archive": {
-      "id": "1:1:c5942c81af7cff2659ddf178c8b5314ff2c9df9df40ab7db89738cc9cf73aac9",
+      "id": "1:1:d835bb09cb7540de8e88a201609ec84bf3673f46a8810421fc8b01220c591374",
       "path": "modules/archive.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "718867c7a153ad23fa80b4fa949ea475dc90fc10e1ee17f32a7dbf9ca2d4a943"
+      "sha256": "0256a4567b4a5732affacb14621d5b87505f484b5b1ecbd8f33dde12d8b855ac"
     },
     "assessment": {
-      "id": "1:1:e9f03088f2b3884d5d01875817adff61001ad85158753336ae26fc7c6a185631",
+      "id": "1:1:b0f2bab371655eed32bf396346e223e3126ec97d56f9d5b5fe0ff57b59310ebf",
       "path": "modules/assessment.json",
       "requires": [
         "corrections",
         "archive"
       ],
       "resources": [],
-      "sha256": "0a80970d04809fdb94bd2592c5a64e4ae58bfd8974b5cefc59bed1d0c2dbf14d"
+      "sha256": "1649be7b7e3ef0cff9f4ed3084457045d7cd331e8381b83891c91972e44c314c"
     },
     "cli": {
-      "id": "1:1:8f8cb0b611270baab571ed9ef99d6b81ef38fc25d9167a45828fe01cc2f32ba8",
+      "id": "1:1:1ceb540b344b6dc127f60d8599e3441da1b7d752448436a98f256edcd3499bcc",
       "path": "modules/cli.json",
       "requires": [
         "conformance",
         "search"
       ],
       "resources": [],
-      "sha256": "871c695f350d111acacb6cfc04f78eceaa641e29c3affb9162f01dff3c8b5e24"
+      "sha256": "c65cbfaf3098a5c9094539acc819490f47f429d85c94c16bad2448a93e23c6c9"
     },
     "conformance": {
-      "id": "1:1:2add97c8bbf9de4e3d17bb84dc2951a5f1a41895d01f7ca469cdf2bfb653135a",
+      "id": "1:1:c0a38b32c88eb0a281197c970213875127b800960f25abfd1c1ffce55d99795c",
       "path": "modules/conformance.json",
       "requires": [
         "assessment"
       ],
       "resources": [],
-      "sha256": "c9874d594100eca541c4a8400fb30b6c93cd6e7344107baefbd8e905fb91545b"
+      "sha256": "70d53d0f370e46c2e2fbbb7d95c848a1f0777324ca0a73a4a0781d833be6a34a"
     },
     "corrections": {
-      "id": "1:1:8852347c18c6109729a41c72b35e123fdf9b591ca9d750cc06baa711fcf4c2dd",
+      "id": "1:1:f976fb1f6700582b601da53dcd52c516701a0ec6e81c2fa353605617fe67e9ee",
       "path": "modules/corrections.json",
       "requires": [
         "science"
       ],
       "resources": [],
-      "sha256": "10fe5f0764e8fc12804c8ba65232c9af4d5af5502efa76b20977df99c7290900"
+      "sha256": "c873a14e6aaae0be72ff17598b35b825d3ab0d00dd55c25f31855b7315cb9096"
     },
     "encoding": {
-      "id": "1:1:0b0ee046633de51949af1597d731d1d896b2045baf3166aed9503c55b6eef6d0",
+      "id": "1:1:7ac328c2f70a452373daccb9f74173b0555d7e356804f52fadf1eea8a878c925",
       "path": "modules/encoding.json",
       "requires": [],
       "resources": [
         "kits/A.json",
         "kits/research-profile.txt"
       ],
-      "sha256": "6b8ddd6cb062145f61739267e846da4aa1629b71394440622b6e007783b9e95a"
+      "sha256": "2b7c09054241e33183bfb3117c58011080b417b9366996264421f2b8591a46e2"
     },
     "evidence": {
-      "id": "1:1:8cb593090880bcea21e012b12c471c33a2ecf470dc3add7029d6dc6dcc71e492",
+      "id": "1:1:992ebbe25be1f1e91aa28f4fd32ac7ac04e21ec193434075779aeb9844e94d25",
       "path": "modules/evidence.json",
       "requires": [
         "encoding"
       ],
       "resources": [],
-      "sha256": "e11a26479b92bef6c8050e2701df17c809fd1f055f15a9e8b1f096adf7850716"
+      "sha256": "60c032b81a9bccc45ade90db9f003f2faaa87ed4dec564e2d964ad8878581cdb"
     },
     "science": {
-      "id": "1:1:961344d2da719a49e423ab55bf94500b08622f7a6b257da5d0e748dae5f7ac34",
+      "id": "1:1:3879adb737c6e781ae83fe35a9ec2efe814a7119a0b99e9ce4c63b48d1eb2273",
       "path": "modules/science.json",
       "requires": [
         "evidence"
       ],
       "resources": [],
-      "sha256": "79d08f1c013974c728cb99f330e6cd17ea342693c75c9bc95ba14351f6dd1c40"
+      "sha256": "182be9587473f3829868a71bb9b2afae564108b0c1e750e547a9097223fa600a"
     },
     "search": {
-      "id": "1:1:3746ff446c8d430c0158ca35835e2bbf3bcb1284c25bc36fe9a77a9013850396",
+      "id": "1:1:4c514a0bbd5d2becf02ac19ee6ee0c2df643d18e71d1ab19ef15ff776af029f8",
       "path": "modules/search.json",
       "requires": [
         "archive"
       ],
       "resources": [],
-      "sha256": "a0a1658331ab4f7e85b3c05da34d4f4ae341517960a5dd7a50249e608288cbec"
+      "sha256": "b31df7050b2e471bdc19fa122ec7fa53fbe9581bb65383986af9928e7e59f41e"
     }
   },
   "resources": {

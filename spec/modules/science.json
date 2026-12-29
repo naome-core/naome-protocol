@@ -1089,24 +1089,10 @@
             "type": "object"
           },
           "conditional_result": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Standing"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableStanding"
           },
           "method": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "qualitative_only": {
             "type": "boolean"
@@ -1115,14 +1101,7 @@
             "type": "boolean"
           },
           "result": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Standing"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableStanding"
           },
           "reviews": {
             "items": {
@@ -1141,11 +1120,7 @@
             "uniqueItems": true
           },
           "uncited_required_tests": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/StringSet"
           },
           "unconditional_delegated_conflict": {
             "type": "boolean"
@@ -1183,33 +1158,16 @@
         "additionalProperties": false,
         "properties": {
           "parameters": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+            "$ref": "#/$defs/StringList"
           },
           "predicate": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "recorded": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/StringSet"
           },
           "requires": {
-            "items": {
-              "$ref": "#/$defs/usize"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IndexList"
           },
           "steps": {
             "items": {
@@ -1225,32 +1183,20 @@
         "type": "object"
       },
       "Boundary": {
-        "oneOf": [
-          {
-            "const": "low"
-          },
-          {
-            "const": "high"
-          }
+        "enum": [
+          "low",
+          "high"
         ]
       },
       "Calculation": {
         "additionalProperties": false,
         "properties": {
           "assumptions": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "audits": {
             "additionalProperties": {
-              "items": {
-                "$ref": "#/$defs/Id"
-              },
-              "type": "array",
-              "uniqueItems": true
+              "$ref": "#/$defs/IdSet"
             },
             "propertyNames": {
               "$ref": "#/$defs/Id"
@@ -1258,11 +1204,7 @@
             "type": "object"
           },
           "definitions": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "derivations": {
             "additionalProperties": {
@@ -1301,11 +1243,7 @@
             "type": "object"
           },
           "matched_source_bytes": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "operations": {
             "$ref": "#/$defs/usize"
@@ -1337,11 +1275,7 @@
             "uniqueItems": true
           },
           "unadmitted_imports": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "value": {
             "$ref": "#/$defs/ScientificValue"
@@ -1369,40 +1303,19 @@
         "additionalProperties": false,
         "properties": {
           "condition": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "features": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           },
           "origin": {
             "$ref": "#/$defs/OriginExpectation"
           },
           "origin_attestations": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "partition": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "receipt": {
             "$ref": "#/$defs/Id"
@@ -1482,10 +1395,7 @@
         "properties": {
           "constructors": {
             "additionalProperties": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
+              "$ref": "#/$defs/StringList"
             },
             "type": "object"
           },
@@ -1596,11 +1506,7 @@
             "additionalProperties": false,
             "properties": {
               "terms": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array",
-                "uniqueItems": true
+                "$ref": "#/$defs/StringSet"
               },
               "type": {
                 "const": "vocabulary"
@@ -1696,33 +1602,16 @@
             "additionalProperties": false,
             "properties": {
               "parameters": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "predicate": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               },
               "recorded": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array",
-                "uniqueItems": true
+                "$ref": "#/$defs/StringSet"
               },
               "requires": {
-                "items": {
-                  "$ref": "#/$defs/usize"
-                },
-                "type": "array"
+                "$ref": "#/$defs/IndexList"
               },
               "steps": {
                 "items": {
@@ -1745,33 +1634,16 @@
             "additionalProperties": false,
             "properties": {
               "parameters": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "predicate": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               },
               "recorded": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array",
-                "uniqueItems": true
+                "$ref": "#/$defs/StringSet"
               },
               "requires": {
-                "items": {
-                  "$ref": "#/$defs/usize"
-                },
-                "type": "array"
+                "$ref": "#/$defs/IndexList"
               },
               "steps": {
                 "items": {
@@ -1795,10 +1667,7 @@
             "properties": {
               "constructors": {
                 "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "$ref": "#/$defs/StringList"
                 },
                 "type": "object"
               },
@@ -1843,10 +1712,7 @@
                 "type": "array"
               },
               "parameters": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "type": {
                 "const": "evaluator"
@@ -1863,10 +1729,7 @@
             "additionalProperties": false,
             "properties": {
               "parameters": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "type": {
                 "const": "machine"
@@ -1888,10 +1751,7 @@
                 "type": "string"
               },
               "parameters": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "type": {
                 "const": "wasm"
@@ -2026,10 +1886,7 @@
             "type": "array"
           },
           "parameters": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+            "$ref": "#/$defs/StringList"
           }
         },
         "required": [
@@ -2064,14 +1921,7 @@
             "$ref": "#/$defs/Id"
           },
           "output": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "parameters": true,
           "plan": {
@@ -2093,14 +1943,7 @@
             "$ref": "#/$defs/u64"
           },
           "trace": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "worker": {
             "$ref": "#/$defs/PublicKey"
@@ -2214,10 +2057,7 @@
             "$ref": "#/$defs/Id"
           },
           "proposals": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           }
         },
         "required": [
@@ -2232,14 +2072,7 @@
             "additionalProperties": false,
             "properties": {
               "compare": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Comparison"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableComparison"
               },
               "key": {
                 "type": "string"
@@ -2248,14 +2081,7 @@
                 "type": "string"
               },
               "subject": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               }
             },
             "required": [
@@ -2271,10 +2097,7 @@
                 "type": "string"
               },
               "roles": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               }
             },
             "required": [
@@ -2357,6 +2180,16 @@
         ],
         "type": "object"
       },
+      "NullableComparison": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Comparison"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "Observation": {
         "additionalProperties": false,
         "properties": {
@@ -2395,10 +2228,7 @@
                 "type": "string"
               },
               "matching": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "op": {
                 "const": "observe"
@@ -2438,20 +2268,10 @@
             "additionalProperties": false,
             "properties": {
               "compare": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Comparison"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableComparison"
               },
               "matching": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "op": {
                 "const": "observe"
@@ -2471,14 +2291,7 @@
             "additionalProperties": false,
             "properties": {
               "compare": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Comparison"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableComparison"
               },
               "key": {
                 "type": "string"
@@ -2490,14 +2303,7 @@
                 "type": "string"
               },
               "subject": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               },
               "test": {
                 "const": "distinct"
@@ -2521,10 +2327,7 @@
                 "const": "observe"
               },
               "roles": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "test": {
                 "const": "distinct"
@@ -2541,14 +2344,7 @@
             "additionalProperties": false,
             "properties": {
               "count": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/usize"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableSize"
               },
               "field": {
                 "type": "string"
@@ -2713,24 +2509,10 @@
                 "type": "boolean"
               },
               "field": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               },
               "index": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/usize"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableSize"
               },
               "int64": {
                 "type": "boolean"
@@ -2739,10 +2521,7 @@
                 "$ref": "#/$defs/Kind"
               },
               "links": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "matching": {
                 "additionalProperties": {
@@ -2768,10 +2547,7 @@
             "additionalProperties": false,
             "properties": {
               "args": {
-                "items": {
-                  "$ref": "#/$defs/usize"
-                },
-                "type": "array"
+                "$ref": "#/$defs/IndexList"
               },
               "difference": {
                 "type": "boolean"
@@ -2848,14 +2624,7 @@
                 "$ref": "#/$defs/usize"
               },
               "no": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               },
               "op": {
                 "const": "open"
@@ -3195,10 +2964,7 @@
             "additionalProperties": false,
             "properties": {
               "args": {
-                "items": {
-                  "$ref": "#/$defs/usize"
-                },
-                "type": "array"
+                "$ref": "#/$defs/IndexList"
               },
               "op": {
                 "const": "call"
@@ -3214,16 +2980,10 @@
             "additionalProperties": false,
             "properties": {
               "aligned": {
-                "items": {
-                  "$ref": "#/$defs/usize"
-                },
-                "type": "array"
+                "$ref": "#/$defs/IndexList"
               },
               "args": {
-                "items": {
-                  "$ref": "#/$defs/usize"
-                },
-                "type": "array"
+                "$ref": "#/$defs/IndexList"
               },
               "initial": {
                 "$ref": "#/$defs/usize"
@@ -3409,10 +3169,7 @@
         "additionalProperties": false,
         "properties": {
           "args": {
-            "items": {
-              "$ref": "#/$defs/usize"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IndexList"
           },
           "difference": {
             "type": "boolean"
@@ -3475,24 +3232,10 @@
             "type": "boolean"
           },
           "field": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "index": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/usize"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableSize"
           },
           "int64": {
             "type": "boolean"
@@ -3501,10 +3244,7 @@
             "$ref": "#/$defs/Kind"
           },
           "links": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+            "$ref": "#/$defs/StringList"
           },
           "matching": {
             "additionalProperties": {
@@ -3539,43 +3279,19 @@
         "type": "object"
       },
       "RejectionCode": {
-        "oneOf": [
-          {
-            "const": "invalid_case"
-          },
-          {
-            "const": "invalid_evidence"
-          },
-          {
-            "const": "input_unavailable"
-          },
-          {
-            "const": "replay_mismatch"
-          },
-          {
-            "const": "policy_mismatch"
-          },
-          {
-            "const": "origin_unverified"
-          },
-          {
-            "const": "release_unverified"
-          },
-          {
-            "const": "outcome_exposed"
-          },
-          {
-            "const": "reassessment_required"
-          },
-          {
-            "const": "partition_conflict"
-          },
-          {
-            "const": "duplicate_case"
-          },
-          {
-            "const": "missing_independence_axis"
-          }
+        "enum": [
+          "invalid_case",
+          "invalid_evidence",
+          "input_unavailable",
+          "replay_mismatch",
+          "policy_mismatch",
+          "origin_unverified",
+          "release_unverified",
+          "outcome_exposed",
+          "reassessment_required",
+          "partition_conflict",
+          "duplicate_case",
+          "missing_independence_axis"
         ]
       },
       "Relation": {
@@ -3648,11 +3364,7 @@
           },
           "sources": {
             "additionalProperties": {
-              "items": {
-                "$ref": "#/$defs/Id"
-              },
-              "type": "array",
-              "uniqueItems": true
+              "$ref": "#/$defs/IdSet"
             },
             "type": "object"
           },
@@ -3702,34 +3414,16 @@
             "type": "array"
           },
           "feature_cutoff": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "forecast_plan": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "horizon": {
             "$ref": "#/$defs/Id"
           },
           "independent_roles": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/StringSet"
           },
           "policy": {
             "$ref": "#/$defs/Id"
@@ -3758,11 +3452,7 @@
             "type": "object"
           },
           "origin_attestations": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "receipt": {
             "$ref": "#/$defs/Id"
@@ -3778,11 +3468,7 @@
             ]
           },
           "release_attestations": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [
@@ -3791,13 +3477,9 @@
         "type": "object"
       },
       "ReviewStanding": {
-        "oneOf": [
-          {
-            "const": "current"
-          },
-          {
-            "const": "historical"
-          }
+        "enum": [
+          "current",
+          "historical"
         ]
       },
       "ScienceLimits": {
@@ -3839,14 +3521,7 @@
                 "const": "number"
               },
               "unit": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Id"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableId"
               },
               "value": {
                 "$ref": "#/$defs/Fraction"
@@ -4006,24 +3681,10 @@
             "type": "array"
           },
           "chunk_bytes": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/usize"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableSize"
           },
           "interpreter": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "payload_sha256_verified": {
             "anyOf": [
@@ -4068,10 +3729,7 @@
             "type": "array"
           },
           "tasks": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           }
         },
         "required": [
@@ -4124,10 +3782,7 @@
                 "type": "string"
               },
               "matching": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "projection": {
                 "anyOf": [
@@ -4163,20 +3818,10 @@
             "additionalProperties": false,
             "properties": {
               "compare": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Comparison"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableComparison"
               },
               "matching": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "test": {
                 "const": "registration"
@@ -4192,14 +3837,7 @@
             "additionalProperties": false,
             "properties": {
               "compare": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Comparison"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableComparison"
               },
               "key": {
                 "type": "string"
@@ -4208,14 +3846,7 @@
                 "type": "string"
               },
               "subject": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               },
               "test": {
                 "const": "distinct"
@@ -4235,10 +3866,7 @@
                 "type": "string"
               },
               "roles": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
+                "$ref": "#/$defs/StringList"
               },
               "test": {
                 "const": "distinct"
@@ -4254,14 +3882,7 @@
             "additionalProperties": false,
             "properties": {
               "count": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/usize"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableSize"
               },
               "field": {
                 "type": "string"

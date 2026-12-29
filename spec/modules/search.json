@@ -47,13 +47,9 @@
   "schema": {
     "$defs": {
       "Direction": {
-        "oneOf": [
-          {
-            "const": "out"
-          },
-          {
-            "const": "in"
-          }
+        "enum": [
+          "out",
+          "in"
         ]
       },
       "FieldFilter": {
@@ -263,25 +259,13 @@
         ]
       },
       "JsonType": {
-        "oneOf": [
-          {
-            "const": "null"
-          },
-          {
-            "const": "boolean"
-          },
-          {
-            "const": "number"
-          },
-          {
-            "const": "string"
-          },
-          {
-            "const": "array"
-          },
-          {
-            "const": "object"
-          }
+        "enum": [
+          "null",
+          "boolean",
+          "number",
+          "string",
+          "array",
+          "object"
         ]
       },
       "LinkFilter": {
@@ -301,14 +285,7 @@
             ]
           },
           "qualifier": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "role": {
             "anyOf": [
@@ -411,19 +388,11 @@
         "type": "string"
       },
       "SearchError": {
-        "oneOf": [
-          {
-            "const": "invalid_search"
-          },
-          {
-            "const": "search_limit"
-          },
-          {
-            "const": "invalid_search_cursor"
-          },
-          {
-            "const": "invalid_search_index"
-          }
+        "enum": [
+          "invalid_search",
+          "search_limit",
+          "invalid_search_cursor",
+          "invalid_search_index"
         ]
       },
       "SearchHit": {
@@ -442,33 +411,16 @@
             "type": "array"
           },
           "matched": {
-            "items": {
-              "$ref": "#/$defs/usize"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IndexList"
           },
           "reference": {
             "type": "string"
           },
           "scope": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           },
           "subject": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableString"
           }
         },
         "required": [
@@ -480,33 +432,18 @@
         "type": "object"
       },
       "SearchIndex": {
-        "oneOf": [
-          {
-            "const": "ready"
-          },
-          {
-            "const": "missing"
-          },
-          {
-            "const": "invalid"
-          },
-          {
-            "const": "bypassed"
-          }
+        "enum": [
+          "ready",
+          "missing",
+          "invalid",
+          "bypassed"
         ]
       },
       "SearchIndexReport": {
         "additionalProperties": false,
         "properties": {
           "base": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "head": {
             "$ref": "#/$defs/Id"
@@ -568,14 +505,7 @@
             "$ref": "#/$defs/Id"
           },
           "since": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "source": {
             "type": "string"
@@ -628,14 +558,7 @@
             "type": "integer"
           },
           "since": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           }
         },
         "required": [
@@ -644,16 +567,10 @@
         "type": "object"
       },
       "SearchStop": {
-        "oneOf": [
-          {
-            "const": "page"
-          },
-          {
-            "const": "steps"
-          },
-          {
-            "const": "bytes"
-          }
+        "enum": [
+          "page",
+          "steps",
+          "bytes"
         ]
       },
       "TextTest": {

@@ -15,7 +15,6 @@ pub(super) fn messages(
     for (name, item) in [
         ("VectorResults", "VectorResult"),
         ("ArchiveReports", "ArchiveReport"),
-        ("IdList", "Id"),
         ("CustodySources", "CustodySource"),
         ("CustodyManifest", "CustodyInput"),
     ] {

@@ -288,14 +288,7 @@
             "additionalProperties": false,
             "properties": {
               "argument": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/Id"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableId"
               },
               "code": {
                 "const": "branch_count_mismatch"
@@ -424,14 +417,7 @@
             "type": "boolean"
           },
           "conditional_result": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Standing"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableStanding"
           },
           "id": {
             "$ref": "#/$defs/Id"
@@ -446,14 +432,7 @@
             "type": "boolean"
           },
           "result": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Standing"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableStanding"
           },
           "reviews": {
             "items": {
@@ -472,11 +451,7 @@
             "uniqueItems": true
           },
           "uncited_required_tests": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/StringSet"
           },
           "unconditional_delegated_conflict": {
             "type": "boolean"
@@ -530,11 +505,7 @@
           },
           "notice_classifications": {
             "additionalProperties": {
-              "items": {
-                "$ref": "#/$defs/Id"
-              },
-              "type": "array",
-              "uniqueItems": true
+              "$ref": "#/$defs/IdSet"
             },
             "propertyNames": {
               "$ref": "#/$defs/Id"
@@ -562,11 +533,7 @@
             "$ref": "#/$defs/Verdict"
           },
           "visible_notices": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [
@@ -587,21 +554,10 @@
             "$ref": "#/$defs/Id"
           },
           "report": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "signatures": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           }
         },
         "required": [
@@ -614,14 +570,7 @@
         "additionalProperties": false,
         "properties": {
           "condition": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "criterion": {
             "type": "string"
@@ -636,11 +585,7 @@
             "$ref": "#/$defs/Id"
           },
           "signatures": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "status": {
             "$ref": "#/$defs/Status"
@@ -716,11 +661,7 @@
             "$ref": "#/$defs/usize"
           },
           "other_disagreements": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/StringSet"
           },
           "total": {
             "$ref": "#/$defs/usize"
@@ -782,11 +723,7 @@
             "$ref": "#/$defs/usize"
           },
           "other_disagreements": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/StringSet"
           },
           "suite_id": {
             "$ref": "#/$defs/Id"
@@ -821,10 +758,7 @@
             "type": "array"
           },
           "inputs": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array"
+            "$ref": "#/$defs/IdList"
           },
           "status": {
             "$ref": "#/$defs/Status"
@@ -874,13 +808,9 @@
         "type": "object"
       },
       "SuiteDocument": {
-        "oneOf": [
-          {
-            "const": "evidence"
-          },
-          {
-            "const": "submissions"
-          }
+        "enum": [
+          "evidence",
+          "submissions"
         ]
       },
       "SuiteFailure": {
@@ -907,24 +837,10 @@
                 "$ref": "#/$defs/SuiteDocument"
               },
               "missing_case": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               },
               "unexpected_case": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+                "$ref": "#/$defs/NullableString"
               }
             },
             "required": [
@@ -1063,62 +979,28 @@
         "type": "object"
       },
       "SuiteLimit": {
-        "oneOf": [
-          {
-            "const": "total_steps"
-          },
-          {
-            "const": "evaluation_bytes"
-          },
-          {
-            "const": "archive_bytes"
-          },
-          {
-            "const": "single_archive_bytes"
-          },
-          {
-            "const": "report_bytes"
-          }
+        "enum": [
+          "total_steps",
+          "evaluation_bytes",
+          "archive_bytes",
+          "single_archive_bytes",
+          "report_bytes"
         ]
       },
       "Verdict": {
-        "oneOf": [
-          {
-            "const": "pass"
-          },
-          {
-            "const": "fail"
-          },
-          {
-            "const": "fail+pass"
-          },
-          {
-            "const": "fail+unknown"
-          },
-          {
-            "const": "pass+unknown"
-          },
-          {
-            "const": "fail+pass+unknown"
-          },
-          {
-            "const": "supported"
-          },
-          {
-            "const": "refuted"
-          },
-          {
-            "const": "contested"
-          },
-          {
-            "const": "unresolved"
-          },
-          {
-            "const": "unknown"
-          },
-          {
-            "const": "judgment"
-          }
+        "enum": [
+          "pass",
+          "fail",
+          "fail+pass",
+          "fail+unknown",
+          "pass+unknown",
+          "fail+pass+unknown",
+          "supported",
+          "refuted",
+          "contested",
+          "unresolved",
+          "unknown",
+          "judgment"
         ]
       }
     }

@@ -297,7 +297,69 @@ fn variants(
                 "required":[name],"additionalProperties":false}));
         }
     }
-    json!({"oneOf":cases})
+    // Unit variants form an enumeration. Keep tagged unions and mixed alternatives explicit.
+    if cases.iter().all(|case| case["const"].is_string()) {
+        let names = cases.iter().map(|case| &case["const"]).collect::<Vec<_>>();
+        assert!(
+            names
+                .iter()
+                .enumerate()
+                .all(|(i, name)| !names[..i].contains(name))
+        );
+        json!({"enum":names})
+    } else {
+        json!({"oneOf":cases})
+    }
+}
+
+/// Share wire shapes only after applying field-specific limits and defaults.
+fn share_shapes(defs: &mut Value, owners: &mut BTreeMap<&'static str, &'static str>) {
+    let common = [
+        ("encoding", "IdList", syn::parse_quote!(Vec<Id>)),
+        ("encoding", "IdSet", syn::parse_quote!(BTreeSet<Id>)),
+        ("encoding", "StringList", syn::parse_quote!(Vec<String>)),
+        ("encoding", "StringSet", syn::parse_quote!(BTreeSet<String>)),
+        ("encoding", "IndexList", syn::parse_quote!(Vec<usize>)),
+        ("encoding", "NullableId", syn::parse_quote!(Option<Id>)),
+        (
+            "encoding",
+            "NullableString",
+            syn::parse_quote!(Option<String>),
+        ),
+        ("encoding", "NullableSize", syn::parse_quote!(Option<usize>)),
+        (
+            "evidence",
+            "NullableStanding",
+            syn::parse_quote!(Option<Standing>),
+        ),
+        (
+            "science",
+            "NullableComparison",
+            syn::parse_quote!(Option<Comparison>),
+        ),
+    ]
+    .map(|(owner, name, ty)| {
+        assert!(owners.insert(name, owner).is_none());
+        (name, shape("", &ty))
+    });
+    fn replace(node: &mut Value, common: &[(&str, Value)]) {
+        if let Some((name, _)) = common.iter().find(|(_, rule)| node == rule) {
+            *node = reference(name);
+        } else if let Some(map) = node.as_object_mut() {
+            for (key, child) in map {
+                if !matches!(key.as_str(), "default" | "const" | "enum") {
+                    replace(child, common);
+                }
+            }
+        } else if let Some(items) = node.as_array_mut() {
+            items.iter_mut().for_each(|item| replace(item, common));
+        }
+    }
+    replace(defs, &common);
+    for (name, rule) in common {
+        assert!(defs.get(name).is_none());
+        defs[name] = rule;
+    }
 }
 
 fn policies(defs: &mut Value) {
@@ -719,7 +781,6 @@ pub fn generate(
         json!({"enum":archive["gap_reasons"]});
     defs["ArchiveReport"]["properties"]["gaps"]["maxProperties"] =
         archive["custody"]["members"].clone();
-    defs["Access"]["properties"]["version"] = json!({"const":1});
     for (object, key) in [
         ("Document", "subject"),
         ("Document", "scope"),
@@ -743,6 +804,7 @@ pub fn generate(
             caps["science"]["wasm"]["max_grant"][key].clone();
     }
     defs["WasmGrant"]["properties"]["pages"]["minimum"] = json!(1);
+    share_shapes(&mut defs, &mut owners);
     for (name, value) in defs.as_object().unwrap() {
         let owner = match name.as_str() {
             "Id" | "Hex" | "Kind" | "PublicKey" | "u8" | "u32" | "u64" | "usize" | "i8" | "i64"

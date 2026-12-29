@@ -44,38 +44,19 @@
         "properties": {
           "by_kind": {
             "additionalProperties": {
-              "items": {
-                "$ref": "#/$defs/Id"
-              },
-              "type": "array",
-              "uniqueItems": true
+              "$ref": "#/$defs/IdSet"
             },
             "type": "object"
           },
           "correction_authority": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "frontier": {
-            "items": {
-              "$ref": "#/$defs/Id"
-            },
-            "type": "array",
-            "uniqueItems": true
+            "$ref": "#/$defs/IdSet"
           },
           "needs_reassessment": {
             "additionalProperties": {
-              "items": {
-                "$ref": "#/$defs/Id"
-              },
-              "type": "array",
-              "uniqueItems": true
+              "$ref": "#/$defs/IdSet"
             },
             "type": "object"
           },
@@ -84,11 +65,7 @@
           },
           "outside_scope": {
             "additionalProperties": {
-              "items": {
-                "$ref": "#/$defs/Id"
-              },
-              "type": "array",
-              "uniqueItems": true
+              "$ref": "#/$defs/IdSet"
             },
             "type": "object"
           },

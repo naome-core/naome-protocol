@@ -108,16 +108,10 @@
         "type": "object"
       },
       "DecodeLimit": {
-        "oneOf": [
-          {
-            "const": "bytes"
-          },
-          {
-            "const": "depth"
-          },
-          {
-            "const": "terms"
-          }
+        "enum": [
+          "bytes",
+          "depth",
+          "terms"
         ]
       },
       "Document": {
@@ -137,14 +131,7 @@
             "$ref": "#/$defs/Kind"
           },
           "profile": {
-            "anyOf": [
-              {
-                "$ref": "#/$defs/Id"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/$defs/NullableId"
           },
           "scope": {
             "minLength": 1,
@@ -180,6 +167,25 @@
       "Id": {
         "pattern": "^1:[01]:[0-9a-f]{64}$",
         "type": "string"
+      },
+      "IdList": {
+        "items": {
+          "$ref": "#/$defs/Id"
+        },
+        "type": "array"
+      },
+      "IdSet": {
+        "items": {
+          "$ref": "#/$defs/Id"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "IndexList": {
+        "items": {
+          "$ref": "#/$defs/usize"
+        },
+        "type": "array"
       },
       "Kind": {
         "enum": [
@@ -223,9 +229,52 @@
         ],
         "type": "object"
       },
+      "NullableId": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/Id"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "NullableSize": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/usize"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "NullableString": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "PublicKey": {
         "pattern": "^[0-9a-f]{64}$",
         "type": "string"
+      },
+      "StringList": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "StringSet": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
       },
       "i128": {
         "maximum": 170141183460469231731687303715884105727,
