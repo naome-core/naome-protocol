@@ -46,6 +46,7 @@ fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
     Ok(arguments)
 }
 
+#[derive(Clone, Default)]
 pub(super) struct Verified {
     pub arguments: BTreeMap<Id, String>,
     pub witnesses: BTreeSet<Id>,

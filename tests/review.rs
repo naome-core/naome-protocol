@@ -142,6 +142,17 @@ fn feature_and_partition_checks_cannot_silently_drop_missing_inputs() -> Result<
     let rows = db.review_evidence(&request)?.rows;
     assert!(rows[0].rejection.is_none());
     assert_rejected(&rows[1], RejectionCode::DuplicateCase);
+    assert!(!rows[0].argument_origins.is_empty());
+    assert_eq!(rows[0].argument_origins, rows[1].argument_origins);
+    assert_eq!(rows[0].origin_attestations, rows[1].origin_attestations);
+    request.cases.insert(0, request.cases[0].clone());
+    request.cases[0].origin = "other".into();
+    let rows = db.review_evidence(&request)?.rows;
+    assert_rejected(&rows[0], RejectionCode::OriginUnverified);
+    assert!(rows[0].argument_origins.is_empty());
+    assert!(rows[1].rejection.is_none());
+    assert_rejected(&rows[2], RejectionCode::DuplicateCase);
+    request.cases.remove(0);
     request.independent_roles.insert("absent-axis".into());
     for row in db.review_evidence(&request)?.rows {
         assert_rejected(&row, RejectionCode::MissingIndependenceAxis);

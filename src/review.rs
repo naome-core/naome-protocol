@@ -153,8 +153,8 @@ pub struct ReviewRow {
     pub rejection: Option<Rejection>,
 }
 
-struct ValidatedCase {
-    groups: BTreeSet<(String, Id)>,
+struct ValidatedCase<'a> {
+    groups: BTreeSet<(&'a str, Id)>,
     release_attestations: BTreeSet<Id>,
     origins: origin::Verified,
 }
@@ -321,7 +321,7 @@ struct Reviewer<'a> {
     cutoff_payloads: prospective::CutoffPayloads,
 }
 
-impl Reviewer<'_> {
+impl<'a> Reviewer<'a> {
     fn origins(
         &self,
         case: &Case,
@@ -366,7 +366,7 @@ impl Reviewer<'_> {
         })
     }
 
-    fn validate(&mut self, ex: &Case) -> Result<ValidatedCase> {
+    fn validate(&mut self, ex: &Case) -> Result<ValidatedCase<'a>> {
         let request = self.request;
         let store = self.after.reader.archive;
         let after = self.after.snapshot;
@@ -447,7 +447,7 @@ impl Reviewer<'_> {
             .chain(origins.witnesses.iter().copied())
             .collect();
         let witnesses = prospective::witnesses(self, &receipt, &original.arguments)?;
-        let mut axes = BTreeSet::from([("claim".to_owned(), claim)]);
+        let mut axes = BTreeSet::from([("claim", claim)]);
         let roles = &request.independent_roles;
         let check_notices =
             request.standing == ReviewStanding::Current && !self.trust.inventory.notices.is_empty();
@@ -460,7 +460,7 @@ impl Reviewer<'_> {
                     .into_iter()
                     .chain(
                         doc.active_links()
-                            .map(|edge| (edge.target, roles.get(&edge.role))),
+                            .map(|edge| (edge.target, roles.get(&edge.role).map(String::as_str))),
                     )
                     .collect::<Vec<_>>()
             });
@@ -516,7 +516,7 @@ impl Reviewer<'_> {
                         .map_err(|error| InvalidEvidence.reason(error))?
                     {
                         if let Some(role) = role {
-                            axes.insert((role.clone(), target));
+                            axes.insert((role, target));
                         }
                         pending.push(target);
                     }
@@ -665,7 +665,7 @@ impl Reviewer<'_> {
         }
         for axis in &request.independent_roles {
             ensure!(
-                axes.iter().any(|(role, _)| role == axis),
+                axes.iter().any(|&(role, _)| role == axis),
                 MissingIndependenceAxis.reason(format!("unknown independence axis {axis}"))
             );
         }
@@ -765,9 +765,8 @@ impl Archive {
                 let row = review.validate(ex).map_err(Rejection::from_error);
                 if let (Ok(case), Some(name)) = (&row, ex.partition.as_deref()) {
                     for group in &case.groups {
-                        let partition = Some(name);
-                        let assigned = partitions.entry(group.clone()).or_insert(partition);
-                        if *assigned != partition {
+                        let assigned = partitions.entry(*group).or_insert(Some(name));
+                        if *assigned != Some(name) {
                             *assigned = None;
                         }
                     }
@@ -777,7 +776,8 @@ impl Archive {
             let mut rows = Vec::with_capacity(request.cases.len());
             let mut exact_rows = BTreeSet::new();
             for ex in &request.cases {
-                let rejection = match &validated[ex] {
+                let result = &validated[ex];
+                let rejection = match result {
                     Err(error) => Some(error.clone()),
                     Ok(case) if case.groups.iter().any(|g| partitions.get(g) == Some(&None)) => {
                         Some(
@@ -787,22 +787,18 @@ impl Archive {
                     Ok(_) if !exact_rows.insert((ex.receipt, ex.condition, &ex.features)) => {
                         Some(DuplicateCase.reason("duplicate review case"))
                     }
-
                     Ok(_) => None,
                 };
-                let checked = validated[ex].as_ref().ok();
+                let (origins, release_attestations) = result
+                    .as_ref()
+                    .map(|case| (case.origins.clone(), case.release_attestations.clone()))
+                    .unwrap_or_default();
                 rows.push(ReviewRow {
                     receipt: ex.receipt,
                     rejection,
-                    argument_origins: checked
-                        .map(|v| v.origins.arguments.clone())
-                        .unwrap_or_default(),
-                    origin_attestations: checked
-                        .map(|v| v.origins.witnesses.clone())
-                        .unwrap_or_default(),
-                    release_attestations: checked
-                        .map(|v| v.release_attestations.clone())
-                        .unwrap_or_default(),
+                    argument_origins: origins.arguments,
+                    origin_attestations: origins.witnesses,
+                    release_attestations,
                 });
             }
             Ok(Review {
