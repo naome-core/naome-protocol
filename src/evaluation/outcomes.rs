@@ -229,8 +229,8 @@ impl DelegatedCases {
             if ["mode", "event", "values", "witnesses"]
                 .iter()
                 .any(|k| claim.fields.contains_key(*k))
-                || claim.roles("source-input").next().is_some()
-                || claim.roles("condition").next().is_some()
+                || claim.has_role("source-input")
+                || claim.has_role("condition")
             {
                 let bound = |reports: &Contribution| {
                     reports.as_ref().is_some_and(|reports| !reports.is_empty())

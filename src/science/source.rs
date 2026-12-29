@@ -63,7 +63,7 @@ impl Document {
     }
 
     fn byte_reader(&self, docs: &Documents) -> bool {
-        self.roles("interpret").next().is_some()
+        self.has_role("interpret")
             || self
                 .roles("type")
                 .any(|id| docs.get(&id).is_none_or(Document::source_byte_type))

@@ -36,7 +36,7 @@ impl Document {
             && self.text_field("method") == Some(super::METHOD)
             && let Ok(rule) = self.one(super::RULE_ROLE)
             && let Some(profile) = docs.get(&rule)
-            && profile.roles("relation").next().is_some()
+            && profile.has_role("relation")
             && let Ok(super::definition::Definition::Rule(rule)) =
                 profile.structured_field("definition")
         {
@@ -146,10 +146,7 @@ impl Relation {
                     } else {
                         to
                     };
-                    if key == "value"
-                        && doc.kind == Kind::Occurrence
-                        && doc.roles("unit").next().is_some()
-                    {
+                    if key == "value" && doc.kind == Kind::Occurrence && doc.has_role("unit") {
                         // This branch decodes the field instead of reported().
                         // The visited node and its definition are separate costs.
                         engine.spend(1)?;

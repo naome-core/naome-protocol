@@ -170,13 +170,10 @@ impl AccessUse<'_> {
             Ok(Kind::Assessment) => true,
             Ok(Kind::Derivation) => {
                 let doc = Document::decode(&record)?;
-                doc.roles("generator").next().is_some() && doc.roles("snapshot").next().is_some()
+                doc.has_role("generator") && doc.has_role("snapshot")
                     || crate::comparison::is_trial_result(&doc)?
             }
-            Ok(Kind::Plan) => Document::decode(&record)?
-                .roles("generated-by")
-                .next()
-                .is_some(),
+            Ok(Kind::Plan) => Document::decode(&record)?.has_role("generated-by"),
             Ok(Kind::Occurrence | Kind::Attestation) => {
                 Document::decode(&record).is_ok_and(|document| match document.kind {
                     Kind::Occurrence => document.execution_report(),

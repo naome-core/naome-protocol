@@ -5,17 +5,12 @@ impl Document {
     /// measurement unless the observation binds a profile or calibration.
     pub(crate) fn unmeasured_signal(&self) -> bool {
         self.kind == Kind::Occurrence
-            && !self.inputs.iter().any(|e| {
-                matches!(
-                    e.role.as_str(),
-                    "calibration" | crate::profile::MEASUREMENT_PROFILE
-                )
-            })
+            && !self.has_role("calibration")
+            && !self.has_role(crate::profile::MEASUREMENT_PROFILE)
     }
 
     pub(crate) fn calibrated(&self) -> bool {
-        matches!(self.argument_method(), Some(Method::DefinedRule))
-            && self.roles("calibration").next().is_some()
+        matches!(self.argument_method(), Some(Method::DefinedRule)) && self.has_role("calibration")
     }
 }
 use crate::{
@@ -253,7 +248,7 @@ impl<'a> MeasurementUse<'a> {
                         let doc = receipt.borrow();
                         if doc.kind != Kind::Assessment
                             || doc.one("claim").ok() != Some(claim)
-                            || doc.roles("argument").next().is_none()
+                            || !doc.has_role("argument")
                         {
                             return Ok(vec![]);
                         }

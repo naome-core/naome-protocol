@@ -151,7 +151,7 @@ impl InventoryReader<'_> {
         );
         let correction_notice = Notice(&n);
         let is_input = DependencyCorrection::is_correction(&n);
-        let has_calibration = !is_input && n.roles("calibration").next().is_some();
+        let has_calibration = !is_input && n.has_role("calibration");
         let targets = correction_notice.target_endpoints();
         ensure!(
             is_input || has_calibration || !targets.is_empty(),

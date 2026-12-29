@@ -39,8 +39,9 @@ impl ComparisonRule {
 
 pub(crate) fn is_trial_result(report: &Document) -> Result<bool> {
     // Either binding also protects a damaged or relabeled reissue.
-    let has = |role| report.roles(role).next().is_some();
-    if !has("assessment-evidence") && !(has("comparison") && has("signature")) {
+    if !(report.has_role("assessment-evidence")
+        || report.has_role("comparison") && report.has_role("signature"))
+    {
         return Ok(false);
     }
     ensure!(

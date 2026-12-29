@@ -320,6 +320,9 @@ impl Document {
             .filter(move |l| l.role == role)
             .map(|l| l.target)
     }
+    pub(crate) fn has_role(&self, role: &str) -> bool {
+        self.roles(role).next().is_some()
+    }
     pub(crate) fn text_field(&self, key: &str) -> Option<&str> {
         self.fields.get(key)?.as_str()
     }

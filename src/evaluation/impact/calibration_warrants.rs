@@ -19,7 +19,7 @@ impl<'a> CalibrationWarrants<'a> {
             if doc.kind == Kind::Notice
                 && notice.in_scope(&doc.scope)
                 && !DependencyCorrection::is_correction(doc)
-                && doc.roles("calibration").next().is_some()
+                && doc.has_role("calibration")
             {
                 for premise in std::iter::once(id).chain(doc.roles("evidence")) {
                     corrections.entry(premise).or_default().push((id, doc));

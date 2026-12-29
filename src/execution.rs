@@ -64,7 +64,7 @@ impl Document {
     /// Binding a procedure signature selects the protocol report independently
     /// of the investigator's field names and the validity of the proof.
     pub(crate) fn execution_report(&self) -> bool {
-        self.kind == Kind::Occurrence && self.roles("procedure-signature").next().is_some()
+        self.kind == Kind::Occurrence && self.has_role("procedure-signature")
     }
 
     pub(crate) fn execution_status(&self) -> Option<String> {

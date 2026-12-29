@@ -24,7 +24,7 @@ crate::profile::unique_json::json_object! {
 
 impl Document {
     pub(crate) fn report_rule(&self) -> bool {
-        self.roles(super::REPORT_ROLE).next().is_some()
+        self.has_role(super::REPORT_ROLE)
     }
 
     fn report_sources(&self) -> BTreeMap<String, BTreeSet<Id>> {

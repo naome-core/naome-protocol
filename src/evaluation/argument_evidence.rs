@@ -101,7 +101,7 @@ pub(crate) fn check_operand(claim: &Document, argument: &Document, role: &str) -
             .map(|edge| (edge.target, edge.qualifier.as_str()))
             .collect()
     }
-    if claim.roles(role).next().is_some() {
+    if claim.has_role(role) {
         ensure!(
             bindings(claim, role) == bindings(argument, role),
             "argument {role} differs from the claim"
@@ -754,7 +754,7 @@ impl EvaluationContext<'_, '_> {
         }
         let predicate = claim.builtin_predicate();
         if claim.has_science_rule()
-            || claim.roles(crate::science::GOAL_TYPE_ROLE).next().is_some()
+            || claim.has_role(crate::science::GOAL_TYPE_ROLE)
             || (predicate == Some(crate::science::GOAL_PREDICATE)
                 && claim.fields.contains_key("goal"))
         {
@@ -766,7 +766,7 @@ impl EvaluationContext<'_, '_> {
         if claim.report_rule() {
             ensure!(
                 !claim.has_science_rule()
-                    && claim.roles(crate::science::GOAL_TYPE_ROLE).next().is_none()
+                    && !claim.has_role(crate::science::GOAL_TYPE_ROLE)
                     && matches!(
                         method,
                         Method::DefinedRule | Method::ReviewedWarrant | Method::Delegated

@@ -1016,7 +1016,7 @@ pub(crate) fn bind_rule<'a>(
         engine.data_fields(claim, &["predicate", goal.name])?;
     } else if let Some(rule) = evidence_rule {
         ensure!(rule.name == predicate, Invalid);
-    } else if report.is_none() && argument.roles(CLAIM_INPUT_ROLE).next().is_none() {
+    } else if report.is_none() && !argument.has_role(CLAIM_INPUT_ROLE) {
         // An unbound numeric threshold or other structured operand must not
         // silently become explanatory text. The score control is checked separately.
         for (name, value) in &claim.fields {
@@ -1143,8 +1143,7 @@ pub(crate) fn evaluate(
             // the same operand roles. Reject even an alias of a checked record
             // if it was supplied in an unused role.
             if index == 0 {
-                let strict =
-                    argument.calibrated() || claim.roles(EVIDENCE_RULE_ROLE).next().is_some();
+                let strict = argument.calibrated() || claim.has_role(EVIDENCE_RULE_ROLE);
                 let check = |edge: &crate::profile::Link| -> Result<()> {
                     ensure!(
                         evidence

@@ -404,7 +404,7 @@ impl<'a> Engine<'a> {
     /// Follow raw copies, not transformations. A count can use a mapped
     /// identity without taking the mapping itself as another observation.
     fn check_quotes(&mut self, record: &Document) -> Result<()> {
-        if record.kind != Kind::Occurrence || record.roles("source-input").next().is_none() {
+        if record.kind != Kind::Occurrence || !record.has_role("source-input") {
             return Ok(());
         }
         let mut pending = vec![record];
@@ -642,7 +642,7 @@ impl Evidence<'_> {
                 // Checking membership never witnesses a read under this role.
                 ensure!(operand(role), Invalid);
                 check_operand(claim, argument, role).context(Invalid)?;
-                argument.roles(role).next().is_some()
+                argument.has_role(role)
             }
             All {
                 role,
@@ -730,7 +730,7 @@ impl Evidence<'_> {
                         role,
                         compare: Some(test),
                         ..
-                    } => (test.resolve(claim)?, claim.roles(role).next().is_some()),
+                    } => (test.resolve(claim)?, claim.has_role(role)),
                     Operands { roles, .. } => {
                         (IntervalTest::Within([roles.len() as i128; 2]), true)
                     }
@@ -747,7 +747,7 @@ impl Evidence<'_> {
                 let mut complete = true;
                 for &root in roots.iter() {
                     let first = engine.scoped_source(self.id, root, Kind::Derivation)?;
-                    if first.roles(parent).next().is_none() {
+                    if !first.has_role(parent) {
                         self.receipt.unknown(parent, "missing parent", &[root]);
                         complete = false;
                     }

@@ -497,7 +497,7 @@ impl QuestionWalk<'_, '_> {
                     .inputs
                     .iter()
                     .any(|e| matches!(e.role.as_str(), "unit" | "type" | "interpret")),
-                Kind::Derivation | Kind::Mapping => document.roles("method").next().is_some(),
+                Kind::Derivation | Kind::Mapping => document.has_role("method"),
                 Kind::Argument => document.text_field("method") == Some(crate::science::METHOD),
                 _ => false,
             };
@@ -687,7 +687,7 @@ fn proposition(doc: &Document, reported: bool) -> Option<String> {
         return None;
     }
     let predicate = doc.text_field("predicate")?;
-    if doc.has_science_rule() || doc.roles(science::GOAL_TYPE_ROLE).next().is_some() {
+    if doc.has_science_rule() || doc.has_role(science::GOAL_TYPE_ROLE) {
         return Some(match doc.formal_goal() {
             Ok(Some(goal)) => goal.value.to_string(),
             _ => predicate.into(),

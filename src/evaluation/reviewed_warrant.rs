@@ -54,7 +54,7 @@ fn declared_cases(profile: &Document) -> Result<BTreeMap<Option<Id>, ReviewCase<
     match profile.scope.as_str() {
         METHOD => {
             ensure!(
-                profile.roles("alternative").next().is_none(),
+                !profile.has_role("alternative"),
                 "alternatives require a reviewed-alternatives profile"
             );
             cases.insert(None, ReviewCase::new(profile.field::<&str>("polarity")?)?);
@@ -411,7 +411,7 @@ impl EvaluationContext<'_, '_> {
         );
         // The common argument closure checks readability before evaluating the warrant.
         ensure!(
-            review.roles("source-input").next().is_some(),
+            review.has_role("source-input"),
             "review requires a cited source version"
         );
         Ok((

@@ -57,7 +57,7 @@ pub(crate) fn walk_sources(
                     && doc.one("source-input").is_ok();
                 for edge in &doc.inputs {
                     if reader && edge.role == "source-input" && edge.target.is_record() {
-                        if doc.roles("interpret").next().is_some() {
+                        if doc.has_role("interpret") {
                             readers.entry(edge.target).or_default();
                         } else if let Ok(schema) = doc.one("type") {
                             readers.entry(edge.target).or_default().insert(schema);

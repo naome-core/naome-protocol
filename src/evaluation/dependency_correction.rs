@@ -37,16 +37,14 @@ impl<'a> DependencyCorrection<'a> {
         let evidence_readable = notice
             .one("evidence")
             .is_ok_and(|id| horizon.readable(id).is_ok());
-        let scope =
-            if source_readable && evidence_readable && notice.roles("calibration").next().is_none()
-            {
-                notice
-                    .field::<Scope>("coverage")
-                    .ok()
-                    .filter(|scope| scope.bound(notice, |id| horizon.readable(id).is_ok()))
-            } else {
-                None
-            };
+        let scope = if source_readable && evidence_readable && !notice.has_role("calibration") {
+            notice
+                .field::<Scope>("coverage")
+                .ok()
+                .filter(|scope| scope.bound(notice, |id| horizon.readable(id).is_ok()))
+        } else {
+            None
+        };
         Ok(Self {
             notice,
             source,
@@ -184,7 +182,7 @@ impl<'a> DependencyCorrection<'a> {
         if doc.kind == Kind::Notice {
             return None;
         }
-        let audit = doc.kind == Kind::Derivation && doc.roles("audit-source").next().is_some();
+        let audit = doc.kind == Kind::Derivation && doc.has_role("audit-source");
         let whole = std::cell::LazyCell::new(|| doc.reads_whole_source(self.source, docs));
         let overlaps = |edge: &Link| {
             if edge.role != "source-input" || *whole {

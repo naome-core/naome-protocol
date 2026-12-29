@@ -116,11 +116,7 @@ impl super::EvaluationContext<'_, '_> {
         );
         if claim.report_rule() {
             ensure!(
-                claim
-                    .roles(crate::profile::MEASUREMENT_PROFILE)
-                    .next()
-                    .is_none()
-                    || claim.measures(),
+                !claim.has_role(crate::profile::MEASUREMENT_PROFILE) || claim.measures(),
                 Problem::Invalid
             );
             ensure!(

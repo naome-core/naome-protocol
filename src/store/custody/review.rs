@@ -78,7 +78,7 @@ impl NoticeRoute {
         let mut calibration = None;
         let endpoints = if DependencyCorrection::is_correction(doc) {
             Some([doc.one("source-version")?].into())
-        } else if doc.roles("calibration").next().is_some() {
+        } else if doc.has_role("calibration") {
             let source = doc.one("calibration")?;
             calibration = Some((source, doc.scope.clone()));
             let mut endpoints = notice.target_endpoints();
