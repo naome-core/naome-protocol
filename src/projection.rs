@@ -18,8 +18,7 @@ pub const SELECTED_FIELDS: &str = "selected-fields";
 
 crate::profile::unique_json::json_object! {
     /// Public labels and an explicit allowlist. Paths remain in the private mapping.
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone)]
     pub struct DisclosureSelection {
         pub subject: String,
         pub scope: String,
@@ -29,8 +28,7 @@ crate::profile::unique_json::json_object! {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone)]
     pub struct DisclosureField {
         pub source: DisclosureSource,
         pub path: Vec<FieldPart>,

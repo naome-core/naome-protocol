@@ -3,8 +3,6 @@ use super::{Contract, FileRole};
 use crate::{profile::PUBLIC, science::Permissions};
 
 crate::profile::unique_json::json_object! {
-    #[derive(serde::Serialize)]
-    #[serde(deny_unknown_fields)]
     struct ScienceAdmission {
         receiver: String,
         definitions: Vec<Id>,

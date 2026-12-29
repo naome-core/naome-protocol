@@ -19,8 +19,6 @@ use std::{
 };
 
 crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     pub struct Case {
         pub family: String,
         pub archive: String,
@@ -102,8 +100,6 @@ impl<T> From<BTreeMap<String, T>> for CaseMap<T> {
 pub type Cases = CaseMap<Case>;
 crate::profile::unique_json::json_object! {
     /// An independently specified observation in the checks for one submitted argument.
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     struct RequiredCheck {
         argument: Id,
         test: String,
@@ -122,8 +118,6 @@ impl RequiredCheck {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     struct ExpectedArgument {
         id: Id,
         method: String,
@@ -153,8 +147,6 @@ crate::profile::unique_json::json_object! {
 
 crate::profile::unique_json::json_object! {
     /// The adjudicated expectations for one case in a suite key.
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     pub struct ExpectedEvidence {
         verdict: String,
         head: Id,
@@ -482,8 +474,6 @@ impl ExpectedEvidence {
 pub type SuiteKey = CaseMap<ExpectedEvidence>;
 
 crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     pub struct CaseReceipt {
         pub head: Id,
         pub query: Query,

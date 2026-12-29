@@ -102,8 +102,6 @@ pub(super) enum Command {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(serde::Serialize)]
-    #[serde(deny_unknown_fields)]
     struct Input {
         id: Id,
         access: Id,
@@ -112,8 +110,6 @@ crate::profile::unique_json::json_object! {
     }
 }
 crate::profile::unique_json::json_object! {
-    #[derive(serde::Serialize)]
-    #[serde(deny_unknown_fields)]
     struct Locator {
         head: Id,
         db: PathBuf,

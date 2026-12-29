@@ -90,8 +90,6 @@ pub enum TrialRejection {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     pub struct Comparison {
         pub plan: Id,
         pub sealed_head: Id,
@@ -132,8 +130,6 @@ struct Observation<'a> {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(serde::Serialize)]
-    #[serde(deny_unknown_fields)]
     struct Choice {
         selected: Vec<String>,
         #[serde(deserialize_with = "crate::profile::unique_json::value")]

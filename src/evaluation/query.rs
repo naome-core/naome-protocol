@@ -97,8 +97,7 @@ pub type Query = AssessmentQuery<SelectedArguments>;
 pub(crate) type QueryInput = AssessmentQuery<Vec<Id>>;
 
 crate::profile::unique_json::json_object! {
-    #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AssessmentQuery<A> {
         pub target: Id,
         pub arguments: A,

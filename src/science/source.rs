@@ -6,7 +6,6 @@ use super::{
 };
 use crate::store::{InventoryBudgetExceeded, InventoryReader, ReadBudget};
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 /// A source has no path to a different archive view or an unmetered content read.
@@ -35,8 +34,7 @@ fn read_error(id: Id, error: anyhow::Error) -> super::Problem {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Debug, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct SourceRead {
         pub byte_range: [usize; 2],
         pub total_bytes: usize,

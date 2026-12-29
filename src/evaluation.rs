@@ -132,8 +132,7 @@ pub(crate) fn validate_query(query: &Query) -> Result<()> {
     Ok(())
 }
 crate::profile::unique_json::json_object! {
-    #[derive(PartialEq, Debug, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(PartialEq, Debug)]
     pub struct Check {
         pub test: String,
         pub status: Status,
@@ -142,8 +141,7 @@ crate::profile::unique_json::json_object! {
     }
 }
 crate::profile::unique_json::json_object! {
-    #[derive(PartialEq, Debug, Default, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(PartialEq, Debug, Default)]
     pub struct Receipt {
         pub checks: Vec<Check>,
         /// Present only for ordinary claim assessments.
@@ -184,8 +182,7 @@ crate::profile::unique_json::json_object! {
     }
 }
 crate::profile::unique_json::json_object! {
-    #[derive(PartialEq, Debug, Default, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(PartialEq, Debug, Default)]
     pub struct NoticeSearch {
         pub complete: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,8 +237,6 @@ impl Receipt {
 pub type Evaluation<'a> = EvaluationContext<'a, 'a>;
 
 crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     struct SignedTestRule {
         predicate: String,
         polarity: String,

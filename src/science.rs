@@ -339,8 +339,7 @@ impl Value {
 
 crate::profile::unique_json::json_object! {
     /// A reproducible calculation, separate from a claim's scientific standing.
-    #[derive(Debug, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct Calculation {
         pub value: Value,
         #[serde(deserialize_with = "crate::profile::unique_json::set")]

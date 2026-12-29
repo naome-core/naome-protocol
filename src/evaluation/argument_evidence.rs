@@ -112,8 +112,7 @@ pub(crate) fn check_operand(claim: &Document, argument: &Document, role: &str) -
 
 crate::profile::unique_json::json_object! {
     /// Read the citing record at the pinned head to recover the exact edge and its locator.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     pub struct SourceUse {
         pub record: Id,
         pub source: Id,
@@ -121,8 +120,7 @@ crate::profile::unique_json::json_object! {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(PartialEq, Debug, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(PartialEq, Debug)]
     pub struct ArgumentEvidence {
         pub argument: Id,
         #[serde(deserialize_with = "Option::deserialize")]
@@ -165,8 +163,6 @@ crate::profile::unique_json::json_object! {
 // Serde's Range also accepts positional arrays. Receipts require named bounds.
 fn index_range<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Range<usize>, D::Error> {
     crate::profile::unique_json::json_object! {
-        #[derive(Serialize)]
-        #[serde(deny_unknown_fields)]
         struct Bounds {
             start: usize,
             end: usize,

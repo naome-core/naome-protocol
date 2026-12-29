@@ -10,15 +10,13 @@ use crate::{
     profile::{PublicKey, link},
 };
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
 };
 
 crate::profile::unique_json::json_object! {
-    #[derive(Debug, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct MachineUse {
         pub limit: usize,
         pub calls: usize,
@@ -28,8 +26,7 @@ crate::profile::unique_json::json_object! {
 
 crate::profile::unique_json::json_object! {
     /// Fuel is cumulative per module and calculation. Pages bound each fresh instance.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct WasmGrant {
         pub fuel: u64,
         pub pages: usize,
@@ -63,8 +60,7 @@ impl WasmGrant {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Debug, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct WasmUse {
         pub limit: WasmGrant,
         pub calls: usize,
@@ -76,8 +72,8 @@ crate::profile::unique_json::json_object! {
 crate::profile::unique_json::json_object! {
     /// Bounds the recipient can tighten or widen independently of the method.
     /// The request still supplies one operation budget for the entire calculation.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields, default)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[serde(default)]
     pub struct ScienceLimits {
         /// Maximum instructions or cases per native program, up to 100000.
         pub program_steps: usize,
@@ -125,8 +121,8 @@ impl ScienceLimits {
 
 crate::profile::unique_json::json_object! {
     /// Optional additions to the recipient's research policy.
-    #[derive(Default, Debug, Serialize)]
-    #[serde(deny_unknown_fields, default)]
+    #[derive(Default, Debug)]
+    #[serde(default)]
     pub struct Permissions {
         pub limits: ScienceLimits,
         /// Apply this exact defined-rule argument to a claim without a pinned rule.

@@ -6,14 +6,12 @@ use super::{
 };
 use crate::evaluation::ReceiptBranch;
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 crate::profile::unique_json::json_object! {
     /// Values use reference units. The signed occurrence retains the reported
     /// precision and the original source locators, including for a missing value.
-    #[derive(Clone, Debug, Serialize, Eq, PartialEq, Ord, PartialOrd)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
     pub struct Report {
         pub occurrence: Id,
         #[serde(deserialize_with = "crate::profile::unique_json::named")]

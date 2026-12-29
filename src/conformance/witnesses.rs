@@ -4,12 +4,9 @@ use crate::{
     evaluation::{ArgumentEvidence, Check, Method, Receipt, Status, WarrantReview},
     wire::Id,
 };
-use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct ExpectedNotice {
         notice: Id,
         report: Option<Id>,
@@ -19,8 +16,6 @@ crate::profile::unique_json::json_object! {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct ExpectedReview {
         review: Id,
         profile: Id,

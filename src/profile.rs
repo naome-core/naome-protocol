@@ -96,8 +96,7 @@ record_kinds! { |doc|
 use unique_json::json_object;
 
 json_object! {
-    #[derive(Debug, Clone, Serialize, PartialEq)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone, PartialEq)]
     pub struct Document {
         /// Optional assertion of the research profile ID.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,8 +112,7 @@ json_object! {
 }
 
 json_object! {
-    #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone, Eq, PartialEq)]
     pub struct Link {
         pub role: String,
         pub target: Id,
@@ -420,8 +418,6 @@ pub fn link(role: &str, target: Id) -> Link {
     }
 }
 json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     pub(crate) struct Access {
         version: u8,
         purposes: Vec<String>,

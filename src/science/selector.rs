@@ -7,8 +7,6 @@ use serde_json::Value as Json;
 use std::{cell::RefCell, collections::BTreeMap};
 
 crate::profile::unique_json::json_object! {
-    #[derive(serde::Serialize)]
-    #[serde(deny_unknown_fields)]
     pub(crate) struct Scope {
         pub profile: Id,
         #[serde(deserialize_with = "crate::profile::unique_json::value")]

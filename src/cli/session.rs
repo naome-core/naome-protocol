@@ -16,8 +16,6 @@ pub(super) const LINE_LIMIT: u64 = 64 * 1024;
 pub(super) struct RequestTooLarge;
 
 crate::profile::unique_json::json_object! {
-    #[derive(serde::Serialize)]
-    #[serde(deny_unknown_fields)]
     struct SessionRequest {
         head: Id,
         query: QueryInput,

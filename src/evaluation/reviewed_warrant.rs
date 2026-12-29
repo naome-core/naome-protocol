@@ -9,15 +9,13 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const METHOD: &str = "reviewed-warrant";
 
 crate::profile::unique_json::json_object! {
     /// Provenance of one signed judgement. The review retains the authored reasoning and locators.
-    #[derive(Debug, PartialEq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, PartialEq)]
     pub struct WarrantReview {
         pub argument: Id,
         pub profile: Id,

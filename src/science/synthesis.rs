@@ -15,8 +15,7 @@ use std::{
 
 crate::profile::unique_json::json_object! {
     /// A policy-specific conclusion with its resolved inputs and calculation.
-    #[derive(Debug, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, PartialEq, Eq)]
     pub struct Synthesis {
         pub derivation: Id,
         #[serde(deserialize_with = "crate::profile::unique_json::named")]

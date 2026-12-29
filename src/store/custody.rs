@@ -40,8 +40,7 @@ pub(super) enum Descriptor {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Position {
         pub stream: Id,
         pub block: u64,

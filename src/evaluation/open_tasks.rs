@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 crate::profile::unique_json::json_object! {
-    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct OpenTaskKey {
         pub code: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,8 +74,6 @@ impl std::ops::Deref for OpenTasks {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Serialize)]
-    #[serde(deny_unknown_fields)]
     struct TaskEntry<K, M> {
         key: K,
         message: M,

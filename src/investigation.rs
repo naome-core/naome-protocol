@@ -12,8 +12,7 @@ use std::collections::BTreeSet;
 crate::profile::unique_json::json_object! {
     /// Run a generator on one question and any explicitly bound observations.
     /// No list of candidate experiments is needed.
-    #[derive(Debug, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug)]
     pub struct ProposalRequest {
         pub question: Id,
         pub generator: Id,

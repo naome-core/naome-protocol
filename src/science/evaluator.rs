@@ -20,8 +20,6 @@ pub(super) struct Equations {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(serde::Serialize)]
-    #[serde(deny_unknown_fields)]
     struct Equation {
         when: Vec<Json>,
         #[serde(default = "always")]

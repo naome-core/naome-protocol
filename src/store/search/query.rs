@@ -34,8 +34,7 @@ pub const fn default_limit() -> usize {
 
 json_object! {
     /// Structural discovery over readable research records at one snapshot.
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone)]
     pub struct SearchQuery {
         pub filter: Filter,
         /// Omit records already readable at this independently selected snapshot.
@@ -68,8 +67,7 @@ pub enum Filter {
 }
 
 json_object! {
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone)]
     pub struct LinkFilter {
         pub direction: Direction,
         #[serde(default, skip_serializing_if="Option::is_none")]
@@ -98,8 +96,7 @@ pub enum TextTest {
 }
 
 json_object! {
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone)]
     pub struct FieldFilter {
         pub path: Vec<FieldPart>,
         pub test: FieldTest,
@@ -129,8 +126,7 @@ pub enum JsonType {
 }
 
 json_object! {
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone)]
     pub struct NumberRange {
         #[serde(default, skip_serializing_if="Option::is_none")]
         pub min: Option<Decimal>,

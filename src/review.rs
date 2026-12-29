@@ -47,8 +47,7 @@ impl OriginExpectation {
 }
 
 crate::profile::unique_json::json_object! {
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
     pub struct Case {
         /// Extra inputs to verify at the independently supplied cutoff.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -68,8 +67,7 @@ crate::profile::unique_json::json_object! {
     }
 }
 crate::profile::unique_json::json_object! {
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Debug, Clone)]
     pub struct ReviewRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub feature_cutoff: Option<Id>,

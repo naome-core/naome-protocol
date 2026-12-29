@@ -376,16 +376,14 @@ impl<'de> Visitor<'de> for EnumFields {
     }
 }
 
-// A derived struct also accepts a positional sequence. These interfaces
-// require named fields. Forward the map directly, preserving duplicate keys
-// and exact numbers for the existing field decoders.
+// Each wire object serializes by field name and rejects unknown fields and
+// positional sequences. Forward the map directly so field decoders can
+// detect duplicate keys and preserve exact numbers.
 macro_rules! json_object {
-    ($(#[doc = $doc:expr])* #[derive($($derive:path),*)] $(#[cfg_attr($($cfg:tt)*)])?
-        #[serde(deny_unknown_fields $(, $defaults:ident)?)]
+    ($(#[doc = $doc:expr])* $(#[derive($($derive:path),*)])? $(#[serde($defaults:ident)])?
         $vis:vis struct $name:ident $(<$($param:ident),+>)? { $($fields:tt)* }) => {
         $(#[doc = $doc])*
-        #[derive($($derive),*)]
-        $(#[cfg_attr($($cfg)*)])?
+        #[derive(serde::Serialize $($(, $derive)*)?)]
         #[serde(deny_unknown_fields $(, $defaults)?)]
         $vis struct $name $(<$($param),+>)? { $($fields)* }
 
@@ -400,7 +398,6 @@ macro_rules! json_object {
                     fn visit_map<Fields: serde::de::MapAccess<'de>>(self, map: Fields) -> Result<Self::Value, Fields::Error> {
                         type Target $(<$($param),+>)? = $name $(<$($param),+>)?;
                         #[derive(serde::Deserialize)]
-                        $(#[cfg_attr($($cfg)*)])?
                         // Defaults belong to the target, not to the remote decoder.
                         #[serde(remote = "Target", deny_unknown_fields $(, $defaults, bound(deserialize = ""))?)]
                         struct Decoder $(<$($param),+>)? { $($fields)* }
