@@ -3,7 +3,7 @@ mod prospective;
 
 use crate::{
     evaluation::{
-        Assessment, EvidenceView, ReadInventory, assess_with_inventory,
+        EvidenceView, ReadInventory, assess_with_inventory,
         correction::{MeasurementUse, Notice},
         dependency_correction::{
             CorrectionImpact, CorrectionKeys, DependencyCorrection, admitted_corrections,
@@ -558,11 +558,8 @@ impl Reviewer<'_> {
             if original.current_at.is_some() {
                 original.current_at = Some(self.checked_at);
             }
-            let Assessment {
-                receipt: current,
-                withdrawals,
-                ..
-            } = assess_with_inventory(store, after, &original, &mut trust.inventory);
+            let trace = assess_with_inventory(store, after, &original, &mut trust.inventory);
+            let current = &trace.receipt;
             ensure!(
                 current.horizon_complete
                     && current.frontier.is_empty()
@@ -629,7 +626,7 @@ impl Reviewer<'_> {
                     if !origin
                         && (!dependencies.contains(&target)
                             || current.applicable_notices.contains(&id)
-                            || withdrawals.excludes_target(id, target))
+                            || trace.excludes_target(id, target))
                     {
                         return false;
                     }

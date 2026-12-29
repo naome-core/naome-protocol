@@ -483,13 +483,14 @@ pub(crate) struct AdmittedCorrection<'a> {
 impl super::EvaluationContext<'_, '_> {
     /// Check every correction before deciding on a report or interpretation.
     /// Alternative signatures for one report share the same source comparisons.
-    pub(super) fn corrections_block(
+    pub(super) fn blocked(
         &self,
         dependent: Id,
         premises: &Closure,
+        scope: &str,
+        measurement: super::MeasurementUse<'_>,
         impacts: &mut Vec<CorrectionImpact>,
-        out: &mut super::Receipt,
-        withdrawals: &mut super::WithdrawalChecks,
+        trace: &mut super::Trace,
     ) -> Result<bool> {
         let mut blocked = false;
         for (index, entry) in self.input_corrections.iter().enumerate() {
@@ -500,11 +501,13 @@ impl super::EvaluationContext<'_, '_> {
                         .exposure(&self.evidence, &[dependent], premises)?,
                 );
             }
-            if entry.blocks_use(impacts[index], dependent, None, premises, out, withdrawals) {
-                withdrawals.other_corrections.insert(entry.id);
+            if entry.blocks_use(impacts[index], dependent, None, premises, trace) {
+                trace.other_corrections.insert(entry.id);
                 blocked = true;
             }
         }
+        // An overlapping correction must not suppress a second notice.
+        blocked |= self.challenged(scope, &premises.visited, |_| [measurement], trace)?;
         Ok(blocked)
     }
 }
@@ -518,8 +521,7 @@ impl AdmittedCorrection<'_> {
         dependent: Id,
         alternative: Option<(Id, Id)>,
         premises: &Closure,
-        out: &mut super::Receipt,
-        withdrawals: &mut super::WithdrawalChecks,
+        trace: &mut super::Trace,
     ) -> bool {
         if impact == CorrectionImpact::Outside {
             return false;
@@ -538,17 +540,19 @@ impl AdmittedCorrection<'_> {
             )
         };
         if impact == CorrectionImpact::Affected {
-            out.applicable_notices.insert(self.id);
-            out.check(
+            trace.receipt.applicable_notices.insert(self.id);
+            trace.receipt.check(
                 "input correction applicability",
                 super::Status::Pass,
                 overlap,
                 &inputs,
             );
         } else {
-            withdrawals.unresolved_notices.insert(self.id);
-            out.frontier.extend(premises.frontier.keys());
-            out.unknown("input correction applicability", uncertain, &inputs);
+            trace.coverage.unresolved_notice.insert(self.id);
+            trace.receipt.frontier.extend(premises.frontier.keys());
+            trace
+                .receipt
+                .unknown("input correction applicability", uncertain, &inputs);
         }
         true
     }
@@ -560,8 +564,7 @@ impl AdmittedCorrection<'_> {
         view: &EvidenceView<'_, '_>,
         reviews: &super::ReviewDependencies,
         premises: &Closure,
-        out: &mut super::Receipt,
-        withdrawals: &mut super::WithdrawalChecks,
+        trace: &mut super::Trace,
         pending: &mut BTreeSet<Id>,
     ) -> Result<bool> {
         let mut roots = vec![reviews.argument];
@@ -602,8 +605,7 @@ impl AdmittedCorrection<'_> {
                 reviews.argument,
                 Some((reviews.profile, condition)),
                 premises,
-                out,
-                withdrawals,
+                trace,
             ) {
                 continue;
             }
@@ -614,7 +616,9 @@ impl AdmittedCorrection<'_> {
                 &[self.id, reviews.profile],
             );
             key.condition = Some(condition);
-            out.open(key, "reassess the indicated review alternatives");
+            trace
+                .receipt
+                .open(key, "reassess the indicated review alternatives");
             attributed = true;
         }
         Ok(attributed)

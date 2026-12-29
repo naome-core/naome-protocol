@@ -2,7 +2,7 @@
 use super::{
     ArgumentEvidence, Assessment, CaseWarrant, EvaluationContext, Method, Receipt, Standing,
     Status,
-    correction::{MeasurementUse, WithdrawalChecks},
+    correction::{MeasurementUse, Trace},
 };
 use crate::{
     profile::{Document, Kind, Link},
@@ -242,8 +242,7 @@ impl<'a> ReviewCriteria<'a> {
         case: &ReviewCase<'_>,
         view: &EvaluationContext<'_, '_>,
         proof: &mut ArgumentEvidence,
-        out: &mut Receipt,
-        withdrawals: &mut WithdrawalChecks,
+        trace: &mut Trace,
     ) -> Standing {
         let profile_id = self.profile;
         let argument_id = proof.argument;
@@ -257,8 +256,8 @@ impl<'a> ReviewCriteria<'a> {
                 let &(id, review) =
                     submitted.with_context(|| format!("missing review for {name}"))?;
                 let (status, signature) =
-                    view.verify_criterion_review(id, review, self.reviewer_role, out, withdrawals)?;
-                out.check(
+                    view.verify_criterion_review(id, review, self.reviewer_role, trace)?;
+                trace.receipt.check(
                     "review signature",
                     Status::Pass,
                     "verified the review signature and role against the policy. The cited source versions are readable at this snapshot",
@@ -284,7 +283,7 @@ impl<'a> ReviewCriteria<'a> {
             match verified {
                 Ok(review) => {
                     let status = review.status;
-                    out.check(
+                    trace.receipt.check(
                         &check,
                         status,
                         "reviewer's signed scientific judgement",
@@ -292,7 +291,9 @@ impl<'a> ReviewCriteria<'a> {
                     );
                     proof.reviews.push(review);
                     if status == Status::Unknown {
-                        out.open(key, &format!("review left criterion {name} open"));
+                        trace
+                            .receipt
+                            .open(key, &format!("review left criterion {name} open"));
                     }
                     accepted &= status == Status::Pass;
                 }
@@ -302,8 +303,10 @@ impl<'a> ReviewCriteria<'a> {
                         Some((id, _)) => &[argument_id, profile_id, *id],
                         None => &[argument_id, condition.unwrap_or(profile_id)],
                     };
-                    out.open(key, &message);
-                    out.check(&check, Status::Unknown, &message, inputs);
+                    trace.receipt.open(key, &message);
+                    trace
+                        .receipt
+                        .check(&check, Status::Unknown, &message, inputs);
                     accepted = false;
                 }
             }
@@ -334,7 +337,7 @@ impl EvaluationContext<'_, '_> {
         let claim_id = argument.one("claim")?;
         let mut cases = declared_cases(profile)?;
         if cases.len() > self.argument_budget / criteria.definitions.len() {
-            assessment.coverage_reasons.step_budget.insert(argument_id);
+            assessment.trace.coverage.step_budget.insert(argument_id);
             anyhow::bail!("criterion checks exceed the argument budget");
         }
         for id in argument.roles("review") {
@@ -359,11 +362,10 @@ impl EvaluationContext<'_, '_> {
             );
         }
 
-        let out = &mut assessment.receipt;
-        let withdrawals = &mut assessment.withdrawals;
+        let trace = &mut assessment.trace;
         let mut bindings = vec![argument_id, profile_id];
         bindings.extend(cases.keys().flatten().copied());
-        out.check(
+        trace.receipt.check(
             "warrant profile",
             Status::Pass,
             "verified the policy's exact profile, claim predicate and review bindings",
@@ -374,10 +376,10 @@ impl EvaluationContext<'_, '_> {
             let result = if condition.is_some_and(|id| pending_cases.contains(&id)) {
                 Standing::Unresolved
             } else {
-                criteria.evaluate_case(condition, &case, self, proof, out, withdrawals)
+                criteria.evaluate_case(condition, &case, self, proof, trace)
             };
             if let Some(id) = condition {
-                out.branches.push(super::ReceiptBranch::Review {
+                trace.receipt.branches.push(super::ReceiptBranch::Review {
                     condition: id,
                     result,
                 });
@@ -392,8 +394,7 @@ impl EvaluationContext<'_, '_> {
         id: Id,
         review: &Document,
         reviewer_role: &str,
-        out: &mut Receipt,
-        withdrawals: &mut WithdrawalChecks,
+        trace: &mut Trace,
     ) -> Result<(Status, Id)> {
         let status = review.field::<Status>("status")?;
         ensure!(
@@ -423,8 +424,7 @@ impl EvaluationContext<'_, '_> {
                 &review.scope,
                 reviewer_role,
                 MeasurementUse::default(),
-                out,
-                withdrawals,
+                trace,
             )?,
         ))
     }

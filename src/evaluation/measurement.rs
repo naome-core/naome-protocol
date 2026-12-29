@@ -1,8 +1,6 @@
 use super::{
-    AssessmentCoverage, EvaluationContext, IntervalTest, Receipt, Status,
-    correction::{
-        LinkedCalibrationNotice, MeasurementUse, Notice, WithdrawalApplicability, WithdrawalChecks,
-    },
+    EvaluationContext, IntervalTest, Receipt, Status, Trace,
+    correction::{LinkedCalibrationNotice, MeasurementUse, Notice, WithdrawalApplicability},
     dependency_correction::{CorrectionImpact, DependencyCorrection},
 };
 use crate::store::Snapshot;
@@ -84,11 +82,9 @@ impl EvaluationContext<'_, '_> {
         signed_receipt: (Id, Option<&Receipt>),
         original: &Snapshot,
         lineage: &BTreeSet<Id>,
-        assessment: &mut super::Assessment,
+        trace: &mut Trace,
     ) -> Result<bool> {
         let (receipt, transcript) = signed_receipt;
-        let out = &mut assessment.receipt;
-        let withdrawals = &mut assessment.withdrawals;
         let keys = self.role_keys()?;
         let empty = BTreeSet::new();
         let trusted = keys.get("calibration").unwrap_or(&empty);
@@ -114,7 +110,7 @@ impl EvaluationContext<'_, '_> {
                     continue;
                 }
                 if decisions.excluded.contains(&id) {
-                    out.check("notice authority", Status::Fail,
+                    trace.receipt.check("notice authority", Status::Fail,
                         "both policies excluded the calibration notice for lack of an admitted signature", &[id]);
                     continue;
                 }
@@ -128,7 +124,7 @@ impl EvaluationContext<'_, '_> {
                 for coordinates in uses.get(&calibration).into_iter().flatten() {
                     let applies = notice.calibration_applies(&claim.scope, *coordinates)?;
                     if current.is_some() {
-                        withdrawals.record_exclusion(id, calibration, !applies);
+                        trace.record_exclusion(id, calibration, !applies);
                     }
                     if applies {
                         applicable_uses.push((calibration, *coordinates));
@@ -142,22 +138,22 @@ impl EvaluationContext<'_, '_> {
                 let report = notice.calibration_evidence(applicable_uses, |source| {
                     self.doc(source, Kind::Occurrence)
                 })?;
-                out.applicable_notices.insert(id);
+                trace.receipt.applicable_notices.insert(id);
                 if let Some(sig) =
                     signatures.find(|sig| decisions.admitted.contains(&(id, *sig, report)))
                 {
-                    out.check("notice authority", Status::Pass,
+                    trace.receipt.check("notice authority", Status::Pass,
                         "recipient verified the calibration authority and evidence cited by the signed assessment",
                         &[id, sig, report]);
                     continue;
                 }
-                out.unknown(
+                trace.receipt.unknown(
                     "delegated calibration applicability",
                     "reassess with the calibration correction admitted by the recipient",
                     &[receipt, id, signature],
                 );
             } else {
-                out.unknown(
+                trace.receipt.unknown(
                     "delegated calibration applicability",
                     "reassess because the signed judgement lacks a matching calibration decision under the recipient policy",
                     &[receipt, id],
@@ -169,7 +165,7 @@ impl EvaluationContext<'_, '_> {
             &decisions.linked,
             receipt,
             lineage,
-            assessment,
+            trace,
         )?;
         Ok(pending || linked)
     }
@@ -179,10 +175,8 @@ impl EvaluationContext<'_, '_> {
         applied: &BTreeMap<Id, BTreeSet<Id>>,
         receipt: Id,
         lineage: &BTreeSet<Id>,
-        assessment: &mut super::Assessment,
+        trace: &mut Trace,
     ) -> Result<bool> {
-        let out = &mut assessment.receipt;
-        let coverage = &mut assessment.coverage_reasons;
         let evidence = self.evidence;
         let inventory = evidence.inventory;
         // Only measurement arguments in the delegated lineage establish actual use.
@@ -212,32 +206,30 @@ impl EvaluationContext<'_, '_> {
                 previous,
             )?;
             if !uses.unknown.is_empty() {
-                coverage.unresolved_notice.insert(id);
+                trace.coverage.unresolved_notice.insert(id);
             }
-            coverage.include_premises(&uses.evidence);
+            trace.coverage.include_premises(&uses.evidence);
             let mut frontier = BTreeSet::new();
             let witnesses = std::mem::take(&mut uses.witnesses);
             let uses = uses.collect_into(&mut frontier);
             let applies = !uses.is_empty();
             let mut same_authority = true;
             for (target, (signature, proof)) in witnesses {
-                out.calibration_identity(id, signature, &proof.inputs);
-                assessment.withdrawals.record_exclusion(
-                    id,
-                    target,
-                    !applies && frontier.is_empty(),
-                );
+                trace
+                    .receipt
+                    .calibration_identity(id, signature, &proof.inputs);
+                trace.record_exclusion(id, target, !applies && frontier.is_empty());
                 same_authority &= previous.is_some_and(|ids| ids.contains(&signature));
             }
             if applies {
-                out.applicable_notices.insert(id);
+                trace.receipt.applicable_notices.insert(id);
             }
             if !frontier.is_empty() || previous.is_some() != applies || (applies && !same_authority)
             {
-                out.frontier.extend(frontier);
+                trace.receipt.frontier.extend(frontier);
                 let mut inputs = vec![receipt, id];
                 inputs.extend(uses);
-                out.unknown(
+                trace.receipt.unknown(
                     "delegated calibration applicability",
                     "delegated receipt requires reassessment of a linked calibration notice",
                     &inputs,
@@ -298,10 +290,9 @@ impl EvaluationContext<'_, '_> {
         [id, signature, report]: [Id; 3],
         impacts: &mut Vec<CorrectionImpact>,
         measurement: MeasurementUse<'_>,
-        out: &mut Receipt,
-        withdrawals: &mut WithdrawalChecks,
-        coverage: &mut AssessmentCoverage,
+        trace: &mut Trace,
     ) -> Result<bool> {
+        let out = &mut trace.receipt;
         out.check(
             "notice authority",
             Status::Pass,
@@ -315,26 +306,16 @@ impl EvaluationContext<'_, '_> {
             self.evidence.horizon.member_count(),
             |_, _| false,
         );
-        out.frontier.extend(premises.frontier.keys());
-        if !premises.frontier.is_empty() {
-            coverage.include_premises(&premises);
-            out.unknown(
+        if trace.record_gaps(&premises).is_some() {
+            trace.receipt.unknown(
                 "calibration correction",
                 "correction has missing or restricted inputs",
                 &[id, report],
             );
             return Ok(false);
         }
-        let report_blocked =
-            self.corrections_block(report, &premises, impacts, out, withdrawals)?;
-        let report_challenged = self.challenged(
-            &self.evidence.inventory.documents[&id].scope,
-            &premises.visited,
-            |_| [measurement],
-            out,
-            withdrawals,
-        )?;
-        Ok(!report_blocked && !report_challenged)
+        let scope = &self.evidence.inventory.documents[&id].scope;
+        Ok(!self.blocked(report, &premises, scope, measurement, impacts, trace)?)
     }
 
     fn applicable(
@@ -342,16 +323,14 @@ impl EvaluationContext<'_, '_> {
         target: Id,
         measurement: MeasurementUse<'_>,
         scope: &str,
-        out: &mut Receipt,
-        withdrawals: &mut WithdrawalChecks,
-        coverage: &mut AssessmentCoverage,
+        trace: &mut Trace,
     ) -> Result<Vec<Id>> {
         let direct_keys = self.trusted("calibration");
         let mut branches = Vec::new();
         let mut correction_applies = false;
         for &id in &self.evidence.inventory.notices {
             let n = &self.evidence.inventory.documents[&id];
-            out.visible_notices.insert(id);
+            trace.receipt.visible_notices.insert(id);
             if DependencyCorrection::is_correction(n) {
                 continue;
             }
@@ -395,7 +374,9 @@ impl EvaluationContext<'_, '_> {
                     (_, Err(error)) => error.to_string(),
                     _ => "no admissible calibration signature".into(),
                 };
-                out.check("notice authority", Status::Fail, &reason, &[id]);
+                trace
+                    .receipt
+                    .check("notice authority", Status::Fail, &reason, &[id]);
                 continue;
             }
             let applicability = if let Some((source, _)) = &linked {
@@ -404,9 +385,9 @@ impl EvaluationContext<'_, '_> {
                 WithdrawalApplicability::Applies
             } else {
                 if first.is_some() {
-                    withdrawals.record_exclusion(id, target, true);
+                    trace.record_exclusion(id, target, true);
                 }
-                out.check(
+                trace.receipt.check(
                     "notice applicability",
                     Status::NotApplicable,
                     "outside effective scope, mode or event interval",
@@ -426,20 +407,17 @@ impl EvaluationContext<'_, '_> {
                 && let Ok(report) = n.one("evidence")
             {
                 std::iter::once(first).chain(signatures).find_map(|sig| {
-                    let mut trace = Receipt::default();
-                    let mut uses = WithdrawalChecks::default();
+                    let mut trial = Trace::default();
                     if matches!(
                         self.correction_warrant_intact(
                             [id, sig, report],
                             &mut impacts,
                             measurement,
-                            &mut trace,
-                            &mut uses,
-                            &mut AssessmentCoverage::default()
+                            &mut trial
                         ),
                         Ok(true)
                     ) {
-                        Some((sig, trace, uses))
+                        Some((sig, trial))
                     } else {
                         if sig != first {
                             alternatives.push(sig);
@@ -450,13 +428,15 @@ impl EvaluationContext<'_, '_> {
             } else {
                 None
             };
-            withdrawals.record(id, target, &applicability);
+            trace.record(id, target, &applicability);
             let source_calibration = if let Some((source, identity)) = linked {
                 let signature = accepted.as_ref().map_or(first, |w| w.0);
-                out.calibration_identity(id, signature, &identity.inputs);
+                trace
+                    .receipt
+                    .calibration_identity(id, signature, &identity.inputs);
                 match applicability {
                     WithdrawalApplicability::Excluded => {
-                        out.check(
+                        trace.receipt.check(
                             "notice applicability",
                             Status::NotApplicable,
                             "outside effective mode or event interval for the linked calibration",
@@ -468,8 +448,8 @@ impl EvaluationContext<'_, '_> {
                     WithdrawalApplicability::Applies if source.withdrawal => {
                         source
                             .verify_evidence([measurement], |id| self.doc(id, Kind::Occurrence))?;
-                        out.applicable_notices.insert(id);
-                        out.check(
+                        trace.receipt.applicable_notices.insert(id);
+                        trace.receipt.check(
                             "notice authority",
                             Status::Pass,
                             "verified source calibration withdrawal",
@@ -486,11 +466,10 @@ impl EvaluationContext<'_, '_> {
                 .calibration_evidence([(source_calibration, measurement)], |id| {
                     self.doc(id, Kind::Occurrence)
                 })?;
-            out.applicable_notices.insert(id);
+            trace.receipt.applicable_notices.insert(id);
             correction_applies = true;
-            if let Some((_, trace, uses)) = accepted {
-                out.include_notices(trace);
-                withdrawals.merge(uses);
+            if let Some((_, trial)) = accepted {
+                trace.include_notices(trial);
                 branches.push(id);
             } else {
                 // A sole signer needs no selection. When all fail, preserve
@@ -500,9 +479,7 @@ impl EvaluationContext<'_, '_> {
                         [id, sig, report],
                         &mut impacts,
                         measurement,
-                        out,
-                        withdrawals,
-                        coverage,
+                        trace,
                     )? {
                         branches.push(id);
                         break;
@@ -524,9 +501,7 @@ impl EvaluationContext<'_, '_> {
         claim: &Document,
         argument: &Document,
         observations: Option<&crate::science::ObservationRoles>,
-        out: &mut Receipt,
-        withdrawals: &mut WithdrawalChecks,
-        coverage: &mut AssessmentCoverage,
+        trace: &mut Trace,
     ) -> Result<Vec<Id>> {
         let Some(id) = argument.optional("calibration")? else {
             return Ok(Vec::new());
@@ -565,7 +540,7 @@ impl EvaluationContext<'_, '_> {
                 crate::science::Problem::OutsideScope
             );
         }
-        let cases = self.applicable(id, coordinates, &claim.scope, out, withdrawals, coverage)?;
+        let cases = self.applicable(id, coordinates, &claim.scope, trace)?;
         ensure!(
             cases.iter().all(
                 |notice| self.evidence.inventory.documents[notice].text_field("unit")

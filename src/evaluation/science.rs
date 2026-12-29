@@ -106,8 +106,7 @@ impl super::EvaluationContext<'_, '_> {
         &self,
         (claim, argument, binding): (&Document, &Document, Result<science::BoundRule<'_>>),
         proof: &mut ArgumentEvidence,
-        out: &mut Receipt,
-        (withdrawals, coverage): (&mut super::WithdrawalChecks, &mut super::AssessmentCoverage),
+        trace: &mut super::Trace,
         bytes: &mut ReadBudget,
         forwarded: Option<&mut usize>,
     ) -> Result<(CaseWarrant, BTreeSet<Id>)> {
@@ -132,15 +131,9 @@ impl super::EvaluationContext<'_, '_> {
                     !claim.measures() || coordinates.matches_declared_coordinates(claim),
                     Problem::OutsideScope
                 );
-                let signature = self.warrant_signature(
-                    id,
-                    &claim.scope,
-                    "outcome",
-                    coordinates,
-                    out,
-                    withdrawals,
-                )?;
-                out.check(
+                let signature =
+                    self.warrant_signature(id, &claim.scope, "outcome", coordinates, trace)?;
+                trace.receipt.check(
                     "report authority",
                     Status::Pass,
                     "verified the signed observation",
@@ -152,8 +145,8 @@ impl super::EvaluationContext<'_, '_> {
             .as_ref()
             .ok()
             .and_then(science::BoundRule::observations);
-        let corrections =
-            self.calibration_cases(claim, argument, observations, out, withdrawals, coverage)?;
+        let corrections = self.calibration_cases(claim, argument, observations, trace)?;
+        let out = &mut trace.receipt;
         let (calculation, verdict, inspected_only) = science::evaluate(
             binding?,
             &mut (self.evidence.horizon, bytes),
@@ -201,8 +194,8 @@ impl super::EvaluationContext<'_, '_> {
         claim: &Document,
         assessment: &mut super::Assessment,
     ) -> bool {
-        let out = &mut assessment.receipt;
         let run = (|| -> Result<_> {
+            let out = &mut assessment.trace.receipt;
             if *slot == Interpretation::Judgment {
                 ensure!(
                     out.notice_scan_complete()
@@ -219,34 +212,31 @@ impl super::EvaluationContext<'_, '_> {
             )?;
             out.dependencies.extend(&full.visited);
             let walk = independent.as_ref().unwrap_or(&full);
-            if let Some(&missing) = walk.frontier.keys().next() {
-                assessment.coverage_reasons.include_premises(walk);
+            if let Some(missing) = assessment.trace.record_gaps(walk) {
+                let out = &mut assessment.trace.receipt;
                 if out.judgment.is_some() && *slot != Interpretation::Judgment {
                     out.synthesis_frontier
                         .insert(id, walk.frontier.keys().copied().collect());
                 }
-                out.frontier.extend(walk.frontier.keys());
                 bail!(Problem::Unavailable(missing));
             }
-            let mut blocked = self.corrections_block(
-                id,
-                walk,
-                &mut Vec::new(),
-                out,
-                &mut assessment.withdrawals,
-            )?;
-            blocked |= self.challenged(
-                &claim.scope,
-                &walk.visited,
-                |_| [Default::default()],
-                out,
-                &mut assessment.withdrawals,
-            )?;
-            ensure!(!blocked, Problem::Challenged);
+            ensure!(
+                !self.blocked(
+                    id,
+                    walk,
+                    &claim.scope,
+                    Default::default(),
+                    &mut Vec::new(),
+                    &mut assessment.trace
+                )?,
+                Problem::Challenged
+            );
             Ok(())
         })();
         if let Err(error) = run {
-            assessment.interpretation_error(slot.role(), id, error);
+            assessment
+                .trace
+                .interpretation_error(slot.role(), id, error);
             return false;
         }
         true
@@ -260,7 +250,7 @@ impl super::EvaluationContext<'_, '_> {
         assessment: &mut super::Assessment,
         remaining: &mut usize,
     ) {
-        let out = &mut assessment.receipt;
+        let out = &mut assessment.trace.receipt;
         let role = slot.role();
         let mut available = *remaining;
         let run = (|| -> Result<_> {
@@ -302,18 +292,18 @@ impl super::EvaluationContext<'_, '_> {
                     }
                 }
             }
-            Err(error) => assessment.interpretation_error(role, id, error),
+            Err(error) => assessment.trace.interpretation_error(role, id, error),
         }
     }
 }
 
-impl super::Assessment {
+impl super::Trace {
     fn interpretation_error(&mut self, role: &str, id: Id, error: anyhow::Error) {
         let reason = error
             .downcast_ref::<Problem>()
             .copied()
             .unwrap_or(Problem::Invalid);
-        self.coverage_reasons.record_limit(id, reason);
+        self.coverage.record_limit(id, reason);
         let mut inputs = vec![id];
         inputs.extend(reason.input().filter(|input| *input != id));
         self.receipt.open(

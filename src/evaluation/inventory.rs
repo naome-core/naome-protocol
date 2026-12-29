@@ -251,8 +251,8 @@ impl ReadInventory {
         coverage: Option<&BTreeSet<PublicKey>>,
         mut cache: Option<&mut CoverageCache>,
     ) -> Result<()> {
-        let out = &mut assessment.receipt;
-        let reasons = &mut assessment.coverage_reasons;
+        let out = &mut assessment.trace.receipt;
+        let reasons = &mut assessment.trace.coverage;
         let bytes_left = &mut assessment.read_budget;
         if let Some((records, bytes)) = self.complete_scan
             && records <= query.budget

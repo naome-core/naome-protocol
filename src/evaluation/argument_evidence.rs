@@ -849,21 +849,25 @@ impl EvaluationContext<'_, '_> {
                             slot.insert(None);
                             continue;
                         }
-                        let mut out = Receipt::default();
-                        let mut proof = ArgumentEvidence::new(key, Some(arg), false, &out);
+                        let mut trace = super::Trace::default();
+                        let mut proof =
+                            ArgumentEvidence::new(key, Some(arg), false, &trace.receipt);
                         let (warrant, inspected_only) = self
                             .defined_rule(
                                 (claim, arg, self.bind_rule(claim, arg, key, remaining)),
                                 &mut proof,
-                                &mut out,
-                                (&mut Default::default(), &mut Default::default()),
+                                &mut trace,
                                 bytes,
                                 Some(&mut remaining),
                             )
                             .context("reassess the recorded scientific warrant")?;
                         slot.insert(Some((
                             warrant,
-                            CheckedBranches::Sources(proof.sources, out.branches, inspected_only),
+                            CheckedBranches::Sources(
+                                proof.sources,
+                                trace.receipt.branches,
+                                inspected_only,
+                            ),
                         )))
                     }
                 };

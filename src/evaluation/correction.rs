@@ -824,24 +824,34 @@ enum NoticeUse {
     Excluded,
 }
 
+/// Diagnostics and uses stay together until a witness has been selected.
+/// The query's budget and record cache never belong to a provisional witness.
 #[derive(Default)]
-pub(crate) struct WithdrawalChecks {
+pub(crate) struct Trace {
+    pub(crate) receipt: super::Receipt,
+    pub(super) coverage: super::AssessmentCoverage,
     withdrawals: BTreeMap<Id, BTreeMap<Id, NoticeUse>>,
-    // Keep diagnostics with the checked witnesses until the evaluator selects them.
-    pub(super) unresolved_notices: BTreeSet<Id>,
     // A report or interpretation can depend on a source outside every argument.
     pub(super) other_corrections: BTreeSet<Id>,
 }
 
-impl WithdrawalChecks {
-    pub(super) fn merge(&mut self, other: Self) {
-        self.unresolved_notices.extend(other.unresolved_notices);
+impl Trace {
+    /// A witness contributes notice checks, not its own argument tasks or standing.
+    pub(super) fn include_notices(&mut self, other: Self) {
+        self.receipt.checks.extend(other.receipt.checks);
+        self.receipt.dependencies.extend(other.receipt.dependencies);
+        self.receipt
+            .applicable_notices
+            .extend(other.receipt.applicable_notices);
+        self.coverage
+            .unresolved_notice
+            .extend(other.coverage.unresolved_notice);
+        self.other_corrections.extend(other.other_corrections);
         for (notice, premises) in other.withdrawals {
             for (target, usage) in premises {
                 self.include(notice, target, usage);
             }
         }
-        self.other_corrections.extend(other.other_corrections);
     }
 
     fn include(&mut self, notice: Id, target: Id, usage: NoticeUse) {
@@ -880,7 +890,7 @@ impl WithdrawalChecks {
         applicability: &WithdrawalApplicability,
     ) {
         if matches!(applicability, WithdrawalApplicability::Unknown(_)) {
-            self.unresolved_notices.insert(notice);
+            self.coverage.unresolved_notice.insert(notice);
         }
         self.record_exclusion(
             notice,

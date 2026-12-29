@@ -1,6 +1,6 @@
 use super::{
     Assessment, AssessmentCoverage, OpenTaskKey, OpenTasks, Query, ReadInventory, Receipt,
-    Standing, assess_with_inventory, receipt_document, validate_query,
+    Standing, assess_in, receipt_document, validate_query,
 };
 #[cfg(feature = "cli")]
 use crate::cli::{ArgumentRules, Quantity};
@@ -103,8 +103,8 @@ impl Assessment {
         if previous.is_empty() {
             return OpenTasks::default();
         }
-        let mut accounted: BTreeSet<_> = self.receipt.open_tasks.keys().cloned().collect();
-        for proof in &self.receipt.argument_evidence {
+        let mut accounted: BTreeSet<_> = self.trace.receipt.open_tasks.keys().cloned().collect();
+        for proof in &self.trace.receipt.argument_evidence {
             for review in &proof.reviews {
                 accounted.insert(OpenTaskKey::review_criterion(
                     review.argument,
@@ -114,7 +114,8 @@ impl Assessment {
                 ));
             }
         }
-        let complete = self.receipt.horizon_complete && self.receipt.frontier.is_empty();
+        let complete =
+            self.trace.receipt.horizon_complete && self.trace.receipt.frontier.is_empty();
         let mut carried = OpenTasks::default();
         for (key, message) in previous.iter() {
             if accounted.contains(key) {
@@ -167,7 +168,8 @@ pub(crate) fn rebuild_receipt(
         "receipt horizon differs from the pinned head"
     );
     recorded.transcript()?;
-    let assessment = assess_with_inventory(store, historical, &query, inventory);
+    let view = InventoryReader::materialized(store, historical);
+    let assessment = assess_in(&view, &query, inventory, None);
     let predecessor = recorded.optional("reassessed-from")?;
     let carried_open_tasks = if let Some(predecessor) = predecessor {
         let prior = store.read(historical, predecessor, "read")?;
@@ -180,13 +182,8 @@ pub(crate) fn rebuild_receipt(
     } else {
         OpenTasks::default()
     };
-    let Assessment {
-        receipt,
-        coverage_reasons,
-        mut read_budget,
-        ..
-    } = assessment;
-    let view = InventoryReader::materialized(store, historical);
+    let mut read_budget = assessment.read_budget;
+    let receipt = assessment.trace.receipt;
     let document = receipt_document(
         &view,
         pinned_head,
@@ -201,7 +198,7 @@ pub(crate) fn rebuild_receipt(
         head: pinned_head,
         predecessor,
         receipt,
-        coverage_reasons,
+        coverage_reasons: assessment.trace.coverage,
         bytes_left: read_budget.remaining(),
         identity,
         carried_open_tasks,
@@ -504,7 +501,7 @@ impl Archive {
                 &mut assessment,
                 Some((previous, &carried_open_tasks)),
             )?;
-            let receipt = assessment.receipt;
+            let receipt = assessment.trace.receipt;
             let mut new_open_tasks = receipt.open_tasks.clone();
             new_open_tasks
                 .0
@@ -523,7 +520,7 @@ impl Archive {
                 new_open_tasks,
                 cleared_open_tasks,
                 receipt,
-                coverage_reasons: assessment.coverage_reasons,
+                coverage_reasons: assessment.trace.coverage,
                 carried_open_tasks,
             })
         })
