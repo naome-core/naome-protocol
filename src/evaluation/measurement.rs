@@ -394,6 +394,9 @@ impl EvaluationContext<'_, '_> {
             };
             let first = first.context("no admissible calibration signature")?;
             let mut impacts = Vec::new();
+            let mut intact = |sig, report, trace: &mut Trace| {
+                self.correction_warrant_intact([id, sig, report], &mut impacts, measurement, trace)
+            };
             // The linked identity check must name the actual witness, even
             // when the subsequent laboratory evidence check fails.
             let mut alternatives = Vec::new();
@@ -404,23 +407,11 @@ impl EvaluationContext<'_, '_> {
                 && let Ok(report) = n.one("evidence")
             {
                 std::iter::once(first).chain(signatures).find_map(|sig| {
-                    let mut trial = Trace::default();
-                    if matches!(
-                        self.correction_warrant_intact(
-                            [id, sig, report],
-                            &mut impacts,
-                            measurement,
-                            &mut trial
-                        ),
-                        Ok(true)
-                    ) {
-                        Some((sig, trial))
-                    } else {
-                        if sig != first {
-                            alternatives.push(sig);
-                        }
-                        None
+                    let trial = Trace::trial(|attempt| intact(sig, report, attempt));
+                    if trial.is_none() && sig != first {
+                        alternatives.push(sig);
                     }
+                    trial.map(|trace| (sig, trace))
                 })
             } else {
                 None
@@ -472,12 +463,7 @@ impl EvaluationContext<'_, '_> {
                 // A sole signer needs no selection. When all fail, preserve
                 // the complete diagnostics and coverage of every failed route.
                 for sig in std::iter::once(first).chain(alternatives) {
-                    if self.correction_warrant_intact(
-                        [id, sig, report],
-                        &mut impacts,
-                        measurement,
-                        trace,
-                    )? {
+                    if intact(sig, report, trace)? {
                         branches.push(id);
                         break;
                     }

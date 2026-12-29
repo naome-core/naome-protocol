@@ -341,8 +341,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                 }
                 break;
             }
-            let mut trial = Trace::default();
-            if matches!(check(&mut trial), Ok(false)) {
+            if let Some(trial) = Trace::trial(|attempt| Ok(!check(attempt)?)) {
                 trace.include_notices(trial);
                 return Ok(Some(signature));
             }

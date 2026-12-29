@@ -832,6 +832,13 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
+    /// An alternative can fail or be indeterminate without contaminating
+    /// the selected witness. Only the final decision owns diagnostics.
+    pub(super) fn trial(check: impl FnOnce(&mut Self) -> Result<bool>) -> Option<Self> {
+        let mut trial = Self::default();
+        matches!(check(&mut trial), Ok(true)).then_some(trial)
+    }
+
     /// A witness contributes notice checks, not its own argument tasks or standing.
     pub(super) fn include_notices(&mut self, other: Self) {
         self.receipt.checks.extend(other.receipt.checks);
