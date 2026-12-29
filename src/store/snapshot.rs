@@ -496,7 +496,8 @@ impl<'a> InventoryReader<'a> {
 
     /// One ordered traversal for both snapshot representations. Keep the traversal
     /// tree separate because the visitor can resolve records in this same inventory.
-    fn visit_records(
+    /// A nonempty position must already be authorized at this horizon.
+    pub(super) fn visit_records(
         &self,
         after: Option<Id>,
         mut visit: impl FnMut(Id) -> Result<bool>,

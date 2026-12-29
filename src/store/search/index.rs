@@ -6,10 +6,7 @@ use super::{
 };
 use crate::{
     profile::{Document, Kind},
-    store::{
-        Archive, ArchiveLimits, InventoryBudgetExceeded, InventoryReader, ReadBudget,
-        custody::tree::Tree,
-    },
+    store::{Archive, ArchiveLimits, InventoryBudgetExceeded, ReadBudget, custody::tree::Tree},
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
@@ -332,7 +329,7 @@ impl Archive {
             let limits = ArchiveLimits::default();
             let mut budget = ReadBudget::new(usize::try_from(limits.bytes)?);
             let mut add = |id| {
-                if let Some(doc) = index_document(&view, &mut budget, id)? {
+                if let Some(doc) = indexable(view.read_bounded(id, &mut budget))? {
                     postings.document(&doc, id)?;
                     // Complete public inventories already have authenticated
                     // backlinks. Index only readable endpoints on other cuts.
@@ -340,16 +337,12 @@ impl Archive {
                         if !reverse && link.target.is_record() {
                             continue;
                         }
-                        match view.readable_bounded(link.target, &mut budget) {
-                            Ok(()) if link.target.is_record() => {
+                        match indexable(view.readable_bounded(link.target, &mut budget))? {
+                            Some(()) if link.target.is_record() => {
                                 postings.insert(format!("r/{}/", link.target), id)?;
                             }
-                            Ok(()) => {}
-                            Err(e) if e.is::<InventoryBudgetExceeded>() => {
-                                return Err(SearchError::SearchLimit.into());
-                            }
-                            Err(e) if e.is::<rusqlite::Error>() => return Err(e),
-                            Err(_) => report.limited = true,
+                            Some(()) => {}
+                            None => report.limited = true,
                         }
                     }
                     report.indexed += 1;
@@ -395,16 +388,13 @@ impl Archive {
     }
 }
 
-fn index_document(
-    view: &InventoryReader<'_>,
-    budget: &mut ReadBudget,
-    id: Id,
-) -> Result<Option<Document>> {
-    match view.read_bounded(id, budget) {
+// Only readable inputs enter the projection. Unavailable inputs leave
+// a coverage gap, while exhausted work or storage failures abort publication.
+fn indexable<T>(read: Result<T>) -> Result<Option<T>> {
+    match read {
         Ok(doc) => Ok(Some(doc)),
         Err(error) if error.is::<InventoryBudgetExceeded>() => Err(SearchError::SearchLimit.into()),
         Err(error) if error.is::<rusqlite::Error>() => Err(error),
-        // A missing, unsupported or withheld input cannot support a negative claim.
         Err(_) => Ok(None),
     }
 }

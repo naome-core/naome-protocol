@@ -357,6 +357,50 @@ fn exact_decimal_boundaries_do_not_round_or_expand_exponents() -> Result<()> {
 }
 
 #[test]
+fn nested_rust_and_json_predicates_share_the_same_values_and_positions() -> Result<()> {
+    let db = Archive::memory()?;
+    let make = |number: &str| -> Result<_> {
+        let mut literal = serde_json::Map::new();
+        literal.insert("$serde_json::private::Number".into(), json!("17"));
+        literal.insert(
+            "data".into(),
+            Value::Array(vec![Value::Number(number.parse()?)]),
+        );
+        Ok(Value::Object(literal))
+    };
+    let add = |value| {
+        let mut fields = serde_json::Map::new();
+        fields.insert("state".into(), value);
+        record(&db, Kind::Occurrence, "case", Value::Object(fields), vec![])
+    };
+    let expected = add(make("1.0")?)?;
+    add(make("1")?)?;
+    add(make("1.0000000000000000000001")?)?;
+    let head = db.snapshot_id("fields", Default::default())?;
+    let query = SearchQuery::new(Filter::All(vec![
+        Filter::Not(Box::new(Filter::Subject("missing".into()))),
+        Filter::Any(vec![Filter::Field(FieldFilter {
+            path: vec![FieldPart::Key("state".into())],
+            test: FieldTest::Eq(make("1.000e+0")?),
+        })]),
+    ]));
+    let wire: SearchQuery = serde_json::from_str(
+        r#"{"filter":{"all":[{"not":{"subject":"missing"}},
+        {"any":[{"field":{"test":{"eq":{"data":[1.0],"$serde_json::private::Number":"17"}},"path":["state"]}}]}]}}"#,
+    )?;
+    assert_eq!(query.identity()?, wire.identity()?);
+    let from_wire = db.search_inventory(head, &wire, None)?;
+    assert_eq!(ids(&from_wire.hits), [expected].into());
+    assert_eq!(from_wire.hits[0].matched, [1, 4]);
+    db.index_search(head, false)?;
+    assert_eq!(
+        collect(&db, head, &query, SearchIndex::Ready)?,
+        from_wire.hits
+    );
+    Ok(())
+}
+
+#[test]
 fn method_pairs_witnesses_corrections_and_independent_changes_follow_the_graph() -> Result<()> {
     let db = Archive::memory()?;
     let a = record(&db, Kind::Profile, "sensor", json!({}), vec![])?;

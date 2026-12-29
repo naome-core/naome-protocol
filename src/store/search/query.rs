@@ -310,27 +310,6 @@ impl FieldFilter {
 }
 
 impl Filter {
-    // Rust callers may construct an arbitrary-precision Value directly.
-    // Compare the same canonical decimals as the JSON adapter and cursor.
-    pub(super) fn normalize(&mut self) -> Result<()> {
-        match self {
-            Self::All(nodes) | Self::Any(nodes) => {
-                nodes.iter_mut().try_for_each(Self::normalize)?
-            }
-            Self::Not(child)
-            | Self::Link(LinkFilter {
-                filter: Some(child),
-                ..
-            }) => child.normalize()?,
-            Self::Field(FieldFilter {
-                test: FieldTest::Eq(value),
-                ..
-            }) => unique_json::normalize(value)?,
-            _ => {}
-        }
-        Ok(())
-    }
-
     fn validate(&self, depth: usize, total: &mut usize) -> Result<()> {
         *total += 1;
         ensure!(
@@ -409,8 +388,16 @@ impl SearchQuery {
 
     /// The page size and per-call work allowances can change between pages.
     pub fn identity(&self) -> Result<Id> {
+        Ok(self.canonical_filter()?.0)
+    }
+
+    // Bind what we evaluate, including exact decimal literals supplied
+    // directly by Rust callers, to the same canonical value as the cursor.
+    pub(super) fn canonical_filter(&self) -> Result<(Id, Value)> {
         self.validate()?;
-        let data = serde_json::to_value(("structural-search", &self.filter, self.since))?;
-        Ok(Id::blob(&unique_json::canonical_bytes(data)?))
+        let mut filter = serde_json::to_value(&self.filter)?;
+        unique_json::normalize(&mut filter)?;
+        let bytes = serde_json::to_vec(&("structural-search", &filter, self.since))?;
+        Ok((Id::blob(&bytes), filter))
     }
 }

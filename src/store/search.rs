@@ -17,7 +17,7 @@ use crate::{
     wire::Id,
 };
 use anyhow::{Context, Result, ensure};
-use planner::Planner;
+use planner::{Batch, Planner};
 use serde::Serialize;
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -135,6 +135,7 @@ impl Filter {
 
 struct Search<'view, 'db> {
     plan: Planner<'view, 'db>,
+    query: &'view SearchQuery,
     prior: Option<(InventoryReader<'db>, ReadBudget)>,
     steps: usize,
     bytes: ReadBudget,
@@ -190,9 +191,11 @@ impl Archive {
         after: Option<SearchCursor>,
         use_index: bool,
     ) -> Result<SearchPage> {
-        let identity = query.identity()?;
-        let query = &mut query.clone();
-        query.filter.normalize()?;
+        let (identity, filter) = query.canonical_filter()?;
+        let query = &SearchQuery {
+            filter: serde_json::from_value(filter)?,
+            ..*query
+        };
         self.with_read_view(|| {
             let view = self.inventory_reader(head)?;
             let bytes = ReadBudget::new(query.byte_limit);
@@ -261,6 +264,7 @@ impl Archive {
             limited |= plan.root.is_some_and(|r| r.limited);
             let mut search = Search {
                 plan,
+                query,
                 prior,
                 steps: query.budget,
                 bytes,
@@ -282,30 +286,7 @@ impl Archive {
                     after: None,
                 },
             };
-            let scan = if let Some(batch) = batch {
-                batch
-                    .ids
-                    .into_iter()
-                    .try_for_each(|id| search.candidate(query, id))
-                    .and_then(|_| {
-                        if batch.more {
-                            Err(SearchStop::Page.into())
-                        } else {
-                            Ok(())
-                        }
-                    })
-            } else {
-                view.scan_records(
-                    cursor.map(|record| super::RecordCursor { head, record }),
-                    usize::MAX,
-                    |id| {
-                        search.candidate(query, id)?;
-                        Ok(true)
-                    },
-                )
-                .map(|_| ())
-            };
-            if let Err(error) = scan {
+            if let Err(error) = search.scan(batch, cursor) {
                 let Some(&stop) = error.downcast_ref::<SearchStop>() else {
                     return Err(error);
                 };
@@ -324,7 +305,37 @@ impl Archive {
     }
 }
 
+impl SearchPage {
+    // The evaluator reports unreadable content as a coverage gap, but a
+    // budget stop must retry the same candidate, including its inputs.
+    fn available<T>(&mut self, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.is::<InventoryBudgetExceeded>() => Err(SearchStop::Bytes.into()),
+            Err(_) => {
+                self.limited = true;
+                Ok(None)
+            }
+        }
+    }
+}
+
 impl Search<'_, '_> {
+    fn scan(&mut self, batch: Option<Batch>, cursor: Option<Id>) -> Result<()> {
+        if let Some(batch) = batch {
+            for id in batch.ids {
+                self.candidate(id)?;
+            }
+            ensure!(!batch.more, SearchStop::Page);
+            Ok(())
+        } else {
+            self.plan.view.visit_records(cursor, |id| {
+                self.candidate(id)?;
+                Ok(true)
+            })
+        }
+    }
+
     fn visible(&mut self, id: Id) -> Result<bool> {
         match self.plan.view.readable_bounded(id, &mut self.permissions) {
             Ok(()) => Ok(true),
@@ -353,15 +364,9 @@ impl Search<'_, '_> {
         if let Some(doc) = self.cache.get(&id) {
             return Ok(Some(doc.clone()));
         }
-        let doc = match self.plan.view.read_bounded(id, &mut self.bytes) {
-            Ok(doc) => Rc::new(doc),
-            Err(error) if error.is::<InventoryBudgetExceeded>() => {
-                return Err(SearchStop::Bytes.into());
-            }
-            Err(_) => {
-                self.page.limited = true;
-                return Ok(None);
-            }
+        let read = self.plan.view.read_bounded(id, &mut self.bytes);
+        let Some(doc) = self.page.available(read)?.map(Rc::new) else {
+            return Ok(None);
         };
         if self.cache.len() == 64 {
             self.cache.clear();
@@ -370,7 +375,7 @@ impl Search<'_, '_> {
         Ok(Some(doc))
     }
 
-    fn candidate(&mut self, query: &SearchQuery, id: Id) -> Result<()> {
+    fn candidate(&mut self, id: Id) -> Result<()> {
         if !id.is_record() {
             return Ok(());
         }
@@ -382,7 +387,7 @@ impl Search<'_, '_> {
         {
             return Ok(());
         }
-        if self.page.hits.len() == query.limit {
+        if self.page.hits.len() == self.query.limit {
             return Err(SearchStop::Page.into());
         }
         let Some(doc) = self.document(id)? else {
@@ -401,7 +406,7 @@ impl Search<'_, '_> {
                 Err(_) => return Err(super::ArchiveError::ArchiveReadFailed.into()),
             }
         }
-        if !skip && let Some(proof) = self.evaluate(&query.filter, 0, id, &doc)? {
+        if !skip && let Some(proof) = self.evaluate(&self.query.filter, 0, id, &doc)? {
             let label = |s: &str| (s.len() <= LABEL_BYTES).then(|| s.to_owned());
             self.page.hits.push(SearchHit {
                 id,
@@ -485,29 +490,29 @@ impl Search<'_, '_> {
                 continue;
             }
             let target = edge.target;
-            let filter = link.filter.as_deref();
-            let witness = if inbound.is_some() {
-                self.endpoint(filter, clause + 1, owner, doc)?
+            let peer;
+            let (id, endpoint) = if inbound.is_some() {
+                (owner, Some(doc))
             } else if target.is_record() {
-                let Some(peer) = self.document(target)? else {
+                let Some(record) = self.document(target)? else {
                     continue;
                 };
-                self.endpoint(filter, clause + 1, target, &peer)?
+                peer = record;
+                (target, Some(peer.as_ref()))
             } else {
-                match self.plan.view.resolve_bounded(target, &mut self.bytes) {
-                    Ok(_) => match filter {
-                        None => Some(Proof::default()),
-                        Some(Filter::Id(id)) if target == *id => Some(Proof::single(clause + 1)),
-                        _ => None,
-                    },
-                    Err(error) if error.is::<InventoryBudgetExceeded>() => {
-                        return Err(SearchStop::Bytes.into());
-                    }
-                    Err(_) => {
-                        self.page.limited = true;
-                        None
-                    }
+                let read = self.plan.view.resolve_bounded(target, &mut self.bytes);
+                if self.page.available(read)?.is_none() {
+                    continue;
                 }
+                (target, None)
+            };
+            let witness = match (link.filter.as_deref(), endpoint) {
+                (None, _) => Some(Proof::default()),
+                (Some(filter), Some(doc)) => self.evaluate(filter, clause + 1, id, doc)?,
+                (Some(Filter::Id(wanted)), None) if *wanted == id => {
+                    Some(Proof::single(clause + 1))
+                }
+                _ => None,
             };
             if let Some(mut found) = witness {
                 found.links.insert(
@@ -525,19 +530,6 @@ impl Search<'_, '_> {
         Ok(None)
     }
 
-    fn endpoint(
-        &mut self,
-        filter: Option<&Filter>,
-        clause: usize,
-        id: Id,
-        doc: &Document,
-    ) -> Result<Option<Proof>> {
-        match filter {
-            Some(f) => self.evaluate(f, clause, id, doc),
-            None => Ok(Some(Proof::default())),
-        }
-    }
-
     fn incoming(&mut self, link: &LinkFilter, clause: usize, target: Id) -> Result<Option<Proof>> {
         let visit = |search: &mut Self, id: Id| -> Result<_> {
             if !id.is_record() {
@@ -553,7 +545,7 @@ impl Search<'_, '_> {
             let count = self.steps.clamp(1, 64);
             let Some(ids) = self.plan.incoming(target, after, count)? else {
                 let mut witness = None;
-                self.plan.view.scan_records(None, usize::MAX, |id| {
+                self.plan.view.visit_records(None, |id| {
                     if self.visible(id)? {
                         witness = visit(self, id)?;
                     }

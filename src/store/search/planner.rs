@@ -22,6 +22,18 @@ impl Batch {
         Self { ids, more }
     }
 
+    // A missing seed is unconstrained, an empty seed exhausts the intersection.
+    fn all(seeds: impl Iterator<Item = Result<Option<Self>>>) -> Result<Option<Self>> {
+        let mut batch = None;
+        for seed in seeds {
+            batch = Self::intersect(batch, seed?);
+            if batch.as_ref().is_some_and(|b| b.ids.is_empty()) {
+                break;
+            }
+        }
+        Ok(batch)
+    }
+
     fn intersect(best: Option<Self>, next: Option<Self>) -> Option<Self> {
         match (best, next) {
             (None, other) | (other, None) => other,
@@ -65,6 +77,16 @@ impl Batch {
     }
 }
 
+// All probes of a predicate use the same ordered window. An endpoint
+// starts at the beginning of that index and cannot expand a second link.
+#[derive(Clone, Copy)]
+struct Probe {
+    root: Id,
+    after: Option<Id>,
+    limit: usize,
+    expand: bool,
+}
+
 pub(super) struct Planner<'a, 'db> {
     pub view: &'a InventoryReader<'db>,
     pub tree: Tree<'db>,
@@ -85,7 +107,13 @@ impl Planner<'_, '_> {
             return Ok(None);
         };
         let limit = MAX_PROBE.min(budget);
-        let mut batch = self.seed(root, filter, after, limit, true)?;
+        let probe = Probe {
+            root: root.id,
+            after,
+            limit,
+            expand: true,
+        };
+        let mut batch = self.seed(probe, filter)?;
         if let Some(since) = complete_since
             && !root.limited
             && batch.as_ref().is_none_or(|b| b.more || b.ids.len() > 64)
@@ -106,7 +134,7 @@ impl Planner<'_, '_> {
                 batch = Batch::intersect(batch, Some(Batch::sorted(ids, limit)));
             }
         }
-        let batch = batch.map_or_else(|| self.posting(root, "d/", after, limit), Ok)?;
+        let batch = batch.map_or_else(|| self.posting(probe, "d/"), Ok)?;
         Ok(Some(batch))
     }
 
@@ -129,92 +157,60 @@ impl Planner<'_, '_> {
         ))
     }
 
-    fn posting(
-        &mut self,
-        root: index::Root,
-        prefix: &str,
-        after: Option<Id>,
-        limit: usize,
-    ) -> Result<Batch> {
-        let ids = self.tree.prefix_after(root.id, prefix, after, limit + 1)?;
-        Ok(Batch::sorted(ids, limit))
+    fn posting(&mut self, probe: Probe, prefix: &str) -> Result<Batch> {
+        let ids = self
+            .tree
+            .prefix_after(probe.root, prefix, probe.after, probe.limit + 1)?;
+        Ok(Batch::sorted(ids, probe.limit))
     }
 
     /// Range values are not in record order. A truncated range must fall
     /// back to another seed, never page through the sorted prefix of that set.
-    fn range(
-        &mut self,
-        root: index::Root,
-        lo: &str,
-        hi: &str,
-        after: Option<Id>,
-        limit: usize,
-    ) -> Result<Option<Batch>> {
-        let mut ids = self.tree.range(root.id, lo, |key| key < hi, limit + 1)?;
-        if ids.len() > limit {
+    fn range(&mut self, probe: Probe, lo: &str, hi: &str) -> Result<Option<Batch>> {
+        let mut ids = self
+            .tree
+            .range(probe.root, lo, |key| key < hi, probe.limit + 1)?;
+        if ids.len() > probe.limit {
             return Ok(None);
         }
-        ids.retain(|&id| Some(id) > after);
+        ids.retain(|&id| Some(id) > probe.after);
         ids.sort_unstable();
         ids.dedup();
         Ok(Some(Batch { ids, more: false }))
     }
 
-    fn text(
-        &mut self,
-        root: index::Root,
-        test: &TextTest,
-        after: Option<Id>,
-        limit: usize,
-    ) -> Result<Option<Batch>> {
-        let mut best = None;
+    fn text(&mut self, probe: Probe, test: &TextTest) -> Result<Option<Batch>> {
         let words = test.words();
+        if matches!(test, TextTest::Prefix(_)) {
+            let key = index::word_key(&words[0]);
+            return self.range(probe, &key, &format!("{key}~"));
+        }
+        let mut exact = |key: String| self.posting(probe, &key).map(Some);
         if matches!(test, TextTest::Phrase(_)) && words.len() > 1 {
-            for pair in words.windows(2) {
-                let key = index::pair_key(&pair[0], &pair[1]);
-                best = Batch::intersect(best, Some(self.posting(root, &key, after, limit)?));
-                if best.as_ref().is_some_and(|b| b.ids.is_empty()) {
-                    break;
-                }
-            }
-            return Ok(best);
+            Batch::all(
+                words
+                    .windows(2)
+                    .map(|w| exact(index::pair_key(&w[0], &w[1]))),
+            )
+        } else {
+            Batch::all(words.iter().map(|w| exact(index::word_key(w) + "/")))
         }
-        for word in words {
-            let key = index::word_key(&word);
-            if matches!(test, TextTest::Prefix(_)) {
-                return self.range(root, &key, &format!("{key}~"), after, limit);
-            }
-            best = Batch::intersect(best, Some(self.posting(root, &(key + "/"), after, limit)?));
-            if best.as_ref().is_some_and(|b| b.ids.is_empty()) {
-                break;
-            }
-        }
-        Ok(best)
     }
 
-    fn seed(
-        &mut self,
-        root: index::Root,
-        filter: &Filter,
-        after: Option<Id>,
-        limit: usize,
-        expand: bool,
-    ) -> Result<Option<Batch>> {
+    fn listed(&mut self, probe: Probe, id: Id) -> Result<bool> {
+        Ok(id.is_record() && self.tree.get(probe.root, &format!("d/{id}"))? == Some(id))
+    }
+
+    fn seed(&mut self, probe: Probe, filter: &Filter) -> Result<Option<Batch>> {
+        let Probe { after, limit, .. } = probe;
         let prefix = match filter {
             Filter::All(nodes) => {
-                let mut best = None;
-                for child in nodes {
-                    best = Batch::intersect(best, self.seed(root, child, after, limit, expand)?);
-                    if best.as_ref().is_some_and(|b| b.ids.is_empty()) {
-                        break;
-                    }
-                }
-                return Ok(best);
+                return Batch::all(nodes.iter().map(|child| self.seed(probe, child)));
             }
             Filter::Any(nodes) => {
                 let mut batch = Batch::default();
                 for child in nodes {
-                    let Some(set) = self.seed(root, child, after, limit, expand)? else {
+                    let Some(set) = self.seed(probe, child)? else {
                         return Ok(None);
                     };
                     batch = batch.union(set, limit);
@@ -222,9 +218,7 @@ impl Planner<'_, '_> {
                 return Ok(Some(batch));
             }
             Filter::Id(id) => {
-                let listed =
-                    id.is_record() && self.tree.get(root.id, &format!("d/{id}"))? == Some(*id);
-                let ids = (listed && Some(*id) > after)
+                let ids = (self.listed(probe, *id)? && Some(*id) > after)
                     .then_some(*id)
                     .into_iter()
                     .collect();
@@ -233,12 +227,12 @@ impl Planner<'_, '_> {
             Filter::Kind(k) => index::kind_key(*k),
             Filter::Subject(s) => index::label_key("s", s),
             Filter::Scope(s) => index::label_key("p", s),
-            Filter::Text(t) => return self.text(root, t, after, limit),
+            Filter::Text(t) => return self.text(probe, t),
             Filter::Field(f) => match &f.test {
                 FieldTest::Eq(v) if !v.is_object() && !v.is_array() => {
                     index::equal_key(&f.path, v)?
                 }
-                FieldTest::Text(t) => return self.text(root, t, after, limit),
+                FieldTest::Text(t) => return self.text(probe, t),
                 FieldTest::Range(r) => {
                     let prefix = index::number_prefix(&f.path)?;
                     let (lo, hi) = r.bounds()?;
@@ -250,26 +244,27 @@ impl Planner<'_, '_> {
                         "{prefix}{}~",
                         index::number_bucket(hi.as_deref().unwrap_or(""))
                     );
-                    return self.range(root, &lo, &hi, after, limit);
+                    return self.range(probe, &lo, &hi);
                 }
                 _ => return Ok(None),
             },
-            Filter::Link(link) if expand => {
-                // A fixed endpoint can also be a readable blob. For a structural
-                // predicate only a readable research document can be its witness.
-                let Some(endpoint) = &link.filter else {
+            Filter::Link(link) if probe.expand => {
+                let Some(endpoint) = link.filter.as_deref() else {
                     return Ok(None);
                 };
-                let targets = match endpoint.as_ref() {
-                    Filter::Id(id) if !id.is_record() && link.direction == Direction::Out => {
-                        // Only the evaluator can check a payload's current grant
-                        // and bytes within the shared read budget.
-                        return Ok(None);
-                    }
-                    _ => match self.seed(root, endpoint, None, limit, false)? {
-                        Some(batch) => batch,
-                        None => return Ok(None),
-                    },
+                // Only the evaluator can check payload grants and bytes.
+                if link.direction == Direction::Out
+                    && matches!(endpoint, Filter::Id(id) if !id.is_record())
+                {
+                    return Ok(None);
+                }
+                let start = Probe {
+                    after: None,
+                    expand: false,
+                    ..probe
+                };
+                let Some(targets) = self.seed(start, endpoint)? else {
+                    return Ok(None);
                 };
                 if targets.more || targets.ids.len() > 16 {
                     return Ok(None);
@@ -295,10 +290,7 @@ impl Planner<'_, '_> {
                             }
                             let mut visible = Vec::new();
                             for id in rows {
-                                if id.is_record()
-                                    && Some(id) > after
-                                    && self.tree.get(root.id, &format!("d/{id}"))? == Some(id)
-                                {
+                                if Some(id) > after && self.listed(probe, id)? {
                                     visible.push(id);
                                 }
                             }
@@ -311,6 +303,6 @@ impl Planner<'_, '_> {
             }
             Filter::Link(_) | Filter::Not(_) => return Ok(None),
         };
-        Ok(Some(self.posting(root, &prefix, after, limit)?))
+        Ok(Some(self.posting(probe, &prefix)?))
     }
 }
