@@ -1,5 +1,5 @@
 //! Interpret the signed log under the programs committed before observation.
-use super::{Calculation, Document, Engine, Inputs, Members, Problem::*};
+use super::{Calculation, Document, Engine, Members, Problem::*};
 use crate::{
     comparison::TrialRejection::{IncompleteStudy, InvalidStudySelection},
     store::{InventoryReader, ReadBudget},
@@ -31,17 +31,9 @@ pub(crate) fn compare_evidence(
         bytes,
     )?);
     let mut reader = (horizon, bytes);
-    let mut engine = Engine::new(
-        Inputs {
-            docs: &docs,
-            reader: Some(&mut reader),
-        },
-        super::Grants::read(policy)?,
-        plan,
-        budget,
-    );
+    let mut engine =
+        Engine::new(&docs, super::Grants::read(policy)?, plan, budget).reading(&mut reader);
     let program = engine.function(method, 0)?;
-    ensure!(program.signature.predicate.is_none(), Incompatible);
     let result = engine.apply_bound(&program, inputs, None, 0)?;
     ensure!(
         result.closed() || result == super::Value::Unknown,
@@ -68,15 +60,7 @@ pub(crate) fn compare_study(
     roots.extend(check);
     roots.extend(criterion);
     let docs = super::load_inputs(sealed, &roots, budget, bytes)?;
-    let mut engine = Engine::new(
-        Inputs {
-            docs: &docs,
-            reader: None,
-        },
-        super::Grants::read(policy)?,
-        plan,
-        budget,
-    );
+    let mut engine = Engine::new(&docs, super::Grants::read(policy)?, plan, budget);
     let mut program = engine.function(check.unwrap_or(method), 0)?;
     // Irregular studies supply the complete canonical log to both programs.
     // A regular schedule can instead bind a typed sequence per named arm.

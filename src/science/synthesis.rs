@@ -1,9 +1,6 @@
 //! Interpret checked arguments as an additional measurement or as a typed judgment.
 //! Fact labels come from the current assessment, never from a supplied transcript.
-use super::{
-    Calculation, Document, Engine, Id, Inputs, Kind, MAX_ITEMS, Members, Problem::*, Type, Value,
-    label,
-};
+use super::{Calculation, Engine, Id, Kind, MAX_ITEMS, Members, Problem::*, Type, Value, label};
 use crate::evaluation::{ArgumentEvidence, Receipt, ReceiptBranch};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -263,19 +260,16 @@ impl Engine<'_> {
 
 /// Bind every selected argument once by name. Reversing query order cannot
 /// silently change which argument is assigned to a program parameter.
-pub(crate) fn synthesize<'a, 'r>(
-    inputs: Inputs<'a>,
-    grants: std::rc::Rc<super::Grants>,
-    claim: &'a Document,
+pub(crate) fn synthesize<'r>(
+    mut engine: Engine<'_>,
     derivation: Id,
     receipt: &'r Receipt,
     checked: &BTreeSet<Id>,
-    (budget, remaining): (usize, &mut usize),
+    remaining: &mut usize,
 ) -> Result<Synthesis> {
-    let mut engine = Engine::new(inputs, grants, claim, budget);
     let document = engine.document(derivation)?;
     ensure!(document.kind == Kind::Derivation, Invalid);
-    ensure!(document.same_context(claim), OutsideScope);
+    ensure!(document.same_context(engine.target), OutsideScope);
     engine.data_fields(document, &["facts", "all_arguments"])?;
     let all: bool = document
         .field_or_default("all_arguments")

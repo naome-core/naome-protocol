@@ -83,6 +83,15 @@ impl super::EvaluationContext<'_, '_> {
         Ok(())
     }
 
+    fn engine<'a>(&'a self, claim: &'a Document, budget: usize) -> Result<science::Engine<'a>> {
+        Ok(science::Engine::new(
+            &self.evidence.inventory.documents,
+            self.science_grants()?,
+            claim,
+            budget,
+        ))
+    }
+
     pub(super) fn bind_rule<'a>(
         &'a self,
         claim: &'a Document,
@@ -90,14 +99,7 @@ impl super::EvaluationContext<'_, '_> {
         id: Id,
         budget: usize,
     ) -> Result<science::BoundRule<'a>> {
-        science::bind_rule(
-            &self.evidence.inventory.documents,
-            self.policy_part(&self.grants, science::Grants::read)?
-                .clone(),
-            claim,
-            (argument, id),
-            budget,
-        )
+        science::bind_rule(self.engine(claim, budget)?, argument, id)
     }
 
     pub(super) fn defined_rule(
@@ -262,18 +264,14 @@ impl super::EvaluationContext<'_, '_> {
         let role = slot.role();
         let mut available = *remaining;
         let run = (|| -> Result<_> {
+            let mut reader = (self.evidence.horizon, &mut assessment.read_budget);
+            let engine = self.engine(claim, self.argument_budget)?;
             let interpretation = science::synthesize(
-                science::Inputs {
-                    docs: &self.evidence.inventory.documents,
-                    reader: Some(&mut (self.evidence.horizon, &mut assessment.read_budget)),
-                },
-                self.policy_part(&self.grants, science::Grants::read)?
-                    .clone(),
-                claim,
+                engine.reading(&mut reader),
                 id,
                 out,
                 &assessment.checked_arguments,
-                (self.argument_budget, &mut available),
+                &mut available,
             )?;
             // Named judgments are nested one level deeper in the interpretations map.
             let enclosing = 5 + usize::from(matches!(slot, Interpretation::Named(_)));

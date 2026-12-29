@@ -64,10 +64,8 @@ impl Archive {
                 Problem::InvalidProposals(request.generator)
             );
             let (plans, calculation) = science::generate_plans(
-                science::Inputs {
-                    docs: &docs,
-                    reader: Some(&mut (&inventory, &mut bytes)),
-                },
+                &docs,
+                &mut (&inventory, &mut bytes),
                 &grants,
                 question,
                 request,

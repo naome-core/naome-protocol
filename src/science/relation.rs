@@ -1,8 +1,7 @@
 //! A relation interprets an existing directed edge. Matching it never creates
 //! an edge, an authority, a scientific warrant or a new access grant.
 use super::{
-    Bindings, Document, Documents, Engine, Fraction, Id, Inputs, Kind, Problem::*, Type, Value,
-    label,
+    Bindings, Document, Documents, Engine, Fraction, Id, Kind, Problem::*, Type, Value, label,
 };
 use crate::profile::Link;
 use anyhow::{Context, Result, bail, ensure};
@@ -297,12 +296,7 @@ impl<'a> Relations<'a> {
         budget: usize,
     ) -> Result<Self> {
         let grants = super::Grants::read(policy)?;
-        let mut engine = Engine::new(
-            Inputs { docs, reader: None },
-            grants.clone(),
-            target,
-            budget,
-        );
+        let mut engine = Engine::new(docs, grants.clone(), target, budget);
         let mut by_role = BTreeMap::<_, Vec<_>>::new();
         for &id in &grants.relations {
             let relation = engine.definition(id, 0)?.relation()?;
@@ -351,15 +345,8 @@ impl<'a> Relations<'a> {
                     return Err(error);
                 }
             };
-            let mut reader = Engine::new(
-                Inputs {
-                    docs: &docs,
-                    reader: None,
-                },
-                engine.grants.clone(),
-                engine.target,
-                engine.budget,
-            );
+            let mut reader =
+                Engine::new(&docs, engine.grants.clone(), engine.target, engine.budget);
             // Only the borrowed source graph changes. Reuse successful
             // bindings and keep the counters even on a failed candidate.
             reader.types = std::mem::take(&mut engine.types);

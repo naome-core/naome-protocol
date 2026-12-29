@@ -237,7 +237,7 @@ crate::profile::unique_json::exact_enum! {
     /// Numbers are in the quantity's reference scale unless a unit was requested.
     /// Groups retain their record identity. Terms have structural equality and
     /// share immutable subtrees during evaluation.
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     pub enum Value {
         Number {
@@ -271,6 +271,7 @@ crate::profile::unique_json::exact_enum! {
             constructor: String,
             args: Arc<[Value]>,
         },
+        #[default]
         Unknown,
         Truth {
             value: bool,
@@ -337,7 +338,7 @@ impl Value {
 
 crate::profile::unique_json::json_object! {
     /// A reproducible calculation, separate from a claim's scientific standing.
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Default, PartialEq, Eq)]
     pub struct Calculation {
         pub value: Value,
         #[serde(deserialize_with = "crate::profile::unique_json::set")]
@@ -436,12 +437,6 @@ impl Calculation {
 
 type Documents = BTreeMap<Id, Document>;
 
-/// Every byte read passes through the caller's pinned, budgeted view.
-pub(crate) struct Inputs<'a> {
-    pub docs: &'a Documents,
-    pub reader: Option<&'a mut dyn source::SourceReader>,
-}
-
 // A projected series can supply different declared types to several parameters.
 enum Members<'a> {
     Fields(Vec<(&'a str, Value)>),
@@ -450,7 +445,7 @@ enum Members<'a> {
 
 /// One independent evaluation. Admission and caches never survive a change
 /// of policy, horizon, subject or scope.
-struct Engine<'a> {
+pub(crate) struct Engine<'a> {
     docs: &'a Documents,
     reader: Option<&'a mut dyn source::SourceReader>,
     target: &'a Document,
@@ -458,9 +453,9 @@ struct Engine<'a> {
     types: BTreeMap<Id, Type>,
     /// Only these imports could have been omitted under a different issuer's policy.
     inspected_only: BTreeSet<Id>,
-    values: BTreeMap<Id, Value>,
-    /// Direct observations not already counted by the typed value cache.
-    observations: BTreeSet<Id>,
+    /// One slot per operand. A direct observation has no typed value yet.
+    /// A completed computation may legitimately return Some(Value::Unknown).
+    operands: BTreeMap<Id, Option<Value>>,
     contexts: BTreeSet<Id>,
     groups: BTreeMap<(Id, Id), Members<'a>>,
     registers: Vec<program::Register>,
@@ -469,38 +464,39 @@ struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
-    fn new(inputs: Inputs<'a>, grants: Rc<Grants>, target: &'a Document, budget: usize) -> Self {
+    pub(crate) fn new(
+        docs: &'a Documents,
+        grants: Rc<Grants>,
+        target: &'a Document,
+        budget: usize,
+    ) -> Self {
         Self {
-            docs: inputs.docs,
-            reader: inputs.reader,
+            docs,
+            reader: None,
             target,
             grants,
             types: BTreeMap::new(),
             inspected_only: BTreeSet::new(),
-            values: BTreeMap::new(),
-            observations: BTreeSet::new(),
+            operands: BTreeMap::new(),
             contexts: BTreeSet::new(),
             groups: BTreeMap::new(),
             registers: Vec::new(),
             budget,
             // Only finish can return this trace. The result and the derivation
             // subset become known once every operand and source has been checked.
-            trace: Calculation {
-                value: Value::Unknown,
-                derivations: BTreeMap::new(),
-                machines: BTreeMap::new(),
-                wasm: BTreeMap::new(),
-                definitions: BTreeSet::new(),
-                unadmitted_imports: BTreeSet::new(),
-                mappings: BTreeMap::new(),
-                assumptions: BTreeSet::new(),
-                sources: BTreeSet::new(),
-                matched_source_bytes: BTreeSet::new(),
-                source_reads: BTreeMap::new(),
-                executions: BTreeMap::new(),
-                audits: BTreeMap::new(),
-                operations: 0,
-            },
+            trace: Calculation::default(),
+        }
+    }
+
+    /// A binding alone cannot read payloads. Supply the caller's pinned,
+    /// budgeted reader when the calculation is ready to run.
+    pub(crate) fn reading<'b>(self, reader: &'b mut dyn source::SourceReader) -> Engine<'b>
+    where
+        'a: 'b,
+    {
+        Engine {
+            reader: Some(reader),
+            ..self
         }
     }
 
@@ -526,12 +522,8 @@ impl<'a> Engine<'a> {
     fn observation(&mut self, id: Id) -> Result<&'a Document> {
         let doc = self.document(id)?;
         ensure!(doc.inputs.len() <= MAX_LINKS, Limit);
-        if !self.values.contains_key(&id) && self.observations.insert(id) {
-            ensure!(
-                self.values.len() + self.observations.len() <= MAX_ITEMS,
-                Limit
-            );
-        }
+        self.operands.entry(id).or_default();
+        ensure!(self.operands.len() <= MAX_ITEMS, Limit);
         Ok(doc)
     }
 
@@ -577,7 +569,10 @@ impl<'a> Engine<'a> {
         // A context may be bound later in the same calculation. Check after
         // evaluating every parameter so that their order is immaterial.
         for id in self.contexts {
-            ensure!(self.values.contains_key(&id), UnboundEvidence(id));
+            ensure!(
+                matches!(self.operands.get(&id), Some(Some(_))),
+                UnboundEvidence(id)
+            );
         }
         let mut trace = self.trace;
         let cited = || trace.sources.iter().map(|(record, _)| *record);
@@ -598,9 +593,13 @@ impl<'a> Engine<'a> {
         {
             bail!(UncheckedSource(id))
         }
-        let mut values = self.values;
-        values.retain(|id, _| self.docs[id].kind == Kind::Derivation);
-        for result in values.values().chain([&value]) {
+        trace.derivations = self
+            .operands
+            .into_iter()
+            .filter(|(id, _)| self.docs[id].kind == Kind::Derivation)
+            .filter_map(|(id, value)| Some((id, value?)))
+            .collect();
+        for result in trace.derivations.values().chain([&value]) {
             if matches!(
                 result,
                 Value::Term { .. } | Value::Bytes { .. } | Value::Json { .. }
@@ -613,7 +612,6 @@ impl<'a> Engine<'a> {
             .difference(&self.grants.definitions)
             .copied()
             .collect();
-        trace.derivations = values;
         trace.value = value;
         Ok(trace)
     }
@@ -664,7 +662,7 @@ impl<'a> Engine<'a> {
         // A previous import cannot authorize another path to the same value.
         let doc = self.document(id)?;
         ensure!(doc.same_context(self.target), OutsideScope);
-        if let Some(value) = self.values.get(&id) {
+        if let Some(Some(value)) = self.operands.get(&id) {
             return Ok(value.clone());
         }
         let mut links = self.study_bindings(doc)?;
@@ -777,12 +775,8 @@ impl<'a> Engine<'a> {
                 _ => {}
             }
         }
-        self.observations.remove(&id);
-        ensure!(
-            self.values.len() + self.observations.len() < MAX_ITEMS,
-            Limit
-        );
-        self.values.insert(id, value.clone());
+        self.operands.insert(id, Some(value.clone()));
+        ensure!(self.operands.len() <= MAX_ITEMS, Limit);
         Ok(value)
     }
 
@@ -927,12 +921,9 @@ fn with_datum<T>(
     let mut roots = vec![input];
     roots.extend(unit);
     let docs = load_inputs(horizon, &roots, budget, bytes)?;
-    let inputs = Inputs {
-        docs: &docs,
-        reader: Some(&mut (horizon, bytes)),
-    };
     let target = docs.get(&input).context(Invalid)?;
-    let mut engine = Engine::new(inputs, grants()?, target, budget);
+    let mut reader = (horizon, bytes);
+    let mut engine = Engine::new(&docs, grants()?, target, budget).reading(&mut reader);
     let mut value = engine.data(input, 0)?;
     if let Some(unit) = unit {
         if value == Value::Unknown {
@@ -958,17 +949,15 @@ pub(crate) struct BoundRule<'a> {
 }
 
 pub(crate) fn bind_rule<'a>(
-    docs: &'a Documents,
-    grants: Rc<Grants>,
-    claim: &'a Document,
-    (argument, id): (&'a Document, Id),
-    budget: usize,
+    mut engine: Engine<'a>,
+    argument: &'a Document,
+    id: Id,
 ) -> Result<BoundRule<'a>> {
+    let claim = engine.target;
     ensure!(
         claim.inputs.len() <= MAX_LINKS && argument.inputs.len() <= MAX_LINKS,
         Limit
     );
-    let mut engine = Engine::new(Inputs { docs, reader: None }, grants, claim, budget);
     let predicate = claim.text_field("predicate").context(Invalid)?;
     let pinned = claim.has_science_rule();
     let report = claim.optional(REPORT_ROLE).context(Invalid)?;
@@ -1085,10 +1074,7 @@ pub(crate) fn evaluate(
         argument,
         id,
     } = bound;
-    let mut engine = Engine {
-        reader: Some(reader),
-        ..engine
-    };
+    let mut engine = engine.reading(reader);
     let claim = engine.target;
     let goal = claim.formal_goal()?;
     let evidence_rule = program.signature.predicate.as_deref();

@@ -426,7 +426,7 @@ macro_rules! exact_enum {
             fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
                 use serde::de::Error;
                 type Target = $name;
-                #[derive(serde::Deserialize)]
+                #[derive($($derive),*, serde::Deserialize)]
                 #[serde(remote = "Target", $($options)*)]
                 enum Decoder { $($variants)* }
                 let object = input.deserialize_map($crate::profile::unique_json::EnumFields)?;

@@ -291,6 +291,10 @@ impl<'db> EvaluationContext<'_, 'db> {
     fn role_keys(&self) -> Result<&RoleKeys> {
         self.policy_part(&self.keys, Document::role_keys)
     }
+    fn science_grants(&self) -> Result<std::rc::Rc<crate::science::Grants>> {
+        self.policy_part(&self.grants, crate::science::Grants::read)
+            .cloned()
+    }
     fn trusted(&self, role: &str) -> Result<&BTreeSet<PublicKey>> {
         self.role_keys()?
             .get(role)

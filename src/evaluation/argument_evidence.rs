@@ -662,12 +662,12 @@ impl EvaluationContext<'_, '_> {
             recorded.include(root, argument, rule);
         } else if complete
             && method == Some(Method::Delegated)
-            && let Ok(grants) = self.policy_part(&self.grants, crate::science::Grants::read)
+            && let Ok(grants) = self.science_grants()
         {
             recorded = super::correction::RecordedUses::resolve(
                 docs,
                 full.visited.iter().copied(),
-                grants.clone(),
+                grants,
                 budget,
             );
         }

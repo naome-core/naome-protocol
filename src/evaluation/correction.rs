@@ -85,9 +85,8 @@ impl RecordedUses {
             if claim.kind != Kind::Claim || !claim.same_context(argument) {
                 continue;
             }
-            let Ok(rule) =
-                crate::science::bind_rule(docs, grants.clone(), claim, (argument, id), budget)
-            else {
+            let engine = crate::science::Engine::new(docs, grants.clone(), claim, budget);
+            let Ok(rule) = crate::science::bind_rule(engine, argument, id) else {
                 continue;
             };
             budget -= rule.binding_cost();

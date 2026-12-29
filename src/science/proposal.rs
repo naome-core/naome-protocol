@@ -1,11 +1,12 @@
-use super::{Calculation, Document, Engine, Inputs, Problem::*, label};
+use super::{Calculation, Document, Documents, Engine, Problem::*, label};
 use crate::investigation::ProposalRequest;
 use anyhow::{Context, Result, bail, ensure};
 
 /// A generator sees the registered question fields and only the input values
 /// bound by the caller. The archive supplies links, context and any pinned objective.
 pub(crate) fn generate_plans<'a>(
-    inputs: Inputs<'a>,
+    docs: &'a Documents,
+    reader: &'a mut dyn super::source::SourceReader,
     policy: &Document,
     question: &'a Document,
     request: &ProposalRequest,
@@ -21,12 +22,8 @@ pub(crate) fn generate_plans<'a>(
             Invalid
         );
     }
-    let mut engine = Engine::new(
-        inputs,
-        super::Grants::read(policy)?,
-        question,
-        request.budget,
-    );
+    let mut engine =
+        Engine::new(docs, super::Grants::read(policy)?, question, request.budget).reading(reader);
     let program = engine.function(request.generator, 0)?;
     let [(first, schema), params @ ..] = program.signature.parameters.as_slice() else {
         bail!(Incompatible)

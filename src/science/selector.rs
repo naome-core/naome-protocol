@@ -1,6 +1,6 @@
 //! A correction can exclude evidence only under a separately authorized,
 //! well-typed comparison. The first operand is always the correction.
-use super::{Document, Engine, Id, Inputs, Problem::*, Value};
+use super::{Document, Engine, Id, Problem::*, Value};
 use crate::{evaluation::EvidenceView, store::ReadBudget};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value as Json;
@@ -44,10 +44,7 @@ impl<'a> SelectorRule<'a> {
     ) -> Result<Self> {
         let method = scope.profile;
         let mut engine = Engine::new(
-            Inputs {
-                docs: &view.inventory.documents,
-                reader: None,
-            },
+            &view.inventory.documents,
             super::Grants::read(policy)?,
             notice,
             budget,
