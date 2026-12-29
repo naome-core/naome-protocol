@@ -190,7 +190,7 @@ impl<'a> Compiler<'a, '_> {
                     (self.id, self.signature)
                 } else {
                     let id = self.import("function", name)?;
-                    definition = engine.inspect_import(id, depth)?.function()?;
+                    definition = engine.import_function(id, depth)?;
                     (id, &definition.signature)
                 };
                 let params = signature.parameters_for(expected)?;

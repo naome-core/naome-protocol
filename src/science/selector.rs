@@ -68,7 +68,7 @@ impl<'a> SelectorRule<'a> {
                 })
             }
             [(_, kind), (_, index), (_, end)] if index == end => {
-                engine.dimensionless(index)?;
+                engine.types[&index].dimensionless()?;
                 let source = notice.one("source-version")?;
                 if source.is_record() {
                     engine.document(source)?.payload_header()?;

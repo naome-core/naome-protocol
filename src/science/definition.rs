@@ -246,6 +246,12 @@ impl Type {
         );
         Ok(())
     }
+    pub(super) fn dimensionless(&self) -> Result<()> {
+        let (dim, point) = self.scalar()?;
+        ensure!(point.is_none() && dim.0.is_empty(), Incompatible);
+        Ok(())
+    }
+
     pub fn scalar(&self) -> Result<(&Rc<Dimension>, Option<Id>)> {
         let Self::Quantity {
             dimension,

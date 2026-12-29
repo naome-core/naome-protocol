@@ -178,19 +178,15 @@ impl Signature {
     ) -> Result<Type> {
         let [init, halt, step, output] = MACHINE_OPERATIONS.map(|role| links.one(role));
         let [initialize, halt, step, output] = [init?, halt?, step?, output?];
-        let init = &engine
-            .inspect_import(initialize, depth)?
-            .function()?
-            .signature;
-        let state = init.output.context(Incompatible)?;
-        init.check_inputs(self.kinds())?;
+        let init = engine.import_function(initialize, depth)?;
+        let state = init.signature.output.context(Incompatible)?;
+        init.signature.check_inputs(self.kinds())?;
         for (function, result) in [(halt, None), (step, Some(state)), (output, self.output)] {
-            let signature = &engine
-                .inspect_import(function, depth)?
-                .function()?
-                .signature;
-            ensure!(signature.output == result, Incompatible);
-            signature.check_inputs([Some(state)].into_iter())?;
+            let program = engine.import_function(function, depth)?;
+            ensure!(program.signature.output == result, Incompatible);
+            program
+                .signature
+                .check_inputs(std::iter::once(Some(state)))?;
         }
         Ok(self.program(Code::Machine {
             id,
@@ -306,7 +302,7 @@ impl Body {
     }
 
     pub fn bind(
-        self,
+        mut self,
         links: &mut Bindings<'_>,
         method: bool,
         engine: &mut Engine<'_>,
@@ -320,25 +316,24 @@ impl Body {
                 && method == links.contains("result-type"),
             Invalid
         );
-        let observations = if let Some(name) = &self.predicate {
+        let mut predicate = if let Some(name) = self.predicate.take() {
             ensure!(
-                !method && label(name) && self.parameters.is_empty(),
+                !method && label(&name) && self.parameters.is_empty(),
                 Invalid
             );
-            self.observation_roles(limits.arity)?
+            let observations = self.observation_roles(limits.arity)?;
+            Some(Predicate::new(name, self.recorded, observations))
         } else {
             ensure!(
                 self.recorded.is_empty() && self.unmeasured.is_empty(),
                 Invalid
             );
-            ObservationRoles::default()
+            None
         };
         let Self {
-            predicate,
             parameters,
             mut steps,
             requires,
-            recorded,
             ..
         } = self;
         // A step can use only earlier results. Resolve all references, including
@@ -351,7 +346,6 @@ impl Body {
             .collect::<BTreeMap<_, _>>();
         ensure!(positions.len() == parameters.len(), Invalid);
         let mut score = None;
-        let mut predicate = predicate.map(|name| Predicate::new(name, recorded, observations));
         for (index, op) in steps.iter_mut().enumerate() {
             let mut mark = |i: &usize| -> Result<()> {
                 ensure!(Some(*i) != score, Invalid);
@@ -447,54 +441,45 @@ impl Body {
         // instruction order. Keep the resolved ID beside its instruction.
         let mut bound = Vec::with_capacity(steps.len());
         for (index, op) in steps.into_iter().enumerate() {
-            let role = match &op {
-                Observe(test) if matches!(test.as_ref(), Test::Related { .. }) => Some("relation"),
-                Constant { .. } => Some("unit"),
-                Symbol { .. } => Some("vocabulary"),
-                Call { .. } | Fold { .. } => Some("function"),
-                Read(_) | Ranges(_) | Length { .. } | Multiply(_) | Divide(_) => {
-                    Some("result-kind")
-                }
-                _ => None,
-            };
-            let reference = if let Some(role) = role {
+            let mut reference = None;
+            let mut bind = |role| {
                 let id = links.named(role, &index.to_string())?;
-                // Validate declared roles even inside an uncalled import. Only
-                // checks that depend on register values wait for execution.
-                if let Call { args } | Fold { args, .. } = &op {
-                    let function = engine.inspect_import(id, depth)?.function()?;
-                    let extra = if let Fold { aligned, .. } = &op {
-                        ensure!(function.signature.output.is_some(), Incompatible);
-                        2 + aligned.len()
-                    } else {
-                        0
-                    };
-                    ensure!(
-                        function.signature.parameters.len() == args.len() + extra,
-                        Incompatible
-                    );
-                } else {
-                    let kind = engine.definition(id, depth)?;
-                    match &op {
-                        Constant { .. } => {
-                            kind.unit()?;
-                        }
-                        Symbol { term } => kind.check_symbol(term)?,
-                        Length { .. } => engine.dimensionless(id)?,
-                        Multiply(_) | Divide(_) => {
-                            ensure!(kind.scalar()?.1.is_none(), Incompatible)
-                        }
-                        Ranges(_) => {
-                            kind.item()?;
-                        }
-                        Observe(_) => ensure!(matches!(kind, Type::Relation(_)), Incompatible),
-                        _ => {}
-                    }
-                }
-                Some(id)
-            } else {
-                None
+                reference = Some(id);
+                engine.definition(id, depth)
             };
+            // Only checks that depend on register values wait for execution.
+            match &op {
+                Observe(test) if matches!(test.as_ref(), Test::Related { .. }) => {
+                    bind("relation")?.relation()?;
+                }
+                Constant { .. } => {
+                    bind("unit")?.unit()?;
+                }
+                Symbol { term } => bind("vocabulary")?.check_symbol(term)?,
+                Read(_) => {
+                    bind("result-kind")?;
+                }
+                Length { .. } => bind("result-kind")?.dimensionless()?,
+                Ranges(_) => {
+                    bind("result-kind")?.item()?;
+                }
+                Multiply(_) | Divide(_) => {
+                    ensure!(bind("result-kind")?.scalar()?.1.is_none(), Incompatible)
+                }
+                Call { args } | Fold { args, .. } => {
+                    // Inspect the import now. A call requires its own admission.
+                    let id = links.named("function", &index.to_string())?;
+                    let program = engine.import_function(id, depth)?;
+                    let mut count = args.len();
+                    if let Fold { aligned, .. } = &op {
+                        ensure!(program.signature.output.is_some(), Incompatible);
+                        count += 2 + aligned.len();
+                    }
+                    ensure!(program.signature.parameters.len() == count, Incompatible);
+                    reference = Some(id);
+                }
+                _ => {}
+            }
             bound.push((op, reference));
         }
         Ok(signature.program(Code::Steps(Instructions {
@@ -505,6 +490,10 @@ impl Body {
 }
 
 impl Engine<'_> {
+    pub(super) fn import_function(&mut self, id: Id, depth: usize) -> Result<Rc<Program>> {
+        self.inspect_import(id, depth)?.function()
+    }
+
     pub(super) fn parameter(&mut self, id: Id, kind: Id, depth: usize) -> Result<Value> {
         let value = self.data(id, depth)?;
         ensure!(self.datum_kind(id, &value)? == kind, Incompatible);
@@ -684,13 +673,10 @@ impl Engine<'_> {
         evidence: Option<&mut Evidence<'_>>,
     ) -> Result<Register> {
         // Flow validation has already ruled out forward or absent operands.
+        let binding = || reference.context(Invalid);
         let pair = |b: &Binary| (&registers[b.left], &registers[b.right]);
         let value = match op {
-            Read(source) => {
-                evidence
-                    .context(Invalid)?
-                    .read(self, source, reference.context(Invalid)?)?
-            }
+            Read(source) => evidence.context(Invalid)?.read(self, source, binding()?)?,
             Ranges(spec) => {
                 let args = spec
                     .args
@@ -702,7 +688,7 @@ impl Engine<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 evidence
                     .context(Invalid)?
-                    .ranges(self, spec, reference.context(Invalid)?, args)?
+                    .ranges(self, spec, binding()?, args)?
             }
             Score { input } => {
                 let outcome = registers[*input].condition()?;
@@ -746,8 +732,8 @@ impl Engine<'_> {
                 Value::Truth { value: true }
             }
             Input { position, .. } => inputs[*position].clone(),
-            Constant { value } => self.normalize(reference.context(Invalid)?, *value, depth + 1)?,
-            Symbol { term } => self.symbol(reference.context(Invalid)?, term)?,
+            Constant { value } => self.normalize(binding()?, *value, depth + 1)?,
+            Symbol { term } => self.symbol(binding()?, term)?,
             Field { record, name } => {
                 let record = &registers[*record];
                 let Known(value) = record else {
@@ -776,7 +762,7 @@ impl Engine<'_> {
                 items.get(*index).context(Invalid)?.clone()
             }
             Length { sequence } => {
-                let quantity = reference.context(Invalid)?;
+                let quantity = binding()?;
                 let seq = &registers[*sequence];
                 self.item_kind(seq)?;
                 let Known(value) = seq else {
@@ -843,7 +829,7 @@ impl Engine<'_> {
                 });
             }
             Call { args } | Fold { args, .. } => {
-                let function = reference.context(Invalid)?;
+                let function = binding()?;
                 let extras = args.iter().map(|&i| &registers[i]);
                 let mut columns = Vec::new();
                 let mut prefix = Vec::new();
@@ -900,31 +886,29 @@ impl Engine<'_> {
                     };
                     params.push(value.clone());
                 }
-                if let Some(Known(state)) = initial {
-                    params[0] = state.clone();
-                    for index in 0..columns[0].len() {
-                        for (arg, column) in params[1..].iter_mut().zip(&columns) {
-                            *arg = column[index].clone();
-                        }
-                        let next = self.call(function, &params, depth + 1)?;
-                        if next == Value::Unknown {
-                            let output = self.types[&function].clone().function()?.signature.output;
-                            ensure!(output == state.kind(), Incompatible);
-                            return Ok(Pending(output));
-                        }
-                        ensure!(next.kind() == state.kind(), Incompatible);
-                        params[0] = next;
+                // A direct call and each fold step propagate an unknown with
+                // the declared output type, including a non-Boolean state.
+                let mut invoke = |params: &[Value]| -> Result<Register> {
+                    let program = self.function(function, depth + 1)?;
+                    Ok(match self.run(&program, params, depth + 1, None)? {
+                        Value::Unknown => Pending(program.signature.output),
+                        value => Known(value),
+                    })
+                };
+                let Some(Known(state)) = initial else {
+                    return invoke(&params);
+                };
+                params[0] = state.clone();
+                for index in 0..columns[0].len() {
+                    for (arg, column) in params[1..].iter_mut().zip(&columns) {
+                        *arg = column[index].clone();
                     }
-                    params.swap_remove(0)
-                } else {
-                    let result = self.call(function, &params, depth + 1)?;
-                    if result == Value::Unknown {
-                        return Ok(Pending(
-                            self.types[&function].clone().function()?.signature.output,
-                        ));
-                    }
-                    result
+                    let next = invoke(&params)?;
+                    ensure!(next.kind() == state.kind(), Incompatible);
+                    let Known(value) = next else { return Ok(next) };
+                    params[0] = value;
                 }
+                params.swap_remove(0)
             }
         };
         // A called predicate can itself return an unknown observation.

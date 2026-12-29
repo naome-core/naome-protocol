@@ -2,7 +2,7 @@
 //! the cited object only. A mapping imports one value under its original scope.
 use super::{
     Bindings, Document, Documents, Engine, Fraction, Id, Kind, MAX_ITEMS, MAX_VALUE_BYTES, Members,
-    Problem::*, Type, Value, definition::Dimension,
+    Problem::*, Type, Value,
 };
 use crate::store::{InventoryBudgetExceeded, InventoryReader, ReadBudget};
 use anyhow::{Context, Result, ensure};
@@ -352,7 +352,7 @@ impl<'a> Engine<'a> {
                     .collect::<Result<Vec<_>>>()?
             }
             (&Type::Sequence(quantity), None) => {
-                self.dimensionless(quantity)?;
+                self.types[&quantity].dimensionless()?;
                 ensure!(!bytes.is_empty(), Limit);
                 self.spend(bytes.len())?;
                 bytes
@@ -366,15 +366,6 @@ impl<'a> Engine<'a> {
             _ => return Err(Incompatible.into()),
         };
         Ok(self.group_value(schema, owner, Members::Items(values.into())))
-    }
-
-    pub(super) fn dimensionless(&self, quantity: Id) -> Result<()> {
-        let (dim, point) = self.types[&quantity].scalar()?;
-        ensure!(
-            point.is_none() && **dim == Dimension::default(),
-            Incompatible
-        );
-        Ok(())
     }
 
     pub(super) fn mapped(

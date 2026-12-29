@@ -224,6 +224,70 @@ fn an_unknown_argument_still_charges_the_equation_call_signature() -> Result<()>
     Ok(())
 }
 
+impl Study {
+    fn fold_method(&mut self, seq: Id, qty: Id, step: Id, init: Option<Id>) -> Result<Id> {
+        let mut steps = vec![
+            json!({"op":"input","name":"xs"}),
+            json!({"op":"input","name":"y"}),
+        ];
+        let mut imports = vec![link("result-type", qty)];
+        if let Some(init) = init {
+            steps.push(json!({"op":"call","args":[1]}));
+            imports.push(named("function", "2", init));
+        }
+        imports.push(named("function", &steps.len().to_string(), step));
+        steps.push(json!({"op":"fold","sequence":0,"initial":steps.len()-1}));
+        self.program(
+            &[("xs", seq), ("y", qty)],
+            json!({"type":"method","steps":steps}),
+            imports,
+        )
+    }
+}
+
+#[test]
+fn empty_and_pending_folds_check_the_step_without_executing_it() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let seq = s.sequence(qty)?;
+    let step = s.binary("add", qty, qty, qty)?;
+    let unknown = s.undecided(qty)?;
+    let known = s.fold_method(seq, qty, step, None)?;
+    let deferred = s.fold_method(seq, qty, step, Some(unknown))?;
+    let x = s.number(unit, 1)?;
+    let inspect = s.policy(Some(step))?;
+    let execute = s.policy(None)?;
+    for (method, items, operations, expected) in [
+        (known, json!([]), 19, Some(1)),
+        (deferred, json!([]), 29, None),
+        (deferred, json!([2]), 30, None),
+        (known, json!([2, 3]), 29, Some(6)),
+    ] {
+        let data = s.typed_reading(seq, s.source, json!({"value":items}))?;
+        let id = s.derive(method, &[("xs", data), ("y", x)])?;
+        let head = s.db.snapshot_id("fold use", Default::default())?;
+        let compute = |policy, budget| s.db.compute(head, policy, id, None, budget);
+        let result = compute(execute, operations)?;
+        assert_eq!(result.operations, operations);
+        assert_eq!(
+            json!(result.value),
+            match expected {
+                Some(n) => json!({"type":"number","quantity":qty,"value":[n,1]}),
+                None => json!({"type":"unknown"}),
+            }
+        );
+        if method == known && items != json!([]) {
+            rejects(compute(inspect, operations), Problem::Unadmitted(step))?;
+        } else {
+            let checked = compute(inspect, operations)?;
+            assert_eq!(checked.unadmitted_imports, [step].into());
+            assert_eq!(checked.value, result.value);
+            assert_eq!(checked.operations, operations);
+        }
+        rejects(compute(execute, operations - 1), Problem::Budget)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn unknown_guards_do_not_choose_a_fallback_or_advance_a_machine_or_fold() -> Result<()> {
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
@@ -239,14 +303,7 @@ fn unknown_guards_do_not_choose_a_fallback_or_advance_a_machine_or_fold() -> Res
         ]}),
         vec![named("function", "test", unknown), link("result-type", qty)],
     )?;
-    let fold = s.program(
-        &[("xs", seq), ("y", qty)],
-        json!({"type":"method","steps":[
-            {"op":"input","name":"xs"},{"op":"input","name":"y"},
-            {"op":"fold","sequence":0,"initial":1}
-        ]}),
-        vec![named("function", "2", accumulate), link("result-type", qty)],
-    )?;
+    let fold = s.fold_method(seq, qty, accumulate, None)?;
     let x = s.number(unit, 1)?;
     let items = s.typed_reading(seq, s.source, json!({"value":[2,3]}))?;
     let reduced = s.derive(fold, &[("xs", items), ("y", x)])?;

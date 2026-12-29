@@ -169,7 +169,7 @@ impl Relation {
 }
 
 impl Type {
-    fn relation(self) -> Result<Rc<Relation>> {
+    pub(super) fn relation(self) -> Result<Rc<Relation>> {
         let Type::Relation(relation) = self else {
             bail!(Incompatible)
         };
