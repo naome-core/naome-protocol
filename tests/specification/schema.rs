@@ -641,7 +641,7 @@ pub fn generate(
         let mut items = syn::parse_file(&src).unwrap().items;
         for item in &mut items {
             if let Item::Macro(m) = item
-                && ["exact_enum", "json_object"]
+                && ["exact_enum", "json_object", "failures"]
                     .iter()
                     .any(|name| m.mac.path.segments.last().unwrap().ident == *name)
             {

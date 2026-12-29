@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum NextAction {
+pub(crate) enum NextAction {
     #[serde(rename = "none")]
     Done,
     InitializeArchive,
@@ -131,81 +131,62 @@ enum JsonIssue {
     Syntax,
 }
 
-#[derive(thiserror::Error, Debug, Serialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub(super) enum CommandFailure {
-    #[error("unknown command path component {command}")]
-    UnknownCommandPath {
-        path: Vec<String>,
-        command: String,
-        available: Vec<String>,
-    },
-    #[error("unknown specification module {module}")]
-    UnknownModule { module: String },
-    #[error("unknown specification resource {resource}")]
-    UnknownResource { resource: String },
-    #[error("status requires a UTF-8 archive path")]
-    InvalidArchivePathEncoding,
-    #[error("file budget exhausted")]
-    FileLimit { maximum_bytes: usize },
-    #[error("invalid research document")]
-    InvalidDocument,
-    #[error("invalid bootstrap kit")]
-    InvalidKit,
-    #[error("invalid canonical wire record")]
-    InvalidWireRecord,
-    #[error("conflicting document profile")]
-    ProfileConflict,
-    #[error("expected raw 32-byte signing seed")]
-    InvalidSigningSeed,
-    #[error("signature verification failed")]
-    VerificationFailed,
-    #[error("invalid attestation scope")]
-    InvalidAttestationScope,
-    #[error("expected stream end {requested_offset}, found {end_offset}")]
-    StreamOffsetMismatch {
-        requested_offset: u64,
-        end_offset: u64,
-    },
-    #[error("empty raw stream")]
-    EmptyStream,
-    #[error("invalid federation size or duplicate federation head")]
-    InvalidFederation,
-    #[error("record access mismatch")]
-    RecordAccessMismatch,
-    #[error("unexpected member identifier")]
-    MemberMismatch { expected: Id, actual: Id },
-    #[error("vector mismatch")]
-    VectorMismatch,
-    #[error("conformance suite ID differs from --expected-suite")]
-    SuitePinMismatch {
-        expected_suite: Id,
-        actual_suite: Id,
-    },
-    #[error("conformance disagreement")]
-    ConformanceDisagreement,
-    #[error("saved receipt differs from replay")]
-    ReplayMismatch,
-}
-
-impl CommandFailure {
-    fn action(&self) -> NextAction {
-        use CommandFailure::*;
-        use NextAction::*;
-        match self {
-            UnknownCommandPath { .. } => CheckArguments,
-            UnknownModule { .. } | UnknownResource { .. } => SelectSpecificationItem,
-            InvalidArchivePathEncoding => SelectArchiveExplicitly,
-            FileLimit { .. } => CheckLimits,
-            InvalidSigningSeed => CheckFile,
-            VerificationFailed | InvalidAttestationScope => CheckSignature,
-            StreamOffsetMismatch { .. } => CheckStreamOffset,
-            MemberMismatch { .. } | SuitePinMismatch { .. } => VerifySourcePin,
-            RecordAccessMismatch => ResolveAccessConflict,
-            VectorMismatch | ConformanceDisagreement | ReplayMismatch => CheckResults,
-            InvalidDocument | InvalidKit | InvalidWireRecord | ProfileConflict | EmptyStream
-            | InvalidFederation => CheckInput,
-        }
+failures! {
+    #[derive(thiserror::Error, Debug, Serialize)]
+    #[serde(tag = "code", rename_all = "snake_case")]
+    pub(super) enum CommandFailure {
+        #[failure(CheckArguments, "unknown command path component {command}")]
+        UnknownCommandPath {
+            path: Vec<String>,
+            command: String,
+            available: Vec<String>,
+        },
+        #[failure(SelectSpecificationItem, "unknown specification module {module}")]
+        UnknownModule { module: String },
+        #[failure(SelectSpecificationItem, "unknown specification resource {resource}")]
+        UnknownResource { resource: String },
+        #[failure(SelectArchiveExplicitly, "status requires a UTF-8 archive path")]
+        InvalidArchivePathEncoding,
+        #[failure(CheckLimits, "file budget exhausted")]
+        FileLimit { maximum_bytes: usize },
+        #[failure(CheckInput, "invalid research document")]
+        InvalidDocument,
+        #[failure(CheckInput, "invalid bootstrap kit")]
+        InvalidKit,
+        #[failure(CheckInput, "invalid canonical wire record")]
+        InvalidWireRecord,
+        #[failure(CheckInput, "conflicting document profile")]
+        ProfileConflict,
+        #[failure(CheckFile, "expected raw 32-byte signing seed")]
+        InvalidSigningSeed,
+        #[failure(CheckSignature, "signature verification failed")]
+        VerificationFailed,
+        #[failure(CheckSignature, "invalid attestation scope")]
+        InvalidAttestationScope,
+        #[failure(CheckStreamOffset, "expected stream end {requested_offset}, found {end_offset}")]
+        StreamOffsetMismatch {
+            requested_offset: u64,
+            end_offset: u64,
+        },
+        #[failure(CheckInput, "empty raw stream")]
+        EmptyStream,
+        #[failure(CheckInput, "invalid federation size or duplicate federation head")]
+        InvalidFederation,
+        #[failure(ResolveAccessConflict, "record access mismatch")]
+        RecordAccessMismatch,
+        #[failure(VerifySourcePin, "unexpected member identifier")]
+        MemberMismatch { expected: Id, actual: Id },
+        #[failure(CheckResults, "vector mismatch")]
+        VectorMismatch,
+        #[failure(VerifySourcePin, "conformance suite ID differs from --expected-suite")]
+        SuitePinMismatch {
+            expected_suite: Id,
+            actual_suite: Id,
+        },
+        #[failure(CheckResults, "conformance disagreement")]
+        ConformanceDisagreement,
+        #[failure(CheckResults, "saved receipt differs from replay")]
+        ReplayMismatch,
     }
 }
 
@@ -272,14 +253,9 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
         );
     }
     if let Some(failure) = error.downcast_ref::<crate::execution::Failure>() {
-        use crate::execution::Failure::*;
-        let action = match failure {
-            UnverifiedProcedure | UntrustedWorker => CheckPolicy,
-            InvalidExecutionProof | ExecutionCostMismatch | ExecutionPlanMismatch => CheckInput,
-        };
         let mut detail = json!(failure);
         detail["domain"] = json!("execution");
-        return (detail, action);
+        return (detail, failure.next_action());
     }
     if let Some(&crate::comparison::EmptyComparisonField(field)) = error.downcast_ref() {
         return (json!(InvalidComparisonPlan { field }), CheckStudy);
@@ -297,95 +273,25 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
         return (json!(AssessmentLimitExceeded(limit)), CheckLimits);
     }
     if let Some(failure) = error.downcast_ref::<crate::payload::CaptureFailure>() {
-        use crate::payload::CaptureFailure::*;
-        let action = match failure {
-            ChunkLimit { .. } => IncreaseChunkSize,
-            WithdrawnChunk { .. } => ObtainIndependentAccess,
-        };
-        return (json!(failure), action);
+        return (json!(failure), failure.next_action());
     }
     if let Some(limit) = error.downcast_ref::<store::InvalidScanBudget>() {
         return (json!(InvalidScanBudget(limit)), CheckLimits);
     }
     if let Some(reason) = error.downcast_ref::<store::search::SearchError>() {
-        use store::search::SearchError::*;
-        let action = match reason {
-            InvalidSearch => CheckInput,
-            SearchLimit => CheckLimits,
-            InvalidSearchCursor => RestartRecordScan,
-            InvalidSearchIndex => RebuildSearchIndex,
-        };
-        return (json!({"code":reason}), action);
+        return (json!({"code":reason}), reason.next_action());
     }
     if let Some(reason) = error.downcast_ref::<store::ArchiveFailure>() {
-        use store::ArchiveFailure::*;
-        let action = match reason {
-            StepLimit => IncreaseBudget,
-            ByteLimit => IncreaseByteBudget,
-            PinMismatch => VerifySourcePin,
-            AccessConflict => ResolveAccessConflict,
-            OutputExists | InvalidOutput => ChooseNewOutput,
-            InvalidEvidence => VerifySourceArchive,
-            InvalidSelection => CheckArchiveSelection,
-            PointScope => ObtainIndependentAccess,
-        };
-        return (json!({"code":reason}), action);
+        return (json!({"code":reason}), reason.next_action());
     }
     if let Some(&evaluation::InvalidReceipt { field, .. }) = error.downcast_ref() {
         return (json!(InvalidReceipt { field }), CheckInput);
     }
     if let Some(condition) = error.downcast_ref::<store::ArchiveError>() {
-        use store::ArchiveError::*;
-        let action = match condition {
-            AmbiguousArchivePath | ArchiveNotFound => SelectArchiveExplicitly,
-            ArchiveReadFailed | UnsupportedArchiveSchema => VerifySourceArchive,
-            UnknownSnapshot | InvalidSnapshotParent => VerifySourcePin,
-            AmbiguousHeadReference | AmbiguousTip => SelectSnapshotExplicitly,
-            AmbiguousRecordReference => ExtendReference,
-            ReferenceLimit | DisclosureLimit | TooManyParents | InvalidPageBudget
-            | InvalidTipLimit => CheckLimits,
-            UnknownCustodyReceipt => CheckArchiveSelection,
-            UnsupportedReviewPolicy | UnsupportedImpactPolicy => CheckPolicy,
-            CaptureAccessConflict | ObjectConflict => ResolveAccessConflict,
-            UnsupportedReceiptEvaluator
-            | UnsupportedProfile
-            | ExpectedReceipt
-            | ExpectedQuestion
-            | ExpectedNotice
-            | MissingNoticeTarget
-            | InvalidCaptureContext
-            | InvalidDisclosureSelection
-            | InvalidWithdrawal
-            | ExpectedRecord
-            | InvalidCapture
-            | InvalidObject
-            | RetiredProfile
-            | InvalidSourceName
-            | InvalidCustodyBatch
-            | CustodySourceMismatch
-            | InvalidStreamBlock
-            | InvalidStreamRange => CheckInput,
-            ReceiptHorizonNotAdmitted => SpecifyEnclosingSnapshot,
-            ReceiptInventoryOutsideView | SnapshotManifestWithdrawn => ObtainMissingEvidence,
-            ProjectionMappingAccessWithdrawn => ObtainIndependentAccess,
-            NoFullTip | NoSnapshot => CreateSnapshot,
-            InvalidRecordCursor => RestartRecordScan,
-            StreamConflict => CheckStreamOffset,
-            StreamRangeLimit | CustodyBatchByteLimit => SplitRequest,
-            UnavailableInput => ObtainReadableInput,
-        };
-        return (json!({"code":condition}), action);
+        return (json!({"code":condition}), condition.next_action());
     }
     if let Some(condition) = error.downcast_ref::<projection::ProjectionError>() {
-        use projection::ProjectionError::*;
-        return (
-            json!({"code":condition}),
-            match condition {
-                OutputBusy => RetryRequest,
-                OutputExists => ChooseNewOutput,
-                PublicationPending => RetryPublication,
-            },
-        );
+        return (json!({"code":condition}), condition.next_action());
     }
     if let Some(syntax) = error.downcast_ref::<clap::Error>() {
         return (arguments(syntax), CheckArguments);
@@ -434,24 +340,22 @@ fn fields(error: &anyhow::Error) -> (Value, NextAction) {
         return (json!(IdentityMismatch { expected }), VerifySourcePin);
     }
     if error.is::<store::NotVisible>() {
-        return (
-            json!({"code":store::ArchiveError::UnavailableInput}),
-            ObtainReadableInput,
-        );
+        let code = store::ArchiveError::UnavailableInput;
+        return (json!({"code":code}), code.next_action());
     }
     if let Some(&limit) = error.downcast_ref::<crate::wire::DecodeLimit>() {
         return (json!(DecoderLimit { limit }), CheckLimits);
     }
     if let Some(condition) = error.downcast_ref::<CommandFailure>() {
-        return (json!(condition), condition.action());
+        return (json!(condition), condition.next_action());
     }
     if let Some(kind) = io_kind(error) {
         use std::io::ErrorKind;
         return match kind {
-            ErrorKind::AlreadyExists => (
-                json!({"code":store::ArchiveFailure::OutputExists}),
-                ChooseNewOutput,
-            ),
+            ErrorKind::AlreadyExists => {
+                let code = store::ArchiveFailure::OutputExists;
+                (json!({"code":code}), code.next_action())
+            }
             ErrorKind::NotFound => (json!(FileNotFound), CheckFile),
             ErrorKind::PermissionDenied => (json!(PermissionDenied), CheckFile),
             _ => (json!(IoError), CheckFile),
@@ -597,8 +501,9 @@ impl RecoveryRequest {
                 .is_some_and(|e| e.error.kind() == std::io::ErrorKind::AlreadyExists) =>
             {
                 let mut report = json!(self);
-                report["code"] = json!(store::ArchiveFailure::OutputExists);
-                return Some((report, ChooseNewOutput));
+                let code = store::ArchiveFailure::OutputExists;
+                report["code"] = json!(code);
+                return Some((report, code.next_action()));
             }
             None => return None,
         };

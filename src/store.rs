@@ -195,107 +195,109 @@ impl InvalidScanBudget {
     }
 }
 
-/// Archive conditions with a stable identity for automated callers.
-#[derive(thiserror::Error, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ArchiveError {
-    #[error("unsupported archive schema")]
-    UnsupportedArchiveSchema,
-    #[error("archive file not found")]
-    ArchiveNotFound,
-    #[error("archive data could not be read or verified")]
-    ArchiveReadFailed,
-    #[error("unknown snapshot")]
-    UnknownSnapshot,
-    #[error("multiple registered snapshots match the reference")]
-    AmbiguousHeadReference,
-    #[error("multiple readable records match the reference")]
-    AmbiguousRecordReference,
-    #[error("reference verification exceeds the work allowance")]
-    ReferenceLimit,
-    #[error("receipt horizon was not independently admitted; specify its enclosing snapshot")]
-    ReceiptHorizonNotAdmitted,
-    #[error("receipt inventory outside the selected horizon")]
-    ReceiptInventoryOutsideView,
-    #[error("snapshot manifest was withdrawn")]
-    SnapshotManifestWithdrawn,
-    #[error("the private projection mapping access descriptor was withdrawn")]
-    ProjectionMappingAccessWithdrawn,
-    #[error("invalid disclosure selection or missing field at the recorded horizon")]
-    InvalidDisclosureSelection,
-    #[error("disclosure exceeds the selection or record size limit")]
-    DisclosureLimit,
-    #[error("snapshot parents must be manifest blob identifiers")]
-    InvalidSnapshotParent,
-    #[error("no full local tip to continue")]
-    NoFullTip,
-    #[error("multiple local tips compete for continuation; select a source or an explicit parent")]
-    AmbiguousTip,
-    #[error("scan cursor is outside the snapshot record inventory")]
-    InvalidRecordCursor,
-    #[error("choose the archive explicitly with --db or an absolute NAO_ARCHIVE path")]
-    AmbiguousArchivePath,
-    #[error("no archive snapshot")]
-    NoSnapshot,
-    #[error("positive page budget required")]
-    InvalidPageBudget,
-    #[error("invalid tip page size")]
-    InvalidTipLimit,
-    #[error("invalid representation or chunk size")]
-    InvalidCapture,
-    #[error("expected record")]
-    ExpectedRecord,
-    #[error("unsupported profile")]
-    UnsupportedProfile,
-    #[error("expected a question record")]
-    ExpectedQuestion,
-    #[error("expected notice")]
-    ExpectedNotice,
-    #[error("missing notice target")]
-    MissingNoticeTarget,
-    #[error("unsupported review policy")]
-    UnsupportedReviewPolicy,
-    #[error("unsupported impact policy")]
-    UnsupportedImpactPolicy,
-    #[error("expected an assessment receipt")]
-    ExpectedReceipt,
-    #[error("unsupported receipt evaluator")]
-    UnsupportedReceiptEvaluator,
-    #[error("capture context must be a question, plan, occurrence or derivation")]
-    InvalidCaptureContext,
-    #[error("incompatible research context and payload access policies")]
-    CaptureAccessConflict,
-    #[error("private custody receipt not found")]
-    UnknownCustodyReceipt,
-    #[error("too many snapshot parents")]
-    TooManyParents,
-    #[error("withdraw a non-bootstrap payload")]
-    InvalidWithdrawal,
-    #[error("selected object or dependency is unavailable")]
-    UnavailableInput,
-    #[error("invalid size or access reference")]
-    InvalidObject,
-    #[error("retired record profile")]
-    RetiredProfile,
-    #[error("conflicting access or bytes for immutable object")]
-    ObjectConflict,
-    #[error("invalid source name")]
-    InvalidSourceName,
-    #[error("invalid custody batch")]
-    InvalidCustodyBatch,
-    #[error("multi-member custody batch exceeds its byte limit")]
-    CustodyBatchByteLimit,
-    #[error("source changed within lineage")]
-    CustodySourceMismatch,
-    #[error("stream block cannot be appended at this position with these bytes and access")]
-    StreamConflict,
-    #[error("invalid raw block")]
-    InvalidStreamBlock,
-    #[error("range outside stored block or offset domain")]
-    InvalidStreamRange,
-    #[error("range exceeds read budget")]
-    StreamRangeLimit,
+failures! {
+    /// Archive conditions with a stable identity for automated callers.
+    #[derive(thiserror::Error, Debug, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum ArchiveError {
+        #[failure(VerifySourceArchive, "unsupported archive schema")]
+        UnsupportedArchiveSchema,
+        #[failure(SelectArchiveExplicitly, "archive file not found")]
+        ArchiveNotFound,
+        #[failure(VerifySourceArchive, "archive data could not be read or verified")]
+        ArchiveReadFailed,
+        #[failure(VerifySourcePin, "unknown snapshot")]
+        UnknownSnapshot,
+        #[failure(SelectSnapshotExplicitly, "multiple registered snapshots match the reference")]
+        AmbiguousHeadReference,
+        #[failure(ExtendReference, "multiple readable records match the reference")]
+        AmbiguousRecordReference,
+        #[failure(CheckLimits, "reference verification exceeds the work allowance")]
+        ReferenceLimit,
+        #[failure(SpecifyEnclosingSnapshot, "receipt horizon was not independently admitted; specify its enclosing snapshot")]
+        ReceiptHorizonNotAdmitted,
+        #[failure(ObtainMissingEvidence, "receipt inventory outside the selected horizon")]
+        ReceiptInventoryOutsideView,
+        #[failure(ObtainMissingEvidence, "snapshot manifest was withdrawn")]
+        SnapshotManifestWithdrawn,
+        #[failure(ObtainIndependentAccess, "the private projection mapping access descriptor was withdrawn")]
+        ProjectionMappingAccessWithdrawn,
+        #[failure(CheckInput, "invalid disclosure selection or missing field at the recorded horizon")]
+        InvalidDisclosureSelection,
+        #[failure(CheckLimits, "disclosure exceeds the selection or record size limit")]
+        DisclosureLimit,
+        #[failure(VerifySourcePin, "snapshot parents must be manifest blob identifiers")]
+        InvalidSnapshotParent,
+        #[failure(CreateSnapshot, "no full local tip to continue")]
+        NoFullTip,
+        #[failure(SelectSnapshotExplicitly, "multiple local tips compete for continuation; select a source or an explicit parent")]
+        AmbiguousTip,
+        #[failure(RestartRecordScan, "scan cursor is outside the snapshot record inventory")]
+        InvalidRecordCursor,
+        #[failure(SelectArchiveExplicitly, "choose the archive explicitly with --db or an absolute NAO_ARCHIVE path")]
+        AmbiguousArchivePath,
+        #[failure(CreateSnapshot, "no archive snapshot")]
+        NoSnapshot,
+        #[failure(CheckLimits, "positive page budget required")]
+        InvalidPageBudget,
+        #[failure(CheckLimits, "invalid tip page size")]
+        InvalidTipLimit,
+        #[failure(CheckInput, "invalid representation or chunk size")]
+        InvalidCapture,
+        #[failure(CheckInput, "expected record")]
+        ExpectedRecord,
+        #[failure(CheckInput, "unsupported profile")]
+        UnsupportedProfile,
+        #[failure(CheckInput, "expected a question record")]
+        ExpectedQuestion,
+        #[failure(CheckInput, "expected notice")]
+        ExpectedNotice,
+        #[failure(CheckInput, "missing notice target")]
+        MissingNoticeTarget,
+        #[failure(CheckPolicy, "unsupported review policy")]
+        UnsupportedReviewPolicy,
+        #[failure(CheckPolicy, "unsupported impact policy")]
+        UnsupportedImpactPolicy,
+        #[failure(CheckInput, "expected an assessment receipt")]
+        ExpectedReceipt,
+        #[failure(CheckInput, "unsupported receipt evaluator")]
+        UnsupportedReceiptEvaluator,
+        #[failure(CheckInput, "capture context must be a question, plan, occurrence or derivation")]
+        InvalidCaptureContext,
+        #[failure(ResolveAccessConflict, "incompatible research context and payload access policies")]
+        CaptureAccessConflict,
+        #[failure(CheckArchiveSelection, "private custody receipt not found")]
+        UnknownCustodyReceipt,
+        #[failure(CheckLimits, "too many snapshot parents")]
+        TooManyParents,
+        #[failure(CheckInput, "withdraw a non-bootstrap payload")]
+        InvalidWithdrawal,
+        #[failure(ObtainReadableInput, "selected object or dependency is unavailable")]
+        UnavailableInput,
+        #[failure(CheckInput, "invalid size or access reference")]
+        InvalidObject,
+        #[failure(CheckInput, "retired record profile")]
+        RetiredProfile,
+        #[failure(ResolveAccessConflict, "conflicting access or bytes for immutable object")]
+        ObjectConflict,
+        #[failure(CheckInput, "invalid source name")]
+        InvalidSourceName,
+        #[failure(CheckInput, "invalid custody batch")]
+        InvalidCustodyBatch,
+        #[failure(SplitRequest, "multi-member custody batch exceeds its byte limit")]
+        CustodyBatchByteLimit,
+        #[failure(CheckInput, "source changed within lineage")]
+        CustodySourceMismatch,
+        #[failure(CheckStreamOffset, "stream block cannot be appended at this position with these bytes and access")]
+        StreamConflict,
+        #[failure(CheckInput, "invalid raw block")]
+        InvalidStreamBlock,
+        #[failure(CheckInput, "range outside stored block or offset domain")]
+        InvalidStreamRange,
+        #[failure(SplitRequest, "range exceeds read budget")]
+        StreamRangeLimit,
+    }
 }
 
 /// An object is unavailable under the requested access policy.

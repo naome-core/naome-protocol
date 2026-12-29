@@ -11,8 +11,9 @@ mod session;
 mod windows_key;
 use contract::{ArchiveAccess, ByteRange, Charges, Contract, Effect, FileRole, Retry, Single};
 pub(crate) use contract::{ArgumentRules, Quantity};
+use error::CommandFailure;
+pub(crate) use error::NextAction;
 pub use error::error_report;
-use error::{CommandFailure, NextAction};
 use report::Decision;
 
 use crate::{

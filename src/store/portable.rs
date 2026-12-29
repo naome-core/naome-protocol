@@ -46,27 +46,29 @@ pub struct ArchiveInput {
     pub expected_head: Id,
 }
 
-#[derive(Debug, thiserror::Error, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArchiveFailure {
-    #[error("archive byte budget exhausted")]
-    ByteLimit,
-    #[error("archive work budget exhausted")]
-    StepLimit,
-    #[error("the expected snapshot is not in this archive")]
-    PinMismatch,
-    #[error("invalid archive selection or pin count")]
-    InvalidSelection,
-    #[error("a point grant cannot be forwarded or used outside its scope")]
-    PointScope,
-    #[error("invalid archive evidence")]
-    InvalidEvidence,
-    #[error("conflicting local access descriptor")]
-    AccessConflict,
-    #[error("output already exists")]
-    OutputExists,
-    #[error("publication requires a new .nao path")]
-    InvalidOutput,
+failures! {
+    #[derive(Debug, thiserror::Error, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ArchiveFailure {
+        #[failure(IncreaseByteBudget, "archive byte budget exhausted")]
+        ByteLimit,
+        #[failure(IncreaseBudget, "archive work budget exhausted")]
+        StepLimit,
+        #[failure(VerifySourcePin, "the expected snapshot is not in this archive")]
+        PinMismatch,
+        #[failure(CheckArchiveSelection, "invalid archive selection or pin count")]
+        InvalidSelection,
+        #[failure(ObtainIndependentAccess, "a point grant cannot be forwarded or used outside its scope")]
+        PointScope,
+        #[failure(VerifySourceArchive, "invalid archive evidence")]
+        InvalidEvidence,
+        #[failure(ResolveAccessConflict, "conflicting local access descriptor")]
+        AccessConflict,
+        #[failure(ChooseNewOutput, "output already exists")]
+        OutputExists,
+        #[failure(ChooseNewOutput, "publication requires a new .nao path")]
+        InvalidOutput,
+    }
 }
 
 impl ArchiveFailure {

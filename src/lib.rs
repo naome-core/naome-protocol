@@ -5,6 +5,30 @@
 pub const SPECIFICATION: &[u8] = include_bytes!("../spec/protocol.json");
 pub const SPECIFICATION_PATH: &str = "spec/protocol.json";
 
+// Declare each typed failure, its diagnostic and its agent recovery action
+// together. Library builds without the CLI keep only the original error type.
+macro_rules! failures {
+    ($(#[$attr:meta])* $vis:vis enum $name:ident {
+        $(#[failure($action:ident, $message:literal)]
+          $(#[serde($($option:tt)*)])?
+          $case:ident $({$($fields:tt)*})?),+ $(,)?
+    }) => {
+        $(#[$attr])*
+        $vis enum $name {
+            $(#[error($message)]
+              $(#[serde($($option)*)])?
+              $case $({$($fields)*})?),+
+        }
+
+        #[cfg(feature = "cli")]
+        impl $name {
+            pub(crate) fn next_action(&self) -> $crate::cli::NextAction {
+                match self { $(Self::$case { .. } => $crate::cli::NextAction::$action),+ }
+            }
+        }
+    };
+}
+
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod comparison;

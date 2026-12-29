@@ -37,19 +37,21 @@ impl ReadbackAttestation {
     }
 }
 
-#[derive(thiserror::Error, Debug, Serialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum Failure {
-    #[error("invalid execution report")]
-    InvalidExecutionProof,
-    #[error("unverified procedure")]
-    UnverifiedProcedure,
-    #[error("untrusted observation signer")]
-    UntrustedWorker,
-    #[error("reported costs outside the study design")]
-    ExecutionCostMismatch,
-    #[error("report refers to a different plan")]
-    ExecutionPlanMismatch,
+failures! {
+    #[derive(thiserror::Error, Debug, Serialize)]
+    #[serde(tag = "code", rename_all = "snake_case")]
+    pub enum Failure {
+        #[failure(CheckInput, "invalid execution report")]
+        InvalidExecutionProof,
+        #[failure(CheckPolicy, "unverified procedure")]
+        UnverifiedProcedure,
+        #[failure(CheckPolicy, "untrusted observation signer")]
+        UntrustedWorker,
+        #[failure(CheckInput, "reported costs outside the study design")]
+        ExecutionCostMismatch,
+        #[failure(CheckInput, "report refers to a different plan")]
+        ExecutionPlanMismatch,
+    }
 }
 use Failure::*;
 

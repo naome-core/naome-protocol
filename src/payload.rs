@@ -15,13 +15,15 @@ use std::{
 /// Maximum number of ordered chunks in a newly captured descriptor.
 pub const MAX_CAPTURE_CHUNKS: usize = 16_384;
 
-#[derive(thiserror::Error, Debug, Serialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-pub enum CaptureFailure {
-    #[error("chunk manifest limit, use larger chunks")]
-    ChunkLimit { maximum_chunks: usize },
-    #[error("payload contains a locally withdrawn chunk {input}")]
-    WithdrawnChunk { input: Id },
+failures! {
+    #[derive(thiserror::Error, Debug, Serialize)]
+    #[serde(tag = "code", rename_all = "snake_case")]
+    pub enum CaptureFailure {
+        #[failure(IncreaseChunkSize, "chunk manifest limit, use larger chunks")]
+        ChunkLimit { maximum_chunks: usize },
+        #[failure(ObtainIndependentAccess, "payload contains a locally withdrawn chunk {input}")]
+        WithdrawnChunk { input: Id },
+    }
 }
 
 pub(crate) const ORDERED_CHUNKS_SCOPE: &str = "ordered-chunks";

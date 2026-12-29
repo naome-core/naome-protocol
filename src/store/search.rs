@@ -21,18 +21,20 @@ use planner::{Batch, Planner};
 use serde::Serialize;
 use std::{collections::BTreeMap, rc::Rc};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum SearchError {
-    #[error("invalid structural search predicate or bounds")]
-    InvalidSearch,
-    #[error("search request or index build exceeds its limits")]
-    SearchLimit,
-    #[error("cursor does not identify a readable position for this search")]
-    InvalidSearchCursor,
-    #[error("local search projection failed verification")]
-    InvalidSearchIndex,
+failures! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum SearchError {
+        #[failure(CheckInput, "invalid structural search predicate or bounds")]
+        InvalidSearch,
+        #[failure(CheckLimits, "search request or index build exceeds its limits")]
+        SearchLimit,
+        #[failure(RestartRecordScan, "cursor does not identify a readable position for this search")]
+        InvalidSearchCursor,
+        #[failure(RebuildSearchIndex, "local search projection failed verification")]
+        InvalidSearchIndex,
+    }
 }
 
 super::inventory_cursor!(
