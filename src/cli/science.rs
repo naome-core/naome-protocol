@@ -12,6 +12,7 @@ crate::profile::unique_json::json_object! {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(super) enum Command {
     /// Admit definitions, arguments, auditors and bounded programs by ID.
     /// No notice keys are included. Use put for a policy with authorities.

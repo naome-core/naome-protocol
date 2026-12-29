@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const JSON_LIMIT: usize = 64 * 1024;
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(super) enum Command {
     /// Admit up to 64 members from a JSON array of {id,access,position,file}.
     #[command(add = Contract::new(

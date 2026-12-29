@@ -103,31 +103,6 @@ pub fn execute(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()>
     dispatch(args.command, db, operation.effect, &mut parser)
 }
 
-/// Construct argument-heavy subcommands after the top-level parser releases its stack frame.
-struct DeferredArgs<T>(T);
-impl<T: clap::Args + 'static> clap::Args for DeferredArgs<T> {
-    fn augment_args(cmd: clap::Command) -> clap::Command {
-        cmd.defer(T::augment_args)
-    }
-    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
-        cmd.defer(T::augment_args_for_update)
-    }
-}
-impl<T: clap::FromArgMatches> clap::FromArgMatches for DeferredArgs<T> {
-    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-        T::from_arg_matches(matches).map(Self)
-    }
-    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
-        self.0.update_from_arg_matches(matches)
-    }
-}
-
-#[derive(clap::Args)]
-struct Group<T: Subcommand> {
-    #[command(subcommand)]
-    command: T,
-}
-
 #[derive(clap::Args)]
 struct ConformanceLimits {
     /// Maximum bytes per cases file, evidence key, or serialized submission, including whitespace.
@@ -159,9 +134,11 @@ impl ConformanceLimits {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum ArchiveCommand {
     /// Append measurements and review pinned laboratory lineages.
-    Custody(DeferredArgs<Group<custody::Command>>),
+    #[command(subcommand)]
+    Custody(custody::Command),
     /// Apply versioned definitions. Author data types, assumptions and evaluators with put.
     /// For proofs bind the Claim's goal-type link to the result type. Its qualifier
     /// selects a field (default goal). With a fixed checker the predicate derivable
@@ -179,7 +156,8 @@ enum ArchiveCommand {
     /// Use distinct with roles to check named difference inputs by record ID or key.
     /// Link a question, plan or context directly to typed data and rule applications.
     /// Admit the rule and any units by ID.
-    Science(DeferredArgs<Group<science::Command>>),
+    #[command(subcommand)]
+    Science(science::Command),
     /// Verify a signed observation against a recipient-admitted plan and its artifacts.
     /// Choose a policy that admits this plan, its procedure signer and its readback signer.
     /// The signature identifies the readback attestation. Only observed supplies output.
@@ -280,7 +258,7 @@ enum ArchiveCommand {
     /// source-input with an optional byte_range on a scientific occurrence.
     #[command(add = Contract::deposit("Id")
         .when("context", Contract::write(Effect::Deposited, "LinkedCapture")))]
-    Capture(DeferredArgs<research::CaptureArguments>),
+    Capture(research::CaptureArguments),
     /// Verify and recover a complete chunked payload into a new file.
     ///
     /// Payload and output_exists errors identify the head, descriptor and next_action. payload_budget_exhausted
@@ -364,7 +342,7 @@ enum ArchiveCommand {
     /// Hits are structural candidates. Check limited and finish all pages before
     /// drawing conclusions about coverage. Use index for repeated searches.
     #[command(add = Contract::read("SearchPage"))]
-    Search(DeferredArgs<search::SearchArguments>),
+    Search(search::SearchArguments),
     /// Build a local search index for one snapshot, reusing verified append batches.
     /// An incomplete disclosure stays limited. No search data travels with exchange.
     #[command(add = Contract::new(ArchiveAccess::Write, Effect::Indexed, Retry::RepeatIdentical, "SearchIndexReport"))]
@@ -416,7 +394,7 @@ enum ArchiveCommand {
     /// unavailable_record or unavailable_input when data cannot be read.
     /// For relation_unknown inspect relation_problems and the charged relation_operations.
     #[command(add = Contract::read("QuestionView"))]
-    Question(DeferredArgs<research::QuestionArguments>),
+    Question(research::QuestionArguments),
     /// Write verified, permitted bytes. The output path must be new.
     #[command(add = Contract::publish("Empty"))]
     Resolve {
@@ -511,11 +489,11 @@ enum ArchiveCommand {
     /// Compare the receipt with a replay on its historical horizon. Use reassess to evaluate a later snapshot.
     /// coverage_reasons describes this replay using the saved query limits.
     #[command(add = Contract::read("ReceiptReplay"))]
-    Replay(DeferredArgs<research::ReplayArguments>),
+    Replay(research::ReplayArguments),
     /// Re-evaluate a saved query at the given snapshot and save a linked successor receipt.
     /// Inherit each limit unless overridden. Returns coverage_reasons as in assess.
     #[command(add = Contract::write(Effect::ReceiptSaved, "Reassessment"))]
-    Reassess(DeferredArgs<research::ReassessArguments>),
+    Reassess(research::ReassessArguments),
     /// Verify a .nao against an independently known snapshot, rebuilding evidence in isolation.
     /// A complete inventory does not imply full scientific disclosure or signer admission.
     #[command(add = Contract::read("ArchiveReport"))]
@@ -797,8 +775,8 @@ fn dispatch(
     let writer = || Archive::open_existing(&db_path);
     let reader = || Archive::open_for_read(&db_path);
     match command {
-        Custody(DeferredArgs(group)) => custody::run(&db_path, group.command, effect),
-        Science(DeferredArgs(group)) => science::run(&db_path, group.command, effect),
+        Custody(group) => custody::run(&db_path, group, effect),
+        Science(group) => science::run(&db_path, group, effect),
         VerifyExecution {
             head,
             policy,
@@ -934,7 +912,7 @@ fn dispatch(
             output(&path, &seed)?;
             effect.print(PublicKey::from(key.verifying_key()))
         }
-        Capture(DeferredArgs(args)) => {
+        Capture(args) => {
             let source = File::open(args.file)?;
             if let Some(target) = args.context {
                 let db = writer()?;
@@ -1085,7 +1063,7 @@ fn dispatch(
             };
             effect.print(head)
         }
-        Search(DeferredArgs(args)) => search::run(&reader()?, args, effect),
+        Search(args) => search::run(&reader()?, args, effect),
         Index { head, rebuild } => {
             let db = writer()?;
             let report =
@@ -1123,7 +1101,7 @@ fn dispatch(
             let db = reader()?;
             effect.print(db.at_record(head, id, &purpose, |h, id| db.read_head(h, id, &purpose))?)
         }
-        Question(DeferredArgs(args)) => {
+        Question(args) => {
             let db = reader()?;
             let mut view = db.at_record(
                 args.head.unwrap_or_default(),
@@ -1242,7 +1220,7 @@ fn dispatch(
             std::io::stdout().lock(),
             effect,
         ),
-        Replay(DeferredArgs(args)) => {
+        Replay(args) => {
             let db = reader()?;
             let report = match args.head {
                 Some(pin) => db.at_record(pin, args.receipt, "read", |head, id| {
@@ -1258,7 +1236,7 @@ fn dispatch(
                 (args.require_match && !report.matches).then_some(CommandFailure::ReplayMismatch),
             )
         }
-        Reassess(DeferredArgs(args)) => {
+        Reassess(args) => {
             let limits = args.limits;
             evaluation::validate_limits(
                 limits.budget.unwrap_or_default(),

@@ -163,6 +163,20 @@ fn discovery_covers_the_executable_parser_and_its_resolved_contracts() -> Result
     assert_eq!(tree["specification_id"], caps["specification"]["id"]);
     let mut nodes = tree["commands"].as_array().unwrap().iter();
     let mut parser = naome_protocol::cli::command();
+    // The short help shown by each parent must survive construction of
+    // deferred arguments, including flattened types with their own Rust docs.
+    for node in nodes.clone() {
+        let mut command = &parser;
+        for word in node["path"].as_array().unwrap() {
+            command = command.find_subcommand(word.as_str().unwrap()).unwrap();
+        }
+        assert_eq!(
+            node["about"],
+            json!(command.get_about().map(ToString::to_string)),
+            "{}",
+            node["path"]
+        );
+    }
     parser.build();
     inspect(
         root,

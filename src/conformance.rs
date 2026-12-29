@@ -473,7 +473,11 @@ crate::profile::unique_json::json_object! {
 }
 pub type Submissions = CaseMap<CaseReceipt>;
 
-/// Receiver-owned ceilings on the sum of the work requested by all suite cases.
+// Keep the flattened options from replacing the suite command's own help.
+#[cfg_attr(
+    doc,
+    doc = "Receiver-owned ceilings on the sum of the work requested by all suite cases."
+)]
 #[derive(clap::Args)]
 pub struct SuiteWork {
     /// Maximum evaluation steps for scans, arguments and selected syntheses,
