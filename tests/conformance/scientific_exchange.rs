@@ -299,10 +299,7 @@ fn dance_score_readings_are_bound_to_the_claimed_edition() -> Result<()> {
         profile.grants(),
     )?;
     let target = |text| json!({"mark":["reading",text,"count 7"]});
-    let source = |id| profile::Link {
-        qualifier: "mark".into(),
-        ..link("source-input", id)
-    };
+    let source = |id| profile::qualified_link("source-input", "mark", id);
     for (bound, claimed, observed, reported, expected) in [
         (Some(original), "step left", later, "step left", Unresolved),
         (

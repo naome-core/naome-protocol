@@ -242,11 +242,7 @@ impl Document {
             let [Term::Text(role), Term::Text(qualifier)] = a.as_slice() else {
                 bail!("invalid role and qualifier")
             };
-            inputs.push(Link {
-                role: role.clone(),
-                target: e.target,
-                qualifier: qualifier.clone(),
-            });
+            inputs.push(qualified_link(role, qualifier, e.target));
         }
         let d = Self {
             profile: None,
@@ -430,10 +426,15 @@ impl Document {
     }
 }
 pub fn link(role: &str, target: Id) -> Link {
+    qualified_link(role, "", target)
+}
+
+/// Bind a name or locator to one use of a target, preserving its exact text.
+pub fn qualified_link(role: &str, qualifier: impl Into<String>, target: Id) -> Link {
     Link {
         role: role.into(),
         target,
-        qualifier: String::new(),
+        qualifier: qualifier.into(),
     }
 }
 json_object! {

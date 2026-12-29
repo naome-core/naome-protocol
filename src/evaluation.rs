@@ -54,7 +54,9 @@ pub use reviewed_warrant::WarrantReview;
 pub(crate) const EVALUATOR_ID: &str = "rep-rust-rules";
 
 use crate::{
-    profile::{Document, Kind, Link, PublicKey, RoleKeys, link, unique_json::UniqueSet},
+    profile::{
+        Document, Kind, Link, PublicKey, RoleKeys, link, qualified_link, unique_json::UniqueSet,
+    },
     store::{Archive, InventoryReader, ReadBudget, Snapshot},
     wire::Id,
 };
@@ -1471,10 +1473,10 @@ fn receipt_links(
     }
     let mut arguments = q.arguments.to_vec();
     arguments.sort_unstable();
-    let witnesses = r.contributing_sources().into_iter().map(|citation| Link {
-        qualifier: citation.source.to_string(),
-        ..link("source-witness", citation.record)
-    });
+    let witnesses = r
+        .contributing_sources()
+        .into_iter()
+        .map(|s| qualified_link("source-witness", s.source.to_string(), s.record));
     [
         link("claim", q.target),
         link("policy", q.policy),

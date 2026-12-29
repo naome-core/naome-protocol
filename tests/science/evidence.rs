@@ -1203,7 +1203,7 @@ fn asymmetric_ranges_and_a_forecast_are_independent_of_calibration() -> Result<(
             json!({"predicate":"margin","unit":"m"}),
             ids.iter()
                 .enumerate()
-                .map(|(i, &id)| named("sample", &i.to_string(), id))
+                .map(|(i, &id)| named("sample", i.to_string(), id))
                 .collect(),
             policy,
         )

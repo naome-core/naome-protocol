@@ -327,8 +327,7 @@ fn verified_merge_keeps_question_links_at_the_same_budget() -> Result<()> {
         vec![],
     )?;
     let data = archive.blob(b"3,1,2", Id::blob(PUBLIC))?.id;
-    let mut source = link("source-input", data);
-    source.qualifier = "column 1".into();
+    let source = support::named("source-input", "column 1", data);
     let plan = deposit(
         Kind::Plan,
         json!({"title":"Sort the items"}),
@@ -1492,8 +1491,7 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         };
         let cells = support::Cells::new(&archive)?;
         let rows = cells.row(1);
-        let mut source = link("source-input", data);
-        source.qualifier = rows.to_string();
+        let source = support::named("source-input", rows.to_string(), data);
         let observation = put(
             Kind::Occurrence,
             json!({}),

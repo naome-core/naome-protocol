@@ -314,10 +314,7 @@ fn targeted_notice_lookup_keeps_declared_edge_order() -> Result<()> {
         vec![
             link("target", relevant[1]),
             link("target", relevant[0]),
-            crate::profile::Link {
-                qualifier: "another sheet".into(),
-                ..link("target", relevant[1])
-            },
+            crate::profile::qualified_link("target", "another sheet", relevant[1]),
         ],
     )?;
     let head = archive.snapshot("notice index", Default::default())?;

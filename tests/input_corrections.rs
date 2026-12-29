@@ -480,7 +480,7 @@ fn spans(db: &Archive, name: &str, axes: &[&str]) -> Result<(Id, Vec<Link>)> {
             name,
             json!({"type":"rule","parameters":args,"steps":steps,"requires":requires}),
             args.iter()
-                .map(|name| named("parameter", name, q))
+                .map(|&name| named("parameter", name, q))
                 .collect(),
         )?;
         defs.push(rule);

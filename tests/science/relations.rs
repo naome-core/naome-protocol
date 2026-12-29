@@ -353,7 +353,7 @@ fn independent_readings_of_the_same_role_and_linked_responses() -> Result<()> {
             json!({}),
             stances
                 .iter()
-                .map(|stance| named("considers", stance, question))
+                .map(|&stance| named("considers", stance, question))
                 .collect(),
         )
     };

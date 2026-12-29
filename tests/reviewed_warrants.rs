@@ -65,8 +65,7 @@ fn review(
     observation: &str,
     reason: &str,
 ) -> Result<Document> {
-    let mut citation = link("source-input", source);
-    citation.qualifier = locator.to_owned();
+    let citation = support::named("source-input", locator, source);
     Document::new(
         Kind::Assessment,
         "bridge",
@@ -475,9 +474,7 @@ fn only_admitted_profiles_complete_signed_criteria_and_matching_sources_can_supp
 }
 
 fn alternative(condition: Id, polarity: &str) -> Link {
-    let mut edge = link("alternative", condition);
-    edge.qualifier = polarity.into();
-    edge
+    support::named("alternative", polarity, condition)
 }
 
 #[cfg(feature = "cli")]
@@ -528,9 +525,9 @@ fn grade_open_review(supply: bool, context_only: bool) -> Result<()> {
     )?;
     entry.fields.insert("status".into(), json!("unknown"));
     entry.inputs.push(link("condition", first));
-    let mut margin = link("source-input", source);
-    margin.qualifier = "margin".into();
-    entry.inputs.push(margin);
+    entry
+        .inputs
+        .push(support::named("source-input", "margin", source));
     let (review, signature) = submit(&db, &entry, 10)?;
     let mut submitted = vec![review];
     let mut signed_failure = None;

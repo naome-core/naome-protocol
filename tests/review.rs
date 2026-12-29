@@ -746,21 +746,14 @@ fn single_trial_rule(db: &Archive) -> Result<(Id, Id)> {
             {"op":"greater","left":2,"right":3}
         ]}),
         vec![
-            arm_link("parameter", "new", series),
-            arm_link("parameter", "old", series),
+            support::named("parameter", "new", series),
+            support::named("parameter", "old", series),
         ],
     )?;
     Ok((
         rule,
         db.science_policy("reader", &[dim, score, series, rule], Id::blob(PUBLIC))?,
     ))
-}
-
-fn arm_link(role: &str, label: &str, id: Id) -> naome_protocol::profile::Link {
-    naome_protocol::profile::Link {
-        qualifier: label.to_owned(),
-        ..link(role, id)
-    }
 }
 
 fn trial_log(task: Id, exposures: u64) -> serde_json::Value {
@@ -796,8 +789,8 @@ fn paired_comparison_checks_frozen_arms_and_rejects_exposure() -> Result<()> {
             "schedule":["new","old"],"comparison_budget":1000,
             "limits":{"new":{"steps":1},"old":{"steps":1}},"use_range":use_range,"reassess_when":reassess_when}),
             vec![
-                arm_link("arm", "old", parent),
-                arm_link("arm", "new", candidate),
+                support::named("arm", "old", parent),
+                support::named("arm", "new", candidate),
                 link("comparison", method),
                 link("protected", protected),
             ],
@@ -1909,9 +1902,11 @@ fn signed_disciplinary_targets_survive_exchange_and_enforce_use_scope() -> Resul
         let mut sources = vec![profile.kind()];
         if *subject == "textual" {
             for (witness, bytes) in [("A", b"transcript A"), ("B", b"transcript B")] {
-                let mut source = link("source-input", a.blob(bytes, unrestricted)?.id);
-                source.qualifier = witness.into();
-                sources.push(source);
+                sources.push(support::named(
+                    "source-input",
+                    witness,
+                    a.blob(bytes, unrestricted)?.id,
+                ));
             }
         }
         let outcome = put(
@@ -2076,9 +2071,8 @@ fn typed_outcomes_compare_exact_values_across_representations() -> Result<()> {
             let mut inputs = vec![profile.kind()];
             if kind == "readings" {
                 for witness in ["A", "B"] {
-                    let mut source = link(
-                        "source-input",
-                        db.blob(
+                    let data = db
+                        .blob(
                             match (swap_sources, witness) {
                                 (true, "A") => b"B",
                                 (true, "B") => b"A",
@@ -2086,10 +2080,8 @@ fn typed_outcomes_compare_exact_values_across_representations() -> Result<()> {
                             },
                             Id::blob(PUBLIC),
                         )?
-                        .id,
-                    );
-                    source.qualifier = witness.into();
-                    inputs.push(source);
+                        .id;
+                    inputs.push(support::named("source-input", witness, data));
                 }
             }
             let outcome = deposit(Kind::Occurrence, json!({"values":value}), inputs)?;
@@ -2495,8 +2487,8 @@ fn comparison_checks_each_protected_tasks_declared_roles_at_precommitment() -> R
             "schedule":["new","old"],"comparison_budget":1000,
             "limits":{"new":{"steps":1},"old":{"steps":1}},"use_range":"named task","reassess_when":"new evidence"}),
             vec![
-                arm_link("arm", "old", parent),
-                arm_link("arm", "new", candidate),
+                support::named("arm", "old", parent),
+                support::named("arm", "new", candidate),
                 link("comparison", rule),
                 link("protected", protected),
             ],

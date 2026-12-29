@@ -7,7 +7,7 @@ use super::{
 use crate::{
     evaluation::MAX_EVALUATION_STEPS,
     execution::ExecutionTrust,
-    profile::{PublicKey, link},
+    profile::{PublicKey, link, qualified_link},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -229,14 +229,10 @@ impl Permissions {
             links.extend(records.iter().map(|&id| link(role, id)));
         }
         for &(id, limit) in &self.machines {
-            let mut grant = link(MACHINE_ROLE, id);
-            grant.qualifier = limit.to_string();
-            links.push(grant);
+            links.push(qualified_link(MACHINE_ROLE, limit.to_string(), id));
         }
         for &(id, limit) in &self.wasm {
-            let mut grant = link(WASM_ROLE, id);
-            grant.qualifier = limit.qualifier();
-            links.push(grant);
+            links.push(qualified_link(WASM_ROLE, limit.qualifier(), id));
         }
         for (role, selection) in [
             (super::JUDGMENT_ROLE, self.judgment),
@@ -248,9 +244,7 @@ impl Permissions {
         }
         for (name, id) in &self.interpretations {
             ensure!(label(name), Invalid);
-            let mut selected = link(SYNTHESIS_ROLE, *id);
-            selected.qualifier.clone_from(name);
-            links.push(selected);
+            links.push(qualified_link(SYNTHESIS_ROLE, name, *id));
         }
         links.sort_by(|a, b| {
             (&a.role, a.target, &a.qualifier).cmp(&(&b.role, b.target, &b.qualifier))

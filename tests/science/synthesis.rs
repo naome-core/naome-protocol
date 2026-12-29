@@ -302,7 +302,7 @@ fn a_series_can_include_more_arguments_than_a_program_has_parameters() -> Result
     let mut arguments = vec![];
     for value in 1..=40 {
         let id = s.application(claim, rule, s.number(unit, value)?)?;
-        links.push(named("argument", &format!("{value:02}"), id));
+        links.push(named("argument", format!("{value:02}"), id));
         arguments.push(id);
     }
     let aggregate = s.put(Kind::Derivation, json!({"facts":{}}), links)?;

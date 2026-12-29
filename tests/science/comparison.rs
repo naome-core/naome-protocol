@@ -46,7 +46,7 @@ fn named_readings_can_disagree_without_an_experimental_design() -> Result<()> {
     let west = record("west")?;
     let sign = |plan, args: &[(&str, Id)], role| -> Result<_> {
         let mut edges = vec![link("plan", plan), link("sealed-head", sealed_head)];
-        edges.extend(args.iter().map(|(name, id)| named("input", name, *id)));
+        edges.extend(args.iter().map(|&(name, id)| named("input", name, id)));
         let observation = study.put(Kind::Occurrence, json!({}), edges)?;
         let signature = study.db.document(
             &attest(observation, SCOPE, role, "research-policy", &key)?,

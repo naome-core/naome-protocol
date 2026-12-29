@@ -1,6 +1,6 @@
 //! Signed comparisons share a sealed method, a witness and a recipient policy.
 use crate::{
-    profile::{Document, Kind, Link, PublicKey, link},
+    profile::{Document, Kind, PublicKey, link, qualified_link},
     science::{self, MAX_ITEMS, Problem, label as name},
     store::{Archive, InventoryReader, ReadBudget, Snapshot},
     wire::Id,
@@ -430,11 +430,7 @@ impl Archive {
             let choice = Choice::deserialize(output).context(InvalidStudySelection)?;
             for label in &choice.selected {
                 ensure!(seen.remove(label.as_str()), InvalidStudySelection);
-                links.push(Link {
-                    role: "selected".into(),
-                    target: arms[label.as_str()],
-                    qualifier: label.clone(),
-                });
+                links.push(qualified_link("selected", label, arms[label.as_str()]));
             }
             fields["result"] = choice.result;
         }

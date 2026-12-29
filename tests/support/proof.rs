@@ -1,5 +1,6 @@
 //! Two independent checks. Withdrawing the proof leaves the counterexample intact.
 use super::fixture::{public_key, put, query};
+use super::named;
 use crate::support::fixture::research_policy;
 use anyhow::Result;
 use naome_protocol::{
@@ -20,10 +21,6 @@ pub fn seed(db: &Archive) -> Result<[Query; 2]> {
     let blob = |bytes: &[u8]| db.blob(bytes, Id::blob(PUBLIC)).map(|b| b.id);
     let author = blob(b"Example mathematics group")?;
     let reference = blob(b"Natural order. A positive singleton starts with binary 1, followed by its remaining bits. Union preserves nonemptiness and exclusion of zero.")?;
-    let named = |role, name: &str, id| Link {
-        qualifier: name.into(),
-        ..link(role, id)
-    };
     let mut admitted = vec![];
     let mut define = |body, mut edges: Vec<Link>| -> Result<Id> {
         edges.extend([link("responsible", author), link("source-input", reference)]);

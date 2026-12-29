@@ -167,15 +167,12 @@ fn signed_native_links_must_match_the_recorded_query_and_evidence() -> Result<()
             "swapped" => d.inputs.swap(0, 1),
             "extra-witness" => {
                 d.inputs
-                    .push(support::named("source-witness", &source.to_string(), arg))
+                    .push(support::named("source-witness", source.to_string(), arg))
             }
             "tasks" => {
                 d.fields.insert("carried_open_tasks".into(), json!([]));
             }
-            "argument" => d.inputs.push(Link {
-                qualifier: "again".into(),
-                ..link("argument", arg)
-            }),
+            "argument" => d.inputs.push(support::named("argument", "again", arg)),
             "qualified" => d.inputs[1].qualifier = "other".into(),
             "query" => {
                 d.fields
@@ -305,8 +302,7 @@ fn a_correction_reopens_the_claim_when_a_citation_is_mandatory() -> Result<()> {
     let malformed = policy(&db, json!({"opening-date":true}), source, "opening-date")?;
     let cells = Cells::new(&db)?;
     let extent = cells.row(0);
-    let mut citation = link("source-input", source);
-    citation.qualifier = extent.to_string();
+    let citation = support::named("source-input", extent.to_string(), source);
     let citations = [citation.clone(), cells.pin()];
     let sourced = check(&db, target, "date", &citations)?;
     let bare = check(&db, target, "date", &[])?;

@@ -351,7 +351,7 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
         json!({"type":"rule","parameters":parameters,"steps":steps,"requires":[8,9,10,11]}),
         parameters
             .iter()
-            .map(|name| named("parameter", name, qty))
+            .map(|&name| named("parameter", name, qty))
             .collect(),
     )?;
     let selector = s.program(
@@ -370,7 +370,7 @@ fn an_admitted_image_overlap_rule_drives_both_routing_and_reassessment() -> Resu
             Kind::Occurrence,
             json!({"value":[9,1]}),
             vec![
-                named("source-input", &range.to_string(), source),
+                named("source-input", range.to_string(), source),
                 link("selector-profile", selector),
                 link("unit", unit),
             ],
@@ -477,7 +477,7 @@ fn a_range_comparison_uses_the_decoder_offsets_and_rejects_a_second_location() -
             Kind::Occurrence,
             json!({"byte_range":offsets}),
             vec![
-                named("source-input", &usage.to_string(), source),
+                named("source-input", usage.to_string(), source),
                 link("selector-profile", profile),
                 link("interpret", read),
             ],
@@ -584,7 +584,7 @@ fn check_whole_source(file: bool) -> Result<()> {
             Kind::Occurrence,
             fields,
             vec![
-                named("source-input", &point(0).to_string(), source),
+                named("source-input", point(0).to_string(), source),
                 link("selector-profile", loc),
                 link_type,
             ],
@@ -624,7 +624,7 @@ fn check_whole_source(file: bool) -> Result<()> {
         Kind::Occurrence,
         json!({"value":[4,1]}),
         vec![
-            named("source-input", &point(0).to_string(), reported),
+            named("source-input", point(0).to_string(), reported),
             link("selector-profile", loc),
             link("unit", unit),
         ],

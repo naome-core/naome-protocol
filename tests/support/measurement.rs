@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use ed25519_dalek::SigningKey;
 use naome_protocol::{
     evaluation::{Query, Standing},
-    profile::{Document, Kind, Link, PUBLIC, attest, link},
+    profile::{Document, Kind, Link, PUBLIC, attest, link, qualified_link as named},
     store::Archive,
     wire::Id,
 };
@@ -120,10 +120,6 @@ fn criterion(predicate: &str) -> Value {
 pub fn measurement_rules(db: &Archive, signals: &[&str]) -> Result<(Vec<Link>, Vec<Id>)> {
     let source = db.blob(b"Shared offset with simultaneous absolute bounds. Score the envelope and test the intersection.",Id::blob(PUBLIC))?.id;
     let author = db.blob(b"Trial investigators", Id::blob(PUBLIC))?.id;
-    let named = |role, name: &str, id| Link {
-        qualifier: name.into(),
-        ..link(role, id)
-    };
     let mut grants = vec![];
     let mut definition = |name: &str, body: Value, mut links: Vec<Link>| -> Result<Id> {
         links.extend([link("responsible", author), link("source-input", source)]);
@@ -217,7 +213,7 @@ pub fn measurement_rules(db: &Archive, signals: &[&str]) -> Result<(Vec<Link>, V
         };
         let mut claim = |step| {
             let i = push(step);
-            links.push(named("result-kind", &i.to_string(), um));
+            links.push(named("result-kind", i.to_string(), um));
             i
         };
         let (score, support, refute) = if predicate.ends_with("above") {

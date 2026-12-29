@@ -127,7 +127,7 @@ pub fn bind_witnesses(receipt: &mut Document) -> Result<()> {
         at..at,
         sources
             .into_iter()
-            .map(|s| named("source-witness", &s.source.to_string(), s.record)),
+            .map(|s| named("source-witness", s.source.to_string(), s.record)),
     );
     Ok(())
 }
@@ -192,13 +192,7 @@ pub fn definition(db: &Archive, name: &str, body: Value, mut links: Vec<Link>) -
     )
 }
 
-pub fn named(role: &str, qualifier: &str, target: Id) -> Link {
-    Link {
-        role: role.into(),
-        qualifier: qualifier.into(),
-        target,
-    }
-}
+pub use naome_protocol::profile::qualified_link as named;
 
 /// A study that designates a single cell by its row in a fixed column.
 pub struct Cells {

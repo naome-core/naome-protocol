@@ -2,7 +2,7 @@
 //! on an authenticated inventory and do not call the search matcher or planner.
 use anyhow::Result;
 use naome_protocol::{
-    profile::{Document, Kind, Link, PUBLIC},
+    profile::{Document, Kind, Link, PUBLIC, link, qualified_link},
     store::{Archive, ArchiveLimits, Selection, search::*},
     wire::Id,
 };
@@ -14,14 +14,6 @@ fn record(db: &Archive, kind: Kind, subject: &str, fields: Value, links: Vec<Lin
         &Document::new(kind, subject, "lab", fields, links)?,
         Id::blob(PUBLIC),
     )
-}
-
-fn edge(role: &str, target: Id, qualifier: &str) -> Link {
-    Link {
-        role: role.into(),
-        target,
-        qualifier: qualifier.into(),
-    }
 }
 
 fn request(filter: Value) -> Result<SearchQuery> {
@@ -287,7 +279,7 @@ fn discovering_no_matching_peers_preserves_external_reference_gaps() -> Result<(
         Kind::Plan,
         "public",
         json!({}),
-        vec![edge("uses", peer, "")],
+        vec![link("uses", peer)],
     )?;
     let head = db.snapshot_id("partial", Default::default())?;
     let q = request(json!({"link":{"direction":"out","filter":{"id":peer}}}))?;
@@ -376,9 +368,9 @@ fn method_pairs_witnesses_corrections_and_independent_changes_follow_the_graph()
         "paired",
         json!({"method":"resample"}),
         vec![
-            edge("uses", a, "left"),
-            edge("uses", b, "right"),
-            edge("source-input", input, ""),
+            qualified_link("uses", "left", a),
+            qualified_link("uses", "right", b),
+            link("source-input", input),
         ],
     )?;
     let before = db.snapshot_id("study", Default::default())?;
@@ -388,21 +380,21 @@ fn method_pairs_witnesses_corrections_and_independent_changes_follow_the_graph()
         Kind::Plan,
         "single",
         json!({}),
-        vec![edge("uses", a, "left")],
+        vec![qualified_link("uses", "left", a)],
     )?;
     let event = record(
         &db,
         Kind::Occurrence,
         "observed",
         json!({}),
-        vec![edge("plan", plan, "")],
+        vec![link("plan", plan)],
     )?;
     let notice = record(
         &db,
         Kind::Notice,
         "revision",
         json!({"action":"correct"}),
-        vec![edge("target", event, "")],
+        vec![link("target", event)],
     )?;
     let after = db.snapshot_id("study", [before].into())?;
     let via = |direction: &str, role: &str, filter: Value| json!({"link":{"direction":direction,"role":role,"filter":filter}});
@@ -603,8 +595,8 @@ fn visibility_is_rechecked_after_withdrawals_without_leaking_matches_or_edges() 
         "public",
         json!({}),
         vec![
-            edge("source", hidden, "hidden"),
-            edge("source", once, "limited"),
+            qualified_link("source", "hidden", hidden),
+            qualified_link("source", "limited", once),
         ],
     )?;
     let head = writer.snapshot_id("access", Default::default())?;
@@ -723,7 +715,7 @@ fn exchange_omissions_point_reads_and_supplements_do_not_share_indexes_or_grants
         Kind::Plan,
         "plan",
         json!({}),
-        vec![edge("source", secret, "")],
+        vec![link("source", secret)],
     )?;
     record(&source, Kind::Question, "follow-up", json!({}), vec![])?;
     let head = source.snapshot_id("sender", Default::default())?;
@@ -821,7 +813,7 @@ fn reconstructed_backlinks_do_not_widen_a_partially_admitted_parent() -> Result<
             Kind::Plan,
             &format!("plan {i}"),
             json!({}),
-            vec![edge("uses", method, "")],
+            vec![link("uses", method)],
         )?);
     }
     let head = source.snapshot_id("data", Default::default())?;
@@ -975,7 +967,7 @@ fn cli_reports_scans_index_and_navigation_with_typed_failures() -> Result<()> {
         Kind::Plan,
         "sensor",
         json!({}),
-        vec![edge("question", first, "")],
+        vec![link("question", first)],
     )?;
     let head = db.snapshot_id("test", [before].into())?;
     let cli = cli::Cli(&path, dir.path());

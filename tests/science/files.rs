@@ -401,7 +401,7 @@ fn only_reproduced_file_windows_exclude_corrections_in_review_and_impact() -> Re
             vec![
                 named(
                     "source-input",
-                    &json!({"profile":selector,"selector":null}).to_string(),
+                    json!({"profile":selector,"selector":null}).to_string(),
                     source,
                 ),
                 link("selector-profile", selector),

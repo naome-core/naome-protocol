@@ -1869,8 +1869,7 @@ fn exact_input_correction_covers_a_laboratory_report_behind_a_calibration_notice
     cells.method = archive.document(&rule, public)?;
     query.budget = 300;
     let coverage = cells.row(1);
-    let mut input = link("source-input", source);
-    input.qualifier = coverage.to_string();
+    let input = support::named("source-input", coverage.to_string(), source);
     let lab = scoped(&archive, "calibration lab", SCOPE);
     let report = lab(
         Kind::Occurrence,

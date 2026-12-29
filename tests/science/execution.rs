@@ -1,27 +1,18 @@
 use super::*;
-use ed25519_dalek::SigningKey;
+use crate::support::fixture;
 use naome_protocol::{
     execution::Failure,
-    profile::{PUBLIC, PublicKey, attest},
+    profile::{PUBLIC, PublicKey},
     science::Permissions,
 };
 use std::collections::BTreeMap;
 
 fn key(seed: u8) -> PublicKey {
-    SigningKey::from_bytes(&[seed; 32]).verifying_key().into()
+    fixture::fixture_key(seed).verifying_key().into()
 }
 
 fn signed(db: &Archive, id: Id, role: &str, seed: u8) -> Result<Id> {
-    db.document(
-        &attest(
-            id,
-            SCOPE,
-            role,
-            "research-policy",
-            &SigningKey::from_bytes(&[seed; 32]),
-        )?,
-        Id::blob(PUBLIC),
-    )
+    fixture::sign(db, id, SCOPE, role, seed)
 }
 
 fn costs(value: u64) -> BTreeMap<String, u64> {

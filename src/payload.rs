@@ -1,5 +1,5 @@
 use crate::{
-    profile::{Document, Kind, PUBLIC, allows, link},
+    profile::{Document, Kind, PUBLIC, allows, link, qualified_link},
     store::{AccessUse, Archive, ArchiveError, InventoryReader, ObjectAvailability, Snapshot},
     wire::{Id, MAX_BYTES},
 };
@@ -209,9 +209,7 @@ impl Archive {
                 CaptureFailure::WithdrawnChunk { input: id }
             );
             digest.update(chunk);
-            let mut e = link("chunk", id);
-            e.qualifier = offset.to_string();
-            chunks.push(e);
+            chunks.push(qualified_link("chunk", offset.to_string(), id));
             offset = offset
                 .checked_add(count as u64)
                 .context("payload length overflow")?;

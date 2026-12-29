@@ -130,7 +130,7 @@ fn interpretations_bind_the_selected_arguments_and_preserve_each_result() -> Res
         .collect();
     let mut params: Vec<_> = args
         .iter()
-        .map(|name| named("parameter", name, labels))
+        .map(|&name| named("parameter", name, labels))
         .collect();
     params.push(link("result-type", labels));
     let interpret = study.define(

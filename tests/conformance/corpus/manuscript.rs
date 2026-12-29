@@ -34,10 +34,7 @@ pub struct Editions {
 }
 
 fn citation(source: Id, locator: &str) -> Link {
-    Link {
-        qualifier: locator.into(),
-        ..link("source-input", source)
-    }
+    crate::support::named("source-input", locator, source)
 }
 
 struct Reading {

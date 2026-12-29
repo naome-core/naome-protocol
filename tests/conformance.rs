@@ -1344,10 +1344,7 @@ fn transcription_locators_do_not_multiply_witnesses() -> Result<()> {
                 )?;
                 Ok(locators
                     .into_iter()
-                    .map(|qualifier| profile::Link {
-                        qualifier: qualifier.into(),
-                        ..link("transcription", copy)
-                    })
+                    .map(|qualifier| profile::qualified_link("transcription", qualifier, copy))
                     .collect())
             },
         )?;
@@ -1394,10 +1391,7 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         Kind::Derivation,
         "annotated copy of p9",
         ["folio 4", "folio 7"]
-            .map(|folio| profile::Link {
-                qualifier: folio.into(),
-                ..link("manuscript", original)
-            })
+            .map(|folio| profile::qualified_link("manuscript", folio, original))
             .into(),
     )?;
     let annotated_copy = copy("edition of the annotated copy", annotated)?;
@@ -3392,8 +3386,7 @@ fn raw_comparisons_respect_claim_operands_and_instrument_identity() -> Result<()
     };
     let first = reading("A", [494, 490])?;
     let second = reading("B", [512, 525])?;
-    let mut alternate = link("reading", first);
-    alternate.qualifier = "other axis".into();
+    let alternate = support::named("reading", "other axis", first);
     let rule = fixture::difference(&db)?;
     for (mut pinned, gauge, observed, expected) in [
         (vec![link("reading", first)], None, first, Refuted),

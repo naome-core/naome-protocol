@@ -1,6 +1,6 @@
 //! Record proposed plans without choosing or carrying them out.
 use crate::{
-    profile::{Document, Kind, link},
+    profile::{Document, Kind, link, qualified_link},
     store::{Archive, ReadBudget},
     wire::Id,
 };
@@ -79,9 +79,7 @@ impl Archive {
                 link("snapshot", inventory.deposit_manifest()?),
             ];
             for (name, &id) in &request.inputs {
-                let mut edge = link("input", id);
-                edge.qualifier = name.clone();
-                links.push(edge);
+                links.push(qualified_link("input", name, id));
             }
             let mut fields = json!({
                 "method": "generate-plans",

@@ -143,7 +143,7 @@ fn repeated_leaves_are_typed_at_every_position_and_charged_at_expanded_size() ->
     let leaf = s.number(unit, 4)?;
     let term = |value: Value, bindings: &[(&str, Id)]| {
         let mut links = vec![link("type", pair), link("source-input", s.source)];
-        links.extend(bindings.iter().map(|(k, id)| named("input", k, *id)));
+        links.extend(bindings.iter().map(|&(k, id)| named("input", k, id)));
         s.put(Kind::Occurrence, json!({"value":value}), links)
     };
     let one = [("x", leaf)];
