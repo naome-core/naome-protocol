@@ -22,6 +22,18 @@ pub enum FieldPart {
 
 pub(crate) static PROFILE_ID: std::sync::LazyLock<Id> =
     std::sync::LazyLock::new(|| Id::blob(PROFILE));
+pub(crate) const MEASUREMENT_PROFILE: &str = "measurement-profile";
+pub(crate) const INTEGER_ESTIMATES: &str = "integer-estimates";
+
+/// Bind the research profile's measurement coordinates on a claim or observation.
+pub fn measurement_profile() -> Link {
+    link(MEASUREMENT_PROFILE, *PROFILE_ID)
+}
+
+/// Require label objectives and actions and unsigned integer cost estimates for proposals.
+pub fn integer_estimates() -> Link {
+    link(INTEGER_ESTIMATES, *PROFILE_ID)
+}
 
 pub const PUBLIC: &[u8] = br#"{"purposes":["read"],"version":1}"#;
 
@@ -132,6 +144,11 @@ pub(crate) fn notice_endpoint(role: &str) -> bool {
 }
 
 impl Document {
+    pub(crate) fn measures(&self) -> bool {
+        matches!(self.kind, Kind::Claim | Kind::Occurrence)
+            && self.unqualified(MEASUREMENT_PROFILE).ok().flatten() == Some(*PROFILE_ID)
+    }
+
     pub fn new(
         kind: Kind,
         subject: &str,

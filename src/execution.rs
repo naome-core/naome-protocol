@@ -56,6 +56,32 @@ use Failure::*;
 type Costs = BTreeMap<String, u64>;
 type Documents = BTreeMap<Id, Document>;
 
+pub const OBSERVED: &str = "observed";
+pub const NOT_EXECUTED: &str = "not-executed";
+pub const INCOMPLETE: &[&str] = &["failed", "aborted", "interrupted", "partial"];
+
+impl Document {
+    /// Binding a procedure signature selects the protocol report independently
+    /// of the investigator's field names and the validity of the proof.
+    pub(crate) fn execution_report(&self) -> bool {
+        self.kind == Kind::Occurrence && self.roles("procedure-signature").next().is_some()
+    }
+
+    pub(crate) fn execution_status(&self) -> Option<String> {
+        if self.execution_report()
+            || (self.kind == Kind::Occurrence
+                && self
+                    .inputs
+                    .iter()
+                    .any(|e| e.role == "decision" && e.qualifier == "execution"))
+        {
+            self.field("execution").ok()
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ExecutionEvidence {
     pub plan: Id,
@@ -67,6 +93,7 @@ pub struct ExecutionEvidence {
     pub worker: PublicKey,
     pub occurrence: Id,
     pub signature: Id,
+    /// Only [OBSERVED] supplies an output. [INCOMPLETE] attempts retain a trace.
     pub execution: String,
     pub time: u64,
     pub spent: Costs,
@@ -195,10 +222,10 @@ impl ExecutionTrust {
                     .chain(output)
                     .chain(trace)
                     .all(|id| !id.is_record())
-                && if output.is_some() {
-                    execution == "observed"
-                } else {
-                    trace.is_none() && execution == "not-executed"
+                && match execution.as_str() {
+                    OBSERVED => output.is_some(),
+                    NOT_EXECUTED => output.is_none() && trace.is_none(),
+                    status => INCOMPLETE.contains(&status) && trace.is_some() && output.is_none(),
                 },
             InvalidExecutionProof
         );
@@ -209,7 +236,7 @@ impl ExecutionTrust {
                 && spent.iter().all(|(unit, cost)| {
                     !unit.trim().is_empty()
                         && *cost <= limits[unit]
-                        && (output.is_some() || *cost == 0)
+                        && (execution != NOT_EXECUTED || *cost == 0)
                 }),
             ExecutionCostMismatch
         );

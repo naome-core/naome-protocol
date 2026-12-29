@@ -488,7 +488,7 @@ fn trace_notice_impact(
                         d.roles("calibration").any(|id| initial.contains(&id))
                             && calibration.is_some_and(|limits| limits.excludes(d, None))
                     }
-                    Kind::Occurrence if d.fields.contains_key("gauge") => notice
+                    Kind::Occurrence => notice
                         .excludes_current_withdrawal(&d.scope, MeasurementUse::from_reading(d)),
                     Kind::Assessment => {
                         let mut arguments = d.roles("argument").peekable();

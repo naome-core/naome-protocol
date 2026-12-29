@@ -7,7 +7,7 @@ use support::{
 use crate::support::fixture::{self, put};
 use naome_protocol::{
     evaluation::{self, Query, Standing},
-    profile::{Document, Kind, PUBLIC, link},
+    profile::{Document, Kind, PUBLIC, link, measurement_profile},
     review::{Case, RejectionCode, ReviewRequest},
     store::Archive,
     wire::{Id, Record},
@@ -23,16 +23,38 @@ fn research_field_names_do_not_select_a_comparison_profile() -> Result<()> {
     let db = Archive::open(&path)?;
     let audit = support::audit_grant(&db)?;
     let mut ids = Vec::new();
-    for kind in [Kind::Derivation, Kind::Occurrence] {
-        for field in ["criterion_passed", "criterion_met"] {
-            let doc = Document::new(kind, "catalogue", "history", json!({(field):false}), vec![])?;
-            ids.push((db.document(&doc, audit)?, field));
-        }
+    let register = scoped(&db, "catalogue", "history");
+    let plan = register(Kind::Plan, json!({}), vec![])?;
+    for (kind, fields) in [
+        (
+            Kind::Derivation,
+            json!({"criterion_passed":false,"criterion_met":false}),
+        ),
+        (
+            Kind::Occurrence,
+            json!({"criterion_passed":false,"criterion_met":false}),
+        ),
+        (
+            Kind::Derivation,
+            json!({"rule":"defined-study","method":"generate-plans"}),
+        ),
+        (Kind::Derivation, json!({"rule":"evidence-comparison"})),
+        (Kind::Occurrence, json!({"execution":null})),
+        (Kind::Occurrence, json!({"execution":"observed"})),
+    ] {
+        let doc = Document::new(
+            kind,
+            "catalogue",
+            "history",
+            fields.clone(),
+            vec![link("plan", plan)],
+        )?;
+        ids.push((db.document(&doc, audit)?, fields));
     }
     let head = db.snapshot_id("field names", Default::default())?;
     let peer = Archive::memory()?;
     peer.merge_head(&db, head)?;
-    for (id, field) in ids {
+    for (id, fields) in ids {
         for archive in [&db, &peer] {
             let original = archive.read_head(head, id, "read")?;
             assert_eq!(archive.read_head(head, id, "audit")?, original);
@@ -48,7 +70,7 @@ fn research_field_names_do_not_select_a_comparison_profile() -> Result<()> {
                 "audit",
             ],
         )?;
-        assert_eq!(value["fields"][field], false);
+        assert_eq!(value["fields"], fields);
     }
     Ok(())
 }
@@ -2547,12 +2569,19 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
         (
             json!({"statement":"Coupon C2 fractured on day 30."}),
             &censored,
-            Unresolved,
+            Supported,
             generic,
             stopped,
         ),
         (
-            json!({"values":event}),
+            json!({"values":event,"statement":"Résultats rapportés","annotations":{"region":"A"}}),
+            &event,
+            Supported,
+            observed,
+            observed,
+        ),
+        (
+            json!({"values":event,"statement":"Coupon C2 fractured on day 30."}),
             &censored,
             Unresolved,
             observed,
@@ -2590,17 +2619,21 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
             stopped,
         ),
     ] {
-        let mut fields = claim_fields;
+        let mut fields = claim_fields.clone();
         fields["predicate"] = json!("failure-time");
         let claim = record(
             Kind::Claim,
             fields,
-            vec![profile.claim(), link("question", question)],
+            vec![
+                profile.claim(),
+                link("question", question),
+                measurement_profile(),
+            ],
         )?;
         let outcome = record(
             Kind::Occurrence,
-            json!({"values":outcome_value,"mode":"loading","event":4}),
-            vec![profile.kind()],
+            json!({"values":outcome_value,"mode":"loading","event":4,"transcriber":"B"}),
+            vec![profile.kind(), measurement_profile()],
         )?;
         fixture::sign(&db, outcome, scope, "outcome", 8)?;
         let arg = record(
@@ -2639,6 +2672,10 @@ fn a_profiled_outcome_only_supports_the_proposition_shown_for_the_claim() -> Res
         let view = peer.question_view(&published, question, 1000)?;
         let entry = |id| view.records.iter().find(|r| r.id == id).unwrap();
         assert_eq!(entry(claim).text.as_deref(), Some(claim_text));
+        assert_eq!(
+            entry(claim).authored_text.as_deref(),
+            claim_fields["statement"].as_str()
+        );
         assert_eq!(entry(outcome).text.as_deref(), Some(observed_text));
         assert_eq!(entry(receipt).reported_standing, Some(standing));
         if standing == Unresolved {
@@ -2992,7 +3029,7 @@ fn current_prospective_review_binds_the_named_plan_and_live_timing_witness() -> 
     let feature = record(
         Kind::Occurrence,
         json!({"baseline":0,"mode":"axial","event":2}),
-        vec![],
+        vec![measurement_profile()],
     )?;
     let cutoff = db.deposit_manifest(&db.snapshot("before measurement", Default::default())?)?;
     let release = record(
@@ -3004,7 +3041,7 @@ fn current_prospective_review_binds_the_named_plan_and_live_timing_witness() -> 
     let reading = record(
         Kind::Occurrence,
         json!({"positions":[0,3],"unit":"um","mode":"axial","event":2}),
-        vec![],
+        vec![measurement_profile()],
     )?;
     let claim = record(
         Kind::Claim,
@@ -3162,7 +3199,11 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
         let id = put(
             Kind::Occurrence,
             json!({"values":{"end":value},"event":event}),
-            vec![time.kind(), link("condition", condition)],
+            vec![
+                time.kind(),
+                link("condition", condition),
+                measurement_profile(),
+            ],
         )?;
         fixture::sign(&db, id, "case", "outcome", 8)?;
         Ok(id)
@@ -3322,6 +3363,7 @@ fn signed_conditions_preserve_censoring_missing_values_and_conflicts_through_del
             Kind::Occurrence,
             json!({"values":{"end":["observed",29]},"event":1}),
             vec![
+                measurement_profile(),
                 time.kind(),
                 link("condition", conditions[0]),
                 link("source-input", source),

@@ -220,9 +220,7 @@ impl CalibrationIdentities {
                 Kind::Argument if document.calibrated() => {
                     MeasurementUse::for_argument(document, |reading| docs.get(&reading))
                 }
-                Kind::Occurrence if document.fields.contains_key("gauge") => {
-                    Some(MeasurementUse::from_reading(document))
-                }
+                Kind::Occurrence => Some(MeasurementUse::coordinates(document)),
                 _ => None,
             };
             let Some(measurement) = measurement else {

@@ -229,6 +229,13 @@ fn follows_signed_original(
 }
 
 #[derive(Default)]
+struct RelatedRecords {
+    readbacks: Vec<ReadbackAttestation>,
+    reassessments: Vec<Id>,
+    reported: bool,
+}
+
+#[derive(Default)]
 struct Dependency {
     status: Option<ReadStatus>,
     verified_source: bool,
@@ -569,14 +576,32 @@ impl QuestionWalk<'_, '_> {
             QuestionBacklinks::Scanned(_) => self.scan_remaining()?,
         }
         let (related, mut unavailable_inputs) = self.related(question)?;
-        let mut signatures: BTreeMap<Id, Vec<ReadbackAttestation>> = BTreeMap::new();
-        let mut successors: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+        let mut details = BTreeMap::<Id, RelatedRecords>::new();
         for &id in &related {
             let document = &self.documents[&id];
             if document.kind == Kind::Assessment
                 && let Ok(previous) = document.one("reassessed-from")
             {
-                successors.entry(previous).or_default().push(id);
+                details.entry(previous).or_default().reassessments.push(id);
+            }
+            if document.argument_method() == Some(super::Method::DefinedRule)
+                && let Ok(target) = document.one("claim")
+                && related.contains(&target)
+                && let Some(claim) = self.documents.get(&target)
+                && claim.kind == Kind::Claim
+                && claim.same_context(document)
+                && let Ok(validator) = claim.one(science::REPORT_ROLE)
+                && document.one(science::RULE_ROLE).ok() == Some(validator)
+            {
+                for outcome in document.roles("outcome") {
+                    if self
+                        .documents
+                        .get(&outcome)
+                        .is_some_and(|doc| doc.same_context(claim))
+                    {
+                        details.entry(outcome).or_default().reported = true;
+                    }
+                }
             }
             if attestation_role(document) == Some("readback")
                 && let Ok(target) = document.one("signed-original")
@@ -587,7 +612,11 @@ impl QuestionWalk<'_, '_> {
                 && let Some(attestation) = self.readbacks.remove(&id).or_else(||
                     ReadbackAttestation::verify(id, document, target, &occurrence.scope, None).ok())
             {
-                signatures.entry(target).or_default().push(attestation);
+                details
+                    .entry(target)
+                    .or_default()
+                    .readbacks
+                    .push(attestation);
             }
         }
         let records = related
@@ -605,8 +634,7 @@ impl QuestionWalk<'_, '_> {
                     document,
                     &related,
                     &self.dependencies,
-                    signatures.remove(id).unwrap_or_default(),
-                    successors.remove(id).unwrap_or_default(),
+                    details.remove(id).unwrap_or_default(),
                     chunk_availability,
                 )
             })
@@ -643,7 +671,18 @@ fn is_evidence_followup(document: &Document) -> bool {
 const CLAIM_WORDING: [&str; 3] = ["proposition", "statement", "title"];
 
 /// Keep the author's gloss separate from the actual operands.
-fn structured_claim(doc: &Document) -> Option<String> {
+fn proposition(doc: &Document, reported: bool) -> Option<String> {
+    if doc.kind == Kind::Claim && doc.report_rule()
+        || (reported && doc.kind == Kind::Occurrence && doc.one("type").is_ok())
+    {
+        return match doc.fields.get("values") {
+            Some(values) => Some(format!("Reported values {values}")),
+            None if doc.kind == Kind::Claim => {
+                Some("A source reports values under the declared rule.".into())
+            }
+            None => None,
+        };
+    }
     if doc.kind != Kind::Claim {
         return None;
     }
@@ -654,8 +693,8 @@ fn structured_claim(doc: &Document) -> Option<String> {
             _ => predicate.into(),
         });
     }
-    if doc.report_rule() || doc.fields.contains_key("compare") {
-        return None;
+    if doc.measures() && doc.fields.contains_key("compare") {
+        return Some(super::IntervalTest::display_claim(doc));
     }
     let fields: BTreeMap<_, _> = doc
         .fields
@@ -670,8 +709,7 @@ fn question_record(
     mut document: Document,
     related: &BTreeSet<Id>,
     dependencies: &BTreeMap<Id, Dependency>,
-    readback_attestations: Vec<ReadbackAttestation>,
-    visible_reassessments: Vec<Id>,
+    details: RelatedRecords,
     chunk_availability: Option<ReadStatus>,
 ) -> QuestionRecord {
     let (assessment_status, report) = if document.kind == Kind::Assessment {
@@ -687,39 +725,27 @@ fn question_record(
         Some(report) => (Some(report.receipt), Some(report.scope), report.carried),
         None => (None, None, None),
     };
-    let proposition = structured_claim(&document);
+    let proposition = proposition(&document, details.reported);
     let authored_text = proposition.as_ref().and_then(|_| {
         CLAIM_WORDING
             .iter()
             .find_map(|key| document.text_field(key))
             .map(str::to_owned)
     });
-    let text = proposition
-        .or_else(|| match document.kind {
-            Kind::Claim if document.report_rule() => Some(document.report_statement()),
-            Kind::Claim if document.fields.contains_key("compare") => {
-                Some(super::IntervalTest::display_claim(&document))
-            }
-            Kind::Occurrence
-                if document.one("type").is_ok() && document.fields.contains_key("values") =>
-            {
-                Some(document.report_statement())
-            }
-            _ => None,
-        })
-        .or_else(|| {
-            (document.kind == Kind::Claim)
-                .then_some("proposition")
-                .into_iter()
-                .chain(["title", "statement", "note", "predicate", "reason"])
-                .chain(match document.kind {
-                    Kind::Question => Some("question"),
-                    Kind::Occurrence => Some("detail"),
-                    _ => None,
-                })
-                .find_map(|key| document.text_field(key))
-                .map(str::to_owned)
-        });
+    let text = proposition.or_else(|| {
+        (document.kind == Kind::Claim)
+            .then_some("proposition")
+            .into_iter()
+            .chain(["title", "statement", "note", "predicate", "reason"])
+            .chain(match document.kind {
+                Kind::Question => Some("question"),
+                Kind::Occurrence => Some("detail"),
+                _ => None,
+            })
+            .find_map(|key| document.text_field(key))
+            .map(str::to_owned)
+    });
+    let execution_status = document.execution_status();
     let mut links = std::mem::take(&mut document.inputs);
     links.retain(|link| {
         related.contains(&link.target)
@@ -730,12 +756,8 @@ fn question_record(
                     .is_some_and(|input| input.verified_source))
     });
     QuestionRecord {
-        execution_status: if document.kind == Kind::Occurrence {
-            document.field("execution").ok()
-        } else {
-            None
-        },
-        readback_attestations,
+        execution_status,
+        readback_attestations: details.readbacks,
         chunk_availability,
         id,
         authored_text,
@@ -756,7 +778,7 @@ fn question_record(
             .as_ref()
             .map(Receipt::obligations)
             .unwrap_or_default(),
-        visible_reassessments,
+        visible_reassessments: details.reassessments,
         carried_open_tasks,
         open_tasks: record.map(|r| r.open_tasks),
         assessment_scope,

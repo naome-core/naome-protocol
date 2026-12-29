@@ -777,17 +777,12 @@ impl EvaluationContext<'_, '_> {
                     ),
                 crate::science::Problem::Incompatible
             );
-            ensure!(
-                !claim.fields.contains_key("statement")
-                    || claim.field::<&str>("statement")? == claim.report_statement(),
-                crate::science::Problem::ConclusionMismatch
-            );
         }
         if method == Method::CertifiedHull {
             let projection = self.doc(argument.one("projection")?, Kind::Projection)?;
             ensure!(
                 MeasurementUse::from_reading(projection).required()?
-                    == MeasurementUse::from_reading(claim).required()?,
+                    == MeasurementUse::coordinates(claim).required()?,
                 "certified measurement event or mode differs from the claim"
             );
         }

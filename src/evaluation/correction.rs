@@ -120,6 +120,16 @@ pub(crate) struct MeasurementUse<'a> {
     event: Option<i64>,
 }
 
+/// Keep the selecting method with each observation across delegation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoordinateInput {
+    Claim,
+    Calibration,
+    Projection,
+    Reading,
+    CalibratedReading,
+}
+
 pub(crate) struct ReportUse<'a> {
     pub(super) coordinates: MeasurementUse<'a>,
     pub(super) also_source: bool,
@@ -143,9 +153,17 @@ pub(super) fn active_inputs<'a>(
 
 impl<'a> MeasurementUse<'a> {
     pub(crate) fn from_reading(reading: &'a Document) -> Self {
-        let mode = reading.text_field("mode");
+        if reading.kind == Kind::Projection || reading.measures() {
+            Self::coordinates(reading)
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Only a selected measurement method gives these fields a meaning.
+    pub(super) fn coordinates(reading: &'a Document) -> Self {
         Self {
-            mode,
+            mode: reading.text_field("mode"),
             event: reading.fields.get("event").and_then(|v| v.as_i64()),
         }
     }
@@ -154,7 +172,7 @@ impl<'a> MeasurementUse<'a> {
         document: &'a Document,
         calibration: Option<&'a Document>,
     ) -> Self {
-        let mut coordinates = Self::from_reading(document);
+        let mut coordinates = Self::coordinates(document);
         // A calibrated use takes its mode from the certificate.
         if document.calibrated() {
             coordinates.mode = calibration.and_then(|doc| doc.text_field("mode"));
@@ -165,7 +183,7 @@ impl<'a> MeasurementUse<'a> {
     pub(crate) fn coordinate_inputs(
         argument: &Document,
         lookup: impl Fn(Id) -> Option<&'a Document>,
-    ) -> Vec<(Id, Kind)> {
+    ) -> Vec<(Id, CoordinateInput)> {
         Self::resolve_inputs(argument, |id| Ok(lookup(id))).unwrap_or_default()
     }
 
@@ -175,7 +193,7 @@ impl<'a> MeasurementUse<'a> {
     pub(crate) fn resolve_inputs<D: std::borrow::Borrow<Document>>(
         argument: &Document,
         mut read: impl FnMut(Id) -> Result<Option<D>>,
-    ) -> Result<Vec<(Id, Kind)>> {
+    ) -> Result<Vec<(Id, CoordinateInput)>> {
         let Ok(claim) = argument.one("claim") else {
             return Ok(vec![]);
         };
@@ -187,10 +205,10 @@ impl<'a> MeasurementUse<'a> {
             let Some(statement) = read(claim)? else {
                 return Ok(vec![]);
             };
-            if MeasurementUse::from_reading(statement.borrow()) == MeasurementUse::default() {
+            if MeasurementUse::coordinates(statement.borrow()) == MeasurementUse::default() {
                 return Ok(vec![]);
             }
-            inputs.push((claim, Kind::Claim));
+            inputs.push((claim, CoordinateInput::Claim));
         }
         let mut arguments = BTreeSet::new();
         pending.push(None);
@@ -232,9 +250,15 @@ impl<'a> MeasurementUse<'a> {
                     continue;
                 }
                 Some(Method::DefinedRule) => {
-                    if read(claim)?.is_some_and(|doc| doc.borrow().report_rule()) {
+                    let Some(statement) = read(claim)? else {
+                        return Ok(vec![]);
+                    };
+                    if delegated && !arg.calibrated() && !statement.borrow().measures() {
+                        return Ok(vec![]);
+                    }
+                    if statement.borrow().report_rule() {
                         arg.roles("outcome")
-                            .map(|id| (id, Kind::Occurrence))
+                            .map(|id| (id, CoordinateInput::Reading))
                             .collect()
                     } else {
                         let Ok(id) = arg.one(crate::science::RULE_ROLE) else {
@@ -249,7 +273,7 @@ impl<'a> MeasurementUse<'a> {
                 Some(Method::CertifiedHull) => arg
                     .one("projection")
                     .into_iter()
-                    .map(|id| (id, Kind::Projection))
+                    .map(|id| (id, CoordinateInput::Projection))
                     .collect(),
                 _ => return Ok(vec![]),
             };
@@ -261,7 +285,7 @@ impl<'a> MeasurementUse<'a> {
             inputs.extend(
                 selected
                     .into_iter()
-                    .filter(|&(_, kind)| !delegated || kind != Kind::Calibration),
+                    .filter(|&(_, kind)| !delegated || kind != CoordinateInput::Calibration),
             );
         }
         Ok(inputs)
@@ -269,20 +293,24 @@ impl<'a> MeasurementUse<'a> {
 
     pub(crate) fn measurements(
         argument: &'a Document,
-        inputs: Vec<(Id, Kind)>,
+        inputs: Vec<(Id, CoordinateInput)>,
         lookup: impl Fn(Id) -> Option<&'a Document>,
     ) -> impl Iterator<Item = Self> {
-        inputs.into_iter().map(move |(id, kind)| {
+        use CoordinateInput::*;
+        inputs.into_iter().map(move |(id, source)| {
             let Some(input) = lookup(id).filter(|input| {
-                input.kind == kind
-                    && input.scope == argument.scope
-                    && (kind == Kind::Calibration || input.subject == argument.subject)
+                input.scope == argument.scope
+                    && (source == Calibration || input.subject == argument.subject)
             }) else {
                 return Self::default();
             };
-            match kind {
-                Kind::Calibration => Self::calibration_use(argument, Some(input)),
-                _ => Self::from_reading(input),
+            match (source, input.kind) {
+                (Calibration, Kind::Calibration) => Self::calibration_use(argument, Some(input)),
+                (Claim, Kind::Claim)
+                | (Projection, Kind::Projection)
+                | (CalibratedReading, Kind::Occurrence) => Self::coordinates(input),
+                (Reading, Kind::Occurrence) => Self::from_reading(input),
+                _ => Self::default(),
             }
         })
     }
@@ -296,7 +324,7 @@ impl<'a> MeasurementUse<'a> {
 
     pub(crate) fn for_inputs(
         argument: &'a Document,
-        inputs: Vec<(Id, Kind)>,
+        inputs: Vec<(Id, CoordinateInput)>,
         lookup: impl Fn(Id) -> Option<&'a Document>,
     ) -> Option<Self> {
         // Only a coordinate shared by every input can exclude a restriction
@@ -778,11 +806,14 @@ impl CalibrationLimits<'_> {
 
     pub(crate) fn excludes(&self, document: &Document, calibration: Option<&Document>) -> bool {
         !self.notice.in_scope(&document.scope)
-            || self.excludes_measurement(MeasurementUse::calibration_use(document, calibration))
-            || document
-                .fields
-                .get("mode")
-                .is_some_and(|value| !value.is_string())
+            || (document.calibrated() || document.kind == Kind::Occurrence)
+                && document.one("calibration").is_ok_and(|id| {
+                    self.notice
+                        .0
+                        .roles("calibration")
+                        .any(|target| target == id)
+                })
+                && self.excludes_measurement(MeasurementUse::calibration_use(document, calibration))
     }
 }
 

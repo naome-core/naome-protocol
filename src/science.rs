@@ -629,6 +629,9 @@ impl<'a> Engine<'a> {
 
     /// Study links are premises for access and notices, never program arguments.
     fn bind_study(&mut self, doc: &Document, links: &mut Bindings<'_>) -> Result<()> {
+        if doc.measures() {
+            links.one(crate::profile::MEASUREMENT_PROFILE)?;
+        }
         for &role in STUDY_ROLES {
             let Some(id) = links.optional(role)? else {
                 continue;
@@ -1051,7 +1054,9 @@ pub(crate) fn bind_rule<'a>(
 }
 
 impl BoundRule<'_> {
-    pub(crate) fn observation_inputs(&self) -> Option<Vec<(Id, Kind)>> {
+    pub(crate) fn observation_inputs(
+        &self,
+    ) -> Option<Vec<(Id, crate::evaluation::correction::CoordinateInput)>> {
         self.program
             .signature
             .predicate
@@ -1155,7 +1160,11 @@ pub(crate) fn evaluate(
                     Ok(())
                 };
                 if strict {
+                    let measured = claim.measures();
                     for edge in &claim.inputs {
+                        if measured && edge.role == crate::profile::MEASUREMENT_PROFILE {
+                            continue;
+                        }
                         if !matches!(
                             edge.role.as_str(),
                             RULE_ROLE | EVIDENCE_RULE_ROLE | "question" | "plan"

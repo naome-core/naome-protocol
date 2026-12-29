@@ -87,6 +87,9 @@ fn generate_experiments_from_observations_across_archives() -> Result<()> {
         let mut widened = plan.clone();
         widened.fields.insert("priority".into(), json!(5));
         let audit = support::audit_grant(db)?;
+        let mut edited = trace.clone();
+        edited.fields.remove("method");
+        let reissued = db.document(&edited, audit)?;
         let id = db.document(&widened, audit)?;
         let original = db.document(&read(question)?, audit)?;
         let revised = db.snapshot("derived plans", [plans.id()?].into())?;
@@ -101,6 +104,7 @@ fn generate_experiments_from_observations_across_archives() -> Result<()> {
         );
         assert_eq!(recipient.read_head(imported, id, "read")?, widened);
         assert!(recipient.read_head(imported, id, "audit").is_err());
+        assert!(recipient.read_head(imported, reissued, "audit").is_err());
         ids.push((generated, trace.fields));
     }
     assert_eq!(ids[0], ids[1]);
@@ -126,13 +130,26 @@ fn generated_plans_are_untrusted_and_deposit_is_atomic() -> Result<()> {
     .map(|text| s.returning(&[("question", raw)], Some(raw), text.as_bytes(), ""))
     .into_iter()
     .collect::<Result<Vec<_>>>()?;
-    let question = s.put(Kind::Question, json!({"objective":"seek"}), vec![])?;
+    let question = s.put(
+        Kind::Question,
+        json!({"objective":"seek"}),
+        vec![naome_protocol::profile::integer_estimates()],
+    )?;
+    let objective = json!([{"maximize":"coverage"},{"minimize":["delay","effort"]}]);
+    let flexible = s.put(Kind::Question, json!({"objective":objective}), vec![])?;
+    let fields = json!({"action_type":{"method":"sample"},"costs":{"time":[1.25,2.5],"credit":-1}});
+    let generator = s.returning(
+        &[("question", raw)],
+        Some(raw),
+        &serde_json::to_vec(&json!([fields]))?,
+        "",
+    )?;
     let fixed = s.put(
         Kind::Question,
         json!({"objective":"seek"}),
         vec![link("generator", programs[0])],
     )?;
-    let policy = s.permit(&programs)?;
+    let policy = s.permit(&[programs.as_slice(), &[generator]].concat())?;
     let head = s.db.snapshot_id("before", Default::default())?;
     let propose = |question, generator| {
         s.db.propose(
@@ -160,5 +177,31 @@ fn generated_plans_are_untrusted_and_deposit_is_atomic() -> Result<()> {
         Problem::InvalidProposals(empty)
     );
     assert!(propose(question, empty)?.proposals.is_empty());
+    assert!(propose(question, generator).is_err());
+    assert!(propose(flexible, programs[2]).is_err());
+    let generated = propose(flexible, generator)?;
+    let after = s.db.snapshot("plans", [head].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, head)?;
+    peer.merge_head(&s.db, after.id()?)?;
+    let plan = peer.read(&after, generated.proposals[0], "read")?;
+    assert_eq!(plan.fields["objective"], objective);
+    for (name, value) in fields.as_object().unwrap() {
+        assert_eq!(&plan.fields[name], value);
+    }
+    assert_eq!(
+        peer.propose(
+            head,
+            policy,
+            &ProposalRequest {
+                question: flexible,
+                generator,
+                inputs: Default::default(),
+                limit: 10,
+                budget: 1000
+            }
+        )?,
+        generated
+    );
     Ok(())
 }

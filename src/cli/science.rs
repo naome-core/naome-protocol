@@ -98,6 +98,8 @@ pub(super) fn capabilities() -> serde_json::Value {
         "selector_operands":[["correction","use"],["correction","byte_start","byte_end"]],
         "execution_evidence":{
             "command":"verify-execution", "plan_role":crate::science::EXECUTION_ROLE,
+            "with_output":crate::execution::OBSERVED,"without_execution":crate::execution::NOT_EXECUTED,
+            "trace_only":crate::execution::INCOMPLETE,"decision_qualifier":"execution",
             "proof_role":"execution-proof", "policy_field":"require_execution",
             "trusted_roles":["procedure","readback"]
         },
@@ -111,7 +113,8 @@ pub(super) fn capabilities() -> serde_json::Value {
             "chunk_field":"chunk_bytes","max_chunks":crate::science::MAX_ITEMS,
             "max_chunk_bytes":crate::science::MAX_VALUE_BYTES,"policy_field":"require_source_bytes"
         },
-        "generate":{"command":"propose","question_parameter":"question","output":"json_plan_fields"},
+        "generate":{"command":"propose","question_parameter":"question","output":"json_plan_fields",
+            "integer_estimates":crate::profile::integer_estimates()},
         "machine_role": crate::science::MACHINE_ROLE,
         "wasm":{
             "role":crate::science::WASM_ROLE, "abi":crate::science::WASM_ABI,
@@ -140,6 +143,7 @@ pub(super) fn capabilities() -> serde_json::Value {
         "machine_operations": crate::science::MACHINE_OPERATIONS,
         "max_machine_transitions": crate::evaluation::MAX_EVALUATION_STEPS,
         "goal_type_role": crate::science::GOAL_TYPE_ROLE,
+        "measurement_profile": crate::profile::measurement_profile(),
         "proof": {"goal_field":"goal","field_selector":"goal-type.qualifier",
             "predicate":"label","strict_imports":"require_all_imports","premises":"assumptions"},
         "definition_types": crate::science::DEFINITION_TYPES,

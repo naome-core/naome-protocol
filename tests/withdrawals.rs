@@ -7,7 +7,7 @@ use crate::support::fixture::{self, Investigation, put};
 use anyhow::{Context, Result};
 use naome_protocol::{
     evaluation::{Query, Receipt, Standing, Status, assess, assess_with_coverage, deposit_receipt},
-    profile::{Kind, PUBLIC, link},
+    profile::{Kind, PUBLIC, link, measurement_profile},
     review::{RejectionCode, ReviewRequest, ReviewStanding},
     store::{Archive, Snapshot},
     wire::Id,
@@ -360,7 +360,7 @@ fn recorded_fields_preserve_the_same_dependencies_across_exchange_and_review() -
         &db,
         Kind::Occurrence,
         json!({"positions":[10,15],"unit":"um","mode":"axis","event":1}),
-        vec![link("calibration", cal)],
+        vec![link("calibration", cal), measurement_profile()],
     )?;
     let feature = db.blob(b"independent feature", Id::blob(PUBLIC))?.id;
     let claim = fixture::bar(
@@ -1487,7 +1487,7 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
             (mode, None, Some(2), true),
             (mode, Some(1), None, true),
         ] {
-            let (mut fields, links) = if claim == raw {
+            let (mut fields, mut links) = if claim == raw {
                 (
                     json!({"gauge":"feature","positions":[0,250],"unit":"um"}),
                     vec![],
@@ -1495,6 +1495,7 @@ fn review_rechecks_scoped_withdrawals_against_argument_inputs() -> Result<()> {
             } else {
                 (json!({"values":value}), vec![profile.kind()])
             };
+            links.push(measurement_profile());
             fields["mode"] = json!(input_mode);
             if let Some(event) = input_event {
                 fields["event"] = json!(event);
@@ -1588,7 +1589,14 @@ fn feature_groups_keep_their_own_withdrawal_scope() -> Result<()> {
         if let Some(event) = event {
             fields["event"] = json!(event);
         }
-        let reading = put(&archive, Kind::Occurrence, name, scope, fields, vec![])?;
+        let reading = put(
+            &archive,
+            Kind::Occurrence,
+            name,
+            scope,
+            fields,
+            vec![measurement_profile()],
+        )?;
         let grouped = group("observation-catalog", &[reading])?;
         features.push((name, grouped, affected));
         notices.push(reading);
@@ -2118,7 +2126,7 @@ fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
         &archive,
         Kind::Occurrence,
         json!({"values":value,"mode":"thermal","event":4}),
-        vec![profile.kind()],
+        vec![profile.kind(), measurement_profile()],
     )?;
     let arg = fixture::bar(
         &archive,
@@ -2194,13 +2202,19 @@ fn the_two_gauge_warrant_needs_two_named_instruments() -> Result<()> {
 
 #[test]
 fn a_delegated_claim_cannot_reclassify_an_input_by_name() -> Result<()> {
-    for (role, extra) in [("reading", false), ("sample", false), ("sample", true)] {
+    for (role, extra, scope) in [
+        ("reading", false, json!({"interval":[2,2]})),
+        ("sample", false, json!({"interval":[2,2]})),
+        ("sample", true, json!({"interval":[2,2]})),
+        ("folio", false, json!({"interval":[3,4]})),
+        ("folio", true, json!({"mode":"digital"})),
+    ] {
         let db = Archive::memory()?;
         let source = db.blob(b"observation log", Id::blob(PUBLIC))?.id;
         let observation = fixture::bar(
             &db,
             Kind::Occurrence,
-            json!({"valid":true,"event":2}),
+            json!({"valid":true,"event":2,"mode":"dorian","gauge":"catalogue"}),
             vec![link("source-input", source)],
         )?;
         let rule = fixture::evidence_rule(
@@ -2216,7 +2230,7 @@ fn a_delegated_claim_cannot_reclassify_an_input_by_name() -> Result<()> {
         let argument = fixture::bar(
             &db,
             Kind::Argument,
-            json!({"method":"defined-rule"}),
+            json!({"method":"defined-rule","origin":"synthetic"}),
             vec![
                 link("claim", target),
                 link("science-rule", rule),
@@ -2231,16 +2245,34 @@ fn a_delegated_claim_cannot_reclassify_an_input_by_name() -> Result<()> {
             link("admit-argument", argument),
         ]);
         let direct = fixture::query(target, db.document(&policy, Id::blob(PUBLIC))?, &[argument])?;
+        fixture::sign(&db, argument, SCOPE, "data-origin", 7)?;
         let before = db.snapshot_id("checked inputs", Default::default())?;
         let (delegated, receipt, standing) = delegate(&db, before, &direct)?;
         assert_eq!(standing, Standing::Supported);
         let signed = db.snapshot("signed", [before].into())?;
         assert_standing(&db, &signed, &delegated, Standing::Supported)?;
-        restricted_withdrawal(&db, source, json!({"interval":[2,2]}))?;
+        let notice = restricted_withdrawal(&db, source, scope)?;
         let after = db.snapshot("scoped", [signed.id()?].into())?;
-        assert_standing(&db, &after, &direct, Standing::Unresolved)?;
-        assert_standing(&db, &after, &delegated, Standing::Unresolved)?;
-        assert!(db.replay_local_assessment(receipt)?.matches);
+        let peer = Archive::memory()?;
+        peer.merge_head(&db, after.id()?)?;
+        for mut query in [direct.clone(), delegated] {
+            query.required_notices.push(notice);
+            assert_standing(&peer, &after, &query, Standing::Unresolved)?;
+        }
+        let impact = peer.impact(&after, notice, 1000)?;
+        assert!(impact.by_kind["argument"].contains(&argument));
+        assert!(impact.by_kind["assessment"].contains(&receipt));
+        let request = review_request(
+            before,
+            after.id()?,
+            direct.policy,
+            vec![review_case(rule, receipt, "test")],
+        );
+        assert_rejected(
+            &peer.review_evidence(&request)?.rows[0],
+            RejectionCode::ReassessmentRequired,
+        );
+        assert!(peer.replay_assessment(&after, receipt)?.matches);
     }
     Ok(())
 }

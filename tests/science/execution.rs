@@ -187,8 +187,10 @@ fn two_independent_workers_one_question_and_replayable_typed_results() -> Result
 }
 
 #[test]
-fn non_execution_requires_a_signed_empty_outcome() -> Result<()> {
-    let s = Study::new()?;
+fn signed_attempts_keep_costs_and_traces_separate_from_observed_outputs() -> Result<()> {
+    let mut s = Study::new()?;
+    let quantity = s.count()?;
+    let unit = s.unit(quantity, [1, 1])?;
     let q = s.put(Kind::Question, json!({}), vec![])?;
     let (plan, sig, _) = procedure(&s, q, s.source, 2)?;
     let policy = s.grants(Permissions {
@@ -197,22 +199,55 @@ fn non_execution_requires_a_signed_empty_outcome() -> Result<()> {
         readback_keys: vec![key(2)],
         ..Default::default()
     })?;
-    for (time, cost, trace, valid) in [
-        (21, 0, None, false),
-        (15, 1, None, false),
-        (15, 0, Some(s.source), false),
-        (15, 0, None, true),
+    let bytes = s.db.blob(b"partial run", Id::blob(PUBLIC))?.id;
+    let trace = Some(bytes);
+    let audit = support::audit_grant(&s.db)?;
+    for (status, time, cost, output, log, valid) in [
+        ("not-executed", 21, 0, None, None, false),
+        ("not-executed", 15, 1, None, None, false),
+        ("not-executed", 15, 0, None, trace, false),
+        ("not-executed", 15, 0, None, None, true),
+        ("observed", 15, 1, None, trace, false),
+        ("failed", 10, 5, None, trace, true),
+        ("aborted", 15, 3, None, trace, true),
+        ("interrupted", 20, 2, None, trace, true),
+        ("partial", 15, 4, None, trace, true),
+        ("partial", 15, 2, trace, trace, false),
+        ("failed", 15, 2, None, None, false),
+        ("interrupted", 15, 6, None, trace, false),
+        ("unrecognized", 15, 1, None, trace, false),
     ] {
-        let occurrence = s.db.document(
-            &report(plan, sig, time, cost, None, trace)?,
-            Id::blob(PUBLIC),
-        )?;
+        let mut attempt = report(plan, sig, time, cost, output, log)?;
+        attempt.fields.insert("execution".into(), json!(status));
+        let occurrence = s.db.document(&attempt, audit)?;
         let proof = signed(&s.db, occurrence, "readback", 2)?;
+        let citation = s.put(
+            Kind::Occurrence,
+            json!({"value":9}),
+            vec![
+                link("unit", unit),
+                link("source-input", bytes),
+                link("execution-proof", proof),
+            ],
+        )?;
         let head = s.db.snapshot_id("after", Default::default())?;
-        let result = s.db.verify_execution(head, policy, plan, proof);
-        assert_eq!(result.is_ok(), valid);
-        if valid {
-            assert_eq!(result?.execution, "not-executed");
+        let peer = Archive::memory()?;
+        peer.merge_head(&s.db, head)?;
+        for db in [&s.db, &peer] {
+            assert!(db.resolve_head(head, occurrence, "audit").is_err());
+            let result = db.verify_execution(head, policy, plan, proof);
+            assert_eq!(result.is_ok(), valid, "{status}");
+            if valid {
+                let run = result?;
+                assert_eq!(run.execution, status);
+                assert_eq!((run.output, run.trace, run.spent), (None, log, costs(cost)));
+                assert_eq!(
+                    db.compute(head, policy, citation, None, 1000)
+                        .unwrap_err()
+                        .downcast::<Problem>()?,
+                    Problem::InvalidExecution(proof)
+                );
+            }
         }
     }
     Ok(())

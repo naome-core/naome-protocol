@@ -29,13 +29,6 @@ impl Document {
         self.roles(super::REPORT_ROLE).next().is_some()
     }
 
-    pub(crate) fn report_statement(&self) -> String {
-        match self.fields.get("values") {
-            Some(values) => format!("Reported values {values}"),
-            None => "A source reports values under the declared rule.".into(),
-        }
-    }
-
     fn report_sources(&self) -> BTreeMap<String, BTreeSet<Id>> {
         let mut sources = BTreeMap::<_, BTreeSet<_>>::new();
         for edge in self.inputs.iter().filter(|e| e.role == "source-input") {
@@ -83,17 +76,20 @@ impl Engine<'_> {
         let &[(_, schema)] = program.signature.parameters_for(None)? else {
             return Err(Incompatible.into());
         };
+        self.data_fields(
+            claim,
+            &[
+                "predicate",
+                "score_only",
+                "values",
+                "witnesses",
+                "mode",
+                "event",
+                "statement",
+            ],
+        )?;
         ensure!(
-            claim.fields.keys().all(|k| matches!(
-                k.as_str(),
-                "predicate"
-                    | "score_only"
-                    | "values"
-                    | "witnesses"
-                    | "mode"
-                    | "event"
-                    | "statement"
-            )) && claim
+            claim
                 .inputs
                 .iter()
                 .filter(|e| e.role != "source-input")
@@ -137,13 +133,9 @@ impl Engine<'_> {
             // other bindings obey the ordinary study and uniqueness rules.
             let mut links = Bindings::select(doc, |role| role != "source-input")?;
             let condition = links.optional("condition")?;
+            self.data_fields(doc, &["values", "mode", "event"])?;
             ensure!(
-                conditions.remove(&condition)
-                    && links.one("type")? == schema
-                    && doc
-                        .fields
-                        .keys()
-                        .all(|k| matches!(k.as_str(), "values" | "mode" | "event")),
+                conditions.remove(&condition) && links.one("type")? == schema,
                 Invalid
             );
             self.bind_study(doc, &mut links)?;

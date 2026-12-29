@@ -448,9 +448,22 @@ fn measurement_question_renders_the_evaluated_predicate() -> Result<()> {
         let fields = json!({"unit":"um","predicate":predicate,"score_only":predicate.starts_with("score-"),
                             "compare":comparison,"threshold":200,"band":[210,300],
                             "mode":"axial","event":7,"statement":"The displacement is zero."});
-        let id = deposit(Kind::Claim, fields, vec![link("question", question)])?;
+        let id = deposit(
+            Kind::Claim,
+            fields,
+            vec![link("question", question), profile::measurement_profile()],
+        )?;
         expected.push((id, format!("{wording} in axial mode at event 7.")));
     }
+    let ordinary = json!({"predicate":"reports","compare":{"above":"threshold"},"threshold":7});
+    let mut fields = ordinary.clone();
+    fields["proposition"] = json!("The folio bears a seal.");
+    let claim = deposit(Kind::Claim, fields, vec![link("question", question)])?;
+    let item = deposit(
+        Kind::Occurrence,
+        json!({"detail":"Inventory","values":{"entry":7},"execution":"observed"}),
+        vec![link("question", question), link("type", question)],
+    )?;
     let view = db.question_view(
         &db.snapshot("measurement claims", Default::default())?,
         question,
@@ -459,7 +472,23 @@ fn measurement_question_renders_the_evaluated_predicate() -> Result<()> {
     for (id, wording) in expected {
         let record = view.records.iter().find(|record| record.id == id).unwrap();
         assert_eq!(record.text.as_deref(), Some(wording.as_str()));
+        assert_eq!(
+            record.authored_text.as_deref(),
+            Some("The displacement is zero.")
+        );
     }
+    let record = view.records.iter().find(|r| r.id == claim).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(record.text.as_deref().unwrap())?,
+        ordinary
+    );
+    assert_eq!(
+        record.authored_text.as_deref(),
+        Some("The folio bears a seal.")
+    );
+    let row = view.records.iter().find(|r| r.id == item).unwrap();
+    assert_eq!(row.text.as_deref(), Some("Inventory"));
+    assert_eq!(row.execution_status, None);
     Ok(())
 }
 
@@ -1370,7 +1399,7 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
     let p3 = copy("p3", p7)?;
     let p14 = copy("p14", other)?;
     let p6 = copy("p6", other)?;
-    // Extend the published example to separate remote shared descent from ambiguous descent.
+    // Both branches of a mixed exemplar carry their recorded descent.
     let open = record(Kind::Question, "Which exemplar was used?", vec![])?;
     let open_a = copy("unknown source A", open)?;
     let open_b = copy("unknown source B", open)?;
@@ -1424,7 +1453,7 @@ fn witness_independence_follows_recorded_manuscript_descent() -> Result<()> {
         (p14, through_occurrence, Standing::Unresolved),
         (p7, annotated, Standing::Refuted),
         (p7, annotated_copy, Standing::Refuted),
-        (p3, uncertain, Standing::Unresolved),
+        (p3, uncertain, Standing::Refuted),
         (ambiguous, uncertain, Standing::Refuted),
         (missing, from_missing, Standing::Refuted),
         (missing, p14, Standing::Unresolved),

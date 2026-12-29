@@ -2,6 +2,56 @@ use super::*;
 use naome_protocol::evaluation::ReceiptBranch;
 use naome_protocol::science::Value as ScientificValue;
 
+#[test]
+fn shared_sources_follow_every_branch_and_preserve_missing_evidence_under_negation() -> Result<()> {
+    use Standing::*;
+    let mut study = Study::new()?;
+    let step = json!({"op":"observe","test":"shared","role":"copy","parent":"folio"});
+    let positive = study.observation_rule(json!([step]), &[], vec![])?;
+    let negative = study.observation_rule(json!([step,{"op":"not","input":0}]), &[], vec![])?;
+    let policy = study.policy(None)?;
+    let a = study.diary("A", 0, 1)?;
+    let b = study.diary("B", 0, 1)?;
+    let derive = |name, parents: &[Id]| {
+        study.put(
+            Kind::Derivation,
+            json!({"copy":name}),
+            parents.iter().map(|&id| link("folio", id)).collect(),
+        )
+    };
+    let root = derive("first", &[a])?;
+    let left = derive("left", &[b])?;
+    let right = derive("right", &[b])?;
+    for (parents, yes, no) in [
+        (vec![a, b], Supported, Refuted),
+        (vec![b, a], Supported, Refuted),
+        (vec![left, root], Supported, Refuted),
+        (vec![left, right], Refuted, Supported),
+        (vec![], Unresolved, Unresolved),
+    ] {
+        let other = derive("second", &parents)?;
+        for (rule, want) in [(positive, yes), (negative, no)] {
+            let q = study.bound_query(
+                rule,
+                json!({"predicate":"reports"}),
+                vec![link("copy", root), link("copy", other)],
+                policy,
+            )?;
+            let head = study.db.snapshot_id("copies", Default::default())?;
+            let receipt = checked(&study.db, head, &q, want)?;
+            for &source in &parents {
+                assert!(
+                    receipt.argument_evidence[0]
+                        .sources
+                        .iter()
+                        .any(|s| s.record == other && s.source == source)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Study {
     fn diary(&self, person: &str, copy: i64, end: i64) -> Result<Id> {
         self.put(
@@ -1313,7 +1363,7 @@ fn scoped_impact_recovers_operands_above_the_default_arity() -> Result<()> {
         let value = study.put(
             Kind::Occurrence,
             json!({"valid":true,"event":event}),
-            vec![],
+            vec![naome_protocol::profile::measurement_profile()],
         )?;
         study.bound_query(
             rule,
@@ -1353,7 +1403,8 @@ fn scoped_withdrawals_follow_all_observations_regardless_of_operand_name() -> Re
         )?;
         let policy = s.notice_policy(None)?;
         let source = s.db.blob(b"original", s.access)?.id;
-        let make = |event, inputs| {
+        let make = |event, mut inputs: Vec<_>| {
+            inputs.push(naome_protocol::profile::measurement_profile());
             s.put(
                 Kind::Occurrence,
                 json!({"valid":true,"mode":"axis","event":event}),

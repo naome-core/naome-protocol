@@ -705,6 +705,12 @@ pub fn generate(
     for key in ["delta", "unresolved"] {
         defs["Head"]["properties"][key]["maxItems"] = archive["custody"]["members"].clone();
     }
+    let runs = &caps["science"]["execution_evidence"];
+    let statuses = [&runs["with_output"], &runs["without_execution"]]
+        .into_iter()
+        .chain(runs["trace_only"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    defs["ExecutionEvidence"]["properties"]["execution"] = json!({"enum":statuses});
     defs["ArchiveReport"]["properties"]["next_action"] = json!({"enum":archive["next_actions"]});
     defs["ArchiveReport"]["properties"]["gaps"]["additionalProperties"] =
         json!({"enum":archive["gap_reasons"]});

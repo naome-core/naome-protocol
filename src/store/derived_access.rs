@@ -171,7 +171,7 @@ impl AccessUse<'_> {
             Ok(Kind::Assessment) => true,
             Ok(Kind::Derivation) => {
                 let doc = Document::decode(&record)?;
-                doc.text_field("method") == Some("generate-plans")
+                doc.roles("generator").next().is_some() && doc.roles("snapshot").next().is_some()
                     || crate::comparison::is_trial_result(&doc)?
             }
             Ok(Kind::Plan) => Document::decode(&record)?
@@ -180,10 +180,7 @@ impl AccessUse<'_> {
                 .is_some(),
             Ok(Kind::Occurrence | Kind::Attestation) => {
                 Document::decode(&record).is_ok_and(|document| match document.kind {
-                    Kind::Occurrence => {
-                        document.fields.contains_key("execution")
-                            && document.roles("plan").next().is_some()
-                    }
+                    Kind::Occurrence => document.execution_report(),
                     Kind::Attestation => {
                         matches!(document.text_field("role"), Some("readback" | "procedure"))
                     }

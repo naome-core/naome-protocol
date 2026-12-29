@@ -1,5 +1,5 @@
 use super::{Rejection, RejectionCode::*, ReviewStanding, ReviewView, Reviewer};
-use crate::evaluation::correction::{MeasurementUse, Notice};
+use crate::evaluation::correction::{CoordinateInput, MeasurementUse, Notice};
 use crate::{
     payload::PayloadCheckOutcome,
     profile::{Document, Kind},
@@ -274,21 +274,28 @@ pub(super) fn witnesses(
                         }) {
                             outcomes.push(id);
                         } else {
-                            readings.push((id, Kind::Occurrence));
+                            readings.push((id, CoordinateInput::CalibratedReading));
                         }
                     }
                     readings
                 } else {
                     MeasurementUse::coordinate_inputs(arg, lookup)
                 };
-            observed.extend(arg.outcome_inputs().map(|id| (id, Kind::Occurrence)));
+            let kind = if arg.calibrated() {
+                CoordinateInput::CalibratedReading
+            } else {
+                CoordinateInput::Reading
+            };
+            observed.extend(arg.outcome_inputs().map(|id| (id, kind)));
             observed.sort_unstable_by_key(|&(id, _)| id);
             observed.dedup();
-            outcomes.extend(
-                observed
-                    .iter()
-                    .filter_map(|&(id, kind)| (kind == Kind::Occurrence).then_some(id)),
-            );
+            outcomes.extend(observed.iter().filter_map(|&(id, kind)| {
+                matches!(
+                    kind,
+                    CoordinateInput::Reading | CoordinateInput::CalibratedReading
+                )
+                .then_some(id)
+            }));
             measurements.extend(MeasurementUse::measurements(arg, observed, lookup));
         });
         if measurements.is_empty() {
@@ -367,11 +374,13 @@ pub(super) fn witnesses(
                 if evidence.is_chunk_descriptor() {
                     cutoff_payloads.check_descriptor(before, &historical, &evidence)?;
                 } else {
+                    let measured = evidence.measures();
                     outcomes.extend(evidence.inputs.iter().filter_map(|edge| {
                         // Exempt only this registered use, never all paths to its ID.
                         let common = edge.role == "baseline"
                             && baselines.contains(&(edge.target, edge.qualifier.as_str()));
-                        (!common).then_some(edge.target)
+                        let profile = measured && edge.role == crate::profile::MEASUREMENT_PROFILE;
+                        (!common && !profile).then_some(edge.target)
                     }));
                 }
             } else {

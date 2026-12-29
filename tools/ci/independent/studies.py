@@ -679,18 +679,28 @@ def observations(p, root, index, export):
     s.sign(editor, objection, "notice")
     s.commit()
     underlying = s.add(b"Original measurement log")
-    control = s.document("occurrence", dict(event=1, valid=True))
-    samples = [s.document("occurrence", dict(event=event, valid=True), [link("source-input", underlying)])
+    measurement = link("measurement-profile", p.profile)
+    control = s.document("occurrence", dict(event=1, valid=True), [measurement])
+    samples = [s.document("occurrence", dict(event=event, valid=True), [measurement, link("source-input", underlying)])
                for event in (1, 2)]
+    samples.append(s.document("occurrence", dict(event=1, mode="dorian", valid=True),
+                              [link("source-input", underlying)]))
     for role in ("reading", "reference"):
         comparison = rule("paired", [
             dict(op="observe", test="all", field="valid", value=True, role=operand)
             for operand in ["sample", role]
         ] + [dict(op="and", left=0, right=1)])
         claim = s.document("claim", dict(predicate="paired"), [link("science-rule", comparison)])
-        for event, (sample, result) in enumerate(zip(samples, ["supported", "unresolved"]), 1):
+        for event, (sample, result) in enumerate(zip(samples, ["supported", "unresolved", "unresolved"]), 1):
             assess(f"pair-{role}-{event}", claim, comparison,
                    [link("sample", sample), link(role, control)], result)
+    descent = rule("shared", [dict(op="observe", test="shared", role="copy", parent="manuscript")])
+    target = s.document("claim", dict(predicate="shared"), [link("science-rule", descent)])
+    first = s.document("derivation", {}, [link("manuscript", reading)])
+    for label, parents, expected in (("branched", [control, reading], "supported"),
+                                     ("separate", [control], "refuted"), ("missing", [], "unresolved")):
+        copy = s.document("derivation", {}, [link("manuscript", parent) for parent in parents])
+        assess(label, target, descent, [link("copy", first), link("copy", copy)], expected)
     scoped = s.document("notice", dict(action="withdraw", reason="misread", interval=[2, 2]),
                         [link("target", underlying)])
     s.sign(editor, scoped, "notice")

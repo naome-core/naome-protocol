@@ -116,6 +116,14 @@ impl super::EvaluationContext<'_, '_> {
         );
         if claim.report_rule() {
             ensure!(
+                claim
+                    .roles(crate::profile::MEASUREMENT_PROFILE)
+                    .next()
+                    .is_none()
+                    || claim.measures(),
+                Problem::Invalid
+            );
+            ensure!(
                 argument.roles("outcome").count() <= science::MAX_ITEMS,
                 Problem::Limit
             );
@@ -123,7 +131,7 @@ impl super::EvaluationContext<'_, '_> {
                 let report = self.doc(id, crate::profile::Kind::Occurrence)?;
                 let coordinates = super::MeasurementUse::from_reading(report);
                 ensure!(
-                    coordinates.matches_declared_coordinates(claim),
+                    !claim.measures() || coordinates.matches_declared_coordinates(claim),
                     Problem::OutsideScope
                 );
                 let signature = self.warrant_signature(

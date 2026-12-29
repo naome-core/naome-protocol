@@ -1441,7 +1441,14 @@ fn build_logs_distinguish_builders_from_common_inputs() -> Result<()> {
                     r
                 );
             }
-            let r = checked(&study.db, head, &q, expected)?;
+            // With no common witness, an invalid extra path leaves
+            // disjointness open. A verified intersection still decides it.
+            let standing = if invalid.is_some() && parent != rev {
+                Standing::Unresolved
+            } else {
+                expected
+            };
+            let r = checked(&study.db, head, &q, standing)?;
             assert_eq!(
                 json!(r.branches[1])["shared"],
                 json!((parent == rev).then_some(rev))

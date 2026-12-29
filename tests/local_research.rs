@@ -700,7 +700,7 @@ fn question_shows_nonexecution_and_its_scoped_readback_signer() -> Result<()> {
     let occurrence = put(
         "occurrence",
         json!({"attempt":"one","execution":"not-executed"}),
-        json!([{"role":"decision","target":decision}]),
+        json!([{"role":"decision","qualifier":"execution","target":decision}]),
     )?;
     let unsigned = cli.run(&["snapshot", "operator"])?;
     let signer = cli.run(&["keygen", "witness.key"])?;

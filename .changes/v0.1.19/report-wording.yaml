@@ -1,0 +1,5 @@
+kind: upgrade
+body: Typed reports accept explanations in any language and additional research metadata. The validator checks the structured values, sources and signatures independently of the explanation.
+custom:
+  area: Report claims
+  action: Bind required values explicitly. Without values the claim asks whether a conforming report exists. Read authored_text separately from the structured text in question views.

@@ -176,14 +176,18 @@ enum ArchiveCommand {
     /// parents and compare projected sequences on decimal or exact rational grids.
     /// Name each difference operand with role. In a predicate rule, list operands
     /// in recorded only when the claim concerns the fields as documented.
+    /// To declare measurement coordinates on ordinary observations and reports,
+    /// add the exact capabilities.science.measurement_profile link. Free-form
+    /// report explanations remain separate from the checked values.
     /// Use distinct with roles to check named difference inputs by record ID or key.
     /// Link a question, plan or context directly to typed data and rule applications.
     /// Admit the rule and any units by ID.
     Science(DeferredArgs<Group<science::Command>>),
     /// Verify a signed observation against a recipient-admitted plan and its artifacts.
     /// Choose a policy that admits this plan, its procedure signer and its readback signer.
-    /// The signature identifies the readback attestation. A valid report can state
-    /// observed or not-executed. Inspect execution before using output.
+    /// The signature identifies the readback attestation. Only observed supplies output.
+    /// Failed, aborted, interrupted and partial attempts require a trace. A not-executed
+    /// report has zero spending and no trace.
     #[command(add = Contract::read("ExecutionEvidence"))]
     VerifyExecution {
         head: HeadRef,
@@ -296,7 +300,9 @@ enum ArchiveCommand {
         bytes: u64,
     },
     /// Generate new plans without executing them. Supply question, generator, optional
-    /// named inputs, proposal limit and operation budget as JSON. The caller determines which plan to investigate.
+    /// named inputs, proposal limit and operation budget as JSON. A question pins its
+    /// objective as research JSON. Select integer-estimates on the question only
+    /// when actions and objectives are labels and costs count whole units.
     #[command(add = Contract::write(Effect::Deposited, "GeneratedPlans"))]
     Propose {
         head: HeadRef,
@@ -398,6 +404,7 @@ enum ArchiveCommand {
         purpose: String,
     },
     /// Inspect a question and its linked plans, evidence, execution reports, claims and assessments.
+    /// Keep authored_text separate from each structured proposition in text.
     ///
     /// Readback attestations identify signatures valid under the named key. The recipient decides
     /// which signers to trust. The view follows verified signatures on reported observations and calibration corrections

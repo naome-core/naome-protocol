@@ -1,0 +1,4 @@
+kind: change
+body: Signed failed, aborted, interrupted and partial attempts can document spending and a trace under the registered procedure limits. Only observed execution can establish an output.
+custom:
+  area: Execution evidence

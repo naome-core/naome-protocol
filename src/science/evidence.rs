@@ -4,7 +4,10 @@ use super::{
     Bindings, Document, Engine, Fraction, Id, Kind, Members, Problem::*, Receipt, Type, Value,
     label,
 };
-use crate::evaluation::{MeasurementInterval, ReceiptBranch, Standing, Status, check_operand};
+use crate::evaluation::{
+    MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
+    correction::CoordinateInput,
+};
 use crate::profile::audit_role;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -57,24 +60,24 @@ impl ObservationRoles {
             .map(|edge| edge.target)
     }
 
-    pub(crate) fn inputs(&self, argument: &Document) -> Vec<(Id, Kind)> {
+    pub(crate) fn inputs(&self, argument: &Document) -> Vec<(Id, CoordinateInput)> {
         if argument.calibrated() && self.ranges.is_empty() {
             return argument
                 .one("calibration")
                 .into_iter()
-                .map(|id| (id, Kind::Calibration))
+                .map(|id| (id, CoordinateInput::Calibration))
                 .collect();
         }
-        let roles = if argument.calibrated() {
-            &self.ranges
+        let (roles, source) = if argument.calibrated() {
+            (&self.ranges, CoordinateInput::CalibratedReading)
         } else {
-            &self.records
+            (&self.records, CoordinateInput::Reading)
         };
         argument
             .inputs
             .iter()
             .filter(|edge| roles.contains(&edge.role))
-            .map(|edge| (edge.target, Kind::Occurrence))
+            .map(|edge| (edge.target, source))
             .collect()
     }
 }
@@ -743,44 +746,42 @@ impl Evidence<'_> {
                 let mut owners: BTreeMap<_, _> = roots.iter().map(|&id| (id, id)).collect();
                 let mut direct = BTreeSet::new();
                 let mut shared = None;
+                let mut complete = true;
                 for &root in roots.iter() {
-                    let mut child = root;
-                    let mut doc = engine.scoped_source(self.id, root, Kind::Derivation)?;
-                    loop {
-                        let mut parents = doc.roles(parent);
-                        let Some(id) = parents.next() else {
+                    let first = engine.scoped_source(self.id, root, Kind::Derivation)?;
+                    if first.roles(parent).next().is_none() {
+                        self.receipt.unknown(parent, "missing parent", &[root]);
+                        complete = false;
+                    }
+                    // Traverse each vertex once. A diamond within one lineage
+                    // does not establish an intersection between two roots.
+                    let mut queue = std::collections::VecDeque::from([(root, first)]);
+                    while let Some((child, doc)) = queue.pop_front() {
+                        let mut seen = BTreeSet::new();
+                        for id in doc.roles(parent).filter(|id| seen.insert(*id)) {
+                            let Some(next) = engine
+                                .linked_source(child, id)?
+                                .filter(|d| matches!(d.kind, Kind::Occurrence | Kind::Derivation))
+                            else {
+                                self.receipt.unknown(parent, "invalid parent", &[child, id]);
+                                complete = false;
+                                continue;
+                            };
                             if child == root {
-                                self.receipt.unknown(parent, "missing parent", &[child]);
+                                direct.insert(id);
                             }
-                            break;
-                        };
-                        if parents.any(|next| next != id) {
-                            self.receipt.unknown(parent, "ambiguous parent", &[child]);
-                            break;
-                        }
-                        let Some(next) = engine
-                            .linked_source(child, id)?
-                            .filter(|d| matches!(d.kind, Kind::Occurrence | Kind::Derivation))
-                        else {
-                            self.receipt.unknown(parent, "invalid parent", &[child, id]);
-                            break;
-                        };
-                        doc = next;
-                        if child == root {
-                            direct.insert(id);
-                        }
-                        if let Some(owner) = owners.get(&id) {
+                            let owner = owners.entry(id).or_insert_with(|| {
+                                queue.push_back((id, next));
+                                root
+                            });
                             if *owner != root {
                                 shared.get_or_insert(id);
                             }
-                            break;
                         }
-                        owners.insert(id, root);
-                        child = id;
                     }
                 }
                 self.report(json!({"records":roots.len(),"parents":direct.len(),"shared":shared}));
-                shared.is_some()
+                return Ok(shared.map(|_| true).or(complete.then_some(false)));
             }
             Embedding(spec) => {
                 ensure!(!audit_role(&spec.unit), Invalid);

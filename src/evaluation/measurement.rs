@@ -271,7 +271,7 @@ impl EvaluationContext<'_, '_> {
                 Kind::Calibration => {
                     uses.entry(id)
                         .or_default()
-                        .push(MeasurementUse::from_reading(claim));
+                        .push(MeasurementUse::coordinates(claim));
                 }
                 Kind::Argument if doc.calibrated() => {
                     let cal_id = doc.one("calibration")?;

@@ -1,0 +1,5 @@
+kind: upgrade
+body: Question views use the linked profiles to display measurement comparisons, reported values and execution status. Ordinary research fields can use the same names.
+custom:
+  area: Question views
+  action: Select measurement-profile for interval wording. Use the execution qualifier on a decision link for an informal status. Use verify-execution to check a signed procedure report.

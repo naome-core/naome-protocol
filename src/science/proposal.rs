@@ -1,10 +1,6 @@
 use super::{Calculation, Document, Engine, Inputs, Problem::*, label};
 use crate::investigation::ProposalRequest;
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-use std::collections::BTreeMap;
-
-type Costs = BTreeMap<String, u64>;
 
 /// A generator sees the registered question fields and only the input values
 /// bound by the caller. The archive supplies links, context and any pinned objective.
@@ -15,10 +11,16 @@ pub(crate) fn generate_plans<'a>(
     request: &ProposalRequest,
 ) -> Result<(Vec<serde_json::Value>, Calculation)> {
     let objective = question.fields.get("objective");
-    ensure!(
-        objective.is_none_or(|v| v.as_str().is_some_and(label)),
-        Invalid
-    );
+    let estimates = question
+        .unqualified(crate::profile::INTEGER_ESTIMATES)
+        .context(Invalid)?;
+    if let Some(id) = estimates {
+        ensure!(
+            id == *crate::profile::PROFILE_ID
+                && objective.is_none_or(|v| v.as_str().is_some_and(label)),
+            Invalid
+        );
+    }
     let mut engine = Engine::new(
         inputs,
         super::Grants::read(policy)?,
@@ -49,18 +51,24 @@ pub(crate) fn generate_plans<'a>(
     engine.spend(plans.len())?;
     for fields in &mut plans {
         let map = fields.as_object_mut().context(bad)?;
-        // A mathematical conjecture or a reading protocol need not declare
-        // an action or a resource unit. Validate these fields only when used.
         ensure!(!map.is_empty(), bad);
-        for key in ["action_type", "objective"] {
-            ensure!(
-                map.get(key).is_none_or(|v| v.as_str().is_some_and(label)),
-                bad
-            );
-        }
-        if let Some(value) = map.get("costs") {
-            let costs = Costs::deserialize(value).context(bad)?;
-            ensure!(costs.keys().all(|s| label(s)), bad);
+        if estimates.is_some() {
+            for key in ["action_type", "objective"] {
+                ensure!(
+                    map.get(key).is_none_or(|v| v.as_str().is_some_and(label)),
+                    bad
+                );
+            }
+            if let Some(value) = map.get("costs") {
+                ensure!(
+                    value
+                        .as_object()
+                        .context(bad)?
+                        .iter()
+                        .all(|(k, v)| label(k) && v.is_u64()),
+                    bad
+                );
+            }
         }
         if let Some(pinned) = objective {
             ensure!(map.get("objective").is_none_or(|v| v == pinned), bad);

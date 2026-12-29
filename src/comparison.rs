@@ -38,26 +38,18 @@ impl ComparisonRule {
 }
 
 pub(crate) fn is_trial_result(report: &Document) -> Result<bool> {
-    // A comparison declares its rule and binds the signed observation.
-    // Keep rejecting reissued evidence with a missing or unknown rule.
-    let study = match report.text_field("rule") {
-        Some(DEFINED_STUDY) => true,
-        Some(EVIDENCE_COMPARISON) => false,
-        _ if report.roles("assessment-evidence").next().is_none() => return Ok(false),
-        _ => anyhow::bail!("unsupported comparison rule"),
-    };
-    for role in [
-        "plan",
-        "policy",
-        "comparison",
-        "signature",
-        "assessment-evidence",
-    ] {
-        report.one(role)?;
+    // Either binding also protects a damaged or relabeled reissue.
+    let has = |role| report.roles(role).next().is_some();
+    if !has("assessment-evidence") && !(has("comparison") && has("signature")) {
+        return Ok(false);
     }
-    if study {
-        report.one("protected")?;
-    }
+    ensure!(
+        matches!(
+            report.text_field("rule"),
+            Some(DEFINED_STUDY | EVIDENCE_COMPARISON)
+        ),
+        "unsupported comparison rule"
+    );
     Ok(true)
 }
 
