@@ -49,7 +49,7 @@ impl super::EvaluationContext<'_, '_> {
     ) -> Result<BTreeSet<Id>> {
         let docs = &self.evidence.inventory.documents;
         let walk =
-            crate::store::Archive::walk_inputs(roots, *remaining, self.argument_budget, |id| {
+            crate::store::Archive::walk_inputs(roots, *remaining, self.query.budget, |id| {
                 Ok(docs
                     .get(&id)
                     .into_iter()
@@ -65,7 +65,6 @@ impl super::EvaluationContext<'_, '_> {
 
     fn check_calculation(
         &self,
-        claim: Id,
         calculation: &science::Calculation,
         enclosing: usize,
     ) -> Result<()> {
@@ -77,39 +76,40 @@ impl super::EvaluationContext<'_, '_> {
             calculation
                 .sources
                 .iter()
-                .all(|&(_, source)| source != claim && source != self.policy_id),
+                .all(|&(_, source)| source != self.query.target && source != self.query.policy),
             Problem::Invalid
         );
         Ok(())
     }
 
-    fn engine<'a>(&'a self, claim: &'a Document, budget: usize) -> Result<science::Engine<'a>> {
+    fn engine(&self, budget: usize) -> Result<science::Engine<'_>> {
         Ok(science::Engine::new(
             &self.evidence.inventory.documents,
             self.science_grants()?,
-            claim,
+            &self.claim,
             budget,
         ))
     }
 
     pub(super) fn bind_rule<'a>(
         &'a self,
-        claim: &'a Document,
         argument: &'a Document,
         id: Id,
         budget: usize,
     ) -> Result<science::BoundRule<'a>> {
-        science::bind_rule(self.engine(claim, budget)?, argument, id)
+        science::bind_rule(self.engine(budget)?, argument, id)
     }
 
     pub(super) fn defined_rule(
         &self,
-        (claim, argument, binding): (&Document, &Document, Result<science::BoundRule<'_>>),
+        argument: &Document,
+        binding: Result<science::BoundRule<'_>>,
         proof: &mut ArgumentEvidence,
         trace: &mut super::Trace,
         bytes: &mut ReadBudget,
         forwarded: Option<&mut usize>,
     ) -> Result<(CaseWarrant, BTreeSet<Id>)> {
+        let claim = &self.claim;
         // Equating two calibration events requires its own authority.
         ensure!(
             claim.builtin_predicate() != Some(crate::profile::CALIBRATION_EVENT_IDENTITY),
@@ -145,7 +145,7 @@ impl super::EvaluationContext<'_, '_> {
             .as_ref()
             .ok()
             .and_then(science::BoundRule::observations);
-        let corrections = self.calibration_cases(claim, argument, observations, trace)?;
+        let corrections = self.calibration_cases(argument, observations, trace)?;
         let out = &mut trace.receipt;
         let (calculation, verdict, inspected_only) = science::evaluate(
             binding?,
@@ -154,7 +154,7 @@ impl super::EvaluationContext<'_, '_> {
             out,
         )?;
         // Body, fields, transcript, branches, branch, calculation.
-        self.check_calculation(argument.one("claim")?, &calculation, 6)?;
+        self.check_calculation(&calculation, 6)?;
         for &(record, source) in &calculation.sources {
             proof.cite(record, source);
         }
@@ -191,7 +191,6 @@ impl super::EvaluationContext<'_, '_> {
         &self,
         slot: &Interpretation,
         id: Id,
-        claim: &Document,
         assessment: &mut super::Assessment,
     ) -> bool {
         let run = (|| -> Result<_> {
@@ -224,7 +223,7 @@ impl super::EvaluationContext<'_, '_> {
                 !self.blocked(
                     id,
                     walk,
-                    &claim.scope,
+                    &self.claim.scope,
                     Default::default(),
                     &mut Vec::new(),
                     &mut assessment.trace
@@ -245,8 +244,6 @@ impl super::EvaluationContext<'_, '_> {
     pub(super) fn interpret_arguments(
         &self,
         (slot, id): (Interpretation, Id),
-        target: Id,
-        claim: &Document,
         assessment: &mut super::Assessment,
         remaining: &mut usize,
     ) {
@@ -255,7 +252,7 @@ impl super::EvaluationContext<'_, '_> {
         let mut available = *remaining;
         let run = (|| -> Result<_> {
             let mut reader = (self.evidence.horizon, &mut assessment.read_budget);
-            let engine = self.engine(claim, self.argument_budget)?;
+            let engine = self.engine(self.query.budget)?;
             let interpretation = science::synthesize(
                 engine.reading(&mut reader),
                 id,
@@ -265,7 +262,7 @@ impl super::EvaluationContext<'_, '_> {
             )?;
             // Named judgments are nested one level deeper in the interpretations map.
             let enclosing = 5 + usize::from(matches!(slot, Interpretation::Named(_)));
-            self.check_calculation(target, &interpretation.calculation, enclosing)?;
+            self.check_calculation(&interpretation.calculation, enclosing)?;
             ensure!(
                 slot == Interpretation::Synthesis || interpretation.calculation.value.closed(),
                 Problem::JudgmentIncomplete

@@ -831,8 +831,6 @@ pub(crate) struct Trace {
     pub(crate) receipt: super::Receipt,
     pub(super) coverage: super::AssessmentCoverage,
     withdrawals: BTreeMap<Id, BTreeMap<Id, NoticeUse>>,
-    // A report or interpretation can depend on a source outside every argument.
-    pub(super) other_corrections: BTreeSet<Id>,
 }
 
 impl Trace {
@@ -846,7 +844,6 @@ impl Trace {
         self.coverage
             .unresolved_notice
             .extend(other.coverage.unresolved_notice);
-        self.other_corrections.extend(other.other_corrections);
         for (notice, premises) in other.withdrawals {
             for (target, usage) in premises {
                 self.include(notice, target, usage);

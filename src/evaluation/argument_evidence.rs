@@ -284,7 +284,7 @@ impl ArgumentEvidence {
     ) -> Vec<Id> {
         let sources: Vec<_> = signed_source_targets(
             document,
-            [view.policy_id, self.argument],
+            [view.query.policy, self.argument],
             view.evidence.inventory,
         )
         .collect();
@@ -306,7 +306,8 @@ impl ArgumentEvidence {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, receipt: &mut Receipt) {
+    pub(super) fn finish(mut self, receipt: &mut Receipt, earlier: super::OpenTasks) {
+        receipt.finish_argument_tasks(self.argument, earlier);
         self.checks.end = receipt.checks.len();
         self.branches.end = receipt.branches.len();
         receipt.argument_evidence.push(self);
@@ -611,7 +612,7 @@ impl EvaluationContext<'_, '_> {
             || document.is_some_and(|doc| doc.kind == Kind::Derivation);
         let mut envelopes = BTreeMap::new();
         let mut history = false;
-        let budget = self.argument_budget;
+        let budget = self.query.budget;
         let docs = &self.evidence.inventory.documents;
         let horizon = self.evidence.horizon;
         let full = if filter_history {
@@ -736,12 +737,8 @@ impl EvaluationContext<'_, '_> {
 
     /// Apply the same scientific bindings when computing a warrant and when
     /// relying on a native computation preserved inside a signed assessment.
-    pub(super) fn check_claim_bindings(
-        &self,
-        method: Method,
-        claim: &Document,
-        argument: &Document,
-    ) -> Result<()> {
+    pub(super) fn check_claim_bindings(&self, method: Method, argument: &Document) -> Result<()> {
+        let claim = &self.claim;
         for &role in method.operands() {
             check_operand(claim, argument, role)?;
         }
@@ -782,14 +779,14 @@ impl EvaluationContext<'_, '_> {
     /// computation also requires the current rule to establish the same result.
     pub(super) fn check_forwarded_bindings(
         &self,
-        claim_id: Id,
-        claim: &Document,
-        (receipt, policy): (&Receipt, Id),
+        receipt: &Receipt,
+        policy: Id,
         bytes: &mut ReadBudget,
     ) -> Result<BTreeSet<SourceUse>> {
+        let claim = &self.claim;
         let mut verified = BTreeMap::new();
         let mut sources = BTreeSet::new();
-        let mut remaining = self.argument_budget;
+        let mut remaining = self.query.budget;
         let mut pending = Vec::new();
         let mut current: Option<(Receipt, Id)> = None;
         loop {
@@ -805,7 +802,7 @@ impl EvaluationContext<'_, '_> {
                 }
                 let arg = self.doc(evidence.argument, Kind::Argument)?;
                 ensure!(
-                    arg.one("claim")? == claim_id && arg.same_context(claim),
+                    arg.one("claim")? == self.query.target && arg.same_context(claim),
                     "recorded argument targets another claim; reassess"
                 );
                 let method = arg.require_argument_method()?;
@@ -821,7 +818,7 @@ impl EvaluationContext<'_, '_> {
                 // Cache by the record that supplies the decision. Several arguments
                 // can forward one assessment. The argument itself must still bind the claim.
                 let (key, record) = if method == Method::Delegated {
-                    self.delegated_assessment(claim, arg)?
+                    self.delegated_assessment(arg)?
                 } else {
                     (evidence.argument, arg)
                 };
@@ -844,7 +841,7 @@ impl EvaluationContext<'_, '_> {
                             method != Method::Unregistered,
                             "unknown recorded warrant; reassess"
                         );
-                        self.check_claim_bindings(method, claim, arg)?;
+                        self.check_claim_bindings(method, arg)?;
                         if method != Method::DefinedRule {
                             slot.insert(None);
                             continue;
@@ -854,7 +851,8 @@ impl EvaluationContext<'_, '_> {
                             ArgumentEvidence::new(key, Some(arg), false, &trace.receipt);
                         let (warrant, inspected_only) = self
                             .defined_rule(
-                                (claim, arg, self.bind_rule(claim, arg, key, remaining)),
+                                arg,
+                                self.bind_rule(arg, key, remaining),
                                 &mut proof,
                                 &mut trace,
                                 bytes,
@@ -917,16 +915,12 @@ impl EvaluationContext<'_, '_> {
         Ok(sources)
     }
 
-    pub(super) fn delegated_assessment(
-        &self,
-        claim: &Document,
-        argument: &Document,
-    ) -> Result<(Id, &Document)> {
+    pub(super) fn delegated_assessment(&self, argument: &Document) -> Result<(Id, &Document)> {
+        let claim = &self.claim;
         let id = argument.one("receipt")?;
         let receipt = self.doc(id, Kind::Assessment)?;
         ensure!(
-            receipt.same_context(claim)
-                && receipt.one("claim")? == argument.one("claim")?
+            self.targets_claim(receipt)?
                 && (!receipt.fields.contains_key("original_transcript")
                     || receipt
                         .links(crate::science::RULE_ROLE)
@@ -947,7 +941,7 @@ impl EvaluationContext<'_, '_> {
         computed: &BTreeSet<SourceUse>,
     ) -> Result<()> {
         proof.signed_sources(id, receipt, self);
-        let claim = receipt.one("claim")?;
+        let claim = self.query.target;
         // Each signed witness identifies the original citing document. Following that record
         // keeps scoped corrections and private locators attached to their original edge.
         let mut witnesses: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
@@ -966,7 +960,7 @@ impl EvaluationContext<'_, '_> {
                 .get(&record)
                 .context("source witness unavailable")?;
             let bound: BTreeSet<_> = if witness.kind == Kind::Assessment {
-                signed_source_targets(witness, [claim, self.policy_id], self.evidence.inventory)
+                signed_source_targets(witness, [claim, self.query.policy], self.evidence.inventory)
                     .collect()
             } else {
                 // Reviews and tests cite through signed records. Only a
@@ -991,7 +985,7 @@ impl EvaluationContext<'_, '_> {
                     "source witness does not bind a source"
                 );
                 ensure!(
-                    source != claim && source != self.policy_id,
+                    source != claim && source != self.query.policy,
                     "source witness cites the claim or policy"
                 );
                 proof.cite(record, source);

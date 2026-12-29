@@ -412,7 +412,7 @@ impl ForwardedCorrections {
         }
         let receipt = argument.one("receipt").ok()?;
         let document = view.doc(receipt, Kind::Assessment).ok()?;
-        if document.one("policy").ok() != Some(view.policy_id) {
+        if document.one("policy").ok() != Some(view.query.policy) {
             return None;
         }
         view.signed(receipt, &document.scope, "assessor").ok()?;
@@ -501,10 +501,7 @@ impl super::EvaluationContext<'_, '_> {
                         .exposure(&self.evidence, &[dependent], premises)?,
                 );
             }
-            if entry.blocks_use(impacts[index], dependent, None, premises, trace) {
-                trace.other_corrections.insert(entry.id);
-                blocked = true;
-            }
+            blocked |= entry.blocks_use(impacts[index], dependent, None, premises, trace);
         }
         // An overlapping correction must not suppress a second notice.
         blocked |= self.challenged(scope, &premises.visited, |_| [measurement], trace)?;

@@ -10,8 +10,7 @@ use serde_json::json;
 
 #[test]
 fn nested_delegation_checks_each_calibration_condition_against_its_source() -> Result<()> {
-    use super::{EvaluationContext, ReadInventory, ReceiptBranch};
-    use crate::store::InventoryReader;
+    use super::{ReceiptBranch, Status};
 
     let archive = Archive::memory()?;
     let case = fixture::seed(&archive)?;
@@ -46,25 +45,6 @@ fn nested_delegation_checks_each_calibration_condition_against_its_source() -> R
     assert_eq!(forwarded.claim_standing(Some(pro))?, Standing::Supported);
     assert_eq!(forwarded.claim_standing(Some(con))?, Standing::Refuted);
 
-    let inventory = ReadInventory::load(&archive, &issued, true, |_, _| {})?;
-    let policy = archive.read(&issued, query.policy, "read")?;
-    let context = EvaluationContext {
-        evidence: super::EvidenceView {
-            horizon: &InventoryReader::materialized(&archive, &issued),
-            inventory: &inventory,
-        },
-        keys: Default::default(),
-        grants: Default::default(),
-        rules: Default::default(),
-        policy,
-        policy_id: query.policy,
-        calibration_identities: Default::default(),
-        input_corrections: vec![],
-        argument_budget: query.budget,
-    };
-    let claim = archive.read(&issued, query.target, "read")?;
-    let mut budget = crate::store::ReadBudget::new(query.byte_limit);
-    context.check_forwarded_bindings(query.target, &claim, (&report, query.policy), &mut budget)?;
     // Transposing the two case labels preserves the aggregate judgement.
     for branch in &mut report.branches {
         if let ReceiptBranch::Delegated { condition, .. } = branch {
@@ -72,15 +52,25 @@ fn nested_delegation_checks_each_calibration_condition_against_its_source() -> R
         }
     }
     assert_eq!(report.claim_standing(None)?, Standing::Contested);
-    let error = context
-        .check_forwarded_bindings(query.target, &claim, (&report, query.policy), &mut budget)
-        .unwrap_err();
+    let mut altered = archive.read(&latest, intermediate, "read")?;
+    altered
+        .fields
+        .insert("original_transcript".into(), serde_json::to_value(report)?);
+    let relayed = delegate(archive.document(&altered, Id::blob(PUBLIC))?)?;
+    let head = archive.snapshot_id("transposed conditions", [latest.id()?].into())?;
+    let (id, rejected) = archive.assess_and_deposit(head, &relayed)?;
+    assert_eq!(rejected.result, Some(Standing::Unresolved));
     assert!(
-        error
-            .to_string()
-            .contains("recorded delegated cases differ"),
-        "{error:#}"
+        rejected
+            .checks
+            .iter()
+            .any(|check| check.test == "argument warrant"
+                && check.status == Status::Unknown
+                && check.basis.contains("recorded delegated cases differ")),
+        "{:?}",
+        rejected.checks
     );
+    assert!(archive.replay_local_assessment(id)?.matches);
     Ok(())
 }
 

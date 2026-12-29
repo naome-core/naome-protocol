@@ -78,7 +78,6 @@ impl EvaluationContext<'_, '_> {
     /// A signed judgement may use a different calibration policy even at the same horizon.
     pub(super) fn calibration_requires_reassessment(
         &self,
-        claim: &Document,
         signed_receipt: (Id, Option<&Receipt>),
         original: &Snapshot,
         lineage: &BTreeSet<Id>,
@@ -95,7 +94,7 @@ impl EvaluationContext<'_, '_> {
         for &id in &self.evidence.inventory.notices {
             let doc = &self.evidence.inventory.documents[&id];
             let notice = Notice(doc);
-            if !notice.in_scope(&claim.scope)
+            if !notice.in_scope(&self.claim.scope)
                 || DependencyCorrection::is_correction(doc)
                 || !doc.roles("calibration").any(|cal| lineage.contains(&cal))
             {
@@ -117,12 +116,12 @@ impl EvaluationContext<'_, '_> {
             }
             let uses = match &uses {
                 Some(uses) => uses,
-                None => uses.insert(self.delegated_calibration_uses(receipt, claim, lineage)?),
+                None => uses.insert(self.delegated_calibration_uses(receipt, lineage)?),
             };
             let mut applicable_uses = Vec::new();
             for calibration in doc.roles("calibration") {
                 for coordinates in uses.get(&calibration).into_iter().flatten() {
-                    let applies = notice.calibration_applies(&claim.scope, *coordinates)?;
+                    let applies = notice.calibration_applies(&self.claim.scope, *coordinates)?;
                     if current.is_some() {
                         trace.record_exclusion(id, calibration, !applies);
                     }
@@ -245,7 +244,6 @@ impl EvaluationContext<'_, '_> {
     fn delegated_calibration_uses<'a>(
         &'a self,
         receipt: Id,
-        claim: &'a Document,
         lineage: &BTreeSet<Id>,
     ) -> Result<BTreeMap<Id, Vec<MeasurementUse<'a>>>> {
         let mut uses = BTreeMap::<_, Vec<_>>::new();
@@ -263,7 +261,7 @@ impl EvaluationContext<'_, '_> {
                 Kind::Calibration => {
                     uses.entry(id)
                         .or_default()
-                        .push(MeasurementUse::coordinates(claim));
+                        .push(MeasurementUse::coordinates(&self.claim));
                 }
                 Kind::Argument if doc.calibrated() => {
                     let cal_id = doc.one("calibration")?;
@@ -498,11 +496,11 @@ impl EvaluationContext<'_, '_> {
     /// horizon. The program can observe a case, but cannot select one.
     pub(super) fn calibration_cases(
         &self,
-        claim: &Document,
         argument: &Document,
         observations: Option<&crate::science::ObservationRoles>,
         trace: &mut Trace,
     ) -> Result<Vec<Id>> {
+        let claim = &self.claim;
         let Some(id) = argument.optional("calibration")? else {
             return Ok(Vec::new());
         };

@@ -318,7 +318,6 @@ impl<'a> ReviewCriteria<'a> {
 impl EvaluationContext<'_, '_> {
     pub(super) fn reviewed_warrant(
         &self,
-        claim: &Document,
         argument: &Document,
         proof: &mut ArgumentEvidence,
         assessment: &mut Assessment,
@@ -333,10 +332,9 @@ impl EvaluationContext<'_, '_> {
             "warrant profile not admitted by the selected policy"
         );
         let profile = self.doc(profile_id, Kind::Profile)?;
-        let criteria = ReviewCriteria::from_profile(profile_id, profile, claim)?;
-        let claim_id = argument.one("claim")?;
+        let criteria = ReviewCriteria::from_profile(profile_id, profile, &self.claim)?;
         let mut cases = declared_cases(profile)?;
-        if cases.len() > self.argument_budget / criteria.definitions.len() {
+        if cases.len() > self.query.budget / criteria.definitions.len() {
             assessment.trace.coverage.step_budget.insert(argument_id);
             anyhow::bail!("criterion checks exceed the argument budget");
         }
@@ -344,8 +342,7 @@ impl EvaluationContext<'_, '_> {
             let review = self.doc(id, Kind::Assessment)?;
             let criterion: &str = review.field("criterion")?;
             ensure!(
-                review.same_context(claim)
-                    && review.one("claim")? == claim_id
+                self.targets_claim(review)?
                     && review.one("warrant-profile")? == profile_id
                     && criteria.definitions.contains_key(&criterion),
                 "review does not match the claim, profile or criterion"
