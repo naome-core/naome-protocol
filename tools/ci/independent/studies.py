@@ -21,6 +21,7 @@ class Study:
         self.batch = []
         self.cases = []
         self.horizons = {}
+        self.definitions = []
 
     def add(self, raw, kind=1, grant=None):
         item = entry(raw, grant or self.p.public, kind)
@@ -31,6 +32,21 @@ class Study:
         doc = dict(kind=kind, fields=fields, inputs=list(links), scope=scope or self.scope,
                    subject=subject or self.subject)
         return self.add(self.p.write(doc, grant), 0, grant)
+
+    def research_policy(self, fields, links=()):
+        return self.document("policy", fields, links, scope="research-policy")
+
+    def scientific_definitions(self, source, owner):
+        def define(name, body, *inputs):
+            fields = dict(domain=self.scope, version="1", definition=body)
+            links = [link("source-input", source), link("responsible", owner), *inputs]
+            key = self.document("profile", fields, links, subject=name, scope="science-definition/1")
+            self.definitions.append(key)
+            return key
+        return define
+
+    def admissions(self, *excluded):
+        return [link("admit-definition", key) for key in self.definitions if key not in excluded]
 
     def commit(self):
         head = self.archive.append(self.batch)
@@ -65,7 +81,7 @@ def signer(key):
 def budget(p, root, index, export):
     s = Study(p, "byte-accounting")
     s.claim = s.document("claim", dict(predicate=s.predicate))
-    s.policy = s.document("policy", {}, scope="research-policy")
+    s.policy = s.research_policy({})
     s.commit()
     minimum = 2 * sum(len(s.horizon.raw[k]) for k in s.horizon.records) + len(p.grants[p.public])
     s.case("exact-byte-limit", [], "unresolved", budget=2, byte_limit=minimum)
@@ -111,8 +127,8 @@ def signed(p, root, index, export):
     authority = {s.scope: {original: [signer(editor)]}}
     fields = dict(keys=keys, rules=rules, input_correction_keys=authority, source_required_for=[s.predicate],
                   required_sources=["north", "south"], max_age=60)
-    s.policy = s.document("policy", fields, scope="research-policy")
-    optional = s.document("policy", dict(keys=keys, rules=rules), scope="research-policy")
+    s.policy = s.research_policy(fields)
+    optional = s.research_policy(dict(keys=keys, rules=rules))
     positive_test = test("high", "assay", "pass", original)
     positive = argument("high", positive_test)
     negative = argument("low", test("low", "assay", "pass", independent))
@@ -185,11 +201,7 @@ def computed(p, root, index, export):
     s = Study(p, "measurement-series")
     provenance = s.add(b"Measurement definitions for a dimensioned assay.")
     owner = s.add(b"Independent laboratory")
-
-    def definition(name, body, *inputs):
-        fields = dict(domain=s.scope, version="1", definition=body)
-        links = [link("source-input", provenance), link("responsible", owner), *inputs]
-        return s.document("profile", fields, links, subject=name, scope="science-definition/1")
+    definition = s.scientific_definitions(provenance, owner)
 
     dimension = definition("length axis", dict(type="base_dimension"))
     quantity = definition("level", dict(type="quantity"), link("dimension", dimension))
@@ -200,10 +212,9 @@ def computed(p, root, index, export):
         dict(op="greater", left=0, right=1)])
     imports = [link("parameter", quantity, "reading"), link("unit", unit, "1")]
     rule = definition("level above threshold", body, *imports)
-    all_defs = [dimension, quantity, unit, cm, rule]
-    grants = [link("admit-definition", v) for v in all_defs]
-    s.policy = s.document("policy", dict(source_required_for=[s.predicate]), grants, scope="research-policy")
-    restricted = s.document("policy", {}, grants[:-1], scope="research-policy")
+    grants = s.admissions()
+    s.policy = s.research_policy(dict(source_required_for=[s.predicate]), grants)
+    restricted = s.research_policy({}, grants[:-1])
     s.claim = s.document("claim", dict(predicate=s.predicate), [link("science-rule", rule)])
 
     def reading(value, scale, label):
@@ -226,7 +237,7 @@ def computed(p, root, index, export):
 
     embedding = definition("unit projection", dict(type="rule", predicate="projection-equivalence",
                                                    parameters=[], steps=[p.spec["examples"]["embedding"]]))
-    s.policy = s.document("policy", {}, grants + [link("admit-definition", embedding)], scope="research-policy")
+    s.policy = s.research_policy({}, grants + [link("admit-definition", embedding)])
     s.claim = s.document("claim", dict(predicate="projection-equivalence"), [link("science-rule", embedding)])
 
     def profile(scale, projection, maximum):
@@ -267,7 +278,7 @@ def computed(p, root, index, export):
         dict(op="equal", left=0, right=1)]),
         link("source-unit", unit, "m"), link("source-unit", cm, "cm"),
         link("result-kind", quantity, "0"), link("result-kind", quantity, "1"))
-    s.policy = s.document("policy", {}, grants + [link("admit-definition", paired)], scope="research-policy")
+    s.policy = s.research_policy({}, grants + [link("admit-definition", paired)])
     s.claim = s.document("claim", dict(predicate="same-length"), [link("evidence-rule", paired)])
     left = s.document("occurrence", dict(value=[1, 3], unit="m"))
 
@@ -297,8 +308,8 @@ def computed(p, root, index, export):
         dict(op="greater", left=3, right=2)]), link("range-unit", unit),
         link("lower", identity), link("upper", identity),
         link("result-kind", bounds, "0"), link("result-kind", bounds, "1"))
-    s.policy = s.document("policy", {}, grants + [link("admit-definition", key)
-                          for key in (bounds, identity, increase)], scope="research-policy")
+    extra = [link("admit-definition", key) for key in (bounds, identity, increase)]
+    s.policy = s.research_policy({}, grants + extra)
     s.claim = s.document("claim", dict(predicate="increase", unit="m"), [link("evidence-rule", increase)])
     points = [s.document("occurrence", dict(x=x, unit="m")) for x in (-1, 0, 1)]
 
@@ -342,9 +353,8 @@ def computed(p, root, index, export):
         item = s.document("occurrence", fields, [link("type", tag), link("source-input", src)])
         queries[label] = s.document("argument", dict(method="defined-rule"),
                                     [link("claim", s.claim), link("science-rule", same), link("input", item, "t")])
-    policies = [s.document("policy", dict(science_limits=dict(source_bytes=n)),
-                           [link("admit-definition", key) for key in (same, tag)], scope="research-policy")
-                for n in (1, 2, 3)]
+    readers = [link("admit-definition", key) for key in (same, tag)]
+    policies = [s.research_policy(dict(science_limits=dict(source_bytes=n)), readers) for n in (1, 2, 3)]
     s.commit()
     for n, s.policy in enumerate(policies, 1):
         for label, argument in queries.items():
@@ -364,7 +374,7 @@ def reviewed(p, root, index, export):
                                                    link("alternative", conditions["open"], "con")],
                               scope="reviewed-alternatives")
     refs = [link("warrant-profile", key) for key in (simple, alternatives)]
-    s.policy = s.document("policy", dict(keys=dict(referee=[signer(reviewer)])), refs, scope="research-policy")
+    s.policy = s.research_policy(dict(keys=dict(referee=[signer(reviewer)])), refs)
     source = s.add(b"Report on the sample and its seal.")
 
     def review(profile, status, condition=None):
@@ -405,11 +415,7 @@ def portable(p, root, index, export):
     source = s.add(b"Unary signed sensor reading.")
     owner = s.add(b"Field laboratory")
     limits = p.caps["science"]["wasm"]
-
-    def define(name, body, *links):
-        inputs = [link("source-input", source), link("responsible", owner), *links]
-        return s.document("profile", dict(domain=s.scope, version="1", definition=body), inputs,
-                          subject=name, scope="science-definition/1")
+    define = s.scientific_definitions(source, owner)
 
     dimension = define("instrument axis", dict(type="base_dimension"))
     quantity = define("signed reading", dict(type="quantity"), link("dimension", dimension))
@@ -419,12 +425,12 @@ def portable(p, root, index, export):
     body = dict(type="wasm", abi=limits["abi"], module=module.hex(), parameters=["sample"])
     rule = define("positive numerator", body, link("parameter", quantity, "sample"))
     s.claim = s.document("claim", dict(predicate=s.predicate), [link("science-rule", rule)])
-    grants = [link("admit-definition", v) for v in (dimension, quantity, unit, rule)]
+    grants = s.admissions()
     require(run(predicate(bytes.fromhex("4101")), 1, limits) == (True, 7), "portable meter")
     _, fuel = run(module, 1, limits)
-    s.policy = s.document("policy", {}, grants + [link("run-wasm", rule, f"{fuel},1")], scope="research-policy")
-    denied = s.document("policy", {}, grants, scope="research-policy")
-    short = s.document("policy", {}, grants + [link("run-wasm", rule, f"{fuel - 1},1")], scope="research-policy")
+    s.policy = s.research_policy({}, grants + [link("run-wasm", rule, f"{fuel},1")])
+    denied = s.research_policy({}, grants)
+    short = s.research_policy({}, grants + [link("run-wasm", rule, f"{fuel - 1},1")])
 
     def argument(value):
         raw = s.add(compact(value))
@@ -446,11 +452,9 @@ def survey(p, root, index, export):
     s = Study(p, "survey-evidence")
     reference = s.add(b"Distinct response protocol.")
     owner = s.add(b"Independent survey group")
-    rule = COUNT
-    definition = s.document("profile", dict(domain=s.scope, version="1", definition=rule),
-                            [link("source-input", reference), link("responsible", owner)],
-                            subject="respondent count", scope="science-definition/1")
-    s.policy = s.document("policy", {}, [link("admit-definition", definition)], scope="research-policy")
+    define = s.scientific_definitions(reference, owner)
+    definition = define("respondent count", COUNT)
+    s.policy = s.research_policy({}, [link("admit-definition", definition)])
     evidence = [s.document("occurrence", dict(respondent=v, row=i, population=s.subject), subject=f"row {i}")
                 for i, v in enumerate(("A", "B", "A", ""))]
     s.commit()
@@ -474,14 +478,7 @@ def proof_trees(p, root, index, export):
     s = Study(p, "proof-trees")
     source = s.add(b"Two premises and one rule of detachment.")
     owner = s.add(b"Logic group")
-    definitions = []
-
-    def define(name, body, *links):
-        inputs = [link("source-input", source), link("responsible", owner), *links]
-        item = s.document("profile", dict(domain=s.scope, version="1", definition=body), inputs,
-                          subject=name, scope="science-definition/1")
-        definitions.append(item)
-        return item
+    define = s.scientific_definitions(source, owner)
 
     examples = p.spec["examples"]
     tree_body, p_body, implication = examples["proof_bindings"][2:5]
@@ -494,10 +491,8 @@ def proof_trees(p, root, index, export):
     checker = define("proof checker", examples["proof"], link("parameter", tree, "proof"),
                      link("result-type", formula), link("function", detach, "detach"),
                      link("assumption", premise, "p"), link("assumption", conditional, "pq"))
-    s.policy = s.document("policy", {}, [link("admit-definition", key) for key in definitions],
-                          scope="research-policy")
-    restricted = s.document("policy", {}, [link("admit-definition", key) for key in definitions if key != premise],
-                            scope="research-policy")
+    s.policy = s.research_policy({}, s.admissions())
+    restricted = s.research_policy({}, s.admissions(premise))
     def goal(rule):
         return s.document("claim", dict(predicate="derivable", goal=["Q"]), [link("science-rule", rule)])
 
@@ -518,8 +513,7 @@ def proof_trees(p, root, index, export):
         {"when": [["p"]], "then": ["Q"]},
         {"when": ["_"], "guard": {"call": "survey", "args": []}, "then": ["P"]},
     ]), link("parameter", tree, "proof"), link("result-type", formula), link("function", predicate, "survey"))
-    extended = s.document("policy", {}, [link("admit-definition", key) for key in definitions],
-                          scope="research-policy")
+    extended = s.research_policy({}, s.admissions())
     invalid_claim = goal(invalid)
     hidden = candidate(["p"], invalid_claim, invalid)
     local_goal = s.document("claim", dict(predicate="transport", conclusion=["P"], goal="Survey", statement="Commentary"),
@@ -532,9 +526,9 @@ def proof_trees(p, root, index, export):
                               [link("science-rule", closed), link("goal-type", formula)])
     witness = s.document("argument", dict(method="defined-rule", explanation=["admitted"]),
                          [link("claim", closed_claim), link("science-rule", closed)])
-    limited = [link("admit-definition", k) for k in definitions if k not in (conditional, detach)]
-    selective = s.document("policy", {}, limited, scope="research-policy")
-    strict = s.document("policy", dict(require_all_imports=True), limited, scope="research-policy")
+    limited = s.admissions(conditional, detach)
+    selective = s.research_policy({}, limited)
+    strict = s.research_policy(dict(require_all_imports=True), limited)
     dimension = define("interval dimension", dict(type="base_dimension"))
     quantity = define("duration", dict(type="quantity"), link("dimension", dimension))
     sample = define("sample", dict(type="datatype", constructors={"lit": ["duration"], "missing": []}),
@@ -546,8 +540,8 @@ def proof_trees(p, root, index, export):
                           [link("science-rule", observed)])
     exact = candidate(["lit", [3, 2]], ordinary, observed, sample)
     missing = candidate(["missing"], ordinary, observed, sample)
-    local = s.document("policy", {}, [link("admit-definition", key) for key in
-                                     (dimension, quantity, sample, observed)], scope="research-policy")
+    local_types = [link("admit-definition", key) for key in (dimension, quantity, sample, observed)]
+    local = s.research_policy({}, local_types)
     s.commit()
     s.case("detachment", [accepted], "supported")
     s.case("reversed", [reversed_order], "unresolved")
@@ -570,7 +564,7 @@ def measurements(p, root, index, export):
     s = Study(p, "certified-projection")
     projector = fixture_key("projection")
     keys = dict(projection=[signer(projector)])
-    s.policy = s.document("policy", dict(keys=keys), scope="research-policy")
+    s.policy = s.research_policy(dict(keys=keys))
     point = dict(unit="ticks", mode="steady", event=10, threshold=8)
     projection = s.document("projection", dict(point, hull=[9, 12]))
     s.sign(projector, projection, "projection")
@@ -594,16 +588,11 @@ def measurements(p, root, index, export):
 def observations(p, root, index, export):
     s = Study(p, "record-observations")
     owner, source = s.add(b"Archive group"), s.add(b"Source of the study instructions.")
-    grants, queries = [], []
+    define = s.scientific_definitions(source, owner)
+    queries = []
 
     def rule(name, steps, **options):
-        body = dict(type="rule", predicate=name, steps=steps, parameters=[])
-        body.update(options)
-        links = [link("source-input", source), link("responsible", owner)]
-        item = s.document("profile", dict(domain=s.scope, version="1", definition=body), links,
-                          subject=name, scope="science-definition/1")
-        grants.append(link("admit-definition", item))
-        return item
+        return define(name, dict(type="rule", predicate=name, steps=steps, parameters=[], **options))
 
     def assess(name, claim, program, links, result):
         argument = s.document("argument", dict(method="defined-rule"),
@@ -706,7 +695,7 @@ def observations(p, root, index, export):
     scoped = s.document("notice", dict(action="withdraw", reason="misread", interval=[2, 2]),
                         [link("target", underlying)])
     s.sign(editor, scoped, "notice")
-    s.policy = s.document("policy", dict(keys=dict(notice=[signer(editor)])), grants, scope="research-policy")
+    s.policy = s.research_policy(dict(keys=dict(notice=[signer(editor)])), s.admissions())
     s.commit()
     for name, s.claim, argument, result in queries:
         s.case(name, [argument], result)
@@ -724,8 +713,8 @@ def disclosure(p, root, index, export):
     grant = p.caps["notice_coverage"]
     keys = {grant["role"]: [signer(classifier)]}
     s.claim = s.document("claim", dict(predicate=s.predicate))
-    s.policy = s.document("policy", dict(keys=keys), scope="research-policy")
-    disabled = s.document("policy", dict(keys=keys, foreign_calibration_keys={}), scope="research-policy")
+    s.policy = s.research_policy(dict(keys=keys))
+    disabled = s.research_policy(dict(keys=keys, foreign_calibration_keys={}))
     omitted = s.document("occurrence", dict(observation="not a notice"))
     signature = p.attest(classifier, omitted, grant["scope"], grant["role"])
     s.add(p.write(signature), 0)
@@ -750,14 +739,7 @@ def calibrated(p, root, index, export):
     laboratory = fixture_key("calibration")
     source = s.add(b"Interval arithmetic on the instrument scale.")
     owner = s.add(b"Instrument laboratory")
-    grants = []
-
-    def define(name, body, *links):
-        inputs = [link("source-input", source), link("responsible", owner), *links]
-        item = s.document("profile", dict(domain=s.scope, version="1", definition=body), inputs,
-                          subject=name, scope="science-definition/1")
-        grants.append(link("admit-definition", item))
-        return item
+    define = s.scientific_definitions(source, owner)
 
     dimension = define("instrument length", dict(type="base_dimension"))
     quantity = define("displacement", dict(type="quantity"), link("dimension", dimension))
@@ -789,8 +771,7 @@ def calibrated(p, root, index, export):
                   link("result-kind", sequence, "4"))
     editor = fixture_key("report editor")
     keys = dict(calibration=[signer(laboratory)], notice=[signer(editor)])
-    s.policy = s.document("policy", dict(acquisition_basis="admitted-custody", keys=keys), grants,
-                          scope="research-policy")
+    s.policy = s.research_policy(dict(acquisition_basis="admitted-custody", keys=keys), s.admissions())
     s.commit()
     registration = dict(unit="ticks", threshold=8)
     claim_fields = dict(registration, predicate=body["predicate"], event=10, mode="steady", compare=dict(above="threshold"))
@@ -860,11 +841,7 @@ def selected_rows(p, root, index, export):
     raw = s.add(b"row,value\n1,55\n2,76\n")
     reference = s.add(b"Select the named data row by its one-based integer index.")
     owner = s.add(b"Survey editor")
-    lineage = [link("source-input", reference), link("responsible", owner)]
-
-    def define(name, body, *links):
-        return s.document("profile", dict(domain=s.scope, version="1", definition=body), [*lineage, *links],
-                          subject=name, scope="science-definition/1")
+    define = s.scientific_definitions(reference, owner)
 
     dimension = define("dimensionless", dict(type="dimension", powers=[]))
     quantity = define("row index", dict(type="quantity"), link("dimension", dimension))
@@ -872,15 +849,15 @@ def selected_rows(p, root, index, export):
         dict(op="input", name="corrected"), dict(op="input", name="cited"), dict(op="equal", left=0, right=1)])
     selector = define("same row", comparator, link("parameter", quantity, "corrected"),
                       link("parameter", quantity, "cited"))
-    grants = [link("admit-definition", item) for item in (dimension, quantity, selector)]
+    grants = s.admissions()
     grant = link("compare-selector", selector)
     keys = dict(assessor=[signer(assessor)], horizon=[signer(clock)])
     rule = dict(predicate=s.predicate, polarity="pro", required=["assay"], scientific=["assay"],
                 exemptions={}, role="assessor")
     policy = dict(keys=keys, rules=dict(row=rule), input_correction_keys={s.scope: {raw: [signer(editor)]}},
                   max_age=60, required_sources=[s.archive.source], source_required_for=[s.predicate])
-    s.policy = s.document("policy", policy, grants + [grant], scope="research-policy")
-    restricted = s.document("policy", policy, grants, scope="research-policy")
+    s.policy = s.research_policy(policy, grants + [grant])
+    restricted = s.research_policy(policy, grants)
     s.claim = s.document("claim", dict(predicate=s.predicate))
 
     def region(row):
