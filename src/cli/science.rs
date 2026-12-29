@@ -31,13 +31,14 @@ pub(super) enum Command {
     /// Recompute a reported value or an evaluator's conclusion without issuing a verdict.
     /// Use assess with a defined-rule argument to check notices and a claim.
     ///
-    /// A structure can mix field links with typed fields on the occurrence.
+    /// Declare structure slots by field-type. Even values and byte_range can
+    /// be slots. Mix field links with typed fields on the occurrence.
     /// Cite source-input for inline fields or a sequence in value (including []).
     /// Term slots can reuse input names. Every link must be used. The expanded
     /// result, including repeated subtrees, must fit the recipient's limits.
     ///
     /// An occurrence can cite a blob or a capture descriptor as source-input.
-    /// byte_range selects [start,end) in bytes from zero. Omit it for the whole
+    /// For byte readers, byte_range selects [start,end) from zero. Omit it for the whole
     /// source. chunk_bytes partitions the selected input for an interpreter.
     /// For files, all blocks must be readable. Overlapping blocks are verified
     /// and charged in full. Only a whole read verifies the file SHA-256.
@@ -145,6 +146,7 @@ pub(super) fn capabilities() -> serde_json::Value {
         "goal_type_role": crate::science::GOAL_TYPE_ROLE,
         "measurement_profile": crate::profile::measurement_profile(),
         "proof": {"goal_field":"goal","field_selector":"goal-type.qualifier",
+            "fixed_checker_default":crate::science::GOAL_PREDICATE,
             "predicate":"label","strict_imports":"require_all_imports","premises":"assumptions"},
         "definition_types": crate::science::DEFINITION_TYPES,
         "observation_tests":crate::science::OBSERVATIONS,

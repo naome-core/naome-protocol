@@ -1,0 +1,5 @@
+kind: upgrade
+body: A field named goal on an ordinary claim no longer selects a formal proof. The recipient checks a selected goal against the exact typed result. An additional descriptive goal can accompany a differently named formal target.
+custom:
+  area: Formal claims
+  action: Use one goal-type link to the result type and optionally name the goal field in its qualifier. With a fixed checker the derivable predicate also selects the default goal. Reassess custom predicates after adding the link.

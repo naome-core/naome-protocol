@@ -198,14 +198,21 @@ impl Study {
         self.bound_query(rule, fields, vec![named("input", parameter, value)], policy)
     }
 
-    fn bound_query(
+    fn bound_query(&self, rule: Id, fields: Value, inputs: Vec<Link>, policy: Id) -> Result<Query> {
+        self.typed_query(rule, fields, None, inputs, policy)
+    }
+
+    fn typed_query(
         &self,
         rule: Id,
         fields: Value,
+        goal_type: Option<Id>,
         mut inputs: Vec<Link>,
         policy: Id,
     ) -> Result<Query> {
-        let c = self.put(Kind::Claim, fields, vec![link("science-rule", rule)])?;
+        let mut links = vec![link("science-rule", rule)];
+        links.extend(goal_type.map(|t| link("goal-type", t)));
+        let c = self.put(Kind::Claim, fields, links)?;
         inputs.splice(..0, [link("claim", c), link("science-rule", rule)]);
         let a = self.put(Kind::Argument, json!({"method":"defined-rule"}), inputs)?;
         assessment(c, policy, &[a])

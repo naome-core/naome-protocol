@@ -7,9 +7,19 @@ use std::collections::BTreeMap;
 impl<'a> Engine<'a> {
     /// Reject inactive controls instead of treating them as descriptive fields.
     pub(super) fn data_fields(&mut self, doc: &Document, active: &[&str]) -> Result<()> {
+        self.check_fields(doc, active, None)
+    }
+
+    fn check_fields(
+        &mut self,
+        doc: &Document,
+        active: &[&str],
+        structure: Option<&BTreeMap<String, Id>>,
+    ) -> Result<()> {
         ensure!(doc.fields.len() <= MAX_ITEMS, Limit);
         for key in doc.fields.keys().map(String::as_str) {
-            if active.contains(&key) {
+            let member = structure.is_some_and(|fields| fields.contains_key(key));
+            if active.contains(&key) || member && key == "value" {
                 continue;
             }
             let reserved = match doc.kind {
@@ -19,7 +29,7 @@ impl<'a> Engine<'a> {
                 Kind::Derivation => matches!(key, "value" | "fact" | "facts" | "all_arguments"),
                 _ => false,
             };
-            ensure!(label(key) && !reserved, Invalid);
+            ensure!(label(key) && (!reserved || member), Invalid);
             self.spend(1)?;
         }
         Ok(())
@@ -44,14 +54,7 @@ impl<'a> Engine<'a> {
         links: &mut Bindings<'a>,
         depth: usize,
     ) -> Result<Members<'a>> {
-        self.data_fields(
-            doc,
-            if fields.contains_key("value") {
-                &["value"]
-            } else {
-                &[]
-            },
-        )?;
+        self.check_fields(doc, &[], Some(fields))?;
         let mut members = links.take("field");
         // The declared field map already supplies canonical name order.
         let mut values = Vec::with_capacity(fields.len());

@@ -29,12 +29,14 @@ impl Document {
             .filter(|e| e.role == super::GOAL_TYPE_ROLE);
         let schema = types.next();
         ensure!(types.next().is_none(), Invalid);
+        if schema.is_none() && self.text_field("predicate") != Some(super::GOAL_PREDICATE) {
+            return Ok(None);
+        }
         let name = match schema.map(|e| e.qualifier.as_str()) {
             Some("" | "goal") | None => "goal",
             Some(name) => {
                 ensure!(
                     label(name)
-                        && !self.fields.contains_key("goal")
                         && !matches!(
                             name,
                             "predicate" | "score_only" | "statement" | "title" | "proposition"
@@ -44,17 +46,10 @@ impl Document {
                 name
             }
         };
-        let Some(value) = self.fields.get(name) else {
-            ensure!(
-                schema.is_none() && self.text_field("predicate") != Some(super::GOAL_PREDICATE),
-                Invalid
-            );
-            return Ok(None);
-        };
         ensure!(self.has_science_rule() || schema.is_some(), Invalid);
         Ok(Some(Goal {
             name,
-            value,
+            value: self.fields.get(name).context(Invalid)?,
             schema: schema.map(|e| e.target),
         }))
     }

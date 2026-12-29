@@ -3,6 +3,59 @@ use super::*;
 use naome_protocol::science::{Permissions, ScienceLimits};
 
 #[test]
+fn declared_structure_members_cannot_select_source_windows_or_reports() -> Result<()> {
+    let mut study = Study::new()?;
+    let count = study.count()?;
+    let bytes = study.define(json!({"type":"sequence"}), vec![link("item-type", count)])?;
+    let fields = ["value", "values", "byte_range", "chunk_bytes"];
+    let row = study.define(
+        json!({"type":"structure"}),
+        fields.map(|name| named("field-type", name, count)).into(),
+    )?;
+    let test = study.define(
+        json!({"type":"rule","parameters":["raw","row"],"steps":[
+            {"op":"input","name":"raw"},{"op":"input","name":"row"},
+            {"op":"at","sequence":0,"index":1},{"op":"field","record":1,"name":"values"},
+            {"op":"equal","left":2,"right":3}
+        ]}),
+        vec![
+            named("parameter", "raw", bytes),
+            named("parameter", "row", row),
+        ],
+    )?;
+    let raw = study.db.blob(&[7, 9], study.access)?.id;
+    let data = study.put(
+        Kind::Occurrence,
+        json!({"value":1,"values":9,"byte_range":5,"chunk_bytes":0}),
+        vec![link("type", row), link("source-input", raw)],
+    )?;
+    let audit = study.put(
+        Kind::Derivation,
+        json!({}),
+        vec![link("observation", data), link("audit-source", test)],
+    )?;
+    let policy = study.grants(Permissions {
+        require_source_bytes: true,
+        auditors: vec![test],
+        ..Default::default()
+    })?;
+    let head = study
+        .db
+        .snapshot_id("declared fields", Default::default())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&study.db, head)?;
+    for db in [&study.db, &peer] {
+        let run = |input, budget| db.compute(head, policy, input, None, budget);
+        rejects(run(data, 1000), Problem::UncheckedSource(data))?;
+        let result = run(audit, 1000)?;
+        assert_eq!(result.source_reads[&data].byte_range, [0, 2]);
+        assert_eq!(result.source_reads[&data].chunk_bytes, None);
+        rejects(run(audit, result.operations - 1), Problem::Budget)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn inline_fields_mix_with_linked_readings_without_inheriting_their_provenance() -> Result<()> {
     let (mut s, amount, unit) = Study::with_unit([1, 2])?;
     let status = s.define(json!({"type":"vocabulary","terms":["ok","absent"]}), vec![])?;
@@ -298,11 +351,11 @@ fn combined_term_and_json_depth_must_fit_the_stored_receipt() -> Result<()> {
                 named("input", "x", sample),
             ],
         )?;
-        let mut q = study.submission(
+        let mut q = study.typed_query(
             identity,
             json!({"predicate":"matches","goal":goal}),
-            "input",
-            record,
+            Some(tree),
+            vec![named("input", "input", record)],
             policy,
         )?;
         q.budget = 100_000;

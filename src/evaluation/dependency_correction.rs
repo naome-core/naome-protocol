@@ -207,7 +207,7 @@ impl<'a> DependencyCorrection<'a> {
                 && edge.role == "observation"
                 && docs.get(&edge.target).is_some_and(|observation| {
                     observation.kind == Kind::Occurrence
-                        && !observation.fields.contains_key("byte_range")
+                        && !observation.has_source_window(docs)
                         && observation
                             .roles("source-input")
                             .any(|id| id == self.source)

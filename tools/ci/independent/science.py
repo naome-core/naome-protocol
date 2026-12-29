@@ -1015,9 +1015,9 @@ class Calculation:
             types = [e for e in self.ev.claim["inputs"] if e["role"] == "goal-type"]
             check(len(types) <= 1)
             fields = self.ev.claim["fields"]
-            if types or "goal" in fields or self.ev.predicate == "derivable":
+            if types or self.ev.predicate == "derivable":
                 goal_key = (types[0]["qualifier"] if types else "") or "goal"
-                check(goal_key in fields and (goal_key == "goal" or "goal" not in fields))
+                check(goal_key in fields)
                 check(goal_key not in ("statement", "title", "proposition", "predicate", "score_only"))
                 check(types or targets(self.ev.claim, "science-rule"))
                 self.charge(len(fields) - 2)

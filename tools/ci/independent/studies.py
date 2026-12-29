@@ -522,13 +522,14 @@ def proof_trees(p, root, index, export):
                           scope="research-policy")
     invalid_claim = goal(invalid)
     hidden = candidate(["p"], invalid_claim, invalid)
-    local_goal = s.document("claim", dict(predicate="transport", conclusion=["P"], statement="Commentary"),
+    local_goal = s.document("claim", dict(predicate="transport", conclusion=["P"], goal="Survey", statement="Commentary"),
                             [link("science-rule", checker), link("goal-type", formula, "conclusion")])
     short = candidate(["p"], local_goal)
     closed = define("closed proof", dict(type="evaluator", parameters=[], cases=[
         {"when": [], "then": {"assume": "p"}},
     ]), link("assumption", premise, "p"), link("result-type", formula))
-    closed_claim = s.document("claim", dict(predicate="formal", goal=["P"]), [link("science-rule", closed)])
+    closed_claim = s.document("claim", dict(predicate="formal", goal=["P"]),
+                              [link("science-rule", closed), link("goal-type", formula)])
     witness = s.document("argument", dict(method="defined-rule", explanation=["admitted"]),
                          [link("claim", closed_claim), link("science-rule", closed)])
     limited = [link("admit-definition", k) for k in definitions if k not in (conditional, detach)]
@@ -541,7 +542,8 @@ def proof_trees(p, root, index, export):
     observed = define("observed", dict(type="evaluator", parameters=["proof"], cases=[
         {"when": [["lit", "_"]], "then": True}, {"when": [["missing"]], "then": False},
     ]), link("parameter", sample, "proof"))
-    ordinary = s.document("claim", dict(predicate="observed", score_only=False), [link("science-rule", observed)])
+    ordinary = s.document("claim", dict(predicate="observed", goal="Measure duration", score_only=False),
+                          [link("science-rule", observed)])
     exact = candidate(["lit", [3, 2]], ordinary, observed, sample)
     missing = candidate(["missing"], ordinary, observed, sample)
     local = s.document("policy", {}, [link("admit-definition", key) for key in

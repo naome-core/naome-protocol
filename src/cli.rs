@@ -170,8 +170,9 @@ enum ArchiveCommand {
     /// Append measurements and review pinned laboratory lineages.
     Custody(DeferredArgs<Group<custody::Command>>),
     /// Apply versioned definitions. Author data types, assumptions and evaluators with put.
-    /// For proofs use defined-rule with a closed goal, or name its field with
-    /// a goal-type link qualifier. Explanations have no formal standing.
+    /// For proofs bind the Claim's goal-type link to the result type. Its qualifier
+    /// selects a field (default goal). With a fixed checker the predicate derivable
+    /// can use its result type directly. Other goals can be descriptive text.
     /// Rules can compare recorded fields, count distinct identities, trace shared
     /// parents and compare projected sequences on decimal or exact rational grids.
     /// Name each difference operand with role. In a predicate rule, list operands

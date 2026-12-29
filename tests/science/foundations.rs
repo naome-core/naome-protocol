@@ -794,7 +794,23 @@ fn a_boolean_cannot_establish_a_goal_and_a_gloss_cannot_change_it() -> Result<()
         proof,
         policy,
     )?;
+    let research_goal = s.submission(
+        boolean,
+        json!({"predicate":"is-P","goal":"Read the manuscript"}),
+        "proof",
+        proof,
+        policy,
+    )?;
+    let undeclared = s.submission(
+        checker,
+        json!({"predicate":"causal","goal":["P"]}),
+        "proof",
+        proof,
+        policy,
+    )?;
     let head = s.db.snapshot_id("ordinary claims", Default::default())?;
+    checked(&s.db, head, &research_goal, Standing::Supported)?;
+    unresolved(&s.db, head, &undeclared, Problem::Invalid)?;
     checked(&s.db, head, &annotated, Standing::Supported)?;
     unresolved(&s.db, head, &unbound, Problem::Invalid)?;
     for (program, fields, expected) in [
@@ -824,7 +840,14 @@ fn a_boolean_cannot_establish_a_goal_and_a_gloss_cannot_change_it() -> Result<()
             "invalid_science_record",
         ),
     ] {
-        let q = s.submission(program, fields, "proof", proof, policy)?;
+        let goal_type = (fields["predicate"] == "causal").then_some(formula);
+        let q = s.typed_query(
+            program,
+            fields,
+            goal_type,
+            vec![named("input", "proof", proof)],
+            policy,
+        )?;
         let h = s.db.snapshot_id("binding", Default::default())?;
         if expected == "supported" {
             checked(&s.db, h, &q, Standing::Supported)?;
@@ -1134,7 +1157,7 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
         let mut fields = json!({"predicate":"graph equality","statement":"External interpretation","notes":{"confidence":null}});
         fields[key] = goal.clone();
         if second {
-            fields["goal"] = goal;
+            fields["goal"] = json!("Collect all accounts");
         }
         let claim = study.put(
             Kind::Claim,
@@ -1161,7 +1184,7 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
     let reserved = application("statement", proof.clone(), schema, false)?;
     let wrong = application("conclusion", json!({"graph":[]}), schema, false)?;
     let swapped = application("conclusion", proof.clone(), other, false)?;
-    let ambiguous = application("conclusion", proof.clone(), schema, true)?;
+    let annotated = application("conclusion", proof.clone(), schema, true)?;
     let withheld = Query {
         policy: study.policy(None)?,
         ..correct.clone()
@@ -1187,7 +1210,7 @@ fn the_author_can_choose_the_goal_field_and_a_non_term_proof_language() -> Resul
         unresolved(db, head, &reserved, Problem::Invalid)?;
         unresolved(db, head, &wrong, Problem::ConclusionMismatch)?;
         unresolved(db, head, &swapped, Problem::Incompatible)?;
-        unresolved(db, head, &ambiguous, Problem::Invalid)?;
+        checked(db, head, &annotated, Standing::Supported)?;
         let open = checked(db, head, &withheld, Standing::Unresolved)?;
         assert!(
             open.open_tasks.keys().any(
@@ -1365,20 +1388,17 @@ fn premises_consulted_by_a_false_guard_are_still_used() -> Result<()> {
     let witness = s.number(unit, 100)?;
     let policy = s.policy(None)?;
     let withheld = s.policy(Some(low))?;
-    let q = s.submission(
-        rule,
-        json!({"predicate":"bound","goal":1.5}),
-        "proof",
-        witness,
-        policy,
-    )?;
-    let wrong = s.submission(
-        rule,
-        json!({"predicate":"bound","goal":100}),
-        "proof",
-        witness,
-        policy,
-    )?;
+    let submit = |goal: Value| {
+        s.typed_query(
+            rule,
+            json!({"predicate":"bound","goal":goal}),
+            Some(count),
+            vec![named("input", "proof", witness)],
+            policy,
+        )
+    };
+    let q = submit(json!(1.5))?;
+    let wrong = submit(json!(100))?;
     let head = s.db.snapshot_id("guard", Default::default())?;
     let report = checked(&s.db, head, &q, Standing::Supported)?;
     let [naome_protocol::evaluation::ReceiptBranch::Calculation { calculation }] =
@@ -1647,9 +1667,10 @@ fn assumptions_preserve_real_json_keys_instead_of_decoding_numeric_markers() -> 
             json!({"type":"evaluator","parameters":[],"cases":[{"when":[],"then":{"assume":"a"}}]}),
             vec![named("assumption", "a", axiom), link("result-type", schema)],
         )?;
-        let q = study.bound_query(
+        let q = study.typed_query(
             rule,
             json!({"predicate":"consequence","goal":goal}),
+            Some(schema),
             vec![],
             study.policy(None)?,
         )?;
@@ -1739,17 +1760,13 @@ fn a_closed_proof_can_start_at_an_admitted_premise_without_a_dummy_observation()
         vec![named("function","base",root),link("result-type",t)])?;
     let policy = study.policy(None)?;
     let c = |goal, policy| {
-        let claim = study.put(
-            Kind::Claim,
+        study.typed_query(
+            rule,
             json!({"predicate":"consequence","goal":[goal]}),
-            vec![link("science-rule", rule)],
-        )?;
-        let argument = study.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![link("claim", claim), link("science-rule", rule)],
-        )?;
-        assessment(claim, policy, &[argument])
+            Some(t),
+            vec![],
+            policy,
+        )
     };
     let correct = c("A", policy)?;
     let wrong = c("B", policy)?;

@@ -5,7 +5,7 @@ use crate::support::fixture::{self, fixture_key, put, sign};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
-    profile::{Kind, Link, PUBLIC, link},
+    profile::{Kind, Link, PUBLIC, link, measurement_profile},
     review::{RejectionCode, ReviewStanding},
     store::Archive,
     wire::Id,
@@ -312,7 +312,7 @@ fn mixed_notice_impact_keeps_explicit_targets_independent_of_calibration_limits(
         study.record(
             Kind::Occurrence,
             json!({"mode":mode,"event":event,"gauge":"A"}),
-            vec![link("calibration", calibration)],
+            vec![link("calibration", calibration), measurement_profile()],
         )
     };
     let affected = reading("axial", 3)?;

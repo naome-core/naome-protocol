@@ -64,10 +64,22 @@ impl Document {
             })
     }
 
+    fn byte_reader(&self, docs: &Documents) -> bool {
+        self.roles("interpret").next().is_some()
+            || self
+                .roles("type")
+                .any(|id| docs.get(&id).is_none_or(Document::source_byte_type))
+    }
+
+    /// A structure member cannot select a shorter read, even during an audit.
+    pub(crate) fn has_source_window(&self, docs: &Documents) -> bool {
+        self.fields.contains_key("byte_range") && self.byte_reader(docs)
+    }
+
     /// Neither an exact copy nor a whole-source read can be narrowed by
     /// a locator. A partial index may lack the original or its type.
     pub(crate) fn reads_whole_source(&self, source: Id, docs: &Documents) -> bool {
-        if self.kind != Kind::Occurrence || self.fields.contains_key("byte_range") {
+        if self.kind != Kind::Occurrence || self.has_source_window(docs) {
             return false;
         }
         if source.is_record()
@@ -85,10 +97,7 @@ impl Document {
         {
             return true;
         }
-        self.roles("interpret").next().is_some()
-            || self
-                .roles("type")
-                .any(|id| docs.get(&id).is_none_or(Document::source_byte_type))
+        self.byte_reader(docs)
     }
 }
 
@@ -206,7 +215,7 @@ impl<'a> Engine<'a> {
     }
 
     fn source_window(&self, doc: &Document, id: Id, total: usize) -> Result<[usize; 2]> {
-        let [start, end] = if doc.fields.contains_key("byte_range") {
+        let [start, end] = if doc.has_source_window(self.docs) {
             let [start, end] = doc.field("byte_range").context(InvalidRange(id))?;
             ensure!(start < end && end <= total, InvalidRange(id));
             [start, end]
@@ -273,7 +282,7 @@ impl<'a> Engine<'a> {
             bytes.truncate(end - start);
             (bytes, total, [start, end])
         };
-        let chunk_bytes = if doc.fields.contains_key("chunk_bytes") {
+        let chunk_bytes = if interpreter.is_some() && doc.fields.contains_key("chunk_bytes") {
             let size = doc.field::<usize>("chunk_bytes").context(Invalid)?;
             ensure!((1..=MAX_VALUE_BYTES).contains(&size), Limit);
             Some(size)

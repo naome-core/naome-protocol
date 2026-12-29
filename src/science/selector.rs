@@ -65,7 +65,7 @@ impl<'a> SelectorRule<'a> {
                 let correction = engine.reported(kind, &scope.selector, 0)?;
                 Box::new(move |_, usage, doc| {
                     // A declared locator cannot override bytes the decoder actually read.
-                    ensure!(!doc.fields.contains_key("byte_range"), Invalid);
+                    ensure!(!doc.has_source_window(engine.docs), Invalid);
                     let value = engine.reported(kind, usage, 0)?;
                     engine
                         .call(method, &[correction.clone(), value], 0)?
@@ -84,7 +84,7 @@ impl<'a> SelectorRule<'a> {
                     ensure!(
                         doc.kind == super::Kind::Occurrence
                             && usage.is_null()
-                            && doc.fields.contains_key("byte_range"),
+                            && doc.has_source_window(engine.docs),
                         Invalid
                     );
                     // A field alone cannot attest to a read. Recompute at the exact
