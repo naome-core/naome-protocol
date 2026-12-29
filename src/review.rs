@@ -34,9 +34,9 @@ pub enum OriginExpectation {
     Declared,
 }
 
-impl From<&str> for OriginExpectation {
-    fn from(origin: &str) -> Self {
-        Self::Uniform(origin.to_owned())
+impl<T: Into<String>> From<T> for OriginExpectation {
+    fn from(origin: T) -> Self {
+        Self::Uniform(origin.into())
     }
 }
 
@@ -697,7 +697,13 @@ impl Reviewer<'_> {
 
 impl Archive {
     /// Verify each original and delegated argument and return the actual witnesses.
-    pub fn verify_origin(&self, s: &Snapshot, receipt: Id, origin: &str) -> Result<BTreeSet<Id>> {
+    /// Pass a common label or the same [OriginExpectation] used in a review case.
+    pub fn verify_origin(
+        &self,
+        s: &Snapshot,
+        receipt: Id,
+        origin: impl Into<OriginExpectation>,
+    ) -> Result<BTreeSet<Id>> {
         self.with_read_view(|| {
             let (d, _, verified) = self.verified_receipt(s, receipt)?;
             origin::attestations(

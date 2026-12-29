@@ -8,7 +8,7 @@ use crate::support::fixture::{self, put, research_policy};
 use naome_protocol::{
     evaluation::{self, Query, Standing},
     profile::{Document, Kind, PUBLIC, link, measurement_profile},
-    review::{Case, RejectionCode, ReviewRequest},
+    review::{Case, OriginExpectation, RejectionCode, ReviewRequest},
     store::Archive,
     wire::{Id, Record},
 };
@@ -1744,6 +1744,11 @@ fn origin_labels_and_witnesses_are_checked_per_argument_across_delegation() -> R
     let witnesses = &checked.rows[0].origin_attestations;
     assert_eq!(witnesses.len(), 3);
     assert_eq!(json!(checked.rows[0])["argument_origins"], expected);
+    let view = peer.head(checked.horizon)?;
+    let pins = OriginExpectation::PerArgument(checked.rows[0].argument_origins.clone());
+    for constraint in [OriginExpectation::Declared, pins] {
+        assert_eq!(&peer.verify_origin(&view, receipt, constraint)?, witnesses);
+    }
     let mut row = json!({"receipt":receipt,"origin":expected,"origin_attestations":witnesses});
     assert_eq!(support::accepted_receipts(&review(row.clone())?), [receipt]);
     let mut extra = expected.clone();
@@ -1758,6 +1763,8 @@ fn origin_labels_and_witnesses_are_checked_per_argument_across_delegation() -> R
         json!({(original.to_string()):"synthetic",(delegated.to_string()):"synthetic"}),
     ] {
         row["origin"] = wrong;
+        let constraint: OriginExpectation = serde_json::from_value(row["origin"].clone())?;
+        assert!(peer.verify_origin(&view, receipt, constraint).is_err());
         let rejected = review(row.clone())?;
         assert_rejected(&rejected.rows[0], RejectionCode::OriginUnverified);
         assert!(json!(rejected.rows[0]).get("argument_origins").is_none());
