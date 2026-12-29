@@ -1,5 +1,5 @@
 pub mod support;
-use crate::support::fixture::{public_key, put, query, sign};
+use crate::support::fixture::{public_key, put, query, research_policy, sign};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{SourceUse, Standing, WarrantBasis},
@@ -23,11 +23,9 @@ fn opening_date(db: &Archive) -> Result<Id> {
 
 fn policy(db: &Archive, required_for: Value, source: Id, predicate: &str) -> Result<Id> {
     let key = public_key(19);
-    put(
+    research_policy(
         db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"keys":{"archivist":[key],"assessor":[key]},
             "source_required_for":required_for,
             "input_correction_keys":{SCOPE:{(source.to_string()):[key]}},
@@ -248,11 +246,9 @@ fn repeated_observations_share_inputs_but_not_policy_authority() -> Result<()> {
         json!({}),
         json!({"rules":false, "keys":{"unused":[public_key(1),public_key(1)]}}),
     ] {
-        let policy = put(
+        let policy = research_policy(
             &db,
-            Kind::Policy,
             "recipient",
-            "research-policy",
             fields,
             vec![link("admit-definition", rule)],
         )?;
@@ -272,14 +268,7 @@ fn repeated_observations_share_inputs_but_not_policy_authority() -> Result<()> {
 fn unregistered_methods_remain_recordable_and_do_not_gain_a_native_warrant() -> Result<()> {
     let db = Archive::memory()?;
     let claim = opening_date(&db)?;
-    let policy = put(
-        &db,
-        Kind::Policy,
-        "recipient",
-        "research-policy",
-        json!({"keys":{}}),
-        vec![],
-    )?;
+    let policy = research_policy(&db, "recipient", json!({"keys":{}}), vec![])?;
     for (fields, name, reason) in [
         (json!({}), None, "missing method"),
         (json!({"method":42}), None, "invalid method"),

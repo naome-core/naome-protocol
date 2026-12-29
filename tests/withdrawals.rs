@@ -3,7 +3,7 @@ use support::{
     assert_rejected, assert_standing, assert_verified, replace_input, scoped, with_argument,
 };
 
-use crate::support::fixture::{self, Investigation, put};
+use crate::support::fixture::{self, Investigation, put, research_policy};
 use anyhow::{Context, Result};
 use naome_protocol::{
     evaluation::{Query, Receipt, Standing, Status, assess, assess_with_coverage, deposit_receipt},
@@ -2102,11 +2102,9 @@ fn delegated_calibration_decisions_survive_exchange_only_under_compatible_author
 fn typed_outcome_requires_a_surviving_attestation() -> Result<()> {
     let archive = Archive::memory()?;
     let (profile, value) = temperature_target(&archive)?;
-    let policy = put(
+    let policy = research_policy(
         &archive,
-        Kind::Policy,
         SUBJECT,
-        "research-policy",
         json!({"keys":{"outcome":[fixture::public_key(1),fixture::public_key(2)],"notice":[fixture::public_key(9)]}}),
         profile.grants(),
     )?;

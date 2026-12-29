@@ -42,17 +42,13 @@ fn a_relation_cannot_consume_the_binding_of_a_structured_claim() -> Result<()> {
         json!({"predicate":"above","threshold":30}),
         vec![link("science-rule", rule)],
     )?;
-    let arg = study.put(
-        Kind::Argument,
-        json!({"method":"defined-rule"}),
-        vec![
-            link("claim", claim),
-            link("science-rule", rule),
-            named("input", "x", study.number(unit, 2)?),
-            named("relation-type", "claim-input", relation),
-            named("claim-input", "proposition", claim),
-        ],
-    )?;
+    let arg = study.rule_argument(vec![
+        link("claim", claim),
+        link("science-rule", rule),
+        named("input", "x", study.number(unit, 2)?),
+        named("relation-type", "claim-input", relation),
+        named("claim-input", "proposition", claim),
+    ])?;
     let query = assessment(claim, study.policy(None)?, &[arg])?;
     let head = study.db.snapshot_id("binding", Default::default())?;
     unresolved(&study.db, head, &query, Problem::Invalid)?;

@@ -88,10 +88,7 @@ fn decode_an_excerpt_compare_the_report_and_replay_on_a_second_peer() -> Result<
     .map(|range| parse(json!({"byte_range":range})))
     .into_iter()
     .collect::<Result<Vec<_>>>()?;
-    let strict = study.grants(Permissions {
-        require_source_bytes: true,
-        ..Default::default()
-    })?;
+    let strict = study.require_sources()?;
     let q = study.query(rule, correct, strict)?;
     let invalid = study.query(rule, false_report, strict)?;
     let missing = study.query(rule, unchecked, strict)?;
@@ -153,10 +150,7 @@ fn a_common_scale_error_can_preserve_a_ratio_without_verifying_its_operands() ->
     let declared = ratio(a, b)?;
     let decoded = ratio(x, y)?;
     let reports = study.policy(None)?;
-    let reads = study.grants(Permissions {
-        require_source_bytes: true,
-        ..Default::default()
-    })?;
+    let reads = study.require_sources()?;
     let reported = study.query(rule, declared, reports)?;
     let checked_input = study.query(rule, decoded, reads)?;
     let partial = study.query(rule, ratio(x, b)?, reads)?;
@@ -735,10 +729,7 @@ fn json_data_preserve_the_original_source_and_distinguish_exact_operands() -> Re
     let wrong = observed(first, json!({"value":[1]}))?;
     let malformed = observed(br#"{"a":1,"a":2}"#, json!({}))?;
     let trailing = observed(b"{} {}", json!({}))?;
-    let policy = study.grants(Permissions {
-        require_source_bytes: true,
-        ..Default::default()
-    })?;
+    let policy = study.require_sources()?;
     let query = |other| {
         study.bound_query(
             rule,

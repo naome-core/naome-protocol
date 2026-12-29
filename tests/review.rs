@@ -4,7 +4,7 @@ use support::{
     assert_rejected, assert_verified, review_case, review_request, scoped, with_argument,
 };
 
-use crate::support::fixture::{self, put};
+use crate::support::fixture::{self, put, research_policy};
 use naome_protocol::{
     evaluation::{self, Query, Standing},
     profile::{Document, Kind, PUBLIC, link, measurement_profile},
@@ -1291,13 +1291,13 @@ fn check_outcome_cutoff(
     let outcome_visible = early && !matches!(storage.raw_format(), RawJson::ChangedText);
     if outcome_visible || (use_outcome_feature && !early) {
         assert!(result.rows.iter().all(|row| row.rejection.is_some()));
-        assert_eq!(
-            result.rows[0].rejection.as_ref().unwrap().code,
+        assert_rejected(
+            &result.rows[0],
             if early {
                 RejectionCode::OutcomeExposed
             } else {
                 RejectionCode::InputUnavailable
-            }
+            },
         );
     } else {
         assert_eq!(
@@ -1615,13 +1615,13 @@ fn prospective_review_requires_an_admitted_witness_and_concealed_outcomes() -> R
         };
         let result = a.review_evidence(&req)?;
         assert!(result.rows.iter().all(|row| row.rejection.is_some()));
-        assert_eq!(
-            result.rows[0].rejection.as_ref().unwrap().code,
+        assert_rejected(
+            &result.rows[0],
             if signed {
                 RejectionCode::OutcomeExposed
             } else {
                 RejectionCode::ReleaseUnverified
-            }
+            },
         );
         assert!(result.rows[0].release_attestations.is_empty());
     }
@@ -1634,11 +1634,9 @@ fn outcome_policy(db: &Archive, subject: &str, definitions: &[&support::Reports]
         .flat_map(|r| r.grants())
         .map(|e| e.target)
         .collect::<BTreeSet<_>>();
-    put(
+    research_policy(
         db,
-        Kind::Policy,
         subject,
-        "research-policy",
         json!({"keys":{"data-origin":[fixture::public_key(7)],"outcome":[fixture::public_key(8)],"assessor":[fixture::public_key(4)]}}),
         ids.into_iter()
             .map(|id| link("admit-definition", id))
@@ -2818,11 +2816,9 @@ fn comparison_receipts_and_unrelated_visible_notices_do_not_supply_review_inputs
     let db = Archive::memory()?;
     let scope = "measurement series";
     let key = fixture::public_key(9);
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "study",
-        "research-policy",
         json!({"keys":{"notice":[key],"data-origin":[key],"assessor":[key]}}),
         vec![link("admit-definition", fixture::difference(&db)?)],
     )?;
@@ -2995,28 +2991,17 @@ fn current_review_rechecks_time_bound_notices() -> Result<()> {
     assert!(result.horizon_complete);
     let issued = archive.snapshot("issued", [head].into())?;
     let issued_head = issued.id()?;
+    let plan = archive
+        .read(&issued, query.arguments[0], "read")?
+        .one("plan")?;
     let mut request = review_request(
         case.feature_cutoff,
         issued_head,
         case.policy,
-        vec![Case {
-            features: vec![
-                archive
-                    .read(&issued, query.arguments[0], "read")?
-                    .one("plan")?,
-            ],
-            receipt,
-            origin: "synthetic".into(),
-            condition: None,
-            origin_attestations: Default::default(),
-            partition: Some("first".into()),
-        }],
+        vec![review_case(plan, receipt, "first")],
     );
     let stale = archive.review_evidence(&request)?;
-    assert_eq!(
-        stale.rows[0].rejection.as_ref().unwrap().code,
-        RejectionCode::ReassessmentRequired
-    );
+    assert_rejected(&stale.rows[0], RejectionCode::ReassessmentRequired);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let checked = stale.checked_at;
     assert!(checked > 100 && checked <= now);
@@ -3129,11 +3114,9 @@ fn current_prospective_review_binds_the_named_plan_and_live_timing_witness() -> 
     use naome_protocol::review::ReviewStanding;
     let db = Archive::memory()?;
     let scope = "optical study";
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "prism",
-        "research-policy",
         json!({"keys":{"data-origin":[fixture::public_key(1)],"release":[fixture::public_key(2)],"notice":[fixture::public_key(3)]}}),
         vec![link("admit-definition", fixture::difference(&db)?)],
     )?;
@@ -3814,21 +3797,11 @@ fn check_early_observation(signals: &[&str]) -> Result<()> {
         let cutoff = db.seal_members("forecast inputs", early.parents.clone(), members)?;
         let cutoff = db.deposit_manifest(&cutoff)?;
         let mut release = db.read(&base, argument.one("release")?, "read")?;
-        release
-            .inputs
-            .iter_mut()
-            .find(|e| e.role == "feature-cutoff")
-            .unwrap()
-            .target = cutoff;
+        support::replace_input(&mut release, "feature-cutoff", cutoff);
         let witness = db.document(&release, Id::blob(PUBLIC))?;
         fixture::sign(&db, witness, &release.scope, "release", 6)?;
         let mut current = argument.clone();
-        current
-            .inputs
-            .iter_mut()
-            .find(|e| e.role == "release")
-            .unwrap()
-            .target = witness;
+        support::replace_input(&mut current, "release", witness);
         let arg = db.document(&current, Id::blob(PUBLIC))?;
         fixture::sign(&db, arg, &current.scope, "data-origin", 7)?;
         query.arguments = arg.into();

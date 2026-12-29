@@ -292,11 +292,9 @@ fn dance_score_readings_are_bound_to_the_claimed_edition() -> Result<()> {
         .blob(b"Reconstruction: step left on count 7.", Id::blob(PUBLIC))?
         .id;
     let profile = support::Reports::readings(&db)?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         subject,
-        "research-policy",
         json!({"keys":{"outcome":[fixture::public_key(8)],"data-origin":[fixture::public_key(7)]}}),
         profile.grants(),
     )?;

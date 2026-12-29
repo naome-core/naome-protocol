@@ -1,7 +1,7 @@
 pub mod support;
 use support::{Cells, scoped};
 
-use crate::support::fixture::{public_key, put, query, sign};
+use crate::support::fixture::{public_key, put, query, research_policy, sign};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Standing, Status, assess},
@@ -41,11 +41,9 @@ fn profile(db: &Archive, polarity: &str, criteria: Value) -> Result<Id> {
 }
 
 fn policy(db: &Archive, profiles: &[Id], correction_source: Id) -> Result<Id> {
-    put(
+    research_policy(
         db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"acquisition_basis":"admitted-custody","keys":{"archivist":[public_key(10)]},
                "source_required_for":["historical-attribution"],
                "rules":{"dating":{"predicate":"historical-attribution","polarity":"pro","role":"archivist",
@@ -801,11 +799,9 @@ fn check_interpretations_after_exchange(
                    "criteria":{"meaning":"Does the source warrant the claim under the named assumption?"}}),
         vec![alternative(first, "pro"), alternative(second, "pro")],
     )?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         subject,
-        "research-policy",
         json!({
             "source_required_for": ["interpretation"],
             "keys": {"reviewer": [public_key(10)], "data-origin": [public_key(7)]}
@@ -978,11 +974,9 @@ fn reassessment_keeps_a_check_open_when_a_notice_blocks_its_argument() -> Result
     let db = Archive::memory()?;
     let claim = attribution(&db)?;
     let issuer = public_key(10);
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({
             "acquisition_basis":"admitted-custody",
             "keys":{"archivist":[issuer],"notice":[issuer]},
@@ -1313,11 +1307,9 @@ fn a_forwarded_review_retains_opposition_under_an_independent_assumption() -> Re
             vec![link("warrant-profile", profile), link("review", signed)],
         )?);
     }
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"source_required_for":["historical-attribution"],"keys":{"archivist":[public_key(10)],"data-origin":[public_key(7)],"assessor":[public_key(4)]}}),
         profiles
             .into_iter()
@@ -1363,11 +1355,9 @@ fn a_corrected_source_cell_withholds_only_its_dependent_review_case() -> Result<
         json!({"predicate":"historical-attribution","reviewer_role":"archivist","criteria":{"dating":"Check the date in this entry."}}),
         cells.iter().map(|&c| alternative(c, "pro")).collect(),
     )?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"keys":{"archivist":[public_key(10)], "data-origin":[public_key(7)], "assessor":[public_key(4)]},
                "input_correction_keys":{SCOPE:{(source.to_string()):[public_key(11)]}}}),
         std::iter::once(link("warrant-profile", warrant))
@@ -1578,11 +1568,9 @@ fn selecting_a_case_preserves_the_typed_outcome_and_all_attested_origins() -> Re
         json!({"predicate":"observed-coordinate","reviewer_role":"archivist","criteria":{"dating":"Check the entry in the corresponding table."}}),
         cells.iter().map(|&id| alternative(id, "pro")).collect(),
     )?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "recipient",
-        "research-policy",
         json!({"keys":{"archivist":[public_key(10)],"data-origin":[public_key(7)],"outcome":[public_key(8)],"assessor":[public_key(4)]}}),
         [vec![link("warrant-profile", profile)], target.grants()].concat(),
     )?;
@@ -1722,11 +1710,9 @@ fn competing_stratigraphic_assumptions_cannot_supply_each_others_field_evidence(
             "criteria":{"seal":"A field observation establishes the sealing relationship."}}),
         vec![alternative(primary, "pro"), alternative(disturbed, "pro")],
     )?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         subject,
-        "research-policy",
         json!({"source_required_for":["sealed-before-floor"],"keys":{"field-reviewer":[public_key(12)],"assessor":[public_key(4)]}}),
         vec![link("warrant-profile", profile)],
     )?;

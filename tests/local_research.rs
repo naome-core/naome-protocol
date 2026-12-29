@@ -6,7 +6,7 @@ use support::{
     replace_input, scoped,
 };
 
-use crate::support::fixture;
+use crate::support::fixture::{self, research_policy};
 use anyhow::{Result, ensure};
 use naome_protocol::{
     evaluation::{
@@ -1519,11 +1519,9 @@ fn question_finds_source_corrections_before_and_after_payload_withdrawal() -> Re
         let payload_notice = correct(payload)?;
         let signature = fixture::sign(&archive, notice, "lab", "input-correction", 1)?;
         let key = fixture::public_key(1);
-        let policy = fixture::put(
+        let policy = research_policy(
             &archive,
-            Kind::Policy,
             "series",
-            "research-policy",
             json!({"keys":{},"input_correction_keys":{"lab":{(data.to_string()):[key]}}}),
             cells.grants().to_vec(),
         )?;
@@ -1617,11 +1615,9 @@ fn question_distinguishes_external_and_malformed_assessments_from_native_reports
     let path = root.join("question.nao");
     let archive = Archive::open(&path)?;
     let put = scoped(&archive, "field survey", "study");
-    let policy = fixture::put(
+    let policy = research_policy(
         &archive,
-        Kind::Policy,
         "review",
-        "research-policy",
         json!({"keys":{}}),
         vec![link("admit-definition", fixture::difference(&archive)?)],
     )?;

@@ -171,18 +171,12 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
             "{:?}",
             extraction.rows
         );
-        assert_eq!(
-            extraction.rows[1].rejection.as_ref().unwrap().code,
-            RejectionCode::ReplayMismatch
-        );
+        support::assert_rejected(&extraction.rows[1], RejectionCode::ReplayMismatch);
         let history = db.review_evidence(&ReviewRequest {
             independent_roles: ["previous-version".into()].into(),
             ..request.clone()
         })?;
-        assert_eq!(
-            history.rows[0].rejection.as_ref().unwrap().code,
-            RejectionCode::MissingIndependenceAxis
-        );
+        support::assert_rejected(&history.rows[0], RejectionCode::MissingIndependenceAxis);
         let features = db.review_evidence(&ReviewRequest {
             cases: [vec![unit], vec![unit, predecessor], vec![predecessor, unit]]
                 .into_iter()
@@ -195,10 +189,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         })?;
         assert!(features.rows[0].rejection.is_none(), "{:?}", features.rows);
         for result in &features.rows[1..] {
-            assert_eq!(
-                result.rejection.as_ref().unwrap().code,
-                RejectionCode::ReassessmentRequired
-            );
+            support::assert_rejected(result, RejectionCode::ReassessmentRequired);
         }
     }
     // Lineage is still required for access and replay on both review paths.
@@ -217,10 +208,7 @@ fn a_contested_claim_can_teach_a_typed_result_only_with_its_checked_measurements
         horizon: after,
         ..request.clone()
     })?;
-    assert_eq!(
-        current.rows[0].rejection.as_ref().unwrap().code,
-        RejectionCode::ReassessmentRequired
-    );
+    support::assert_rejected(&current.rows[0], RejectionCode::ReassessmentRequired);
     let historical = study.db.review_evidence(&ReviewRequest {
         horizon: after,
         standing: ReviewStanding::Historical,

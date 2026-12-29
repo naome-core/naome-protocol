@@ -3,6 +3,18 @@ use naome_protocol::science::{Permissions, ScienceLimits};
 
 const MEDIA: &str = "application/octet-stream";
 
+impl Study {
+    fn source_limit(&self, source_bytes: usize) -> Result<Id> {
+        self.grants(Permissions {
+            limits: ScienceLimits {
+                source_bytes,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
 #[test]
 fn captured_windows_match_reference_bytes_across_storage_layouts() -> Result<()> {
     let mut study = Study::new()?;
@@ -11,10 +23,7 @@ fn captured_windows_match_reference_bytes_across_storage_layouts() -> Result<()>
         json!({"type":"datatype","constructors":{"sample":[]},"tokens":{"sample":"00ff4100ff4100"}}),
         vec![],
     )?;
-    let policy = study.grants(Permissions {
-        require_source_bytes: true,
-        ..Default::default()
-    })?;
+    let policy = study.require_sources()?;
     let data = b"\x00\xffA\x00\xffA\x00\xffAZ";
     let blob = study.db.blob(data, study.access)?.id;
     let mut sources = vec![blob];
@@ -67,10 +76,6 @@ fn captured_windows_match_reference_bytes_across_storage_layouts() -> Result<()>
     Ok(())
 }
 
-fn bytes_at(study: &Study, schema: Id, source: Id, fields: Value) -> Result<Id> {
-    study.typed_reading(schema, source, fields)
-}
-
 #[test]
 fn token_matches_obey_the_window_limit_even_without_an_explicit_range() -> Result<()> {
     let mut study = Study::new()?;
@@ -78,19 +83,13 @@ fn token_matches_obey_the_window_limit_even_without_an_explicit_range() -> Resul
         json!({"type":"datatype","constructors":{"tag":[]},"tokens":{"tag":"4142"}}),
         vec![],
     )?;
-    let policy = study.grants(Permissions {
-        limits: ScienceLimits {
-            source_bytes: 1,
-            ..Default::default()
-        },
-        ..Default::default()
-    })?;
+    let policy = study.source_limit(1)?;
     let source = study.db.blob(b"AB", study.access)?.id;
     for fields in [
         json!({"value":["tag"]}),
         json!({"value":["tag"],"byte_range":[0,2]}),
     ] {
-        let id = bytes_at(&study, tag, source, fields)?;
+        let id = study.typed_reading(tag, source, fields)?;
         let head = study.db.snapshot_id("whole input", Default::default())?;
         rejects(
             study.db.compute(head, policy, id, None, 1000),
@@ -114,13 +113,7 @@ fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -
             {"op":"input","name":"x"},{"op":"equal","left":0,"right":0}]}),
         vec![],
     )?;
-    let policy = study.grants(Permissions {
-        limits: ScienceLimits {
-            source_bytes: 2,
-            ..Default::default()
-        },
-        ..Default::default()
-    })?;
+    let policy = study.source_limit(2)?;
     let data = [b'A'; 4096];
     let full = study.db.blob(b"AA", study.access)?.id;
     let blob = study.db.blob(&data, study.access)?.id;
@@ -131,7 +124,7 @@ fn two_visible_bytes_charge_the_complete_reads_at_the_shared_budget_boundary() -
         if let Some(window) = range {
             fields["byte_range"] = json!(window);
         }
-        let id = bytes_at(&study, tag, source, fields)?;
+        let id = study.typed_reading(tag, source, fields)?;
         study.submission(rule, json!({"predicate":"consistent"}), "x", id, policy)
     };
     let mut baseline = query(full, None)?;
@@ -208,17 +201,17 @@ fn no_invalid_or_unchecked_layout_can_certify_a_file() -> Result<()> {
     ] {
         let src = replace(change)?;
         bad.push((
-            bytes_at(&study, raw, src, json!({"byte_range":[0,1]}))?,
+            study.typed_reading(raw, src, json!({"byte_range":[0,1]}))?,
             src,
         ));
     }
     let wrong = replace(|d| *d.fields.get_mut("sha256").unwrap() = json!("0".repeat(64)))?;
-    let partial = bytes_at(&study, raw, wrong, json!({"byte_range":[2,6]}))?;
-    let all = bytes_at(&study, raw, wrong, json!({}))?;
-    let explicit = bytes_at(&study, raw, wrong, json!({"byte_range":[0,10]}))?;
-    let good = bytes_at(&study, raw, file, json!({}))?;
-    let zero = bytes_at(&study, raw, empty, json!({}))?;
-    let mut invalid = vec![bytes_at(&study, raw, empty, json!({"byte_range":[0,1]}))?];
+    let partial = study.typed_reading(raw, wrong, json!({"byte_range":[2,6]}))?;
+    let all = study.typed_reading(raw, wrong, json!({}))?;
+    let explicit = study.typed_reading(raw, wrong, json!({"byte_range":[0,10]}))?;
+    let good = study.typed_reading(raw, file, json!({}))?;
+    let zero = study.typed_reading(raw, empty, json!({}))?;
+    let mut invalid = vec![study.typed_reading(raw, empty, json!({"byte_range":[0,1]}))?];
     for range in [
         json!([0, 0]),
         json!([8, 2]),
@@ -230,7 +223,7 @@ fn no_invalid_or_unchecked_layout_can_certify_a_file() -> Result<()> {
         json!([0]),
         json!(null),
     ] {
-        invalid.push(bytes_at(&study, raw, file, json!({"byte_range":range}))?);
+        invalid.push(study.typed_reading(raw, file, json!({"byte_range":range}))?);
     }
     let view = study.db.snapshot_id("layout checks", Default::default())?;
     let compute = |id| study.db.compute(view, policy, id, None, 1000);
@@ -272,7 +265,7 @@ fn source_membership_rights_and_withdrawals_are_checked_even_on_retry() -> Resul
     let blocked = study.db.blob(b"xx", denied)?.id;
     let original = study.db.snapshot("file", Default::default())?;
     let doc = study.db.read(&original, file, "read")?;
-    let window = |source| bytes_at(&study, raw, source, json!({"byte_range":[1,3]}));
+    let window = |source| study.typed_reading(raw, source, json!({"byte_range":[1,3]}));
     let input = window(file)?;
     let hidden = window(study.db.document(&doc, denied)?)?;
     let modified = |target| -> Result<_> {
@@ -343,13 +336,7 @@ fn small_window_of_a_large_capture_charges_whole_overlapping_blocks_only() -> Re
         MIB,
         study.access,
     )?;
-    let policy = study.grants(Permissions {
-        limits: ScienceLimits {
-            source_bytes: 2,
-            ..Default::default()
-        },
-        ..Default::default()
-    })?;
+    let policy = study.source_limit(2)?;
     let point = 30 * MIB;
     let read = |range| {
         study.put(

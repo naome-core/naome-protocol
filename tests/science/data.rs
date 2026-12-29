@@ -105,10 +105,7 @@ fn inline_fields_mix_with_linked_readings_without_inheriting_their_provenance() 
     ];
     let policy = s.policy(None)?;
     let limited = s.policy(Some(status))?;
-    let strict = s.grants(Permissions {
-        require_source_bytes: true,
-        ..Default::default()
-    })?;
+    let strict = s.require_sources()?;
     let head = s.db.snapshot_id("fields", Default::default())?;
     let peer = Archive::memory()?;
     peer.merge_head(&s.db, head)?;

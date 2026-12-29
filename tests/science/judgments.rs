@@ -193,15 +193,11 @@ fn rejected_calculations_can_be_diagnosed_but_cannot_supply_a_checked_result() -
         json!({"predicate":"derivable","goal":["answer"]}),
         vec![link("science-rule", rule)],
     )?;
-    let arg = study.put(
-        Kind::Argument,
-        json!({"method":"defined-rule"}),
-        vec![
-            link("claim", claim),
-            link("science-rule", rule),
-            named("claim-input", "text", claim),
-        ],
-    )?;
+    let arg = study.rule_argument(vec![
+        link("claim", claim),
+        link("science-rule", rule),
+        named("claim-input", "text", claim),
+    ])?;
     let policy = |op, program, require| -> Result<_> {
         let interpretation = study.put(
             Kind::Derivation,
@@ -490,10 +486,7 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
         horizon: changed,
         ..mixed_request.clone()
     })?;
-    assert_eq!(
-        latest.rows[0].rejection.as_ref().unwrap().code,
-        RejectionCode::ReassessmentRequired
-    );
+    support::assert_rejected(&latest.rows[0], RejectionCode::ReassessmentRequired);
     let historical = study.db.review_evidence(&ReviewRequest {
         horizon: changed,
         standing: ReviewStanding::Historical,
@@ -526,18 +519,12 @@ fn the_primary_judgment_can_use_claim_fields_and_non_boolean_contributions() -> 
         assert!(db.replay_assessment(&db.head(after.id()?)?, id)?.matches);
         let past = db.review_evidence(&request)?;
         assert_eq!(support::accepted_receipts(&past), [id], "{:?}", past.rows);
-        assert_eq!(
-            past.rows[1].rejection.as_ref().unwrap().code,
-            RejectionCode::ReplayMismatch
-        );
+        support::assert_rejected(&past.rows[1], RejectionCode::ReplayMismatch);
         let now = db.review_evidence(&ReviewRequest {
             standing: ReviewStanding::Current,
             ..request.clone()
         })?;
-        assert_eq!(
-            now.rows[0].rejection.as_ref().unwrap().code,
-            RejectionCode::ReassessmentRequired
-        );
+        support::assert_rejected(&now.rows[0], RejectionCode::ReassessmentRequired);
     }
     Ok(())
 }

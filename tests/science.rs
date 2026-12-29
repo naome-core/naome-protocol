@@ -105,6 +105,10 @@ impl Study {
         )
     }
 
+    fn rule_argument(&self, links: Vec<Link>) -> Result<Id> {
+        self.put(Kind::Argument, json!({"method":"defined-rule"}), links)
+    }
+
     fn define(&mut self, body: Value, links: Vec<Link>) -> Result<Id> {
         self.define_for(SCOPE, body, links)
     }
@@ -263,7 +267,7 @@ impl Study {
         links.extend(goal_type.map(|t| link("goal-type", t)));
         let c = self.put(Kind::Claim, fields, links)?;
         inputs.splice(..0, [link("claim", c), link("science-rule", rule)]);
-        let a = self.put(Kind::Argument, json!({"method":"defined-rule"}), inputs)?;
+        let a = self.rule_argument(inputs)?;
         assessment(c, policy, &[a])
     }
 }
@@ -839,7 +843,7 @@ fn a_bound_claim_rejects_substitutions_missing_data_and_extra_operands() -> Resu
     )?;
     let argument = |target, mut links: Vec<Link>| {
         links.push(link("claim", target));
-        study.put(Kind::Argument, json!({"method":"defined-rule"}), links)
+        study.rule_argument(links)
     };
     let correct = argument(claim, bindings(rule, a, b))?;
     let alternate = argument(free, bindings(rule, derived, b))?;
@@ -986,15 +990,11 @@ fn only_an_explicit_science_rule_changes_the_interpretation() -> Result<()> {
             json!({"predicate":"raw-change-above","unit":"ms","threshold":3}),
             vec![link(role, study.source)],
         )?;
-        let a = study.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", c),
-                link("reading", reading),
-                link("science-rule", rule),
-            ],
-        )?;
+        let a = study.rule_argument(vec![
+            link("claim", c),
+            link("reading", reading),
+            link("science-rule", rule),
+        ])?;
         let grant = naome_protocol::science::Permissions {
             arguments: vec![a],
             ..Default::default()

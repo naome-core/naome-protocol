@@ -114,7 +114,7 @@ impl Study {
         )?;
         let mut links = vec![link("claim", claim), link("science-rule", rule)];
         links.extend(bindings);
-        let arg = self.put(Kind::Argument, json!({"method":"defined-rule"}), links)?;
+        let arg = self.rule_argument(links)?;
         let query = assessment(claim, self.policy(None)?, &[arg])?;
         let head = self.db.snapshot_id("reports", Default::default())?;
         let (id, receipt) = self.db.assess_and_deposit(head, &query)?;
@@ -1221,16 +1221,12 @@ fn asymmetric_ranges_and_a_forecast_are_independent_of_calibration() -> Result<(
             json!({"predicate":"margin","score_only":score_only,"unit":"m"}),
             vec![link("evidence-rule", rule)],
         )?;
-        let argument = s.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", target),
-                link("science-rule", rule),
-                link("sample", a),
-                link("sample", other),
-            ],
-        )?;
+        let argument = s.rule_argument(vec![
+            link("claim", target),
+            link("science-rule", rule),
+            link("sample", a),
+            link("sample", other),
+        ])?;
         budgeted_query(target, policy, &[argument], 512)
     };
     let ordinary = query(b, false)?;
@@ -1617,7 +1613,7 @@ fn an_operand_cannot_hide_a_calibration_or_supply_an_unread_alias() -> Result<()
         if extra_role {
             edges.push(link("control", sample));
         }
-        let arg = s.put(Kind::Argument, json!({"method":"defined-rule"}), edges)?;
+        let arg = s.rule_argument(edges)?;
         let q = budgeted_query(target, policy, &[arg], 512)?;
         let head = s.db.snapshot_id("binding", Default::default())?;
         if has_calibration || extra_role {

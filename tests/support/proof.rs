@@ -1,6 +1,6 @@
 //! Two independent checks. Withdrawing the proof leaves the counterexample intact.
 use super::fixture::{public_key, put, query};
-use crate::support::fixture::RESEARCH_POLICY;
+use crate::support::fixture::research_policy;
 use anyhow::Result;
 use naome_protocol::{
     evaluation::Query,
@@ -102,14 +102,7 @@ pub fn seed(db: &Archive) -> Result<[Query; 2]> {
         ],
     )?;
     let key = public_key(9);
-    let policy = put(
-        db,
-        Kind::Policy,
-        subject,
-        RESEARCH_POLICY,
-        json!({"keys":{"notice":[key]}}),
-        admitted,
-    )?;
+    let policy = research_policy(db, subject, json!({"keys":{"notice":[key]}}), admitted)?;
     let submit = |claim, rule, name, schema, value: Value| {
         let source = blob(&serde_json::to_vec(&value)?)?;
         let input = record(

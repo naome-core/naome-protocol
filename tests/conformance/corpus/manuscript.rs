@@ -1,7 +1,7 @@
 //! A synthetic critical edition with two readings of a single manuscript passage.
 use super::key::{AdjudicatedCase, ExpectedArgument, RequiredCheck, add_adjudicated_archive, task};
 use super::{public_key, put, query, sign, withdrawal_tasks};
-use crate::support::fixture::RESEARCH_POLICY;
+use crate::support::fixture::research_policy;
 use anyhow::Result;
 use naome_protocol::{
     conformance::{Cases, SuiteKey},
@@ -147,11 +147,9 @@ pub fn seed(db: &Archive, reviews: Reviews) -> Result<Editions> {
     if reviews == Reviews::SecondTranscription {
         admitted.push(link("admit-definition", super::independence(db)?));
     }
-    let policy = put(
+    let policy = research_policy(
         db,
-        Kind::Policy,
         "Critical edition",
-        RESEARCH_POLICY,
         json!({
             "acquisition_basis": "admitted-custody", "source_required_for": [PREDICATE],
             "statement": "One admitted, unchallenged editorial argument suffices for its reading. Opposing admitted arguments leave the passage contested.",

@@ -35,6 +35,14 @@ pub fn put(
         Id::blob(PUBLIC),
     )
 }
+pub fn research_policy(
+    db: &Archive,
+    recipient: &str,
+    fields: Value,
+    grants: Vec<Link>,
+) -> Result<Id> {
+    put(db, Kind::Policy, recipient, RESEARCH_POLICY, fields, grants)
+}
 pub fn bar(store: &Archive, kind: Kind, fields: Value, links: Vec<Link>) -> Result<Id> {
     put(store, kind, SUBJECT, SCOPE, fields, links)
 }
@@ -255,11 +263,9 @@ pub fn measurement_rules(db: &Archive, signals: &[&str]) -> Result<(Vec<Link>, V
 
 pub(super) fn laboratory_policy(store: &Archive, mut grants: Vec<Link>) -> Result<Id> {
     grants.push(link("admit-definition", difference(store)?));
-    put(
+    research_policy(
         store,
-        Kind::Policy,
         "synthetic-laboratories",
-        RESEARCH_POLICY,
         json!({
             "acquisition_basis": "admitted-custody",
             "keys": {"calibration":[public_key(1),public_key(2)],"projection":[public_key(3)],"assessor":[public_key(4)],"horizon":[public_key(5)],"release":[public_key(6)],"data-origin":[public_key(7)]},

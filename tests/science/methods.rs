@@ -3,15 +3,11 @@ use naome_protocol::science::Permissions;
 
 impl Study {
     pub(super) fn application(&self, claim: Id, rule: Id, x: Id) -> Result<Id> {
-        self.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", claim),
-                link("science-rule", rule),
-                named("input", "x", x),
-            ],
-        )
+        self.rule_argument(vec![
+            link("claim", claim),
+            link("science-rule", rule),
+            named("input", "x", x),
+        ])
     }
 
     pub(super) fn grants(&self, permissions: Permissions) -> Result<Id> {
@@ -19,6 +15,13 @@ impl Study {
             &permissions.document("recipient", &self.definitions)?,
             Id::blob(PUBLIC),
         )
+    }
+
+    pub(super) fn require_sources(&self) -> Result<Id> {
+        self.grants(Permissions {
+            require_source_bytes: true,
+            ..Default::default()
+        })
     }
 
     pub(super) fn undecided(&mut self, qty: Id) -> Result<Id> {

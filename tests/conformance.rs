@@ -10,7 +10,7 @@ use support::{
     replace_input, scoped, with_argument,
 };
 
-use crate::support::fixture::{self, put};
+use crate::support::fixture::{self, put, research_policy};
 use anyhow::Result;
 use naome_protocol::{
     conformance::{Cases, EvidenceFailure, Submissions, SuiteKey, grade, run},
@@ -1590,19 +1590,15 @@ fn controlled_test_exemptions_require_witness_and_a_scientific_pass() -> Result<
     let a = Archive::memory()?;
     let public = Id::blob(PUBLIC);
     let key = fixture::public_key(22);
-    let policy = put(
+    let policy = research_policy(
         &a,
-        Kind::Policy,
         "board",
-        "research-policy",
         json!({"keys":{"reviewer":[key]},"rules":{"attribution":{"predicate":"attributed","polarity":"pro","required":["attribution","read-content"],"scientific":["attribution"],"exemptions":{"read-content":"sealed-custody"},"role":"reviewer"}}}),
         vec![],
     )?;
-    let positional = put(
+    let positional = research_policy(
         &a,
-        Kind::Policy,
         "board",
-        "research-policy",
         json!({"keys":{"reviewer":[key]},"rules":{"attribution":["attributed","pro",["attribution","read-content"],["attribution"],{"read-content":"sealed-custody"},"reviewer"]}}),
         vec![],
     )?;
@@ -2295,11 +2291,9 @@ fn grade_requires_the_adjudicated_sources_of_each_argument() -> Result<()> {
 fn the_grade_preserves_missing_case_attribution_on_a_delegated_conflict() -> Result<()> {
     let db = Archive::memory()?;
     let claim = fixture::bar(&db, Kind::Claim, json!({"predicate":"above"}), vec![])?;
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         "reviewer",
-        "research-policy",
         json!({"keys":{"assessor":[fixture::public_key(4)]}}),
         vec![],
     )?;
@@ -2358,11 +2352,9 @@ fn grader_accepts_the_evaluators_partially_cited_unresolved_argument() -> Result
 
     for local_name in ["date", "notice authority", "review signature"] {
         let archive = Archive::memory()?;
-        let policy = put(
+        let policy = research_policy(
             &archive,
-            Kind::Policy,
             "recipient",
-            "research-policy",
             json!({
                 "acquisition_basis":"admitted-custody",
                 "source_required_for":["dated-entry"],

@@ -1672,15 +1672,11 @@ fn a_report_claim_comparison_charges_its_complete_left_term() -> Result<()> {
     sign(&study.db, observed, SCOPE, "outcome", 6)?;
     let cost = |fields| -> Result<_> {
         let claim = study.put(Kind::Claim, fields, vec![link("report-rule", rule)])?;
-        let argument = study.put(
-            Kind::Argument,
-            json!({"method":"defined-rule"}),
-            vec![
-                link("claim", claim),
-                link("science-rule", rule),
-                link("outcome", observed),
-            ],
-        )?;
+        let argument = study.rule_argument(vec![
+            link("claim", claim),
+            link("science-rule", rule),
+            link("outcome", observed),
+        ])?;
         let head = study.db.snapshot_id("report", Default::default())?;
         let receipt = checked(
             &study.db,

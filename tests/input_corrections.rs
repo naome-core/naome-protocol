@@ -1,7 +1,7 @@
 pub mod support;
 use support::{assert_rejected, assert_standing, assert_verified};
 
-use crate::support::fixture::{self, fixture_key, put, sign};
+use crate::support::fixture::{self, fixture_key, put, research_policy, sign};
 use anyhow::Result;
 use naome_protocol::{
     evaluation::{Query, Standing, Status, assess, assess_with_coverage, deposit_receipt},
@@ -39,11 +39,9 @@ impl Study<'_> {
     }
 
     fn policy_for(&self, fields: Value, cells: &Cells) -> Result<Id> {
-        put(
+        research_policy(
             self.archive,
-            Kind::Policy,
             SUBJECT,
-            "research-policy",
             fields,
             cells
                 .grants()
@@ -566,11 +564,9 @@ fn run_profile(archive: &Archive, mut grants: Vec<Link>, cases: [Value; 4]) -> R
         .id;
     let key = fixture::public_key(ISSUER);
     grants.push(link("admit-definition", fixture::difference(archive)?));
-    let policy = put(
+    let policy = research_policy(
         archive,
-        Kind::Policy,
         SUBJECT,
-        "research-policy",
         json!({
         "keys":{"data-origin":[key]},"input_correction_keys":{SCOPE:{(old.to_string()):[key]}}}),
         grants,
@@ -1314,14 +1310,7 @@ fn exchanged_selectors_require_a_readable_definition_and_a_known_comparison() ->
     let (rows, mut grants) = spans(&archive, "edition", &["column"])?;
     let (time, time_grants) = spans(&archive, "manuscript scan", &["local clock", "other clock"])?;
     grants.extend(time_grants);
-    let policy = put(
-        &archive,
-        Kind::Policy,
-        SUBJECT,
-        "research-policy",
-        json!({"keys":{}}),
-        grants,
-    )?;
+    let policy = research_policy(&archive, SUBJECT, json!({"keys":{}}), grants)?;
     let folio = archive
         .blob(
             b"Folio and column coordinates in the critical edition.",
@@ -1458,11 +1447,9 @@ fn mapped_and_derived_sources_have_the_same_correction_impact_as_reassessment() 
     let cells = Cells::new(&db)?;
     let row = |n| cells.row(n);
     let key = crate::support::fixture::public_key(ISSUER);
-    let policy = put(
+    let policy = research_policy(
         &db,
-        Kind::Policy,
         SUBJECT,
-        "research-policy",
         json!({"keys":{"notice":[key]},"input_correction_keys":{SCOPE:{(table.to_string()):[key]}}}),
         cells
             .grants()
