@@ -642,7 +642,7 @@ impl EvaluationContext<'_, '_> {
                 },
             )?
         } else {
-            horizon.evidence_walk(&[root], budget, |_, _| false)
+            horizon.evidence_walk(&[root], budget)
         };
         let complete = full.frontier.is_empty();
         // Comparison history is not provenance for the current inputs. Remove

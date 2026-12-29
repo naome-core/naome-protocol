@@ -256,10 +256,7 @@ pub(super) fn witnesses(
                 && let Some(roles) = lookup(rule).and_then(Document::observation_roles)
             {
                 let mut readings = roles.inputs(arg);
-                let admitted = trust
-                    .policy
-                    .roles(crate::science::ADMISSION_ROLE)
-                    .any(|id| id == rule);
+                let admitted = trust.policy.links_to(crate::science::ADMISSION_ROLE, rule);
                 for edge in arg.inputs.iter().filter(|e| roles.auxiliary(&e.role)) {
                     let id = edge.target;
                     if lookup(id).is_some_and(|doc| {

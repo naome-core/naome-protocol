@@ -1003,12 +1003,10 @@ impl<'db> EvaluationContext<'_, 'db> {
                     self.evidence.horizon.covers(&original_view)?,
                     "delegated inventory is unavailable"
                 );
-                let mut lineage = self.evidence.horizon.explain(
-                    &[original],
-                    "read",
-                    self.evidence.horizon.member_count(),
-                    crate::store::EVIDENCE_DEPTH,
-                );
+                let mut lineage = self
+                    .evidence
+                    .horizon
+                    .evidence_walk(&[original], self.evidence.horizon.member_count());
                 ensure!(
                     lineage.frontier.is_empty(),
                     "delegated dependencies are incomplete"

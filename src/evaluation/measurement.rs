@@ -299,11 +299,10 @@ impl EvaluationContext<'_, '_> {
         );
         // A correction is discovered at the notice horizon, outside the original argument.
         // Its warrant includes the laboratory evidence and the attestation actually used.
-        let premises = self.evidence.horizon.evidence_walk(
-            &[id, signature],
-            self.evidence.horizon.member_count(),
-            |_, _| false,
-        );
+        let premises = self
+            .evidence
+            .horizon
+            .evidence_walk(&[id, signature], self.evidence.horizon.member_count());
         if trace.record_gaps(&premises).is_some() {
             trace.receipt.unknown(
                 "calibration correction",
@@ -333,7 +332,7 @@ impl EvaluationContext<'_, '_> {
                 continue;
             }
             let notice = Notice(n);
-            let linked = if n.roles("calibration").any(|candidate| target == candidate) {
+            let linked = if n.links_to("calibration", target) {
                 None
             } else {
                 let Some(other) = LinkedCalibrationNotice::parse(n) else {

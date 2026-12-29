@@ -805,12 +805,9 @@ impl CalibrationLimits<'_> {
     pub(crate) fn excludes(&self, document: &Document, calibration: Option<&Document>) -> bool {
         !self.notice.in_scope(&document.scope)
             || (document.calibrated() || document.kind == Kind::Occurrence)
-                && document.one("calibration").is_ok_and(|id| {
-                    self.notice
-                        .0
-                        .roles("calibration")
-                        .any(|target| target == id)
-                })
+                && document
+                    .one("calibration")
+                    .is_ok_and(|id| self.notice.0.links_to("calibration", id))
                 && self.excludes_measurement(MeasurementUse::calibration_use(document, calibration))
     }
 }

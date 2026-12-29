@@ -476,12 +476,7 @@ impl InventoryReader<'_> {
             anyhow::Error::new(TrialProtocolMismatch).context("missing independence roles")
         );
         let roots: Vec<_> = arms.values().copied().collect();
-        let methods = self.explain(
-            &roots,
-            "read",
-            self.member_count(),
-            crate::store::EVIDENCE_DEPTH,
-        );
+        let methods = self.evidence_walk(&roots, self.member_count());
         ensure!(
             methods.frontier.is_empty(),
             anyhow::Error::new(TrialProtocolMismatch)
@@ -493,12 +488,7 @@ impl InventoryReader<'_> {
                 anyhow::Error::new(ProtectedTaskExposure)
                     .context("protected task in method dependencies")
             );
-            let evidence = self.explain(
-                &[task],
-                "read",
-                self.member_count(),
-                crate::store::EVIDENCE_DEPTH,
-            );
+            let evidence = self.evidence_walk(&[task], self.member_count());
             ensure!(
                 evidence.frontier.is_empty(),
                 anyhow::Error::new(InvalidTrialManifest).context("unknown protected task lineage")

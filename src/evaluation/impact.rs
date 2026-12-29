@@ -122,9 +122,7 @@ impl InventoryReader<'_> {
                 inventory
                     .documents
                     .values()
-                    .filter(|d| {
-                        d.kind == Kind::Occurrence && d.roles("source-input").any(|id| id == source)
-                    })
+                    .filter(|d| d.kind == Kind::Occurrence && d.links_to("source-input", source))
                     .flat_map(|d| d.roles("type")),
             );
             if extra.len() > budget {

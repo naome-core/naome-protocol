@@ -416,10 +416,7 @@ impl InventoryReader<'_> {
         let mut notices: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         let unscanned = self.scan_records(after, budget, |id| {
             match self.read_for(id, purpose) {
-                Ok(doc)
-                    if doc.kind == Kind::Argument
-                        && doc.roles("claim").any(|claim| claim == target) =>
-                {
+                Ok(doc) if doc.kind == Kind::Argument && doc.links_to("claim", target) => {
                     arguments.push(id);
                 }
                 Ok(doc) if doc.kind == Kind::Notice => {

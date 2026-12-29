@@ -174,7 +174,7 @@ impl OriginLookup<'_> {
                     let notice = Notice(&doc);
                     if doc.kind != Kind::Notice
                         || !notice.in_scope(scope)
-                        || !doc.roles("target").any(|target| target == witness)
+                        || !doc.links_to("target", witness)
                     {
                         continue;
                     }

@@ -329,6 +329,10 @@ impl Document {
     pub(crate) fn has_role(&self, role: &str) -> bool {
         self.roles(role).next().is_some()
     }
+    /// Membership only. Enforce uniqueness or a qualifier separately when required.
+    pub(crate) fn links_to(&self, role: &str, target: Id) -> bool {
+        self.roles(role).any(|id| id == target)
+    }
     pub(crate) fn text_field(&self, key: &str) -> Option<&str> {
         self.fields.get(key)?.as_str()
     }

@@ -216,16 +216,8 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn evidence_walk(
-        &self,
-        roots: &[Id],
-        budget: usize,
-        value_only: impl FnMut(Id, &Record) -> bool,
-    ) -> super::Closure {
-        self.archive
-            .dependency_walk(roots, budget, super::EVIDENCE_DEPTH, value_only, |key| {
-                Ok(self.resolve(key)?.0)
-            })
+    pub(crate) fn evidence_walk(&self, roots: &[Id], budget: usize) -> super::Closure {
+        self.explain(roots, "read", budget, super::EVIDENCE_DEPTH)
     }
 
     pub(crate) fn source(&self) -> &str {

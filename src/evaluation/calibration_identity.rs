@@ -254,7 +254,7 @@ impl CalibrationIdentities {
         })?;
         uses.evidence = evidence
             .horizon
-            .evidence_walk(&[notice_id, signature], budget, |_, _| false);
+            .evidence_walk(&[notice_id, signature], budget);
         if !uses.evidence.frontier.is_empty() {
             uses.affected.clear();
         }
@@ -328,9 +328,7 @@ fn verify_check(
         source_inventory != recipient_inventory,
         "expected two archive sources"
     );
-    let proof = view
-        .horizon
-        .explain(&witnesses, "read", budget, crate::store::EVIDENCE_DEPTH);
+    let proof = view.horizon.evidence_walk(&witnesses, budget);
     ensure!(
         proof.frontier.is_empty(),
         "identity has an unavailable dependency"

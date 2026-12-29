@@ -326,9 +326,7 @@ impl EvaluationContext<'_, '_> {
         let argument_id = proof.argument;
         let profile_id = argument.one("warrant-profile")?;
         ensure!(
-            self.policy
-                .roles("warrant-profile")
-                .any(|id| id == profile_id),
+            self.policy.links_to("warrant-profile", profile_id),
             "warrant profile not admitted by the selected policy"
         );
         let profile = self.doc(profile_id, Kind::Profile)?;

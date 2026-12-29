@@ -66,13 +66,10 @@ impl<'a> DependencyCorrection<'a> {
         budget: usize,
     ) -> Option<BTreeSet<Id>> {
         let method = self.scope.as_ref()?.profile;
-        if !policy
-            .roles(crate::science::SELECTOR_ROLE)
-            .any(|id| id == method)
-        {
+        if !policy.links_to(crate::science::SELECTOR_ROLE, method) {
             return None;
         }
-        let walk = horizon.evidence_walk(&[method], budget, |_, _| false);
+        let walk = horizon.evidence_walk(&[method], budget);
         walk.frontier.is_empty().then_some(walk.visited)
     }
 
@@ -206,9 +203,7 @@ impl<'a> DependencyCorrection<'a> {
                 && docs.get(&edge.target).is_some_and(|observation| {
                     observation.kind == Kind::Occurrence
                         && !observation.has_source_window(docs)
-                        && observation
-                            .roles("source-input")
-                            .any(|id| id == self.source)
+                        && observation.links_to("source-input", self.source)
                 })
             {
                 direct = direct.max(Some(CorrectionImpact::Open));
