@@ -952,12 +952,12 @@
       "policy": "The optional Policy field science_limits is an object. When tracing the declared roles of an existing argument use the arity ceiling, since its original Policy may allow more than the default. This does not grant execution. Each member is an unsigned integer. Omission selects the corresponding default. Reject unknown members or values above the ceilings. The request's budget, byte_limit, access checks and any additional execution grants still apply. A larger declared ceiling alone never allocates that resource. Use program_steps for native instructions or evaluator cases, arity for parameters and operands, depth for native and term nesting, and source_bytes for a whole source window."
     },
     "review": [
-      "Supply a horizon, recipient policy and ordered cases. Each case names a receipt, a declared origin and optionally a condition and exact origin_attestations. Require a read grant at the corresponding review cut for every input. Reject purpose and project fields. Review checks evidence and makes no decision about further use. Use standing current by default or historical for replay under present permissions. Omitted independent_roles and origin_attestations are empty sets. Reject repeats in either set.",
+      "Supply a horizon, recipient policy and ordered cases. Each case names a receipt and optionally origin, a condition and exact origin_attestations. Require a read grant at the corresponding review cut for every input. Reject purpose and project fields. Review checks evidence and makes no decision about further use. Use standing current by default or historical for replay under present permissions. Omitted independent_roles and origin_attestations are empty sets. Reject repeats in either set.",
       "An omitted features list is empty. Nonempty features require a feature_cutoff snapshot. Every supplied cutoff must be contained in the review horizon. A forecast_plan requires nonempty features at that cutoff for each case. With no cutoff do not substitute the outcome horizon for a prediction horizon. If any case names a partition, reject each case without a nonblank partition. Without partitions skip cross-partition comparisons. Missing cutoff inputs or a missing required partition yield invalid_case. Check duplicate cases and all requested independence roles even without partitions.",
       "Rebuild each assessment from its recorded query and horizon, verifying its identity and policy. Check the dependencies of the features at the cutoff and evidence at the review horizon. Verify data-origin signatures on contributing arguments, including delegated arguments. In current review check the chosen signature independently even if the same notice already applied to the argument. Require each requested independence role. For both features and evidence, apply the definition lineage rule to previous-version links of scientific definitions. Keep the full graph for authorization. Exclude history-only paths from independence groups and present notice applicability. Keep any other active path to the same ID. Across otherwise eligible cases flag every partition_conflict involving the same claim or a shared target of a declared role. Flag duplicate_case for repeated receipt, condition and feature lists even when no partitions are requested.",
       "An optional forecast_plan requests controlled release checks. Check the release witnesses and their notices at the recorded horizon independently of the replay scan budget and the order of review cases. Keep the original limits when replaying the assessment. Require each argument's signed release to cover the plan, cutoff and declared measurement coordinates of every reading or outcome. Verify concealment and strictly ordered sealing and release times. Check release coverage and concealment for both explicitly declared outcome inputs and observed Occurrences selected by the method, even for an open conclusion. For a calibrated rule check concealment of auxiliary observations as well as ranged readings. When an auxiliary observation declares mode or event, check its coordinates against the release. Otherwise it adds no measurement restriction. Keep the coordinate selection for scoped withdrawals in rules.observation_binding.coordinates. Follow the input links of the outcome records recursively regardless of role name. A plan present at the cutoff may pin previously readable common inputs by baseline links. Skip only that exact baseline target and qualifier on a baseline link and the fixed profile blob on a valid measurement-profile edge. Check all other paths to the same target independently, including direct observations selected by the method. Check chunk descriptors as complete payloads. Detect outcomes in the earlier inventory, including equivalent full payloads across chunk layouts and JSON copies differing only in whitespace outside strings. An unreadable potential match cannot establish non-exposure. A retrospective review without a forecast plan makes no prospective claim.",
       "Current review also checks freshness, withdrawals, input corrections, standing, applicable notices and any typed results at the chosen horizon. Preserve disagreements. A changed interpretation or an open correction can require reassessment. Return one row per supplied case in order with its receipt, verified witnesses when available, and a structured rejection on failure. Review writes no records. A successful row checks the stated conditions and can refer to an unresolved claim.",
-      "Each argument declares observed, simulated, synthetic or inferred origin. Identify surviving origin witnesses across the delegation. Reject conflicts. Require the admitted release authority at the receipt horizon. Compare valid raw or declared JSON up to wire_limits.bytes per copy. Repeated framing bytes alone are insufficient to establish exposure. Declare revealing components separately. Check a selected condition with its common premises. Past comparison and reassessment edges alone establish no shared exposure."
+      "Each original and delegating Argument declares its own origin as a scientific label. Verify an admitted data-origin attestation on each distinct Argument, including every represented prior Argument. Check an explicit origin on a signed Assessment against every delegation of it. A string case origin requires exact equality on all Arguments. An object pins the complete map from Argument IDs to labels, with no omitted, extra or duplicate keys. Omission accepts any verified labels. Return that map as argument_origins with the selected witness IDs in origin_attestations. Reject missing or conflicting declarations or attestations. Require the admitted release authority at the receipt horizon. Compare valid raw or declared JSON up to wire_limits.bytes per copy. Repeated framing bytes alone are insufficient to establish exposure. Declare revealing components separately. Check a selected condition with its common premises. Past comparison and reassessment edges alone establish no shared exposure."
     ],
     "sources": {
       "audit": [
@@ -1384,7 +1384,7 @@
             "type": "array"
           },
           "origin": {
-            "type": "string"
+            "$ref": "#/$defs/OriginExpectation"
           },
           "origin_attestations": {
             "items": {
@@ -1408,8 +1408,7 @@
           }
         },
         "required": [
-          "receipt",
-          "origin"
+          "receipt"
         ],
         "type": "object"
       },
@@ -3275,6 +3274,22 @@
           }
         ]
       },
+      "OriginExpectation": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          }
+        ]
+      },
       "Position": {
         "oneOf": [
           {
@@ -3732,6 +3747,15 @@
       "ReviewRow": {
         "additionalProperties": false,
         "properties": {
+          "argument_origins": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "$ref": "#/$defs/Id"
+            },
+            "type": "object"
+          },
           "origin_attestations": {
             "items": {
               "$ref": "#/$defs/Id"

@@ -1,4 +1,5 @@
 //! Provenance of the arguments behind a verified receipt.
+use super::OriginExpectation;
 use crate::{
     evaluation::{
         Method,
@@ -45,52 +46,69 @@ fn origin_arguments(receipt: &Document, claim: Id) -> Result<BTreeSet<Id>> {
     Ok(arguments)
 }
 
+pub(super) struct Verified {
+    pub arguments: BTreeMap<Id, String>,
+    pub witnesses: BTreeSet<Id>,
+}
+
 pub(super) fn declared_arguments(
     mut read: impl FnMut(Id) -> Result<Document>,
     receipt: &Document,
-    origin: &str,
-) -> Result<BTreeSet<Id>> {
-    ensure!(
-        ["observed", "simulated", "synthetic", "inferred"].contains(&origin),
-        "unknown case origin"
-    );
+    expected: &OriginExpectation,
+) -> Result<BTreeMap<Id, String>> {
     let claim = receipt.one("claim")?;
-    let mut receipts = BTreeSet::new();
-    let visited = crate::store::reachable(origin_arguments(receipt, claim)?, |id, pending| {
+    let mut receipts = BTreeMap::new();
+    let mut arguments = BTreeMap::new();
+    crate::store::reachable(origin_arguments(receipt, claim)?, |id, pending| {
         let argument = read(id)?;
+        let label = argument.field::<&str>("origin")?;
         ensure!(
             argument.kind == Kind::Argument
                 && argument.same_context(receipt)
                 && argument.one("claim")? == claim
-                && argument.field::<&str>("origin")? == origin,
-            "requested origin differs from the argument's declared origin"
+                && crate::science::label(label),
+            "invalid argument or declared origin"
         );
+        arguments.insert(id, label.to_owned());
         if argument.argument_method() != Some(Method::Delegated) {
             return Ok(());
         }
         let original = argument.one("receipt")?;
-        if !receipts.insert(original) {
-            return Ok(());
+        if let std::collections::btree_map::Entry::Vacant(slot) = receipts.entry(original) {
+            let prior = read(original)?;
+            ensure!(
+                prior.kind == Kind::Assessment
+                    && prior.same_context(receipt)
+                    && prior.one("claim")? == claim,
+                "delegated origin belongs to a different claim"
+            );
+            pending.extend(origin_arguments(&prior, claim)?);
+            slot.insert(
+                prior
+                    .fields
+                    .get("origin")
+                    .map(String::deserialize)
+                    .transpose()?,
+            );
         }
-        let prior = read(original)?;
         ensure!(
-            prior.kind == Kind::Assessment
-                && prior.same_context(receipt)
-                && prior.one("claim")? == claim,
-            "delegated origin belongs to a different claim"
+            receipts[&original]
+                .as_deref()
+                .is_none_or(|value| value == label),
+            "delegation differs from the signed assessment's declared origin"
         );
-        ensure!(
-            prior
-                .fields
-                .get("origin")
-                .is_none_or(|value| value.as_str() == Some(origin)),
-            "requested origin differs from the signed assessment's declared origin"
-        );
-        pending.extend(origin_arguments(&prior, claim)?);
         Ok(())
     })?;
-    ensure!(!visited.is_empty(), "no attestable argument origin");
-    Ok(visited)
+    ensure!(!arguments.is_empty(), "no attestable argument origin");
+    ensure!(
+        match expected {
+            OriginExpectation::Declared => true,
+            OriginExpectation::Uniform(label) => arguments.values().all(|v| v == label),
+            OriginExpectation::PerArgument(pins) => pins == &arguments,
+        },
+        "requested origin differs from the argument's declared origin"
+    );
+    Ok(arguments)
 }
 
 /// All discovery paths supply candidates in record ID order. Only an
@@ -207,10 +225,10 @@ pub(super) fn attestations(
     store: &Archive,
     head: &Snapshot,
     receipt: &Document,
-    origin: &str,
+    origin: &OriginExpectation,
     budget: &mut ReadBudget,
     mut steps: usize,
-) -> Result<BTreeSet<Id>> {
+) -> Result<Verified> {
     let view = InventoryReader::materialized(store, head);
     let mut read = |id| {
         steps = steps
@@ -224,7 +242,8 @@ pub(super) fn attestations(
         .get("data-origin")
         .context("no admitted data-origin keys")?;
     let notice_keys = keys.get("notice").filter(|keys| !keys.is_empty());
-    let mut remaining = declared_arguments(read, receipt, origin)?;
+    let arguments = declared_arguments(read, receipt, origin)?;
+    let mut remaining = arguments.keys().copied().collect();
 
     let mut read = |id| {
         steps = steps
@@ -285,7 +304,10 @@ pub(super) fn attestations(
             witnesses.insert(id);
             remaining.remove(&target);
             if remaining.is_empty() {
-                return Ok(witnesses);
+                return Ok(Verified {
+                    arguments,
+                    witnesses,
+                });
             }
         }
     }

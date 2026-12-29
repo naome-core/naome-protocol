@@ -243,16 +243,22 @@ fn review_defaults_to_read_and_leaves_the_archive_unchanged() -> Result<()> {
     assert_eq!(row["receipt"], json!(trial.receipts[2]));
     assert!(row.get("rejection").is_none());
     assert!(!row["origin_attestations"].as_array().unwrap().is_empty());
-    let basic = json!({
-        "horizon":trial.published, "policy":trial.policy,
-        "cases":[{"receipt":trial.receipts[2],"origin":"synthetic"}]
-    });
-    let mut command = support::cli::explicit(dir.path(), &path, &["review", "-"]);
-    let simple = support::cli::data(&support::cli::pipe(
-        &mut command,
-        &serde_json::to_vec(&basic)?,
-    )?)?;
-    assert_eq!(simple["rows"], report["rows"]);
+    assert_eq!(
+        row["argument_origins"][trial.queries[2].arguments[0].to_string()],
+        "synthetic"
+    );
+    for case in [
+        json!({"receipt":trial.receipts[2]}),
+        json!({"receipt":trial.receipts[2],"origin":row["argument_origins"]}),
+    ] {
+        let basic = json!({"horizon":trial.published,"policy":trial.policy,"cases":[case]});
+        let mut command = support::cli::explicit(dir.path(), &path, &["review", "-"]);
+        let simple = support::cli::data(&support::cli::pipe(
+            &mut command,
+            &serde_json::to_vec(&basic)?,
+        )?)?;
+        assert_eq!(simple["rows"], report["rows"]);
+    }
     assert_eq!(std::fs::read(&path)?, before);
     for (field, value) in [
         ("purpose", "train"),
@@ -1682,6 +1688,88 @@ fn forward_outcome(db: &Archive, subject: &str, claim: Id, receipt: Id) -> Resul
     )?;
     fixture::sign(db, arg, "case", "data-origin", 7)?;
     Ok(arg)
+}
+
+#[test]
+fn origin_labels_and_witnesses_are_checked_per_argument_across_delegation() -> Result<()> {
+    let db = Archive::memory()?;
+    let profile = support::Reports::numeric(&db, "1", "quantity")?;
+    let policy = outcome_policy(&db, "lab", &[&profile])?;
+    let claim = reported_claim(&db, "reading", &profile)?;
+    let reading = put(
+        &db,
+        Kind::Occurrence,
+        "reading",
+        "case",
+        json!({"values":{"observation":[483,10]}}),
+        vec![profile.kind()],
+    )?;
+    let original = outcome_argument(&db, "reading", claim, reading, &profile)?;
+    let mut second = db.read(
+        &db.snapshot("report", Default::default())?,
+        original,
+        "read",
+    )?;
+    second
+        .fields
+        .insert("origin".into(), json!("transcribed / α"));
+    let copy = db.document(&second, Id::blob(PUBLIC))?;
+    let issue = |args: &[Id]| {
+        db.assess_and_deposit(
+            db.snapshot_id("evidence", Default::default())?,
+            &fixture::query(claim, policy, args)?,
+        )
+    };
+    let (direct, _) = issue(&[copy])?;
+    let delegated = forward_outcome(&db, "reading", claim, direct)?;
+    let (receipt, result) = issue(&[original, delegated])?;
+    assert_eq!(result.result, Some(Standing::Supported));
+    fixture::sign(&db, original, "case", "data-origin", 7)?;
+    fixture::sign(&db, copy, "case", "data-origin", 6)?;
+    let peer = Archive::memory()?;
+    let review = |row| {
+        let horizon = peer.merge_head(&db, db.snapshot_id("issued", Default::default())?)?;
+        peer.review_evidence(&serde_json::from_value(
+            json!({"horizon":horizon,"policy":policy,"cases":[row]}),
+        )?)
+    };
+    let auto = json!({"receipt":receipt});
+    assert_rejected(
+        &review(auto.clone())?.rows[0],
+        RejectionCode::OriginUnverified,
+    );
+    fixture::sign(&db, copy, "case", "data-origin", 7)?;
+    let expected = json!({(original.to_string()):"synthetic",(delegated.to_string()):"synthetic",
+                          (copy.to_string()):"transcribed / α"});
+    let checked = review(auto)?;
+    assert_eq!(support::accepted_receipts(&checked), [receipt]);
+    let witnesses = &checked.rows[0].origin_attestations;
+    assert_eq!(witnesses.len(), 3);
+    assert_eq!(json!(checked.rows[0])["argument_origins"], expected);
+    let mut row = json!({"receipt":receipt,"origin":expected,"origin_attestations":witnesses});
+    assert_eq!(support::accepted_receipts(&review(row.clone())?), [receipt]);
+    let mut extra = expected.clone();
+    extra[claim.to_string()] = json!("synthetic");
+    let mut swapped = expected.clone();
+    swapped[original.to_string()] = json!("transcribed / α");
+    for wrong in [
+        json!("synthetic"),
+        json!({}),
+        extra,
+        swapped,
+        json!({(original.to_string()):"synthetic",(delegated.to_string()):"synthetic"}),
+    ] {
+        row["origin"] = wrong;
+        let rejected = review(row.clone())?;
+        assert_rejected(&rejected.rows[0], RejectionCode::OriginUnverified);
+        assert!(json!(rejected.rows[0]).get("argument_origins").is_none());
+    }
+    row["origin"] = expected;
+    row["origin_attestations"].as_array_mut().unwrap().pop();
+    assert_rejected(&review(row)?.rows[0], RejectionCode::OriginUnverified);
+    let repeated = format!(r#"{{"receipt":"{receipt}","origin":{{"{copy}":"a","{copy}":"b"}}}}"#);
+    assert!(serde_json::from_str::<Case>(&repeated).is_err());
+    Ok(())
 }
 
 #[test]

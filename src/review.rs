@@ -20,6 +20,32 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A recipient may constrain all origins together or pin each signed argument.
+/// Omission still requires an admitted witness for every declared origin.
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OriginExpectation {
+    Uniform(String),
+    PerArgument(
+        #[serde(deserialize_with = "crate::profile::unique_json::named")] BTreeMap<Id, String>,
+    ),
+    #[default]
+    #[serde(skip)]
+    Declared,
+}
+
+impl From<&str> for OriginExpectation {
+    fn from(origin: &str) -> Self {
+        Self::Uniform(origin.to_owned())
+    }
+}
+
+impl OriginExpectation {
+    fn declared(&self) -> bool {
+        matches!(self, Self::Declared)
+    }
+}
+
 crate::profile::unique_json::json_object! {
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
     #[serde(deny_unknown_fields)]
@@ -28,7 +54,8 @@ crate::profile::unique_json::json_object! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub features: Vec<Id>,
         pub receipt: Id,
-        pub origin: String,
+        #[serde(default, skip_serializing_if = "OriginExpectation::declared")]
+        pub origin: OriginExpectation,
         #[serde(default)]
         pub condition: Option<Id>,
         /// Optional exact witnesses. Otherwise find surviving signatures at the review horizon.
@@ -118,6 +145,8 @@ impl Rejection {
 #[derive(Debug, Serialize)]
 pub struct ReviewRow {
     pub receipt: Id,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub argument_origins: BTreeMap<Id, String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub origin_attestations: BTreeSet<Id>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -129,7 +158,7 @@ pub struct ReviewRow {
 struct ValidatedCase {
     groups: BTreeSet<(String, Id)>,
     release_attestations: BTreeSet<Id>,
-    origins: BTreeSet<Id>,
+    origins: origin::Verified,
 }
 
 struct ReviewTrust {
@@ -308,7 +337,7 @@ impl Reviewer<'_> {
         receipt: &Document,
         bytes: usize,
         steps: usize,
-    ) -> Result<BTreeSet<Id>> {
+    ) -> Result<origin::Verified> {
         let bound = &case.origin_attestations;
         if bound.is_empty() {
             return origin::attestations(
@@ -322,8 +351,8 @@ impl Reviewer<'_> {
         }
         let arguments =
             origin::declared_arguments(|id| self.after.reader.read(id), receipt, &case.origin)?;
-        let mut origins = BTreeSet::new();
-        for argument in arguments {
+        let mut witnesses = BTreeSet::new();
+        for &argument in arguments.keys() {
             let signature = self
                 .trust
                 .signatures(
@@ -334,13 +363,16 @@ impl Reviewer<'_> {
                 )
                 .find(|id| bound.contains(id))
                 .context("missing bound, admitted data-origin attestation")?;
-            origins.insert(signature);
+            witnesses.insert(signature);
         }
         ensure!(
-            bound.len() == origins.len(),
+            bound.len() == witnesses.len(),
             "ambiguous origin attestations"
         );
-        Ok(origins)
+        Ok(origin::Verified {
+            arguments,
+            witnesses,
+        })
     }
 
     fn validate(&mut self, ex: &Case) -> Result<ValidatedCase> {
@@ -421,7 +453,7 @@ impl Reviewer<'_> {
             .origins(ex, &receipt, rebuilt.bytes_left, original.budget)
             .map_err(|error| OriginUnverified.reason(error))?;
         let roots: Vec<_> = std::iter::once(receipt_id)
-            .chain(origins.iter().copied())
+            .chain(origins.witnesses.iter().copied())
             .collect();
         let witnesses = prospective::witnesses(self, &receipt, &original.arguments)?;
         let mut axes = BTreeSet::from([("claim".to_owned(), claim)]);
@@ -595,7 +627,7 @@ impl Reviewer<'_> {
                 // A notice already applied to the argument can independently
                 // withdraw the signature selected for this review.
                 let affects_target = |&target: &Id| {
-                    let origin = origins.contains(&target);
+                    let origin = origins.witnesses.contains(&target);
                     if !origin
                         && (!dependencies.contains(&target)
                             || current.applicable_notices.contains(&id)
@@ -674,10 +706,11 @@ impl Archive {
                 self,
                 s,
                 &d,
-                origin,
+                &origin.into(),
                 &mut crate::store::ReadBudget::new(verified.bytes_left),
                 verified.query.budget,
             )
+            .map(|verified| verified.witnesses)
         })
     }
 
@@ -781,7 +814,12 @@ impl Archive {
                 rows.push(ReviewRow {
                     receipt: ex.receipt,
                     rejection,
-                    origin_attestations: checked.map(|v| v.origins.clone()).unwrap_or_default(),
+                    argument_origins: checked
+                        .map(|v| v.origins.arguments.clone())
+                        .unwrap_or_default(),
+                    origin_attestations: checked
+                        .map(|v| v.origins.witnesses.clone())
+                        .unwrap_or_default(),
                     release_attestations: checked
                         .map(|v| v.release_attestations.clone())
                         .unwrap_or_default(),

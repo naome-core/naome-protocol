@@ -628,8 +628,10 @@ enum ArchiveCommand {
         policy: Id,
     },
     /// Review receipt provenance, independence, timing and corrections without writing records.
-    /// Supply horizon, policy and cases with receipt and origin. Each case may also
-    /// name a condition and distinct origin_attestations. Request independent_roles
+    /// Supply horizon, policy and cases with receipt. Each argument, including delegated
+    /// evidence, needs a signed origin label. Read argument_origins or pin origin as
+    /// one label for all arguments or an exact argument ID to label map.
+    /// Cases may name a condition and distinct origin_attestations. Request independent_roles
     /// to check specific dependencies. For partition checks label every case.
     /// Extra features require feature_cutoff. Add forecast_plan with cutoff and features
     /// to check controlled release and prior exposure. Defaults are current

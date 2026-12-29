@@ -253,6 +253,9 @@ fn variants(
     let mut cases = vec![];
     for (name, variant) in variants {
         let mut attrs = options(&variant.attrs);
+        if attrs.contains_key("skip") {
+            continue;
+        }
         let name = attrs.remove("rename").unwrap_or(name);
         assert!(attrs.is_empty());
         let mut body = match &variant.fields {
@@ -540,7 +543,7 @@ pub fn generate(
         (
             "science",
             "review",
-            "ReviewRequest Case ReviewStanding Review ReviewRow Rejection RejectionCode",
+            "ReviewRequest Case OriginExpectation ReviewStanding Review ReviewRow Rejection RejectionCode",
         ),
     ] {
         let src = std::fs::read_to_string(format!("src/{file}.rs")).unwrap();
