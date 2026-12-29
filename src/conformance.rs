@@ -222,6 +222,43 @@ pub enum EvidenceFailure {
     UnexpectedWitnessCheck,
 }
 
+/// Match a distinct witness to each obligation. A prior match can move to
+/// another slot along an augmenting path. Only change the assignment on
+/// success, without recursion on caller-supplied data.
+fn assign<T: Copy>(
+    item: T,
+    assigned: &mut [Option<T>],
+    accepts: impl Fn(usize, T) -> bool,
+) -> bool {
+    // Independent checks usually fill a vacant slot without scratch storage.
+    if let Some(slot) = (0..assigned.len()).find(|&i| assigned[i].is_none() && accepts(i, item)) {
+        assigned[slot] = Some(item);
+        return true;
+    }
+    let mut queue = VecDeque::from([(item, None)]);
+    let mut path = vec![None; assigned.len()];
+    while let Some((candidate, previous)) = queue.pop_front() {
+        for slot in 0..assigned.len() {
+            if path[slot].is_some() || !accepts(slot, candidate) {
+                continue;
+            }
+            path[slot] = Some((candidate, previous));
+            if let Some(displaced) = assigned[slot] {
+                queue.push_back((displaced, Some(slot)));
+                continue;
+            }
+            let mut next = Some(slot);
+            while let Some(current) = next {
+                let (observation, parent) = path[current].unwrap();
+                assigned[current] = Some(observation);
+                next = parent;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 impl ExpectedEvidence {
     fn evidence_failure(
         &self,
@@ -287,15 +324,11 @@ impl ExpectedEvidence {
     }
 
     fn check_failure(&self, receipt: &Receipt) -> Option<EvidenceFailure> {
-        if receipt
-            .checks
-            .iter()
-            .flat_map(|c| &c.inputs)
+        let inputs = receipt.checks.iter().flat_map(|c| &c.inputs);
+        let arguments = receipt.argument_evidence.iter().map(|arg| &arg.argument);
+        if inputs
+            .chain(arguments)
             .any(|id| !receipt.dependencies.contains(id))
-            || receipt
-                .argument_evidence
-                .iter()
-                .any(|arg| !receipt.dependencies.contains(&arg.argument))
         {
             return Some(EvidenceFailure::MissingDependency);
         }
@@ -312,7 +345,12 @@ impl ExpectedEvidence {
             let position = evidence.partition_point(|arg| arg.checks.end <= index);
             if !evidence.get(position).is_some_and(|arg| {
                 arg.checks.start <= index
-                    && self.assign_check(arg.argument, &receipt.checks, index, &mut assigned)
+                    && assign(check, &mut assigned, |slot, candidate| {
+                        let required = &self.checks[slot];
+                        required.argument == arg.argument
+                            && required.status == candidate.status
+                            && required.concerns(candidate)
+                    })
             }) {
                 return Some(EvidenceFailure::UnexpectedCheck {
                     index,
@@ -330,44 +368,6 @@ impl ExpectedEvidence {
         })
     }
 
-    /// Find an augmenting path within one argument. Only update the matching
-    /// after reaching a free slot, without recursing on caller-supplied data.
-    fn assign_check(
-        &self,
-        argument: Id,
-        checks: &[Check],
-        index: usize,
-        assigned: &mut [Option<usize>],
-    ) -> bool {
-        let mut queue = VecDeque::from([(index, None)]);
-        let mut path = vec![None; assigned.len()];
-        while let Some((candidate, previous)) = queue.pop_front() {
-            let check = &checks[candidate];
-            for (slot, required) in self.checks.iter().enumerate() {
-                if path[slot].is_some()
-                    || required.argument != argument
-                    || required.status != check.status
-                    || !required.concerns(check)
-                {
-                    continue;
-                }
-                path[slot] = Some((candidate, previous));
-                if let Some(displaced) = assigned[slot] {
-                    queue.push_back((displaced, Some(slot)));
-                    continue;
-                }
-                let mut next = Some(slot);
-                while let Some(current) = next {
-                    let (observation, parent) = path[current].unwrap();
-                    assigned[current] = Some(observation);
-                    next = parent;
-                }
-                return true;
-            }
-        }
-        false
-    }
-
     fn obligation_failure(&self, receipt: &Receipt) -> Option<EvidenceFailure> {
         let tasks = &receipt.open_tasks;
         if tasks.values().any(|message| message.trim().is_empty()) {
@@ -376,20 +376,11 @@ impl ExpectedEvidence {
         if tasks.keys().eq(self.tasks.iter()) {
             return None;
         }
-        let missing: Vec<_> = self
-            .tasks
-            .iter()
-            .filter(|key| !tasks.contains_key(key))
-            .cloned()
-            .collect();
-        let unexpected: Vec<_> = tasks
-            .keys()
-            .filter(|key| !self.tasks.contains(key))
-            .cloned()
-            .collect();
+        let absent = |key: &&OpenTaskKey| !tasks.contains_key(*key);
+        let extra = |key: &&OpenTaskKey| !self.tasks.contains(*key);
         Some(EvidenceFailure::OpenTasksMismatch {
-            missing,
-            unexpected,
+            missing: self.tasks.iter().filter(absent).cloned().collect(),
+            unexpected: tasks.keys().filter(extra).cloned().collect(),
         })
     }
 

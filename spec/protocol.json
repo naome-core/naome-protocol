@@ -42,13 +42,13 @@
       "sha256": "84913364f605fdd8a35442dfabc167827c41ec4181db65c8e12d5ca22829ec42"
     },
     "conformance": {
-      "id": "1:1:e4e1d701c38212b1258c5dda23c1e2c4d1af826bf509974ae5a5ee364307fa33",
+      "id": "1:1:9ce810ab53acc55e1d1a174d6efc6ad3f9dfe42cb2ed32843070fc59a7419ead",
       "path": "modules/conformance.json",
       "requires": [
         "assessment"
       ],
       "resources": [],
-      "sha256": "00f87f0068648315740e4271e321bfce053408e77e832edc08abf789a03331e4"
+      "sha256": "887b513479747821ddfd9c606538b7be24629fbe3ff1eb969df57a24b43c1d82"
     },
     "corrections": {
       "id": "1:1:f976fb1f6700582b601da53dcd52c516701a0ec6e81c2fa353605617fe67e9ee",

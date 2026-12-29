@@ -30,6 +30,15 @@ crate::profile::unique_json::json_object! {
     }
 }
 
+impl WarrantReview {
+    pub(crate) fn criterion_test(profile: Id, condition: Option<Id>, name: &str) -> String {
+        match condition {
+            Some(id) => format!("warrant criterion {profile}/{id}/{name}"),
+            None => format!("warrant criterion {profile}/{name}"),
+        }
+    }
+}
+
 /// The policy pins the cases with the profile, independently of the reviews submitted.
 struct ReviewCase<'a> {
     polarity: &'a str,
@@ -240,10 +249,7 @@ impl<'a> ReviewCriteria<'a> {
         let argument_id = proof.argument;
         let mut accepted = true;
         for &name in self.definitions.keys() {
-            let check = match condition {
-                Some(id) => format!("warrant criterion {profile_id}/{id}/{name}"),
-                None => format!("warrant criterion {profile_id}/{name}"),
-            };
+            let check = WarrantReview::criterion_test(profile_id, condition, name);
             let key =
                 super::OpenTaskKey::review_criterion(argument_id, profile_id, condition, name);
             let submitted = case.reviews.get(name);

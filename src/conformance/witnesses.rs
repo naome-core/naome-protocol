@@ -1,5 +1,5 @@
 //! Match each submitted witness against the caller’s adjudicated evidence.
-use super::{EvidenceFailure, ExpectedArgument, ExpectedEvidence};
+use super::{EvidenceFailure, ExpectedArgument, ExpectedEvidence, assign};
 use crate::{
     evaluation::{ArgumentEvidence, Check, Method, Receipt, Status, WarrantReview},
     wire::Id,
@@ -28,24 +28,15 @@ crate::profile::unique_json::json_object! {
     }
 }
 
-impl ExpectedArgument {
-    fn matches_review(&self, expected: &ExpectedReview, actual: &WarrantReview) -> bool {
-        let sources: BTreeSet<_> = self
-            .sources
-            .iter()
-            .filter(|source| source.record == expected.review)
-            .map(|source| source.source)
-            .collect();
-        actual.argument == self.id
-            && actual.review == expected.review
-            && actual.profile == expected.profile
-            && actual.condition == expected.condition
-            && actual.criterion == expected.criterion
-            && actual.status == expected.status
-            && actual.polarity == expected.polarity
-            && expected.signatures.contains(&actual.signature)
-            // A signed review can cite several locators in one source.
-            && actual.sources.iter().copied().collect::<BTreeSet<_>>() == sources
+impl ExpectedReview {
+    fn accepts(&self, review: &WarrantReview) -> bool {
+        review.review == self.review
+            && review.profile == self.profile
+            && review.condition == self.condition
+            && review.criterion == self.criterion
+            && review.status == self.status
+            && review.polarity == self.polarity
+            && self.signatures.contains(&review.signature)
     }
 }
 
@@ -84,25 +75,13 @@ fn witness_check(check: &Check) -> bool {
     ) || check.test.starts_with("warrant criterion ")
 }
 
-// A signed check can justify only one use. Keep the original indices so a
-// matching check in a different argument cannot satisfy this obligation.
-fn take_check(
-    checks: &mut [Option<&Check>],
-    status: Status,
-    matches: impl Fn(&Check) -> bool,
-) -> bool {
+// Exact witnesses with the same test, status and ordered inputs are interchangeable.
+fn take_check(checks: &mut [Option<&Check>], test: &str, status: Status, inputs: &[Id]) -> bool {
     checks.iter_mut().any(|entry| {
         entry
-            .take_if(|check| check.status == status && matches(check))
+            .take_if(|c| c.status == status && c.test == test && c.inputs == inputs)
             .is_some()
     })
-}
-
-fn criterion_test(profile: Id, condition: Option<Id>, name: &str) -> String {
-    match condition {
-        Some(id) => format!("warrant criterion {profile}/{id}/{name}"),
-        None => format!("warrant criterion {profile}/{name}"),
-    }
 }
 
 impl ExpectedArgument {
@@ -116,24 +95,32 @@ impl ExpectedArgument {
             return false;
         }
         let mut profiles = BTreeMap::<Id, BTreeSet<Id>>::new();
-        for review in &self.reviews {
-            let Some(actual) = reviews.iter().find(|r| self.matches_review(review, r)) else {
+        let mut matched = vec![None; reviews.len()];
+        for actual in reviews {
+            let profile = actual.profile;
+            let criterion =
+                WarrantReview::criterion_test(profile, actual.condition, &actual.criterion);
+            let signature = [self.id, profile, actual.review, actual.signature];
+            // A signed review can cite several locators in one source.
+            let sources = self
+                .sources
+                .iter()
+                .filter(|s| s.record == actual.review)
+                .map(|s| s.source);
+            if actual.argument != self.id
+                || actual.sources.iter().copied().collect::<BTreeSet<_>>() != sources.collect()
+                || !assign(actual, &mut matched, |slot, r| {
+                    self.reviews[slot].accepts(r)
+                })
+                || !take_check(checks, "review signature", Status::Pass, &signature)
+                || !take_check(checks, &criterion, actual.status, &[actual.review])
+            {
                 return false;
-            };
-            let profile = review.profile;
+            }
             profiles
                 .entry(profile)
                 .or_default()
-                .extend(review.condition);
-            let criterion = criterion_test(profile, review.condition, &review.criterion);
-            if !take_check(checks, Status::Pass, |check| {
-                check.test == "review signature"
-                    && check.inputs == [self.id, profile, review.review, actual.signature]
-            }) || !take_check(checks, review.status, |check| {
-                check.test == criterion && check.inputs == [review.review]
-            }) {
-                return false;
-            }
+                .extend(actual.condition);
         }
         // The adjudicator's open tasks also bind criteria with no signed review.
         // A signed unknown already consumed its own check above.
@@ -158,7 +145,7 @@ impl ExpectedArgument {
                 continue;
             }
             profiles.entry(profile).or_default().extend(task.condition);
-            let criterion = criterion_test(profile, task.condition, name);
+            let criterion = WarrantReview::criterion_test(profile, task.condition, name);
             // An unverified submission is distinct from a missing one.
             // Neither supplies a signed judgment. Require the exact attempted
             // review and, if its signature passed, the exact signature as well.
@@ -175,9 +162,7 @@ impl ExpectedArgument {
             let missing = [self.id, task.condition.unwrap_or(profile)];
             let attempt = adjudicated(&criterion, Status::Unknown, &[self.id, profile]);
             let expected = attempt.map_or(missing.as_slice(), |c| c.inputs.as_slice());
-            if !take_check(checks, Status::Unknown, |c| {
-                c.test == criterion && c.inputs == expected
-            }) {
+            if !take_check(checks, &criterion, Status::Unknown, expected) {
                 return false;
             }
             if let Some(attempt) = attempt {
@@ -186,9 +171,7 @@ impl ExpectedArgument {
                 }
                 if let Some(signature) =
                     adjudicated("review signature", Status::Pass, &attempt.inputs)
-                    && !take_check(checks, Status::Pass, |c| {
-                        c.test == signature.test && c.inputs == signature.inputs
-                    })
+                    && !take_check(checks, &signature.test, Status::Pass, &signature.inputs)
                 {
                     return false;
                 }
@@ -197,9 +180,7 @@ impl ExpectedArgument {
         profiles.into_iter().all(|(profile, conditions)| {
             let mut inputs = vec![self.id, profile];
             inputs.extend(conditions);
-            take_check(checks, Status::Pass, |check| {
-                check.test == "warrant profile" && check.inputs == inputs
-            })
+            take_check(checks, "warrant profile", Status::Pass, &inputs)
         })
     }
 }
@@ -276,20 +257,26 @@ impl ExpectedEvidence {
                 if !exclusion.inputs.first().is_some_and(|id| {
                     self.visible_notices.contains(id)
                         && !expected.applicable_notices.iter().any(|n| n.notice == *id)
-                }) || !take_check(checks, Status::NotApplicable, |check| {
-                    check.test == exclusion.test && check.inputs == exclusion.inputs
-                }) {
+                }) || !take_check(checks, &exclusion.test, exclusion.status, &exclusion.inputs)
+                {
                     return Some(EvidenceFailure::InvalidNoticeExclusion {
                         argument: expected.id,
                     });
                 }
             }
-            for notice in &expected.applicable_notices {
-                if !take_check(checks, Status::Pass, |check| notice.accepts(check)) {
-                    return Some(EvidenceFailure::InvalidNoticeAuthority {
-                        notice: notice.notice,
-                    });
-                }
+            let notices = &expected.applicable_notices;
+            let mut authorities = vec![None; notices.len()];
+            for entry in checks.iter_mut() {
+                entry.take_if(|check| {
+                    check.status == Status::Pass
+                        && matches!(check.test.as_str(), "notice authority" | "scoped notice")
+                        && assign(*check, &mut authorities, |slot, c| notices[slot].accepts(c))
+                });
+            }
+            if let Some(slot) = authorities.iter().position(Option::is_none) {
+                return Some(EvidenceFailure::InvalidNoticeAuthority {
+                    notice: notices[slot].notice,
+                });
             }
             if arg
                 .reviews

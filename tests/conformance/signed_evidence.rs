@@ -1,7 +1,7 @@
 use crate::support::fixture;
 use anyhow::Result;
 use naome_protocol::{
-    conformance::{Cases, Submissions, SuiteKey, grade, run},
+    conformance::{Cases, EvidenceFailure, Submissions, SuiteKey, grade, run},
     evaluation::{Check, NoticeSearch, Receipt, Status},
     profile::{Kind, PUBLIC},
     store::Archive,
@@ -79,6 +79,114 @@ fn overlapping_checks_require_a_complete_assignment_in_any_order() -> Result<()>
         });
         assert_eq!(accepts(&expected, &submitted)?, possible, "mask {mask:09b}");
     }
+    Ok(())
+}
+
+#[test]
+fn repeated_reviews_consume_distinct_entries_even_when_their_checks_agree() -> Result<()> {
+    let name = "household-survey/majority-all-eligible";
+    let (cases, key, reports) = super::run_cases(&[name])?;
+    let mut key = json!(key);
+    let mut reports = json!(reports);
+    let receipt = &mut reports[name]["receipt"];
+    // Keep one profile. Repeat its signed criterion and signature witnesses.
+    for reviews in [
+        &mut key[name]["arguments"][0]["reviews"],
+        &mut receipt["argument_evidence"][0]["reviews"],
+    ] {
+        let entries = reviews.as_array_mut().unwrap();
+        entries.extend_from_within(..);
+    }
+    key[name]["checks"]
+        .as_array_mut()
+        .unwrap()
+        .extend_from_within(..);
+    let checks = receipt["checks"].as_array_mut().unwrap();
+    assert_eq!(checks[0]["test"], "warrant profile");
+    checks.extend_from_within(1..);
+    let len = checks.len();
+    receipt["argument_evidence"][0]["checks"]["end"] = json!(len);
+    let other = Id::record(b"also admitted by the first review");
+    key[name]["arguments"][0]["reviews"][0]["signatures"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(other));
+    let key = serde_json::from_value(key)?;
+    let mut reports: Submissions = serde_json::from_value(reports)?;
+    assert_eq!(grade(&cases, &key, &reports)?.correct, 1);
+    let arg = &mut reports.get_mut(name).unwrap().receipt.argument_evidence[0];
+    arg.reviews[1].polarity = "con".into();
+    for _ in 0..2 {
+        let result = grade(&cases, &key, &reports)?;
+        assert!(result.differences.is_empty());
+        assert_eq!(
+            result.evidence_failures.get(name),
+            Some(&EvidenceFailure::ReviewMismatch {
+                argument: cases[name].query.arguments[0],
+            })
+        );
+        reports.get_mut(name).unwrap().receipt.argument_evidence[0]
+            .reviews
+            .reverse();
+    }
+    let receipt = &mut reports.get_mut(name).unwrap().receipt;
+    receipt.argument_evidence[0].reviews[1].polarity = "pro".into();
+    receipt.dependencies.insert(other);
+    receipt.argument_evidence[0].reviews[1].signature = other;
+    receipt
+        .checks
+        .iter_mut()
+        .rfind(|check| check.test == "review signature")
+        .unwrap()
+        .inputs[3] = other;
+    // The first signature fits either review, the second fits only the first.
+    assert_eq!(grade(&cases, &key, &reports)?.correct, 1);
+    Ok(())
+}
+
+#[test]
+fn notice_witnesses_allow_overlapping_signer_sets_in_either_order() -> Result<()> {
+    let name = "finite-set-proof-revised/restricted-theorem";
+    let (cases, key, mut reports) = super::run_cases(&[name])?;
+    let mut key = json!(key);
+    let receipt = &mut reports.get_mut(name).unwrap().receipt;
+    let other = Id::record(b"second admitted signature");
+    receipt.dependencies.insert(other);
+    let notices = key[name]["arguments"][0]["applicable_notices"]
+        .as_array_mut()
+        .unwrap();
+    notices.extend_from_within(..);
+    notices[0]["signatures"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(other));
+    let required = key[name]["checks"].as_array_mut().unwrap();
+    assert_eq!(required[0]["test"], "scoped notice");
+    required.extend_from_within(..);
+    let proof = receipt
+        .checks
+        .iter()
+        .find(|c| c.test == "scoped notice")
+        .unwrap();
+    let mut second: Check = serde_json::from_value(json!(proof))?;
+    second.inputs[1] = other;
+    receipt.checks.push(second);
+    receipt.argument_evidence[0].checks.end += 1;
+    let key = serde_json::from_value(key)?;
+    for _ in 0..2 {
+        assert_eq!(grade(&cases, &key, &reports)?.correct, 1);
+        reports.get_mut(name).unwrap().receipt.checks.reverse();
+    }
+    let receipt = &mut reports.get_mut(name).unwrap().receipt;
+    for check in &mut receipt.checks {
+        if check.test == "scoped notice" {
+            check.inputs[1] = other;
+        }
+    }
+    assert!(matches!(
+        grade(&cases, &key, &reports)?.evidence_failures.get(name),
+        Some(EvidenceFailure::InvalidNoticeAuthority { .. })
+    ));
     Ok(())
 }
 

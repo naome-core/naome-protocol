@@ -1,0 +1,4 @@
+kind: change
+body: Grading matches repeated reviews one-to-one and accepts valid assignments of notice or review signatures in any order, including when several entries admit the same signer.
+custom:
+  area: Conformance grading
