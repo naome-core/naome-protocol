@@ -305,7 +305,7 @@ impl InventoryReader<'_> {
             .context(UntrustedTrialController)?
             .attested_by(request.observation, &plan.scope, rule.witness(), Some(keys))
             .context(UntrustedTrialController)?;
-        let (comparison, budget) = rule.registration(&plan, &report)?;
+        let registration @ (comparison, budget) = rule.registration(&plan, &report)?;
         let mut bytes = ReadBudget::new(crate::evaluation::default_byte_limit());
         let mut links = vec![
             link("plan", request.plan),
@@ -325,7 +325,13 @@ impl InventoryReader<'_> {
         if rule == ComparisonRule::EvidenceComparison {
             let grants = grants(&mut bytes)?;
             let calculation = science::compare_evidence(
-                &before, self, &grants, &plan, &report, budget, &mut bytes,
+                &before,
+                self,
+                &grants,
+                &plan,
+                &report,
+                registration,
+                &mut bytes,
             )?;
             links.push(link("comparison", comparison));
             return deposit(

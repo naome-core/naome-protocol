@@ -15,12 +15,11 @@ pub(crate) fn compare_evidence(
     policy: &Document,
     plan: &Document,
     report: &Document,
-    budget: usize,
+    (method, budget): (super::Id, usize),
     bytes: &mut ReadBudget,
 ) -> Result<Calculation> {
     let inputs = super::Bindings::select(report, |role| role == "input")?.take("input");
     check_record(!inputs.is_empty())?;
-    let method = plan.one("comparison")?;
     let mut remaining = budget;
     let mut docs = super::extend_inputs(sealed, &[method], &mut remaining, bytes)?;
     let roots = inputs.values().copied().collect::<Vec<_>>();
