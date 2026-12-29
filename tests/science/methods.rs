@@ -235,7 +235,7 @@ impl Study {
             steps.push(json!({"op":"call","args":[1]}));
             imports.push(named("function", "2", init));
         }
-        imports.push(named("function", &steps.len().to_string(), step));
+        imports.push(named("function", steps.len().to_string(), step));
         steps.push(json!({"op":"fold","sequence":0,"initial":steps.len()-1}));
         self.program(
             &[("xs", seq), ("y", qty)],
