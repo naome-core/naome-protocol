@@ -47,15 +47,6 @@ struct WorkingArchive<'a> {
     path: &'a str,
 }
 
-#[derive(Serialize)]
-struct DisclosureReport {
-    head: Id,
-    projection: Id,
-    attestation: Id,
-    private_mapping: Id,
-    queries: Vec<evaluation::Query>,
-}
-
 #[derive(Parser)]
 #[command(
     name = "nao",
@@ -1383,23 +1374,15 @@ fn dispatch(
             access,
         } => {
             let selection = select.as_deref().map(input).transpose()?;
-            let db = writer()?;
-            let disclosure = projection::project(
-                &db,
+            effect.print(projection::project(
+                &writer()?,
                 head,
                 receipt,
                 &signing_key(&key)?,
                 &path,
                 access.unwrap_or(public),
                 selection.as_ref(),
-            )?;
-            effect.print(DisclosureReport {
-                head: disclosure.head,
-                projection: disclosure.projection,
-                attestation: disclosure.attestation,
-                queries: disclosure.queries,
-                private_mapping: disclosure.private_mapping,
-            })
+            )?)
         }
         Impact {
             head,

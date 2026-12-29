@@ -112,13 +112,16 @@ impl DisclosureSelection {
     }
 }
 
+/// Serialization describes a completed disclosure. The archive is a separate artifact.
+#[derive(Serialize)]
 pub struct Projection {
+    #[serde(skip)]
     pub archive: Archive,
     pub head: Id,
     pub projection: Id,
     pub attestation: Id,
-    pub queries: Vec<Query>,
     pub private_mapping: Id,
+    pub queries: Vec<Query>,
 }
 /// A custodian may disclose only the two registered numerical fields.
 fn permitted() -> [(&'static str, Comparison); 2] {

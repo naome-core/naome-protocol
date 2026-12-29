@@ -494,7 +494,8 @@ pub fn generate(
             "evaluation/query",
             "AssessmentLimitExceeded DuplicateQueryReference",
         ),
-        ("cli", "cli", "Bootstrap WorkingArchive DisclosureReport"),
+        ("cli", "cli", "Bootstrap WorkingArchive"),
+        ("cli", "projection", "Projection"),
         (
             "cli",
             "cli/contract",
@@ -650,6 +651,7 @@ pub fn generate(
         for ident in selected.split_whitespace() {
             let name = match (file, ident) {
                 ("store", "Page") => "RecordPage",
+                ("projection", "Projection") => "DisclosureReport",
                 ("cli/custody", "Input") => "CustodyInput",
                 ("cli/custody", "Locator") => "CustodySource",
                 ("cli/session", "Progress") => "SessionProgress",
