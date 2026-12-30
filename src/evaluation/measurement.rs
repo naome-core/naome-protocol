@@ -1,15 +1,14 @@
 use super::{
-    EvaluationContext, IntervalTest, Receipt, Status, Trace,
+    EvaluationContext, IntervalTest, Receipt, SignedEvidence, Status, Trace,
     correction::{Notice, WithdrawalApplicability},
     dependency_correction::{CorrectionImpact, DependencyCorrection},
     usage::MeasurementUse,
 };
 use crate::prelude::*;
 use crate::science::Problem;
-use crate::store::Snapshot;
 use serde_json::Value;
 
-const CALIBRATION_IDENTITY_CHECK: &str = "calibration event identity";
+pub(super) const CALIBRATION_IDENTITY_CHECK: &str = "calibration event identity";
 
 impl Receipt {
     fn calibration_identity(&mut self, notice: Id, signature: Id, identity: &IdSet) {
@@ -20,50 +19,6 @@ impl Receipt {
             "admitted direct identity evidence under the recipient policy",
             &inputs,
         );
-    }
-}
-
-#[derive(Default)]
-struct CalibrationDecisions {
-    linked: BTreeMap<Id, IdSet>,
-    admitted: BTreeSet<(Id, Id, Id)>,
-    excluded: IdSet,
-}
-
-impl CalibrationDecisions {
-    fn at_signed_horizon(transcript: Option<&Receipt>, original: &Snapshot) -> Self {
-        let mut decisions = Self::default();
-        let Some(receipt) = transcript else {
-            return decisions;
-        };
-        for check in &receipt.checks {
-            let inputs = check.inputs.as_slice();
-            let accounted = |id| {
-                receipt.horizon_complete
-                    && receipt.visible_notices.contains(id)
-                    && inputs.iter().all(|i| original.objects.contains(i))
-            };
-            let applied = &receipt.applicable_notices;
-            match (check.test.as_str(), check.status, inputs) {
-                (CALIBRATION_IDENTITY_CHECK, Status::Pass, [id, sig, ..])
-                    if applied.contains(id) && original.objects.contains(sig) =>
-                {
-                    decisions.linked.entry(*id).or_default().insert(*sig);
-                }
-                ("notice authority", Status::Pass, &[id, signature, report])
-                    if accounted(&id) && applied.contains(&id) =>
-                {
-                    decisions.admitted.insert((id, signature, report));
-                }
-                ("notice authority", Status::Fail, [id])
-                    if accounted(id) && !applied.contains(id) =>
-                {
-                    decisions.excluded.insert(*id);
-                }
-                _ => {}
-            }
-        }
-        decisions
     }
 }
 
@@ -79,15 +34,13 @@ impl EvaluationContext<'_, '_> {
     /// A signed judgement may use a different calibration policy even at the same horizon.
     pub(super) fn calibration_requires_reassessment(
         &self,
-        signed_receipt: (Id, Option<&Receipt>),
-        original: &Snapshot,
+        decisions: &SignedEvidence,
         lineage: &IdSet,
         trace: &mut Trace,
     ) -> Result<bool> {
-        let (receipt, transcript) = signed_receipt;
+        let receipt = decisions.id;
         let trusted = self.role_keys()?.get("calibration");
         let evidence = self.evidence;
-        let decisions = CalibrationDecisions::at_signed_horizon(transcript, original);
         let mut pending = false;
         let mut uses = None;
         for (id, notice @ Notice(doc)) in self.calibration_notices() {
@@ -101,7 +54,7 @@ impl EvaluationContext<'_, '_> {
                 .peekable();
             let current = signatures.peek().copied();
             if current.is_none() {
-                if !original.objects.contains(&id) {
+                if !decisions.original.objects.contains(&id) {
                     continue;
                 }
                 if decisions.excluded.contains(&id) {

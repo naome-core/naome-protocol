@@ -178,9 +178,9 @@ impl Receipt {
         while let Some(id) = pending.pop() {
             if receipts.insert(id)
                 && let Some(doc) = inventory.documents.get(&id)
-                && let Ok(Some(transcript)) = super::replay::delegated_transcript(doc)
+                && let Ok(Some(report)) = super::replay::ReportedAssessment::delegated(doc)
             {
-                collect(&transcript, &mut pending);
+                collect(&report.receipt, &mut pending);
             }
         }
         for id in receipts {

@@ -161,8 +161,9 @@ impl DelegatedCases {
     pub(super) fn project(
         claim: &Document,
         document: &Document,
-        transcript: Option<&Receipt>,
+        report: Option<&super::replay::ReportedAssessment>,
     ) -> Result<(CaseWarrant, Self)> {
+        let transcript = report.map(|r| &r.receipt);
         let standing = document.delegated_standing()?;
         let warrant = CaseWarrant {
             result: standing,

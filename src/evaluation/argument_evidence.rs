@@ -2,8 +2,8 @@
 use super::{EvaluationContext, MeasurementUse, Receipt, ReceiptBranch, Standing, WarrantReview};
 use crate::prelude::*;
 use crate::science::{CHECKER_ROLE, GOAL_TYPE_ROLE, Problem};
-use crate::store::{InventoryReader, ReadBudget, Snapshot};
-use std::{collections::btree_map::Entry, ops::Range};
+use crate::store::{InventoryReader, Snapshot};
+use std::ops::Range;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -37,7 +37,7 @@ macro_rules! methods {
                 Self::Custom
             }
 
-            fn basis(self) -> Option<WarrantBasis> {
+            pub(super) fn basis(self) -> Option<WarrantBasis> {
                 match self {
                     $(Self::$method => Some(WarrantBasis::$basis),)*
                     Self::Custom => None,
@@ -64,7 +64,7 @@ methods! {
 }
 
 impl Document {
-    fn argument_method_name(&self) -> Option<&str> {
+    pub(super) fn argument_method_name(&self) -> Option<&str> {
         if self.kind != Kind::Argument {
             return None;
         }
@@ -240,7 +240,7 @@ impl ArgumentEvidence {
         }
     }
 
-    fn is_open(&self) -> bool {
+    pub(super) fn is_open(&self) -> bool {
         self.warrant() == CaseWarrant::OPEN
     }
 
@@ -357,7 +357,7 @@ impl<'a> ArgumentView<'a> {
             .unwrap_or(NotApplicable)
     }
 
-    fn has_score(self) -> bool {
+    pub(super) fn has_score(self) -> bool {
         self.branches.iter().any(|b| b.score().is_some())
     }
 }
@@ -683,164 +683,6 @@ impl EvaluationContext<'_, '_> {
             );
         }
         Ok(())
-    }
-
-    /// A historical signature attests to the recorded decision. Reuse of a native
-    /// computation also requires the current rule to establish the same result.
-    pub(super) fn check_forwarded_bindings(
-        &self,
-        receipt: &Receipt,
-        policy: Id,
-        bytes: &mut ReadBudget,
-    ) -> Result<BTreeSet<SourceUse>> {
-        let claim = &self.claim;
-        let mut delegated = BTreeMap::new();
-        let mut computed = BTreeMap::new();
-        let mut sources = BTreeSet::new();
-        let mut remaining = self.query.budget;
-        let mut pending = Vec::new();
-        let mut current: Option<(Receipt, Id)> = None;
-        loop {
-            let (transcript, issuer) = current
-                .as_ref()
-                .map_or((receipt, policy), |(r, id)| (r, *id));
-            let mut issuer_grants = None;
-            for view in transcript.arguments() {
-                let view = view?;
-                let proof = view.proof;
-                let scores = view.has_score();
-                if !scores && proof.is_open() {
-                    continue;
-                }
-                let id = proof.argument;
-                let arg = self.doc(id, Kind::Argument)?;
-                ensure!(
-                    self.targets_claim(arg)?,
-                    "recorded argument targets another claim; reassess"
-                );
-                let method = arg.require_argument_method()?;
-                ensure!(
-                    !scores || matches!(method, Method::DefinedRule | Method::Delegated),
-                    "a disclosed forecast requires direct verification"
-                );
-                ensure!(
-                    proof.method.as_deref() == arg.argument_method_name()
-                        && proof.basis == method.basis(),
-                    "recorded warrant misidentifies the method or its basis"
-                );
-                let verify = |warrant: &CaseWarrant| -> Result<()> {
-                    let score = claim.score_only();
-                    ensure!(
-                        proof.result == (!score).then_some(warrant.result)
-                            && proof.conditional_result
-                                == warrant.conditional_result.filter(|_| !score),
-                        "recorded warrant differs from the checked evidence; reassess"
-                    );
-                    Ok(())
-                };
-                // Traverse each signed assessment once. Even when two
-                // arguments share it, verify both attributions.
-                if method == Method::Delegated {
-                    let (key, record) = self.delegated_assessment(arg)?;
-                    if let Entry::Vacant(slot) = delegated.entry(key) {
-                        let nested = super::replay::delegated_transcript(record)?;
-                        slot.insert(super::outcomes::DelegatedCases::project(
-                            claim,
-                            record,
-                            nested.as_ref(),
-                        )?);
-                        if let Some(nested) = nested {
-                            pending.push((nested, record.one("policy")?));
-                        }
-                    }
-                    let (warrant, cases) = &delegated[&key];
-                    verify(warrant)?;
-                    cases.check(view)?;
-                    continue;
-                }
-                ensure!(
-                    method != Method::Custom,
-                    "unknown recorded warrant; reassess"
-                );
-                if let Entry::Vacant(slot) = computed.entry(id) {
-                    self.check_claim_bindings(method, arg)?;
-                    if method != Method::DefinedRule {
-                        slot.insert(None);
-                        continue;
-                    }
-                    let mut trace = super::Trace::default();
-                    let mut local = ArgumentEvidence::new(id, Some(arg), false, &trace.receipt);
-                    let (warrant, requirements) = self
-                        .defined_rule(
-                            arg,
-                            self.bind_rule(arg, id, remaining),
-                            &mut local,
-                            &mut trace,
-                            bytes,
-                            Some(&mut remaining),
-                        )
-                        .context("reassess the recorded scientific warrant")?;
-                    slot.insert(Some((
-                        warrant,
-                        local.sources,
-                        trace.receipt.branches,
-                        requirements,
-                    )));
-                }
-                let Some((warrant, expected, reports, requirements)) = &computed[&id] else {
-                    continue;
-                };
-                verify(warrant)?;
-                let grants = match &issuer_grants {
-                    Some(grants) => grants,
-                    None => issuer_grants.insert(crate::science::Grants::read(
-                        self.doc(issuer, Kind::Policy)?,
-                    )?),
-                };
-                ensure!(
-                    self.same_computation(
-                        id,
-                        grants,
-                        requirements,
-                        self.query.budget,
-                        view.branches,
-                        reports
-                    )?,
-                    if claim.report_rule() {
-                        "delegated report differs from the signed observation"
-                    } else {
-                        "recorded computation differs from the checked evidence; reassess"
-                    }
-                );
-                ensure!(
-                    proof.sources == *expected,
-                    "recorded calculation cites other sources"
-                );
-                sources.extend(expected);
-            }
-            current = pending.pop();
-            if current.is_none() {
-                break;
-            }
-        }
-        Ok(sources)
-    }
-
-    pub(super) fn delegated_assessment(&self, argument: &Document) -> Result<(Id, &Document)> {
-        let claim = &self.claim;
-        let id = argument.one(ASSESSOR.input)?;
-        let receipt = self.doc(id, Kind::Assessment)?;
-        ensure!(
-            self.targets_claim(receipt)?
-                && (!receipt.has_transcript()
-                    || receipt
-                        .links(crate::science::RULE_ROLE)
-                        .eq(claim.science_rules()))
-                && receipt.score_only() == claim.score_only()
-                && receipt.field::<&str>("predicate")? == claim.field::<&str>("predicate")?,
-            "delegated receipt target mismatch"
-        );
-        Ok((id, receipt))
     }
 
     pub(super) fn delegated_sources(

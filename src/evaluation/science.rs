@@ -1,19 +1,17 @@
 use super::{
     Assessment, AssessmentCoverage, Method, OpenTaskKey, ReceiptBranch, Trace, WarrantBasis,
-    argument_evidence::CaseWarrant,
-    replay::ReportedAssessment,
-    usage::{ASSESSOR, OUTCOME, active_inputs},
+    argument_evidence::CaseWarrant, usage::OUTCOME,
 };
 use crate::prelude::*;
 use crate::{
     evaluation::{ArgumentEvidence, Receipt, Status},
-    profile::{CALIBRATION_EVENT_IDENTITY, MEASUREMENT_PROFILE, PROFILE_ID},
+    profile::{CALIBRATION_EVENT_IDENTITY, MEASUREMENT_PROFILE},
     science::{
         self, BoundRule, Calculation, Engine, Interpretation, Judgment, MAX_ITEMS,
         Problem::{self, *},
         Synthesis,
     },
-    store::{Archive, EVIDENCE_DEPTH, InventoryReader, ReadBudget},
+    store::{Archive, EVIDENCE_DEPTH, ReadBudget},
 };
 
 impl Document {
@@ -31,24 +29,6 @@ impl Document {
 }
 
 impl super::EvaluationContext<'_, '_> {
-    /// Reuse a local result only after checking the issuer's application and
-    /// resource grants. The preceding diagnostic branches are evidence too.
-    pub(super) fn same_computation(
-        &self,
-        id: Id,
-        issuer: &science::Grants,
-        required: &science::Requirements,
-        limit: usize,
-        recorded: &[ReceiptBranch],
-        local: &[ReceiptBranch],
-    ) -> Result<bool> {
-        use ReceiptBranch::Calculation;
-        issuer.application(&self.claim, self.doc(id, Kind::Argument)?, id)?;
-        Ok(matches!((recorded, local),
-            ([prior @ .., Calculation { calculation: a }], [checked @ .., Calculation { calculation: b }])
-            if prior == checked && b.operations <= limit && a.same_evidence(b, issuer, self.documents(), required)))
-    }
-
     pub(super) fn imported_roots(&self, premises: &IdSet) -> BTreeMap<&str, Vec<Id>> {
         let docs = self.documents();
         let mut roots = BTreeSet::new();
@@ -280,8 +260,7 @@ impl super::EvaluationContext<'_, '_> {
                     Invalid
                 );
                 let selected = d.unqualified("interpretation")?.context(Invalid)?;
-                let (signed, _) = self.delegated_assessment(d)?;
-                let sig = self.warrant_signature(signed, scope, ASSESSOR.signer, usage, trace)?;
+                let (signed, _, sig) = self.signed_assessment(d, usage, trace)?;
                 trace.receipt.pass(
                     "delegated interpretation",
                     "verified the assessor signature on the selected receipt",
@@ -299,142 +278,6 @@ impl super::EvaluationContext<'_, '_> {
                 .interpretation_error(slot.role(), id, error)
         })
         .ok()
-    }
-
-    fn verify_interpretation(
-        &self,
-        signed: Id,
-        expected: &Synthesis,
-        assessment: &Assessment,
-        required: &science::Requirements,
-    ) -> Result<()> {
-        let checked = &assessment.trace.receipt;
-        let arguments = assessment
-            .requirements
-            .as_ref()
-            .context(ConclusionMismatch)?;
-        let document = self.doc(signed, Kind::Assessment)?;
-        let report = ReportedAssessment::read(document)?.context(Invalid)?;
-        let mut r = report.receipt;
-        let scope = report.scope;
-        let view = self.evidence.horizon;
-        let head = view.linked_snapshot(scope.evidence_head)?;
-        ensure!(view.covers(&head)?, Unavailable(scope.evidence_head));
-        let original = InventoryReader::materialized(view.archive, &head);
-        let mut budget = assessment.read_budget.shared_allowance();
-        let limit = scope.budget.min(self.query.budget);
-        ensure!(expected.calculation.operations <= limit, Budget);
-        // Any completed assessment had to inspect the whole original record set.
-        let scan = ReadBudget::new(scope.byte_limit);
-        for (i, id) in head.records().enumerate() {
-            ensure!(i < limit, Budget);
-            let size = self
-                .evidence
-                .inventory
-                .inspected_size(id)
-                .context(Unavailable(id))?;
-            scan.charge(size).context(ByteBudget(id))?;
-        }
-        // The signed dependency list alone cannot establish that its inputs
-        // were readable at issuance. Rebuild the closure from the actual roots.
-        let mut roots = self.query.arguments.to_vec();
-        roots.push(expected.derivation);
-        let historical = science::load_inputs(&original, &roots, limit, &mut budget)?;
-        // The historical walk verifies access through previous versions.
-        // Active links include blobs. Record profiles and grants are
-        // implicit inputs in the archive and must be present in the proof.
-        let mut active = active_inputs(roots, |id| historical.get(&id));
-        let deps = &r.dependencies;
-        active.insert(*PROFILE_ID);
-        ensure!(active.is_subset(deps), ConclusionMismatch);
-        for &id in deps {
-            let grant = original
-                .readable_bounded(id, &mut budget)
-                .map_err(|e| science::read_error(id, e))?;
-            if id.is_record() && active.contains(&id) {
-                ensure!(deps.contains(&grant), ConclusionMismatch);
-            }
-        }
-        let issuer = self.doc(scope.policy, Kind::Policy)?;
-        let grants = science::Grants::read(issuer)?;
-        let selected = issuer
-            .interpretations()?
-            .into_iter()
-            .filter(|&(_, id)| id == expected.derivation)
-            .find_map(|(slot, id)| {
-                match slot {
-                    Interpretation::Judgment => r.judgment.as_ref()?.issued(),
-                    Interpretation::Synthesis => r.synthesis.as_ref(),
-                    Interpretation::Named(name) => r.interpretations.get(&name)?.issued(),
-                }
-                .filter(|v| v.derivation == id)
-            })
-            .context(ConclusionMismatch)?;
-        let Synthesis {
-            derivation,
-            condition,
-            facts,
-            series,
-            calculation,
-        } = selected;
-        ensure!(
-            r.frontier.is_empty()
-                && deps.contains(&scope.policy)
-                && condition == &expected.condition
-                && facts == &expected.facts
-                && series == &expected.series
-                && calculation.same_evidence(
-                    &expected.calculation,
-                    &grants,
-                    self.documents(),
-                    required
-                )
-                && r.typed_results()
-                    .all(|value| &value.derivation != derivation || value == selected)
-                && r.argument_evidence.len() == checked.argument_evidence.len()
-                && r.branches.len() == checked.branches.len(),
-            ConclusionMismatch
-        );
-        for (prior, local) in r.arguments().zip(checked.arguments()) {
-            let prior = prior?;
-            let super::ArgumentView {
-                proof: local,
-                checks,
-                branches: verified,
-            } = local?;
-            let recorded = prior.branches;
-            if local.basis == Some(WarrantBasis::Computed) {
-                let id = local.argument;
-                let required = arguments.get(&id).context(ConclusionMismatch)?;
-                ensure!(
-                    self.same_computation(id, &grants, required, limit, recorded, verified)?,
-                    ConclusionMismatch
-                );
-            } else {
-                ensure!(recorded == verified, ConclusionMismatch);
-            }
-            // Whole-query checks before the arguments can have different offsets.
-            ensure!(
-                prior.checks == checks
-                    && checks
-                        .iter()
-                        .flat_map(|c| &c.inputs)
-                        .all(|id| deps.contains(id)),
-                ConclusionMismatch
-            );
-        }
-        for (prior, local) in r
-            .argument_evidence
-            .iter_mut()
-            .zip(&checked.argument_evidence)
-        {
-            prior.checks = local.checks.clone();
-        }
-        ensure!(
-            r.argument_evidence == checked.argument_evidence,
-            ConclusionMismatch
-        );
-        Ok(())
     }
 
     pub(super) fn interpret_arguments(

@@ -1,4 +1,4 @@
-use super::{EvidenceView, Method};
+use super::EvidenceView;
 use crate::prelude::*;
 use crate::{
     profile::PublicKey,
@@ -370,86 +370,6 @@ impl<'a> EvidenceView<'a, '_> {
             }
             Some((id, self.correction_signature(keys, id, notice)?, notice))
         })
-    }
-}
-
-/// Corrections evaluated by a signed assessment on its own evidence and policy.
-pub(super) struct ForwardedCorrections {
-    pub(super) receipt: Id,
-    authorities: BTreeSet<(Id, Id)>,
-    pub(super) transcript: super::Receipt,
-}
-
-impl ForwardedCorrections {
-    pub(super) fn from_argument(
-        view: &super::EvaluationContext<'_, '_>,
-        argument: &Document,
-    ) -> Option<Self> {
-        if argument.argument_method()? != Method::Delegated {
-            return None;
-        }
-        let receipt = argument.one(super::ASSESSOR.input).ok()?;
-        let document = view.doc(receipt, Kind::Assessment).ok()?;
-        if document.one("policy").ok() != Some(view.query.policy) {
-            return None;
-        }
-        view.signed(receipt, &document.scope, super::ASSESSOR.signer)
-            .ok()?;
-        let transcript = super::replay::delegated_transcript(document).ok()??;
-        if !transcript.horizon_complete
-            || transcript.argument_evidence.is_empty()
-            || transcript.applicable_notices.is_empty()
-        {
-            return None;
-        }
-        let prior = view
-            .evidence
-            .horizon
-            .linked_snapshot(document.one("snapshot").ok()?)
-            .ok()?;
-        let authorities = transcript
-            .checks
-            .iter()
-            .filter_map(|check| {
-                let [notice, signature] = check.inputs.as_slice() else {
-                    return None;
-                };
-                (check.test == "input correction authority"
-                    && check.status == super::Status::Pass
-                    && transcript.applicable_notices.contains(notice)
-                    && transcript.visible_notices.contains(notice)
-                    && prior.objects.contains(notice)
-                    && prior.objects.contains(signature))
-                .then_some((*notice, *signature))
-            })
-            .collect();
-        Some(Self {
-            receipt,
-            authorities,
-            transcript,
-        })
-    }
-
-    pub(super) fn covers(
-        &self,
-        entry: &AdmittedCorrection<'_>,
-        view: &EvidenceView<'_, '_>,
-        argument: Id,
-        premises: &Closure,
-    ) -> Result<bool> {
-        if !self.authorities.contains(&(entry.id, entry.signature)) {
-            return Ok(false);
-        }
-        // A complete native report binds the exact arguments and witness pairs.
-        // Every other premise still needs checking at the new horizon.
-        let impact =
-            entry
-                .correction
-                .exposure_where(view, &[argument], premises, |owner, edge| {
-                    owner != self.receipt
-                        || !matches!(edge.role.as_str(), "argument" | "source-witness")
-                })?;
-        Ok(impact == CorrectionImpact::Outside)
     }
 }
 

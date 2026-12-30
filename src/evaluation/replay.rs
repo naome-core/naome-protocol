@@ -336,22 +336,6 @@ impl Document {
     }
 }
 
-pub(super) fn delegated_transcript(document: &Document) -> Result<Option<Receipt>> {
-    let report = ReportedAssessment::read(document)?.map(|report| report.receipt);
-    ensure!(
-        report.as_ref().is_none_or(|r| r.judgment.is_none()),
-        "typed judgment has no delegated standing"
-    );
-    ensure!(
-        !document.score_only()
-            || report.as_ref().is_some_and(
-                |r| r.horizon_complete && r.branches.iter().any(|b| b.score().is_some())
-            ),
-        "a forecast requires a complete native computation"
-    );
-    Ok(report)
-}
-
 impl InventoryReader<'_> {
     pub(crate) fn replay(self, id: Id) -> Result<ReceiptReplay> {
         self.archive.replay_receipt(Some(self), id)

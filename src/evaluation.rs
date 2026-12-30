@@ -8,7 +8,9 @@ pub(crate) mod calibration_identity;
 pub(crate) mod correction;
 mod coverage_session;
 pub use coverage_session::{AssessmentSession, NoticeScanWork};
+mod delegation;
 pub(crate) mod dependency_correction;
+use delegation::SignedEvidence;
 mod impact;
 mod inventory;
 #[cfg(all(test, repository_tests))]
@@ -27,7 +29,7 @@ mod question;
 mod replay;
 mod reviewed_warrant;
 pub(crate) mod usage;
-use usage::{ASSESSOR, EvidenceUse, MeasurementUse, PROJECTION};
+use usage::{EvidenceUse, MeasurementUse, PROJECTION};
 
 mod science;
 use argument_evidence::CaseWarrant;
@@ -302,13 +304,6 @@ impl<'db> EvaluationContext<'_, 'db> {
             .context("no admitted authority for role")
     }
 
-    fn signed(&self, id: Id, scope: &str, role: &str) -> Result<Id> {
-        let trusted = self.trusted(role)?;
-        self.evidence
-            .signatures(id, scope, role, trusted)
-            .next()
-            .with_context(|| format!("no admissible {role} signature"))
-    }
     fn warrant_signature(
         &self,
         original: Id,
@@ -809,7 +804,7 @@ impl<'db> EvaluationContext<'_, 'db> {
         a: &Document,
         evidence: &Closure,
         assessment: &mut Assessment,
-    ) -> Result<(IdSet, Option<dependency_correction::ForwardedCorrections>)> {
+    ) -> Result<(IdSet, Option<SignedEvidence>)> {
         let trace = &mut assessment.trace;
         let mut pending_cases = BTreeSet::new();
         let forwarded = OnceCell::new();
@@ -827,15 +822,14 @@ impl<'db> EvaluationContext<'_, 'db> {
             {
                 continue;
             }
-            if let Some(previous) = forwarded
-                .get_or_init(|| dependency_correction::ForwardedCorrections::from_argument(self, a))
+            if let Some(previous) = forwarded.get_or_init(|| SignedEvidence::prior(self, a))
                 && previous.covers(entry, &self.evidence, id, evidence)?
             {
                 trace.receipt.applicable_notices.insert(entry.id);
                 trace.receipt.pass(
                     "input correction applicability",
                     "signed assessment already evaluated this correction under the selected policy",
-                    &[entry.id, entry.signature, id, previous.receipt],
+                    &[entry.id, entry.signature, id, previous.id],
                 );
                 continue;
             }
@@ -936,27 +930,22 @@ impl<'db> EvaluationContext<'_, 'db> {
                 Ok(CaseWarrant::OPEN)
             }
             Method::Delegated => {
-                let (original, r) = self.delegated_assessment(a)?;
-                let sig = self.warrant_signature(
-                    original,
-                    &c.scope,
-                    ASSESSOR.signer,
-                    measurement,
-                    trace,
-                )?;
-                let transcript = match forwarded {
-                    Some(prior) if prior.receipt == original => Some(prior.transcript),
-                    _ => replay::delegated_transcript(r)?,
+                let (original, r, sig) = self.signed_assessment(a, measurement, trace)?;
+                let mut accepted = || {
+                    trace.receipt.pass(
+                        "delegated result",
+                        "accepted signed assessment under local role policy",
+                        &[id, original, sig],
+                    )
                 };
-                trace.receipt.pass(
-                    "delegated result",
-                    "accepted signed assessment under local role policy",
-                    &[id, original, sig],
-                );
-                let horizon = r.one("snapshot")?;
-                let original_view = self.evidence.horizon.linked_snapshot(horizon)?;
+                let signed = if let Some(prior) = forwarded {
+                    accepted();
+                    prior
+                } else {
+                    SignedEvidence::read(self, original, r, accepted)?
+                };
                 ensure!(
-                    self.evidence.horizon.covers(&original_view)?,
+                    self.evidence.horizon.covers(&signed.original)?,
                     "delegated inventory is unavailable"
                 );
                 let mut lineage = self
@@ -968,31 +957,22 @@ impl<'db> EvaluationContext<'_, 'db> {
                     "delegated dependencies are incomplete"
                 );
                 lineage.visited.retain(|id| premises.contains(id));
-                if self.calibration_requires_reassessment(
-                    (original, transcript.as_ref()),
-                    &original_view,
-                    &lineage.visited,
-                    trace,
-                )? {
+                if self.calibration_requires_reassessment(&signed, &lineage.visited, trace)? {
                     return Ok(CaseWarrant::OPEN);
                 }
                 let out = &mut assessment.trace.receipt;
-                let computed = if let Some(transcript) = &transcript {
-                    if !transcript.horizon_complete {
-                        transcript.check_branch_warrants()?;
+                let computed = if let Some(report) = &signed.report {
+                    if !report.receipt.horizon_complete {
+                        report.receipt.check_branch_warrants()?;
                     }
-                    self.check_forwarded_bindings(
-                        transcript,
-                        r.one("policy")?,
-                        &mut assessment.read_budget,
-                    )?
+                    self.check_forwarded_bindings(report, &mut assessment.read_budget)?
                 } else {
                     BTreeSet::new()
                 };
                 // Typed outcomes are checked against these exact witnesses.
-                self.delegated_sources(original, r, &original_view, proof, &computed)?;
+                self.delegated_sources(original, r, &signed.original, proof, &computed)?;
                 let (warrant, cases) =
-                    outcomes::DelegatedCases::project(c, r, transcript.as_ref())?;
+                    outcomes::DelegatedCases::project(c, r, signed.report.as_ref())?;
                 cases.forward(original, proof, out)?;
                 Ok(warrant)
             }

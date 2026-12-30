@@ -720,6 +720,84 @@ fn a_forwarded_verdict_requires_the_issuers_own_application_and_capacity() -> Re
 }
 
 #[test]
+fn shared_computation_in_two_signed_reports_keeps_each_issuers_resource_grant() -> Result<()> {
+    let (mut s, ticks, unit) = Study::with_unit([1, 1])?;
+    let rule = s.above(ticks, unit, 0)?;
+    let claim = s.put(Kind::Claim, json!({"predicate":"counts"}), vec![])?;
+    let argument = s.application(claim, rule, s.number(unit, 3)?)?;
+    let permissions = |steps| Permissions {
+        arguments: vec![argument],
+        limits: ScienceLimits {
+            program_steps: steps,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let issuer = s.grants(permissions(12))?;
+    let second = s.grants(permissions(16))?;
+    let limited = s.grants(permissions(2))?;
+    let recipient = s.receive(permissions(32), json!({"assessor":[public_key(3)]}))?;
+    let head = s.db.snapshot_id("data", Default::default())?;
+    let (source, original) =
+        s.db.assess_and_deposit(head, &assessment(claim, issuer, &[argument])?)?;
+    assert_eq!(original.result, Some(Standing::Supported));
+    let sealed = s.db.snapshot_id("results", [head].into())?;
+    let document = s.db.read(&s.db.head(sealed)?, source, "read")?;
+    let delegate = |id| {
+        sign(&s.db, id, SCOPE, "assessor", 3)?;
+        s.put(
+            Kind::Argument,
+            json!({"method":"delegated"}),
+            vec![link("claim", claim), link("receipt", id)],
+        )
+    };
+    let first = delegate(source)?;
+    for policy in [second, limited] {
+        let alternative = substitute_issuer(&document, &original, issuer, policy);
+        let other = delegate(s.db.document(&alternative, s.access)?)?;
+        let contributions = s.db.snapshot_id("contributions", [sealed].into())?;
+        for arguments in [[first, other], [other, first]] {
+            let (combined, report) =
+                s.db.assess_and_deposit(contributions, &assessment(claim, recipient, &arguments)?)?;
+            assert_eq!(report.result, Some(Standing::Supported));
+            let signed = s.db.snapshot_id("signed", [contributions].into())?;
+            let mut assertion = s.db.read(&s.db.head(signed)?, combined, "read")?;
+            // This issuer claims that both reports justified its conclusion.
+            // Verify every contributing assessment even if the first one sufficed.
+            for proof in
+                assertion.fields.get_mut("original_transcript").unwrap()["argument_evidence"]
+                    .as_array_mut()
+                    .unwrap()
+            {
+                proof["result"] = json!(Standing::Supported);
+            }
+            let outer = delegate(s.db.document(&assertion, s.access)?)?;
+            let view = s.db.snapshot_id("recipient", [signed].into())?;
+            let expected = if policy == second {
+                Standing::Supported
+            } else {
+                Standing::Unresolved
+            };
+            let r = checked(
+                &s.db,
+                view,
+                &assessment(claim, recipient, &[outer])?,
+                expected,
+            )?;
+            if policy == limited {
+                assert!(
+                    r.checks.iter().any(|c| c.basis
+                        == "recorded computation differs from the checked evidence; reassess"),
+                    "{:?}",
+                    r.checks
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn forwarding_a_typed_result_compares_usage_and_enforces_both_grants() -> Result<()> {
     use naome_protocol::science::WasmGrant;
     let (mut s, ticks, unit) = Study::with_unit([1, 1])?;
