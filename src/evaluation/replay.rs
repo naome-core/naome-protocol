@@ -149,54 +149,54 @@ fn reported_tasks(document: &Document, mut tasks: OpenTasks) -> Result<OpenTasks
     Ok(tasks)
 }
 
-pub(crate) fn rebuild_receipt(
-    store: &Archive,
-    historical: &Snapshot,
-    pinned_head: Id,
-    query: Query,
-    recorded: &Document,
-    inventory: &mut ReadInventory,
-) -> Result<RebuiltReceipt> {
-    ensure!(
-        historical.id()? == pinned_head,
-        "receipt horizon differs from the pinned head"
-    );
-    recorded.transcript()?;
-    let view = InventoryReader::materialized(store, historical);
-    let assessment = assess_in(&view, &query, inventory, None);
-    let predecessor = recorded.optional("reassessed-from")?;
-    let carried_open_tasks = if let Some(predecessor) = predecessor {
-        let prior = store.read(historical, predecessor, "read")?;
+impl InventoryReader<'_> {
+    pub(crate) fn rebuild_receipt(
+        &self,
+        pinned_head: Id,
+        query: Query,
+        recorded: &Document,
+        inventory: &mut ReadInventory,
+    ) -> Result<RebuiltReceipt> {
         ensure!(
-            native_assessment_query(&prior)?.target == query.target,
-            "reassessment predecessor covers another target"
+            self.id() == pinned_head,
+            "receipt horizon differs from the pinned head"
         );
-        let original = prior.transcript()?;
-        assessment.unchecked_tasks(&reported_tasks(&prior, original.open_tasks)?)
-    } else {
-        OpenTasks::default()
-    };
-    let mut read_budget = assessment.read_budget;
-    let receipt = assessment.trace.receipt;
-    let document = receipt_document(
-        &view,
-        pinned_head,
-        &query,
-        &receipt,
-        predecessor.map(|id| (id, &carried_open_tasks)),
-    )?;
-    let grant = view.access_for_derivative(&document, &mut read_budget, None)?;
-    let identity = Id::record(&document.encode(Id::blob(&grant))?.encode());
-    Ok(RebuiltReceipt {
-        query,
-        head: pinned_head,
-        predecessor,
-        receipt,
-        coverage_reasons: assessment.trace.coverage,
-        bytes_left: read_budget.remaining(),
-        identity,
-        carried_open_tasks,
-    })
+        recorded.transcript()?;
+        let assessment = assess_in(self, &query, inventory, None);
+        let predecessor = recorded.optional("reassessed-from")?;
+        let carried_open_tasks = if let Some(predecessor) = predecessor {
+            let prior = self.read(predecessor)?;
+            ensure!(
+                native_assessment_query(&prior)?.target == query.target,
+                "reassessment predecessor covers another target"
+            );
+            let original = prior.transcript()?;
+            assessment.unchecked_tasks(&reported_tasks(&prior, original.open_tasks)?)
+        } else {
+            OpenTasks::default()
+        };
+        let mut read_budget = assessment.read_budget;
+        let receipt = assessment.trace.receipt;
+        let document = receipt_document(
+            self,
+            pinned_head,
+            &query,
+            &receipt,
+            predecessor.map(|id| (id, &carried_open_tasks)),
+        )?;
+        let grant = self.access_for_derivative(&document, &mut read_budget, None)?;
+        let identity = Id::record(&document.encode(Id::blob(&grant))?.encode());
+        Ok(RebuiltReceipt {
+            query,
+            head: pinned_head,
+            predecessor,
+            receipt,
+            coverage_reasons: assessment.trace.coverage,
+            bytes_left: read_budget.remaining(),
+            identity,
+            carried_open_tasks,
+        })
+    }
 }
 
 /// Which part of a native receipt failed to decode. Preserve the underlying
@@ -365,7 +365,12 @@ impl Archive {
             None => self.local_receipt_horizon(head)?,
         };
         let mut inventory = ReadInventory::default();
-        let replay = rebuild_receipt(self, &historical, head, query, &recorded, &mut inventory)?;
+        let replay = InventoryReader::materialized(self, &historical).rebuild_receipt(
+            head,
+            query,
+            &recorded,
+            &mut inventory,
+        )?;
         Ok((recorded, historical, replay, inventory.documents))
     }
 
@@ -486,7 +491,7 @@ impl Archive {
             previous,
             previous_head: recorded.one("snapshot")?,
             previous_standing: original.result,
-            head: view.id()?,
+            head: view.id(),
             id,
             new_open_tasks,
             cleared_open_tasks,

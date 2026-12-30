@@ -1852,3 +1852,31 @@ fn decoding_needs_the_profile_at_the_same_pin_as_the_record() -> Result<()> {
     assert!(local.read(pin, record, "training").is_err());
     Ok(())
 }
+
+#[test]
+fn an_immutable_snapshot_keeps_its_commitment_but_never_a_read_grant() -> Result<()> {
+    let source = Archive::memory()?;
+    let item = source.blob(b"one measurement", Id::blob(PUBLIC))?.id;
+    let original = source.snapshot("collection", Default::default())?;
+    let head = Id::blob(&serde_json::to_vec(original.manifest())?);
+    let loaded = source.head(head)?;
+    assert_eq!(loaded, original);
+    assert_eq!(loaded.id()?, head);
+    assert_eq!(
+        serde_json::to_value(&loaded)?,
+        json!({"manifest": original.manifest()})
+    );
+
+    let mut amended = loaded.manifest().clone();
+    amended.source.push_str(" amendment");
+    assert_ne!(amended.id()?, head);
+    assert!(amended.verify(head).is_err());
+    assert_eq!(source.deposit_manifest(&loaded)?, head);
+    assert_eq!(source.resolve(&loaded, item, "read")?, b"one measurement");
+
+    source.withdraw(item)?;
+    assert!(source.resolve(&loaded, item, "read").is_err());
+    assert!(source.resolve(head, item, "read").is_err());
+    assert_eq!(loaded.id()?, head);
+    Ok(())
+}

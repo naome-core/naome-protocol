@@ -54,7 +54,7 @@ impl InventoryReader<'_> {
         budget: usize,
         policy: Option<Id>,
     ) -> Result<Option<IndexedInputs>> {
-        let head = self.id()?;
+        let head = self.id();
         let Ok(proof) = self.archive.custody_head(head) else {
             return Ok(None);
         };
@@ -161,7 +161,7 @@ impl InventoryReader<'_> {
             inventory: &inventory,
         };
         let mut result = Impact {
-            snapshot: self.id()?,
+            snapshot: self.id(),
             unscanned,
             notice,
             frontier,

@@ -394,7 +394,7 @@ fn targeted_notice_lookup_keeps_declared_edge_order() -> Result<()> {
         ],
     )?;
     let head = archive.snapshot("notice index", Default::default())?;
-    let index = super::ReadInventory::load(&archive, &head, false, |_, _| {})?;
+    let index = super::ReadInventory::load(&archive.inventory(&head)?, false, |_, _| {})?;
     let document = archive.read(&head, notice, "read")?;
     assert_eq!(
         index.matching_notices(&relevant).collect::<Vec<_>>(),

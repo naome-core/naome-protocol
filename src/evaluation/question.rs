@@ -738,7 +738,7 @@ impl InventoryReader<'_> {
         policy: Option<Id>,
     ) -> Result<QuestionView> {
         crate::store::InvalidScanBudget::check(budget, QuestionView::BUDGET)?;
-        let head = self.id()?;
+        let head = self.id();
         let mut read_budget = ReadBudget::new(bytes);
         let root = self.read_bounded(question, &mut read_budget)?;
         ensure!(

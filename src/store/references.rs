@@ -417,7 +417,7 @@ impl Archive {
                 let head = row.get(0)?;
                 let manifest = self.active_manifest(head)?;
                 let readable = if let Some(id) = record {
-                    let view = InventoryReader::paged(self, manifest.clone());
+                    let view = InventoryReader::paged(self, manifest.clone())?;
                     Some(visible(
                         view.resolve_bounded(id, &mut budget.shared_allowance()),
                         ArchiveError::ReferenceLimit,

@@ -799,37 +799,38 @@ fn visit_cases(
             Ok(std::io::copy(reader, &mut file)?)
         })?;
         let (archive, _) = Archive::open_verified(file.path(), head, Default::default())?;
-        let view = archive.head(head)?;
-        let mut inventory = ReadInventory::default();
-        // Reserve any additional synthesis work before evaluating the case.
-        let mut policies = BTreeMap::new();
-        for (key, query) in queries {
-            let count = policies.entry(query.policy).or_insert_with(|| {
-                archive
-                    .read(&view, query.policy, "read")
-                    .map_or(0, |policy| {
+        let snapshot = archive.head(head)?;
+        archive.with_inventory(&snapshot, |view| {
+            let mut inventory = ReadInventory::default();
+            // Reserve any additional synthesis work before evaluating the case.
+            let mut policies = BTreeMap::new();
+            for (key, query) in queries {
+                let count = policies.entry(query.policy).or_insert_with(|| {
+                    view.read(query.policy).map_or(0, |policy| {
                         policy
                             .roles(crate::science::SYNTHESIS_ROLE)
                             .chain(policy.roles(crate::science::JUDGMENT_ROLE))
                             .count() as u64
                     })
-            });
-            let extra = count
-                .checked_mul(query.budget.max(1) as u64)
-                .context("suite step charge overflow")?;
-            remaining = remaining
-                .checked_sub(extra)
-                .context(SuiteLimit::TotalSteps)?;
-            let receipt = assess_with_inventory(&archive, &view, query, &mut inventory).receipt;
-            visit(
-                key,
-                CaseReceipt {
-                    head,
-                    query: query.clone(),
-                    receipt,
-                },
-            )?;
-        }
+                });
+                let extra = count
+                    .checked_mul(query.budget.max(1) as u64)
+                    .context("suite step charge overflow")?;
+                remaining = remaining
+                    .checked_sub(extra)
+                    .context(SuiteLimit::TotalSteps)?;
+                let receipt = assess_with_inventory(view, query, &mut inventory).receipt;
+                visit(
+                    key,
+                    CaseReceipt {
+                        head,
+                        query: query.clone(),
+                        receipt,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

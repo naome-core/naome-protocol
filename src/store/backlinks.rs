@@ -132,7 +132,7 @@ impl<'db> InventoryReader<'db> {
     /// A descendant can reconstruct an earlier index without supplying its
     /// owners at this pin. Even a candidate position would disclose a link.
     pub(crate) fn backlink_index(&self) -> Result<Option<BacklinkIndex<'_, 'db>>> {
-        let head = self.id()?;
+        let head = self.id();
         for pin in std::iter::once(head).chain(self.enclosing_heads().iter().copied()) {
             if self.archive.has_omissions(pin)? {
                 return Ok(None);

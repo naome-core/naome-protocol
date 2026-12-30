@@ -5,7 +5,7 @@ use super::{
 use crate::prelude::*;
 use crate::{
     profile::{PublicKey, RoleKeys},
-    store::{Archive, InventoryReader, RecordCursor, Snapshot},
+    store::{Archive, InventoryReader, RecordCursor},
 };
 
 /// Readable records and their indexes for one snapshot in the current archive transaction.
@@ -40,19 +40,19 @@ impl ReadInventory {
     }
 
     pub(crate) fn load(
-        store: &Archive,
-        snapshot: &Snapshot,
+        horizon: &InventoryReader<'_>,
         retain_for_replay: bool,
         mut observe: impl FnMut(Id, &Document),
     ) -> Result<Self> {
         let mut inventory = Self::for_replay();
-        let horizon = InventoryReader::materialized(store, snapshot);
         horizon.scan_documents(None, usize::MAX, "read", |id, read| {
-            let bytes = retain_for_replay.then(|| store.size(id)).transpose()?;
+            let bytes = retain_for_replay
+                .then(|| horizon.archive.size(id))
+                .transpose()?;
             if let Ok(doc) = &read {
                 observe(id, doc);
             }
-            inventory.record_read(&horizon, id, read, bytes);
+            inventory.record_read(horizon, id, read, bytes);
             Ok(())
         })?;
         Ok(inventory)
@@ -434,7 +434,7 @@ impl Archive {
     ) -> Result<ArgumentGraph> {
         self.with_inventory(pin, |view| {
             ensure!(budget > 0, crate::store::ArchiveError::InvalidPageBudget);
-            let head = view.id()?;
+            let head = view.id();
             let mut unsearched = BTreeSet::new();
             let mut arguments = Vec::new();
             let mut notices: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();

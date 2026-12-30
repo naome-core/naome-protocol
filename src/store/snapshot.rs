@@ -45,8 +45,12 @@ impl std::ops::Deref for SnapshotView {
 pub struct Snapshot {
     #[serde(rename = "manifest")]
     view: SnapshotView,
+    // Snapshot owns an immutable manifest. A free-standing Manifest is mutable
+    // and must still derive its commitment from its current bytes on every call.
     #[serde(skip)]
-    pub(crate) inherited_access: Vec<Id>,
+    commitment: Id,
+    #[serde(skip)]
+    inherited_access: Vec<Id>,
 }
 impl std::ops::Deref for Snapshot {
     type Target = SnapshotView;
@@ -69,6 +73,7 @@ impl Manifest {
             Ok(())
         })?;
         Ok(Snapshot {
+            commitment: self.id()?,
             view: SnapshotView {
                 manifest: self,
                 objects,
@@ -84,7 +89,7 @@ impl Snapshot {
         &self.manifest
     }
     pub fn id(&self) -> Result<Id> {
-        self.manifest.id()
+        Ok(self.commitment)
     }
 
     pub(crate) fn records(&self) -> impl Iterator<Item = Id> + '_ {
@@ -133,7 +138,7 @@ enum InventoryView<'a> {
 pub(crate) struct InventoryReader<'a> {
     pub(crate) archive: &'a Archive,
     view: InventoryView<'a>,
-    head: Cell<Option<Id>>,
+    head: Id,
     pub(super) tree: RefCell<Tree<'a>>,
     // The pinned roots are immutable. Never cache a permission or a withdrawal decision.
     pub(super) proofs: RefCell<BTreeMap<Id, Option<super::custody::Head>>>,
@@ -188,18 +193,26 @@ impl ReadBudget {
 
 impl<'a> InventoryReader<'a> {
     pub(crate) fn materialized(archive: &'a Archive, snapshot: &'a Snapshot) -> Self {
-        Self::new(archive, InventoryView::Materialized(snapshot))
+        Self::new(
+            archive,
+            snapshot.commitment,
+            InventoryView::Materialized(snapshot),
+        )
     }
 
-    pub(crate) fn paged(archive: &'a Archive, manifest: Manifest) -> Self {
-        Self::new(archive, InventoryView::Paged(manifest))
+    pub(super) fn paged(archive: &'a Archive, manifest: Manifest) -> Result<Self> {
+        Ok(Self::new(
+            archive,
+            manifest.id()?,
+            InventoryView::Paged(manifest),
+        ))
     }
 
-    fn new(archive: &'a Archive, view: InventoryView<'a>) -> Self {
+    fn new(archive: &'a Archive, head: Id, view: InventoryView<'a>) -> Self {
         Self {
             archive,
             view,
-            head: Cell::new(None),
+            head,
             tree: RefCell::new(Tree::new(&archive.db)),
             proofs: RefCell::default(),
         }
@@ -212,15 +225,8 @@ impl<'a> InventoryReader<'a> {
         }
     }
 
-    pub(crate) fn id(&self) -> Result<Id> {
-        // Only the immutable commitment is reusable. Every read still
-        // checks the current grant and each enclosing horizon.
-        if let Some(head) = self.head.get() {
-            return Ok(head);
-        }
-        let head = self.manifest().id()?;
-        self.head.set(Some(head));
-        Ok(head)
+    pub(crate) fn id(&self) -> Id {
+        self.head
     }
 
     pub(crate) fn member_count(&self) -> usize {
@@ -269,19 +275,17 @@ impl<'a> InventoryReader<'a> {
     }
 
     /// Carry this enclosing view's read constraints into a separately committed inner cut.
-    pub(crate) fn inherit_access_into(&self, inner: &mut Snapshot) -> Result<()> {
+    fn nested(&self, mut inner: Snapshot) -> Snapshot {
         inner.inherited_access = self.enclosing_heads().to_vec();
-        let scope = self.id()?;
-        if !inner.inherited_access.contains(&scope) {
-            inner.inherited_access.push(scope);
+        if !inner.inherited_access.contains(&self.head) {
+            inner.inherited_access.push(self.head);
         }
-        Ok(())
+        inner
     }
 
     pub(crate) fn linked_snapshot(&self, id: Id) -> Result<Snapshot> {
-        let mut snapshot = Manifest::decode(id, &self.resolve(id)?.0)?.load(&self.archive.db)?;
-        self.inherit_access_into(&mut snapshot)?;
-        Ok(snapshot)
+        let manifest = Manifest::decode(id, &self.resolve(id)?.0)?;
+        Ok(self.nested(manifest.load(&self.archive.db)?))
     }
 
     /// A study may refer to a separately admitted cutoff or to a manifest
@@ -289,10 +293,7 @@ impl<'a> InventoryReader<'a> {
     /// the current permissions before returning the cutoff to any caller.
     pub(crate) fn committed_cut(&self, id: Id) -> Result<Snapshot> {
         let snapshot = match self.archive.head(id) {
-            Ok(mut snapshot) => {
-                self.inherit_access_into(&mut snapshot)?;
-                snapshot
-            }
+            Ok(snapshot) => self.nested(snapshot),
             Err(error) if error.downcast_ref() == Some(&ArchiveError::UnknownSnapshot) => {
                 self.linked_snapshot(id)?
             }
@@ -305,6 +306,7 @@ impl<'a> InventoryReader<'a> {
         Ok(snapshot)
     }
 
+    /// Resolve a linked receipt inventory using only evidence in the caller's view.
     pub(crate) fn receipt_horizon(&self, id: Id) -> Result<Snapshot> {
         let snapshot = self.linked_snapshot(id)?;
         ensure!(
@@ -407,8 +409,7 @@ impl<'a> InventoryReader<'a> {
                 NotVisible("missing access descriptor")
             );
         }
-        let head = self.id()?;
-        self.require_scope(head, id, access, point_read, false)?;
+        self.require_scope(self.head, id, access, point_read, false)?;
         for &scope in self.enclosing_heads() {
             // A point grant at an enclosing horizon cannot authorize a different one.
             self.require_scope(scope, id, access, false, true)?;
@@ -548,7 +549,7 @@ impl<'a> InventoryReader<'a> {
         mut budget: usize,
         mut visit: impl FnMut(Id) -> Result<bool>,
     ) -> Result<Option<UnscannedRecords>> {
-        let head = self.id()?;
+        let head = self.head;
         let mut last = after
             .map(|cursor| cursor.resume(head, |id| self.contains(id)))
             .transpose()?;
@@ -598,7 +599,7 @@ impl Archive {
         pin: impl Into<Inventory<'a>>,
     ) -> Result<InventoryReader<'a>> {
         match pin.into() {
-            Inventory::Head(head) => Ok(InventoryReader::paged(self, self.active_manifest(head)?)),
+            Inventory::Head(head) => InventoryReader::paged(self, self.active_manifest(head)?),
             Inventory::Snapshot(snapshot) => Ok(InventoryReader::materialized(self, snapshot)),
         }
     }
@@ -966,11 +967,6 @@ impl Archive {
             .manifest()
     }
 
-    /// Resolve a linked receipt inventory using only evidence in the caller's view.
-    pub(crate) fn receipt_horizon(&self, view: &Snapshot, id: Id) -> Result<Snapshot> {
-        InventoryReader::materialized(self, view).receipt_horizon(id)
-    }
-
     pub(super) fn registered_head(&self, id: Id) -> Result<bool> {
         self.exists("SELECT 1 FROM heads WHERE id=?", [id])
     }
@@ -1139,7 +1135,7 @@ mod tests {
         let public = Id::blob(crate::profile::PUBLIC);
         let sample = archive.blob(b"protected sample", public)?.id;
         let method = archive.blob(b"shared method", public)?.id;
-        let mut sealed = archive.snapshot("precommitment", Default::default())?;
+        let sealed = archive.snapshot("precommitment", Default::default())?;
         let pin = archive.with_writer(|| {
             archive.seal_ids(
                 "review",
@@ -1151,7 +1147,7 @@ mod tests {
         })?;
         let review = archive.head(pin)?;
         assert_eq!(review.objects, sealed.objects);
-        InventoryReader::materialized(&archive, &review).inherit_access_into(&mut sealed)?;
+        let sealed = InventoryReader::materialized(&archive, &review).nested(sealed);
         assert!(archive.resolve(&sealed, sample, "read").is_err());
         assert_eq!(archive.resolve(&sealed, method, "read")?, b"shared method");
         Ok(())

@@ -9,7 +9,6 @@ use crate::{
         dependency_correction::{
             CorrectionImpact, CorrectionKeys, admitted_corrections, correction_keys,
         },
-        rebuild_receipt,
         usage::{EvidenceUse, MeasurementUse},
     },
     store::{AccessUse, Archive, InventoryReader, Snapshot},
@@ -323,7 +322,7 @@ struct Reviewer<'a> {
     trust: ReviewTrust,
     checked_at: u64,
     // A bounded working set for the most recently replayed historical inventory.
-    historical: Option<(Id, Snapshot, ReadInventory)>,
+    historical: Option<(Snapshot, ReadInventory)>,
 }
 
 impl<'a> Reviewer<'a> {
@@ -415,8 +414,8 @@ impl<'a> Reviewer<'a> {
 
     fn validate(&mut self, ex: &Case) -> Result<(Axes<'a>, origin::Verified, IdSet)> {
         let request = self.request;
-        let store = self.after.reader.archive;
-        let after = self.after.snapshot;
+        let horizon = &self.after.reader;
+        let store = horizon.archive;
 
         let receipt_id = ex.receipt;
         let condition = ex.condition;
@@ -445,23 +444,25 @@ impl<'a> Reviewer<'a> {
         );
         let receipt_head = receipt.one("snapshot")?;
         let controlled = self.release().is_some();
-        let (_, historical, inventory) = match &mut self.historical {
-            Some(view) if view.0 == receipt_head => view,
+        let (historical, inventory) = match &mut self.historical {
+            Some(view) if view.0.id()? == receipt_head => view,
             slot => {
-                let cut = store.receipt_horizon(after, receipt_head)?;
+                let cut = horizon.receipt_horizon(receipt_head)?;
                 // A controlled release needs its own historical notice scan, even
                 // for a receipt whose evaluation stopped before reaching a witness.
                 let inventory = if controlled {
-                    ReadInventory::load(store, &cut, true, |_, _| {})?
+                    ReadInventory::load(
+                        &InventoryReader::materialized(store, &cut),
+                        true,
+                        |_, _| {},
+                    )?
                 } else {
                     ReadInventory::for_replay()
                 };
-                slot.insert((receipt_head, cut, inventory))
+                slot.insert((cut, inventory))
             }
         };
-        let rebuilt = rebuild_receipt(
-            store,
-            historical,
+        let rebuilt = InventoryReader::materialized(store, historical).rebuild_receipt(
             receipt_head,
             original,
             &receipt,
@@ -510,7 +511,6 @@ impl<'a> Reviewer<'a> {
             .calculations()
             .flat_map(|c| c.source_reads.keys().copied())
             .collect();
-        let horizon = &self.after.reader;
         let mut active = ReviewInputs::default();
         let mut walk = |view: &ReviewView<'_>, roots: &[Id], cutoff: bool| {
             view.reader.walk_sources(
@@ -592,7 +592,7 @@ impl<'a> Reviewer<'a> {
             if original.current_at.is_some() {
                 original.current_at = Some(self.checked_at);
             }
-            let trace = assess_with_inventory(store, after, &original, &mut trust.inventory);
+            let trace = assess_with_inventory(horizon, &original, &mut trust.inventory);
             let current = &trace.receipt;
             ensure!(
                 current.horizon_complete
@@ -733,8 +733,7 @@ impl Archive {
                 correction_keys: correction_keys(&policy)?,
                 policy,
                 inventory: ReadInventory::load(
-                    self,
-                    &horizon,
+                    &after.reader,
                     request.standing == ReviewStanding::Current,
                     |id, doc| {
                         if let Some(head) = heads.get_mut(&id)

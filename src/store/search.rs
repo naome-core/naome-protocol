@@ -209,7 +209,7 @@ impl Archive {
         let filter = filter.local()?;
         self.with_inventory(pin, |view| {
             let mut page = super::Page {
-                head: view.id()?,
+                head: view.id(),
                 ids: vec![],
                 after: None,
                 examined: 0,

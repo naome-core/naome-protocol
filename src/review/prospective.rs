@@ -242,7 +242,7 @@ pub(super) fn witnesses(
     };
     let before = &cutoff.view;
     let trust = &review.trust;
-    let (_, historical, historical_inventory) = review
+    let (historical, historical_inventory) = review
         .historical
         .as_ref()
         .context("missing receipt inventory")?;

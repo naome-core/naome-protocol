@@ -51,7 +51,7 @@ pub use question::{
 pub use replay::{
     AssessmentScope, InvalidReceipt, Reassessment, ReassessmentLimits, ReceiptReplay,
 };
-pub(crate) use replay::{RebuiltReceipt, native_assessment_query, rebuild_receipt};
+pub(crate) use replay::{RebuiltReceipt, native_assessment_query};
 pub(crate) use reviewed_warrant::ReviewDependencies;
 pub use reviewed_warrant::WarrantReview;
 use std::{
@@ -983,8 +983,8 @@ pub fn assess_with_coverage(
     q: &Query,
 ) -> Result<(Receipt, AssessmentCoverage)> {
     validate_query(q)?;
-    store.with_read_view(|| {
-        let trace = assess_with_inventory(store, s, q, &mut ReadInventory::default());
+    store.with_inventory(s, |view| {
+        let trace = assess_with_inventory(view, q, &mut ReadInventory::default());
         Ok((trace.receipt, trace.coverage))
     })
 }
@@ -1069,12 +1069,11 @@ struct Assessment {
 }
 
 pub(crate) fn assess_with_inventory(
-    store: &Archive,
-    s: &Snapshot,
+    view: &InventoryReader<'_>,
     q: &Query,
     inventory: &mut ReadInventory,
 ) -> Trace {
-    assess_in(&InventoryReader::materialized(store, s), q, inventory, None).trace
+    assess_in(view, q, inventory, None).trace
 }
 
 fn assess_in(

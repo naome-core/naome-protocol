@@ -571,7 +571,9 @@ impl Admission<'_> {
         // A supplement can finish an earlier selection. Count only previous
         // ordinary admissions at this pin, never a point read or matching bytes
         // from a different horizon. The input report still describes this file.
-        let prior = known.then(|| super::InventoryReader::paged(self.dst, manifest.clone()));
+        let prior = known
+            .then(|| super::InventoryReader::paged(self.dst, manifest.clone()))
+            .transpose()?;
         let mut reconstruct = true;
         manifest.members(&self.src.db, |id| {
             self.limits.charge(0)?;
