@@ -3,6 +3,9 @@
 Run python3 tools/examples/strategies.py target/release/nao --panels 8.
 A panel has one shared pilot error and five held-out tasks. The controller
 reveals one reading per decision. The second archive checks the reports.
+Use --first-panel to reserve disjoint panels for a later evaluation. Counts
+of CLI calls and reply bytes cover both laboratories including setup, pilot,
+exchange and verification. They exclude files written by the CLI.
 This is a protocol exercise, without models or a physical experiment.
 """
 
@@ -155,14 +158,16 @@ def run(nao, directory, domain, panel, arm):
             counts["replications"] += int(replicated)
             counts["reveals"] += report["reported"]["reveals"]
             counts["selection_operations"] += finding["calculation"]["operations"]
+    counts["full_run_cli_calls"] = lab.calls + peer.calls
+    counts["full_run_cli_reply_bytes"] = lab.reply_bytes + peer.reply_bytes
     return counts, previous
 
 
-def compare(nao, domain, panels):
+def compare(nao, domain, panels, first_panel=1):
     totals = {arm: Counter() for arm in ARMS}
     differences = []
     histories = []
-    for panel in range(1, panels + 1):
+    for panel in range(first_panel, first_panel + panels):
         rows = {}
         for arm in ARMS:
             with tempfile.TemporaryDirectory() as work:
@@ -188,8 +193,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("nao", type=Path)
     parser.add_argument("--panels", type=int, default=1)
+    parser.add_argument("--first-panel", type=int, default=1)
     args = parser.parse_args()
-    if args.panels < 1:
-        parser.error("supply at least one panel")
-    print(json.dumps({domain: compare(args.nao.resolve(), domain, args.panels)
+    if args.panels < 1 or args.first_panel < 1:
+        parser.error("supply a positive first panel and panel count")
+    print(json.dumps({domain: compare(args.nao.resolve(), domain, args.panels, args.first_panel)
                       for domain in DOMAINS}, indent=2))

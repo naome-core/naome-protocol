@@ -18,11 +18,14 @@ def edge(role, target, qualifier=""):
 class Lab:
     def __init__(self, binary, directory, file):
         self.binary, self.directory, self.file = binary, directory, file
+        self.calls = self.reply_bytes = 0
 
     def call(self, *args, data=None, status="complete"):
         raw = json.dumps(data).encode() if data is not None else None
         command = [self.binary, "--full-ids", "--db", self.file, *args]
         run = subprocess.run(command, cwd=self.directory, input=raw, capture_output=True, timeout=60)
+        self.calls += 1
+        self.reply_bytes += len(run.stdout) + len(run.stderr)
         frame = json.loads(run.stderr if run.returncode else run.stdout)
         if frame["status"] != status:
             raise ValueError((args[0], frame))
