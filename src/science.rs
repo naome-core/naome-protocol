@@ -548,6 +548,8 @@ pub(crate) struct Engine<'a> {
     /// A completed computation may legitimately return Some(Value::Unknown).
     operands: BTreeMap<Id, Option<Value>>,
     contexts: IdSet,
+    /// Only a reproduced report binds a decision link on an observation.
+    reported: Option<&'a IdSet>,
     // A projected series can supply different declared types to several parameters.
     groups: BTreeMap<(Id, Id), Rc<Vec<Value>>>,
     registers: Vec<Value>,
@@ -574,6 +576,7 @@ impl<'a> Engine<'a> {
             inspected_only: BTreeSet::new(),
             operands: BTreeMap::new(),
             contexts: BTreeSet::new(),
+            reported: None,
             groups: BTreeMap::new(),
             registers: Vec::new(),
             budget,
@@ -852,6 +855,11 @@ impl<'a> Engine<'a> {
             return Ok(value.clone());
         }
         let mut links = self.study_bindings(doc)?;
+        if self.reported.is_some_and(|reports| reports.contains(&id))
+            && links.optional("decision")?.is_some()
+        {
+            self.spend(1)?;
+        }
         let value = match doc.kind {
             Kind::Mapping => self.mapped(id, doc, &mut links, depth + 1)?,
             Kind::Derivation if links.contains("audit-source") => {

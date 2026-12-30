@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct RuleInputs<'a> {
     named: &'a BTreeMap<String, Id>,
     used: BTreeSet<&'a str>,
+    pub(crate) reported: Option<&'a super::IdSet>,
 }
 
 impl<'a> RuleInputs<'a> {
@@ -19,6 +20,7 @@ impl<'a> RuleInputs<'a> {
         let mut inputs = Self {
             named,
             used: BTreeSet::new(),
+            reported: None,
         };
         let result = run(&mut inputs)?;
         check_record(inputs.used.len() == named.len())?;
@@ -52,6 +54,7 @@ pub(crate) fn decision_rule(
         budget,
     )
     .reading(reader);
+    engine.reported = inputs.reported;
     let program = if question.kind == crate::profile::Kind::Derivation {
         ensure!(
             issuer.as_ref().is_none_or(|i| i.selectors.contains(&rule)),

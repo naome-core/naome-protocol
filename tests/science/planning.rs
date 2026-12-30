@@ -341,6 +341,61 @@ fn two_workflows_for_one_question_resume_after_the_report_and_replay_both_pins()
 }
 
 #[test]
+fn an_explicitly_linked_observation_can_guide_the_next_choice_on_both_peers() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let question = s.put(Kind::Question, json!({"objective":"bound drift"}), vec![])?;
+    let choices = [
+        plan(&s, question, "repeat", "bound drift")?,
+        plan(&s, question, "cross-check", "bound drift")?,
+    ];
+    let rule = s.above(qty, unit, 5)?;
+    let policy = s.policy(None)?;
+    let first = decision(question, rule, s.number(unit, 4)?, choices, None);
+    let at = s.db.snapshot_id("data", Default::default())?;
+    let selected = s.db.investigate(at, policy, &first, WORK)?.events[0].id;
+    let raw = s.db.blob(b"8", s.access)?.id;
+    let read = |action| {
+        s.put(
+            Kind::Occurrence,
+            json!({"value":[8,1]}),
+            vec![
+                link("unit", unit),
+                link("source-input", raw),
+                link("decision", action),
+            ],
+        )
+    };
+    let observation = read(selected)?;
+    let unrelated = read(question)?;
+    let outcome = s.db.snapshot_id("outcome", [at].into())?;
+    let observe = |observation| ResearchStep::Observe {
+        decision: selected,
+        observation,
+    };
+    rounds::blocked(&s.db, outcome, policy, &observe(unrelated), WORK, None)?;
+    let (cut, report) = rounds::transfer(&s.db, outcome, policy, &observe(observation), WORK)?;
+    // The bare link has no authority in a fresh branch or an ordinary calculation.
+    let detached = decision(question, rule, observation, choices, None);
+    rounds::blocked(&s.db, cut, policy, &detached, WORK, None)?;
+    assert!(s.db.compute(cut, policy, observation, None, WORK).is_err());
+    let follow = decision(
+        question,
+        rule,
+        observation,
+        choices,
+        Some(report.events[1].id),
+    );
+    let (after, verified) = rounds::transfer(&s.db, cut, policy, &follow, WORK)?;
+    assert_eq!(verified.events[..2], report.events);
+    assert!(
+        matches!(&verified.events[2].finding, ResearchResult::Selected{plan,calculation}
+        if *plan==choices[1] && calculation.sources.contains(&(observation,raw)))
+    );
+    assert_eq!(s.db.revisit(after, policy, selected, WORK)?, report);
+    Ok(())
+}
+
+#[test]
 fn decisions_require_usable_evidence_even_after_a_successful_replay() -> Result<()> {
     use support::fixture::{public_key, sign};
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;

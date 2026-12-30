@@ -79,9 +79,12 @@ def example(nao, directory):
     peer = Lab(nao, directory, "replication.nao")
     definitions, unit, rules = thresholds(sender, [5, 2])
 
-    def value(n):
+    def value(n, action=None):
         raw = sender.blob(str(n).encode())
-        return sender.record("occurrence", dict(value=[n, 1]), [edge("source-input", raw), edge("unit", unit)])
+        links = [edge("source-input", raw), edge("unit", unit)]
+        if action is not None:
+            links.append(edge("decision", action))
+        return sender.record("occurrence", dict(value=[n, 1]), links)
 
     policies = [sender.call("science", "admit", "-", data=dict(receiver=who, definitions=definitions))
                 for who in ("proposer", "independent recipient")]
@@ -119,8 +122,21 @@ def example(nao, directory):
     evaluated = sender.call("science", "investigate", sender.seal(), policies[0], "-", data=condition)
     if evaluated["events"][0]["finding"]["calculation"]["value"] != {"type": "truth", "value": True}:
         raise ValueError("the observed repeat must trigger reassessment")
+    # The second branch explicitly binds the reading to its own earlier decision.
+    other = choices[1]["events"][0]["id"]
+    linked = value(1, other)
+    report = sender.call("science", "investigate", sender.seal(), policies[0], "-",
+                         data=dict(step="observe", decision=other, observation=linked))
+    continuation = choose(rules[1], linked)
+    continuation["previous"] = report["events"][-1]["id"]
+    later = sender.call("science", "investigate", sender.seal(), policies[0], "-", data=continuation)
+    last = later["events"][-1]
+    if last["finding"]["plan"] != plans["false"]:
+        raise ValueError("the new measurement should change the next action")
     final = sender.seal()
     sender.exchange(peer, final)
+    if peer.call("science", "revisit", final, policies[1], last["id"]) != later:
+        raise ValueError("the second workflow changed in transit")
     resumed = peer.call("science", "revisit", final, policies[1], decision)
     if resumed != outcome or resumed["state"] != "continue":
         raise ValueError("missing report at the recipient")
@@ -130,7 +146,8 @@ def example(nao, directory):
     branch = revision["events"][-1]["id"]
     if peer.call("science", "revisit", final, policies[1], branch) != revision:
         raise ValueError("the revised question must preserve its basis")
-    return dict(head=final, decision=decision, reassessment=triggered, report=resumed["events"][-1]["id"], revision=branch,
+    return dict(head=final, decision=decision, reassessment=triggered, report=resumed["events"][-1]["id"],
+                revision=branch, continuation=last["id"],
                 choices=[c["events"][0]["finding"]["plan"] for c in choices], state=resumed["state"])
 
 

@@ -647,28 +647,36 @@ impl Work {
                 rule,
                 alternatives,
                 inputs,
-                previous,
                 ..
             } => {
                 let target = get(question)?;
                 ensure!(target.kind == Kind::Question, Problem::Invalid);
-                match previous {
-                    Some(prior) => {
-                        let event = get(prior)?;
-                        if event.has_role("original-question") {
-                            ensure!(event.one("question")? == *question, Problem::Invalid);
-                        } else {
-                            let observation = event.one("observation").context(Problem::Invalid)?;
-                            let action = get(&event.one("decision")?)?;
-                            ensure!(
-                                action.one("question")? == *question
-                                    && inputs.values().any(|id| *id == observation),
-                                Problem::Invalid
-                            );
-                        }
+                let valid = match history {
+                    [] => !target.has_role("revised-from"),
+                    [
+                        ..,
+                        ResearchEvent {
+                            finding:
+                                ResearchResult::Revised {
+                                    question: revised, ..
+                                },
+                            ..
+                        },
+                    ] => revised == question,
+                    [
+                        ..,
+                        choice,
+                        ResearchEvent {
+                            finding: ResearchResult::Reported { observation },
+                            ..
+                        },
+                    ] => {
+                        matches!(&choice.request, ResearchStep::Choose { question: source, .. } if source == question)
+                            && inputs.values().any(|id| id == observation)
                     }
-                    None => ensure!(!target.has_role("revised-from"), Problem::Invalid),
-                }
+                    _ => false,
+                };
+                ensure!(valid, Problem::Invalid);
                 for id in alternatives.values() {
                     let plan = get(id)?;
                     strategy::action(plan, *question, target)?;
@@ -677,7 +685,15 @@ impl Work {
                     json!({"question":target.fields,
                     "alternatives": alternatives.iter().map(|(k,id)|(k,&docs[id].fields)).collect::<BTreeMap<_,_>>()})
                 };
+                let reports = history
+                    .iter()
+                    .filter_map(|event| match event.finding {
+                        ResearchResult::Reported { observation } => Some(observation),
+                        _ => None,
+                    })
+                    .collect();
                 let calculation = RuleInputs::bind(inputs, |inputs| {
+                    inputs.reported = Some(&reports);
                     self.reproduce(policy, issuer, budget, |grants, allowance| {
                         science::decision_rule(
                             &docs,
