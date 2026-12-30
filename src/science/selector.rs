@@ -33,6 +33,17 @@ pub(super) fn cites_profile(qualifier: &str, profile: Id) -> bool {
 type Comparison<'a> = dyn FnMut(Id, &Json, &Document) -> Result<bool> + 'a;
 pub(crate) struct SelectorRule<'a>(RefCell<Box<Comparison<'a>>>);
 
+impl Engine<'_> {
+    /// Comparing two recomputed results requires the same independent
+    /// authorization as comparing the portions of a source used as evidence.
+    pub(super) fn selector(&mut self, method: Id) -> Result<std::rc::Rc<super::program::Program>> {
+        ensure!(self.grants.selectors.contains(&method), Unadmitted(method));
+        let rule = self.function(method, 0)?;
+        rule.signature.parameters_for(None)?;
+        Ok(rule)
+    }
+}
+
 impl<'a> SelectorRule<'a> {
     pub fn bind(
         view: EvidenceView<'a, '_>,
@@ -49,12 +60,8 @@ impl<'a> SelectorRule<'a> {
             notice,
             budget,
         );
-        ensure!(
-            engine.grants.selectors.contains(&method),
-            Unadmitted(method)
-        );
-        let definition = engine.function(method, 0)?;
-        let parameters = definition.signature.parameters_for(None)?;
+        let definition = engine.selector(method)?;
+        let parameters = definition.signature.parameters.as_slice();
         let compare: Box<Comparison<'a>> = match *parameters {
             [(_, kind), (_, other)] if kind == other => {
                 let correction = engine.reported(kind, &scope.selector, 0)?;

@@ -20,7 +20,11 @@ pub(crate) fn decision_rule(
 ) -> Result<Calculation> {
     let mut engine =
         Engine::new(docs, super::Grants::read(policy)?, question, budget).reading(reader);
-    let program = engine.function(rule, 0)?;
+    let program = if question.kind == crate::profile::Kind::Derivation {
+        engine.selector(rule)?
+    } else {
+        engine.function(rule, 0)?
+    };
     if question.kind == crate::profile::Kind::Plan {
         let method = match (
             question.unqualified("method")?,

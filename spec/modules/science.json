@@ -539,6 +539,7 @@
         },
         "investigation": {
           "condition_role": "trigger",
+          "effect_authorization": "compare-selector",
           "input": "ResearchStep",
           "output": "ResearchTrace",
           "record": "investigate",
@@ -916,6 +917,7 @@
     "investigation": {
       "check": "Bind a Plan with exactly one unqualified method or comparison, plus trigger links to Boolean programs qualified by distinct labels. Each label names a nonblank explanation field on the Plan. Require at most max_items triggers and named evidence inputs. Record plan, then input links in parameter name order, policy, the selected rule and snapshot. Bind the rule and method under the recipient grants. Bind the trigger inputs as for choose, supplying {plan,trigger} with plan fields for an unbound context. Use need_evidence for absent operands or an unknown value. Store checked with the rule ID, its explanation and the full Boolean calculation. True means the named condition holds, false that it does not. This is a separate observation of a condition. It neither executes a plan nor changes the earlier result.",
       "choose": "Anchor on a Question. Link question, rule, optional previous-step, then input and alternative groups, each qualified by its sorted label. Require a nonblank reason, distinct alternative Plan IDs, one or more alternatives and at most max_items per group. Plans share subject, scope and question and preserve any pinned objective exactly. A continuation binds the preceding observation as an input and keeps the question. Require every named input exactly once. An otherwise unbound document parameter context receives the question fields and alternative fields keyed by label as {question,alternatives}. Run the admitted program and retain its Calculation. Select by Boolean text true or false, vocabulary term or JSON string, matched literally to an alternative. An unknown value leaves the choice open.",
+      "consequence": "Anchor on the original Derivation. Link notice, signature, before, after and rule. Use corrections.rules.selectors.consequence. Keep the notice in every successful reproduction and retain reassess, even if the effect is false. For every investigation include all signed input corrections under the selected recipient policy to any premise, in addition to the ordinary notice scan. An effect record may be issued in the presence of its own correction only. Other steps never dismiss that correction.",
       "cost": "Limit each request to the evaluation step ceiling. Charge one shared allowance for current records, loaded dependency nodes including source blobs, historical members on every nested cut, checked events and executed operations. Each event also limits a dependency walk and each interpreter run by its saved budget. Share the standard read byte limit with fresh permissions at each cut. Refuse an incomplete scan. These are bounded research chains, not an external job scheduler.",
       "event": "Record an investigation/1 Decision with the subject and scope of its anchor, fields method, budget, request (ResearchStep) and finding (ResearchResult). After the step links add policy and any selected plan, then snapshot. Each link has an empty qualifier unless specified. The snapshot is the input inventory, outside its own membership. Require the complete read closure for the derived grant. Seal before resuming. Decisions linked to a snapshot convey read access only.",
       "observe": "Anchor on the verified choice. Link decision and observation. Require a same-context Occurrence with a source-input absent as an observation from the choice cut. Any decision link must name that choice. An execution report must be observed. Reported outcomes do not prove physical execution. The choice ID is the external action key. Identical deposits on a pin are idempotent. At the selected current cut, revisit the unique linked report when present, reject ambiguity, and never execute any plan. A previous report for a different observation cannot be silently replaced.",
@@ -3580,6 +3582,22 @@
               "calculation": {
                 "$ref": "#/$defs/Calculation"
               },
+              "result": {
+                "const": "effect"
+              }
+            },
+            "required": [
+              "calculation",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              },
               "explanation": {
                 "type": "string"
               },
@@ -3722,6 +3740,38 @@
               "plan",
               "trigger",
               "inputs",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "after": {
+                "$ref": "#/$defs/Id"
+              },
+              "before": {
+                "$ref": "#/$defs/Id"
+              },
+              "notice": {
+                "$ref": "#/$defs/Id"
+              },
+              "rule": {
+                "$ref": "#/$defs/Id"
+              },
+              "signature": {
+                "$ref": "#/$defs/Id"
+              },
+              "step": {
+                "const": "consequence"
+              }
+            },
+            "required": [
+              "notice",
+              "signature",
+              "before",
+              "after",
+              "rule",
               "step"
             ],
             "type": "object"

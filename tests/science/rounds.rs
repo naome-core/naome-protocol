@@ -10,7 +10,12 @@ pub(super) fn transfer(
     budget: usize,
 ) -> Result<(Id, ResearchTrace)> {
     let recorded = db.investigate(head, policy, step, budget)?;
-    assert!(!recorded.is_open(), "{recorded:?}");
+    if let ResearchStep::Consequence { notice, .. } = step {
+        assert!(recorded.is_open());
+        assert_eq!(recorded.notices, [*notice].into());
+    } else {
+        assert!(!recorded.is_open(), "{recorded:?}");
+    }
     let id = recorded.events.last().unwrap().id;
     let sealed = db.snapshot_id("hand-off", [head].into())?;
     let directory = tempfile::tempdir()?;

@@ -893,3 +893,146 @@ fn an_auditor_sees_both_sequences_and_preserves_the_reported_value() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn material_effects_recompute_both_results_without_dismissing_the_correction() -> Result<()> {
+    use crate::support::fixture::{public_key, sign};
+    use naome_protocol::investigation::{ResearchResult, ResearchState, ResearchStep};
+    use naome_protocol::science::Value as Scientific;
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let threshold = s.above(qty, unit, 2)?;
+    let magnitude = s.program(
+        &[("x", qty)],
+        json!({"type":"method","steps":[{"op":"input","name":"x"}]}),
+        vec![link("result-type", qty)],
+    )?;
+    let anomaly=s.program(&[("x",qty)],json!({"type":"method","steps":[{"op":"input","name":"x"},{"op":"subtract","left":0,"right":0}]}),vec![link("result-type",qty)])?;
+    let (changed, unknown) = {
+        let mut rule = |decision| {
+            s.program(
+                &[("before", qty), ("after", qty)],
+                json!({
+            "type":"rule","steps":[{"op":"input","name":"before"},{"op":"input","name":"after"},
+            {"op":"equal","left":0,"right":1},decision]}),
+                vec![],
+            )
+        };
+        (
+            rule(json!({"op":"not","input":2}))?,
+            rule(json!({"op":"decide","when":2,"support":2,"refute":2}))?,
+        )
+    };
+    let old = s.number(unit, 4)?;
+    let mut policy = Permissions {
+        selectors: vec![changed, unknown],
+        ..Default::default()
+    }
+    .document("reader", &s.definitions)?;
+    policy.fields.insert(
+        "input_correction_keys".into(),
+        json!({SCOPE:{(old.to_string()):[public_key(9)]}}),
+    );
+    policy
+        .fields
+        .insert("keys".into(), json!({"notice":[public_key(9)]}));
+    let reader = s.db.document(&policy, s.access)?;
+    let withheld = s.correction_policy(old, Default::default())?;
+    let derive = |method, x| {
+        s.put(
+            Kind::Derivation,
+            json!({}),
+            vec![link("method", method), named("input", "x", x)],
+        )
+    };
+    let direct = derive(magnitude, old)?;
+    let difference = derive(anomaly, old)?;
+    let other = derive(magnitude, s.number(unit, 8)?)?;
+    let q = s.query(threshold, direct, reader)?;
+    let independent = s.query(threshold, other, reader)?;
+    let first = s.db.snapshot_id("prior", Default::default())?;
+    let (assessment, prior) = s.db.assess_and_deposit(first, &q)?;
+    assert_eq!(prior.result, Some(Standing::Supported));
+    let revised = s.number(unit, 1)?;
+    let correction = s.put(
+        Kind::Notice,
+        json!({"action":"correct-input","reason":"transposed sample"}),
+        vec![
+            link("source-version", old),
+            link("replacement", revised),
+            link("evidence", revised),
+        ],
+    )?;
+    let signature = sign(&s.db, correction, SCOPE, "input-correction", 9)?;
+    let incorrect = sign(&s.db, correction, SCOPE, "input-correction", 8)?;
+    let next = derive(magnitude, revised)?;
+    let stable = derive(anomaly, revised)?;
+    let head = s.db.snapshot_id("correction", [first].into())?;
+    let step = |before, after, rule, signature| ResearchStep::Consequence {
+        notice: correction,
+        signature,
+        before,
+        after,
+        rule,
+    };
+    let mut last = None;
+    for (before, after, rule, result) in [
+        (direct, next, changed, Scientific::Truth { value: true }),
+        (
+            difference,
+            stable,
+            changed,
+            Scientific::Truth { value: false },
+        ),
+        (difference, stable, unknown, Scientific::Unknown),
+    ] {
+        let request = step(before, after, rule, signature);
+        let (sealed, trace) = rounds::transfer(&s.db, head, reader, &request, 10000)?;
+        let event = &trace.events[0];
+        let ResearchResult::Effect { ref calculation } = event.finding else {
+            panic!()
+        };
+        assert_eq!(trace.state, ResearchState::Reassess);
+        assert_eq!(calculation.value, result);
+        for id in [before, after] {
+            assert_eq!(
+                calculation.derivations[&id],
+                s.db.compute(head, reader, id, None, 10000)?.value
+            );
+        }
+        last = Some((sealed, event.id));
+    }
+    for (policy, request) in [
+        (reader, step(direct, stable, changed, signature)),
+        (reader, step(direct, next, changed, incorrect)),
+        (withheld, step(direct, next, changed, signature)),
+        (reader, step(direct, other, changed, signature)),
+    ] {
+        assert!(s.db.investigate(head, policy, &request, 10000).is_err());
+    }
+    let mut required = q.clone();
+    required.required_notices = vec![correction];
+    let affected = checked(&s.db, head, &required, Standing::Unresolved)?;
+    assert!(affected.visible_notices.contains(&correction));
+    checked(&s.db, head, &independent, Standing::Supported)?;
+    assert!(s.db.replay_local_assessment(assessment)?.matches);
+    let (sealed, pin) = last.unwrap();
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, sealed)?;
+    peer.withdraw(Id::blob(b"1"))?;
+    assert_eq!(
+        peer.revisit(sealed, reader, pin, 10000)?.state,
+        ResearchState::NeedEvidence
+    );
+    let withdrawn = s.withdraw(old, "sample lost")?;
+    sign(&s.db, withdrawn, SCOPE, "notice", 9)?;
+    let after = s.db.snapshot_id("withdrawn", [sealed].into())?;
+    let trace = s.db.investigate(
+        after,
+        reader,
+        &step(difference, stable, changed, signature),
+        10000,
+    )?;
+    assert!(trace.events.is_empty());
+    assert_eq!(trace.notices, [withdrawn, correction].into());
+    Ok(())
+}

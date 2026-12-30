@@ -1,0 +1,4 @@
+kind: change
+body: A recipient can recompute the effect of a signed input replacement under an independently authorized rule. Both derivations and the notice remain visible even when the comparison reports no change.
+custom:
+  area: Scientific corrections

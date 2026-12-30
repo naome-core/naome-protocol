@@ -1,7 +1,10 @@
 //! A decision is a reproducible selection, never an instruction to execute.
 //! The archived decision ID is the stable key for an external worker.
 use crate::{
-    evaluation::{MAX_EVALUATION_STEPS, ReadInventory},
+    evaluation::{
+        EvidenceView, MAX_EVALUATION_STEPS, ReadInventory,
+        dependency_correction::{DependencyCorrection, correction_keys},
+    },
     prelude::*,
     profile::{link, qualified_link},
     science::{self, Calculation, Problem},
@@ -37,6 +40,8 @@ exact_enum! {
             #[serde(deserialize_with = "unique_json::named")]
             inputs: BTreeMap<String, Id>,
         },
+        /// Measure the effect of replacing an operand. This cannot clear a notice.
+        Consequence { notice: Id, signature: Id, before: Id, after: Id, rule: Id },
         /// A new Question documents its own reason, evidence and predecessor.
         Revise { previous: Id, question: Id },
     }
@@ -49,6 +54,7 @@ exact_enum! {
     pub enum ResearchResult {
         Selected { plan: Id, calculation: Box<Calculation> },
         Reported { observation: Id },
+        Effect { calculation: Box<Calculation> },
         Checked { rule: Id, explanation: String, calculation: Box<Calculation> },
         Revised { original: Id, question: Id, evidence: IdSet, reason: String },
     }
@@ -116,7 +122,7 @@ impl ResearchStep {
             Self::Choose { previous, .. } => *previous,
             Self::Observe { decision, .. } => Some(*decision),
             Self::Revise { previous, .. } => Some(*previous),
-            Self::Check { .. } => None,
+            Self::Check { .. } | Self::Consequence { .. } => None,
         }
     }
 
@@ -180,6 +186,19 @@ impl ResearchStep {
                 );
                 Ok(links)
             }
+            Self::Consequence {
+                notice,
+                signature,
+                before,
+                after,
+                rule,
+            } => Ok(vec![
+                link("notice", *notice),
+                link("signature", *signature),
+                link("before", *before),
+                link("after", *after),
+                link("rule", *rule),
+            ]),
             Self::Revise { previous, question } => Ok(vec![
                 link("previous-step", *previous),
                 link("question", *question),
@@ -201,6 +220,7 @@ struct Work {
     policy: Id,
     records: ReadInventory,
     premises: IdSet,
+    corrections: BTreeMap<Id, Id>,
 }
 
 impl Work {
@@ -229,7 +249,16 @@ impl Work {
             Ok(true)
         })?;
         ensure!(more.is_none(), Problem::Budget);
+        let keys = correction_keys(&recipient)?;
+        let corrections = EvidenceView {
+            horizon: view,
+            inventory: &records,
+        }
+        .signed_corrections(&keys, None)
+        .map(|(id, _, doc)| Ok((id, doc.one("source-version")?)))
+        .collect::<Result<_>>()?;
         Ok(Self {
+            corrections,
             left,
             bytes,
             recipient,
@@ -249,6 +278,11 @@ impl Work {
                     .may_have_authority(*id, &keys, Default::default())
             })
             .map(|(id, _, _)| id)
+            .chain(
+                self.corrections
+                    .iter()
+                    .filter_map(|(&id, source)| self.premises.contains(source).then_some(id)),
+            )
             .collect())
     }
 
@@ -256,6 +290,7 @@ impl Work {
         let notices = self.notices()?;
         let state = match events.first().map(|e| &e.finding) {
             _ if !notices.is_empty() => ResearchState::Reassess,
+            Some(ResearchResult::Effect { .. }) => ResearchState::Reassess,
             Some(ResearchResult::Selected { .. }) => ResearchState::AwaitReport,
             Some(
                 ResearchResult::Reported { .. }
@@ -451,6 +486,47 @@ impl Work {
                     },
                 )
             }
+            ResearchStep::Consequence {
+                notice,
+                signature,
+                before,
+                after,
+                rule,
+            } => {
+                let correction = get(notice)?;
+                let prior = get(before)?;
+                let source = DependencyCorrection::substitution(correction, prior, get(after)?)?;
+                ensure!(
+                    self.corrections.get(notice) == Some(&source),
+                    Problem::Invalid
+                );
+                let inputs = [("before".to_owned(), *before), ("after".to_owned(), *after)].into();
+                let calculation = self.reproduce(policy, issuer, budget, |grants, allowance| {
+                    let keys = correction_keys(grants)?;
+                    let trust = keys
+                        .get(&correction.scope)
+                        .and_then(|set| set.get(&source))
+                        .context(Problem::Invalid)?;
+                    get(signature)?
+                        .attested_by(
+                            *notice,
+                            &correction.scope,
+                            "input-correction",
+                            Some(&trust.0),
+                        )
+                        .context(Problem::Invalid)?;
+                    science::decision_rule(
+                        &docs,
+                        &mut (view, &mut bytes),
+                        grants,
+                        prior,
+                        (*rule, &inputs),
+                        || json!({"correction":correction.fields}),
+                        allowance,
+                    )
+                })?;
+                (prior, ResearchResult::Effect { calculation })
+            }
             ResearchStep::Revise { previous, question } => {
                 let revision = get(question)?;
                 let event = get(previous)?;
@@ -600,7 +676,10 @@ impl Archive {
                     None => vec![],
                 };
                 let (doc, finding) = work.build(&view, policy, step, budget)?;
-                if !work.notices()?.is_empty() {
+                let notices = work.notices()?;
+                if !notices.is_empty()
+                    && !matches!(step, ResearchStep::Consequence {notice,..} if notices.len()==1 && notices.contains(notice))
+                {
                     return work.report(events);
                 }
                 if let ResearchStep::Observe { decision, .. } = step

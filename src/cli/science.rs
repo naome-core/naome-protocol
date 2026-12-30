@@ -190,7 +190,7 @@ pub(super) fn capabilities() -> serde_json::Value {
             "max_chunk_bytes":MAX_VALUE_BYTES,"policy_field":"require_source_bytes"
         },
         "investigation":{"record":"investigate","verify":"revisit","input":"ResearchStep","output":"ResearchTrace","standing":false,
-            "condition_role":crate::comparison::TRIGGER},
+            "condition_role":crate::comparison::TRIGGER,"effect_authorization":SELECTOR_ROLE},
         "generate":{"command":"propose","question_parameter":"question","output":"json_plan_fields",
             "integer_estimates":crate::profile::integer_estimates()},
         "machine_role": MACHINE_ROLE,

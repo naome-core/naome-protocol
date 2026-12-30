@@ -525,18 +525,22 @@
         "rule": "member"
       },
       "ResearchStep": {
+        "after": "member",
         "alternatives": {
           "$values": "member"
         },
+        "before": "member",
         "decision": "member",
         "inputs": {
           "$values": "member"
         },
+        "notice": "member",
         "observation": "member",
         "plan": "member",
         "previous": "member",
         "question": "member",
-        "rule": "member"
+        "rule": "member",
+        "signature": "member"
       },
       "ResearchTrace": {
         "events": [

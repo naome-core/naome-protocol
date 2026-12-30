@@ -106,6 +106,39 @@ impl<'a> DependencyCorrection<'a> {
         active.frontier.is_empty().then_some(active.visited)
     }
 
+    /// Only the cited operand changes. A different method or an extra
+    /// premise would confound a comparison of the two derived results.
+    pub(crate) fn substitution(
+        notice: &Document,
+        before: &Document,
+        after: &Document,
+    ) -> Result<Id> {
+        use crate::science::Problem::Invalid;
+        ensure!(
+            Self::is_correction(notice)
+                && before.kind == Kind::Derivation
+                && before.scope == notice.scope
+                && before.same_context(after)
+                && before.unqualified("method")?.is_some()
+                && notice.unqualified("evidence")?.is_some(),
+            Invalid
+        );
+        let source = notice.unqualified("source-version")?.context(Invalid)?;
+        let replacement = notice.unqualified("replacement")?.context(Invalid)?;
+        ensure!(
+            source != replacement && before.links_to("input", source),
+            Invalid
+        );
+        let mut expected = before.clone();
+        for edge in &mut expected.inputs {
+            if edge.role == "input" && edge.target == source {
+                edge.target = replacement;
+            }
+        }
+        ensure!(&expected == after, Invalid);
+        Ok(source)
+    }
+
     /// A failed or unavailable comparison leaves the signed correction in
     /// force. It can never count as a proof of disjointness.
     pub(super) fn bind(
@@ -355,7 +388,7 @@ impl<'a> EvidenceView<'a, '_> {
 
     /// Keep a signed amendment of a definition or its sources from justifying
     /// another correction's exclusion. Never recursively run the other selector.
-    pub(super) fn signed_corrections<'b>(
+    pub(crate) fn signed_corrections<'b>(
         &'b self,
         keys: &'b CorrectionKeys,
         inputs: Option<&'b IdSet>,
