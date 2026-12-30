@@ -225,9 +225,12 @@ def verify(nao, directory, version):
     (directory / "Messung µ.txt").write_bytes(reading)
     object_id = run("blob", "Messung µ.txt")["id"]
     head = run("snapshot", "release smoke", "--root", object_id)
+    if run("status")["archive"]["full_snapshot"] is not None:
+        raise ValueError("packaged CLI treated a root selection as a full working snapshot")
+    working = run("snapshot", "release workspace")
     local = json.loads(invoke("status", stdout=subprocess.PIPE, check=True).stdout)
-    name = local["data"]["archive"]["full_snapshot"]["id"]
-    if name == head or run("refs", "--snapshots", name) != [head]:
+    latest = local["data"]["archive"]["full_snapshot"]
+    if not latest or latest["id"] == working or run("refs", "--snapshots", latest["id"]) != [working]:
         raise ValueError("packaged CLI failed to resolve its working snapshot")
     for label, selection in [("study", ()), ("point", ("--member", object_id))]:
         receiver = f"{label} receiver.nao"
