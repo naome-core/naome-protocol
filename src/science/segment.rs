@@ -86,16 +86,13 @@ impl Checkpoints {
             };
             ensure!(*earlier == plan, Invalid);
             let (requirements, steps, nodes) = self.0.get(input).context(Invalid)?;
-            ensure!(
-                calculation.granted_by(&author, docs, requirements.limits),
-                Invalid
-            );
+            ensure!(calculation.permitted(&author, docs, requirements), Invalid);
             if contributions.contains(&previous.id) {
                 ensure!(missing.remove(input), SelectionMismatch);
                 engine
                     .operands
                     .insert(*input, Some(calculation.value.clone()));
-                engine.trace.include_cost(calculation)?;
+                engine.trace.include_cost(calculation, &engine.grants)?;
                 engine.operation_limit = engine.operation_limit.min(*steps);
                 engine.result_limit = engine.result_limit.min(*nodes);
                 consumed = consumed.checked_add(*read_bytes).context(Budget)?;
@@ -122,12 +119,7 @@ impl Checkpoints {
         let value = engine.data(part, 0)?;
         ensure!(value.closed(), Pending);
         let limits = (engine.operation_limit, engine.result_limit);
-        let mut nodes = super::MAX_RESULT_NODES;
-        let (calculation, required) = engine.finish_bounded(value, &mut nodes)?;
-        ensure!(
-            calculation.granted_by(&author, docs, required.limits),
-            Invalid
-        );
+        let (calculation, required) = engine.finish_issued(value, Some(&author))?;
         ensure!(
             self.0
                 .insert(part, (required, limits.0, limits.1))
@@ -151,7 +143,7 @@ impl Checkpoints {
 impl Calculation {
     /// Carry forward only meters. Evidence, admissions and source checks
     /// stay with the step that produced them, available in the event list.
-    fn include_cost(&mut self, input: &Self) -> Result<()> {
+    fn include_cost(&mut self, input: &Self, local: &Grants) -> Result<()> {
         self.operations = self
             .operations
             .checked_add(input.operations)
@@ -162,7 +154,7 @@ impl Calculation {
             .context(Limit)?;
         for (&id, m) in &input.machines {
             let total = self.machines.entry(id).or_insert(MachineUse {
-                limit: m.limit,
+                limit: *local.machines.get(&id).context(UnapprovedMachine(id))?,
                 calls: 0,
                 transitions: 0,
             });
@@ -172,7 +164,7 @@ impl Calculation {
         }
         for (&id, w) in &input.wasm {
             let total = self.wasm.entry(id).or_insert(WasmUse {
-                limit: w.limit,
+                limit: *local.wasm.get(&id).context(UnapprovedModule(id))?,
                 calls: 0,
                 fuel: 0,
                 peak_pages: 0,
@@ -181,6 +173,7 @@ impl Calculation {
             ensure!(total.fuel <= total.limit.fuel, ModuleLimit(id));
             total.calls += w.calls;
             total.peak_pages = total.peak_pages.max(w.peak_pages);
+            ensure!(total.peak_pages <= total.limit.pages, ModuleMemory(id));
         }
         Ok(())
     }

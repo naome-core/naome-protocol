@@ -388,7 +388,7 @@ impl InventoryReader<'_> {
         request: &Comparison,
         sealed: &Snapshot,
         keys: &BTreeSet<PublicKey>,
-        (policy, grants): (Id, Option<&Document>),
+        (policy, grants): (Id, Option<science::Policies<'_>>),
         rule: ComparisonRule,
         work: &mut TrialWork,
     ) -> Result<(Document, science::Calculation)> {
@@ -469,7 +469,10 @@ impl InventoryReader<'_> {
             local = self
                 .read_bounded(policy, &mut work.bytes)
                 .context(Problem::Unavailable(policy))?;
-            &local
+            science::Policies {
+                receiver: &local,
+                issuer: None,
+            }
         };
         let (calculation, output) =
             registration.compare(&before, self, grants, &plan, observations, work)?;

@@ -1346,6 +1346,56 @@ fn an_import_can_be_inspected_without_being_admitted_or_executed() -> Result<()>
     rejects(run(call, no_execution), Problem::UnapprovedModule(trap))?;
     rejects(run(malformed, local), Problem::Incompatible)?;
     checked(&s.db, head, &query, Standing::Supported)?;
+
+    // An independent laboratory may have approved more of the inspected
+    // definitions. Preserve the issuer's omissions and reject false grants.
+    use naome_protocol::investigation::ResearchStep;
+    let available = policy(&s.definitions, false)?;
+    let strict_modules = policy(&s.definitions, true)?;
+    let denied_premise = policy(&s.selected(Some(premise)), false)?;
+    let plan = s.put(
+        Kind::Plan,
+        json!({"operations":1000,"read_bytes":0}),
+        vec![link("calculation", actual)],
+    )?;
+    let pin = s.db.snapshot_id("different approvals", [head].into())?;
+    let step = ResearchStep::Compute {
+        plan,
+        part: actual,
+        contributions: Default::default(),
+    };
+    let (sealed, trace) = rounds::transfer(&s.db, pin, local, &step, 10000)?;
+    let id = trace.events[0].id;
+    assert_eq!(s.db.revisit(sealed, available, id, 10000)?, trace);
+    assert!(s.db.revisit(sealed, strict_modules, id, 10000).is_err());
+    let mut invalid = Vec::new();
+    for (policy, omissions) in [(strict_modules, vec![]), (denied_premise, vec![premise])] {
+        let mut changed = s.db.read(sealed, id, "read")?;
+        changed
+            .inputs
+            .iter_mut()
+            .find(|e| e.role == "policy")
+            .unwrap()
+            .target = policy;
+        let finding = changed.fields.get_mut("finding").unwrap()["calculation"]
+            .as_object_mut()
+            .unwrap();
+        if omissions.is_empty() {
+            finding.remove("unadmitted_imports");
+        } else {
+            finding.insert("unadmitted_imports".into(), json!(omissions));
+        }
+        invalid.push(s.db.document(&changed, s.access)?);
+    }
+    let later = s.db.snapshot_id("invalid issuers", [sealed].into())?;
+    for id in invalid {
+        assert_eq!(
+            s.db.revisit(later, available, id, 10000)
+                .unwrap_err()
+                .downcast::<Problem>()?,
+            Problem::Invalid
+        );
+    }
     Ok(())
 }
 

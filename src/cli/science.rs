@@ -39,6 +39,7 @@ pub(super) enum Command {
         budget: usize,
     },
     /// Reproduce a research chain and check for a completed action before resuming.
+    /// Use local execution limits, verify the issuer's grants and retain them in the result.
     #[command(add = Contract::read("ResearchTrace"))]
     Revisit {
         head: super::HeadRef,

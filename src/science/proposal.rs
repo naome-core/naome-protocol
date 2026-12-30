@@ -38,15 +38,25 @@ use anyhow::{Context, Result, bail, ensure};
 pub(crate) fn decision_rule(
     docs: &Documents,
     reader: &mut dyn super::source::SourceReader,
-    policy: &Document,
+    policies: super::Policies<'_>,
     question: &Document,
     (rule, inputs): (Id, &mut RuleInputs<'_>),
     context: impl FnOnce() -> serde_json::Value,
     budget: usize,
 ) -> Result<Calculation> {
-    let mut engine =
-        Engine::new(docs, super::Grants::read(policy)?, question, budget).reading(reader);
+    let issuer = policies.issuer.map(super::Grants::read).transpose()?;
+    let mut engine = Engine::new(
+        docs,
+        super::Grants::read(policies.receiver)?,
+        question,
+        budget,
+    )
+    .reading(reader);
     let program = if question.kind == crate::profile::Kind::Derivation {
+        ensure!(
+            issuer.as_ref().is_none_or(|i| i.selectors.contains(&rule)),
+            Unadmitted(rule)
+        );
         engine.selector(rule)?
     } else {
         engine.function(rule, 0)?
@@ -76,7 +86,7 @@ pub(crate) fn decision_rule(
     })?;
     let value = engine.run_bound(&program, &args, 0)?;
     check_type(value.closed() || value == super::Value::Unknown)?;
-    engine.finish(value)
+    Ok(engine.finish_issued(value, issuer.as_deref())?.0)
 }
 
 impl super::Value {

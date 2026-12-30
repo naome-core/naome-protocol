@@ -18,7 +18,7 @@ impl Registration {
         self,
         sealed: &InventoryReader<'_>,
         horizon: &InventoryReader<'_>,
-        policy: &Document,
+        policies: super::Policies<'_>,
         plan: &Document,
         observations: Observations<'_>,
         work: &mut TrialWork,
@@ -61,7 +61,7 @@ impl Registration {
         let visited = limit - remaining;
         let mut engine = Engine::new(
             &docs,
-            super::Grants::read(policy)?,
+            super::Grants::read(policies.receiver)?,
             plan,
             budget.min(work.left - visited),
         );
@@ -148,7 +148,8 @@ impl Registration {
             ensure!(choice.is_object(), InvalidStudySelection);
             Some(choice)
         };
-        let calculation = engine.finish(metric)?;
+        let issuer = policies.issuer.map(super::Grants::read).transpose()?;
+        let (calculation, _) = engine.finish_issued(metric, issuer.as_deref())?;
         work.charge(visited + calculation.operations)?;
         Ok((calculation, result))
     }

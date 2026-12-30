@@ -339,7 +339,7 @@ fn exercise(d: Discipline) -> Result<()> {
                 (
                     id,
                     WasmGrant {
-                        fuel: 5_000_000,
+                        fuel: 6_000_000,
                         pages: 2,
                     },
                 )
@@ -348,6 +348,12 @@ fn exercise(d: Discipline) -> Result<()> {
         ..Default::default()
     };
     let mut acceptance = permissions.document("reader", &recipient.definitions)?;
+    let mut restricted = permissions;
+    restricted.wasm[0].1.fuel = 1;
+    let limited = db.document(
+        &restricted.document("limited", &recipient.definitions)?,
+        recipient.access,
+    )?;
     assert_eq!(
         acceptance.fields["keys"]["trial-controller"],
         json!([public_key(4)])
@@ -402,6 +408,12 @@ fn exercise(d: Discipline) -> Result<()> {
     let (sealed, accepted) = &decisions[0];
     let id = accepted.events[0].id;
     assert_eq!(db.revisit(*sealed, policy, id, WORK)?, *accepted);
+    assert_eq!(
+        db.revisit(*sealed, limited, id, WORK)
+            .unwrap_err()
+            .downcast::<Problem>()?,
+        Problem::ModuleLimit(check)
+    );
     let next = d.example(&recipient, tag, 27)?;
     let invalid = [
         d.example(&recipient, tag, 3)?,

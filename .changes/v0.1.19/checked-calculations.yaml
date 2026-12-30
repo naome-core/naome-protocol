@@ -1,4 +1,4 @@
 kind: change
-body: Agents can resume a calculation at an archived method result and combine independently checked contributions. Operations, source reads and interpreter limits accumulate within the original plan.
+body: Agents can resume a calculation at an archived method result and combine independently checked contributions. Operations, source reads and interpreter charges accumulate within the original plan. A receiver can reproduce the work under different limits while retaining each issuer’s recorded grants.
 custom:
   area: Scientific computation

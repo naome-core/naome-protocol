@@ -209,6 +209,10 @@ fn no_split_resets_the_contract_or_the_recipients_machine_allowance() -> Result<
     assert_eq!(json!(calculation.value)["value"], json!([8, 1]));
     assert_eq!(calculation.machines[&machine].transitions, 5);
     assert_eq!(calculation.machines[&machine].calls, 2);
+    let extra = admit(6)?;
+    let pin = s.db.snapshot_id("replay", Default::default())?;
+    assert_eq!(s.db.revisit(pin, extra, last(&ok, true).0, RUN)?, ok);
+    assert!(s.db.revisit(pin, less, last(&ok, true).0, RUN).is_err());
     assert!(ops > 0 && bytes >= 2);
     assert_eq!(last(&perform(exact, ops, bytes)?, true).1, calculation);
     assert_eq!(
@@ -261,6 +265,44 @@ fn portable_fuel_and_the_tightest_definition_profile_follow_the_partial_result()
     assert_eq!(combined.value, single.value);
     assert_eq!(combined.wasm[&module].fuel, needed);
     assert_eq!(combined.wasm[&module].calls, 2);
+    // Each producer has a different ceiling. A consumer reproduces the actual
+    // charges against its own budget and preserves all three original grants.
+    let contract = plan(&s, root, 1000, 1024)?;
+    let issued = s.db.snapshot_id("issued", Default::default())?;
+    assert_eq!(
+        s.db.revisit(issued, generous, last(&checked, true).0, RUN)?,
+        checked
+    );
+    let issue = |policy, input| -> Result<_> {
+        Ok(last(
+            &s.db
+                .investigate(issued, policy, &part(contract, input, &[]), RUN)?,
+            false,
+        )
+        .0)
+    };
+    let issued_a = issue(generous, a)?;
+    let issued_b = issue(exact, b)?;
+    let joined = s.db.snapshot_id("mixed limits", [issued].into())?;
+    let request = part(contract, root, &[issued_a, issued_b]);
+    let (after, bounded) = rounds::transfer(&s.db, joined, exact, &request, RUN)?;
+    assert_eq!(last(&bounded, true).1, combined);
+    assert_eq!(
+        s.db.revisit(after, generous, last(&bounded, true).0, RUN)?,
+        bounded
+    );
+    assert_eq!(
+        s.db.investigate(joined, less, &request, RUN)
+            .unwrap_err()
+            .downcast::<Problem>()?,
+        Problem::ModuleLimit(module)
+    );
+    let mut altered = s.db.read(joined, issued_a, "read")?;
+    altered.fields.get_mut("finding").unwrap()["calculation"]["wasm"][module.to_string()]["limit"]
+        ["fuel"] = json!(needed);
+    let altered_id = s.db.document(&altered, s.access)?;
+    let another = s.db.snapshot_id("wrong allowance", [after].into())?;
+    assert!(s.db.revisit(another, exact, altered_id, RUN).is_err());
     assert_eq!(
         join(&s, root, [a, b], less, 1000, 1024)
             .unwrap_err()

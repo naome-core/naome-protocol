@@ -505,22 +505,22 @@ impl Work {
         })
     }
 
-    /// Recompute with both grants. Reproduction never grants a receiver the
-    /// author's authority or a fresh allowance for another computation.
+    fn policies<'a>(&'a self, policy: Id, issuer: &'a Document) -> science::Policies<'a> {
+        science::Policies {
+            receiver: &self.recipient,
+            issuer: (self.policy != policy).then_some(issuer),
+        }
+    }
+
     fn reproduce(
         &mut self,
         policy: Id,
         issuer: &Document,
         budget: usize,
-        mut run: impl FnMut(&Document, usize) -> Result<Calculation>,
+        run: impl FnOnce(science::Policies<'_>, usize) -> Result<Calculation>,
     ) -> Result<Box<Calculation>> {
-        let calculation = run(&self.recipient, budget.min(self.left))?;
+        let calculation = run(self.policies(policy, issuer), budget.min(self.left))?;
         self.charge(calculation.operations)?;
-        if self.policy != policy {
-            let original = run(issuer, budget.min(self.left))?;
-            self.charge(original.operations)?;
-            ensure!(original == calculation, Problem::ConclusionMismatch);
-        }
         Ok(Box::new(calculation))
     }
 
@@ -735,19 +735,21 @@ impl Work {
                 let inputs = [("before".to_owned(), *before), ("after".to_owned(), *after)].into();
                 let calculation = RuleInputs::bind(&inputs, |inputs| {
                     self.reproduce(policy, issuer, budget, |grants, allowance| {
-                        let keys = correction_keys(grants)?;
-                        let trust = keys
-                            .get(&correction.scope)
-                            .and_then(|set| set.get(&source))
-                            .context(Problem::Invalid)?;
-                        get(signature)?
-                            .attested_by(
-                                *notice,
-                                &correction.scope,
-                                "input-correction",
-                                Some(&trust.0),
-                            )
-                            .context(Problem::Invalid)?;
+                        for author in [Some(grants.receiver), grants.issuer].into_iter().flatten() {
+                            let keys = correction_keys(author)?;
+                            let trust = keys
+                                .get(&correction.scope)
+                                .and_then(|set| set.get(&source))
+                                .context(Problem::Invalid)?;
+                            get(signature)?
+                                .attested_by(
+                                    *notice,
+                                    &correction.scope,
+                                    "input-correction",
+                                    Some(&trust.0),
+                                )
+                                .context(Problem::Invalid)?;
+                        }
                         science::decision_rule(
                             &docs,
                             &mut (view, &mut bytes),

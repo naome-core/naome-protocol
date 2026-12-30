@@ -436,14 +436,22 @@ impl Calculation {
         Ok(())
     }
 
-    /// Check the permissions actually used, without executing any program under the issuer's policy.
-    fn granted_by(&self, issuer: &Grants, docs: &Documents, required: ScienceLimits) -> bool {
-        issuer.limits.covers(required)
+    /// Test actual work against an independent grant. A larger declared
+    /// ceiling in a previous receipt neither authorizes nor consumes work.
+    fn permitted(&self, issuer: &Grants, docs: &Documents, required: &Requirements) -> bool {
+        issuer.limits.covers(required.limits)
             && self
                 .definitions
                 .difference(&issuer.definitions)
-                .eq(&self.unadmitted_imports)
-            && (!issuer.require_all_imports || self.unadmitted_imports.is_empty())
+                .all(|id| !issuer.require_all_imports && required.inspected_only.contains(id))
+            && self.definitions.iter().all(|id| {
+                !issuer.require_all_imports && required.inspected_only.contains(id)
+                    || issuer.wasm.contains_key(id)
+                    || !docs
+                        .get(id)
+                        .and_then(|d| d.fields.get("definition"))
+                        .is_some_and(|d| d["type"] == "wasm")
+            })
             && self.require_sources(issuer).is_ok()
             && self.mappings.keys().all(|id| issuer.mappings.contains(id))
             && self
@@ -455,12 +463,15 @@ impl Calculation {
                 .values()
                 .all(|&id| issuer.execution.check(docs, id).is_ok())
             && self.machines.iter().all(|(id, usage)| {
-                issuer.machines.get(id) == Some(&usage.limit) && usage.transitions <= usage.limit
+                issuer
+                    .machines
+                    .get(id)
+                    .is_some_and(|&n| usage.transitions <= n)
             })
             && self.wasm.iter().all(|(id, usage)| {
-                issuer.wasm.get(id) == Some(&usage.limit)
-                    && usage.fuel <= usage.limit.fuel
-                    && usage.peak_pages <= usage.limit.pages
+                issuer.wasm.get(id).is_some_and(|grant| {
+                    usage.fuel <= grant.fuel && usage.peak_pages <= grant.pages
+                })
             })
     }
 
@@ -473,13 +484,21 @@ impl Calculation {
         docs: &Documents,
         requirements: &Requirements,
     ) -> bool {
-        // The grant is policy-specific. Compare every charged counter by program ID.
         let machine = |(&id, m): (&Id, &MachineUse)| (id, m.calls, m.transitions);
         let wasm = |(&id, m): (&Id, &WasmUse)| (id, m.calls, m.fuel, m.peak_pages);
-        self.granted_by(issuer, docs, requirements.limits)
+        self.permitted(issuer, docs, requirements)
             && self
-                .unadmitted_imports
-                .is_subset(&requirements.inspected_only)
+                .definitions
+                .difference(&issuer.definitions)
+                .eq(&self.unadmitted_imports)
+            && self
+                .machines
+                .iter()
+                .all(|(id, m)| issuer.machines.get(id) == Some(&m.limit))
+            && self
+                .wasm
+                .iter()
+                .all(|(id, w)| issuer.wasm.get(id) == Some(&w.limit))
             && self.value == checked.value
             && self.definitions == checked.definitions
             && self.assumptions == checked.assumptions
@@ -499,6 +518,13 @@ impl Calculation {
                 .eq(checked.machines.iter().map(machine))
             && self.wasm.iter().map(wasm).eq(checked.wasm.iter().map(wasm))
     }
+}
+
+/// The selected local policy and the distinct policy of an imported event.
+#[derive(Clone, Copy)]
+pub(crate) struct Policies<'a> {
+    pub receiver: &'a Document,
+    pub issuer: Option<&'a Document>,
 }
 
 /// Local facts for checking the issuer, never supplied by a receipt.
@@ -634,6 +660,33 @@ impl<'a> Engine<'a> {
     fn finish(self, value: Value) -> Result<Calculation> {
         let mut remaining = MAX_RESULT_NODES;
         Ok(self.finish_bounded(value, &mut remaining)?.0)
+    }
+
+    /// Only the receiver supplies runtime limits. Reconstruct the historical
+    /// grant fields after checking the measured work against the issuer too.
+    fn finish_issued(
+        self,
+        value: Value,
+        issuer: Option<&Grants>,
+    ) -> Result<(Calculation, Requirements)> {
+        let docs = self.docs;
+        let mut nodes = MAX_RESULT_NODES;
+        let (mut calculation, required) = self.finish_bounded(value, &mut nodes)?;
+        if let Some(author) = issuer {
+            ensure!(calculation.permitted(author, docs, &required), Invalid);
+            calculation.unadmitted_imports = calculation
+                .definitions
+                .difference(&author.definitions)
+                .copied()
+                .collect();
+            for (id, meter) in &mut calculation.machines {
+                meter.limit = author.machines[id];
+            }
+            for (id, meter) in &mut calculation.wasm {
+                meter.limit = author.wasm[id];
+            }
+        }
+        Ok((calculation, required))
     }
 
     fn finish_bounded(

@@ -35,38 +35,36 @@ impl Work {
         budget: usize,
     ) -> Result<Trial> {
         let registered = self.horizon(view, trial.sealed_head)?;
-        let mut evaluate = |grants: &Document| {
-            let keys = grants.role_keys()?;
-            let controllers = keys
-                .get("trial-controller")
+        let policies = self.policies(policy, issuer);
+        let mut controllers = policies
+            .receiver
+            .role_keys()?
+            .remove("trial-controller")
+            .context(UntrustedTrialController)?;
+        if let Some(author) = policies.issuer {
+            let accepted = author
+                .role_keys()?
+                .remove("trial-controller")
                 .context(UntrustedTrialController)?;
-            let allowance = budget.min(self.left);
-            let mut work = TrialWork::bounded(allowance, &self.bytes);
-            let (result, calculation) = view.comparison(
-                trial,
-                &registered,
-                controllers,
-                (policy, Some(grants)),
-                ComparisonRule::DefinedStudy,
-                &mut work,
-            )?;
-            self.left -= allowance - work.left;
-            Ok::<_, anyhow::Error>((result, calculation, work.protected, work.reported))
-        };
-        let (result, calculation, protected, reported) = evaluate(&self.recipient)?;
-        if policy != self.policy {
-            let (issued, original, ..) = evaluate(issuer)?;
-            ensure!(
-                result == issued && calculation == original,
-                Problem::ConclusionMismatch
-            );
+            controllers.retain(|key| accepted.contains(key));
         }
+        let allowance = budget.min(self.left);
+        let mut work = TrialWork::bounded(allowance, &self.bytes);
+        let (result, calculation) = view.comparison(
+            trial,
+            &registered,
+            &controllers,
+            (policy, Some(policies)),
+            ComparisonRule::DefinedStudy,
+            &mut work,
+        )?;
+        self.left -= allowance - work.left;
         Ok(Trial {
             result,
             calculation: Box::new(calculation),
             registered,
-            protected,
-            reported,
+            protected: work.protected,
+            reported: work.reported,
         })
     }
 
