@@ -1158,43 +1158,58 @@ fn reconstructed_backlinks_do_not_widen_a_partially_admitted_parent() -> Result<
 
 #[test]
 fn incomplete_or_damaged_postings_do_not_certify_an_empty_result() -> Result<()> {
+    verify_index_fallback(|_, _| request(json!({"text":{"term":"essential"}})))
+}
+
+#[test]
+fn failed_probes_discard_the_index_for_following_graph_reads() -> Result<()> {
+    verify_index_fallback(|writer, id| {
+        // A readable owner under its own grant needs the search projection
+        // for reverse lookup. A failed text probe must abandon that root too.
+        let grant = writer
+            .blob(
+                br#"{"purposes":["read","observe"],"version":1}"#,
+                Id::blob(PUBLIC),
+            )?
+            .id;
+        let owner = writer.document(
+            &Document::new(
+                Kind::Plan,
+                "owner",
+                "lab",
+                json!({}),
+                vec![link("uses", id)],
+            )?,
+            grant,
+        )?;
+        request(json!({"all": [
+            {"text": {"term": "essential"}},
+            {"link": {"direction": "in", "role": "uses", "filter": {"id": owner}}}
+        ]}))
+    })
+}
+
+fn verify_index_fallback(query: impl FnOnce(&Archive, Id) -> Result<SearchQuery>) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("faults.nao");
     let writer = Archive::open(&path)?;
     let id = record(&writer, Kind::Occurrence, "essential", json!({}), vec![])?;
-    // A readable owner under its own grant needs the search projection
-    // for reverse lookup. A failed text probe must abandon that root too.
-    let grant = writer
-        .blob(
-            br#"{"purposes":["read","observe"],"version":1}"#,
-            Id::blob(PUBLIC),
-        )?
-        .id;
-    let owner = writer.document(
-        &Document::new(
-            Kind::Plan,
-            "owner",
-            "lab",
-            json!({}),
-            vec![link("uses", id)],
-        )?,
-        grant,
-    )?;
-    let via = request(json!({"all":[
-        {"text":{"term":"essential"}},
-        {"link":{"direction":"in","role":"uses","filter":{"id":owner}}}
-    ]}))?;
+    let mut query = query(&writer, id)?;
     for n in 0..55 {
         record(&writer, Kind::Plan, &format!("row{n}"), json!({}), vec![])?;
     }
     let head = writer.snapshot_id("repair", Default::default())?;
     let other = writer.snapshot_id("alternate", Default::default())?;
     let db = Archive::open_for_read(&path)?;
-    let query = request(json!({"text":{"term":"essential"}}))?;
     writer.index_search(head, false)?;
-    let reference = db.search(head, &via, None)?;
-    assert_eq!(reference.index, SearchIndex::Ready);
+    query.scan = true;
+    let reference = db.search(head, &query, None)?;
+    assert_eq!(reference.index, SearchIndex::Bypassed);
     assert_eq!(ids(&reference.hits), [id].into());
+    query.scan = false;
+    let indexed_page = db.search(head, &query, None)?;
+    assert_eq!(indexed_page.index, SearchIndex::Ready);
+    assert_eq!(indexed_page.hits, reference.hits);
     let indexed = std::fs::read(&path)?;
     for rebuild in [false, true] {
         writer.index_search(head, rebuild)?;
@@ -1227,9 +1242,7 @@ fn incomplete_or_damaged_postings_do_not_certify_an_empty_result() -> Result<()>
             (mode, [id].into()),
             "{damage}"
         );
-        let graph = db.search(head, &via, None)?;
-        assert_eq!(graph.index, mode);
-        assert_eq!(json!(graph.hits), json!(reference.hits), "{damage}");
+        assert_eq!(page.hits, reference.hits, "{damage}");
         assert_eq!(before, std::fs::read(&path)?);
     }
     writer.index_search(head, true)?;
