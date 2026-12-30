@@ -388,12 +388,13 @@ impl ForwardedCorrections {
         if argument.argument_method()? != Method::Delegated {
             return None;
         }
-        let receipt = argument.one("receipt").ok()?;
+        let receipt = argument.one(super::ASSESSOR.input).ok()?;
         let document = view.doc(receipt, Kind::Assessment).ok()?;
         if document.one("policy").ok() != Some(view.query.policy) {
             return None;
         }
-        view.signed(receipt, &document.scope, "assessor").ok()?;
+        view.signed(receipt, &document.scope, super::ASSESSOR.signer)
+            .ok()?;
         let transcript = super::replay::delegated_transcript(document).ok()??;
         if !transcript.horizon_complete
             || transcript.argument_evidence.is_empty()

@@ -336,21 +336,15 @@ impl ExpectedEvidence {
         // Each obligation needs a distinct observation. An observation can meet
         // several input subsets, so its first possible assignment is provisional.
         let mut assigned = vec![None; self.checks.len()];
-        let evidence = &receipt.argument_evidence;
         let mut witnesses = Vec::with_capacity(receipt.checks.len());
-        for (index, check) in receipt.checks.iter().enumerate() {
+        for (index, (owner, check)) in receipt.attributed_checks().enumerate() {
             let mut witness = witnesses::witness_check(check).then_some(check);
-            // validate_argument_ranges established disjoint, ordered check ranges.
             if self.checks.iter().any(|required| required.concerns(check)) {
-                let position = evidence.partition_point(|arg| arg.checks.end <= index);
                 let unexpected = || UnexpectedCheck {
                     index,
                     test: check.test.clone(),
                 };
-                let arg = evidence
-                    .get(position)
-                    .filter(|a| a.checks.start <= index)
-                    .ok_or_else(unexpected)?;
+                let arg = owner.ok_or_else(unexpected)?;
                 if !assign(check, &mut assigned, |slot, candidate| {
                     let required = &self.checks[slot];
                     required.argument == arg.argument
@@ -444,10 +438,11 @@ impl ExpectedEvidence {
         if expected.values().map(Vec::len).sum::<usize>() != receipt.branches.len() {
             return Err(BranchCountMismatch { argument: None });
         }
-        for entry in &receipt.argument_evidence {
-            let argument = entry.argument;
+        for view in receipt.arguments() {
+            let view = view.map_err(|_| InvalidArgumentRanges)?;
+            let argument = view.proof.argument;
             let mut remaining = expected.remove(&argument).unwrap_or_default();
-            let branches = &receipt.branches[entry.branches.clone()];
+            let branches = view.branches;
             if remaining.len() != branches.len() {
                 return Err(BranchCountMismatch {
                     argument: Some(argument),

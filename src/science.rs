@@ -1226,6 +1226,12 @@ impl BoundRule<'_> {
             .map(|p| &p.observations)
     }
 
+    /// Only a successfully bound rule can narrow uses to recorded fields.
+    pub(crate) fn recorded(&self) -> Option<(Id, Id, &BTreeSet<String>)> {
+        let roles = &self.observations()?.recorded;
+        (!roles.is_empty()).then_some((self.id, self.argument.one("claim").ok()?, roles))
+    }
+
     pub(crate) fn binding_cost(&self) -> usize {
         self.engine.trace.operations
     }

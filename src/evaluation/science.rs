@@ -1,6 +1,8 @@
 use super::{
     Assessment, AssessmentCoverage, Method, OpenTaskKey, ReceiptBranch, Trace, WarrantBasis,
-    argument_evidence::CaseWarrant, correction::active_inputs, replay::ReportedAssessment,
+    argument_evidence::CaseWarrant,
+    replay::ReportedAssessment,
+    usage::{ASSESSOR, OUTCOME, active_inputs},
 };
 use crate::prelude::*;
 use crate::{
@@ -138,8 +140,8 @@ impl super::EvaluationContext<'_, '_> {
                 !claim.has_role(MEASUREMENT_PROFILE) || claim.measures(),
                 Invalid
             );
-            ensure!(argument.roles("outcome").count() <= MAX_ITEMS, Limit);
-            for id in argument.roles("outcome") {
+            ensure!(argument.roles(OUTCOME.input).count() <= MAX_ITEMS, Limit);
+            for id in argument.roles(OUTCOME.input) {
                 let report = self.doc(id, Kind::Occurrence)?;
                 let coordinates = super::MeasurementUse::from_reading(report);
                 ensure!(
@@ -147,7 +149,7 @@ impl super::EvaluationContext<'_, '_> {
                     OutsideScope
                 );
                 let signature =
-                    self.warrant_signature(id, &claim.scope, "outcome", coordinates, trace)?;
+                    self.warrant_signature(id, &claim.scope, OUTCOME.signer, coordinates, trace)?;
                 trace.receipt.pass(
                     "report authority",
                     "verified the signed observation",
@@ -279,7 +281,7 @@ impl super::EvaluationContext<'_, '_> {
                 );
                 let selected = d.unqualified("interpretation")?.context(Invalid)?;
                 let (signed, _) = self.delegated_assessment(d)?;
-                let sig = self.warrant_signature(signed, scope, "assessor", usage, trace)?;
+                let sig = self.warrant_signature(signed, scope, ASSESSOR.signer, usage, trace)?;
                 trace.receipt.pass(
                     "delegated interpretation",
                     "verified the assessor signature on the selected receipt",
@@ -393,13 +395,14 @@ impl super::EvaluationContext<'_, '_> {
                 && r.branches.len() == checked.branches.len(),
             ConclusionMismatch
         );
-        for (prior, local) in r
-            .argument_evidence
-            .iter_mut()
-            .zip(&checked.argument_evidence)
-        {
-            let recorded = &r.branches[prior.branches.clone()];
-            let verified = local.branches_in(checked)?;
+        for (prior, local) in r.arguments().zip(checked.arguments()) {
+            let prior = prior?;
+            let super::ArgumentView {
+                proof: local,
+                checks,
+                branches: verified,
+            } = local?;
+            let recorded = prior.branches;
             if local.basis == Some(WarrantBasis::Computed) {
                 let id = local.argument;
                 let required = arguments.get(&id).context(ConclusionMismatch)?;
@@ -411,18 +414,26 @@ impl super::EvaluationContext<'_, '_> {
                 ensure!(recorded == verified, ConclusionMismatch);
             }
             // Whole-query checks before the arguments can have different offsets.
-            let checks = &r.checks[prior.checks.clone()];
             ensure!(
-                checks == &checked.checks[local.checks.clone()]
+                prior.checks == checks
                     && checks
                         .iter()
                         .flat_map(|c| &c.inputs)
                         .all(|id| deps.contains(id)),
                 ConclusionMismatch
             );
-            prior.checks = local.checks.clone();
-            ensure!(prior == local, ConclusionMismatch);
         }
+        for (prior, local) in r
+            .argument_evidence
+            .iter_mut()
+            .zip(&checked.argument_evidence)
+        {
+            prior.checks = local.checks.clone();
+        }
+        ensure!(
+            r.argument_evidence == checked.argument_evidence,
+            ConclusionMismatch
+        );
         Ok(())
     }
 

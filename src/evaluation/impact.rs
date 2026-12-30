@@ -1,11 +1,12 @@
 mod calibration_warrants;
 
 use super::{
-    EvidenceView, Method, ReadInventory,
+    EvidenceView, ReadInventory,
     calibration_identity::CalibrationIdentities,
-    correction::{CalibrationLimits, MeasurementUse, Notice},
+    correction::{CalibrationLimits, Notice},
     dependency_correction::{CorrectionImpact, DependencyCorrection, correction_keys},
     inventory::UnscannedRecords,
+    usage::{EvidenceUse, MeasurementUse, RecordedUses, active_inputs},
 };
 use crate::prelude::*;
 use crate::{
@@ -211,9 +212,7 @@ impl InventoryReader<'_> {
         let recorded = selected_policy
             .as_ref()
             .and_then(|p| crate::science::Grants::read(p).ok())
-            .map(|grants| {
-                super::correction::RecordedUses::resolve(docs, docs.keys().copied(), grants, budget)
-            })
+            .map(|grants| RecordedUses::resolve(docs, docs.keys().copied(), grants, budget))
             .unwrap_or_default();
         let calibration = n
             .optional("calibration")
@@ -281,7 +280,6 @@ fn attestation_uses(
     targets: &IdSet,
     policy: Option<&Document>,
 ) -> Result<IdSet> {
-    use crate::science::{ADMISSION_ROLE, CHECKER_ADMISSION, CHECKER_ROLE};
     let mut witnesses = BTreeMap::<Id, BTreeSet<&str>>::new();
     let mut authorities = None;
     for signature in targets.iter().filter_map(|id| docs.get(id)) {
@@ -299,7 +297,7 @@ fn attestation_uses(
                 source.kind,
                 Kind::Assessment | Kind::Occurrence | Kind::Projection
             )
-            || (role == "outcome"
+            || (role == super::usage::OUTCOME.signer
                 && notice.action() == Some("withdraw")
                 && notice.excludes_current_withdrawal(
                     &source.scope,
@@ -325,60 +323,11 @@ fn attestation_uses(
     if witnesses.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let signed = |id, role: Option<&str>| {
-        witnesses
-            .get(&id)
-            .is_some_and(|roles| role.is_none_or(|r| roles.contains(r)))
-    };
-    let affected = |doc: &Document| -> Option<bool> {
-        let uses = |input: &str, role| doc.roles(input).any(|id| signed(id, role));
-        if doc.kind == Kind::Derivation && doc.has_role("interpretation") {
-            return Some(uses("receipt", Some("assessor")));
-        }
-        Some(match doc.argument_method()? {
-            Method::DefinedRule => uses("outcome", Some("outcome")),
-            Method::Delegated => uses("receipt", Some("assessor")),
-            Method::CertifiedHull => uses("projection", Some("projection")),
-            Method::ReviewedWarrant => {
-                let profile = doc.one("warrant-profile").ok();
-                if policy.is_some_and(|p| !p.roles("warrant-profile").any(|id| Some(id) == profile))
-                {
-                    return None;
-                }
-                uses(
-                    "review",
-                    profile.and_then(|id| docs.get(&id)?.text_field("reviewer_role")),
-                )
-            }
-            Method::SignedTests => match policy {
-                None => uses("test", None),
-                Some(p) => {
-                    let rule = p.fields.get("rules")?.get(doc.text_field("rule")?)?;
-                    uses("test", Some(rule.get("role")?.as_str()?))
-                }
-            },
-            Method::Custom => {
-                let id = doc.one(CHECKER_ROLE).ok()?;
-                if policy.is_some_and(|p| {
-                    !p.links_to(CHECKER_ADMISSION, id) || !p.links_to(ADMISSION_ROLE, id)
-                }) {
-                    return None;
-                }
-                let roles = docs.get(&id)?.fields.get("definition")?.get("witnesses")?;
-                doc.links("witness").any(|link| {
-                    roles
-                        .get(&link.qualifier)
-                        .and_then(|r| r.as_str())
-                        .is_some_and(|role| signed(link.target, Some(role)))
-                })
-            }
-        })
-    };
     Ok(docs
         .iter()
         .filter_map(|(&id, doc)| {
             (notice.in_scope(&doc.scope)
-                && affected(doc)?
+                && doc.uses_signature(docs, policy, &witnesses)?
                 && (notice.action() != Some("withdraw")
                     || !notice.excludes_current_withdrawal(
                         &doc.scope,
@@ -391,7 +340,7 @@ fn attestation_uses(
 
 fn trace_notice_impact(
     docs: &Documents,
-    recorded: &super::correction::RecordedUses,
+    recorded: &RecordedUses,
     notice: Notice<'_>,
     initial: &IdSet,
     calibration: Option<&CalibrationLimits<'_>>,
@@ -400,16 +349,6 @@ fn trace_notice_impact(
 ) -> Result<IdSet> {
     let withdrawal = calibration.is_none() && notice.action() == Some("withdraw");
     let lookup = |id| docs.get(&id);
-    let report_exclusions = |id| {
-        let owner = lookup(id)?;
-        let report = MeasurementUse::reports(owner, lookup)?;
-        Some(move |target| {
-            report(target).is_some_and(|binding| {
-                !binding.also_source
-                    && notice.excludes_current_withdrawal(&owner.scope, binding.coordinates)
-            })
-        })
-    };
     let argument_excluded = |id: Id, argument: &Document| {
         if argument.kind != Kind::Argument || linked_uses.contains(&id) {
             return false;
@@ -422,11 +361,11 @@ fn trace_notice_impact(
         if !withdrawal {
             return false;
         }
-        let common = MeasurementUse::for_document(argument, |id| docs.get(&id));
-        if notice.excludes_current_withdrawal(&argument.scope, common) {
+        let usage = EvidenceUse::resolve(Some(argument), |key| docs.get(&key));
+        if notice.excludes_current_withdrawal(&argument.scope, usage.common) {
             return true;
         }
-        let Some(excludes) = report_exclusions(id) else {
+        let Some(excludes) = usage.disjoint_outcomes(notice) else {
             return false;
         };
         let mut exclusions = initial.iter().copied().map(&excludes);
@@ -438,7 +377,7 @@ fn trace_notice_impact(
         }
         // Only a mixed withdrawal needs to distinguish which other targets
         // are reachable. Search the already bounded inventory without I/O.
-        let inputs = super::correction::active_inputs(vec![id], lookup);
+        let inputs = active_inputs(vec![id], lookup);
         initial.intersection(&inputs).copied().all(excludes)
     };
     let mut dependents = BTreeMap::<Id, Vec<(Id, bool)>>::new();
@@ -489,15 +428,13 @@ fn trace_notice_impact(
         {
             direct.insert(id);
         }
-        let reports = std::cell::LazyCell::new(|| report_exclusions(id));
+        let reports = EvidenceUse::new(Some(d), MeasurementUse::default(), lookup);
         let mut imported = BTreeSet::new();
         if withdrawal {
             d.study_imports(docs, &mut imported);
         }
         for edge in d.active_links() {
-            if recorded.repeated(id, edge)
-                || (recorded.fields(id, edge) && !initial.contains(&edge.target))
-            {
+            if !recorded.follows(id, edge, |target| initial.contains(&target)) {
                 continue;
             }
             // A receipt also lists the report as a flat dependency. Route a
@@ -507,7 +444,7 @@ fn trace_notice_impact(
                 && initial.contains(&edge.target)
                 && d.has_transcript()
                 && reports
-                    .as_ref()
+                    .disjoint_outcomes(notice)
                     .is_some_and(|excludes| excludes(edge.target))
             {
                 continue;

@@ -3,7 +3,7 @@
 use super::{
     Calculation, Engine, MAX_ITEMS, Problem::*, Type, Value, check_record, check_type, label,
 };
-use crate::evaluation::{ArgumentEvidence, Receipt, ReceiptBranch, Status};
+use crate::evaluation::{ArgumentEvidence, ArgumentView, Receipt, ReceiptBranch};
 use crate::prelude::*;
 use std::borrow::Cow;
 
@@ -93,9 +93,8 @@ fn yes(test: bool) -> &'static str {
 /// A calculation can precede a failed source check. Keep its transcript
 /// visible to diagnostic programs, but never project it as a checked value.
 struct Selected<'a> {
-    proof: &'a ArgumentEvidence,
+    view: ArgumentView<'a>,
     calculation: Option<&'a Calculation>,
-    score: Status,
     checked: bool,
     sources: std::cell::OnceCell<IdSet>,
 }
@@ -109,16 +108,18 @@ enum Fact<'a> {
 impl<'a> Selected<'a> {
     fn source_ids(&self) -> &IdSet {
         self.sources
-            .get_or_init(|| self.proof.sources.iter().map(|s| s.source).collect())
+            .get_or_init(|| self.view.proof.sources.iter().map(|s| s.source).collect())
     }
 
     fn compare(&self, op: Binary, other: &Self) -> &'static str {
         use Binary::*;
-        let missing = self.proof.sources.is_empty() || other.proof.sources.is_empty();
+        let left = &self.view.proof.sources;
+        let right = &other.view.proof.sources;
+        let missing = left.is_empty() || right.is_empty();
         match (op, self.calculation, other.calculation) {
             (SharedSource | SameCitations, _, _) if missing => "unknown",
             (SharedSource, _, _) => yes(!self.source_ids().is_disjoint(other.source_ids())),
-            (SameCitations, _, _) => yes(self.proof.sources == other.proof.sources),
+            (SameCitations, _, _) => yes(left == right),
             (_, None, _) | (_, _, None) => "unknown",
             (SameAssumptions, Some(a), Some(b)) => yes(a.assumptions == b.assumptions),
             (SharedAssumption, Some(a), Some(b)) => yes(!a.assumptions.is_disjoint(&b.assumptions)),
@@ -133,7 +134,7 @@ impl<'a> Selected<'a> {
         let Some(calculation) = self.calculation else {
             return "unknown";
         };
-        let methods = self.proof.sources.iter().map(|source| {
+        let methods = self.view.proof.sources.iter().map(|source| {
             if calculation.matched_source_bytes.contains(&source.record) {
                 return "exact";
             }
@@ -151,14 +152,14 @@ impl<'a> Selected<'a> {
 
     fn unary(&self, op: Unary) -> Result<Fact<'a>> {
         use Unary::*;
-        let a = self.proof;
+        let a = self.view.proof;
         Ok(Fact::Label(match op {
             Value => return Ok(Fact::Calculated(None)),
             Evidence => return Ok(Fact::Evidence),
             Checked => yes(self.checked),
             Score => {
                 ensure!(self.checked, UncheckedArgument(a.argument));
-                self.score.as_str()
+                self.view.score().as_str()
             }
             Standing => a.result.map_or("no_standing", |side| side.as_str()),
             Conditional => a.conditional_result.map(|s| s.as_str()).unwrap_or("none"),
@@ -184,14 +185,12 @@ impl<'a> Selected<'a> {
 }
 
 impl Engine<'_> {
-    fn project(
-        &mut self,
-        receipt: &Receipt,
-        argument: &Selected<'_>,
-        fact: Fact<'_>,
-        schema: Id,
-    ) -> Result<Value> {
-        let proof = argument.proof;
+    fn project(&mut self, argument: &Selected<'_>, fact: Fact<'_>, schema: Id) -> Result<Value> {
+        let ArgumentView {
+            proof,
+            checks,
+            branches,
+        } = argument.view;
         match fact {
             Fact::Label(tag) => match &self.types[&schema] {
                 Type::Datatype(_) => self.literal(schema, &json!([tag])),
@@ -218,8 +217,6 @@ impl Engine<'_> {
                 Ok(value.clone())
             }
             Fact::Evidence => {
-                let checks = receipt.checks.get(proof.checks.clone()).context(Invalid)?;
-                let branches = proof.branches_in(receipt)?;
                 // Rebase the slices to avoid revealing the order of the submitted arguments.
                 let mut local = serde_json::to_value(proof)?;
                 local["checks"] = json!(0..checks.len());
@@ -239,7 +236,6 @@ impl Engine<'_> {
         &mut self,
         record: Id,
         schema: Id,
-        receipt: &Receipt,
         arguments: &BTreeMap<Cow<'_, str>, Selected<'_>>,
     ) -> Result<Value> {
         let item = self.types[&schema].item()?;
@@ -257,7 +253,7 @@ impl Engine<'_> {
                 Some(op) => argument.unary(op)?,
                 None => Fact::Calculated(Some(links.named("measure", name)?)),
             };
-            values.push(self.project(receipt, argument, fact, item)?);
+            values.push(self.project(argument, fact, item)?);
         }
         links.finish()?;
         Ok(self.group_value(schema, record, values))
@@ -316,8 +312,8 @@ pub(crate) fn synthesize<'r>(
     let mut evidence = BTreeMap::new();
     let mut bind = |name, proof: &'r ArgumentEvidence| -> Result<()> {
         engine.spend(1 + proof.sources.len() + proof.branches.len())?;
-        let branches = proof.branches_in(receipt)?;
-        let calculation = branches.iter().find_map(ReceiptBranch::calculation);
+        let view = proof.in_receipt(receipt)?;
+        let calculation = view.branches.iter().find_map(ReceiptBranch::calculation);
         if let Some(c) = calculation {
             engine
                 .spend(c.assumptions.len() + c.matched_source_bytes.len() + c.derivations.len())?;
@@ -325,15 +321,8 @@ pub(crate) fn synthesize<'r>(
         evidence.insert(
             name,
             Selected {
-                proof,
+                view,
                 calculation,
-                // A differing correction cannot be replaced by an arbitrary
-                // first branch. The full alternatives remain in evidence.
-                score: branches
-                    .iter()
-                    .filter_map(ReceiptBranch::score)
-                    .reduce(|a, b| if a == b { a } else { Status::Unknown })
-                    .unwrap_or(Status::NotApplicable),
                 checked: checked.contains(&proof.argument),
                 sources: Default::default(),
             },
@@ -359,7 +348,7 @@ pub(crate) fn synthesize<'r>(
     let mut projections = BTreeMap::new();
     for (name, kind) in &program.signature.parameters {
         if let Some(record) = series.remove(name.as_str()) {
-            args.push(engine.series(record, *kind, receipt, &evidence)?);
+            args.push(engine.series(record, *kind, &evidence)?);
             projections.insert(name.clone(), record);
             continue;
         }
@@ -373,7 +362,7 @@ pub(crate) fn synthesize<'r>(
         };
         let mut read = |key: &str| -> Result<_> {
             let argument = evidence.get(key).context(Invalid)?;
-            used.insert(argument.proof.argument);
+            used.insert(argument.view.proof.argument);
             Ok(argument)
         };
         let a = read(left)?;
@@ -389,9 +378,9 @@ pub(crate) fn synthesize<'r>(
         let origin = match &fact {
             Fact::Label(tag) => (*tag).to_owned(),
             Fact::Calculated(Some(id)) => id.to_string(),
-            Fact::Calculated(None) | Fact::Evidence => a.proof.argument.to_string(),
+            Fact::Calculated(None) | Fact::Evidence => a.view.proof.argument.to_string(),
         };
-        args.push(engine.project(receipt, a, fact, *kind)?);
+        args.push(engine.project(a, fact, *kind)?);
         resolved.insert(name.clone(), origin);
     }
     ensure!(

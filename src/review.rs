@@ -5,12 +5,13 @@ use crate::prelude::*;
 use crate::{
     evaluation::{
         EvidenceView, ReadInventory, RebuiltReceipt, assess_with_inventory,
-        correction::{MeasurementUse, Notice},
+        correction::Notice,
         dependency_correction::{
             CorrectionImpact, CorrectionKeys, DependencyCorrection, admitted_corrections,
             correction_keys,
         },
         rebuild_receipt,
+        usage::{EvidenceUse, MeasurementUse},
     },
     store::{AccessUse, Archive, InventoryReader, Snapshot},
 };
@@ -288,18 +289,11 @@ impl ReviewInputs<'_> {
             }
             if let Some(notices) = notices.get(&id) {
                 let owner = context.and_then(document);
-                let (common, reports) = uses.entry(context).or_insert_with(|| {
-                    let Some(doc) = owner else {
-                        return (MeasurementUse::default(), None);
-                    };
-                    let reports = (doc.kind == Kind::Argument)
-                        .then(|| MeasurementUse::reports(doc, document))
-                        .flatten();
-                    (MeasurementUse::for_document(doc, document), reports)
-                });
-                let report = reports.as_ref().and_then(|resolve| resolve(id));
+                let usage = uses
+                    .entry(context)
+                    .or_insert_with(|| EvidenceUse::resolve(owner, document));
                 let scope = owner.map(|doc| doc.scope.as_str());
-                if common.uses(report).any(|usage| {
+                if usage.measurements(id).any(|usage| {
                     notices
                         .iter()
                         .any(|&id| trust.blocks(&trust.inventory, id, scope, usage))

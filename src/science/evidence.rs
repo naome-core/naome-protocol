@@ -6,7 +6,7 @@ use super::{
 };
 use crate::evaluation::{
     MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
-    correction::{CoordinateInput, calibration_operand},
+    correction::calibration_operand, usage::CoordinateInput,
 };
 use crate::prelude::*;
 use crate::profile::{audit_role, outcome_role};
@@ -1002,7 +1002,7 @@ impl Evidence<'_> {
         let source = argument.optional("calibration")?;
         let coordinates = source
             .map(|id| {
-                crate::evaluation::correction::MeasurementUse::calibration_use(
+                crate::evaluation::usage::MeasurementUse::calibration_use(
                     argument,
                     Some(engine.document(id)?),
                 )

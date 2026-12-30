@@ -1,8 +1,7 @@
 //! A policy admits a profile by content ID. Each signed review explains one criterion.
 use super::{
     ArgumentEvidence, Assessment, CaseWarrant, EvaluationContext, Method, Receipt, ReceiptBranch,
-    Status,
-    correction::{MeasurementUse, Trace},
+    Status, correction::Trace, usage::MeasurementUse,
 };
 use crate::prelude::*;
 
@@ -141,11 +140,9 @@ impl Receipt {
         let mut excluded_reviews = BTreeSet::new();
         let mut pending = Vec::new();
         let mut collect = |transcript: &Receipt, pending: &mut Vec<Id>| {
-            for proof in &transcript.argument_evidence {
-                let Ok(branches) = proof.branches_in(transcript) else {
-                    continue;
-                };
-                if !branches
+            for view in transcript.arguments().flatten() {
+                let proof = view.proof;
+                if !view.branches
                     .iter()
                     .any(|branch| matches!(branch, ReceiptBranch::Review { condition: id, .. } | ReceiptBranch::Delegated { condition: id, .. } if *id == condition))
                 {

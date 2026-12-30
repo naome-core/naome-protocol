@@ -1,7 +1,7 @@
 use super::{
     Cutoff, RebuiltReceipt, Rejection, RejectionCode::*, ReviewStanding, ReviewView, Reviewer,
 };
-use crate::evaluation::correction::{CoordinateInput::*, MeasurementUse};
+use crate::evaluation::usage::MeasurementUse;
 use crate::prelude::*;
 use crate::{payload::PayloadCheckOutcome, store::AccessUse, wire::MAX_BYTES};
 use sha2::{Digest, Sha256};
@@ -198,18 +198,17 @@ fn shared_context(
         }
     };
     let replay = &verified.receipt;
-    for proof in &replay.argument_evidence {
+    for view in replay.arguments() {
+        let crate::evaluation::ArgumentView {
+            proof, branches, ..
+        } = view?;
         let Some(arg) = inputs.get(&proof.argument) else {
             continue;
         };
         if arg.argument_method() != Some(Method::Custom) {
             continue;
         }
-        let Some(calc) = proof
-            .branches_in(replay)?
-            .last()
-            .and_then(|b| b.calculation())
-        else {
+        let Some(calc) = branches.last().and_then(|b| b.calculation()) else {
             continue;
         };
         for mut id in arg.roles("witness") {
@@ -279,49 +278,13 @@ pub(super) fn witnesses(
         let mut measurements = Vec::new();
         for arg in MeasurementUse::arguments(&argument, lookup) {
             let arg = arg.context(InputUnavailable.reason("incomplete delegated evidence"))?;
-            // A delegated claim can omit coordinates, and an open warrant
-            // can leave declared outcomes unused. Neither conceals them.
-            let mut observed = if arg.argument_method()
-                == Some(crate::evaluation::Method::Delegated)
-            {
-                vec![]
-            } else if arg.calibrated()
-                && let Ok(rule) = arg.one(crate::science::RULE_ROLE)
-                && let Some(roles) = lookup(rule).and_then(Document::observation_roles)
-            {
-                let mut readings = roles.inputs(arg);
-                let admitted = trust.policy.links_to(crate::science::ADMISSION_ROLE, rule);
-                for edge in arg.inputs.iter().filter(|e| roles.auxiliary(&e.role)) {
-                    let id = edge.target;
-                    if lookup(id).is_some_and(|doc| {
-                        (admitted && roles.signal(&edge.role, doc))
-                            || !doc.fields.contains_key("mode") && !doc.fields.contains_key("event")
-                    }) {
-                        outcomes.push(id);
-                    } else {
-                        readings.push((id, CalibratedReading));
-                    }
-                }
-                readings
-            } else {
-                MeasurementUse::coordinate_inputs(arg, lookup)
-            };
-            let kind = if arg.calibrated() {
-                CalibratedReading
-            } else {
-                Reading
-            };
-            let outcome = arg.outcome_test();
-            observed.extend(arg.inputs.iter().filter_map(|edge| {
-                (cutoff.terms.concealed_roles.contains(&edge.role) || outcome(edge))
-                    .then_some((edge.target, kind))
-            }));
-            observed.sort_unstable_by_key(|&(id, _)| id);
-            observed.dedup();
-            outcomes.extend(observed.iter().filter_map(|&(id, kind)| {
-                matches!(kind, Reading | CalibratedReading).then_some(id)
-            }));
-            measurements.extend(MeasurementUse::measurements(arg, observed, lookup));
+            measurements.extend(MeasurementUse::release_inputs(
+                arg,
+                lookup,
+                &trust.policy,
+                &cutoff.terms.concealed_roles,
+                &mut outcomes,
+            ));
         }
         ensure!(
             !incomplete.get(),

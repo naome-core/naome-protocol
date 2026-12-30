@@ -4,7 +4,8 @@ use crate::prelude::*;
 use crate::{
     evaluation::{
         Method, RebuiltReceipt,
-        correction::{Challenge, MeasurementUse, Notice, Survival, survives},
+        correction::{Challenge, Notice, Survival, survives},
+        usage::MeasurementUse,
     },
     store::{BacklinkIndex, InventoryBudgetExceeded, ReadBudget},
 };
@@ -125,7 +126,8 @@ fn challenge(
                 None
             })
             .map(Cow::Owned)
-    });
+    })
+    .unwrap_or_default();
     if let Some(e) = failure.into_inner() {
         return Err(e);
     }

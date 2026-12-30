@@ -1,8 +1,9 @@
 //! Admission of evidence that two calibration records describe the same physical event.
 use super::{
     Status,
-    correction::{MeasurementUse, Notice, WithdrawalApplicability},
+    correction::{Notice, WithdrawalApplicability},
     inventory::EvidenceView,
+    usage::MeasurementUse,
 };
 use crate::prelude::*;
 use crate::{
@@ -213,7 +214,7 @@ impl CalibrationIdentities {
             }
             let measurement = match document.kind {
                 Kind::Argument if document.calibrated() => {
-                    MeasurementUse::for_argument(document, |reading| docs.get(&reading))
+                    MeasurementUse::for_argument(document, None, |reading| docs.get(&reading))
                 }
                 Kind::Occurrence => Some(MeasurementUse::coordinates(document)),
                 _ => None,

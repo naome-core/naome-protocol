@@ -1,7 +1,8 @@
 use super::{
     EvaluationContext, IntervalTest, Receipt, Status, Trace,
-    correction::{MeasurementUse, Notice, WithdrawalApplicability},
+    correction::{Notice, WithdrawalApplicability},
     dependency_correction::{CorrectionImpact, DependencyCorrection},
+    usage::MeasurementUse,
 };
 use crate::prelude::*;
 use crate::science::Problem;

@@ -1,7 +1,7 @@
 //! A condition can change which observations support an assertion, including
 //! when a signed assessment is used as evidence in a later assessment.
 use super::{
-    ArgumentEvidence, Receipt, ReceiptBranch, Standing, WarrantBasis,
+    ArgumentEvidence, ArgumentView, Receipt, ReceiptBranch, Standing, WarrantBasis,
     argument_evidence::CaseWarrant,
 };
 use crate::prelude::*;
@@ -32,16 +32,18 @@ impl Receipt {
         }
         let mut defaults = Vec::new();
         let mut changes = BTreeMap::<Id, Vec<_>>::new();
-        for arg in &self.argument_evidence {
+        for view in self.arguments() {
+            let view = view?;
+            let arg = view.proof;
             // A review is a judgement without a reported value. Only a
             // checked delegation can preserve that distinction in a case.
             if arg.method.as_deref() == Some(super::reviewed_warrant::METHOD) {
                 continue;
             }
-            let branches = arg.branches_in(self)?;
             let delegated = arg.basis == Some(WarrantBasis::Delegated);
             let reports = std::cell::LazyCell::new(|| {
-                let values: BTreeSet<_> = branches
+                let values: BTreeSet<_> = view
+                    .branches
                     .iter()
                     .filter_map(|b| match b {
                         ReceiptBranch::Report { report, .. } => Some(report),
@@ -55,11 +57,8 @@ impl Receipt {
             } else {
                 Some(BTreeSet::new())
             };
-            for branch in branches {
-                // Measurement conditions select a score, never a reported value.
-                let Some(id) = branch.condition() else {
-                    continue;
-                };
+            for (id, branch) in view.conditions() {
+                // A measurement condition can select a score but not a reported value.
                 if matches!(
                     branch,
                     ReceiptBranch::Measurement { .. } | ReceiptBranch::Score { .. }
@@ -188,11 +187,12 @@ impl DelegatedCases {
         // Each score is attributed to the original computation, even after
         // repeated delegation. It contributes no extra vote for a proposition.
         if let Some(receipt) = complete {
-            for proof in &receipt.argument_evidence {
-                for branch in proof.branches_in(receipt)? {
+            for view in receipt.arguments() {
+                let view = view?;
+                for branch in view.branches {
                     let argument = match branch {
                         ReceiptBranch::Score { argument, .. } => *argument,
-                        ReceiptBranch::Measurement { .. } => proof.argument,
+                        ReceiptBranch::Measurement { .. } => view.proof.argument,
                         // A disclosure has its own signature and scope. Verify it directly.
                         _ => continue,
                     };
@@ -259,17 +259,14 @@ impl DelegatedCases {
         Ok((warrant, projection))
     }
 
-    pub(super) fn check(
-        &self,
-        evidence: &ArgumentEvidence,
-        branches: &[ReceiptBranch],
-    ) -> Result<()> {
+    pub(super) fn check(&self, view: ArgumentView<'_>) -> Result<()> {
+        let evidence = view.proof;
         ensure!(
             self.missing == evidence.case_attribution_missing
                 && self.conflict == evidence.unconditional_delegated_conflict
                 && self.qualitative == evidence.qualitative_only
                 && self.checked == evidence.report_cases_checked
-                && self.branches == branches,
+                && self.branches == view.branches,
             "recorded delegated cases differ from the linked assessment; reassess"
         );
         Ok(())

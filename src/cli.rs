@@ -1254,14 +1254,14 @@ fn dispatch(command: ArchiveCommand, out: Output, parser: &mut clap::Command) ->
                             .or_insert_with(|| db.read(head, id, "read").ok());
                     }
                 };
-                let r = &report.receipt;
-                for proof in &r.argument_evidence {
+                for view in report.receipt.arguments() {
+                    let evaluation::ArgumentView { proof, checks, .. } = view?;
                     include(proof.argument);
                     for source in &proof.sources {
                         include(source.record);
                         include(source.source);
                     }
-                    for check in &r.checks[proof.checks.clone()] {
+                    for check in checks {
                         check.inputs.iter().copied().for_each(&mut include);
                     }
                     for review in &proof.reviews {

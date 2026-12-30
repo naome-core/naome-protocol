@@ -1,4 +1,7 @@
 mod argument_evidence;
+#[cfg(all(test, repository_tests, feature = "cli"))]
+#[path = "../tests/internal/attribution.rs"]
+mod attribution_tests;
 mod branch;
 pub use branch::{MeasurementInterval, ReceiptBranch};
 pub(crate) mod calibration_identity;
@@ -23,13 +26,15 @@ mod outcomes;
 mod question;
 mod replay;
 mod reviewed_warrant;
+pub(crate) mod usage;
+use usage::{ASSESSOR, EvidenceUse, MeasurementUse, PROJECTION};
 
 mod science;
 use argument_evidence::CaseWarrant;
 pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
-pub(crate) use argument_evidence::{Method, Warrants, check_operand};
+pub(crate) use argument_evidence::{ArgumentView, Method, Warrants, check_operand};
 use calibration_identity::CalibrationIdentities;
-use correction::{MeasurementUse, Notice, Trace, WithdrawalApplicability};
+use correction::{Notice, Trace, WithdrawalApplicability};
 use dependency_correction::{
     AdmittedCorrection, CorrectionImpact, DependencyCorrection, admitted_corrections,
     correction_keys,
@@ -857,22 +862,17 @@ impl<'db> EvaluationContext<'_, 'db> {
         let (pending_cases, forwarded) = self.check_corrections(id, a, evidence, assessment)?;
         let trace = &mut assessment.trace;
         let docs = self.documents();
-        let lookup = |id| docs.get(&id);
-        let inputs = binding
-            .as_ref()
-            .and_then(|b| b.as_ref().ok())
-            .and_then(BoundRule::observations)
-            .map(|roles| roles.inputs(a))
-            .unwrap_or_else(|| MeasurementUse::coordinate_inputs(a, lookup));
-        let measurement = MeasurementUse::for_inputs(a, inputs, lookup).unwrap_or_default();
-        let reports = LazyCell::new(|| {
-            MeasurementUse::reports(a, |id| docs.get(&id).filter(|_| premises.contains(&id)))
+        let bound = binding.as_ref().and_then(|b| b.as_ref().ok());
+        let measurement =
+            MeasurementUse::for_argument(a, bound, |id| docs.get(&id)).unwrap_or_default();
+        let usage = EvidenceUse::new(Some(a), measurement, |id| {
+            docs.get(&id).filter(|_| premises.contains(&id))
         });
         ensure!(
             !self.challenged(
                 &self.claim.scope,
                 premises,
-                |target| measurement.uses(reports.as_ref().and_then(|resolve| resolve(target))),
+                |target| usage.measurements(target),
                 trace
             )?,
             "argument under an admitted notice"
@@ -884,12 +884,12 @@ impl<'db> EvaluationContext<'_, 'db> {
             Method::SignedTests => self.signed_tests(a, proof, trace),
             Method::ReviewedWarrant => self.reviewed_warrant(a, proof, assessment, &pending_cases),
             Method::CertifiedHull => {
-                let p_id = a.one("projection")?;
+                let p_id = a.one(PROJECTION.input)?;
                 let p = self.doc(p_id, Kind::Projection)?;
                 let sig = self.warrant_signature(
                     p_id,
                     &p.scope,
-                    "projection",
+                    PROJECTION.signer,
                     MeasurementUse::from_reading(p),
                     trace,
                 )?;
@@ -937,8 +937,13 @@ impl<'db> EvaluationContext<'_, 'db> {
             }
             Method::Delegated => {
                 let (original, r) = self.delegated_assessment(a)?;
-                let sig =
-                    self.warrant_signature(original, &c.scope, "assessor", measurement, trace)?;
+                let sig = self.warrant_signature(
+                    original,
+                    &c.scope,
+                    ASSESSOR.signer,
+                    measurement,
+                    trace,
+                )?;
                 let transcript = match forwarded {
                     Some(prior) if prior.receipt == original => Some(prior.transcript),
                     _ => replay::delegated_transcript(r)?,
