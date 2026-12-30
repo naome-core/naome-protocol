@@ -116,21 +116,25 @@ impl Receipt {
         Ok(aggregate)
     }
 
+    /// Keep one slot per selected branch. Losing the position of a missing
+    /// score could make distinct case assignments appear equivalent.
+    pub(crate) fn branch_scores(
+        &self,
+        condition: Option<Id>,
+    ) -> impl Iterator<Item = Option<super::Status>> {
+        self.branches
+            .iter()
+            .filter(move |b| condition.is_none() || b.condition() == condition)
+            .map(ReceiptBranch::score)
+    }
+
     /// The caller has already checked the selected standing and attribution on both receipts.
     pub(crate) fn same_observations(&self, other: &Self, condition: Option<Id>) -> Result<bool> {
-        fn scores(
-            receipt: &Receipt,
-            condition: Option<Id>,
-        ) -> impl Iterator<Item = Option<super::Status>> {
-            receipt
-                .branches
-                .iter()
-                .filter(move |b| condition.is_none() || b.condition() == condition)
-                .map(ReceiptBranch::score)
-        }
         Ok(
             self.report_projection(condition, None)? == other.report_projection(condition, None)?
-                && scores(self, condition).eq(scores(other, condition)),
+                && self
+                    .branch_scores(condition)
+                    .eq(other.branch_scores(condition)),
         )
     }
 
@@ -148,6 +152,7 @@ impl Receipt {
 
 /// Use the same projection when forwarding and when verifying a nested
 /// delegation. Two equally supported conditions can carry different data.
+#[derive(Default)]
 pub(super) struct DelegatedCases {
     branches: Vec<ReceiptBranch>,
     missing: bool,
@@ -176,37 +181,30 @@ impl DelegatedCases {
             _ => Some(BTreeMap::new()),
         };
         let mut projection = Self {
-            branches: Vec::new(),
             missing: cases.is_none(),
             conflict: standing == Standing::Contested
                 && cases.as_ref().is_some_and(BTreeMap::is_empty)
                 && complete.is_some_and(|r| !r.argument_evidence.is_empty()),
-            qualitative: false,
             checked: claim.report_rule() && cases.as_ref().is_some_and(|c| !c.is_empty()),
-            unattributed: false,
+            ..Self::default()
         };
         // Each score is attributed to the original computation, even after
         // repeated delegation. It contributes no extra vote for a proposition.
-        if let Some(receipt) = complete {
-            for view in receipt.arguments() {
-                let view = view?;
-                for branch in view.branches {
-                    let argument = match branch {
-                        ReceiptBranch::Score { argument, .. } => *argument,
-                        ReceiptBranch::Measurement { .. } => view.proof.argument,
-                        // A disclosure has its own signature and scope. Verify it directly.
-                        _ => continue,
-                    };
-                    if let Some(score) = branch.score() {
-                        projection.branches.push(ReceiptBranch::Score {
-                            argument,
-                            condition: branch.condition(),
-                            criterion: claim.field("predicate")?,
-                            result: None,
-                            score,
-                        });
-                    }
-                }
+        for view in complete.into_iter().flat_map(Receipt::arguments) {
+            let view = view?;
+            for (branch, score) in view.scores() {
+                let argument = match branch {
+                    ReceiptBranch::Score { argument, .. } => *argument,
+                    ReceiptBranch::Measurement { .. } => view.proof.argument,
+                    _ => continue,
+                };
+                projection.branches.push(ReceiptBranch::Score {
+                    argument,
+                    condition: branch.condition(),
+                    criterion: claim.field("predicate")?,
+                    result: None,
+                    score,
+                });
             }
         }
         let mut overrides = BTreeMap::new();

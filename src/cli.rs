@@ -1244,29 +1244,15 @@ fn dispatch(command: ArchiveCommand, out: Output, parser: &mut clap::Command) ->
                 struct WarrantReport<'a> {
                     #[serde(flatten)]
                     report: &'a evaluation::AssessmentReport,
-                    warrant_records: std::collections::BTreeMap<Id, Option<Document>>,
+                    warrant_records: BTreeMap<Id, Option<Document>>,
                 }
-                let mut warrant_records = std::collections::BTreeMap::new();
-                let mut include = |id: Id| {
-                    if id.is_record() {
+                let horizon = db.inventory(head)?;
+                let mut warrant_records = BTreeMap::new();
+                for view in report.receipt.arguments() {
+                    for id in view?.warrant_records() {
                         warrant_records
                             .entry(id)
-                            .or_insert_with(|| db.read(head, id, "read").ok());
-                    }
-                };
-                for view in report.receipt.arguments() {
-                    let evaluation::ArgumentView { proof, checks, .. } = view?;
-                    include(proof.argument);
-                    for source in &proof.sources {
-                        include(source.record);
-                        include(source.source);
-                    }
-                    for check in checks {
-                        check.inputs.iter().copied().for_each(&mut include);
-                    }
-                    for review in &proof.reviews {
-                        include(review.profile);
-                        include(review.review);
+                            .or_insert_with(|| horizon.read(id).ok());
                     }
                 }
                 out.prepare(

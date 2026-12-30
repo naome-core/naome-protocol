@@ -158,10 +158,8 @@ impl ReceiptBranch {
         match self {
             Self::Score { score, .. }
             | Self::Measurement { score, .. }
-            | Self::CertifiedHull { score, .. }
-                if *score != Status::NotApplicable =>
-            {
-                Some(*score)
+            | Self::CertifiedHull { score, .. } => {
+                (*score != Status::NotApplicable).then_some(*score)
             }
             _ => None,
         }

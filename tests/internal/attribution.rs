@@ -123,3 +123,47 @@ fn joining_receipt_slices_preserves_global_checks_and_argument_order() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn forwarded_scores_keep_their_slots_without_casting_case_votes() -> Result<()> {
+    use super::{Standing, WarrantBasis};
+    let argument = Id::record(b"source");
+    let [first, second] = [b"a", b"b"].map(|v| Id::record(v));
+    let build = |scores: [Status; 3]| {
+        let mut receipt = Receipt {
+            horizon_complete: true,
+            ..Receipt::default()
+        };
+        let mut proof = ArgumentEvidence::new(Id::record(b"delegate"), None, false, &receipt);
+        proof.method = Some("delegated".into());
+        proof.basis = Some(WarrantBasis::Delegated);
+        for (condition, score) in [first, first, second].into_iter().zip(scores) {
+            receipt.branches.push(ReceiptBranch::Score {
+                argument,
+                criterion: "stability".into(),
+                condition: Some(condition),
+                result: None,
+                score,
+            });
+        }
+        proof.branches.end = receipt.branches.len();
+        receipt.argument_evidence.push(proof);
+        receipt
+    };
+    let a = build([Status::Pass, Status::NotApplicable, Status::Fail]);
+    let b = build([Status::NotApplicable, Status::Pass, Status::Fail]);
+    a.validate_argument_ranges()?;
+    assert_eq!(
+        a.branch_scores(None).collect::<Vec<_>>(),
+        [Some(Status::Pass), None, Some(Status::Fail)]
+    );
+    assert!(!a.same_observations(&b, None)?);
+    assert!(!a.same_observations(&b, Some(first))?);
+    assert!(a.same_observations(&b, Some(second))?);
+    let view = a.arguments().next().unwrap()?;
+    assert_eq!(view.score(), Status::Unknown);
+    assert!(view.conditions().next().is_none());
+    assert_eq!(a.claim_standing(None)?, Standing::Unresolved);
+    assert!(a.claim_standing(Some(first)).is_err());
+    Ok(())
+}

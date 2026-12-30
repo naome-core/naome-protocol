@@ -324,6 +324,28 @@ pub(crate) struct ArgumentView<'a> {
 }
 
 impl<'a> ArgumentView<'a> {
+    pub(super) fn checked_inputs(self) -> impl Iterator<Item = Id> + 'a {
+        self.checks
+            .iter()
+            .flat_map(|check| check.inputs.iter().copied())
+    }
+
+    /// The caller still resolves these records at the receipt's own evidence head.
+    #[cfg(feature = "cli")]
+    pub(crate) fn warrant_records(self) -> impl Iterator<Item = Id> + 'a {
+        let sources = self.proof.sources.iter().flat_map(|s| [s.record, s.source]);
+        let reviews = self
+            .proof
+            .reviews
+            .iter()
+            .flat_map(|r| [r.profile, r.review]);
+        std::iter::once(self.proof.argument)
+            .chain(sources)
+            .chain(self.checked_inputs())
+            .chain(reviews)
+            .filter(|id| id.is_record())
+    }
+
     fn check_unconditional(self) -> Result<()> {
         if let Some(side @ (Standing::Supported | Standing::Refuted)) = self.proof.result {
             ensure!(
@@ -347,18 +369,23 @@ impl<'a> ArgumentView<'a> {
             })
     }
 
-    pub(crate) fn score(&self) -> super::Status {
+    /// Each score retains its original branch, including a disclosure
+    /// that cannot be accepted by another assessment through delegation.
+    pub(super) fn scores(self) -> impl Iterator<Item = (&'a ReceiptBranch, super::Status)> {
+        self.branches.iter().filter_map(|b| Some((b, b.score()?)))
+    }
+
+    pub(crate) fn score(self) -> super::Status {
         // Conflicting measurements cannot be resolved by taking the first.
         use super::Status::*;
-        self.branches
-            .iter()
-            .filter_map(ReceiptBranch::score)
+        self.scores()
+            .map(|(_, score)| score)
             .reduce(|a, b| if a == b { a } else { Unknown })
             .unwrap_or(NotApplicable)
     }
 
     pub(super) fn has_score(self) -> bool {
-        self.branches.iter().any(|b| b.score().is_some())
+        self.scores().next().is_some()
     }
 }
 

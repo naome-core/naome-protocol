@@ -39,7 +39,7 @@ impl ReportedAssessment {
         ensure!(
             !document.score_only()
                 || prior.is_some_and(
-                    |r| r.horizon_complete && r.branches.iter().any(|b| b.score().is_some())
+                    |r| r.horizon_complete && r.branch_scores(None).flatten().next().is_some()
                 ),
             "a forecast requires a complete native computation"
         );
@@ -446,12 +446,7 @@ impl EvaluationContext<'_, '_> {
             }
             // Whole-query checks before the arguments can have different offsets.
             ensure!(
-                prior.checks == local.checks
-                    && local
-                        .checks
-                        .iter()
-                        .flat_map(|c| &c.inputs)
-                        .all(|id| deps.contains(id)),
+                prior.checks == local.checks && local.checked_inputs().all(|id| deps.contains(&id)),
                 ConclusionMismatch
             );
             proof.checks = local.proof.checks.clone();

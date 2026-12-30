@@ -865,9 +865,9 @@ fn verdict(receipt: &Receipt) -> String {
         return standing.as_str().to_owned();
     }
     let scores: BTreeSet<_> = receipt
-        .branches
-        .iter()
-        .filter_map(|branch| branch.score().map(|s| s.as_str()))
+        .branch_scores(None)
+        .flatten()
+        .map(Status::as_str)
         .collect();
     if scores.is_empty() {
         "unknown".into()
