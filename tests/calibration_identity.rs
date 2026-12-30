@@ -75,8 +75,8 @@ impl Scenario {
         )?;
         let inspection = sender.snapshot("North calibration laboratory", Default::default())?;
         let source_inventory = sender.deposit_manifest(&inspection)?;
-        let correction = exportable_notice(&sender, source_calibration, 1, 80)?;
-        let foreign_untrusted = exportable_notice(&sender, source_calibration, 2, 100)?;
+        let correction = exportable_notice(&sender, source_calibration, FOREIGN, 1, 80)?;
+        let foreign_untrusted = exportable_notice(&sender, source_calibration, FOREIGN, 2, 100)?;
         let export = sender.snapshot("North notices", [inspection.id()?].into())?;
 
         let public = Id::blob(PUBLIC);
@@ -258,12 +258,18 @@ impl Scenario {
     }
 }
 
-fn exportable_notice(archive: &Archive, calibration: Id, signer: u8, bias: i64) -> Result<Id> {
+fn exportable_notice(
+    archive: &Archive,
+    calibration: Id,
+    scope: &str,
+    signer: u8,
+    bias: i64,
+) -> Result<Id> {
     let report = put(
         archive,
         Kind::Occurrence,
         "North readback",
-        FOREIGN,
+        scope,
         json!({"bias":bias,"unit":"um"}),
         vec![],
     )?;
@@ -271,12 +277,40 @@ fn exportable_notice(archive: &Archive, calibration: Id, signer: u8, bias: i64) 
         archive,
         Kind::Notice,
         "North correction",
-        FOREIGN,
+        scope,
         json!({"bias":bias,"unit":"um","mode":"axial","interval":[1,1]}),
         vec![link("calibration", calibration), link("evidence", report)],
     )?;
-    fixture::sign(archive, notice, FOREIGN, "calibration", signer)?;
+    fixture::sign(archive, notice, scope, "calibration", signer)?;
     Ok(notice)
+}
+
+#[test]
+fn the_same_key_in_another_scope_cannot_move_a_calibration_notice() -> Result<()> {
+    let trial = Scenario::new()?;
+    let a = &trial.archive;
+    trial.confirm_local_execution()?;
+    let other = "independent-laboratory";
+    let moved = exportable_notice(a, trial.source_calibration, other, 1, 80)?;
+    let mut query = trial.measured.clone();
+    let mut policy = a.read(&trial.imported, query.policy, "read")?;
+    policy
+        .fields
+        .get_mut("foreign_calibration_keys")
+        .context("keys")?[other] = json!([key(1)]);
+    query.policy = a.document(&policy, Id::blob(PUBLIC))?;
+    let head = trial.head()?;
+    let receipt = assess(a, &head, &query)?;
+    assert_eq!(receipt.applicable_notices, [trial.correction].into());
+    assert_eq!(receipt.result, Some(Standing::Refuted));
+    for (notice, affected) in [(trial.correction, true), (moved, false)] {
+        let impact = a.impact(&head, notice, 10_000, Some(query.policy))?;
+        assert!(impact.unscanned.is_none() && impact.frontier.is_empty());
+        support::assert_impact(&impact, "argument", query.arguments[0], affected);
+    }
+    query.required_notices = vec![moved];
+    assert_standing(a, &head, &query, Standing::Unresolved)?;
+    Ok(())
 }
 
 #[test]

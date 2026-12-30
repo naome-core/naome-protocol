@@ -86,17 +86,12 @@ impl<'a> CalibrationWarrants<'a> {
                 }
             }
             // Only a policy-admitted identity and correction may reach a different calibration.
-            if let Some(key) = signer
-                && !identities
-                    .foreign_keys
-                    .get(&correction.scope)
-                    .is_some_and(|trusted| trusted.contains(&key))
-            {
-                continue;
-            }
-            let Some(recipients) = identities.by_source.get(&cal) else {
+            let Some((_, recipients, keys)) = identities.linked(Notice(correction)) else {
                 continue;
             };
+            if signer.is_some_and(|key| !keys.contains(&key)) {
+                continue;
+            }
             let candidates = recipients
                 .values()
                 .flat_map(|proof| {

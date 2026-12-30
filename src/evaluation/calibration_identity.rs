@@ -2,7 +2,7 @@
 use super::{Status, correction::Notice, inventory::EvidenceView, usage::MeasurementUse};
 use crate::prelude::*;
 use crate::{
-    profile::{CALIBRATION_EVENT_IDENTITY, RoleKeys},
+    profile::{CALIBRATION_EVENT_IDENTITY, PublicKey, RoleKeys},
     store::Closure,
 };
 
@@ -31,11 +31,14 @@ impl EvidenceView<'_, '_> {
     }
 }
 
+// One recipient per recipient scope. The source record fixes the issuing
+// scope, even when several recipient studies use the same calibration.
+type Recipients = BTreeMap<String, AdmittedIdentity>;
+
 #[derive(Default)]
 pub(crate) struct CalibrationIdentities {
-    // At most one admitted recipient per source calibration and recipient scope.
-    pub(super) by_source: BTreeMap<Id, BTreeMap<String, AdmittedIdentity>>,
-    pub(super) foreign_keys: RoleKeys,
+    by_source: BTreeMap<Id, (String, Recipients)>,
+    foreign_keys: RoleKeys,
 }
 
 #[derive(Default)]
@@ -46,7 +49,6 @@ struct IdentityStanding {
 }
 
 pub(super) struct AdmittedIdentity {
-    pub source_scope: String,
     pub recipient: Id,
     pub mode: String,
     pub inputs: IdSet,
@@ -124,7 +126,7 @@ impl CalibrationIdentities {
                 continue;
             };
             let slot = decisions
-                .entry((source, &assertion.scope))
+                .entry((source, &assertion.scope, &from.scope))
                 .or_default()
                 .entry(recipient)
                 .or_default();
@@ -142,7 +144,7 @@ impl CalibrationIdentities {
                 _ => {}
             }
         }
-        for ((source, scope), targets) in decisions {
+        for ((source, scope, issuer), targets) in decisions {
             // A second supported endpoint always conflicts. A pending
             // alternative blocks admission until it has been refuted.
             let mut candidates = targets
@@ -156,11 +158,24 @@ impl CalibrationIdentities {
                 result
                     .by_source
                     .entry(source)
-                    .or_default()
+                    .or_insert_with(|| (issuer.clone(), Recipients::new()))
+                    .1
                     .insert(scope.clone(), proof);
             }
         }
         Ok(result)
+    }
+
+    /// Direct evaluation, delegation and impact agree on the source
+    /// endpoint and the policy keys allowed to speak for it.
+    pub(super) fn linked(
+        &self,
+        notice: Notice<'_>,
+    ) -> Option<(Id, &Recipients, &BTreeSet<PublicKey>)> {
+        let source = notice.calibration_source()?;
+        let (issuer, recipients) = self.by_source.get(&source)?;
+        let keys = self.foreign_keys.get(issuer)?;
+        (issuer == &notice.0.scope).then_some((source, recipients, keys))
     }
 
     pub(super) fn affected_uses(
@@ -174,13 +189,7 @@ impl CalibrationIdentities {
     ) -> Result<LinkedUses<'_>> {
         let mut uses = LinkedUses::default();
         let linked = Notice(notice);
-        let Some(source) = linked.calibration_source() else {
-            return Ok(uses);
-        };
-        let Some(recipients) = self.by_source.get(&source) else {
-            return Ok(uses);
-        };
-        let Some(keys) = self.foreign_keys.get(&notice.scope) else {
+        let Some((source, recipients, keys)) = self.linked(linked) else {
             return Ok(uses);
         };
         let mut signatures = evidence
@@ -202,9 +211,7 @@ impl CalibrationIdentities {
             let Some(proof) = recipients.get(&document.scope) else {
                 continue;
             };
-            if proof.source_scope != notice.scope
-                || document.one("calibration").ok() != Some(proof.recipient)
-            {
+            if document.one("calibration").ok() != Some(proof.recipient) {
                 continue;
             }
             let measurement = match document.kind {
@@ -320,7 +327,6 @@ fn verify_check(
         "identity has an unavailable dependency"
     );
     Ok(AdmittedIdentity {
-        source_scope: from.scope.clone(),
         recipient,
         mode,
         inputs: proof.visited,

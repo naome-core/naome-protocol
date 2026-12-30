@@ -239,24 +239,17 @@ impl EvaluationContext<'_, '_> {
             let (source, identity, keys) = if n.links_to("calibration", target) {
                 (target, None, direct_keys.as_ref().ok().copied())
             } else {
-                let Some(source) = notice.calibration_source() else {
-                    continue;
-                };
-                let identities = &self.calibration_identities;
-                let Some(proof) = identities
-                    .by_source
-                    .get(&source)
-                    .and_then(|by_scope| by_scope.get(scope))
+                let Some((source, recipients, keys)) = self.calibration_identities.linked(notice)
                 else {
                     continue;
                 };
-                if proof.recipient != target
-                    || proof.source_scope != n.scope
-                    || !measurement.matches_mode(&proof.mode)
-                {
+                let Some(proof) = recipients.get(scope) else {
+                    continue;
+                };
+                if proof.recipient != target || !measurement.matches_mode(&proof.mode) {
                     continue;
                 }
-                (source, Some(proof), identities.foreign_keys.get(&n.scope))
+                (source, Some(proof), Some(keys))
             };
             let role = notice.signature_role();
             let mut signatures = self.evidence.signatures(id, &n.scope, role, keys);
