@@ -12,7 +12,7 @@ use crate::{
         Problem::{self, *},
         Synthesis,
     },
-    store::{Archive, EVIDENCE_DEPTH, ReadBudget},
+    store::{EVIDENCE_DEPTH, ReadBudget},
 };
 
 impl Document {
@@ -45,27 +45,6 @@ impl super::EvaluationContext<'_, '_> {
             }
         }
         by_scope
-    }
-
-    pub(super) fn imported_premises(
-        &self,
-        premises: &IdSet,
-        roots: &[Id],
-        remaining: &mut usize,
-    ) -> Result<IdSet> {
-        let docs = self.documents();
-        let walk = Archive::walk_inputs(roots, *remaining, self.query.budget, |id| {
-            Ok(docs
-                .get(&id)
-                .into_iter()
-                .flat_map(Document::active_links)
-                .map(|edge| edge.target)
-                .filter(|id| premises.contains(id))
-                .collect())
-        })?;
-        ensure!(walk.frontier.is_empty(), Budget);
-        *remaining -= walk.visited.len();
-        Ok(walk.visited)
     }
 
     fn check_calculation(&self, calculation: &Calculation, enclosing: usize) -> Result<()> {

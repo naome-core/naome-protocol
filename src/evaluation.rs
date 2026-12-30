@@ -347,7 +347,15 @@ impl<'db> EvaluationContext<'_, 'db> {
                     continue;
                 };
                 let inputs = check_once(imports.entry(source), || {
-                    self.imported_premises(premises, study, &mut remaining)
+                    let inputs = usage::active_subset(
+                        study.iter().copied(),
+                        |id| self.documents().get(&id),
+                        |id| premises.contains(id),
+                        remaining,
+                    )
+                    .context(Problem::Budget)?;
+                    remaining -= inputs.len();
+                    Ok(inputs)
                 })?;
                 targets.retain(|id| inputs.contains(id));
                 if targets.is_empty() {

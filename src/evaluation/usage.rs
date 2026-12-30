@@ -304,13 +304,27 @@ pub(super) fn active_inputs<'a>(
     roots: impl IntoIterator<Item = Id>,
     lookup: impl Fn(Id) -> Option<&'a Document>,
 ) -> IdSet {
+    active_subset(roots, lookup, |_| true, usize::MAX).expect("no additional limit")
+}
+
+/// Charge every distinct reachable input, including a blob or opaque record.
+/// A shortest path of depth d needs at least d + 1 distinct inputs.
+pub(super) fn active_subset<'a>(
+    roots: impl IntoIterator<Item = Id>,
+    lookup: impl Fn(Id) -> Option<&'a Document>,
+    include: impl Fn(&Id) -> bool,
+    budget: usize,
+) -> Option<IdSet> {
     let mut walk = crate::store::BreadthFirst::new(roots);
     while let Some((id, _)) = walk.pop() {
+        if walk.seen.len() > budget {
+            return None;
+        }
         if let Some(doc) = lookup(id) {
-            walk.extend(doc.active_links().map(|edge| edge.target));
+            walk.extend(doc.active_links().map(|edge| edge.target).filter(&include));
         }
     }
-    walk.seen
+    Some(walk.seen)
 }
 
 impl<'a> MeasurementUse<'a> {
