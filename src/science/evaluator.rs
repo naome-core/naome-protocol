@@ -4,7 +4,7 @@ use super::{
     Engine,
     Problem::*,
     Value, check_record, check_type,
-    definition::{Bindings, Type, label},
+    definition::{Binder, Bindings, Type, label},
     program::{Code, Program, Signature},
 };
 use crate::prelude::*;
@@ -53,20 +53,16 @@ enum Expr {
 }
 
 impl Equations {
-    pub fn bind(
-        self,
-        id: Id,
-        links: &mut Bindings<'_>,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<Type> {
+    pub fn bind(self, ctx: &mut Binder<'_, '_>) -> Result<Type> {
         check_record(
-            !self.cases.is_empty() && engine.meter.program_steps.permits(self.cases.len()),
+            !self.cases.is_empty() && ctx.engine.meter.program_steps.permits(self.cases.len()),
         )?;
-        let signature = Signature::bind(self.parameters, links, engine, depth)?;
+        let signature = ctx.signature(self.parameters)?;
+        let depth = ctx.depth;
         let mut compiler = Compiler {
             signature: &signature,
-            links,
+            links: &mut ctx.links,
+            engine: ctx.engine,
             imports: BTreeMap::new(),
             variables: BTreeMap::new(),
         };
@@ -78,18 +74,18 @@ impl Equations {
                 .when
                 .iter()
                 .zip(&signature.parameters)
-                .map(|(pattern, (_, kind))| compiler.pattern(engine, pattern, *kind, depth))
+                .map(|(pattern, (_, kind))| compiler.pattern(pattern, *kind, depth))
                 .collect::<Result<_>>()?;
-            let guard = compiler.expression(engine, &case.guard, None, depth)?;
-            let then = compiler.expression(engine, &case.then, signature.output, depth)?;
+            let guard = compiler.expression(&case.guard, None, depth)?;
+            let then = compiler.expression(&case.then, signature.output, depth)?;
             clauses.push(Clause { when, guard, then });
         }
         // An explicitly listed library can have entries absent from every case.
         // Validate their roles, declarations and signatures in stable name order.
         for role in ["assumption", "function"] {
-            for (name, import) in links.take(role) {
+            for (name, import) in ctx.links.take(role) {
                 check_record(label(name) && name != "self")?;
-                let bound = engine.inspect_import(import, depth)?;
+                let bound = ctx.engine.inspect_import(import, depth)?;
                 if role == "assumption" {
                     check_type(matches!(bound, Type::Assumption(_)))?;
                 } else {
@@ -97,7 +93,7 @@ impl Equations {
                 }
             }
         }
-        Ok(signature.program(id, Code::Cases(clauses)))
+        Ok(signature.program(ctx.id, Code::Cases(clauses)))
     }
 }
 
@@ -105,26 +101,22 @@ impl Equations {
 struct Compiler<'a, 'doc> {
     signature: &'a Signature,
     links: &'a mut Bindings<'doc>,
+    engine: &'a mut Engine<'doc>,
     imports: BTreeMap<(&'static str, &'a str), Id>,
     variables: BTreeMap<&'a str, (usize, Id)>,
 }
 
 impl<'a> Compiler<'a, '_> {
-    fn import(&mut self, role: &'static str, name: &'a str) -> Result<Id> {
+    fn import(&mut self, role: &'static str, name: &'a str, depth: usize) -> Result<(Id, Type)> {
         check_record(label(name) && name != "self")?;
-        Ok(*check_once(self.imports.entry((role, name)), || {
+        let id = *check_once(self.imports.entry((role, name)), || {
             self.links.named(role, name)
-        })?)
+        })?;
+        Ok((id, self.engine.inspect_import(id, depth)?))
     }
 
-    fn pattern(
-        &mut self,
-        engine: &mut Engine<'_>,
-        raw: &'a Json,
-        kind: Id,
-        depth: usize,
-    ) -> Result<Pattern> {
-        engine.charge(depth)?;
+    fn pattern(&mut self, raw: &'a Json, kind: Id, depth: usize) -> Result<Pattern> {
+        self.engine.charge(depth)?;
         if let Some(var) = raw.as_str() {
             check_record(label(var))?;
             if var == "_" {
@@ -135,21 +127,15 @@ impl<'a> Compiler<'a, '_> {
             check_type(previous == kind)?;
             return Ok(Pattern::Variable(position));
         }
-        let (tag, args) = engine.constructor(kind, raw)?;
+        let (tag, args) = self.engine.constructor(kind, raw)?;
         let patterns = args
-            .map(|(arg, kind)| self.pattern(engine, arg, kind, depth + 1))
+            .map(|(arg, kind)| self.pattern(arg, kind, depth + 1))
             .collect::<Result<_>>()?;
         Ok(Pattern::Constructor(tag.to_owned(), patterns))
     }
 
-    fn expression(
-        &mut self,
-        engine: &mut Engine<'_>,
-        raw: &'a Json,
-        expected: Option<Id>,
-        depth: usize,
-    ) -> Result<Expr> {
-        engine.charge(depth)?;
+    fn expression(&mut self, raw: &'a Json, expected: Option<Id>, depth: usize) -> Result<Expr> {
+        self.engine.charge(depth)?;
         match raw {
             Json::String(var) => {
                 let &(position, kind) = self.variables.get(var.as_str()).context(Invalid)?;
@@ -162,14 +148,13 @@ impl<'a> Compiler<'a, '_> {
             }
             Json::Array(_) => {
                 let kind = expected.context(Incompatible)?;
-                let (name, args) = engine.constructor(kind, raw)?;
-                let operands = self.operands(engine, args, depth)?;
+                let (name, args) = self.engine.constructor(kind, raw)?;
+                let operands = self.operands(args, depth)?;
                 Ok(Expr::Construct(kind, name.to_owned(), operands))
             }
             Json::Object(map) if map.len() == 1 => {
                 let name = map.get("assume").and_then(Json::as_str).context(Invalid)?;
-                let id = self.import("assumption", name)?;
-                let Type::Assumption(value) = engine.inspect_import(id, depth)? else {
+                let (id, Type::Assumption(value)) = self.import("assumption", name, depth)? else {
                     bail!(Incompatible)
                 };
                 check_type(value.kind() == expected)?;
@@ -179,13 +164,13 @@ impl<'a> Compiler<'a, '_> {
                 let name = map.get("call").and_then(Json::as_str).context(Invalid)?;
                 let args = map.get("args").and_then(Json::as_array).context(Invalid)?;
                 let callee = (name != "self")
-                    .then(|| engine.import_function(self.import("function", name)?, depth))
+                    .then(|| self.import("function", name, depth)?.1.function())
                     .transpose()?;
                 let signature = callee.as_ref().map_or(self.signature, |p| &p.signature);
                 let params = signature.parameters_for(expected)?;
                 check_record(args.len() == params.len())?;
                 let typed = args.iter().zip(params).map(|(arg, (_, kind))| (arg, *kind));
-                let args = self.operands(engine, typed, depth)?;
+                let args = self.operands(typed, depth)?;
                 Ok(Expr::Call(callee, args))
             }
             _ => bail!(Invalid),
@@ -194,11 +179,10 @@ impl<'a> Compiler<'a, '_> {
 
     fn operands(
         &mut self,
-        engine: &mut Engine<'_>,
         args: impl Iterator<Item = (&'a Json, Id)>,
         depth: usize,
     ) -> Result<Vec<Expr>> {
-        args.map(|(arg, kind)| self.expression(engine, arg, Some(kind), depth + 1))
+        args.map(|(arg, kind)| self.expression(arg, Some(kind), depth + 1))
             .collect()
     }
 }

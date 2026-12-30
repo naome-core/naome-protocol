@@ -5,7 +5,7 @@ use super::{
     Problem::*,
     SCOPE, Value, check_record, check_type,
     evaluator::Equations,
-    program::{Body, Code, Program, Signature},
+    program::{Body, Code, Program},
     relation::Relation,
     term::{Constructors, Datatype},
 };
@@ -339,20 +339,42 @@ impl Engine<'_> {
         self.types.insert(id, bound.clone());
         Ok(bound)
     }
+}
 
-    pub(super) fn slot(&mut self, name: String, kind: Id, depth: usize) -> Result<(String, Id)> {
+/// Resolve the operands of one definition. All of its declarations use the
+/// same link set, engine and child depth, including unused imports.
+pub(super) struct Binder<'a, 'doc> {
+    pub id: Id,
+    pub links: Bindings<'doc>,
+    pub engine: &'a mut Engine<'doc>,
+    pub depth: usize,
+}
+
+impl Binder<'_, '_> {
+    pub fn definition(&mut self, id: Id) -> Result<Type> {
+        self.engine.definition(id, self.depth)
+    }
+
+    pub fn named(&mut self, role: &str, qualifier: &str) -> Result<(Id, Type)> {
+        let id = self.links.named(role, qualifier)?;
+        Ok((id, self.definition(id)?))
+    }
+
+    pub fn slot(&mut self, name: String, kind: Id) -> Result<(String, Id)> {
         check_record(label(&name))?;
-        self.definition(kind, depth)?.data_type()?;
+        self.definition(kind)?.data_type()?;
         Ok((name, kind))
     }
 
-    fn dimension(&mut self, id: Id, depth: usize) -> Result<Rc<Dimension>> {
-        match self.definition(id, depth)? {
+    fn dimension(&mut self, id: Id) -> Result<Rc<Dimension>> {
+        match self.definition(id)? {
             Type::Dimension(dim) => Ok(dim),
             _ => bail!(Incompatible),
         }
     }
+}
 
+impl Engine<'_> {
     fn bind_definition(&mut self, id: Id, child: usize, inspect_only: bool) -> Result<Type> {
         let doc = self.document(id)?;
         check_record(
@@ -401,6 +423,12 @@ impl Engine<'_> {
             self.result_limit = self.result_limit.min(nodes);
             self.trace.result_nodes.get_or_insert(0);
         }
+        let mut ctx = Binder {
+            id,
+            links,
+            engine: self,
+            depth: child,
+        };
         let spec = match body {
             Definition::Resources {
                 operations,
@@ -415,23 +443,23 @@ impl Engine<'_> {
             }
             Definition::BaseDimension {} => Type::Dimension(Dimension([(id, 1)].into()).into()),
             Definition::Dimension { powers } => {
-                let factors = links.indexed("factor")?;
+                let factors = ctx.links.indexed("factor")?;
                 check_record(powers.len() == factors.len() && powers.len() <= 32)?;
                 let mut dim = Dimension::default();
                 for (id, power) in factors.into_iter().zip(powers) {
                     check_record(power != 0)?;
-                    let other = self.dimension(id, child)?;
+                    let other = ctx.dimension(id)?;
                     dim.add(&other, i32::from(power))?;
                 }
                 Type::Dimension(dim.into())
             }
             Definition::Quantity {} => {
-                let dimension = self.dimension(links.one("dimension")?, child)?;
+                let id = ctx.links.one("dimension")?;
+                let dimension = ctx.dimension(id)?;
                 Type::Quantity(dimension, None)
             }
             Definition::Point {} => {
-                let difference = links.one("difference")?;
-                let q = self.definition(difference, child)?;
+                let (difference, q) = ctx.named("difference", "")?;
                 let (dim, point) = q.scalar()?;
                 check_type(point.is_none())?;
                 Type::Quantity(dim.clone(), Some(difference))
@@ -441,8 +469,7 @@ impl Engine<'_> {
                 factor,
                 offset,
             } => {
-                let quantity = links.one("quantity")?;
-                let q = self.definition(quantity, child)?;
+                let (quantity, q) = ctx.named("quantity", "")?;
                 let (_, point) = q.scalar()?;
                 check_record(label(&symbol) && factor > Fraction::ZERO)?;
                 check_type(point.is_some() || offset == Fraction::ZERO)?;
@@ -464,33 +491,30 @@ impl Engine<'_> {
             Definition::Text { allow_empty } => Type::Text { allow_empty },
             Definition::Format { encoding } => {
                 check_record(label(&encoding))?;
-                let validator = links.one("validator")?;
-                let check = self.function(validator, child)?;
-                let raw = check.signature.unary(None)?;
-                check_type(matches!(&self.types[&raw], Type::Bytes))?;
-                Type::Format {
-                    raw,
-                    validator: check,
-                }
+                let validator = ctx.named("validator", "")?.1.function()?;
+                let raw = validator.signature.unary(None)?;
+                check_type(matches!(ctx.engine.types[&raw], Type::Bytes))?;
+                Type::Format { raw, validator }
             }
             Definition::Structure {} => {
-                let declared = links.take("field-type");
+                let declared = ctx.links.take("field-type");
                 ensure!(declared.len() <= MAX_ITEMS, Limit);
                 check_record(!declared.is_empty())?;
                 let mut fields = Vec::with_capacity(declared.len());
                 for (name, kind) in declared {
-                    fields.push(self.slot(name.into(), kind, child)?);
+                    fields.push(ctx.slot(name.into(), kind)?);
                 }
-                let validator = links
+                let validator = ctx
+                    .links
                     .optional("validator")?
-                    .map(|id| self.function(id, child))
+                    .map(|id| ctx.definition(id)?.function())
                     .transpose()?;
                 if let Some(p) = &validator {
                     check_type(p.signature.parameters_for(None)? == fields)?;
                 }
                 let mut relations = BTreeMap::new();
-                for (role, relation) in links.take("relation-type") {
-                    check_record(self.definition(relation, child)?.relation()?.role == role)?;
+                for (role, relation) in ctx.links.take("relation-type") {
+                    check_record(ctx.definition(relation)?.relation()?.role == role)?;
                     relations.insert(role.to_owned(), relation);
                 }
                 Type::Structure(Rc::new(Structure {
@@ -500,50 +524,45 @@ impl Engine<'_> {
                 }))
             }
             Definition::Sequence {} => {
-                let t = links.one("item-type")?;
-                self.definition(t, child)?.data_type()?;
-                Type::Sequence(t)
+                let (item, kind) = ctx.named("item-type", "")?;
+                kind.data_type()?;
+                Type::Sequence(item)
             }
-            Definition::Datatype(body) => {
-                Type::Datatype(body.bind(id, &mut links, self, child)?.into())
-            }
+            Definition::Datatype(body) => Type::Datatype(body.bind(&mut ctx)?.into()),
             Definition::Assumption { value } => {
-                let schema = links.one("type")?;
-                self.definition(schema, child)?;
-                Type::Assumption(self.literal(schema, &value)?.into())
+                let (schema, _) = ctx.named("type", "")?;
+                Type::Assumption(ctx.engine.literal(schema, &value)?.into())
             }
-            Definition::Evaluator(body) => body.bind(id, &mut links, self, child)?,
-            Definition::Machine { parameters } => {
-                let signature = Signature::bind(parameters, &mut links, self, child)?;
-                signature.machine(id, &mut links, self, child)?
-            }
+            Definition::Evaluator(body) => body.bind(&mut ctx)?,
+            Definition::Machine { parameters } => ctx.signature(parameters)?.machine(&mut ctx)?,
             Definition::Wasm {
                 parameters,
                 abi,
                 module,
             } => {
                 check_record(abi == super::WASM_ABI)?;
-                let signature = Signature::bind(parameters, &mut links, self, child)?;
+                let signature = ctx.signature(parameters)?;
                 if let Some(output) = signature.output {
                     check_type(!matches!(
-                        self.types[&output],
+                        ctx.engine.types[&output],
                         Type::Structure(_) | Type::Sequence(_)
                     ))?;
                 }
                 if !inspect_only {
-                    ensure!(self.grants.wasm.contains_key(&id), UnapprovedModule(id));
+                    ensure!(
+                        ctx.engine.grants.wasm.contains_key(&id),
+                        UnapprovedModule(id)
+                    );
                 }
                 signature.program(
                     id,
-                    Code::Wasm(super::portable::Module::bind(id, &module, self)?),
+                    Code::Wasm(super::portable::Module::bind(id, &module, ctx.engine)?),
                 )
             }
-            Definition::Relation(body) => {
-                Type::Relation(body.bind(&mut links, self, child)?.into())
-            }
-            Definition::Method(body) => body.bind(id, &mut links, true, self, child)?,
+            Definition::Relation(body) => Type::Relation(body.bind(&mut ctx)?.into()),
+            Definition::Method(body) => body.bind(&mut ctx, true)?,
             Definition::Checker(checker) => {
-                let program = self.function(links.one("method")?, child)?;
+                let program = ctx.named("method", "")?.1.function()?;
                 let parameters = &program.signature.parameters;
                 let witnesses = &checker.witnesses;
                 check_record(
@@ -560,9 +579,9 @@ impl Engine<'_> {
                 check_type(program.signature.output.is_some())?;
                 Type::Checker(checker.into(), program)
             }
-            Definition::Rule(body) => body.bind(id, &mut links, false, self, child)?,
+            Definition::Rule(body) => body.bind(&mut ctx, false)?,
         };
-        links.finish()?;
+        ctx.links.finish()?;
         Ok(spec)
     }
 

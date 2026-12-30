@@ -4,7 +4,7 @@ use super::{
     Engine, MAX_ITEMS, MAX_TOKEN_BYTES,
     Problem::*,
     Value, check_record, check_type,
-    definition::{Bindings, Named, Type, label},
+    definition::{Binder, Named, Type, label},
 };
 use crate::prelude::*;
 use serde::{Deserializer, de::Error};
@@ -89,33 +89,27 @@ impl Datatype {
 }
 
 impl Constructors {
-    pub fn bind(
-        self,
-        id: Id,
-        links: &mut Bindings<'_>,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<Datatype> {
+    pub fn bind(self, ctx: &mut Binder<'_, '_>) -> Result<Datatype> {
         let Self {
             constructors,
             tokens,
         } = self;
         check_record((1..=MAX_ITEMS).contains(&constructors.len()))?;
         check_record(tokens.is_empty() || tokens.keys().eq(constructors.keys()))?;
-        let components = links.take("component-type");
+        let components = ctx.links.take("component-type");
         let mut used = BTreeSet::new();
         let mut bound = BTreeMap::new();
         for (name, slots) in constructors {
-            check_record(label(&name) && engine.meter.arity.permits(slots.len()))?;
+            check_record(label(&name) && ctx.engine.meter.arity.permits(slots.len()))?;
             let mut types = Vec::with_capacity(slots.len());
             for slot in slots {
                 let kind = if slot == "self" {
-                    id
+                    ctx.id
                 } else {
                     check_record(label(&slot))?;
                     let kind = *components.get(slot.as_str()).context(Invalid)?;
                     if used.insert(slot) {
-                        let component = engine.definition(kind, depth)?;
+                        let component = ctx.definition(kind)?;
                         component.data_type()?;
                         check_type(
                             tokens.is_empty()

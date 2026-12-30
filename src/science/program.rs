@@ -4,7 +4,7 @@ use super::{
     Engine, Fraction,
     Problem::*,
     Value, check_record, check_type,
-    definition::{Bindings, Named, Type, label},
+    definition::{Binder, Named, Type, label},
     evaluator::Clause,
     evidence::{Evidence, ObservationRoles, Predicate, Ranges, RecordInput, Test},
 };
@@ -202,22 +202,39 @@ pub(super) fn values(
         .collect()
 }
 
+impl Binder<'_, '_> {
+    pub fn signature(&mut self, names: Vec<String>) -> Result<Signature> {
+        check_record(
+            self.engine.meter.arity.permits(names.len())
+                && (!names.is_empty() || self.links.contains("result-type")),
+        )?;
+        let mut parameters = Vec::with_capacity(names.len());
+        for name in names {
+            let kind = self.links.named("parameter", &name)?;
+            parameters.push(self.slot(name, kind)?);
+        }
+        let output = self.links.optional("result-type")?;
+        if let Some(kind) = output {
+            self.definition(kind)?.data_type()?;
+        }
+        Ok(Signature {
+            parameters,
+            output,
+            predicate: None,
+        })
+    }
+}
+
 impl Signature {
     // A machine binds four ordinary programs, with the initial result fixing the state type.
-    pub fn machine(
-        self,
-        id: Id,
-        links: &mut Bindings<'_>,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<Type> {
-        let [init, halt, step, output] = MACHINE_OPERATIONS.map(|role| links.one(role));
+    pub fn machine(self, ctx: &mut Binder<'_, '_>) -> Result<Type> {
+        let [init, halt, step, output] = MACHINE_OPERATIONS.map(|role| ctx.links.one(role));
         let [init, halt, step, output] = [init?, halt?, step?, output?];
-        let init = engine.import_function(init, depth)?;
+        let init = ctx.engine.import_function(init, ctx.depth)?;
         let state = init.signature.output.context(Incompatible)?;
         init.signature.check_inputs(self.kinds())?;
         let mut unary = |id, output| -> Result<_> {
-            let program = engine.import_function(id, depth)?;
+            let program = ctx.engine.import_function(id, ctx.depth)?;
             check_type(program.signature.unary(output)? == state)?;
             Ok(program)
         };
@@ -227,7 +244,7 @@ impl Signature {
             unary(step, Some(state))?,
             unary(output, self.output)?,
         ];
-        Ok(self.program(id, Code::Machine(ops)))
+        Ok(self.program(ctx.id, Code::Machine(ops)))
     }
 
     fn kinds(&self) -> impl Iterator<Item = Option<Id>> {
@@ -236,32 +253,6 @@ impl Signature {
 
     fn check_inputs(&self, kinds: impl Iterator<Item = Option<Id>>) -> Result<()> {
         check_type(kinds.eq(self.kinds()))
-    }
-
-    pub fn bind(
-        names: Vec<String>,
-        links: &mut Bindings<'_>,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<Self> {
-        check_record(
-            engine.meter.arity.permits(names.len())
-                && (!names.is_empty() || links.contains("result-type")),
-        )?;
-        let mut parameters = Vec::with_capacity(names.len());
-        for name in names {
-            let kind = links.named("parameter", &name)?;
-            parameters.push(engine.slot(name, kind, depth)?);
-        }
-        let output = links.optional("result-type")?;
-        if let Some(kind) = output {
-            engine.definition(kind, depth)?.data_type()?;
-        }
-        Ok(Self {
-            parameters,
-            output,
-            predicate: None,
-        })
     }
 
     pub fn parameters_for(&self, expected: Option<Id>) -> Result<&[(String, Id)]> {
@@ -336,28 +327,22 @@ impl Body {
         Ok(roles)
     }
 
-    pub fn bind(
-        mut self,
-        id: Id,
-        links: &mut Bindings<'_>,
-        method: bool,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<Type> {
+    pub fn bind(mut self, ctx: &mut Binder<'_, '_>, method: bool) -> Result<Type> {
         check_record(
             !self.steps.is_empty()
-                && engine
+                && ctx
+                    .engine
                     .meter
                     .program_steps
                     .permits(self.steps.len().max(self.requires.len()))
-                && engine.meter.arity.permits(self.parameters.len())
-                && method == links.contains("result-type"),
+                && ctx.engine.meter.arity.permits(self.parameters.len())
+                && method == ctx.links.contains("result-type"),
         )?;
         let mut predicate = if let Some(name) = self.predicate.take() {
             check_record(!method && label(&name) && self.parameters.is_empty())?;
             Some(Box::new(Predicate {
                 name,
-                observations: self.take_roles(&engine.meter.arity)?,
+                observations: self.take_roles(&ctx.engine.meter.arity)?,
                 ..Predicate::default()
             }))
         } else {
@@ -394,9 +379,9 @@ impl Body {
                     *position = *i;
                 }
                 Observe(_) => check_record(current.is_some())?,
-                Read(input) => input.bind(links, current.context(Invalid)?, engine, depth)?,
+                Read(input) => input.bind(ctx, current.context(Invalid)?)?,
                 Ranges(input) => {
-                    input.bind(links, current.context(Invalid)?, engine, depth)?;
+                    input.bind(ctx, current.context(Invalid)?)?;
                     input.args.iter().try_for_each(&mut mark)?;
                 }
                 Score { input } => {
@@ -430,11 +415,11 @@ impl Body {
                     mark(&pair.right)?;
                 }
                 Call { args } => {
-                    check_record(engine.meter.arity.permits(args.len()))?;
+                    check_record(ctx.engine.meter.arity.permits(args.len()))?;
                     args.iter().try_for_each(mark)?;
                 }
                 Fold(fold) => {
-                    let arity = &engine.meter.arity;
+                    let arity = &ctx.engine.meter.arity;
                     let count = fold.args.len();
                     check_record(
                         arity.permits(count)
@@ -461,16 +446,16 @@ impl Body {
                 ..Signature::default()
             }
         } else {
-            Signature::bind(parameters, links, engine, depth)?
+            ctx.signature(parameters)?
         };
         // Preserve the request order of linked definitions, even when an
         // earlier register would fail its type check on execution.
         let mut code = Vec::with_capacity(steps.len());
         for op in steps {
-            code.push(engine.resolve_step(op, &code, &signature, links, depth)?);
+            code.push(ctx.resolve_step(op, &code, &signature)?);
         }
         Ok(signature.program(
-            id,
+            ctx.id,
             Code::Steps {
                 steps: code,
                 requires,
@@ -642,22 +627,13 @@ impl Engine<'_> {
         check_type(result == Value::Unknown || result.kind() == p.signature.output)?;
         Ok(result)
     }
+}
 
-    fn resolve_step(
-        &mut self,
-        op: Op,
-        steps: &[Step],
-        signature: &Signature,
-        links: &mut Bindings<'_>,
-        depth: usize,
-    ) -> Result<Step> {
+impl Binder<'_, '_> {
+    fn resolve_step(&mut self, op: Op, steps: &[Step], signature: &Signature) -> Result<Step> {
         use Value::{Truth, Unknown};
         let kind = |i: usize| steps[i].output;
-        let mut link = |role| links.named(role, &steps.len().to_string());
-        let mut bind = |role| -> Result<_> {
-            let id = link(role)?;
-            Ok((id, self.definition(id, depth)?))
-        };
+        let mut bind = |role| self.named(role, &steps.len().to_string());
         Ok(match op {
             Input { position, .. } => {
                 Step::new(Some(signature.parameters[position].1), move |_, f| {
@@ -755,7 +731,7 @@ impl Engine<'_> {
             }
             Field { record, name } => Step::checked(|| {
                 let Type::Structure(structure) =
-                    &self.types[&kind(record).context(Incompatible)?]
+                    &self.engine.types[&kind(record).context(Incompatible)?]
                 else {
                     bail!(Incompatible)
                 };
@@ -766,7 +742,7 @@ impl Engine<'_> {
                 Ok(Step::member(
                     sequence,
                     index,
-                    self.types[&kind(sequence).context(Incompatible)?].item()?,
+                    self.engine.types[&kind(sequence).context(Incompatible)?].item()?,
                 ))
             })?,
             Length { sequence } => {
@@ -779,7 +755,7 @@ impl Engine<'_> {
                         Fraction::integer(length as i128),
                     ))
                 })
-                .requiring(kind(sequence).is_some_and(|id| self.types[&id].item().is_ok()))
+                .requiring(kind(sequence).is_some_and(|id| self.engine.types[&id].item().is_ok()))
             }
             Add(b) | Subtract(b) | Multiply(b) | Divide(b) | Equal(b) | Greater(b) | And(b)
             | Or(b) => {
@@ -791,7 +767,9 @@ impl Engine<'_> {
                     None
                 };
                 Step::checked(|| {
-                    let output = self.binary_type(&op, kind(b.left), kind(b.right), quantity)?;
+                    let output =
+                        self.engine
+                            .binary_type(&op, kind(b.left), kind(b.right), quantity)?;
                     Ok(Step::new(output, move |e, f| {
                         let (l, r) = (&f.values[b.left], &f.values[b.right]);
                         if *l == Unknown || *r == Unknown {
@@ -823,7 +801,9 @@ impl Engine<'_> {
                 let [_, d] = v.number()?.1.into();
                 Ok(Truth { value: d == 1 })
             })
-            .requiring(kind(input).is_some_and(|id| matches!(self.types[&id], Type::Quantity(..)))),
+            .requiring(
+                kind(input).is_some_and(|id| matches!(self.engine.types[&id], Type::Quantity(..))),
+            ),
             Not { input } => Step::unary(input, None, |_, v| Ok(Truth { value: !v.truth()? }))
                 .requiring(kind(input).is_none()),
             Choose { condition, yes, no } => Step::new(kind(yes), move |_, f| {
@@ -834,38 +814,31 @@ impl Engine<'_> {
                 })
             })
             .requiring(kind(condition).is_none() && kind(yes) == kind(no)),
-            Call { args } => {
-                let program = self.import_function(link("function")?, depth)?;
-                self.bind_call(program, steps, args, 0)?
-            }
+            Call { args } => self.bind_call(steps, args, 0)?,
             Fold(fold) => {
-                let program = self.import_function(link("function")?, depth)?;
-                check_type(program.signature.output.is_some())?;
                 let slots = fold.slots().copied().collect();
-                self.bind_call(program, steps, slots, 1 + fold.aligned.len())?
+                self.bind_call(steps, slots, 1 + fold.aligned.len())?
             }
         })
     }
 
     /// The frame is in parameter order. In a fold, the accumulator precedes
     /// the aligned columns and the remaining inputs stay constant across rows.
-    fn bind_call(
-        &self,
-        program: Rc<Program>,
-        steps: &[Step],
-        slots: Vec<usize>,
-        columns: usize,
-    ) -> Result<Step> {
+    fn bind_call(&mut self, steps: &[Step], slots: Vec<usize>, columns: usize) -> Result<Step> {
         use Value::Unknown;
-        check_type(program.signature.parameters.len() == slots.len())?;
+        let id = self.links.named("function", &steps.len().to_string())?;
+        let program = self.engine.import_function(id, self.depth)?;
         let output = program.signature.output;
+        check_type(
+            (columns == 0 || output.is_some()) && program.signature.parameters.len() == slots.len(),
+        )?;
         let preserves = columns == 0 || steps[slots[0]].output == output;
         Step::checked(|| {
             let mut accepts = true;
             for (i, (&slot, expected)) in slots.iter().zip(program.signature.kinds()).enumerate() {
                 let mut ty = steps[slot].output;
                 if (1..=columns).contains(&i) {
-                    ty = Some(self.types[&ty.context(Incompatible)?].item()?);
+                    ty = Some(self.engine.types[&ty.context(Incompatible)?].item()?);
                 }
                 accepts &= ty == expected;
             }
@@ -904,7 +877,9 @@ impl Engine<'_> {
             }))
         })
     }
+}
 
+impl Engine<'_> {
     fn binary_type(
         &self,
         op: &Op,

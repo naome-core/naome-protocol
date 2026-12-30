@@ -1,7 +1,8 @@
 //! A relation interprets an existing directed edge. Matching it never creates
 //! an edge, an authority, a scientific warrant or a new access grant.
 use super::{
-    Bindings, Documents, Engine, Fraction, Problem::*, Type, Value, check_record, check_type, label,
+    Bindings, Documents, Engine, Fraction, Problem::*, Type, Value, check_record, check_type,
+    definition::Binder, label,
 };
 use crate::prelude::*;
 use crate::store::{InventoryReader, ReadBudget};
@@ -70,26 +71,20 @@ enum Operand {
 type UnitSource<'a, 'db> = (&'a InventoryReader<'db>, &'a mut ReadBudget);
 
 impl Relation {
-    pub fn bind(
-        mut self,
-        links: &mut Bindings<'_>,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<Self> {
+    pub fn bind(mut self, ctx: &mut Binder<'_, '_>) -> Result<Self> {
         check_record(
             label(&self.role)
                 && label(&self.meaning)
-                && engine.meter.arity.permits(self.arguments.len()),
+                && ctx.engine.meter.arity.permits(self.arguments.len()),
         )?;
         if !self.arguments.is_empty() {
-            let id = links.one("when")?;
-            let p = engine.function(id, depth)?;
+            let p = ctx.named("when", "")?.1.function()?;
             let parameters = p.signature.parameters_for(None)?;
             check_type(
                 parameters.len() == self.arguments.len()
                     && self.arguments.iter().zip(parameters).all(|(op, (_, ty))| {
                         !matches!(op, Operand::Qualifier)
-                            || matches!(engine.types[ty], Type::Vocabulary(_))
+                            || matches!(ctx.engine.types[ty], Type::Vocabulary(_))
                     }),
             )?;
             self.condition = Some(p);

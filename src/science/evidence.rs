@@ -1,8 +1,11 @@
 //! Evidence operands are read only inside an assessment at its checked horizon.
 //! Roles select records, never locators or policy grants as additional observations.
 use super::{
-    Bindings, Engine, Fraction, Problem::*, Receipt, Value, check_record, check_type,
-    definition::Unit, label,
+    Engine, Fraction,
+    Problem::*,
+    Receipt, Value, check_record, check_type,
+    definition::{Binder, Unit},
+    label,
 };
 use crate::evaluation::{
     MeasurementInterval, ReceiptBranch, Standing, Status, check_operand,
@@ -113,13 +116,7 @@ impl RecordInput {
         Ok(None)
     }
 
-    pub fn bind(
-        &self,
-        links: &mut Bindings<'_>,
-        predicate: &mut Predicate,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<()> {
+    pub fn bind(&self, ctx: &mut Binder<'_, '_>, predicate: &mut Predicate) -> Result<()> {
         check_record(
             self.field.as_deref().is_none_or(label)
                 && self.links.iter().all(|role| !audit_role(role))
@@ -127,15 +124,15 @@ impl RecordInput {
         )?;
         if self.convert {
             if predicate.units.is_empty() {
-                for (symbol, id) in links.take("source-unit") {
-                    let unit = engine.definition(id, depth)?.unit()?;
+                for (symbol, id) in ctx.links.take("source-unit") {
+                    let unit = ctx.definition(id)?.unit()?;
                     check_record(unit.symbol == symbol)?;
                     predicate.units.insert(symbol.to_owned(), unit);
                 }
                 check_record(!predicate.units.is_empty())?;
             } else {
                 for unit in predicate.units.values() {
-                    engine.request_definition(unit.id, depth, false)?;
+                    ctx.engine.request_definition(unit.id, ctx.depth, false)?;
                 }
             }
         }
@@ -923,13 +920,7 @@ pub(super) struct Ranges {
 }
 
 impl Ranges {
-    pub fn bind(
-        &self,
-        links: &mut Bindings<'_>,
-        predicate: &mut Predicate,
-        engine: &mut Engine<'_>,
-        depth: usize,
-    ) -> Result<()> {
+    pub fn bind(&self, ctx: &mut Binder<'_, '_>, predicate: &mut Predicate) -> Result<()> {
         check_record(
             operand(&self.role)
                 && !predicate.observations.recorded.contains(&self.role)
@@ -937,7 +928,8 @@ impl Ranges {
                 && self.distinct.as_deref().is_none_or(label)
                 && self.minimum > 0
                 && !self.context.contains(&self.field)
-                && engine
+                && ctx
+                    .engine
                     .meter
                     .arity
                     .permits(1 + self.args.len() + self.context.len()),
@@ -945,13 +937,13 @@ impl Ranges {
         let [lower, upper, unit] = match &predicate.endpoints {
             Some(([a, b], unit)) => [a.id, b.id, unit.id],
             None => [
-                links.one("lower")?,
-                links.one("upper")?,
-                links.one("range-unit")?,
+                ctx.links.one("lower")?,
+                ctx.links.one("upper")?,
+                ctx.links.one("range-unit")?,
             ],
         };
         let mut endpoint = |id| -> Result<_> {
-            let program = engine.function(id, depth)?;
+            let program = ctx.definition(id)?.function()?;
             if !self.context.is_empty() {
                 let parameters = &program.signature.parameters;
                 check_type(
@@ -965,7 +957,7 @@ impl Ranges {
             Ok(program)
         };
         let programs = [endpoint(lower)?, endpoint(upper)?];
-        predicate.endpoints = Some((programs, engine.definition(unit, depth)?.unit()?));
+        predicate.endpoints = Some((programs, ctx.definition(unit)?.unit()?));
         Ok(())
     }
 }
