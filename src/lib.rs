@@ -35,6 +35,27 @@ mod prelude {
     }
 }
 
+// A single set of labels for wire decoding, schema extraction and CLI or receipt output.
+macro_rules! vocabulary {
+    ($vis:vis enum $enum:ident, $key:literal, $list:ident; $($tag:literal => $kind:ident $fields:tt),* $(,)?) => {
+        #[derive(Deserialize)]
+        #[serde(tag = $key, deny_unknown_fields)]
+        $vis enum $enum { $(#[serde(rename = $tag)] $kind $fields,)* }
+        #[cfg(feature="cli")]
+        pub(crate) const $list:&[&str]=&[$($tag,)*];
+    };
+    ($vis:vis enum $enum:ident, $access:vis $method:ident; $($tag:literal => $kind:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        $vis enum $enum { $(#[serde(rename = $tag)] $kind,)* }
+
+        impl $enum {
+            $access fn $method(self) -> &'static str {
+                match self { $(Self::$kind => $tag,)* }
+            }
+        }
+    };
+}
+
 // Declare each typed failure, its diagnostic and its agent recovery action
 // together. Library builds without the CLI keep only the original error type.
 macro_rules! failures {

@@ -833,24 +833,20 @@ fn visit_cases(
     }
     Ok(())
 }
-// Compare exact labels. Only the disagreement counts group related verdicts.
-enum Verdict {
-    Acceptance,
-    Rejection,
-    Abstention,
-    Other,
+// Disagreement counts may group verdicts only after comparing the exact labels.
+vocabulary! {
+    enum Verdict, as_str;
+    "pass" => Pass, "fail" => Fail, "fail+pass" => Mixed,
+    "fail+unknown" => FailUnknown, "pass+unknown" => PassUnknown,
+    "fail+pass+unknown" => MixedUnknown, "supported" => Supported,
+    "refuted" => Refuted, "contested" => Contested, "unresolved" => Unresolved,
+    "unknown" => Unknown, "judgment" => Judgment,
 }
 
 impl Verdict {
     fn parse(case: &str, name: &str) -> Result<Self> {
-        Ok(match name {
-            "pass" | "supported" => Self::Acceptance,
-            "fail" | "refuted" => Self::Rejection,
-            "unknown" | "unresolved" => Self::Abstention,
-            "fail+pass" | "fail+unknown" | "pass+unknown" | "fail+pass+unknown" | "contested"
-            | "judgment" => Self::Other,
-            _ => return Err(SuiteFailure::UnknownVerdict { case: case.into() }.into()),
-        })
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
+            .map_err(|_| SuiteFailure::UnknownVerdict { case: case.into() }.into())
     }
 }
 
@@ -909,10 +905,9 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
         case.validate(id, *pins.entry(&case.archive).or_insert(case.head))?;
         let expected = &evidence[id];
         let entry = &submitted[id];
-        let got = verdict(&entry.receipt);
-        Verdict::parse(id, &expected.verdict)?;
-        let observed = Verdict::parse(id, &got)?;
-        let verdict_matches = got == expected.verdict;
+        let adjudicated = Verdict::parse(id, &expected.verdict)?;
+        let observed = Verdict::parse(id, &verdict(&entry.receipt))?;
+        let verdict_matches = observed == adjudicated;
         let failure = expected.evidence_failure(id, case, entry)?;
         let correct = usize::from(verdict_matches && failure.is_none());
         grade.correct += correct;
@@ -925,16 +920,17 @@ pub fn grade(cases: &Cases, evidence: &SuiteKey, submitted: &Submissions) -> Res
         }
         if !verdict_matches {
             match observed {
-                Verdict::Acceptance => grade.incorrect_acceptance += 1,
-                Verdict::Rejection => grade.incorrect_rejection += 1,
-                Verdict::Abstention => grade.incorrect_abstention += 1,
-                Verdict::Other => {
+                Verdict::Pass | Verdict::Supported => grade.incorrect_acceptance += 1,
+                Verdict::Fail | Verdict::Refuted => grade.incorrect_rejection += 1,
+                Verdict::Unknown | Verdict::Unresolved => grade.incorrect_abstention += 1,
+                _ => {
                     grade.other_disagreements.insert(id.clone());
                 }
             }
-            grade
-                .differences
-                .insert(id.clone(), (expected.verdict.clone(), got));
+            grade.differences.insert(
+                id.clone(),
+                (adjudicated.as_str().into(), observed.as_str().into()),
+            );
         }
     }
     Ok(grade)

@@ -214,14 +214,20 @@ fn object(file: &str, fields: &Fields, defaults: bool) -> Value {
 }
 
 // The vocabulary! declarations supply their exact wire tags before each variant.
-type Vocabulary = (String, String, Vec<(String, Variant)>);
+type Vocabulary = (String, Option<String>, Vec<(String, Variant)>);
 fn vocabulary(input: ParseStream<'_>) -> syn::Result<Vocabulary> {
     input.parse::<syn::Visibility>()?;
     input.parse::<Token![enum]>()?;
     let name = input.parse::<Ident>()?;
     input.parse::<Token![,]>()?;
-    let tag = input.parse::<LitStr>()?;
-    input.parse::<Token![,]>()?;
+    let tag = if input.peek(LitStr) {
+        let field = input.parse::<LitStr>()?;
+        input.parse::<Token![,]>()?;
+        Some(field.value())
+    } else {
+        input.parse::<syn::Visibility>()?;
+        None
+    };
     input.parse::<Ident>()?;
     input.parse::<Token![;]>()?;
     let mut variants = vec![];
@@ -233,7 +239,7 @@ fn vocabulary(input: ParseStream<'_>) -> syn::Result<Vocabulary> {
             input.parse::<Token![,]>()?;
         }
     }
-    Ok((name.to_string(), tag.value(), variants))
+    Ok((name.to_string(), tag, variants))
 }
 
 fn snake(s: &str) -> String {
@@ -718,7 +724,7 @@ pub fn generate(
                     }
                     Item::Macro(m) if m.mac.path.is_ident("vocabulary") => {
                         let (key, tag, cases) = m.mac.parse_body_with(vocabulary).unwrap();
-                        (key == ident).then(|| variants(file, &defs, cases, Some(&tag), false))
+                        (key == ident).then(|| variants(file, &defs, cases, tag.as_deref(), false))
                     }
                     _ => None,
                 })

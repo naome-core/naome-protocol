@@ -4,16 +4,6 @@
 //!
 //! Use `Archive::document` or `nao put` for authoring. Load the record and
 //! instruction vocabulary with [`crate::specification::resolve`] and `Some("science")`.
-// The decoder and CLI describe exactly the same wire vocabulary.
-macro_rules! vocabulary {
-    ($vis:vis enum $enum:ident, $key:literal, $list:ident; $($tag:literal => $kind:ident $fields:tt),* $(,)?) => {
-        #[derive(Deserialize)]
-        #[serde(tag = $key, deny_unknown_fields)]
-        $vis enum $enum { $(#[serde(rename = $tag)] $kind $fields,)* }
-        #[cfg(feature="cli")]
-        pub(crate) const $list:&[&str]=&[$($tag,)*];
-    };
-}
 
 mod comparison;
 mod data;

@@ -156,6 +156,8 @@ pub fn catalogue(receipt: &Value) -> Value {
         "science",
         "evaluation",
         "evaluation/argument_evidence",
+        "evaluation/delegation",
+        "evaluation/usage",
         "evaluation/measurement",
         "evaluation/notice_coverage",
         "evaluation/inventory",

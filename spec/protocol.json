@@ -22,14 +22,14 @@
       "sha256": "b66e8bb956697ca86b077caec2fb6e0b438a43c4641c6b16624eae8576cc7c87"
     },
     "assessment": {
-      "id": "1:1:fffbde3bb6c95d46315a9d57141c7e48a1a43e81e7354664d497d93cf95f19de",
+      "id": "1:1:a2ab99406f5d065aab8e624fe458e49ffbe76c6c16be1ebd6b90eca13ab695a5",
       "path": "modules/assessment.json",
       "requires": [
         "corrections",
         "archive"
       ],
       "resources": [],
-      "sha256": "43023a11a031fba9ab3af6ab371f746eb8e36304a8776cce146325bf26ff864e"
+      "sha256": "545a2bfae059b4c6156c8585f819752fbf918cb5c19737b368f78e3ba26c0136"
     },
     "cli": {
       "id": "1:1:63fcd56d8f8555b8f0194c336153649396943e3d3736544a7571b86e198bfc3a",
