@@ -425,6 +425,63 @@ fn nested_rust_and_json_predicates_share_the_same_values_and_positions() -> Resu
 }
 
 #[test]
+fn repeated_method_links_share_verified_reads_only_within_the_same_page() -> Result<()> {
+    for (count, length) in [(160, 128), (12, 8192)] {
+        let db = Archive::memory()?;
+        let grant = db
+            .blob(
+                br#"{"purposes":["read","observe"],"version":1}"#,
+                Id::blob(PUBLIC),
+            )?
+            .id;
+        let method = db.document(
+            &Document::new(
+                Kind::Profile,
+                "instrument",
+                "lab",
+                json!({"details":"x".repeat(length)}),
+                vec![],
+            )?,
+            grant,
+        )?;
+        let mut expected = BTreeSet::new();
+        for n in 0..count {
+            expected.insert(record(
+                &db,
+                Kind::Occurrence,
+                "sample",
+                json!({"n":n}),
+                vec![link("uses", method)],
+            )?);
+        }
+        let cut = db.snapshot("lab", Default::default())?;
+        let mut bytes = 0;
+        for &id in &cut.objects {
+            bytes += db.resolve(&cut, id, "read")?.len();
+        }
+        let mut q = request(json!({"link":{
+            "direction":"out","role":"uses","filter":{"kind":"profile"}
+        }}))?;
+        q.limit = MAX_HITS;
+        q.scan = true;
+        // Allow one read per object and one extra method read if it was
+        // visited as a root before any of the observations linked to it.
+        q.byte_limit = bytes + db.resolve(&cut, method, "read")?.len();
+        let head = cut.id()?;
+        let page = db.search(head, &q, None)?;
+        assert_eq!(page.stop, None, "{count} links, {length} field bytes");
+        assert_eq!(ids(&page.hits), expected);
+        q.byte_limit = bytes - 1;
+        assert_eq!(db.search(head, &q, None)?.stop, Some(SearchStop::Bytes));
+        db.withdraw(grant)?;
+        q.byte_limit = default_byte_limit();
+        let changed = db.search(head, &q, None)?;
+        assert!(changed.stop.is_none() && changed.limited && changed.hits.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn method_pairs_witnesses_corrections_and_independent_changes_follow_the_graph() -> Result<()> {
     let db = Archive::memory()?;
     let a = record(&db, Kind::Profile, "sensor", json!({}), vec![])?;

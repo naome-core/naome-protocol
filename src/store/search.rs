@@ -183,7 +183,10 @@ struct Search<'view, 'db> {
     rejected: usize,
     permissions: ReadBudget,
     // At most one read transaction, one horizon and one purpose per cache.
-    cache: BTreeMap<Id, Rc<Document>>,
+    recent: BTreeMap<Id, Rc<Document>>,
+    // Keep small, verified endpoints across successive batches of roots.
+    // The extra references cover at most one probe of 4 KiB inputs each.
+    peers: BTreeMap<Id, Rc<Document>>,
     page: SearchPage,
     last: Option<Id>,
 }
@@ -310,7 +313,8 @@ impl Archive {
                 bytes,
                 rejected: MAX_STEPS,
                 permissions: ReadBudget::new(MAX_READ_BYTES),
-                cache: BTreeMap::new(),
+                recent: BTreeMap::new(),
+                peers: BTreeMap::new(),
                 last: None,
                 page: SearchPage {
                     head,
@@ -383,7 +387,7 @@ impl Search<'_, '_> {
 
     fn visible(&mut self, id: Id) -> Result<bool> {
         // Only documents already verified at this pin can enter this page's cache.
-        if self.cache.contains_key(&id) {
+        if self.recent.contains_key(&id) || self.peers.contains_key(&id) {
             return Ok(true);
         }
         let read = self.plan.view.readable_bounded(id, &mut self.permissions);
@@ -403,20 +407,30 @@ impl Search<'_, '_> {
         Ok(())
     }
 
-    fn document(&mut self, id: Id) -> Result<Option<Rc<Document>>> {
+    fn document(&mut self, id: Id, via_link: bool) -> Result<Option<Rc<Document>>> {
         self.step()?;
-        if let Some(doc) = self.cache.get(&id) {
+        if let Some(doc) = self.recent.get(&id) {
             return Ok(Some(doc.clone()));
         }
-        let read = self.plan.view.read_bounded(id, &mut self.bytes);
-        let Some(doc) = available(read, &mut self.page.limited, SearchStop::Bytes)?.map(Rc::new)
-        else {
-            return Ok(None);
+        let doc = if let Some(doc) = self.peers.get(&id) {
+            doc.clone()
+        } else {
+            let start = self.bytes.remaining();
+            let read = self.plan.view.read_bounded(id, &mut self.bytes);
+            let Some(doc) =
+                available(read, &mut self.page.limited, SearchStop::Bytes)?.map(Rc::new)
+            else {
+                return Ok(None);
+            };
+            if via_link && self.peers.len() < MAX_PROBE && start - self.bytes.remaining() <= 4096 {
+                self.peers.insert(id, doc.clone());
+            }
+            doc
         };
-        if self.cache.len() == 64 {
-            self.cache.clear();
+        if self.recent.len() == 64 {
+            self.recent.clear();
         }
-        self.cache.insert(id, doc.clone());
+        self.recent.insert(id, doc.clone());
         Ok(Some(doc))
     }
 
@@ -435,7 +449,7 @@ impl Search<'_, '_> {
         if self.page.hits.len() == self.query.limit {
             return Err(SearchStop::Page.into());
         }
-        let Some(doc) = self.document(id)? else {
+        let Some(doc) = self.document(id, false)? else {
             return Ok(());
         };
         self.page.examined += 1;
@@ -491,7 +505,7 @@ impl Search<'_, '_> {
             let (id, endpoint) = if inbound.is_some() {
                 (owner, Some(doc))
             } else if target.is_record() {
-                let Some(record) = self.document(target)? else {
+                let Some(record) = self.document(target, true)? else {
                     continue;
                 };
                 peer = record;
@@ -532,7 +546,7 @@ impl Search<'_, '_> {
             if !id.is_record() {
                 return Ok(None);
             }
-            let Some(doc) = search.document(id)? else {
+            let Some(doc) = search.document(id, true)? else {
                 return Ok(None);
             };
             search.edges(link, clause, id, &doc, Some(target))
