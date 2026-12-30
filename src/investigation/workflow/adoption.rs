@@ -14,7 +14,7 @@ impl Work {
         docs: &Documents,
         grants: (Id, &Document),
         question: &Document,
-        (method, inputs): (Id, &BTreeMap<String, Id>),
+        (method, inputs): (Id, &mut RuleInputs<'_>),
         budget: usize,
     ) -> Result<Box<Calculation>> {
         let mut bytes = self.bytes.shared_allowance();
@@ -111,12 +111,20 @@ impl Work {
                 && !registration.has_role("strategy"),
             TrialPairingMismatch
         );
-        let conditions = request.triggers()?;
+        // The comparison may interpret labels or positions. Equal method sets
+        // alone would permit reversing the meaning of an attested result.
         ensure!(
-            conditions == registration.triggers()?
-                && conditions
-                    .keys()
-                    .all(|&key| request.fields.get(key) == registration.fields.get(key)),
+            request.links("arm").count() == 2
+                && request.role_bindings("arm") == registration.role_bindings("arm")
+                && request.triggers()? == registration.triggers()?
+                && registration.agrees_on(
+                    request,
+                    &["schedule", "design", "use_range", "reassess_when"]
+                )
+                && request.agrees_on(
+                    registration,
+                    &["independent_roles", "limits", "comparison_budget"]
+                ),
             TrialProtocolMismatch
         );
         for role in ["comparison", "criterion", "study-check"] {
@@ -130,11 +138,18 @@ impl Work {
             .map(|l| (l.qualifier.clone(), l.target))
             .collect();
         ensure!(
-            inputs.len() == issue.links("input").count() && inputs.len() <= science::MAX_ITEMS,
+            inputs.len() == issue.links("input").count()
+                && inputs.len() <= science::MAX_ITEMS
+                && inputs.keys().all(|n| science::label(n)),
             TrialProtocolMismatch
         );
-        let baseline = self.method(view, docs, grants, target, (original, &inputs), budget)?;
-        let revision = self.method(view, docs, grants, target, (candidate, &inputs), budget)?;
+        let mut evaluate = |method| {
+            RuleInputs::bind(&inputs, |bindings| {
+                self.method(view, docs, grants, target, (method, bindings), budget)
+            })
+        };
+        let baseline = evaluate(original)?;
+        let revision = evaluate(candidate)?;
         let winner = if let Some(ok) = approved.result.fields.get("criterion_met") {
             ok.as_bool().filter(|b| *b).map(|_| candidate)
         } else {
@@ -197,25 +212,27 @@ impl Work {
                     Problem::Unadmitted(method)
                 );
                 let plan = &docs[&trial.plan];
-                let mut conditions = BTreeMap::new();
-                for (key, rule) in plan.triggers()? {
-                    let (holds, checked) =
-                        self.condition(view, docs, grants, plan, (key, rule, inputs), budget)?;
-                    ensure!(holds == (key == "use_range"), Problem::OutsideScope);
-                    conditions.insert(key.into(), *checked);
-                }
-                let calculation = self.method(
-                    view,
-                    docs,
-                    grants,
-                    &docs[question],
-                    (method, inputs),
-                    budget,
-                )?;
-                Ok(ResearchResult::Applied {
-                    conditions,
-                    method,
-                    calculation,
+                RuleInputs::bind(inputs, |inputs| {
+                    let mut conditions = BTreeMap::new();
+                    for (key, rule) in plan.triggers()? {
+                        let (holds, checked) =
+                            self.condition(view, docs, grants, plan, (key, rule, inputs), budget)?;
+                        ensure!(holds == (key == "use_range"), Problem::OutsideScope);
+                        conditions.insert(key.into(), *checked);
+                    }
+                    let calculation = self.method(
+                        view,
+                        docs,
+                        grants,
+                        &docs[question],
+                        (method, inputs),
+                        budget,
+                    )?;
+                    Ok(ResearchResult::Applied {
+                        conditions,
+                        method,
+                        calculation,
+                    })
                 })
             }
             ResearchStep::Reverse {

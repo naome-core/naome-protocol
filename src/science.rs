@@ -16,7 +16,7 @@ mod policy;
 mod portable;
 mod program;
 mod proposal;
-pub(crate) use proposal::decision_rule;
+pub(crate) use proposal::{RuleInputs, decision_rule};
 mod relation;
 mod report;
 mod segment;

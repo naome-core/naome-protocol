@@ -1,7 +1,36 @@
 use super::{
     Calculation, Document, Documents, Engine, Problem::*, check_record, check_type, label,
 };
-use crate::investigation::ProposalRequest;
+use crate::{investigation::ProposalRequest, wire::Id};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Bind the union of named operands without giving a program access to
+/// arguments absent from its signature. An operand may serve several rules.
+pub(crate) struct RuleInputs<'a> {
+    named: &'a BTreeMap<String, Id>,
+    used: BTreeSet<&'a str>,
+}
+
+impl<'a> RuleInputs<'a> {
+    pub(crate) fn bind<T>(
+        named: &'a BTreeMap<String, Id>,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let mut inputs = Self {
+            named,
+            used: BTreeSet::new(),
+        };
+        let result = run(&mut inputs)?;
+        check_record(inputs.used.len() == named.len())?;
+        Ok(result)
+    }
+
+    fn get(&mut self, name: &str) -> Option<Id> {
+        let (key, &id) = self.named.get_key_value(name)?;
+        self.used.insert(key);
+        Some(id)
+    }
+}
 use anyhow::{Context, Result, bail, ensure};
 
 /// Run a recipient-admitted rule on named data. A document parameter named
@@ -11,10 +40,7 @@ pub(crate) fn decision_rule(
     reader: &mut dyn super::source::SourceReader,
     policy: &Document,
     question: &Document,
-    (rule, inputs): (
-        crate::wire::Id,
-        &std::collections::BTreeMap<String, crate::wire::Id>,
-    ),
+    (rule, inputs): (Id, &mut RuleInputs<'_>),
     context: impl FnOnce() -> serde_json::Value,
     budget: usize,
 ) -> Result<Calculation> {
@@ -36,13 +62,9 @@ pub(crate) fn decision_rule(
         engine.function(method, 0)?;
         program.signature.parameters_for(None)?;
     }
-    let mut names = inputs
-        .iter()
-        .map(|(name, &id)| (name.as_str(), id))
-        .collect::<std::collections::BTreeMap<_, _>>();
     let mut context = Some(context);
     let args = super::program::values(&program.signature.parameters, |name, ty| {
-        if let Some(id) = names.remove(name) {
+        if let Some(id) = inputs.get(name) {
             engine.parameter(id, ty, 1)
         } else {
             ensure!(
@@ -52,7 +74,6 @@ pub(crate) fn decision_rule(
             engine.json_input(ty, context.take().context(Invalid)?())
         }
     })?;
-    check_record(names.is_empty())?;
     let value = engine.run_bound(&program, &args, 0)?;
     check_type(value.closed() || value == super::Value::Unknown)?;
     engine.finish(value)

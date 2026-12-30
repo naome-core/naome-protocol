@@ -6,6 +6,7 @@ use naome_protocol::{
     investigation::{Adoption, ResearchResult, ResearchState, ResearchStep},
     science::{Permissions, WasmGrant},
 };
+use std::collections::BTreeMap;
 use support::fixture::{public_key, sign};
 
 /// Compare the two exact mismatch totals on a registered alternating schedule.
@@ -199,16 +200,30 @@ fn exercise(d: Discipline) -> Result<()> {
                 .one("quantity")?;
         conditions.extend([
             named("trigger", "use_range", s.above(quantity, tag, 3)?),
-            named("trigger", "reassess_when", s.above(quantity, tag, 27)?),
+            named(
+                "trigger",
+                "reassess_when",
+                s.program(
+                    &[("control", quantity)],
+                    json!({"type":"rule","steps":[{"op":"input","name":"control"},
+                    {"op":"constant","value":[27,1]},{"op":"greater","left":0,"right":1}]}),
+                    vec![named("unit", "1", tag)],
+                )?,
+            ),
         ]);
     }
+    let design = "mismatches against independent readings";
+    let schedule = ["original", "candidate"];
     let proposal = s.put(
         Kind::Plan,
-        json!({"revision_reason":"correct the documented discrepancy","use_range":"within the original question","reassess_when":"new source"}),
+        json!({"revision_reason":"correct the documented discrepancy","use_range":"within the original question","reassess_when":"new source",
+            "design":design,"schedule":schedule}),
         vec![
             link("question", question),
             link("method", new),
             link("failure", failure),
+            named("arm", "original", old),
+            named("arm", "candidate", new),
             link("comparison", compare),
             link("study-check", check),
         ].into_iter().chain(conditions.clone()).collect(),
@@ -234,6 +249,7 @@ fn exercise(d: Discipline) -> Result<()> {
 
     // Only the recipient creates the protected tasks, after sealing the proposal.
     let mut series = Vec::new();
+    let mut divergent = Vec::new();
     for (i, answers) in [[true, true], [false, false], [true, false]]
         .into_iter()
         .enumerate()
@@ -259,9 +275,28 @@ fn exercise(d: Discipline) -> Result<()> {
         let plan=recipient.put(Kind::Plan,json!({
             "rule":"defined-study","limits":{"original":{"reads":2},"candidate":{"reads":2}},
             "independent_roles":["sample"],"use_range":"within the original question","reassess_when":"new source",
-            "comparison_budget":5000,"design":"mismatches against independent readings","schedule":["original","candidate"]
+            "comparison_budget":5000,"design":design,"schedule":schedule
         }),vec![link("question",question),link("source-input",proposal),link("source-input",proposed_at),
             link("comparison",compare),link("study-check",check),link("protected",manifest),named("arm","original",old),named("arm","candidate",new)].into_iter().chain(conditions.clone()).collect())?;
+        if i == 0 {
+            let at = recipient
+                .db
+                .snapshot_id("before registration", [independent].into())?;
+            let intended = recipient.db.read(at, plan, "read")?;
+            let mut swapped = intended.clone();
+            for arm in swapped.inputs.iter_mut().filter(|link| link.role == "arm") {
+                arm.target = if arm.target == old { new } else { old };
+            }
+            divergent.push(recipient.db.document(&swapped, recipient.access)?);
+            for (key, value) in [
+                ("use_range", "all settings"),
+                ("design", "number of agreements"),
+            ] {
+                let mut changed = intended.clone();
+                changed.fields.insert(key.into(), json!(value));
+                divergent.push(recipient.db.document(&changed, recipient.access)?);
+            }
+        }
         series.push((plan, cases));
     }
     let cut = recipient.db.deposit_manifest(
@@ -273,6 +308,7 @@ fn exercise(d: Discipline) -> Result<()> {
     let db = &recipient.db;
     let controller = SigningKey::from_bytes(&[4; 32]);
     let mut recorded = Vec::new();
+    let mut altered = Vec::new();
     for (plan, cases) in series {
         let mut rows = Vec::new();
         for (n, x, task, gold) in cases {
@@ -285,12 +321,19 @@ fn exercise(d: Discipline) -> Result<()> {
                 rows.push(json!({"id":format!("{n}-{label}"),"arm":label,"task":task,"value":{"error":loss},"costs":{"reads":1}}));
             }
         }
+        for changed in divergent.drain(..) {
+            altered.push(recipient.signed_trial(changed, cut, &rows, 0, &controller)?);
+        }
         let trial = recipient.signed_trial(plan, cut, &rows, 0, &controller)?;
         recorded.push(trial);
     }
     let permissions = Permissions {
         trial_keys: vec![controller.verifying_key().into()],
-        adoptions: recorded.iter().map(|t| t.observation).collect(),
+        adoptions: recorded
+            .iter()
+            .chain(&altered)
+            .map(|t| t.observation)
+            .collect(),
         wasm: [check, compare]
             .map(|id| {
                 (
@@ -317,6 +360,15 @@ fn exercise(d: Discipline) -> Result<()> {
         proposal,
         proposed_at,
     };
+    for trial in altered {
+        let rejected = db
+            .investigate(head, adopt, &consider(trial), WORK)
+            .unwrap_err();
+        assert_eq!(
+            rejected.downcast::<naome_protocol::comparison::TrialRejection>()?,
+            naome_protocol::comparison::TrialRejection::TrialProtocolMismatch
+        );
+    }
     let mut decisions = Vec::new();
     for (trial, expected) in
         recorded
@@ -355,11 +407,18 @@ fn exercise(d: Discipline) -> Result<()> {
         d.example(&recipient, tag, 3)?,
         d.example(&recipient, tag, 28)?,
     ];
+    let independent_control = d.example(&recipient, tag, 26)?;
     let future = db.snapshot_id("application", [*sealed].into())?;
-    let apply = |adoption, question| ResearchStep::Apply {
-        adoption,
-        question,
-        inputs: [("x".into(), next)].into(),
+    let apply = |adoption, question| {
+        let mut inputs = BTreeMap::from([("x".into(), next)]);
+        if let Discipline::Calibration = d {
+            inputs.insert("control".into(), independent_control);
+        }
+        ResearchStep::Apply {
+            adoption,
+            question,
+            inputs,
+        }
     };
     assert!(
         db.investigate(future, policy, &apply(id, question), WORK)
@@ -376,11 +435,35 @@ fn exercise(d: Discipline) -> Result<()> {
         );
     }
     if let Discipline::Calibration = d {
-        for input in invalid {
+        let incomplete = ResearchStep::Apply {
+            adoption: id,
+            question,
+            inputs: [("x".into(), next)].into(),
+        };
+        rounds::blocked(
+            db,
+            future,
+            adopt,
+            &incomplete,
+            WORK,
+            Some(ResearchState::NeedEvidence),
+        )?;
+        let stray = ResearchStep::Apply {
+            adoption: id,
+            question,
+            inputs: [
+                ("x".into(), next),
+                ("control".into(), next),
+                ("unused".into(), fault),
+            ]
+            .into(),
+        };
+        rounds::blocked(db, future, adopt, &stray, WORK, None)?;
+        for (x, control) in [(invalid[0], independent_control), (next, invalid[1])] {
             let outside = ResearchStep::Apply {
                 adoption: id,
                 question,
-                inputs: [("x".into(), input)].into(),
+                inputs: [("x".into(), x), ("control".into(), control)].into(),
             };
             assert_eq!(
                 db.investigate(future, adopt, &outside, WORK)
@@ -400,6 +483,26 @@ fn exercise(d: Discipline) -> Result<()> {
         panic!()
     };
     assert_eq!(validated.len(), conditions.len());
+    if let Discipline::Calibration = d {
+        assert!(
+            validated["use_range"]
+                .sources
+                .iter()
+                .any(|(i, _)| *i == next)
+        );
+        assert!(
+            validated["reassess_when"]
+                .sources
+                .iter()
+                .any(|(i, _)| *i == independent_control)
+        );
+        assert!(
+            calculation
+                .sources
+                .iter()
+                .all(|(i, _)| *i != independent_control)
+        );
+    }
     assert_eq!(*method, new);
     assert_eq!(d.output(calculation), d.answer(27, true));
     let notice = recipient.withdraw(

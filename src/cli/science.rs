@@ -19,7 +19,9 @@ pub(super) enum Command {
     /// For compute, bind the plan, part derivation and verified contribution IDs.
     /// Seal each new checkpoint. Check finding.complete before using the final result.
     /// Use consider for a proposed revision, apply for its exact approved question,
-    /// and reverse for a signed withdrawal. Reproduction alone grants no permission.
+    /// and reverse for a signed withdrawal. Pin the arm labels, schedule, design
+    /// and scope in the proposal. Supply the union of method and trigger inputs
+    /// when applying. Reproduction alone grants no permission.
     /// Use strategize to choose between questions and allocate effort. Report spent
     /// on the observed occurrence and continue from its accounted decision.
     /// Use adapt with a signed defined-study trial. Seal the preceding decision

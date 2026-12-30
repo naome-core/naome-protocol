@@ -160,16 +160,18 @@ impl Work {
             json!({"question":goal.fields,"alternatives":alternatives,"available":available,"exploratory":exploratory})
         };
         let mut bytes = self.bytes.shared_allowance();
-        let calculation = self.reproduce(policy, issuer, budget, |grants, allowance| {
-            science::decision_rule(
-                docs,
-                &mut (view, &mut bytes),
-                grants,
-                goal,
-                (rule, inputs),
-                context,
-                allowance,
-            )
+        let calculation = RuleInputs::bind(inputs, |inputs| {
+            self.reproduce(policy, issuer, budget, |grants, allowance| {
+                science::decision_rule(
+                    docs,
+                    &mut (view, &mut bytes),
+                    grants,
+                    goal,
+                    (rule, inputs),
+                    context,
+                    allowance,
+                )
+            })
         })?;
         let key = calculation.value.choice()?.context(Pending)?;
         if Some(key.as_str()) == stop {

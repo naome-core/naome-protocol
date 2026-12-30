@@ -13,7 +13,7 @@ use crate::{
     execution::Costs,
     prelude::*,
     profile::{link, qualified_link},
-    science::{self, Calculation, Problem},
+    science::{self, Calculation, Problem, RuleInputs},
     store::{Archive, InventoryReader, ReadBudget},
 };
 
@@ -530,7 +530,7 @@ impl Work {
         docs: &Documents,
         (policy, issuer): (Id, &Document),
         plan: &Document,
-        (trigger, rule, inputs): (&str, Id, &BTreeMap<String, Id>),
+        (trigger, rule, inputs): (&str, Id, &mut RuleInputs<'_>),
         budget: usize,
     ) -> Result<(bool, Box<Calculation>)> {
         let mut bytes = self.bytes.shared_allowance();
@@ -639,18 +639,19 @@ impl Work {
                     json!({"question":target.fields,
                     "alternatives": alternatives.iter().map(|(k,id)|(k,&docs[id].fields)).collect::<BTreeMap<_,_>>()})
                 };
-                let run = |grants: &Document, allowance| {
-                    science::decision_rule(
-                        &docs,
-                        &mut (view, &mut bytes),
-                        grants,
-                        target,
-                        (*rule, inputs),
-                        context,
-                        allowance,
-                    )
-                };
-                let calculation = self.reproduce(policy, issuer, budget, run)?;
+                let calculation = RuleInputs::bind(inputs, |inputs| {
+                    self.reproduce(policy, issuer, budget, |grants, allowance| {
+                        science::decision_rule(
+                            &docs,
+                            &mut (view, &mut bytes),
+                            grants,
+                            target,
+                            (*rule, inputs),
+                            context,
+                            allowance,
+                        )
+                    })
+                })?;
                 let key = calculation.value.choice()?.context(Pending)?;
                 let plan = *alternatives.get(&key).context(Problem::Invalid)?;
                 links.push(link("plan", plan));
@@ -670,14 +671,16 @@ impl Work {
                     .text_field(trigger)
                     .context(Problem::Invalid)?
                     .to_owned();
-                let (_, calculation) = self.condition(
-                    view,
-                    &docs,
-                    (policy, issuer),
-                    plan,
-                    (trigger, rule, inputs),
-                    budget,
-                )?;
+                let (_, calculation) = RuleInputs::bind(inputs, |inputs| {
+                    self.condition(
+                        view,
+                        &docs,
+                        (policy, issuer),
+                        plan,
+                        (trigger, rule, inputs),
+                        budget,
+                    )
+                })?;
                 links.push(link("rule", rule));
                 (
                     plan,
@@ -730,29 +733,31 @@ impl Work {
                     Problem::Invalid
                 );
                 let inputs = [("before".to_owned(), *before), ("after".to_owned(), *after)].into();
-                let calculation = self.reproduce(policy, issuer, budget, |grants, allowance| {
-                    let keys = correction_keys(grants)?;
-                    let trust = keys
-                        .get(&correction.scope)
-                        .and_then(|set| set.get(&source))
-                        .context(Problem::Invalid)?;
-                    get(signature)?
-                        .attested_by(
-                            *notice,
-                            &correction.scope,
-                            "input-correction",
-                            Some(&trust.0),
+                let calculation = RuleInputs::bind(&inputs, |inputs| {
+                    self.reproduce(policy, issuer, budget, |grants, allowance| {
+                        let keys = correction_keys(grants)?;
+                        let trust = keys
+                            .get(&correction.scope)
+                            .and_then(|set| set.get(&source))
+                            .context(Problem::Invalid)?;
+                        get(signature)?
+                            .attested_by(
+                                *notice,
+                                &correction.scope,
+                                "input-correction",
+                                Some(&trust.0),
+                            )
+                            .context(Problem::Invalid)?;
+                        science::decision_rule(
+                            &docs,
+                            &mut (view, &mut bytes),
+                            grants,
+                            prior,
+                            (*rule, inputs),
+                            || json!({"correction":correction.fields}),
+                            allowance,
                         )
-                        .context(Problem::Invalid)?;
-                    science::decision_rule(
-                        &docs,
-                        &mut (view, &mut bytes),
-                        grants,
-                        prior,
-                        (*rule, &inputs),
-                        || json!({"correction":correction.fields}),
-                        allowance,
-                    )
+                    })
                 })?;
                 (prior, ResearchResult::Effect { calculation })
             }
