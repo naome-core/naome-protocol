@@ -237,7 +237,7 @@ impl ReadInventory {
         self.record_read(horizon, id, horizon.read(id), None)
     }
 
-    fn record_read(
+    pub(crate) fn record_read(
         &mut self,
         horizon: &InventoryReader<'_>,
         id: Id,

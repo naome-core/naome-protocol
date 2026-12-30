@@ -14,6 +14,31 @@ crate::profile::unique_json::json_object! {
 #[derive(Subcommand)]
 #[command(defer = true)]
 pub(super) enum Command {
+    /// Record a reproducible research decision or a separate observation.
+    /// The caller executes the selected plan, using the decision ID for retries.
+    #[command(add = Contract::write(super::Effect::Deposited, "ResearchTrace"))]
+    Investigate {
+        head: super::HeadRef,
+        policy: Id,
+        /// ResearchStep JSON file or - for stdin.
+        #[arg(add = FileRole::Json { schema: "ResearchStep" })]
+        request: PathBuf,
+        /// Limit the record scan, dependency reads and rule operations.
+        #[arg(long, default_value_t = 10000, add = Quantity::EVALUATION)]
+        #[arg(add = super::Charges(&["records", "dependencies", "interpreter_operations"]))]
+        budget: usize,
+    },
+    /// Reproduce a research chain and check for a completed action before resuming.
+    #[command(add = Contract::read("ResearchTrace"))]
+    Revisit {
+        head: super::HeadRef,
+        policy: Id,
+        entry: super::RecordRef,
+        /// Limit the record scan, dependency reads and rule operations.
+        #[arg(long, default_value_t = 10000, add = Quantity::EVALUATION)]
+        #[arg(add = super::Charges(&["records", "dependencies", "interpreter_operations"]))]
+        budget: usize,
+    },
     /// Create a policy admitting exact definitions, checkers, arguments and resource limits.
     ///
     /// List each checker in definitions and permissions.checkers. Admit linked resources profiles
@@ -66,6 +91,36 @@ pub(super) enum Command {
 
 pub(super) fn run(command: Command, out: Output) -> Result<()> {
     match command {
+        Command::Investigate {
+            head,
+            policy,
+            request,
+            budget,
+        } => {
+            let bytes = super::load_json(&request, crate::wire::MAX_BYTES)?;
+            out.at(head, "read", |db, pin, scope| {
+                let step = scope.decode("ResearchStep", &bytes)?;
+                let trace = db.investigate(pin, policy, &step, budget)?;
+                out.prepare(
+                    db.references(None, "read"),
+                    &trace,
+                    super::Decision::check_results(trace.is_open()),
+                )
+            })
+        }
+        Command::Revisit {
+            head,
+            policy,
+            entry,
+            budget,
+        } => out.at(head, "read", |db, pin, scope| {
+            let trace = db.revisit(pin, policy, scope.resolve(&entry)?, budget)?;
+            out.prepare(
+                scope,
+                &trace,
+                super::Decision::check_results(trace.is_open()),
+            )
+        }),
         Command::Admit { request, access } => {
             let request: ScienceAdmission = input(&request)?;
             let policy = request
@@ -134,6 +189,7 @@ pub(super) fn capabilities() -> serde_json::Value {
             "chunk_field":"chunk_bytes","max_chunks":MAX_ITEMS,
             "max_chunk_bytes":MAX_VALUE_BYTES,"policy_field":"require_source_bytes"
         },
+        "investigation":{"record":"investigate","verify":"revisit","input":"ResearchStep","output":"ResearchTrace","standing":false},
         "generate":{"command":"propose","question_parameter":"question","output":"json_plan_fields",
             "integer_estimates":crate::profile::integer_estimates()},
         "machine_role": MACHINE_ROLE,

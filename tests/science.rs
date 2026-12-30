@@ -1031,6 +1031,8 @@ mod relations;
 
 #[path = "science/planning.rs"]
 mod planning;
+#[path = "science/rounds.rs"]
+mod rounds;
 
 #[path = "science/comparison.rs"]
 mod comparison;

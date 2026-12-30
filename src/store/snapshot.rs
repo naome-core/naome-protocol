@@ -308,7 +308,24 @@ impl<'a> InventoryReader<'a> {
 
     /// Resolve a linked receipt inventory using only evidence in the caller's view.
     pub(crate) fn receipt_horizon(&self, id: Id) -> Result<Snapshot> {
-        let snapshot = self.linked_snapshot(id)?;
+        self.covered_snapshot(self.linked_snapshot(id)?)
+    }
+
+    /// Reserve the whole linked inventory before traversing its pages.
+    pub(crate) fn bounded_horizon(
+        &self,
+        id: Id,
+        remaining: &mut usize,
+        bytes: &mut ReadBudget,
+    ) -> Result<Snapshot> {
+        let manifest = Manifest::decode(id, &self.resolve_bounded(id, bytes)?)?;
+        *remaining = remaining
+            .checked_sub(usize::try_from(manifest.count)?)
+            .context(crate::science::Problem::Budget)?;
+        self.covered_snapshot(self.nested(manifest.load(&self.archive.db)?))
+    }
+
+    fn covered_snapshot(&self, snapshot: Snapshot) -> Result<Snapshot> {
         ensure!(
             self.covers(&snapshot)?,
             ArchiveError::ReceiptInventoryOutsideView

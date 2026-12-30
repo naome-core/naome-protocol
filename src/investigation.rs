@@ -1,9 +1,11 @@
-//! Record proposed plans without choosing or carrying them out.
+//! Generate proposals and reproduce the decisions made between observations.
+mod workflow;
 use crate::prelude::*;
 use crate::{
     profile::{link, qualified_link},
     store::{Archive, ReadBudget},
 };
+pub use workflow::{ResearchEvent, ResearchResult, ResearchState, ResearchStep, ResearchTrace};
 
 json_object! {
     /// Run a generator on one question and any explicitly bound observations.

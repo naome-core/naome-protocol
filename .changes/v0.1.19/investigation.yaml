@@ -1,0 +1,4 @@
+kind: change
+body: Agents can record reproducible choices and separate observation reports. Revisit checks earlier decisions under recipient permissions and finds an existing report before resumption.
+custom:
+  area: Scientific workflows

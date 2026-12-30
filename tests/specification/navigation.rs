@@ -38,6 +38,8 @@ pub(super) fn generate(defs: &Value) -> Value {
         "ReviewRequest",
         "Review",
         "ExecutionEvidence",
+        "ResearchStep",
+        "ResearchTrace",
         "ProposalRequest",
         "GeneratedPlans",
         "Calculation",

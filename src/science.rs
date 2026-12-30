@@ -16,6 +16,7 @@ mod policy;
 mod portable;
 mod program;
 mod proposal;
+pub(crate) use proposal::decision_rule;
 mod relation;
 mod report;
 mod selector;
@@ -981,7 +982,7 @@ pub(crate) fn load_inputs(
     extend_inputs(horizon, roots, &mut budget, bytes)
 }
 
-fn extend_inputs(
+pub(crate) fn extend_inputs(
     horizon: &InventoryReader<'_>,
     roots: &[Id],
     remaining: &mut usize,

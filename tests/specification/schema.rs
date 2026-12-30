@@ -625,6 +625,11 @@ pub fn generate(
         ("science", "investigation", "ProposalRequest GeneratedPlans"),
         (
             "science",
+            "investigation/workflow",
+            "ResearchEvent ResearchResult ResearchState ResearchStep ResearchTrace",
+        ),
+        (
+            "science",
             "comparison",
             "Comparison Study Observation TrialRejection",
         ),

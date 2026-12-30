@@ -325,3 +325,18 @@ fn structural_search_uses_the_same_exact_numbers_with_consumer_features() -> Res
     assert_eq!(first.hits, again.hits);
     Ok(())
 }
+
+#[test]
+fn decision_operands_are_named_and_never_resolved_by_map_order() -> Result<()> {
+    use naome_protocol::investigation::ResearchStep;
+    let id = Id::blob(b"pinned");
+    let step = json!({"step":"choose","question":id,"rule":id,"inputs":{"sample":id},
+        "alternatives":{"repeat":id},"reason":"replicate"});
+    let parsed: ResearchStep = serde_json::from_value(step.clone())?;
+    assert_eq!(json!(parsed), step);
+    let repeated = step
+        .to_string()
+        .replace("\"sample\":", &format!("\"sample\":\"{id}\",\"sample\":"));
+    assert!(serde_json::from_str::<ResearchStep>(&repeated).is_err());
+    Ok(())
+}

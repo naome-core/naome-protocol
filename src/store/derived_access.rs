@@ -100,7 +100,10 @@ impl InventoryReader<'_> {
             .inputs
             .iter()
             .filter(|edge| {
-                !matches!(doc.kind, Kind::Assessment | Kind::Derivation) || edge.role != "snapshot"
+                !matches!(
+                    doc.kind,
+                    Kind::Assessment | Kind::Derivation | Kind::Decision
+                ) || edge.role != "snapshot"
             })
             .map(|edge| edge.target)
             .collect::<Vec<_>>();
@@ -145,6 +148,7 @@ impl AccessUse<'_> {
         }
         let derived = match Kind::decode(record.kind) {
             Ok(Kind::Assessment) => true,
+            Ok(Kind::Decision) => Document::decode(&record)?.has_role("snapshot"),
             Ok(Kind::Derivation) => {
                 let doc = Document::decode(&record)?;
                 doc.has_role("generator") && doc.has_role("snapshot")

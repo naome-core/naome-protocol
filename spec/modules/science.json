@@ -532,6 +532,13 @@
           "role": "synthesis",
           "shared_result_nodes": 8192
         },
+        "investigation": {
+          "input": "ResearchStep",
+          "output": "ResearchTrace",
+          "record": "investigate",
+          "standing": false,
+          "verify": "revisit"
+        },
         "judgment_role": "judgment",
         "machine_operations": [
           "initialize",
@@ -891,6 +898,13 @@
         "The target of each edge is a Derivation in the Claim's subject and scope. Link method to an admitted program and each selected Argument by an argument link qualified with a distinct label. Require exactly the selected IDs, once each, in any order. The optional facts field (default {}) maps program parameter names to requests. Use 1 to arity requests, counting each series once. Reference every selected argument. A series covers all of them. For other parameters supply ordinary named input links, for example to an estimate of uncertainty with its own unit and source. One input may instead use the role condition qualified by the parameter name. Process it as an ordinary typed input, including its scope, authorization, corrections and costs. Preserve its exact ID as condition in the synthesis record. Reject unused or multiply bound conditions. Apply rules.programs to their checked types even when an input is unknown. A well-typed unknown defers the body. A synthesis retains the unknown calculation. A named or primary judgment still requires a closed result. Bind each parameter once. An interpretation needs the current assessment and cannot run as a standalone derivation.",
         "For an interpretation or series Derivation accept additional fields as in rules.values.fields. Use facts and all_arguments as controls on interpretations and fact on series. Charge extra fields before processing the links. Do not treat them as input parameters."
       ]
+    },
+    "investigation": {
+      "choose": "Anchor on a Question. Link question, rule, optional previous-step, then input and alternative groups, each qualified by its sorted label. Require a nonblank reason, distinct alternative Plan IDs, one or more alternatives and at most max_items per group. Plans share subject, scope and question and preserve any pinned objective exactly. A continuation binds the preceding observation as an input and keeps the question. Require every named input exactly once. An otherwise unbound document parameter context receives the question fields and alternative fields keyed by label as {question,alternatives}. Run the admitted program and retain its Calculation. Select by Boolean text true or false, vocabulary term or JSON string, matched literally to an alternative. An unknown value leaves the choice open.",
+      "cost": "Limit each request to the evaluation step ceiling. Charge one shared allowance for current records, loaded dependency nodes including source blobs, historical members on every nested cut, checked events and executed operations. Each event also limits a dependency walk and each interpreter run by its saved budget. Share the standard read byte limit with fresh permissions at each cut. Refuse an incomplete scan. These are bounded research chains, not an external job scheduler.",
+      "event": "Record an investigation/1 Decision with the subject and scope of its anchor, fields method, budget, request (ResearchStep) and finding (ResearchResult). After the step links add policy and any selected plan, then snapshot. Each link has an empty qualifier unless specified. The snapshot is the input inventory, outside its own membership. Require the complete read closure for the derived grant. Seal before resuming. Decisions linked to a snapshot convey read access only.",
+      "observe": "Anchor on the verified choice. Link decision and observation. Require a same-context Occurrence with a source-input absent as an observation from the choice cut. Any decision link must name that choice. An execution report must be observed. Reported outcomes do not prove physical execution. The choice ID is the external action key. Identical deposits on a pin are idempotent. At the selected current cut, revisit the unique linked report when present, reject ambiguity, and never execute any plan. A previous report for a different observation cannot be silently replaced.",
+      "verification": "Reproduce each complete document at its own linked cut inside the enclosing inventory with current read permission. Check the recipient policy independently, then the issuer policy when different. Require exact calculations under both. Return events in chronological order. Need_evidence withholds partial events on missing evidence. Scan the supplied cut for completions and notices. A potentially authoritative notice against any premise requires reassessment and blocks a new deposit. Historical reproduction is separate from recipient endorsement."
     },
     "machines": {
       "evaluation": [
@@ -3373,6 +3387,174 @@
         "required": [
           "occurrence",
           "values"
+        ],
+        "type": "object"
+      },
+      "ResearchEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "$ref": "#/$defs/usize"
+          },
+          "finding": {
+            "$ref": "#/$defs/ResearchResult"
+          },
+          "id": {
+            "$ref": "#/$defs/Id"
+          },
+          "policy": {
+            "$ref": "#/$defs/Id"
+          },
+          "request": {
+            "$ref": "#/$defs/ResearchStep"
+          },
+          "snapshot": {
+            "$ref": "#/$defs/Id"
+          }
+        },
+        "required": [
+          "id",
+          "snapshot",
+          "policy",
+          "budget",
+          "request",
+          "finding"
+        ],
+        "type": "object"
+      },
+      "ResearchResult": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "calculation": {
+                "$ref": "#/$defs/Calculation"
+              },
+              "plan": {
+                "$ref": "#/$defs/Id"
+              },
+              "result": {
+                "const": "selected"
+              }
+            },
+            "required": [
+              "plan",
+              "calculation",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "observation": {
+                "$ref": "#/$defs/Id"
+              },
+              "result": {
+                "const": "reported"
+              }
+            },
+            "required": [
+              "observation",
+              "result"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ResearchState": {
+        "enum": [
+          "await_report",
+          "continue",
+          "need_evidence",
+          "reassess"
+        ]
+      },
+      "ResearchStep": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "alternatives": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Id"
+                },
+                "type": "object"
+              },
+              "inputs": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/Id"
+                },
+                "type": "object"
+              },
+              "previous": {
+                "$ref": "#/$defs/NullableId"
+              },
+              "question": {
+                "$ref": "#/$defs/Id"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "rule": {
+                "$ref": "#/$defs/Id"
+              },
+              "step": {
+                "const": "choose"
+              }
+            },
+            "required": [
+              "question",
+              "rule",
+              "inputs",
+              "alternatives",
+              "reason",
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "decision": {
+                "$ref": "#/$defs/Id"
+              },
+              "observation": {
+                "$ref": "#/$defs/Id"
+              },
+              "step": {
+                "const": "observe"
+              }
+            },
+            "required": [
+              "decision",
+              "observation",
+              "step"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ResearchTrace": {
+        "additionalProperties": false,
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/$defs/ResearchEvent"
+            },
+            "type": "array"
+          },
+          "notices": {
+            "$ref": "#/$defs/IdSet"
+          },
+          "state": {
+            "$ref": "#/$defs/ResearchState"
+          }
+        },
+        "required": [
+          "state",
+          "events",
+          "notices"
         ],
         "type": "object"
       },

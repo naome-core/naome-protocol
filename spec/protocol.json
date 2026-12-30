@@ -32,14 +32,14 @@
       "sha256": "545a2bfae059b4c6156c8585f819752fbf918cb5c19737b368f78e3ba26c0136"
     },
     "cli": {
-      "id": "1:1:63fcd56d8f8555b8f0194c336153649396943e3d3736544a7571b86e198bfc3a",
+      "id": "1:1:fdaf00bb2a3751b700c4a39598625a777a580996142b6d5d2df9c45661d623ce",
       "path": "modules/cli.json",
       "requires": [
         "conformance",
         "search"
       ],
       "resources": [],
-      "sha256": "ca8c21d11ada0b4f62211988afbdd5e3fca7860828cd358cff5758e19f013727"
+      "sha256": "516c549c83496cdd7c88a847b36e472651cbbea4902daf2ffca375959ef7912f"
     },
     "conformance": {
       "id": "1:1:212bb86c9c169842c5758f207aa26e5488582f4f52961d180a42dbb3618f710c",
@@ -79,13 +79,13 @@
       "sha256": "66e93383720dede5c2e4f99d472655339c439d7341a70565a02fa9c69dd011f5"
     },
     "science": {
-      "id": "1:1:0d646aad9b65a7557a32dfab96baac6238c1996378e17f30beb3ca8e2deb2988",
+      "id": "1:1:17beb4a4f88229f8a6bd9e517fd0ef49e9fbe4ef610551db353d273ef073e4c9",
       "path": "modules/science.json",
       "requires": [
         "evidence"
       ],
       "resources": [],
-      "sha256": "add1752b1a810916a5705acf590cb76f8f002ef4e9772b9b2cc19cd6510bad89"
+      "sha256": "3ec8af919297df7ae1e4df80417c40c8b571205f983a4ce04e456acb36cd3f29"
     },
     "search": {
       "id": "1:1:bff872dbe37c46731086ccacb96d4b5679bcf885c57fbedb01b58a8d2146f6cf",

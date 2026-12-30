@@ -504,6 +504,38 @@
         "head": "head",
         "id": "member"
       },
+      "ResearchEvent": {
+        "finding": "ResearchResult",
+        "id": "member",
+        "request": "ResearchStep",
+        "snapshot": "head"
+      },
+      "ResearchResult": {
+        "calculation": "Calculation",
+        "observation": "member",
+        "plan": "member"
+      },
+      "ResearchStep": {
+        "alternatives": {
+          "$values": "member"
+        },
+        "decision": "member",
+        "inputs": {
+          "$values": "member"
+        },
+        "observation": "member",
+        "previous": "member",
+        "question": "member",
+        "rule": "member"
+      },
+      "ResearchTrace": {
+        "events": [
+          "ResearchEvent"
+        ],
+        "notices": [
+          "member"
+        ]
+      },
       "Review": {
         "horizon": "head",
         "rows": [

@@ -1,0 +1,508 @@
+//! A decision is a reproducible selection, never an instruction to execute.
+//! The archived decision ID is the stable key for an external worker.
+use crate::{
+    evaluation::{MAX_EVALUATION_STEPS, ReadInventory},
+    prelude::*,
+    profile::{link, qualified_link},
+    science::{self, Calculation, Problem},
+    store::{Archive, InventoryReader, ReadBudget},
+};
+
+const METHOD: &str = "investigation/1";
+
+exact_enum! {
+    /// An agent supplies both the alternatives and its means of choosing.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum ResearchStep {
+        Choose {
+            question: Id,
+            rule: Id,
+            #[serde(deserialize_with = "unique_json::named")]
+            inputs: BTreeMap<String, Id>,
+            #[serde(deserialize_with = "unique_json::named")]
+            alternatives: BTreeMap<String, Id>,
+            reason: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            previous: Option<Id>,
+        },
+        Observe {
+            decision: Id,
+            observation: Id,
+        },
+    }
+}
+
+exact_enum! {
+    /// A reported observation alone is not independent proof of execution.
+    #[derive(Debug, PartialEq, Eq)]
+    #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum ResearchResult {
+        Selected { plan: Id, calculation: Box<Calculation> },
+        Reported { observation: Id },
+    }
+}
+
+vocabulary! {
+    pub enum ResearchState, pub as_str;
+    "await_report" => AwaitReport, "continue" => Continue,
+    "need_evidence" => NeedEvidence, "reassess" => Reassess,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ResearchEvent {
+    pub id: Id,
+    pub snapshot: Id,
+    pub policy: Id,
+    pub budget: usize,
+    pub request: ResearchStep,
+    pub finding: ResearchResult,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ResearchTrace {
+    pub state: ResearchState,
+    /// Chronological order. Replayed events retain their original pins.
+    pub events: Vec<ResearchEvent>,
+    pub notices: IdSet,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("incomplete research evidence")]
+struct Pending;
+
+impl ResearchTrace {
+    pub fn is_open(&self) -> bool {
+        matches!(
+            self.state,
+            ResearchState::NeedEvidence | ResearchState::Reassess
+        )
+    }
+
+    fn checked(run: impl FnOnce() -> Result<Self>) -> Result<Self> {
+        match run() {
+            Err(error)
+                if error.is::<Pending>()
+                    || matches!(
+                        error.downcast_ref::<Problem>(),
+                        Some(Problem::Unavailable(_))
+                    ) =>
+            {
+                Ok(Self {
+                    state: ResearchState::NeedEvidence,
+                    events: vec![],
+                    notices: IdSet::new(),
+                })
+            }
+            other => other,
+        }
+    }
+}
+
+impl ResearchStep {
+    fn previous(&self) -> Option<Id> {
+        match self {
+            Self::Choose { previous, .. } => *previous,
+            Self::Observe { decision, .. } => Some(*decision),
+        }
+    }
+
+    fn links(&self) -> Result<Vec<Link>> {
+        match self {
+            Self::Choose {
+                question,
+                rule,
+                alternatives,
+                inputs,
+                reason,
+                previous,
+            } => {
+                ensure!(
+                    !reason.trim().is_empty()
+                        && !alternatives.is_empty()
+                        && alternatives.len() <= science::MAX_ITEMS
+                        && inputs.len() <= science::MAX_ITEMS
+                        && alternatives
+                            .keys()
+                            .chain(inputs.keys())
+                            .all(|s| science::label(s))
+                        && alternatives.values().collect::<BTreeSet<_>>().len()
+                            == alternatives.len(),
+                    Problem::Invalid
+                );
+                let mut links = vec![link("question", *question), link("rule", *rule)];
+                links.extend(previous.map(|id| link("previous-step", id)));
+                for (role, bound) in [("input", inputs), ("alternative", alternatives)] {
+                    links.extend(
+                        bound
+                            .iter()
+                            .map(|(name, &id)| qualified_link(role, name, id)),
+                    );
+                }
+                Ok(links)
+            }
+            Self::Observe {
+                decision,
+                observation,
+            } => Ok(vec![
+                link("decision", *decision),
+                link("observation", *observation),
+            ]),
+        }
+    }
+}
+
+fn read(view: &InventoryReader<'_>, id: Id, bytes: &mut ReadBudget) -> Result<Document> {
+    view.read_bounded(id, bytes).context(Pending)
+}
+
+/// One shared allowance across the scan and the whole chain. Read caches are
+/// local to one horizon, even when two snapshots contain identical IDs.
+struct Work {
+    left: usize,
+    bytes: ReadBudget,
+    recipient: Document,
+    policy: Id,
+    records: ReadInventory,
+    premises: IdSet,
+}
+
+impl Work {
+    fn charge(&mut self, n: usize) -> Result<()> {
+        self.left = self.left.checked_sub(n).context(Problem::Budget)?;
+        Ok(())
+    }
+
+    fn new(view: &InventoryReader<'_>, policy: Id, budget: usize) -> Result<Self> {
+        ensure!(budget <= MAX_EVALUATION_STEPS, Problem::Limit);
+        let mut bytes = ReadBudget::standard();
+        let recipient = read(view, policy, &mut bytes)?;
+        science::Grants::read(&recipient)?;
+        let mut records = ReadInventory::default();
+        let mut left = budget;
+        let more = view.scan_records(None, budget, |id| {
+            left -= 1;
+            let record = view.read_bounded(id, &mut bytes);
+            if let Err(error) = &record
+                && error.is::<crate::store::InventoryBudgetExceeded>()
+            {
+                bail!(Problem::Limit);
+            }
+            // A hidden report cannot be treated as proof that no action was recorded.
+            ensure!(records.record_read(view, id, record, None), Pending);
+            Ok(true)
+        })?;
+        ensure!(more.is_none(), Problem::Budget);
+        Ok(Self {
+            left,
+            bytes,
+            recipient,
+            policy,
+            records,
+            premises: IdSet::new(),
+        })
+    }
+
+    fn notices(&self) -> Result<IdSet> {
+        let keys = self.recipient.role_keys().context(Problem::Invalid)?;
+        Ok(self
+            .records
+            .matching_notices(&self.premises)
+            .filter(|(id, _, _)| {
+                self.records
+                    .may_have_authority(*id, &keys, Default::default())
+            })
+            .map(|(id, _, _)| id)
+            .collect())
+    }
+
+    fn report(&self, mut events: Vec<ResearchEvent>) -> Result<ResearchTrace> {
+        let notices = self.notices()?;
+        let state = match events.first().map(|e| &e.finding) {
+            _ if !notices.is_empty() => ResearchState::Reassess,
+            Some(ResearchResult::Selected { .. }) => ResearchState::AwaitReport,
+            Some(ResearchResult::Reported { .. }) => ResearchState::Continue,
+            None => ResearchState::NeedEvidence,
+        };
+        events.reverse();
+        Ok(ResearchTrace {
+            state,
+            events,
+            notices,
+        })
+    }
+
+    fn build(
+        &mut self,
+        view: &InventoryReader<'_>,
+        policy: Id,
+        step: &ResearchStep,
+        budget: usize,
+    ) -> Result<(Document, ResearchResult)> {
+        ensure!(budget <= MAX_EVALUATION_STEPS, Problem::Limit);
+        let mut links = step.links()?;
+        links.push(link("policy", policy));
+        let roots: Vec<_> = links.iter().map(|l| l.target).collect();
+        let mut bytes = self.bytes.shared_allowance();
+        let allowance = budget.min(self.left);
+        let mut remaining = allowance;
+        let docs = science::extend_inputs(view, &roots, &mut remaining, &mut bytes)?;
+        self.charge(allowance - remaining)?;
+        self.premises.extend(roots);
+        self.premises.extend(
+            docs.values()
+                .flat_map(|d| d.inputs.iter().map(|l| l.target)),
+        );
+        let get = |id: &Id| docs.get(id).context(Problem::Invalid);
+        let issuer = get(&policy)?;
+        if self.policy != policy {
+            science::Grants::read(issuer)?;
+        }
+        let (anchor, finding) = match step {
+            ResearchStep::Choose {
+                question,
+                rule,
+                alternatives,
+                inputs,
+                previous,
+                ..
+            } => {
+                let target = get(question)?;
+                ensure!(target.kind == Kind::Question, Problem::Invalid);
+                if let Some(prior) = previous {
+                    let report = get(prior)?;
+                    let action = get(&report.one("decision")?)?;
+                    ensure!(
+                        action.one("question")? == *question
+                            && inputs
+                                .values()
+                                .any(|id| Some(*id) == report.one("observation").ok()),
+                        Problem::Invalid
+                    );
+                }
+                for id in alternatives.values() {
+                    let plan = get(id)?;
+                    ensure!(
+                        plan.kind == Kind::Plan
+                            && plan.one("question")? == *question
+                            && plan.scope == target.scope
+                            && plan.subject == target.subject
+                            && target
+                                .fields
+                                .get("objective")
+                                .is_none_or(|o| plan.fields.get("objective") == Some(o)),
+                        Problem::Invalid
+                    );
+                }
+                let context = || {
+                    json!({"question":target.fields,
+                    "alternatives": alternatives.iter().map(|(k,id)|(k,&docs[id].fields)).collect::<BTreeMap<_,_>>()})
+                };
+                let mut run = |grants: &Document, allowance| {
+                    science::decision_rule(
+                        &docs,
+                        &mut (view, &mut bytes),
+                        grants,
+                        target,
+                        (*rule, inputs),
+                        context,
+                        allowance,
+                    )
+                };
+                let calculation = run(&self.recipient, budget.min(self.left))?;
+                self.charge(calculation.operations)?;
+                if self.policy != policy {
+                    let original = run(issuer, budget.min(self.left))?;
+                    self.charge(original.operations)?;
+                    ensure!(original == calculation, Problem::ConclusionMismatch);
+                }
+                let key = calculation.value.choice()?.context(Pending)?;
+                let plan = *alternatives.get(&key).context(Problem::Invalid)?;
+                links.push(link("plan", plan));
+                (
+                    target,
+                    ResearchResult::Selected {
+                        plan,
+                        calculation: Box::new(calculation),
+                    },
+                )
+            }
+            ResearchStep::Observe {
+                decision,
+                observation,
+            } => {
+                let chosen = get(decision)?;
+                let value = get(observation)?;
+                ensure!(
+                    chosen.kind == Kind::Decision
+                        && chosen.has_role("plan")
+                        && value.kind == Kind::Occurrence
+                        && value.scope == chosen.scope
+                        && value.subject == chosen.subject
+                        && value.optional("decision")?.is_none_or(|id| id == *decision)
+                        && !self
+                            .horizon(view, chosen.one("snapshot")?)?
+                            .objects
+                            .contains(observation)
+                        && value.has_role("source-input")
+                        && value
+                            .execution_status()
+                            .is_none_or(|s| s == crate::execution::OBSERVED),
+                    Problem::Invalid
+                );
+                (
+                    chosen,
+                    ResearchResult::Reported {
+                        observation: *observation,
+                    },
+                )
+            }
+        };
+        links.push(link("snapshot", view.id()));
+        Ok((
+            Document::new(
+                Kind::Decision,
+                &anchor.subject,
+                &anchor.scope,
+                json!({"method":METHOD,"budget":budget,"request":step,"finding":finding}),
+                links,
+            )?,
+            finding,
+        ))
+    }
+
+    fn horizon(&mut self, view: &InventoryReader<'_>, pin: Id) -> Result<crate::store::Snapshot> {
+        view.bounded_horizon(pin, &mut self.left, &mut self.bytes.shared_allowance())
+            .map_err(|error| {
+                if error.is::<Problem>() || error.is::<crate::store::InventoryBudgetExceeded>() {
+                    error
+                } else {
+                    error.context(Pending)
+                }
+            })
+    }
+
+    /// Descend through the recorded snapshots, never through newly supplied
+    /// observations or definitions outside the earlier decision's cut.
+    fn verify(&mut self, view: &InventoryReader<'_>, mut id: Id) -> Result<Vec<ResearchEvent>> {
+        let mut events = Vec::new();
+        let mut pin: Option<crate::store::Snapshot> = None;
+        loop {
+            let (event, saved) = match &pin {
+                Some(snapshot) => self.verify_one(&view.archive.inventory(snapshot)?, id)?,
+                None => self.verify_one(view, id)?,
+            };
+            let previous = event.request.previous();
+            events.push(event);
+            let Some(parent) = previous else { break };
+            pin = Some(saved);
+            id = parent;
+        }
+        Ok(events)
+    }
+
+    fn verify_one(
+        &mut self,
+        at: &InventoryReader<'_>,
+        id: Id,
+    ) -> Result<(ResearchEvent, crate::store::Snapshot)> {
+        self.charge(1)?;
+        let record = read(at, id, &mut self.bytes.shared_allowance())?;
+        ensure!(
+            record.kind == Kind::Decision && record.text_field("method") == Some(METHOD),
+            Problem::Invalid
+        );
+        let snapshot = record.one("snapshot")?;
+        let policy = record.one("policy")?;
+        let budget = record.field("budget")?;
+        let request: ResearchStep = record.structured_field("request")?;
+        let saved = self.horizon(at, snapshot)?;
+        let (expected, finding) =
+            self.build(&at.archive.inventory(&saved)?, policy, &request, budget)?;
+        ensure!(expected == record, Problem::ConclusionMismatch);
+        self.premises.insert(id);
+        Ok((
+            ResearchEvent {
+                id,
+                snapshot,
+                policy,
+                budget,
+                request,
+                finding,
+            },
+            saved,
+        ))
+    }
+
+    fn completion(&self, id: Id) -> Result<Option<Id>> {
+        let mut reports = self.records.documents.iter().filter(|(_, doc)| {
+            doc.kind == Kind::Decision
+                && doc.text_field("method") == Some(METHOD)
+                && doc.roles("decision").any(|d| d == id)
+        });
+        let result = reports.next().map(|(&id, _)| id);
+        ensure!(reports.next().is_none(), Problem::SelectionMismatch);
+        Ok(result)
+    }
+}
+
+impl Archive {
+    /// Deposit one verified transition atomically. Repeating the same request
+    /// at the same pin returns the same record without executing an action.
+    pub fn investigate(
+        &self,
+        head: Id,
+        policy: Id,
+        step: &ResearchStep,
+        budget: usize,
+    ) -> Result<ResearchTrace> {
+        self.with_writer(|| {
+            ResearchTrace::checked(|| {
+                let view = self.inventory(head)?;
+                let mut work = Work::new(&view, policy, budget)?;
+                let mut events = match step.previous() {
+                    Some(id) => work.verify(&view, id)?,
+                    None => vec![],
+                };
+                let (doc, finding) = work.build(&view, policy, step, budget)?;
+                if !work.notices()?.is_empty() {
+                    return work.report(events);
+                }
+                if let ResearchStep::Observe { decision, .. } = step
+                    && let Some(id) = work.completion(*decision)?
+                {
+                    let recorded = work.verify(&view, id)?;
+                    ensure!(recorded[0].request == *step, Problem::SelectionMismatch);
+                    return work.report(recorded);
+                }
+                view.deposit_manifest()?;
+                let id = view.deposit_derived(&doc, &mut work.bytes, None)?;
+                events.insert(
+                    0,
+                    ResearchEvent {
+                        id,
+                        snapshot: head,
+                        policy,
+                        budget,
+                        request: step.clone(),
+                        finding,
+                    },
+                );
+                work.report(events)
+            })
+        })
+    }
+
+    /// Reproduce the pinned chain with separate recipient admission. A
+    /// completed action returns its report even when resumed by decision ID.
+    pub fn revisit(&self, head: Id, policy: Id, entry: Id, budget: usize) -> Result<ResearchTrace> {
+        self.with_inventory(head, |view| {
+            ResearchTrace::checked(|| {
+                let mut work = Work::new(view, policy, budget)?;
+                let id = work.completion(entry)?.unwrap_or(entry);
+                let events = work.verify(view, id)?;
+                work.report(events)
+            })
+        })
+    }
+}

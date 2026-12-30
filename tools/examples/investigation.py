@@ -1,0 +1,114 @@
+"""Two local clients share a decision and check the recorded horizon.
+
+Run python3 tools/examples/investigation.py target/debug/nao on a disposable archive.
+The observations are synthetic. See the science module for admission and replay.
+"""
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def edge(role, target, qualifier=""):
+    return dict(role=role, target=target, qualifier=qualifier)
+
+
+class Lab:
+    def __init__(self, binary, directory, file):
+        self.binary, self.directory, self.file = binary, directory, file
+
+    def call(self, *args, data=None, status="complete"):
+        raw = json.dumps(data).encode() if data is not None else None
+        command = [self.binary, "--full-ids", "--db", self.file, *args]
+        run = subprocess.run(command, cwd=self.directory, input=raw, capture_output=True, timeout=60)
+        frame = json.loads(run.stderr if run.returncode else run.stdout)
+        if frame["status"] != status:
+            raise ValueError((args[0], frame))
+        return frame.get("data")
+
+    def record(self, kind, fields, links=(), *, subject="instrument", scope="calibration"):
+        return self.call("put", "-", data=dict(kind=kind, subject=subject, scope=scope,
+                                               fields=fields, inputs=links))
+
+    def blob(self, content):
+        path = Path(self.directory) / "reading"
+        path.write_bytes(content)
+        return self.call("blob", str(path.resolve()))["id"]
+
+    def seal(self):
+        return self.call("snapshot", "--continue")
+
+    def exchange(self, peer, head):
+        self.call("extract", head, "exchange.nao")
+        peer.call("merge", "--source", "exchange.nao", head)
+
+
+def example(nao, directory):
+    sender = Lab(nao, directory, "laboratory.nao")
+    peer = Lab(nao, directory, "replication.nao")
+    source = sender.blob(b"calibration protocol")
+    author = sender.blob(b"laboratory A")
+    definitions = []
+
+    def define(body, *links):
+        result = sender.record("profile", dict(domain="calibration", version="1", definition=body),
+                               [*links, edge("source-input", source), edge("responsible", author)],
+                               scope="science-definition/1")
+        definitions.append(result)
+        return result
+
+    dim = define(dict(type="base_dimension"))
+    count = define(dict(type="quantity"), edge("dimension", dim))
+    unit = define(dict(type="unit", symbol="tick", factor=[1, 1]), edge("quantity", count))
+
+    def value(n):
+        raw = sender.blob(str(n).encode())
+        return sender.record("occurrence", dict(value=[n, 1]), [edge("source-input", raw), edge("unit", unit)])
+
+    def limit(n):
+        return define(dict(type="rule", parameters=["x"], steps=[
+            dict(op="input", name="x"), dict(op="constant", value=[n, 1]),
+            dict(op="greater", left=0, right=1)]),
+            edge("parameter", count, "x"), edge("unit", unit, "1"))
+
+    rules = [limit(5), limit(2)]
+    policies = [sender.call("science", "admit", "-", data=dict(receiver=who, definitions=definitions))
+                for who in ("proposer", "independent recipient")]
+    question = sender.record("question", dict(objective="bound drift"))
+    plans = {label: sender.record("plan", dict(action=action, objective="bound drift"),
+                                   [edge("question", question)])
+             for label, action in [("false", "repeat"), ("true", "cross-check")]}
+    initial = value(4)
+    head = sender.call("snapshot", "instrument")
+
+    def choose(rule, reading):
+        return dict(step="choose", question=question, rule=rule, inputs=dict(x=reading),
+                    alternatives=plans, reason="Cross-check above the tolerance")
+
+    choices = [sender.call("science", "investigate", head, policies[0], "-", data=choose(rule, initial))
+               for rule in rules]
+    if [c["events"][0]["finding"]["plan"] for c in choices] != list(plans.values()):
+        raise ValueError("the two decision rules should disagree at four ticks")
+    decision = choices[0]["events"][0]["id"]
+    paused = sender.seal()
+    if sender.call("science", "revisit", paused, policies[0], decision) != choices[0]:
+        raise ValueError("interrupted choice changed")
+    result = value(8)
+    outcome = sender.call("science", "investigate", sender.seal(), policies[0], "-",
+                          data=dict(step="observe", decision=decision, observation=result))
+    final = sender.seal()
+    sender.exchange(peer, final)
+    resumed = peer.call("science", "revisit", final, policies[1], decision)
+    if resumed != outcome or resumed["state"] != "continue":
+        raise ValueError("missing report at the recipient")
+    return dict(head=final, decision=decision, report=resumed["events"][-1]["id"],
+                choices=[c["events"][0]["finding"]["plan"] for c in choices], state=resumed["state"])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("nao", type=Path)
+    with tempfile.TemporaryDirectory() as work:
+        print(json.dumps(example(parser.parse_args().nao.resolve(), work), indent=2))

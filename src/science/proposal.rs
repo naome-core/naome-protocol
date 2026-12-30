@@ -4,6 +4,57 @@ use super::{
 use crate::investigation::ProposalRequest;
 use anyhow::{Context, Result, bail, ensure};
 
+/// Run a recipient-admitted rule on named data. A document parameter named
+/// "context" can also inspect the question and the available plans.
+pub(crate) fn decision_rule(
+    docs: &Documents,
+    reader: &mut dyn super::source::SourceReader,
+    policy: &Document,
+    question: &Document,
+    (rule, inputs): (
+        crate::wire::Id,
+        &std::collections::BTreeMap<String, crate::wire::Id>,
+    ),
+    context: impl FnOnce() -> serde_json::Value,
+    budget: usize,
+) -> Result<Calculation> {
+    let mut engine =
+        Engine::new(docs, super::Grants::read(policy)?, question, budget).reading(reader);
+    let program = engine.function(rule, 0)?;
+    let mut names = inputs
+        .iter()
+        .map(|(name, &id)| (name.as_str(), id))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut context = Some(context);
+    let args = super::program::values(&program.signature.parameters, |name, ty| {
+        if let Some(id) = names.remove(name) {
+            engine.parameter(id, ty, 1)
+        } else {
+            check_record(name == "context" && engine.types[&ty].accepts_document())?;
+            engine.json_input(ty, context.take().context(Invalid)?())
+        }
+    })?;
+    check_record(names.is_empty())?;
+    let value = engine.run_bound(&program, &args, 0)?;
+    check_type(value.closed() || value == super::Value::Unknown)?;
+    engine.finish(value)
+}
+
+impl super::Value {
+    pub(crate) fn choice(&self) -> Result<Option<String>> {
+        match self {
+            Self::Unknown => Ok(None),
+            Self::Truth { value } => Ok(Some(value.to_string())),
+            Self::Symbol { term, .. } => Ok(Some(term.clone())),
+            _ => self
+                .json_output()?
+                .as_str()
+                .map(|s| Some(s.to_owned()))
+                .context(Incompatible),
+        }
+    }
+}
+
 /// A generator sees the registered question fields and only the input values
 /// bound by the caller. The archive supplies links, context and any pinned objective.
 pub(crate) fn generate_plans<'a>(

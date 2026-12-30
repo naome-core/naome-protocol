@@ -50,7 +50,7 @@ impl Study {
         )
     }
 
-    fn receive(&self, permissions: Permissions, keys: Value) -> Result<Id> {
+    pub(super) fn receive(&self, permissions: Permissions, keys: Value) -> Result<Id> {
         let mut policy = permissions.document("reader", &self.definitions)?;
         policy.fields.insert("keys".into(), keys);
         self.db.document(&policy, self.access)

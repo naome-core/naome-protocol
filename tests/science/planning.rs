@@ -205,3 +205,163 @@ fn generated_plans_are_untrusted_and_deposit_is_atomic() -> Result<()> {
     );
     Ok(())
 }
+
+use naome_protocol::investigation::{ResearchResult, ResearchState, ResearchStep};
+const WORK: usize = 10000;
+
+fn plan(s: &Study, question: Id, action: &str, objective: &str) -> Result<Id> {
+    s.put(
+        Kind::Plan,
+        json!({"action":action,"objective":objective}),
+        vec![link("question", question)],
+    )
+}
+
+fn decision(question: Id, rule: Id, x: Id, plans: [Id; 2], previous: Option<Id>) -> ResearchStep {
+    ResearchStep::Choose {
+        question,
+        rule,
+        inputs: [("x".into(), x)].into(),
+        alternatives: [("false".into(), plans[0]), ("true".into(), plans[1])].into(),
+        previous,
+        reason: "Use a second instrument above the registered tolerance".into(),
+    }
+}
+
+#[test]
+fn two_workflows_for_one_question_resume_after_the_report_and_replay_both_pins() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let question = s.put(Kind::Question, json!({"objective":"bound drift"}), vec![])?;
+    let plans = [
+        plan(&s, question, "repeat", "bound drift")?,
+        plan(&s, question, "cross-check", "bound drift")?,
+    ];
+    let rules = [s.above(qty, unit, 5)?, s.above(qty, unit, 2)?];
+    let reading = s.number(unit, 4)?;
+    let policy = s.policy(None)?;
+    let unapproved = s.policy(Some(rules[0]))?;
+    let receiver =
+        s.db.science_policy("second lab", &s.definitions, s.access)?;
+    let first = s.db.snapshot_id("prior", Default::default())?;
+    let start = decision(question, rules[0], reading, plans, None);
+    let absent = decision(question, rules[0], Id::blob(b"no observation"), plans, None);
+    let open = s.db.investigate(first, policy, &absent, WORK)?;
+    assert_eq!(open.state, ResearchState::NeedEvidence);
+    assert!(open.events.is_empty());
+    assert!(s.db.investigate(first, unapproved, &start, WORK).is_err());
+    assert!(s.db.investigate(first, policy, &start, 1).is_err());
+    assert_eq!(s.db.snapshot_id("prior", Default::default())?, first);
+    let selected = s.db.investigate(first, policy, &start, WORK)?;
+    assert_eq!(selected, s.db.investigate(first, policy, &start, WORK)?);
+    let id = selected.events[0].id;
+    let other = s.db.investigate(
+        first,
+        policy,
+        &decision(question, rules[1], reading, plans, None),
+        WORK,
+    )?;
+    for (trace, expected) in [(&selected, plans[0]), (&other, plans[1])] {
+        assert_eq!(trace.state, ResearchState::AwaitReport);
+        assert!(
+            matches!(trace.events[0].finding,ResearchResult::Selected{plan,..} if plan == expected)
+        );
+    }
+    let paused = s.db.snapshot_id("paused", [first].into())?;
+    assert_eq!(s.db.revisit(paused, receiver, id, WORK)?, selected);
+    assert!(s.db.revisit(paused, unapproved, id, WORK).is_err());
+    let observe = |observation| ResearchStep::Observe {
+        decision: id,
+        observation,
+    };
+    assert!(
+        s.db.investigate(paused, policy, &observe(reading), WORK)
+            .is_err()
+    );
+    let next = s.number(unit, 8)?;
+    let fresh = s.db.snapshot_id("fresh", [paused].into())?;
+    let done = s.db.investigate(fresh, policy, &observe(next), WORK)?;
+    assert_eq!(done.state, ResearchState::Continue);
+    assert_eq!(done.events.len(), 2);
+    let recorded = s.db.snapshot_id("recorded", [fresh].into())?;
+    assert_eq!(s.db.revisit(recorded, receiver, id, WORK)?, done);
+    assert_eq!(
+        s.db.investigate(recorded, policy, &observe(next), WORK)?,
+        done
+    );
+    let prior = Some(done.events[1].id);
+    assert!(
+        s.db.investigate(
+            recorded,
+            policy,
+            &decision(question, rules[0], reading, plans, prior),
+            WORK
+        )
+        .is_err()
+    );
+    let follow = s.db.investigate(
+        recorded,
+        policy,
+        &decision(question, rules[0], next, plans, prior),
+        WORK,
+    )?;
+    assert_eq!(follow.events.len(), 3);
+    assert!(
+        matches!(follow.events[2].finding, ResearchResult::Selected{plan,..} if plan==plans[1])
+    );
+    let mut fake = s.db.read(recorded, id, "read")?;
+    fake.fields.get_mut("finding").unwrap()["plan"] = json!(plans[1]);
+    let altered = s.db.document(&fake, s.access)?;
+    let end = s.db.snapshot_id("branches", [recorded].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, end)?;
+    for db in [&peer, &s.db] {
+        assert_eq!(
+            db.revisit(end, receiver, follow.events[2].id, WORK)?,
+            follow
+        );
+        assert_eq!(db.revisit(end, receiver, other.events[0].id, WORK)?, other);
+        assert_eq!(db.revisit(end, receiver, id, WORK)?, done);
+        assert!(db.revisit(end, receiver, altered, WORK).is_err());
+    }
+    peer.withdraw(Id::blob(b"4"))?;
+    assert_eq!(
+        peer.revisit(end, receiver, id, WORK)?.state,
+        ResearchState::NeedEvidence
+    );
+    assert_eq!(s.db.revisit(end, receiver, id, WORK)?, done);
+    Ok(())
+}
+
+#[test]
+fn decisions_require_usable_evidence_even_after_a_successful_replay() -> Result<()> {
+    use support::fixture::{public_key, sign};
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let q = s.put(Kind::Question, json!({"objective":"count"}), vec![])?;
+    let rule = s.above(qty, unit, 5)?;
+    let x = s.number(unit, 4)?;
+    let options = [
+        plan(&s, q, "repeat", "count")?,
+        plan(&s, q, "flag", "count")?,
+    ];
+    let choice = decision(q, rule, x, options, None);
+    let policy = s.receive(Default::default(), json!({"notice":[public_key(9)]}))?;
+    let first = s.db.snapshot_id("input", Default::default())?;
+    let (second, original) = rounds::transfer(&s.db, first, policy, &choice, WORK)?;
+    let id = original.events[0].id;
+    let notice = s.withdraw(x, "the reading was transposed")?;
+    sign(&s.db, notice, SCOPE, "notice", 9)?;
+    let later = s.db.snapshot_id("challenge", [second].into())?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, later)?;
+    for db in [&peer, &s.db] {
+        let revised = db.revisit(later, policy, id, WORK)?;
+        assert_eq!(revised.events, original.events);
+        assert_eq!(revised.state, ResearchState::Reassess);
+        assert_eq!(revised.notices, [notice].into());
+        let withheld = db.investigate(later, policy, &choice, WORK)?;
+        assert_eq!(withheld.state, ResearchState::Reassess);
+        assert!(withheld.events.is_empty());
+    }
+    assert_eq!(s.db.revisit(second, policy, id, WORK)?, original);
+    Ok(())
+}
