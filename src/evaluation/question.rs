@@ -72,6 +72,15 @@ impl QuestionView {
         cached
     }
 
+    // A scan can supersede an incomplete index pass. Reapply the byte limit
+    // even on cached inputs if it still affects this view.
+    fn track_limit(&mut self, status: ReadStatus) -> ReadStatus {
+        if status == ReadStatus::Unexamined {
+            self.coverage_reasons.insert(ByteBudget);
+        }
+        status
+    }
+
     fn report_relation(&mut self, result: Result<RelationMatch>) -> bool {
         match result {
             Ok(relation) => {
@@ -189,7 +198,7 @@ fn anchors(document: &Document, role: &str) -> bool {
         Kind::Attestation => {
             role == "signed-original"
                 && matches!(
-                    attestation_role(document),
+                    document.text_field("role"),
                     Some("readback" | "calibration" | "outcome")
                 )
         }
@@ -234,13 +243,6 @@ impl ReadStatus {
     }
 }
 
-fn attestation_role(document: &Document) -> Option<&str> {
-    if document.kind != Kind::Attestation {
-        return None;
-    }
-    document.text_field("role")
-}
-
 fn follows_signed_original(
     id: Id,
     signature: &Document,
@@ -248,18 +250,15 @@ fn follows_signed_original(
     original: &Document,
     readbacks: &mut BTreeMap<Id, ReadbackAttestation>,
 ) -> bool {
-    let Some(role) = attestation_role(signature) else {
+    let Some(role) = signature.text_field("role") else {
         return false;
     };
     let eligible = match (original.kind, role) {
         (Kind::Occurrence, "readback") => {
-            let Ok(proof) =
+            return check_once(readbacks.entry(id), || {
                 ReadbackAttestation::verify(id, signature, target, &original.scope, None)
-            else {
-                return false;
-            };
-            readbacks.insert(id, proof);
-            return true;
+            })
+            .is_ok();
         }
         (Kind::Occurrence, "outcome") => {
             original.one("type").is_ok() && original.fields.contains_key("values")
@@ -336,16 +335,7 @@ impl QuestionWalk<'_, '_> {
         if status == Unavailable {
             self.unavailable.insert(id);
         }
-        Ok(self.track_limit(status))
-    }
-
-    // A scan can supersede an incomplete index pass. Reapply the byte limit
-    // even on cached inputs if it still affects this view.
-    fn track_limit(&mut self, status: ReadStatus) -> ReadStatus {
-        if status == ReadStatus::Unexamined {
-            self.view.coverage_reasons.insert(ByteBudget);
-        }
-        status
+        Ok(self.view.track_limit(status))
     }
 
     /// One dependency allowance covers both uses. A verified blob also
@@ -359,27 +349,24 @@ impl QuestionWalk<'_, '_> {
         else {
             return Ok(None);
         };
-        let status = if id.is_record() {
-            if chunk { Unavailable } else { self.load(id)? }
-        } else {
-            let status = match *usage {
-                Checked(status) => status,
-                Chunk if chunk => Readable,
-                _ => {
-                    let status = if chunk {
-                        ReadStatus::of(self.inventory.readable_bounded(id, &mut self.read_budget))
-                    } else {
-                        ReadStatus::of(self.inventory.resolve_bounded(id, &mut self.read_budget))
-                    };
-                    *usage = if chunk && status == Readable {
-                        Chunk
-                    } else {
-                        Checked(status)
-                    };
-                    status
-                }
-            };
-            self.track_limit(status)
+        let status = match (id.is_record(), &*usage) {
+            (true, _) if chunk => Unavailable,
+            (true, _) => self.load(id)?,
+            (_, Checked(status)) => self.view.track_limit(*status),
+            (_, Chunk) if chunk => Readable,
+            _ => {
+                let status = if chunk {
+                    ReadStatus::of(self.inventory.readable_bounded(id, &mut self.read_budget))
+                } else {
+                    ReadStatus::of(self.inventory.resolve_bounded(id, &mut self.read_budget))
+                };
+                *usage = if chunk && status == Readable {
+                    Chunk
+                } else {
+                    Checked(status)
+                };
+                self.view.track_limit(status)
+            }
         };
         if status == Unavailable {
             self.view.unavailable_inputs.insert(id);
@@ -535,16 +522,18 @@ impl QuestionWalk<'_, '_> {
         let mut details = BTreeMap::<Id, RelatedRecords>::new();
         for &id in &related {
             let document = &self.documents[&id];
+            let linked = |role, kind| {
+                let target = document.one(role).ok()?;
+                let to = self.documents.get(&target)?;
+                (to.kind == kind && related.contains(&target)).then_some((target, to))
+            };
             if document.kind == Kind::Assessment
                 && let Ok(previous) = document.one("reassessed-from")
             {
                 details.entry(previous).or_default().reassessments.push(id);
             }
             if document.argument_method() == Some(super::Method::DefinedRule)
-                && let Ok(target) = document.one("claim")
-                && related.contains(&target)
-                && let Some(claim) = self.documents.get(&target)
-                && claim.kind == Kind::Claim
+                && let Some((_, claim)) = linked("claim", Kind::Claim)
                 && claim.same_context(document)
                 && let Ok(validator) = claim.one(science::REPORT_ROLE)
                 && document.one(science::RULE_ROLE).ok() == Some(validator)
@@ -559,11 +548,9 @@ impl QuestionWalk<'_, '_> {
                     }
                 }
             }
-            if attestation_role(document) == Some("readback")
-                && let Ok(target) = document.one("signed-original")
-                && related.contains(&target)
-                && let Some(occurrence) = self.documents.get(&target)
-                && occurrence.kind == Kind::Occurrence
+            if document.kind == Kind::Attestation
+                && document.text_field("role") == Some("readback")
+                && let Some((target, occurrence)) = linked("signed-original", Kind::Occurrence)
                 // A proof can also be reached directly as a premise.
                 && let Some(attestation) = self.readbacks.remove(&id).or_else(||
                     ReadbackAttestation::verify(id, document, target, &occurrence.scope, None).ok())
