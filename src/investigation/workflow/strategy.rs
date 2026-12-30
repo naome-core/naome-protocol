@@ -161,6 +161,7 @@ impl Work {
         };
         let mut bytes = self.bytes.shared_allowance();
         let calculation = RuleInputs::bind(inputs, |inputs| {
+            inputs.reserve_document_context = true;
             self.reproduce(policy, issuer, budget, |grants, allowance| {
                 science::decision_rule(
                     docs,

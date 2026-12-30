@@ -319,7 +319,6 @@ impl ResearchStep {
                 inputs,
                 previous,
             } => {
-                ensure!(!inputs.contains_key("context"), Problem::Invalid);
                 let mut links = vec![link("strategy", *strategy)];
                 links.extend(previous.map(|id| link("previous-step", id)));
                 named(links, "input", inputs)

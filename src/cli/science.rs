@@ -215,7 +215,7 @@ pub(super) fn capabilities() -> serde_json::Value {
                 "membership":"at_basis"},
             "condition_role":crate::comparison::TRIGGER,"effect_authorization":SELECTOR_ROLE,
             "adoption":{"role":ADOPTION_ROLE,"consider":"consider","use":"apply","withdraw":"reverse"},
-            "strategize":{"strategy_role":"strategy","choices":"alternative","report":"observe",
+            "strategize":{"strategy_role":"strategy","choices":"alternative","report":"observe","reserved_document_parameter":"context",
                 "charges":"spent","outcome":"source-input","history":"previous","revision":"previous-version"},
             "adapt":{"profile":crate::comparison::DEFINED_STUDY,"strategy_role":"strategy","controller_role":"trial-controller","stop":"stopped"},
             "compute":{"plan_target":"calculation","inputs":"contributions","cumulative":["operations","read_bytes","machines","wasm","result_nodes"]}},

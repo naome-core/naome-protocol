@@ -178,3 +178,82 @@ fn a_strategy_selects_new_questions_without_replenishing_its_budget() -> Result<
     assert!(open.events.is_empty() && open.notices.is_empty());
     Ok(())
 }
+
+#[test]
+fn the_strategy_context_reserves_a_document_but_not_an_unrelated_quantity() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let schema = s.define(json!({"type":"json"}), vec![])?;
+    let rule = |name| {
+        json!({"type":"rule","steps":[
+        {"op":"input","name":name},{"op":"equal","left":0,"right":0} ]})
+    };
+    let numeric = s.program(&[("context", qty)], rule("context"), vec![])?;
+    let document = s.program(&[("context", schema)], rule("context"), vec![])?;
+    let value = s.number(unit, 4)?;
+    let substitute = s.typed_reading(
+        schema,
+        s.source,
+        json!({"value":{"available":{"hours":80}}}),
+    )?;
+    let question = s.put(
+        Kind::Question,
+        json!({"objective":"count contexts by layer"}),
+        vec![],
+    )?;
+    let plan = s.put(
+        Kind::Plan,
+        json!({"objective":"count contexts by layer","limits":{"hours":1}}),
+        vec![link("question", question)],
+    )?;
+    let contract = |method| {
+        s.put(
+            Kind::Plan,
+            json!({"limits":{"hours":2},"version":"a","frozen":false}),
+            vec![
+                link("method", method),
+                link("question", question),
+                named("alternative", "true", plan),
+            ],
+        )
+    };
+    let policy = s.policy(None)?;
+    let independent = s.policy(Some(numeric))?;
+    let number = contract(numeric)?;
+    let built_in = contract(document)?;
+    let head = s.db.snapshot_id("fieldwork", Default::default())?;
+    let step = |strategy, input: Option<Id>| ResearchStep::Strategize {
+        strategy,
+        previous: None,
+        inputs: input.map(|id| ("context".into(), id)).into_iter().collect(),
+    };
+    for choice in [step(built_in, None), step(number, Some(value))] {
+        let (_, trial) = rounds::transfer(&s.db, head, policy, &choice, WORK)?;
+        assert!(
+            matches!(&trial.events[0].finding,ResearchResult::Assigned{available,limits,..} if available["hours"]==2 && limits["hours"]==1)
+        );
+    }
+    rounds::blocked(
+        &s.db,
+        head,
+        policy,
+        &step(number, None),
+        WORK,
+        Some(ResearchState::NeedEvidence),
+    )?;
+    rounds::blocked(
+        &s.db,
+        head,
+        independent,
+        &step(number, Some(value)),
+        WORK,
+        None,
+    )?;
+    rounds::blocked(
+        &s.db,
+        head,
+        policy,
+        &step(built_in, Some(substitute)),
+        WORK,
+        None,
+    )
+}

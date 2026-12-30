@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct RuleInputs<'a> {
     named: &'a BTreeMap<String, Id>,
     used: BTreeSet<&'a str>,
+    pub(crate) reserve_document_context: bool,
     pub(crate) reported: Option<&'a super::IdSet>,
 }
 
@@ -20,6 +21,7 @@ impl<'a> RuleInputs<'a> {
         let mut inputs = Self {
             named,
             used: BTreeSet::new(),
+            reserve_document_context: false,
             reported: None,
         };
         let result = run(&mut inputs)?;
@@ -77,13 +79,12 @@ pub(crate) fn decision_rule(
     }
     let mut context = Some(context);
     let args = super::program::values(&program.signature.parameters, |name, ty| {
+        let document = name == "context" && engine.types[&ty].accepts_document();
         if let Some(id) = inputs.get(name) {
+            ensure!(!document || !inputs.reserve_document_context, Invalid);
             engine.parameter(id, ty, 1)
         } else {
-            ensure!(
-                name == "context" && engine.types[&ty].accepts_document(),
-                crate::investigation::Pending
-            );
+            ensure!(document, crate::investigation::Pending);
             engine.json_input(ty, context.take().context(Invalid)?())
         }
     })?;
