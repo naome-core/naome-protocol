@@ -15,6 +15,10 @@ json_object! {
         /// A declared condition is itself a checked argument of the method.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub condition: Option<Id>,
+        /// Only a named comparison has two bindings to already issued readings.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(deserialize_with = "unique_json::named")]
+        pub readings: BTreeMap<String, Id>,
         #[serde(deserialize_with = "unique_json::named")]
         pub facts: BTreeMap<String, String>,
         /// Ordered projections over all selected arguments, by parameter name.
@@ -268,10 +272,62 @@ pub(crate) fn synthesize<'r>(
     receipt: &'r Receipt,
     checked: &IdSet,
     remaining: &mut usize,
+    named: bool,
 ) -> Result<(Synthesis, super::Requirements)> {
     let document = engine.document(derivation)?;
     check_record(document.kind == Kind::Derivation)?;
     ensure!(document.same_context(engine.target), OutsideScope);
+    if document.has_role(super::COMPARE_READING_ROLE) {
+        check_record(named && document.inputs.len() == 3)?;
+        engine.data_fields(document, &[])?;
+        let mut links = super::Bindings::new(document)?;
+        let program = engine.function(links.one("method")?, 0)?;
+        let readings = links.take(super::COMPARE_READING_ROLE);
+        links.finish()?;
+        check_record(
+            readings.len() == 2
+                && program.signature.parameters.len() == 2
+                && readings.values().collect::<BTreeSet<_>>().len() == 2,
+        )?;
+        let mut condition = None;
+        let args = super::program::values(&program.signature.parameters, |name, kind| {
+            let id = readings.get(name).context(SelectionMismatch)?;
+            for reading in receipt.typed_results() {
+                engine.spend(1)?;
+                if reading.derivation != *id {
+                    continue;
+                }
+                let value = &reading.calculation.value;
+                ensure!(
+                    reading.readings.is_empty() && value.closed(),
+                    JudgmentIncomplete
+                );
+                check_type(*condition.get_or_insert(reading.condition) == reading.condition)?;
+                if let Value::Truth { value } = value {
+                    return engine.symbol(kind, if *value { "true" } else { "false" });
+                }
+                check_type(value.kind() == Some(kind))?;
+                return Ok(value.clone());
+            }
+            bail!(JudgmentIncomplete)
+        })?;
+        let result = engine.run_bound(&program, &args, 0)?;
+        let (calculation, required) = engine.finish_bounded(result, remaining)?;
+        return Ok((
+            Synthesis {
+                derivation,
+                condition: condition.flatten(),
+                readings: readings
+                    .into_iter()
+                    .map(|(name, id)| (name.to_owned(), id))
+                    .collect(),
+                facts: Default::default(),
+                series: Default::default(),
+                calculation,
+            },
+            required,
+        ));
+    }
     engine.data_fields(document, &["facts", "all_arguments"])?;
     let all: bool = document
         .field_or_default("all_arguments")
@@ -395,6 +451,7 @@ pub(crate) fn synthesize<'r>(
         Synthesis {
             derivation,
             condition,
+            readings: Default::default(),
             facts: resolved,
             series: projections,
             calculation,

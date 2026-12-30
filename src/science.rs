@@ -78,6 +78,7 @@ pub const WASM_ABI: &str = "nao-wasm/1";
 pub const MAX_MODULE_BYTES: usize = 1024 * 1024;
 pub const MAX_VALUE_BYTES: usize = 4 * 1024 * 1024;
 pub const SYNTHESIS_ROLE: &str = "synthesis";
+pub const COMPARE_READING_ROLE: &str = "compare-reading";
 pub const JUDGMENT_ROLE: &str = "judgment";
 pub const CLAIM_INPUT_ROLE: &str = "claim-input";
 pub const GOAL_TYPE_ROLE: &str = "goal-type";

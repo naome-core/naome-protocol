@@ -1,0 +1,4 @@
+kind: change
+body: A recipient can select a versioned comparison for two issued readings under the same condition. The result retains both inputs and its calculation alongside the original interpretations and verdict.
+custom:
+  area: Scientific interpretations

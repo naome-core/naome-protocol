@@ -206,6 +206,7 @@ pub(super) fn capabilities() -> serde_json::Value {
         "synthesis_role": SYNTHESIS_ROLE,
         "judgment_role":JUDGMENT_ROLE,
         "interpretations":{"role":SYNTHESIS_ROLE,"name":"qualifier","condition_input":"condition",
+            "comparison":{"input_role":COMPARE_READING_ROLE,"count":2,"named_only":true},
             "delegation":{"links":["receipt","interpretation"],"authority":"assessor","checked_locally":true},
             "max_selections":MAX_ITEMS,"shared_result_nodes":MAX_RESULT_NODES},
         "claim_input_role":CLAIM_INPUT_ROLE,

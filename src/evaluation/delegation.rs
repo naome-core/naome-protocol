@@ -411,6 +411,7 @@ impl EvaluationContext<'_, '_> {
             r.frontier.is_empty()
                 && deps.contains(&scope.policy)
                 && selected.condition == expected.condition
+                && selected.readings == expected.readings
                 && selected.facts == expected.facts
                 && selected.series == expected.series
                 && selected.calculation.same_evidence(

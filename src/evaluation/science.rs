@@ -271,6 +271,7 @@ impl super::EvaluationContext<'_, '_> {
             out,
             &assessment.checked_arguments,
             &mut available,
+            chain.is_empty() && matches!(slot, Interpretation::Named(_)),
         )?;
         for (signed, selected) in chain {
             ensure!(
@@ -360,6 +361,11 @@ impl Receipt {
             .chain(&self.synthesis)
     }
 
+    /// A comparison reads two conclusions without voting on the underlying claim.
+    pub fn comparisons(&self) -> impl Iterator<Item = &Synthesis> {
+        self.typed_results().filter(|v| !v.readings.is_empty())
+    }
+
     pub(crate) fn calculations(&self) -> impl Iterator<Item = &Calculation> {
         self.typed_results()
             .map(|r| &r.calculation)
@@ -387,6 +393,32 @@ impl Receipt {
                     .all(|r| r.calculation.value.closed()),
             "inconsistent scientific interpretation"
         );
+        let ordinary = |s: &Synthesis| s.readings.is_empty();
+        ensure!(
+            self.judgment
+                .as_ref()
+                .and_then(Judgment::issued)
+                .is_none_or(ordinary)
+                && self.synthesis.as_ref().is_none_or(ordinary),
+            "comparison cannot be primary"
+        );
+        let originals: BTreeSet<_> = self
+            .typed_results()
+            .filter(|s| ordinary(s) && s.calculation.value.closed())
+            .map(|s| (s.derivation, s.condition))
+            .collect();
+        for v in self.comparisons() {
+            ensure!(
+                v.facts.is_empty()
+                    && v.series.is_empty()
+                    && v.readings.len() == 2
+                    && v.readings.values().collect::<BTreeSet<_>>().len() == 2
+                    && v.readings.iter().all(|(name, id)| science::label(name)
+                        && *id != v.derivation
+                        && originals.contains(&(*id, v.condition))),
+                "inconsistent reading comparison"
+            );
+        }
         let mut secondary = BTreeSet::new();
         for (id, gaps) in &self.synthesis_frontier {
             ensure!(
@@ -417,7 +449,7 @@ impl Receipt {
         let mut groups = BTreeMap::new();
         for result in self.typed_results() {
             let value = &result.calculation.value;
-            if value.closed() {
+            if result.readings.is_empty() && value.closed() {
                 let (first, ids, different) = groups
                     .entry((result.condition, value.kind()))
                     .or_insert((value, Vec::new(), false));

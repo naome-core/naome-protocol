@@ -1262,6 +1262,13 @@ fn assess_in(
             );
         }
         let mut remaining = crate::science::MAX_RESULT_NODES;
+        // Preserve selection order within a phase. A comparison can only
+        // consume an original result that this recipient just reproduced.
+        ready.sort_by_key(|(_, id, _)| {
+            view.documents()
+                .get(id)
+                .is_some_and(|doc| doc.has_role(crate::science::COMPARE_READING_ROLE))
+        });
         for (slot, id, chain) in ready {
             let role = slot.role();
             if let Err(error) =

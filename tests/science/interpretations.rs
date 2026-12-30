@@ -470,3 +470,189 @@ fn check_suite_limits(archive: &Archive, head: Id, q: &Query, receipt: &Receipt)
     assert_eq!(results["trial"]["receipt"], json!(receipt));
     Ok(())
 }
+
+#[test]
+fn recipients_compare_intervals_and_manuscripts_without_replacing_either_reading() -> Result<()> {
+    for manuscript in [false, true] {
+        let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+        let source = s.number(unit, 4)?;
+        let test = s.above(qty, unit, 2)?;
+        let target = s.put(
+            Kind::Claim,
+            json!({"predicate":"qualifies"}),
+            vec![link("science-rule", test)],
+        )?;
+        let evidence = s.application(target, test, source)?;
+        let checked = s.datatype(json!({"yes":[],"no":[]}))?;
+        let labels =
+            s.datatype(json!({"agree":[],"compatible":[],"conflict":[],"incomparable":[]}))?;
+        let (kind, method, cases) = if manuscript {
+            let word = s.datatype(json!({"gloss":[],"marginal":[],"main":[],"illegible":[]}))?;
+            let method = s.program(
+                &[("a", word), ("b", word)],
+                json!({"type":"evaluator","cases":[
+                {"when":[["illegible"],"_"],"then":["incomparable"]},
+                {"when":["x","x"],"then":["agree"]},
+                {"when":[["gloss"],["marginal"]],"then":["compatible"]},
+                {"when":["_","_"],"then":["conflict"]}]}),
+                vec![link("result-type", labels)],
+            )?;
+            (
+                word,
+                method,
+                vec![
+                    (json!(["gloss"]), json!(["marginal"]), "compatible"),
+                    (json!(["gloss"]), json!(["main"]), "conflict"),
+                    (json!(["illegible"]), json!(["main"]), "incomparable"),
+                    (json!(["main"]), json!(["main"]), "agree"),
+                ],
+            )
+        } else {
+            let interval = s.define(
+                json!({"type":"datatype","constructors":{"range":["m","m"]}}),
+                vec![named("component-type", "m", qty)],
+            )?;
+            let overlap = s.program(
+                &[("lo", qty), ("hi", qty), ("x", qty), ("y", qty)],
+                json!({
+                "type":"rule","steps":[{"op":"input","name":"lo"},{"op":"input","name":"hi"},
+                {"op":"input","name":"x"},{"op":"input","name":"y"},
+                {"op":"greater","left":0,"right":3},{"op":"greater","left":2,"right":1},
+                {"op":"or","left":4,"right":5},{"op":"not","input":6}]}),
+                vec![],
+            )?;
+            let method = s.program(
+                &[("a", interval), ("b", interval)],
+                json!({"type":"evaluator","cases":[
+                {"when":["i","i"],"then":["agree"]},
+                {"when":[["range","lo","hi"],["range","x","y"]],
+                 "guard":{"call":"overlap","args":["lo","hi","x","y"]},"then":["compatible"]},
+                {"when":["_","_"],"then":["conflict"]}]}),
+                vec![
+                    link("result-type", labels),
+                    named("function", "overlap", overlap),
+                ],
+            )?;
+            let cases =
+                [(1, 4, 3, 7), (1, 4, 4, 7), (1, 4, 5, 7), (1, 4, 1, 4)].map(|(a, b, c, d)| {
+                    let range = |l, h| json!(["range", [l, 1], [h, 1]]);
+                    let reference = if (a, b) == (c, d) {
+                        "agree"
+                    } else if a.max(c) <= b.min(d) {
+                        "compatible"
+                    } else {
+                        "conflict"
+                    };
+                    (range(a, b), range(c, d), reference)
+                });
+            (interval, method, cases.to_vec())
+        };
+        let report = s.program(
+            &[("verified", checked), ("reading", kind)],
+            json!({"type":"evaluator","cases":[
+            {"when":[["yes"],"x"],"then":"x"}]}),
+            vec![link("result-type", kind)],
+        )?;
+        let reading = |label: &str, raw: &Value| -> Result<_> {
+            let original = s.db.blob(&serde_json::to_vec(raw)?, s.access)?.id;
+            let record = s.typed_reading(kind, original, json!({"value":raw}))?;
+            s.put(
+                Kind::Derivation,
+                json!({"facts":{"verified":["checked","submission"]},"source":label}),
+                vec![
+                    link("method", report),
+                    named("argument", "submission", evidence),
+                    named("input", "reading", record),
+                ],
+            )
+        };
+        let mut trials = vec![];
+        for (left, right, expected) in &cases {
+            let a = reading("first", left)?;
+            let b = reading("second", right)?;
+            let comparison = s.put(
+                Kind::Derivation,
+                json!({}),
+                vec![
+                    link("method", method),
+                    named("compare-reading", "a", a),
+                    named("compare-reading", "b", b),
+                ],
+            )?;
+            let policy = |omit, include| {
+                let mut slots = vec![("a comparison".into(), comparison)];
+                if include {
+                    slots.push(("z alternative".into(), b));
+                }
+                let mut selection = Permissions {
+                    synthesis: Some(a),
+                    interpretations: slots,
+                    ..Default::default()
+                }
+                .document("recipient", &s.selected(omit))?;
+                selection.fields.insert(
+                    "keys".into(),
+                    json!({"notice":[support::fixture::public_key(9)]}),
+                );
+                s.db.document(&selection, s.access)
+            };
+            let query = |selected| assessment(target, selected, &[evidence]);
+            trials.push((
+                query(policy(None, true)?)?,
+                query(policy(Some(method), true)?)?,
+                query(policy(None, false)?)?,
+                a,
+                b,
+                expected,
+            ));
+        }
+        let head = s.db.snapshot_id("compare", Default::default())?;
+        let mut prior = None;
+        for (q, rejected, incomplete, a, b, expected) in &trials {
+            let (id, r) = rounds::exchange(&s.db, head, q)?;
+            assert_eq!(r.result, Some(Standing::Supported));
+            assert_eq!(r.synthesis.as_ref().unwrap().derivation, *a);
+            assert_eq!(r.interpretations["z alternative"].derivation(), *b);
+            let comparison = r.comparisons().next().unwrap();
+            assert_eq!(comparison.readings["a"], *a);
+            assert_eq!(comparison.readings["b"], *b);
+            assert_eq!(
+                json!(comparison.calculation.value)["constructor"],
+                json!(expected)
+            );
+            prior.get_or_insert(id);
+            for (query, reason) in [
+                (rejected, Problem::Unadmitted(method)),
+                (incomplete, Problem::JudgmentIncomplete),
+            ] {
+                let report = if id == prior.unwrap() {
+                    let report = rounds::exchange(&s.db, head, query)?.1;
+                    assert_eq!(report.result, Some(Standing::Supported));
+                    report
+                } else {
+                    super::checked(&s.db, head, query, Standing::Supported)?
+                };
+                assert_eq!(report.comparisons().count(), 0);
+                assert!(report.interpretations["a comparison"].issued().is_none());
+                support::assert_task(&report, |task| {
+                    task.criterion.as_deref() == Some(reason.code())
+                });
+            }
+        }
+        let peer = Archive::memory()?;
+        peer.merge_head(&s.db, head)?;
+        peer.withdraw(Id::blob(b"4"))?;
+        let absent = naome_protocol::evaluation::assess(&peer, &peer.head(head)?, &trials[0].0)?;
+        assert_eq!(absent.comparisons().count(), 0);
+        let notice = s.withdraw(method, "the agreement criterion was too broad")?;
+        sign(&s.db, notice, SCOPE, "notice", 9)?;
+        let after = s.db.snapshot_id("challenge", [head].into())?;
+        let later = super::checked(&s.db, after, &trials[0].0, Standing::Supported)?;
+        assert_eq!(later.comparisons().count(), 0);
+        assert!(
+            later.interpretations["z alternative"].issued().is_some() && later.synthesis.is_some()
+        );
+        assert!(s.db.replay_local_assessment(prior.unwrap())?.matches);
+    }
+    Ok(())
+}
