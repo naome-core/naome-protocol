@@ -961,6 +961,61 @@ fn exchange_omissions_point_reads_and_supplements_do_not_share_indexes_or_grants
 }
 
 #[test]
+fn shared_candidates_preserve_order_and_distinguish_anchors_from_other_links() -> Result<()> {
+    use naome_protocol::evaluation::QuestionCoverageReason::CandidateBudget;
+    let db = Archive::memory()?;
+    let question = record(&db, Kind::Question, "stratigraphy", json!({}), vec![])?;
+    let mut owners = BTreeMap::new();
+    for i in 0..7 {
+        let anchor = i % 2 == 0;
+        let mut links = vec![
+            qualified_link("uses", "A", question),
+            qualified_link("uses", "B", question),
+        ];
+        if anchor {
+            links.push(link("question", question));
+        }
+        let id = record(&db, Kind::Plan, "field survey", json!({"site":i}), links)?;
+        owners.insert(id, anchor);
+    }
+    let snapshot = db.snapshot("survey", Default::default())?;
+    let head = snapshot.id()?;
+    let mut query = request(json!({"link":{"direction":"out","filter":{"id":question}}}))?;
+    query.limit = 2;
+    db.index_search(head, false)?;
+    let expected = owners.keys().copied().collect();
+    for (mode, index) in [
+        (&query, SearchIndex::Ready),
+        (&unindexed(&query), SearchIndex::Bypassed),
+    ] {
+        let hits = collect(&db, head, mode, index)?;
+        assert_eq!(ids(&hits), expected);
+        assert!(hits.iter().all(|hit| hit.links.len() == 1));
+    }
+    // A repeated edge spends only one incoming position. Even owners
+    // without an anchor must be examined before they can be excluded.
+    for budget in 1..=owners.len() {
+        let view = db.question(head, question, budget, None)?;
+        let selected = owners
+            .iter()
+            .take(budget)
+            .filter_map(|(&id, &anchor)| anchor.then_some(id))
+            .chain([question])
+            .collect::<BTreeSet<_>>();
+        assert!(view.records.iter().map(|r| r.id).eq(selected));
+        assert_eq!(
+            view.coverage_reasons.contains(&CandidateBudget),
+            budget < owners.len()
+        );
+        assert_eq!(
+            json!(view),
+            json!(db.question(&snapshot, question, budget, None)?)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn reconstructed_backlinks_do_not_widen_a_partially_admitted_parent() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = Archive::memory()?;

@@ -20,7 +20,7 @@ mod schema;
 mod union;
 pub use union::JointReview;
 mod snapshot;
-pub(crate) use backlinks::BacklinkIndex;
+pub(crate) use backlinks::{BacklinkIndex, CandidatePage};
 pub use snapshot::{Inventory, InventoryBudgetExceeded, Snapshot};
 pub(crate) use snapshot::{InventoryReader, ReadBudget};
 

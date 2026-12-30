@@ -295,9 +295,8 @@ struct QuestionWalk<'a, 'db> {
     inventory: &'a InventoryReader<'db>,
     interpretation: Option<Relations<'a>>,
     view: QuestionView,
-    index: Option<BacklinkIndex>,
+    index: Option<BacklinkIndex<'a, 'db>>,
     candidates_left: usize,
-    backlinks: BTreeMap<Id, Vec<Id>>,
     documents: Documents,
     readbacks: BTreeMap<Id, ReadbackAttestation>,
     unavailable: IdSet,
@@ -308,7 +307,7 @@ struct QuestionWalk<'a, 'db> {
 }
 
 impl QuestionWalk<'_, '_> {
-    fn load(&mut self, id: Id, scanning: bool) -> Result<ReadStatus> {
+    fn load(&mut self, id: Id) -> Result<ReadStatus> {
         use ReadStatus::*;
         if self.documents.contains_key(&id) {
             return Ok(Readable);
@@ -316,7 +315,7 @@ impl QuestionWalk<'_, '_> {
         if self.unavailable.contains(&id) {
             return Ok(Unavailable);
         }
-        if !scanning && self.index.is_none() {
+        if matches!(self.index, Some(BacklinkIndex::Scanned(_))) {
             let later = self
                 .view
                 .unscanned_records_from
@@ -361,11 +360,7 @@ impl QuestionWalk<'_, '_> {
             return Ok(None);
         };
         let status = if id.is_record() {
-            if chunk {
-                Unavailable
-            } else {
-                self.load(id, false)?
-            }
+            if chunk { Unavailable } else { self.load(id)? }
         } else {
             let status = match *usage {
                 Checked(status) => status,
@@ -397,39 +392,37 @@ impl QuestionWalk<'_, '_> {
         // this scan and the subsequent walk should qualify the final report.
         self.view.coverage_reasons.clear();
         self.view.unavailable_inputs.clear();
-        self.index = None;
         self.view.unscanned_records_from = self
             .inventory
             .scan_records(None, usize::MAX, |id| {
-                Ok(self.load(id, true)? != ReadStatus::Unexamined)
+                Ok(self.load(id)? != ReadStatus::Unexamined)
             })?
             .map(|suffix| suffix.next);
-        self.backlinks = BacklinkIndex::from_documents(&self.documents, |doc, edge| {
-            anchors(doc, &edge.role)
-                || self
-                    .interpretation
-                    .as_ref()
-                    .is_some_and(|rules| rules.follows(&edge.role))
-        });
+        self.index = Some(BacklinkIndex::from_documents(
+            &self.documents,
+            |doc, edge| {
+                anchors(doc, &edge.role)
+                    || self
+                        .interpretation
+                        .as_ref()
+                        .is_some_and(|rules| rules.follows(&edge.role))
+            },
+        ));
         Ok(())
     }
 
     fn inbound(&mut self, target: Id, filter: impl Fn(&Document) -> bool) -> Result<Vec<Id>> {
-        let candidates = if let Some(index) = &self.index {
-            let mut ids =
-                index.candidates(self.inventory, target, None, self.candidates_left + 1)?;
-            if ids.len() > self.candidates_left {
-                self.view.coverage_reasons.insert(CandidateBudget);
-                ids.pop();
-            }
-            self.candidates_left -= ids.len();
-            ids
-        } else {
-            self.backlinks.remove(&target).unwrap_or_default()
-        };
+        let page = self
+            .index
+            .as_mut()
+            .context("missing reverse links")?
+            .take(target, &mut self.candidates_left)?;
+        if page.more {
+            self.view.coverage_reasons.insert(CandidateBudget);
+        }
         let mut related = Vec::new();
-        for id in candidates.into_iter().filter(|id| id.is_record()) {
-            if self.load(id, false)? != ReadStatus::Readable {
+        for id in page.ids.into_iter().filter(|id| id.is_record()) {
+            if self.load(id)? != ReadStatus::Readable {
                 continue;
             }
             let document = &self.documents[&id];
@@ -468,7 +461,7 @@ impl QuestionWalk<'_, '_> {
         let question = self.view.question;
         let mut anchors = BreadthFirst::new([question]);
         while let Some((id, _)) = anchors.pop() {
-            if self.load(id, false)? == ReadStatus::Readable {
+            if self.load(id)? == ReadStatus::Readable {
                 if id == question || self.documents[&id].kind == Kind::Argument {
                     let claims = self.documents[&id]
                         .roles("claim")
@@ -532,7 +525,7 @@ impl QuestionWalk<'_, '_> {
     }
 
     fn report(mut self) -> Result<QuestionView> {
-        if !self.index.as_ref().is_some_and(|index| index.complete) {
+        if !self.index.as_ref().is_some_and(BacklinkIndex::complete) {
             if self.index.is_some() && self.interpretation.is_none() {
                 self.related()?;
             }
@@ -802,7 +795,6 @@ impl InventoryReader<'_> {
             },
             index: self.backlink_index()?,
             candidates_left: budget,
-            backlinks: BTreeMap::new(),
             documents: BTreeMap::from([(question, root)]),
             readbacks: BTreeMap::new(),
             unavailable: BTreeSet::new(),

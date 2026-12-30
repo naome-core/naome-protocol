@@ -8,12 +8,13 @@ pub use index::{MAX_DELTA_HEADS, MAX_INDEX_KEY_BYTES, MAX_INDEX_KEYS, SearchInde
 pub use planner::MAX_PROBE;
 pub use query::*;
 
+use super::CandidatePage as Batch;
 use super::{
     Archive, BacklinkIndex, InventoryBudgetExceeded, InventoryReader, ReadBudget,
     custody::tree::Tree, references::visible,
 };
 use crate::prelude::*;
-use planner::{Batch, Planner};
+use planner::Planner;
 use std::rc::Rc;
 
 failures! {
@@ -341,11 +342,11 @@ impl Archive {
     }
 }
 
-impl InventoryReader<'_> {
-    fn search_coverage(&self) -> Result<(Option<BacklinkIndex>, bool)> {
+impl<'db> InventoryReader<'db> {
+    fn search_coverage(&self) -> Result<(Option<BacklinkIndex<'_, 'db>>, bool)> {
         let links = self.backlink_index()?;
-        let limited = links.as_ref().is_none_or(|b| b.missing);
-        Ok((links.filter(|b| b.complete), limited))
+        let limited = !matches!(links, Some(BacklinkIndex::Custody { missing: false, .. }));
+        Ok((links.filter(BacklinkIndex::complete), limited))
     }
 }
 

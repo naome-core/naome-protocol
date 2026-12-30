@@ -2,26 +2,14 @@
 //! through the same inventory reader and predicate evaluator as a full scan.
 use super::{Direction, FieldTest, Filter, SearchError, TextTest, index};
 use crate::{
-    store::{BacklinkIndex, InventoryReader, custody::tree::Tree},
+    store::{BacklinkIndex, CandidatePage as Batch, InventoryReader, custody::tree::Tree},
     wire::Id,
 };
 use anyhow::{Context, Result};
 
 pub const MAX_PROBE: usize = 512;
 
-#[derive(Default)]
-pub(super) struct Batch {
-    pub ids: Vec<Id>,
-    pub more: bool,
-}
-
 impl Batch {
-    fn sorted(mut ids: Vec<Id>, limit: usize) -> Self {
-        let more = ids.len() > limit;
-        ids.truncate(limit);
-        Self { ids, more }
-    }
-
     // A missing seed is unconstrained, an empty seed exhausts the intersection.
     fn all(seeds: impl Iterator<Item = Result<Option<Self>>>) -> Result<Option<Self>> {
         let mut batch = None;
@@ -91,7 +79,7 @@ pub(super) struct Planner<'a, 'db> {
     pub view: &'a InventoryReader<'db>,
     pub tree: Tree<'db>,
     pub root: Option<index::Root>,
-    pub backlinks: Option<BacklinkIndex>,
+    pub backlinks: Option<BacklinkIndex<'a, 'db>>,
 }
 
 impl Planner<'_, '_> {
@@ -145,7 +133,7 @@ impl Planner<'_, '_> {
         limit: usize,
     ) -> Result<Option<Vec<Id>>> {
         if let Some(backlinks) = &self.backlinks {
-            return Ok(Some(backlinks.candidates(self.view, target, after, limit)?));
+            return Ok(Some(backlinks.candidates(target, after, limit)?));
         }
         let Some(root) = self.root else {
             return Ok(None);
@@ -284,10 +272,9 @@ impl Planner<'_, '_> {
                             let Some(backlinks) = &self.backlinks else {
                                 return Ok(None);
                             };
-                            let rows = backlinks.inputs(self.view, target, limit + 1)?;
-                            if rows.len() > limit {
+                            let Some(rows) = backlinks.inputs(target, limit)? else {
                                 return Ok(None);
-                            }
+                            };
                             let mut visible = Vec::new();
                             for id in rows {
                                 if Some(id) > after && self.listed(probe, id)? {

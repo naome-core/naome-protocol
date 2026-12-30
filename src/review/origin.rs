@@ -183,7 +183,7 @@ pub(super) fn attestations(
     };
     // Only an unindexed horizon with notice keys needs a complete scan
     // before selection. Coordinate reads always spend their own allowance.
-    let index = view.backlink_index()?.filter(|i| i.complete);
+    let mut index = view.backlink_index()?.filter(BacklinkIndex::complete);
     let scan = index.is_none() && notice_keys.is_some();
     let mut documents = BTreeMap::new();
     if scan {
@@ -194,23 +194,14 @@ pub(super) fn attestations(
                 documents.insert(id, doc);
             }
         }
+        index = Some(BacklinkIndex::from_documents(&documents, |_, edge| {
+            matches!(edge.role.as_str(), "target" | "signed-original")
+        }));
     }
-    let links = BacklinkIndex::from_documents(&documents, |_, edge| {
-        matches!(edge.role.as_str(), "target" | "signed-original")
-    });
     let candidates = |targets: &IdSet| {
-        let ids: Box<dyn Iterator<Item = Result<Id>>> = if let Some(index) = &index {
-            Box::new(index.ordered_candidates(view, targets))
-        } else if scan {
-            let hits = targets
-                .iter()
-                .filter_map(|id| links.get(id))
-                .flatten()
-                .copied()
-                .collect::<BTreeSet<_>>();
-            Box::new(hits.into_iter().map(Ok))
-        } else {
-            Box::new(head.records().map(Ok))
+        let ids: Box<dyn Iterator<Item = Result<Id>>> = match &index {
+            Some(index) => Box::new(index.ordered_candidates(targets)),
+            None => Box::new(head.records().map(Ok)),
         };
         ids.filter_map(|item| {
             item.and_then(|id| {

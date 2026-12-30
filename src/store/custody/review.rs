@@ -125,7 +125,8 @@ impl Source<'_> {
 
     fn links(&mut self, direction: &str, id: Id, remaining: &mut usize) -> Result<Vec<Id>> {
         self.tree
-            .complete_links(self.head.tree, direction, id, remaining)?
+            .link_page(self.head.tree, direction, id, remaining)?
+            .complete()
             .context(BudgetExhausted)
     }
 

@@ -357,19 +357,17 @@ impl<'a> Tree<'a> {
     }
 
     /// Charge every hit before deduplication. Never use a partial list as a proof.
-    pub(in crate::store) fn complete_links(
+    pub(in crate::store) fn link_page(
         &mut self,
         root: Id,
         direction: &str,
         target: Id,
         remaining: &mut usize,
-    ) -> Result<Option<Vec<Id>>> {
+    ) -> Result<crate::store::CandidatePage> {
         let hits = self.links(root, direction, target, None, remaining.saturating_add(1))?;
-        let Some(left) = remaining.checked_sub(hits.len()) else {
-            return Ok(None);
-        };
-        *remaining = left;
-        Ok(Some(hits))
+        let page = crate::store::CandidatePage::sorted(hits, *remaining);
+        *remaining -= page.ids.len();
+        Ok(page)
     }
 }
 
