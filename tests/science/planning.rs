@@ -229,6 +229,145 @@ fn decision(question: Id, rule: Id, x: Id, plans: [Id; 2], previous: Option<Id>)
 }
 
 #[test]
+fn a_manual_decision_can_cite_a_snapshot_without_becoming_a_workflow_result() -> Result<()> {
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let rule = s.above(qty, unit, 5)?;
+    let policy = s.policy(None)?;
+    let q = s.put(
+        Kind::Question,
+        json!({"objective":"read the margin"}),
+        vec![],
+    )?;
+    let plans = [
+        plan(&s, q, "transcribe", "read the margin")?,
+        plan(&s, q, "ask another reader", "read the margin")?,
+    ];
+    let step = decision(q, rule, s.number(unit, 4)?, plans, None);
+    let grant =
+        s.db.blob(br#"{"purposes":["analyze","read"],"version":1}"#, s.access)?
+            .id;
+    let first = s.db.snapshot_id("prior", Default::default())?;
+    let (cut, trace) = rounds::transfer(&s.db, first, policy, &step, WORK)?;
+    let issued = trace.events[0].id;
+    let original = s.db.read(cut, issued, "read")?;
+    let mut free = vec![];
+    for links in [
+        vec![],
+        vec![link("snapshot", first)],
+        vec![
+            link("snapshot", first),
+            link("policy", policy),
+            link("decision", issued),
+        ],
+    ] {
+        let manual = Document::new(
+            Kind::Decision,
+            "folio",
+            "annotation",
+            json!({"method":"editorial reading","finding":"uncertain","request":{"step":"choose"},"budget":2}),
+            links,
+        )?;
+        free.push((s.db.document(&manual, grant)?, manual));
+    }
+    // Describing a proposed experiment does not assert an issued finding.
+    let mut proposal = free.last().unwrap().1.clone();
+    proposal
+        .fields
+        .insert("method".into(), json!("investigation/1"));
+    proposal.fields.insert("request".into(), json!(step));
+    free.push((s.db.document(&proposal, grant)?, proposal));
+    let mut guarded = vec![issued, s.db.document(&original, grant)?];
+    for method in [None, Some("editorial reading")] {
+        let mut copy = original.clone();
+        copy.fields.remove("method");
+        if let Some(name) = method {
+            copy.fields.insert("method".into(), json!(name));
+        }
+        guarded.push(s.db.document(&copy, grant)?);
+    }
+    let mut unpinned = original.clone();
+    unpinned.inputs.retain(|e| e.role != "snapshot");
+    guarded.push(s.db.document(&unpinned, grant)?);
+    let end = s.db.snapshot_id("edition", [cut].into())?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("second.nao");
+    let peer = Archive::open(&path)?;
+    peer.merge_head(&s.db, end)?;
+    for db in [&s.db, &peer] {
+        for (id, doc) in &free {
+            for purpose in ["read", "analyze"] {
+                assert_eq!(db.read(end, *id, purpose)?, *doc);
+                assert_eq!(db.resolve(end, *id, purpose)?, doc.encode(grant)?.encode());
+            }
+            assert!(db.resolve(end, *id, "review-only").is_err());
+            assert!(db.revisit(end, policy, *id, WORK).is_err());
+        }
+        assert_eq!(db.revisit(end, policy, issued, WORK)?, trace);
+        for &id in &guarded {
+            db.read(end, id, "read")?;
+            assert!(db.read(end, id, "analyze").is_err());
+            assert!(
+                db.resolve_record_ref(end, &id.to_string()[4..16].parse()?, "analyze")
+                    .is_err()
+            );
+            if id != issued {
+                assert!(db.revisit(end, policy, id, WORK).is_err());
+            }
+        }
+    }
+    #[cfg(feature = "cli")]
+    {
+        let cli = support::cli::Cli(&path, dir.path());
+        for (id, doc) in &free {
+            let args = [
+                "show",
+                &end.to_string(),
+                &id.to_string(),
+                "--purpose",
+                "analyze",
+            ];
+            assert_eq!(cli.run(&args)?, json!(doc));
+            cli.reject(
+                &["show", "@", &id.to_string(), "--purpose", "review-only"],
+                "unavailable_input",
+            )?;
+            assert_eq!(
+                support::cli::data(&cli.stdin(
+                    &["put", "-", "--access", &grant.to_string()],
+                    &serde_json::to_vec(doc)?
+                )?)?,
+                json!(id)
+            );
+        }
+        for id in guarded {
+            cli.reject(
+                &["show", "@", &id.to_string(), "--purpose", "analyze"],
+                "unavailable_input",
+            )?;
+        }
+        assert_eq!(
+            cli.run(&[
+                "science",
+                "revisit",
+                "@",
+                &policy.to_string(),
+                &issued.to_string(),
+                "--budget",
+                &WORK.to_string()
+            ])?,
+            json!(trace)
+        );
+    }
+    peer.withdraw(grant)?;
+    for (id, _) in free {
+        assert!(peer.read(end, id, "analyze").is_err());
+        assert!(peer.read(end, id, "read").is_err());
+        s.db.read(end, id, "analyze")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn two_workflows_for_one_question_resume_after_the_report_and_replay_both_pins() -> Result<()> {
     let (mut s, qty, unit) = Study::with_unit([1, 1])?;
     let question = s.put(Kind::Question, json!({"objective":"bound drift"}), vec![])?;

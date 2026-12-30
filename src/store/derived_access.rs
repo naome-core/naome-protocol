@@ -148,7 +148,7 @@ impl AccessUse<'_> {
         }
         let derived = match Kind::decode(record.kind) {
             Ok(Kind::Assessment) => true,
-            Ok(Kind::Decision) => Document::decode(&record)?.has_role("snapshot"),
+            Ok(Kind::Decision) => Document::decode(&record)?.investigation_derivative(),
             Ok(Kind::Derivation) => {
                 let doc = Document::decode(&record)?;
                 doc.has_role("generator") && doc.has_role("snapshot")

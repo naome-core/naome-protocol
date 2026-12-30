@@ -19,6 +19,34 @@ use crate::{
 
 const METHOD: &str = "investigation/1";
 
+impl Document {
+    fn investigation(&self) -> bool {
+        self.kind == Kind::Decision
+            && self.text_field("method") == Some(METHOD)
+            && self.has_role("policy")
+            && self.has_role("snapshot")
+            && self
+                .fields
+                .get("request")
+                .is_some_and(|v| v["step"].is_string())
+            && self
+                .fields
+                .get("finding")
+                .is_some_and(|v| v["result"].is_string())
+    }
+
+    /// Also protect a reissued pair of typed fields if its method or links
+    /// were edited. An ordinary decision may itself cite a policy and a cut.
+    pub(crate) fn investigation_derivative(&self) -> bool {
+        self.investigation()
+            || self.kind == Kind::Decision
+                && (self.text_field("method") == Some(METHOD)
+                    || self.has_role("snapshot") && self.has_role("policy"))
+                && self.structured_field::<ResearchStep>("request").is_ok()
+                && self.structured_field::<ResearchResult>("finding").is_ok()
+    }
+}
+
 json_object! {
     /// An exact number of observations and maximum named costs for one arm.
     #[derive(Debug, PartialEq, Eq)]
@@ -886,10 +914,12 @@ impl Work {
                 ensure!(seen.insert(id), Problem::SelectionMismatch);
                 let mut inspect = |at: &InventoryReader<'_>| -> Result<Frame> {
                     let record = read(at, id, &mut self.bytes.shared_allowance())?;
+                    ensure!(record.investigation(), Problem::Invalid);
+                    // A readable workflow deposit carries the canonical read
+                    // grant. A different envelope is not the issued event.
                     ensure!(
-                        record.kind == Kind::Decision
-                            && record.text_field("method") == Some(METHOD),
-                        Problem::Invalid
+                        at.read_access(id, false)? == *crate::profile::PUBLIC_ID,
+                        Problem::ConclusionMismatch
                     );
                     let request: ResearchStep = record.structured_field("request")?;
                     let saved = self.horizon(at, record.one("snapshot")?)?;
@@ -954,11 +984,11 @@ impl Work {
     }
 
     fn completion(&self, id: Id) -> Result<Option<Id>> {
-        let mut reports = self.records.documents.iter().filter(|(_, doc)| {
-            doc.kind == Kind::Decision
-                && doc.text_field("method") == Some(METHOD)
-                && doc.roles("decision").any(|d| d == id)
-        });
+        let mut reports = self
+            .records
+            .documents
+            .iter()
+            .filter(|(_, doc)| doc.investigation() && doc.links_to("decision", id));
         let result = reports.next().map(|(&id, _)| id);
         ensure!(reports.next().is_none(), Problem::SelectionMismatch);
         Ok(result)

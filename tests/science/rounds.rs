@@ -25,6 +25,18 @@ pub(super) fn transfer(
     let peer = Archive::open(&file)?;
     peer.merge_head(db, sealed)?;
     assert_eq!(peer.revisit(sealed, policy, id, budget)?, recorded);
+    // Exercise every kind of issued result, including after relabeling.
+    let mut copy = peer.read(sealed, id, "read")?;
+    let grant = support::audit_grant(&peer)?;
+    let reissued = peer.document(&copy, grant)?;
+    copy.fields.remove("method");
+    let relabeled = peer.document(&copy, grant)?;
+    let broader = peer.snapshot_id("new grant", [sealed].into())?;
+    for edited in [reissued, relabeled] {
+        peer.read(broader, edited, "read")?;
+        assert!(peer.read(broader, edited, "audit").is_err());
+        assert!(peer.revisit(broader, policy, edited, budget).is_err());
+    }
     drop(peer);
     #[cfg(feature = "cli")]
     {
