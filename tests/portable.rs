@@ -1811,3 +1811,44 @@ fn an_independent_append_supplies_exactly_the_reproduced_head() -> Result<()> {
     assert!(isolated.resolve(base, first, "read").is_err());
     Ok(())
 }
+
+#[test]
+fn decoding_needs_the_profile_at_the_same_pin_as_the_record() -> Result<()> {
+    use profile::{Document, Kind, PROFILE};
+    let dir = tempfile::tempdir()?;
+    let origin = Archive::memory()?;
+    let doc = Document::new(Kind::Occurrence, "core sample", "field", json!({}), vec![])?;
+    let policy = support::audit_grant(&origin)?;
+    let record = origin.document(&doc, policy)?;
+    let profile = Id::blob(PROFILE);
+    let pin = origin.snapshot_id("sample", Default::default())?;
+    let other = origin.snapshot_id("other", Default::default())?;
+    assert_eq!(origin.read(pin, record, "audit")?, doc);
+    let path = dir.path().join("without-profile.nao");
+    origin.extract(
+        pin,
+        &path,
+        &Selection::Except([profile].into()),
+        Default::default(),
+    )?;
+    let local = Archive::open(&path)?;
+    assert_eq!(
+        local.resolve(pin, record, "audit")?,
+        doc.encode(policy)?.encode()
+    );
+    let snapshot = local.head(pin)?;
+    for purpose in ["read", "audit"] {
+        assert!(local.read(pin, record, purpose).is_err());
+        assert!(local.read(&snapshot, record, purpose).is_err());
+    }
+    local.merge_head(&origin, other)?;
+    assert_eq!(local.read(other, record, "audit")?, doc);
+    assert!(local.read(pin, record, "audit").is_err());
+    local.merge_points(&origin, pin, [profile].into(), Default::default())?;
+    for purpose in ["read", "audit"] {
+        assert_eq!(local.read(pin, record, purpose)?, doc);
+        assert_eq!(local.read(&snapshot, record, purpose)?, doc);
+    }
+    assert!(local.read(pin, record, "training").is_err());
+    Ok(())
+}

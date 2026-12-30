@@ -634,7 +634,7 @@ impl Archive {
         id: Id,
         purpose: &str,
     ) -> Result<Vec<u8>> {
-        self.with_read_view(|| Ok(self.member(pin.into(), id, purpose)?.0))
+        self.with_read_view(|| Ok(self.members(pin.into())(id, purpose)?.0))
     }
 
     pub(crate) fn resolve_local(&self, id: Id) -> Result<Vec<u8>> {
@@ -685,11 +685,7 @@ impl Archive {
         purpose: &str,
     ) -> Result<Document> {
         let pin = pin.into();
-        self.with_read_view(|| {
-            Self::read_document_for(id, purpose, &mut false, |key, usage| {
-                self.member(pin, key, usage)
-            })
-        })
+        self.with_read_view(|| Self::read_document_for(id, purpose, &mut false, self.members(pin)))
     }
 
     fn read_document_for(

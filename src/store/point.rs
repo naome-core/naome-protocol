@@ -47,26 +47,33 @@ impl Archive {
         Ok((bytes, access))
     }
 
-    pub(super) fn member(
-        &self,
-        pin: Inventory<'_>,
-        id: Id,
-        purpose: &str,
-    ) -> Result<(Vec<u8>, Id)> {
-        if let Inventory::Head(head) = pin
-            && let Some(proved) = self.point_access(head, id)?
-            && !self.registered_head(head)?
-        {
-            ensure!(purpose == "read", super::ArchiveFailure::PointScope);
-            return self.scoped_member(id, super::AccessUse::Purpose(purpose), |access| {
-                ensure!(access == proved, "point access changed");
-                let descriptor = self
-                    .descriptor(head, Descriptor::Header)?
-                    .context("missing point descriptor")?;
-                Tree::new(&self.db).prove_member(&descriptor, id, access, |_, _| Ok(()))
-            });
+    /// Reuse one inventory and its authenticated pages within the read transaction.
+    /// Each point grant still belongs to exactly one member and one purpose.
+    pub(super) fn members<'a>(
+        &'a self,
+        pin: Inventory<'a>,
+    ) -> impl FnMut(Id, &str) -> Result<(Vec<u8>, Id)> + 'a {
+        let mut inventory = None;
+        move |id, purpose| {
+            if let Inventory::Head(head) = pin
+                && let Some(proved) = self.point_access(head, id)?
+                && !self.registered_head(head)?
+            {
+                ensure!(purpose == "read", super::ArchiveFailure::PointScope);
+                return self.scoped_member(id, super::AccessUse::Purpose(purpose), |access| {
+                    ensure!(access == proved, "point access changed");
+                    let descriptor = self
+                        .descriptor(head, Descriptor::Header)?
+                        .context("missing point descriptor")?;
+                    Tree::new(&self.db).prove_member(&descriptor, id, access, |_, _| Ok(()))
+                });
+            }
+            let view = match &inventory {
+                Some(view) => view,
+                None => inventory.insert(self.inventory(pin)?),
+            };
+            view.resolve_for(id, purpose)
         }
-        self.inventory(pin)?.resolve_for(id, purpose)
     }
 
     pub(super) fn point_access(&self, head: Id, member: Id) -> Result<Option<Id>> {
