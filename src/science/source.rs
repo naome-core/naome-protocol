@@ -12,9 +12,41 @@ use sha2::{Digest, Sha256};
 pub(crate) trait SourceReader {
     fn blob(&mut self, id: Id) -> Result<Vec<u8>>;
     fn length(&mut self, id: Id) -> Result<usize>;
+    fn relation_input(
+        &mut self,
+        id: Id,
+        at: Option<Id>,
+        left: &mut usize,
+    ) -> Result<Option<Document>>;
 }
 
 impl SourceReader for (&InventoryReader<'_>, &mut ReadBudget) {
+    fn relation_input(
+        &mut self,
+        id: Id,
+        at: Option<Id>,
+        left: &mut usize,
+    ) -> Result<Option<Document>> {
+        // A historical reference must still be readable at the enclosing cut.
+        let read = |view: &InventoryReader<'_>, bytes: &mut ReadBudget| {
+            if id.is_record() {
+                view.read_bounded(id, bytes).map(Some)
+            } else {
+                view.resolve_bounded(id, bytes).map(|_| None)
+            }
+        };
+        match at {
+            Some(manifest) => {
+                let snapshot = self.0.bounded_horizon(manifest, left, self.1)?;
+                read(
+                    &self.0.archive.inventory(&snapshot)?,
+                    &mut self.1.shared_allowance(),
+                )
+            }
+            None => read(self.0, self.1),
+        }
+    }
+
     fn blob(&mut self, id: Id) -> Result<Vec<u8>> {
         check_record(!id.is_record())?;
         self.0

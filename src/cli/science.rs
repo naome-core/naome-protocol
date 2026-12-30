@@ -179,7 +179,7 @@ pub(super) fn capabilities() -> serde_json::Value {
             "proof_role":"execution-proof", "policy_field":"require_execution",
             "trusted_roles":["procedure","readback"]
         },
-        "relation_operands":["from_field","to_field","qualifier"],
+        "relation_operands":["from_field","to_field","qualifier","context_field","overlap"],
         "source_interpretation":{
             "role":"interpret","window":"byte_range","end_exclusive":true,
             "source_role":"source-input","blob":true,

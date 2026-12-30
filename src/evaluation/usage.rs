@@ -688,6 +688,29 @@ impl EvaluationContext<'_, '_> {
         } else {
             full
         };
+        // Preserve the gap and its reason, but do not disclose the missing
+        // ancestor through diagnostics on a contextual relationship.
+        let protect = |mut walk: Closure| {
+            use crate::store::DependencyGap::UnavailableInput;
+            if !walk.frontier.is_empty()
+                && walk
+                    .visited
+                    .iter()
+                    .filter_map(|id| docs.get(id))
+                    .any(Document::contextual_relation)
+            {
+                let previous = walk.frontier.len();
+                walk.frontier
+                    .retain(|_, reasons| !reasons.contains(&UnavailableInput));
+                if previous != walk.frontier.len() {
+                    walk.frontier
+                        .entry(root)
+                        .or_default()
+                        .push(UnavailableInput);
+                }
+            }
+            walk
+        };
         let mut recorded = RecordedUses::default();
         if let Some(binding) = rule {
             recorded.include(binding);
@@ -703,7 +726,7 @@ impl EvaluationContext<'_, '_> {
                 && doc.roles("argument").any(|id| ids.contains(&id))
         });
         if recorded.roles.is_empty() && selected.is_none() {
-            return Ok((full, None));
+            return Ok((protect(full), None));
         }
         let mut fields = BTreeSet::new();
         let mut active = project(&full, &mut |id, edge| {
@@ -738,6 +761,6 @@ impl EvaluationContext<'_, '_> {
                 );
             }
         }
-        Ok((full, Some(active)))
+        Ok((protect(full), Some(protect(active))))
     }
 }

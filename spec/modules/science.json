@@ -591,7 +591,9 @@
         "relation_operands": [
           "from_field",
           "to_field",
-          "qualifier"
+          "qualifier",
+          "context_field",
+          "overlap"
         ],
         "relation_role": "use-relation",
         "reports": {
@@ -754,6 +756,7 @@
           "unsupported_unit",
           "undefined_arithmetic",
           "unmet_prerequisite",
+          "incomplete_relation_context",
           "conclusion_mismatch",
           "science_budget_exhausted",
           "science_depth_limit",
@@ -1087,7 +1090,10 @@
     "relations": [
       "A relation definition assigns meaning to an existing edge with the specified role and endpoint kinds.",
       "For structural navigation in a question view, follow incoming study roles of a defined-rule Argument or of an Argument that names a non-native method and links a checker. Follow their outgoing study links to readable records within the dependency budget. These links alone establish neither admission nor a scientific conclusion.",
-      "The role and meaning are labels. The optional arguments array names up to arity operands in order. With a nonempty array link when to a Boolean program of that arity. Each operand is {\"from_field\":\"key\"}, {\"to_field\":\"key\"} or \"qualifier\". Read the named field of the edge owner or target, or the literal qualifier label. The program signature gives each field its type. Missing data or a failed program cannot establish a match or a negative result.",
+      "The role and meaning are labels. The optional arguments array names up to arity operands in order. With a nonempty array link when to a Boolean program of that arity. Endpoint operands are {\"from_field\":\"key\"}, {\"to_field\":\"key\"} or \"qualifier\". Read the named field of the edge owner or target, or the literal qualifier label. The program signature gives each field its type. Missing data or a failed program cannot establish a match or a negative result.",
+      "A context_field operand has path, kind and field. A path has side (from or to), a nonempty roles array of labels up to depth and optionally at, a label. From the selected endpoint follow all direct premise links of each successive role, across every qualifier. Each reached record stays in the scope of its starting endpoint. At every hop require a nonempty result per parent and deduplicate by ID in ascending order, with at most max_items distinct IDs per level. Require a readable record at every intermediate hop, with at most max_links inputs per parent. For context_field require one distinct terminal record of kind, and apply the endpoint field rules to its named field. This operation interprets a reported field. It does not certify the source, execution or an implied causal relationship.",
+      "An overlap operand has left and right paths and distinct shared and disjoint terms of the parameter vocabulary. Resolve both paths in full, allowing records and blobs as terminals. Supply shared for intersecting terminal ID sets and disjoint otherwise. Only that declared path is tested. For either operand read and verify each selected object with the read purpose, under the recipient policy and the same byte allowance. If at is provided, require a single unqualified premise of that name on the starting endpoint to a manifest covered by the enclosing inventory. Read each terminal through that inventory with inherited access checks, including current restrictions. This proves membership at a pinned cut, not clock time or absence of earlier knowledge.",
+      "For each path charge one operation plus the parent input count per expansion, one per distinct object read at each level, and the linked inventory member count per historical read, reserved before loading that inventory. Charge one operation to select the overlap symbol. Share the interpreter budget even across failed interpretations. Missing, ambiguous or unreadable context cannot establish a negative test. Report incomplete_relation_context without private identifiers on lookup failure. When a scientific premise walk visits a contextual relation definition, represent its unavailable input gaps at the walk root for receipt and coverage, retaining the failure and other limits. This also applies to a projected walk visiting the definition. Independent public record links, notice coverage and access rules are unchanged.",
       "Use rules.values.closed for reported values. Resolve its type from the receiving signature. For a numeric Occurrence's value field, apply its declared unit before comparison. Require that definition in the available graph, including when the unit occurs only on the candidate and the program uses another unit for the same quantity. For a qualifier require a vocabulary parameter when binding the definition. A condition must compute true for the edge to match. An unconditional relation only tests the role and the two kinds. Each candidate comparison and each visited value node cost one operation in addition to the called program. A numeric field with a unit costs one value node plus the ordinary unit lookup.",
       "In a question view, select the Policy explicitly. Follow incoming edges for relations listed by unqualified use-relation links, once per definition. Admit those definitions and all their imports independently. Load the definitions and check their access within the view's byte budget. Use the question scope for binding and share one interpreter budget and definition cache across the view. For a unit first referenced by a candidate, bound the premise walk by the question budget and the remaining read bytes. Charge the ordinary definition request once, including a failed lookup. Reuse an already bound quantity under rules.resources.binding_order. Report matches in relations with definition, from, to, role, qualifier and meaning. Charge storage of each matched qualifier in 256-byte blocks. A failed candidate interpretation reports limited coverage with relation_unknown. Collect the distinct typed science_problems codes of all failed attempts in relation_problems, in catalogue order (without_input then with_input). Omit the empty set. Expose no input identifiers or underlying errors in these diagnostics. A failed view read due to the byte ceiling also reports byte_budget. Report relation_operations when a policy is selected. Count only charged interpreter work, including binding and unsuccessful attempts. Keep successful interpretations of the same edge. Apply the selected definitions to incoming edges at each reached record, including responses to an earlier observation. Existing navigation, access checks and verification of signatures remain independent.",
       "An observe instruction with test \"related\" names two distinct Argument roles in from and to. Each must select one record of the declared kind. Bind relation at the instruction index and check Claim bindings as for other operands. Cite both endpoints. Return true for a matching edge even if another qualifier cannot be interpreted. The shared resource limits still apply. Exhaustion invalidates the calculation even if a later candidate would match. Return false only for a complete negative test on this owner. An absence here says nothing about links on other records or at other horizons.",
@@ -3038,6 +3044,68 @@
               "to_field"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "context_field": {
+                "additionalProperties": false,
+                "properties": {
+                  "field": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "$ref": "#/$defs/Kind"
+                  },
+                  "path": {
+                    "$ref": "#/$defs/RelationPath"
+                  }
+                },
+                "required": [
+                  "path",
+                  "kind",
+                  "field"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "context_field"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "overlap": {
+                "additionalProperties": false,
+                "properties": {
+                  "disjoint": {
+                    "type": "string"
+                  },
+                  "left": {
+                    "$ref": "#/$defs/RelationPath"
+                  },
+                  "right": {
+                    "$ref": "#/$defs/RelationPath"
+                  },
+                  "shared": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "left",
+                  "right",
+                  "shared",
+                  "disjoint"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "overlap"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -3090,6 +3158,7 @@
           "conclusion_mismatch",
           "execution_proof_required",
           "incompatible_science_types",
+          "incomplete_relation_context",
           "invalid_execution_proof",
           "invalid_generated_plans",
           "invalid_science_definition",
@@ -3334,6 +3403,12 @@
         ],
         "type": "object"
       },
+      "RelationEndpoint": {
+        "enum": [
+          "from",
+          "to"
+        ]
+      },
       "RelationMatch": {
         "additionalProperties": false,
         "properties": {
@@ -3363,6 +3438,25 @@
           "role",
           "qualifier",
           "meaning"
+        ],
+        "type": "object"
+      },
+      "RelationPath": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/NullableString"
+          },
+          "roles": {
+            "$ref": "#/$defs/StringList"
+          },
+          "side": {
+            "$ref": "#/$defs/RelationEndpoint"
+          }
+        },
+        "required": [
+          "side",
+          "roles"
         ],
         "type": "object"
       },

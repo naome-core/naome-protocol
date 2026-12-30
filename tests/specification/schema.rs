@@ -608,7 +608,7 @@ pub fn generate(
         (
             "science",
             "science/relation",
-            "Relation Operand RelationMatch",
+            "Relation Operand RelationEndpoint RelationPath RelationMatch",
         ),
         (
             "science",

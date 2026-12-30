@@ -71,7 +71,7 @@ impl NextAction {
         use NextAction::*;
         match kind {
             kind if kind.is_limit() => CheckLimits,
-            Unavailable | UncheckedSource | UnboundEvidence | AuditRequired
+            Unavailable | MissingContext | UncheckedSource | UnboundEvidence | AuditRequired
             | UnverifiedExecution => ObtainMissingEvidence,
             Unadmitted | UnadmittedArgument | UnadmittedChecker | UnadmittedMapping
             | UnadmittedAuditor | UnapprovedMachine | UnapprovedModule => CheckPolicy,

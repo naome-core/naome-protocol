@@ -185,6 +185,7 @@ problems! {
     UnsupportedUnit => "unsupported_unit",
     Arithmetic => "undefined_arithmetic",
     Prerequisite => "unmet_prerequisite",
+    MissingContext => "incomplete_relation_context",
     ConclusionMismatch => "conclusion_mismatch",
     Budget => "science_budget_exhausted",
     Depth => "science_depth_limit",

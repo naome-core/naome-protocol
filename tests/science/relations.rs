@@ -609,3 +609,121 @@ fn an_observation_unit_uses_the_question_definition_cache() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn separate_sources_require_complete_paths_and_an_earlier_control() -> Result<()> {
+    use support::fixture::{public_key, sign};
+    let (mut s, qty, unit) = Study::with_unit([1, 1])?;
+    let origin = s.define(
+        json!({"type":"vocabulary","terms":["shared","apart"]}),
+        vec![],
+    )?;
+    let rule = s.program(&[("lineage", origin), ("control", qty)], json!({
+        "type":"rule","steps":[{"op":"input","name":"lineage"},{"op":"symbol","term":"apart"},
+        {"op":"equal","left":0,"right":1},{"op":"input","name":"control"},{"op":"constant","value":[4,1]},
+        {"op":"greater","left":3,"right":4},{"op":"and","left":2,"right":5}]}),
+        vec![named("vocabulary","1",origin), named("unit","4",unit)])?;
+    let relation = s.define(
+        json!({
+        "type":"relation","role":"compares","from":"occurrence","to":"occurrence",
+        "meaning":"separate-samples","arguments":[
+            {"overlap":{"left":{"side":"from","roles":["lot","raw"]},
+                "right":{"side":"to","roles":["lot","raw"]},"shared":"shared","disjoint":"apart"}},
+            {"context_field":{"path":{"side":"from","roles":["control"],"at":"cut"},
+                "kind":"occurrence","field":"value"}}]}),
+        vec![link("when", rule)],
+    )?;
+    let predicate = s.define(
+        json!({"type":"rule","predicate":"separate","parameters":[],
+        "steps":[{"op":"observe","test":"related","from":"repeat","to":"initial"}]}),
+        vec![named("relation", "0", relation)],
+    )?;
+    let policy = s.receive(
+        Permissions {
+            relations: vec![relation],
+            ..Default::default()
+        },
+        json!({"notice":[public_key(9)]}),
+    )?;
+    let declined = s.policy(Some(rule))?;
+    let q = s.put(
+        Kind::Question,
+        json!({"question":"Separate samples?"}),
+        vec![],
+    )?;
+    let control = s.number(unit, 5)?;
+    let small = s.number(unit, 4)?;
+    let early = s.db.snapshot("control", Default::default())?;
+    let cut = s.db.deposit_manifest(&early)?;
+    let future = s.number(unit, 6)?;
+    let a = s.db.blob(b"original field sample", s.access)?.id;
+    let b = s.db.blob(b"repeat field sample", s.access)?.id;
+    let sample = |source| s.put(Kind::Occurrence, json!({}), vec![link("raw", source)]);
+    let first = s.put(
+        Kind::Occurrence,
+        json!({}),
+        vec![link("lot", sample(a)?), link("question", q)],
+    )?;
+    let repeat = |source, calibration, selected| {
+        let mut links = vec![
+            link("compares", first),
+            link("control", calibration),
+            link("cut", cut),
+        ];
+        for raw in source {
+            links.push(link("lot", sample(raw)?));
+        }
+        let observation = s.put(Kind::Occurrence, json!({}), links)?;
+        s.bound_query(
+            predicate,
+            json!({"predicate":"separate"}),
+            vec![link("initial", first), link("repeat", observation)],
+            selected,
+        )
+    };
+    let independent = repeat(vec![b], control, policy)?;
+    let shared = repeat(vec![a, b], control, policy)?;
+    let lower = repeat(vec![b], small, policy)?;
+    let late = repeat(vec![b], future, policy)?;
+    let missing = repeat(vec![], control, policy)?;
+    let unauthorized = repeat(vec![b], control, declined)?;
+    let head = s.db.snapshot_id("observed", [early.id()?].into())?;
+    let navigation = s.db.question(head, q, 1_000, Some(policy))?;
+    assert_eq!(navigation.relations.len(), 1);
+    assert_eq!(
+        navigation.relation_problems,
+        [ProblemCode::MissingContext].into()
+    );
+    let sufficient = navigation.relation_operations.unwrap();
+    let short = s.db.question(head, q, sufficient - 1, Some(policy))?;
+    assert!(short.limited_coverage && short.relation_problems.contains(&ProblemCode::Budget));
+    #[cfg(feature = "cli")]
+    check_routing(&s.db, &navigation, 1000, "obtain_missing_evidence")?;
+    let (receipt, result) = rounds::exchange(&s.db, head, &independent)?;
+    assert_eq!(result.result, Some(Standing::Supported));
+    for query in [&shared, &lower] {
+        checked(&s.db, head, query, Standing::Refuted)?;
+    }
+    for query in [&late, &missing] {
+        unresolved(&s.db, head, query, Problem::MissingContext)?;
+    }
+    unresolved(&s.db, head, &unauthorized, Problem::Unadmitted(rule))?;
+    let peer = Archive::memory()?;
+    peer.merge_head(&s.db, head)?;
+    peer.withdraw(b)?;
+    let redacted = peer.question(head, q, 1000, Some(policy))?;
+    assert!(redacted.relations.is_empty() && redacted.limited_coverage);
+    assert!(!serde_json::to_string(&redacted)?.contains(&b.to_string()));
+    let incomplete = naome_protocol::evaluation::assess(&peer, &peer.head(head)?, &independent)?;
+    assert_eq!(incomplete.result, Some(Standing::Unresolved));
+    assert!(
+        !serde_json::to_string(&incomplete)?.contains(&b.to_string()),
+        "hidden reference"
+    );
+    let notice = s.withdraw(control, "wrong control")?;
+    sign(&s.db, notice, SCOPE, "notice", 9)?;
+    let after = s.db.snapshot_id("correction", [head].into())?;
+    checked(&s.db, after, &independent, Standing::Unresolved)?;
+    assert!(s.db.replay_local_assessment(receipt)?.matches);
+    Ok(())
+}

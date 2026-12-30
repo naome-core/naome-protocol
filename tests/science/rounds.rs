@@ -53,3 +53,37 @@ pub(super) fn transfer(
     }
     Ok((sealed, recorded))
 }
+
+/// Check a scientific receipt at both ends of a real archive exchange.
+pub(super) fn exchange(db: &Archive, head: Id, q: &Query) -> Result<(Id, Receipt)> {
+    let (id, receipt) = db.assess_and_deposit(head, q)?;
+    assert!(db.replay_local_assessment(id)?.matches);
+    let sealed = db.snapshot_id("hand-off", [head].into())?;
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("peer.nao");
+    let peer = Archive::open(&file)?;
+    peer.merge_head(db, sealed)?;
+    assert!(peer.replay_assessment(&peer.head(sealed)?, id)?.matches);
+    drop(peer);
+    #[cfg(feature = "cli")]
+    {
+        use support::cli::{Cli, data};
+        let reader = Cli(&file, directory.path());
+        let replay = reader.run(&[
+            "replay",
+            &id.to_string(),
+            "--head",
+            &sealed.to_string(),
+            "--require-match",
+        ])?;
+        assert_eq!(replay["matches"], true);
+        let args = ["assess", &head.to_string(), "-"];
+        // The serialized receipt and query are also the public CLI contract.
+        let copy = directory.path().join("original.nao");
+        Archive::open(&copy)?.merge_head(db, head)?;
+        let answer = data(&Cli(&copy, directory.path()).stdin(&args, &serde_json::to_vec(q)?)?)?;
+        assert_eq!(answer["receipt"], json!(receipt));
+        assert_eq!(answer["id"], json!(id));
+    }
+    Ok((id, receipt))
+}

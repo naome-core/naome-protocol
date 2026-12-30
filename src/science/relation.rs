@@ -1,15 +1,28 @@
 //! A relation interprets an existing directed edge. Matching it never creates
 //! an edge, an authority, a scientific warrant or a new access grant.
+use super::source::SourceReader;
 use super::{
     Bindings, Documents, Engine, Fraction, Problem::*, Type, Value, check_record, check_type,
     definition::Binder, label,
 };
 use crate::prelude::*;
-use crate::store::{InventoryReader, ReadBudget};
+use crate::store::{InventoryBudgetExceeded, InventoryReader, ReadBudget};
 use serde_json::Value as Json;
 use std::rc::Rc;
 
 impl Document {
+    /// Incomplete paths must not publish the identity of a private ancestor.
+    pub(crate) fn contextual_relation(&self) -> bool {
+        self.kind == Kind::Profile
+            && self.scope == super::SCOPE
+            && self
+                .fields
+                .get("definition")
+                .is_some_and(|body| body["type"] == "relation")
+            && matches!(self.structured_field("definition"), Ok(super::definition::Definition::Relation(r))
+                if r.arguments.iter().any(|op| matches!(op, Operand::Overlap { .. } | Operand::ContextField { .. })))
+    }
+
     /// Only explicit imports carry the other study's notices into a
     /// calculation. An unrelated edge on the same record is not an import.
     pub(crate) fn study_imports(&self, docs: &Documents, roots: &mut IdSet) {
@@ -61,11 +74,107 @@ pub(super) struct Relation {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Operand {
     Qualifier,
     FromField(String),
     ToField(String),
+    ContextField {
+        path: RelationPath,
+        kind: Kind,
+        field: String,
+    },
+    Overlap {
+        left: RelationPath,
+        right: RelationPath,
+        shared: String,
+        disjoint: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RelationEndpoint {
+    From,
+    To,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelationPath {
+    side: RelationEndpoint,
+    roles: Vec<String>,
+    /// An independent snapshot link on the endpoint, restricting terminal evidence.
+    at: Option<String>,
+}
+
+impl RelationPath {
+    fn check(&self, engine: &mut Engine<'_>) -> Result<()> {
+        ensure!(engine.meter.depth.permits(self.roles.len()), Depth);
+        check_record(!self.roles.is_empty() && self.roles.iter().chain(&self.at).all(|s| label(s)))
+    }
+
+    fn follow(
+        &self,
+        engine: &mut Engine<'_>,
+        from: &Document,
+        to: &Document,
+        source: &mut Option<UnitSource<'_, '_>>,
+    ) -> Result<(IdSet, Option<Document>)> {
+        let start = match self.side {
+            RelationEndpoint::From => from,
+            RelationEndpoint::To => to,
+        };
+        let collect =
+            |engine: &mut Engine<'_>, doc: &Document, role: &str, ids: &mut IdSet| -> Result<()> {
+                check_record(doc.is_premise(role))?;
+                ensure!(doc.inputs.len() <= super::MAX_LINKS, Limit);
+                engine.spend(1 + doc.inputs.len())?;
+                ensure!(doc.has_role(role), MissingContext);
+                ids.extend(doc.roles(role));
+                ensure!(ids.len() <= super::MAX_ITEMS, Limit);
+                Ok(())
+            };
+        let mut ids = IdSet::new();
+        collect(engine, start, &self.roles[0], &mut ids)?;
+        let at = self
+            .at
+            .as_ref()
+            .map(|role| {
+                check_record(start.is_premise(role))?;
+                start
+                    .unqualified(role)
+                    .ok()
+                    .flatten()
+                    .context(MissingContext)
+            })
+            .transpose()?;
+        // Never conclude disjointness from a partial frontier, even if a
+        // different branch of this same path was successfully interpreted.
+        for role in &self.roles[1..] {
+            let mut next = IdSet::new();
+            for id in ids {
+                let record = engine
+                    .context_record(id, None, source)?
+                    .context(MissingContext)?;
+                ensure!(record.scope == start.scope, OutsideScope);
+                collect(engine, &record, role, &mut next)?;
+            }
+            ids = next;
+        }
+        let mut single = None;
+        for &id in &ids {
+            let doc = engine.context_record(id, at, source)?;
+            ensure!(
+                doc.as_ref().is_none_or(|d| d.scope == start.scope),
+                OutsideScope
+            );
+            if ids.len() == 1 {
+                single = doc;
+            }
+        }
+        Ok((ids, single))
+    }
 }
 
 type UnitSource<'a, 'db> = (&'a InventoryReader<'db>, &'a mut ReadBudget);
@@ -80,13 +189,31 @@ impl Relation {
         if !self.arguments.is_empty() {
             let p = ctx.named("when", "")?.1.function()?;
             let parameters = p.signature.parameters_for(None)?;
-            check_type(
-                parameters.len() == self.arguments.len()
-                    && self.arguments.iter().zip(parameters).all(|(op, (_, ty))| {
-                        !matches!(op, Operand::Qualifier)
-                            || matches!(ctx.engine.types[ty], Type::Vocabulary(_))
-                    }),
-            )?;
+            check_type(parameters.len() == self.arguments.len())?;
+            for (op, (_, ty)) in self.arguments.iter().zip(parameters) {
+                match op {
+                    Operand::Qualifier => {
+                        check_type(matches!(ctx.engine.types[ty], Type::Vocabulary(_)))?
+                    }
+                    Operand::Overlap {
+                        left,
+                        right,
+                        shared,
+                        disjoint,
+                    } => {
+                        check_record(shared != disjoint)?;
+                        ctx.engine.types[ty].check_symbol(shared)?;
+                        ctx.engine.types[ty].check_symbol(disjoint)?;
+                        left.check(ctx.engine)?;
+                        right.check(ctx.engine)?;
+                    }
+                    Operand::ContextField { path, field, .. } => {
+                        check_record(label(field))?;
+                        path.check(ctx.engine)?;
+                    }
+                    _ => {}
+                }
+            }
             self.condition = Some(p);
         }
         Ok(self)
@@ -111,7 +238,30 @@ impl Relation {
         engine.request_definition(program.id, 0, false)?;
         let mut args = Vec::new();
         for (operand, (_, kind)) in self.arguments.iter().zip(&program.signature.parameters) {
+            let context;
             let (doc, key) = match operand {
+                Operand::ContextField { path, kind, field } => {
+                    context = path
+                        .follow(engine, from, to, &mut source)?
+                        .1
+                        .context(MissingContext)?;
+                    check_type(context.kind == *kind)?;
+                    (&context, field)
+                }
+                Operand::Overlap {
+                    left,
+                    right,
+                    shared,
+                    disjoint,
+                } => {
+                    let a = left.follow(engine, from, to, &mut source)?.0;
+                    let b = right.follow(engine, from, to, &mut source)?.0;
+                    engine.spend(1)?;
+                    args.push(
+                        engine.symbol(*kind, if a.is_disjoint(&b) { disjoint } else { shared })?,
+                    );
+                    continue;
+                }
                 Operand::FromField(key) => (from, key),
                 Operand::ToField(key) => (to, key),
                 Operand::Qualifier => {
@@ -148,6 +298,32 @@ impl Type {
 }
 
 impl Engine<'_> {
+    fn context_record(
+        &mut self,
+        id: Id,
+        at: Option<Id>,
+        source: &mut Option<UnitSource<'_, '_>>,
+    ) -> Result<Option<Document>> {
+        self.spend(1)?;
+        let mut left = self.remaining();
+        let result = match source {
+            Some(reader) => reader.relation_input(id, at, &mut left),
+            None => self
+                .reader
+                .as_deref_mut()
+                .context(MissingContext)?
+                .relation_input(id, at, &mut left),
+        };
+        self.spend(self.remaining() - left)?;
+        result.map_err(|error| {
+            if error.is::<InventoryBudgetExceeded>() || error.is::<super::Problem>() {
+                error
+            } else {
+                MissingContext.into()
+            }
+        })
+    }
+
     /// Question navigation loads a unit on first use. Admitted programs
     /// already have their complete operand graph at the selected horizon.
     fn relation_value(
