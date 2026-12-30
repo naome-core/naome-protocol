@@ -372,6 +372,15 @@ pub(crate) struct CaseWarrant {
 impl CaseWarrant {
     pub(super) const OPEN: Self = Self::unconditional(Standing::Unresolved);
 
+    /// Score-only calculations never cast a vote, even for one condition.
+    pub(super) fn attribution(self, score_only: bool) -> (Option<Standing>, Option<Standing>) {
+        if score_only {
+            (None, None)
+        } else {
+            (Some(self.result), self.conditional_result)
+        }
+    }
+
     const fn unconditional(result: Standing) -> Self {
         Self {
             result,

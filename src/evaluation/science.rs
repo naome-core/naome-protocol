@@ -1,5 +1,5 @@
 use super::{
-    Assessment, AssessmentCoverage, Method, OpenTaskKey, ReceiptBranch, Trace, WarrantBasis,
+    Assessment, Method, OpenTaskKey, ReceiptBranch, Trace, WarrantBasis,
     argument_evidence::CaseWarrant,
     usage::{OUTCOME, RECEIPT},
 };
@@ -212,156 +212,156 @@ impl super::EvaluationContext<'_, '_> {
         slot: &Interpretation,
         id: Id,
         assessment: &mut Assessment,
-    ) -> Option<Vec<(Id, Id)>> {
-        let run = (|| -> Result<_> {
-            let trace = &mut assessment.trace;
-            let out = &mut trace.receipt;
-            let primary = *slot == Interpretation::Judgment;
-            if primary {
-                ensure!(
-                    out.notice_scan_complete()
-                        && out.frontier.is_empty()
-                        && assessment.checked_arguments.len() == out.argument_evidence.len(),
-                    JudgmentIncomplete
-                );
-            }
-            let docs = self.documents();
-            let (full, independent) =
-                self.premise_walk(id, docs.get(&id), None, Some(&assessment.checked_arguments))?;
-            out.dependencies.extend(&full.visited);
-            let walk = independent.as_ref().unwrap_or(&full);
-            if let Some(missing) = trace.record_gaps(walk) {
-                if trace.receipt.judgment.is_some() && !primary {
-                    trace
-                        .receipt
-                        .synthesis_frontier
-                        .insert(id, walk.frontier.keys().copied().collect());
-                }
-                bail!(Unavailable(missing));
-            }
-            let scope = &self.claim.scope;
-            let usage = Default::default();
+    ) -> Result<Vec<(Id, Id)>> {
+        let trace = &mut assessment.trace;
+        let out = &mut trace.receipt;
+        let primary = *slot == Interpretation::Judgment;
+        if primary {
             ensure!(
-                !self.blocked(id, walk, scope, usage, &mut Vec::new(), trace)?,
-                Challenged
+                out.notice_scan_complete()
+                    && out.frontier.is_empty()
+                    && assessment.checked_arguments.len() == out.argument_evidence.len(),
+                JudgmentIncomplete
             );
-            // A signed interpretation is an instruction to reproduce a result
-            // on the selected arguments. It cannot supply an argument or a vote.
-            let mut chain = Vec::new();
-            let mut current = id;
-            while let Some(d) = docs.get(&current)
-                && d.has_role(RECEIPT)
-            {
-                ensure!(
-                    d.kind == Kind::Derivation
-                        && d.same_context(&self.claim)
-                        && d.inputs.len() == 2
-                        && d.fields.is_empty()
-                        && d.unqualified(RECEIPT)?.is_some(),
-                    Invalid
-                );
-                let selected = d.unqualified("interpretation")?.context(Invalid)?;
-                let (signed, _, sig) = self.signed_assessment(d, usage, trace)?;
-                trace.receipt.pass(
-                    "delegated interpretation",
-                    "verified the assessor signature on the selected receipt",
-                    &[current, signed, sig, selected],
-                );
-                chain.push((signed, selected));
-                current = selected;
-                ensure!(chain.len() <= EVIDENCE_DEPTH, Depth);
+        }
+        let docs = self.documents();
+        let (full, independent) =
+            self.premise_walk(id, docs.get(&id), None, Some(&assessment.checked_arguments))?;
+        out.dependencies.extend(&full.visited);
+        let walk = independent.as_ref().unwrap_or(&full);
+        if let Some(missing) = trace.record_gaps(walk) {
+            if trace.receipt.judgment.is_some() && !primary {
+                trace
+                    .receipt
+                    .synthesis_frontier
+                    .insert(id, walk.frontier.keys().copied().collect());
             }
-            Ok(chain)
-        })();
-        run.map_err(|error| {
-            assessment
-                .trace
-                .interpretation_error(slot.role(), id, error)
-        })
-        .ok()
+            bail!(Unavailable(missing));
+        }
+        let scope = &self.claim.scope;
+        let usage = Default::default();
+        ensure!(
+            !self.blocked(id, walk, scope, usage, &mut Vec::new(), trace)?,
+            Challenged
+        );
+        // A signed interpretation is an instruction to reproduce a result
+        // on the selected arguments. It cannot supply an argument or a vote.
+        let mut chain = Vec::new();
+        let mut current = id;
+        while let Some(d) = docs.get(&current)
+            && d.has_role(RECEIPT)
+        {
+            ensure!(
+                d.kind == Kind::Derivation
+                    && d.same_context(&self.claim)
+                    && d.inputs.len() == 2
+                    && d.fields.is_empty()
+                    && d.unqualified(RECEIPT)?.is_some(),
+                Invalid
+            );
+            let selected = d.unqualified("interpretation")?.context(Invalid)?;
+            let (signed, _, sig) = self.signed_assessment(d, usage, trace)?;
+            trace.receipt.pass(
+                "delegated interpretation",
+                "verified the assessor signature on the selected receipt",
+                &[current, signed, sig, selected],
+            );
+            chain.push((signed, selected));
+            current = selected;
+            ensure!(chain.len() <= EVIDENCE_DEPTH, Depth);
+        }
+        Ok(chain)
     }
 
     pub(super) fn interpret_arguments(
         &self,
-        (slot, id, chain): (Interpretation, Id, Vec<(Id, Id)>),
+        slot: Interpretation,
+        id: Id,
+        chain: Vec<(Id, Id)>,
         assessment: &mut Assessment,
         remaining: &mut usize,
-    ) {
-        let role = slot.role();
+    ) -> Result<()> {
+        // Only a successful interpretation consumes shared result capacity.
         let mut available = *remaining;
-        let run = (|| -> Result<_> {
-            let out = &assessment.trace.receipt;
-            let mut reader = (self.evidence.horizon, &mut assessment.read_budget);
-            let engine = self.engine(self.query.budget)?;
-            let (mut interpretation, required) = science::synthesize(
-                engine.reading(&mut reader),
-                chain.last().map_or(id, |&(_, selected)| selected),
-                out,
-                &assessment.checked_arguments,
-                &mut available,
-            )?;
-            for (signed, selected) in chain {
-                ensure!(
-                    out.frontier.is_empty()
-                        && assessment.checked_arguments.len() == out.argument_evidence.len()
-                        && interpretation.calculation.value.closed(),
-                    JudgmentIncomplete
-                );
-                interpretation.derivation = selected;
-                self.verify_interpretation(signed, &interpretation, assessment, &required)?;
-            }
-            interpretation.derivation = id;
-            // Named judgments are nested one level deeper in the interpretations map.
-            let enclosing = 5 + usize::from(matches!(slot, Interpretation::Named(_)));
-            self.check_calculation(&interpretation.calculation, enclosing)?;
+        let out = &assessment.trace.receipt;
+        let mut reader = (self.evidence.horizon, &mut assessment.read_budget);
+        let engine = self.engine(self.query.budget)?;
+        let (mut interpretation, required) = science::synthesize(
+            engine.reading(&mut reader),
+            chain.last().map_or(id, |&(_, selected)| selected),
+            out,
+            &assessment.checked_arguments,
+            &mut available,
+        )?;
+        for (signed, selected) in chain {
             ensure!(
-                slot == Interpretation::Synthesis || interpretation.calculation.value.closed(),
+                out.frontier.is_empty()
+                    && assessment.checked_arguments.len() == out.argument_evidence.len()
+                    && interpretation.calculation.value.closed(),
                 JudgmentIncomplete
             );
-            Ok(interpretation)
-        })();
-        match run {
-            Ok(value) => {
-                let out = &mut assessment.trace.receipt;
-                out.pass(role, "interpreted the selected arguments", &[id]);
-                *remaining = available;
-                match slot {
-                    Interpretation::Judgment => {
-                        out.judgment = Some(Judgment::Issued(Box::new(value)))
-                    }
-                    Interpretation::Synthesis => out.synthesis = Some(value),
-                    Interpretation::Named(name) => {
-                        out.interpretations
-                            .insert(name, Judgment::Issued(Box::new(value)));
-                    }
-                }
-            }
-            Err(error) => assessment.trace.interpretation_error(role, id, error),
+            interpretation.derivation = selected;
+            self.verify_interpretation(signed, &interpretation, assessment, &required)?;
         }
+        interpretation.derivation = id;
+        // Named judgments are nested one level deeper in the interpretations map.
+        let enclosing = 5 + usize::from(matches!(slot, Interpretation::Named(_)));
+        self.check_calculation(&interpretation.calculation, enclosing)?;
+        ensure!(
+            slot == Interpretation::Synthesis || interpretation.calculation.value.closed(),
+            JudgmentIncomplete
+        );
+        *remaining = available;
+        let out = &mut assessment.trace.receipt;
+        out.pass(slot.role(), "interpreted the selected arguments", &[id]);
+        match slot {
+            Interpretation::Judgment => {
+                out.judgment = Some(Judgment::Issued(Box::new(interpretation)))
+            }
+            Interpretation::Synthesis => out.synthesis = Some(interpretation),
+            Interpretation::Named(name) => {
+                out.interpretations
+                    .insert(name, Judgment::Issued(Box::new(interpretation)));
+            }
+        }
+        Ok(())
     }
 }
 
 impl Trace {
-    fn interpretation_error(&mut self, role: &str, id: Id, error: anyhow::Error) {
-        let reason = error.downcast_ref::<Problem>().copied().unwrap_or(Invalid);
-        self.coverage.record_limit(id, reason);
-        let mut inputs = vec![id];
-        inputs.extend(reason.input().filter(|input| *input != id));
-        self.receipt.open(
-            OpenTaskKey::new(role, None, &inputs).criterion(None, reason.code()),
-            reason.code(),
-        );
-        self.receipt
-            .check(role, Status::Unknown, reason.code(), &inputs);
-    }
-}
-
-impl AssessmentCoverage {
-    fn record_limit(&mut self, input: Id, problem: Problem) {
-        match problem {
-            Budget => self.step_budget.insert(input),
-            Depth => self.depth_limit.insert(input),
-            ByteBudget(source) => self.byte_budget.insert(source),
+    /// Unknown arguments retain the original diagnostic. Interpretations
+    /// expose only a typed reason and bind it to the selected derivation.
+    pub(super) fn scientific_error(
+        &mut self,
+        id: Id,
+        interpretation: Option<&str>,
+        error: anyhow::Error,
+    ) {
+        let out = &mut self.receipt;
+        let reason = match (error.downcast_ref::<Problem>(), interpretation) {
+            (Some(reason), _) => *reason,
+            (None, Some(_)) => Invalid,
+            (None, None) => return out.unknown("argument warrant", &error.to_string(), &[id]),
+        };
+        let code = reason.code();
+        if let Some(role) = interpretation {
+            let inputs: &[_] = match reason.input() {
+                Some(extra) if extra != id => &[id, extra],
+                _ => &[id],
+            };
+            out.open(
+                OpenTaskKey::new(role, None, inputs).criterion(None, code),
+                code,
+            );
+            out.check(role, Status::Unknown, code, inputs);
+        } else {
+            out.open_named(code, reason.input().as_slice(), code);
+            out.check("argument warrant", Status::Unknown, code, &[id]);
+        }
+        match reason {
+            Budget => self.coverage.step_budget.insert(id),
+            Depth => self.coverage.depth_limit.insert(id),
+            ByteBudget(source) => self.coverage.byte_budget.insert(source),
             _ => return,
         };
     }
@@ -457,24 +457,5 @@ impl Receipt {
                 "different results for the same output type",
             );
         }
-    }
-
-    pub(super) fn warrant_error(
-        &mut self,
-        argument: Id,
-        error: &anyhow::Error,
-        reasons: &mut AssessmentCoverage,
-    ) {
-        let Some(problem) = error.downcast_ref::<Problem>() else {
-            return self.unknown("argument warrant", &error.to_string(), &[argument]);
-        };
-        reasons.record_limit(argument, *problem);
-        self.open_named(problem.code(), problem.input().as_slice(), problem.code());
-        self.check(
-            "argument warrant",
-            Status::Unknown,
-            problem.code(),
-            &[argument],
-        );
     }
 }

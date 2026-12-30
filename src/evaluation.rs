@@ -724,7 +724,8 @@ impl<'db> EvaluationContext<'_, 'db> {
         let (walk, recorded_premises) = self.premise_walk(id, doc, bound, None)?;
         out.dependencies.extend(&walk.visited);
         let mut proof = ArgumentEvidence::new(id, doc, self.source_required, out);
-        proof.result = (!self.claim.score_only()).then_some(Standing::Unresolved);
+        let score_only = self.claim.score_only();
+        proof.result = CaseWarrant::OPEN.attribution(score_only).0;
         let premises = recorded_premises.as_ref().unwrap_or(&walk);
         if recorded_premises.is_some() && premises.frontier.is_empty() {
             let inactive = walk.visited.difference(&premises.visited);
@@ -760,13 +761,12 @@ impl<'db> EvaluationContext<'_, 'db> {
             assessment.checked_arguments.insert(id);
             Ok(warrant)
         });
-        let out = &mut assessment.trace.receipt;
+        let trace = &mut assessment.trace;
         match result {
             Ok(warrant) if proof.result.is_some() => {
-                proof.result = Some(warrant.result);
-                proof.conditional_result = warrant.conditional_result;
+                (proof.result, proof.conditional_result) = warrant.attribution(score_only);
                 if proof.conditional_result.is_some() {
-                    out.unknown(
+                    trace.receipt.unknown(
                         "argument alternatives",
                         "the decisive branch requires a choice among admitted alternatives",
                         &[id],
@@ -774,9 +774,9 @@ impl<'db> EvaluationContext<'_, 'db> {
                 }
             }
             Ok(_) => {}
-            Err(error) => out.warrant_error(id, &error, &mut assessment.trace.coverage),
+            Err(error) => trace.scientific_error(id, None, error),
         }
-        proof.finish(out, earlier_tasks);
+        proof.finish(&mut trace.receipt, earlier_tasks);
         Ok(())
     }
 
@@ -1062,6 +1062,7 @@ pub struct AssessmentReport {
     pub notice_scan_work: Option<NoticeScanWork>,
 }
 
+#[derive(Default)]
 struct Assessment {
     trace: Trace,
     read_budget: ReadBudget,
@@ -1087,12 +1088,8 @@ fn assess_in(
     cache: Option<&mut coverage_session::CoverageCache>,
 ) -> Assessment {
     let mut assessment = Assessment {
-        trace: Trace::default(),
         read_budget: ReadBudget::new(q.byte_limit),
-        checked_arguments: BTreeSet::new(),
-        requirements: None,
-        fresh_authorities: BTreeSet::new(),
-        exclusions: BTreeMap::new(),
+        ..Assessment::default()
     };
     let target = horizon.read(q.target);
     let score = target.as_ref().is_ok_and(Document::score_only);
@@ -1209,13 +1206,15 @@ fn assess_in(
         }
         // Check the primary first, before optional premises add their own gaps.
         // All selections participate in required notice coverage.
-        let selections: Vec<_> = selections
-            .into_iter()
-            .filter_map(|(slot, id)| {
-                view.check_interpretation(&slot, id, &mut assessment)
-                    .map(|chain| (slot, id, chain))
-            })
-            .collect();
+        let mut ready = Vec::new();
+        for (slot, id) in selections {
+            match view.check_interpretation(&slot, id, &mut assessment) {
+                Ok(chain) => ready.push((slot, id, chain)),
+                Err(error) => assessment
+                    .trace
+                    .scientific_error(id, Some(slot.role()), error),
+            }
+        }
         let trace = &mut assessment.trace;
         // A report or interpretation may depend on the source outside every argument.
         let correction_exclusions = &mut assessment.exclusions;
@@ -1268,8 +1267,13 @@ fn assess_in(
             );
         }
         let mut remaining = crate::science::MAX_RESULT_NODES;
-        for selected in selections {
-            view.interpret_arguments(selected, &mut assessment, &mut remaining);
+        for (slot, id, chain) in ready {
+            let role = slot.role();
+            if let Err(error) =
+                view.interpret_arguments(slot, id, chain, &mut assessment, &mut remaining)
+            {
+                assessment.trace.scientific_error(id, Some(role), error);
+            }
         }
         if multiple {
             assessment.trace.receipt.compare_interpretations();

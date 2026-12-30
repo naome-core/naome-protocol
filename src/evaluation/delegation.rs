@@ -131,9 +131,8 @@ impl SignedEvidence {
         if !document.has_transcript() || document.one("policy").ok()? != view.query.policy {
             return None;
         }
-        let role = ASSESSOR;
         view.evidence
-            .signatures(id, &document.scope, role, view.trusted(role).ok()?)
+            .signatures(id, &document.scope, ASSESSOR, view.trusted(ASSESSOR).ok()?)
             .next()?;
         Self::read(view, id, document, || {}).ok()
     }
@@ -249,11 +248,9 @@ impl EvaluationContext<'_, '_> {
                     "recorded warrant misidentifies the method or its basis"
                 );
                 let verify = |warrant: &CaseWarrant| -> Result<()> {
-                    let score = claim.score_only();
                     ensure!(
-                        proof.result == (!score).then_some(warrant.result)
-                            && proof.conditional_result
-                                == warrant.conditional_result.filter(|_| !score),
+                        (proof.result, proof.conditional_result)
+                            == warrant.attribution(claim.score_only()),
                         "recorded warrant differs from the checked evidence; reassess"
                     );
                     Ok(())
@@ -405,27 +402,20 @@ impl EvaluationContext<'_, '_> {
                 .filter(|v| v.derivation == id)
             })
             .context(ConclusionMismatch)?;
-        let Synthesis {
-            derivation,
-            condition,
-            facts,
-            series,
-            calculation,
-        } = selected;
         ensure!(
             r.frontier.is_empty()
                 && deps.contains(&scope.policy)
-                && condition == &expected.condition
-                && facts == &expected.facts
-                && series == &expected.series
-                && calculation.same_evidence(
+                && selected.condition == expected.condition
+                && selected.facts == expected.facts
+                && selected.series == expected.series
+                && selected.calculation.same_evidence(
                     &expected.calculation,
                     &grants,
                     self.documents(),
                     required
                 )
                 && r.typed_results()
-                    .all(|value| &value.derivation != derivation || value == selected)
+                    .all(|v| v.derivation != expected.derivation || v == selected)
                 && r.argument_evidence.len() == checked.argument_evidence.len()
                 && r.branches.len() == checked.branches.len(),
             ConclusionMismatch
