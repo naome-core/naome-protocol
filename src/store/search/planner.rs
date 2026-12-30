@@ -1,10 +1,7 @@
 //! Produce a bounded superset in record order. Every candidate still goes
 //! through the same inventory reader and predicate evaluator as a full scan.
-use super::{Direction, FieldTest, Filter, SearchError, TextTest, index};
-use crate::{
-    store::{BacklinkIndex, CandidatePage as Batch, InventoryReader, custody::tree::Tree},
-    wire::Id,
-};
+use super::{Batch, Direction, FieldTest, Filter, Search, SearchError, TextTest, index};
+use crate::wire::Id;
 use anyhow::{Context, Result};
 
 pub const MAX_PROBE: usize = 512;
@@ -85,40 +82,29 @@ struct Probe {
     expand: bool,
 }
 
-pub(super) struct Planner<'a, 'db> {
-    pub view: &'a InventoryReader<'db>,
-    pub tree: Tree<'db>,
-    pub root: Option<index::Root>,
-    pub backlinks: Option<BacklinkIndex<'a, 'db>>,
-}
-
-impl Planner<'_, '_> {
+impl Search<'_, '_> {
     /// None requires an inventory scan. Invalid pages are never empty postings.
-    pub fn plan(
-        &mut self,
-        filter: &Filter,
-        after: Option<Id>,
-        budget: usize,
-        complete_since: Option<Id>,
-    ) -> Result<Option<Batch>> {
-        let Some(root) = self.root else {
+    pub(super) fn plan(&mut self, after: Option<Id>) -> Result<Option<(index::Root, Batch)>> {
+        let query = self.query;
+        let head = self.page.head;
+        let Some(root) = index::Root::load(&mut self.tree, head, self.backlinks.is_none())? else {
             return Ok(None);
         };
-        let limit = MAX_PROBE.min(budget);
+        let limit = MAX_PROBE.min(query.budget);
         let probe = Probe {
             root: root.id,
             after,
             limit,
             expand: true,
         };
-        let mut batch = self.seed(probe, filter)?;
-        if let Some(since) = complete_since
+        let mut batch = self.seed(probe, &query.filter)?;
+        if let Some(since) = query.since
+            && !self.page.limited
             && !root.limited
             && batch.as_ref().is_none_or(|b| b.more || b.ids.len() > 64)
         {
-            let head = self.view.id()?;
             if head == since {
-                return Ok(Some(Batch::default()));
+                return Ok(Some((root, Batch::default())));
             }
             // Only a complete, unrestricted physical ancestor justifies
             // skipping existing members. Still compare each proposed change
@@ -133,11 +119,12 @@ impl Planner<'_, '_> {
             }
         }
         let batch = batch.map_or_else(|| self.posting(probe, "d/"), Ok)?;
-        Ok(Some(batch))
+        Ok(Some((root, batch)))
     }
 
-    pub fn incoming(
+    pub(super) fn owners(
         &mut self,
+        root: Option<Id>,
         target: Id,
         after: Option<Id>,
         limit: usize,
@@ -145,12 +132,12 @@ impl Planner<'_, '_> {
         if let Some(backlinks) = &self.backlinks {
             return Ok(Some(backlinks.candidates(target, after, limit)?));
         }
-        let Some(root) = self.root else {
+        let Some(root) = root else {
             return Ok(None);
         };
         Ok(Some(
             self.tree
-                .links(root.id, "r", target, after, limit)
+                .links(root, "r", target, after, limit)
                 .context(SearchError::InvalidSearchIndex)?,
         ))
     }
@@ -257,7 +244,9 @@ impl Planner<'_, '_> {
                 }
                 let neighbors = targets.ids.into_iter().map(|target| {
                     let rows = match link.direction {
-                        Direction::Out => self.incoming(target, after, limit + 1)?,
+                        Direction::Out => {
+                            self.owners(Some(probe.root), target, after, limit + 1)?
+                        }
                         Direction::In => match &self.backlinks {
                             Some(index) => index.inputs(target, limit)?,
                             None => None,

@@ -14,7 +14,6 @@ use super::{
     custody::tree::Tree, references::visible,
 };
 use crate::prelude::*;
-use planner::Planner;
 use std::rc::Rc;
 
 failures! {
@@ -174,7 +173,10 @@ impl Filter {
 }
 
 struct Search<'view, 'db> {
-    plan: Planner<'view, 'db>,
+    view: &'view InventoryReader<'db>,
+    tree: Tree<'db>,
+    root: Option<Id>,
+    backlinks: Option<BacklinkIndex<'view, 'db>>,
     query: &'view SearchQuery,
     prior: Option<(InventoryReader<'db>, ReadBudget)>,
     steps: usize,
@@ -274,38 +276,11 @@ impl Archive {
                     SearchError::InvalidSearchCursor
                 );
             }
-            let mut tree = Tree::search(&self.db);
-            let (root, mut index) = if !query.scan {
-                match index::Root::load(&mut tree, head, backlinks.is_none()) {
-                    Ok(Some(root)) => (Some(root), SearchIndex::Ready),
-                    Ok(None) => (None, SearchIndex::Missing),
-                    Err(_) => (None, SearchIndex::Invalid),
-                }
-            } else {
-                (None, SearchIndex::Bypassed)
-            };
-            let mut plan = Planner {
-                view,
-                root,
-                tree,
-                backlinks,
-            };
-            let batch = match plan.plan(
-                &query.filter,
-                cursor,
-                query.budget,
-                query.since.filter(|_| !limited),
-            ) {
-                Ok(batch) => batch,
-                Err(_) => {
-                    plan.root = None;
-                    index = SearchIndex::Invalid;
-                    None
-                }
-            };
-            limited |= plan.root.is_some_and(|r| r.limited);
             let mut search = Search {
-                plan,
+                view,
+                tree: Tree::search(&self.db),
+                root: None,
+                backlinks,
                 query,
                 prior,
                 steps: query.budget,
@@ -320,7 +295,7 @@ impl Archive {
                     query: identity,
                     source: view.source().into(),
                     since: query.since,
-                    index,
+                    index: SearchIndex::Bypassed,
                     examined: 0,
                     hits: vec![],
                     limited,
@@ -328,7 +303,7 @@ impl Archive {
                     after: None,
                 },
             };
-            if let Err(error) = search.scan(batch, cursor) {
+            if let Err(error) = search.scan(cursor) {
                 let Some(&stop) = error.downcast_ref::<SearchStop>() else {
                     return Err(error);
                 };
@@ -369,19 +344,28 @@ fn available<T>(
 }
 
 impl Search<'_, '_> {
-    fn scan(&mut self, batch: Option<Batch>, cursor: Option<Id>) -> Result<()> {
-        if let Some(batch) = batch {
-            for id in batch.ids {
-                self.candidate(id)?;
+    fn scan(&mut self, cursor: Option<Id>) -> Result<()> {
+        // A failed probe must not constrain either candidates or later graph reads.
+        if !self.query.scan {
+            match self.plan(cursor) {
+                Ok(Some((root, batch))) => {
+                    self.root = Some(root.id);
+                    self.page.index = SearchIndex::Ready;
+                    self.page.limited |= root.limited;
+                    for id in batch.ids {
+                        self.candidate(id)?;
+                    }
+                    ensure!(!batch.more, SearchStop::Page);
+                    return Ok(());
+                }
+                Ok(None) => self.page.index = SearchIndex::Missing,
+                Err(_) => self.page.index = SearchIndex::Invalid,
             }
-            ensure!(!batch.more, SearchStop::Page);
-            Ok(())
-        } else {
-            self.plan.view.visit_records(cursor, |id| {
-                self.candidate(id)?;
-                Ok(true)
-            })
         }
+        self.view.visit_records(cursor, |id| {
+            self.candidate(id)?;
+            Ok(true)
+        })
     }
 
     fn visible(&mut self, id: Id) -> Result<bool> {
@@ -389,7 +373,7 @@ impl Search<'_, '_> {
         if self.recent.contains_key(&id) || self.peers.contains_key(&id) {
             return Ok(true);
         }
-        let read = self.plan.view.readable_bounded(id, &mut self.permissions);
+        let read = self.view.readable_bounded(id, &mut self.permissions);
         let allowed = visible(read, SearchError::SearchLimit)?;
         if !allowed {
             self.rejected = self
@@ -415,7 +399,7 @@ impl Search<'_, '_> {
             doc.clone()
         } else {
             let start = self.bytes.remaining();
-            let read = self.plan.view.read_bounded(id, &mut self.bytes);
+            let read = self.view.read_bounded(id, &mut self.bytes);
             let Some(doc) =
                 available(read, &mut self.page.limited, SearchStop::Bytes)?.map(Rc::new)
             else {
@@ -439,8 +423,8 @@ impl Search<'_, '_> {
         }
         // A complete custody backlink index covers only public record owners.
         // Other raw inventories can include withheld and omitted entries.
-        if self.plan.root.is_none()
-            && (self.plan.backlinks.is_none() || self.page.limited)
+        if self.root.is_none()
+            && (self.backlinks.is_none() || self.page.limited)
             && !self.visible(id)?
         {
             return Ok(());
@@ -510,7 +494,7 @@ impl Search<'_, '_> {
                 peer = record;
                 (target, Some(peer.as_ref()))
             } else {
-                let read = self.plan.view.resolve_bounded(target, &mut self.bytes);
+                let read = self.view.resolve_bounded(target, &mut self.bytes);
                 if available(read, &mut self.page.limited, SearchStop::Bytes)?.is_none() {
                     continue;
                 }
@@ -553,9 +537,9 @@ impl Search<'_, '_> {
         let mut after = None;
         loop {
             let count = self.steps.clamp(1, 64);
-            let Some(ids) = self.plan.incoming(target, after, count)? else {
+            let Some(ids) = self.owners(self.root, target, after, count)? else {
                 let mut witness = None;
-                self.plan.view.visit_records(None, |id| {
+                self.view.visit_records(None, |id| {
                     if self.visible(id)? {
                         witness = visit(self, id)?;
                     }

@@ -1162,6 +1162,28 @@ fn incomplete_or_damaged_postings_do_not_certify_an_empty_result() -> Result<()>
     let path = dir.path().join("faults.nao");
     let writer = Archive::open(&path)?;
     let id = record(&writer, Kind::Occurrence, "essential", json!({}), vec![])?;
+    // A readable owner under its own grant needs the search projection
+    // for reverse lookup. A failed text probe must abandon that root too.
+    let grant = writer
+        .blob(
+            br#"{"purposes":["read","observe"],"version":1}"#,
+            Id::blob(PUBLIC),
+        )?
+        .id;
+    let owner = writer.document(
+        &Document::new(
+            Kind::Plan,
+            "owner",
+            "lab",
+            json!({}),
+            vec![link("uses", id)],
+        )?,
+        grant,
+    )?;
+    let via = request(json!({"all":[
+        {"text":{"term":"essential"}},
+        {"link":{"direction":"in","role":"uses","filter":{"id":owner}}}
+    ]}))?;
     for n in 0..55 {
         record(&writer, Kind::Plan, &format!("row{n}"), json!({}), vec![])?;
     }
@@ -1170,6 +1192,9 @@ fn incomplete_or_damaged_postings_do_not_certify_an_empty_result() -> Result<()>
     let db = Archive::open_for_read(&path)?;
     let query = request(json!({"text":{"term":"essential"}}))?;
     writer.index_search(head, false)?;
+    let reference = db.search(head, &via, None)?;
+    assert_eq!(reference.index, SearchIndex::Ready);
+    assert_eq!(ids(&reference.hits), [id].into());
     let indexed = std::fs::read(&path)?;
     for rebuild in [false, true] {
         writer.index_search(head, rebuild)?;
@@ -1202,6 +1227,9 @@ fn incomplete_or_damaged_postings_do_not_certify_an_empty_result() -> Result<()>
             (mode, [id].into()),
             "{damage}"
         );
+        let graph = db.search(head, &via, None)?;
+        assert_eq!(graph.index, mode);
+        assert_eq!(json!(graph.hits), json!(reference.hits), "{damage}");
         assert_eq!(before, std::fs::read(&path)?);
     }
     writer.index_search(head, true)?;
