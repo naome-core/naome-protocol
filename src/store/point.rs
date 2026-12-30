@@ -7,12 +7,12 @@ use super::{
     },
     inventory::Page,
 };
+use crate::prelude::check_once;
 use crate::profile::PUBLIC_ID;
 use crate::store::scalar;
 use crate::wire::Id;
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
-use std::collections::btree_map::Entry;
 
 impl Archive {
     pub(super) fn point_only(&self, id: Id) -> Result<bool> {
@@ -109,10 +109,7 @@ impl InventoryReader<'_> {
             );
         }
         let mut proofs = self.proofs.borrow_mut();
-        let proof = match proofs.entry(head) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(self.scope_proof(head, enclosing)?),
-        };
+        let proof = check_once(proofs.entry(head), || self.scope_proof(head, enclosing))?;
         if let Some(descriptor) = proof {
             self.tree
                 .borrow_mut()

@@ -20,6 +20,19 @@ mod prelude {
     pub(crate) use serde_json::json;
     pub(crate) use std::collections::{BTreeMap, BTreeSet};
     pub(crate) type Documents = BTreeMap<Id, Document>;
+
+    /// Store successful checks only. The caller owns the map for the lifetime
+    /// of the selected inventory, policy and budget.
+    pub(crate) fn check_once<K: Ord, T>(
+        entry: std::collections::btree_map::Entry<'_, K, T>,
+        check: impl FnOnce() -> Result<T>,
+    ) -> Result<&mut T> {
+        use std::collections::btree_map::Entry::*;
+        Ok(match entry {
+            Occupied(entry) => entry.into_mut(),
+            Vacant(entry) => entry.insert(check()?),
+        })
+    }
 }
 
 // Declare each typed failure, its diagnostic and its agent recovery action

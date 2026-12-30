@@ -6,25 +6,12 @@ use crate::store::{Archive, Closure};
 use std::cell::OnceCell;
 use std::{borrow::Borrow, rc::Rc};
 
-/// Named role of a signature reached through an implicit reverse link.
-/// Tests, reviews and checker criteria instead take their signer from a policy or profile.
-pub(super) struct Witness {
-    pub input: &'static str,
-    pub signer: &'static str,
-}
-
-pub(super) const ASSESSOR: Witness = Witness {
-    input: "receipt",
-    signer: "assessor",
-};
-pub(super) const PROJECTION: Witness = Witness {
-    input: "projection",
-    signer: "projection",
-};
-pub(super) const OUTCOME: Witness = Witness {
-    input: "outcome",
-    signer: "outcome",
-};
+// A projection and a reported outcome name the same role on the argument
+// and its signature. An assessment is signed by an independently admitted assessor.
+pub(super) const PROJECTION: &str = "projection";
+pub(super) const OUTCOME: &str = "outcome";
+pub(crate) const RECEIPT: &str = "receipt";
+pub(super) const ASSESSOR: &str = "assessor";
 
 impl Document {
     /// Structural routing never grants authority. A policy can narrow the
@@ -36,35 +23,32 @@ impl Document {
         signed: &BTreeMap<Id, BTreeSet<&str>>,
     ) -> Option<bool> {
         use science::{ADMISSION_ROLE, CHECKER_ADMISSION, CHECKER_ROLE};
-        let uses = |input: &str, role: Option<&str>| {
-            self.roles(input).any(|id| {
-                signed
-                    .get(&id)
-                    .is_some_and(|roles| role.is_none_or(|r| roles.contains(r)))
-            })
+        let uses = |id, role: Option<&str>| {
+            signed
+                .get(&id)
+                .is_some_and(|roles| role.is_none_or(|r| roles.contains(r)))
         };
         let method = if self.kind == Kind::Derivation && self.has_role("interpretation") {
             Method::Delegated
         } else {
             self.argument_method()?
         };
-        let witness = match method {
-            Method::DefinedRule => OUTCOME,
-            Method::CertifiedHull => PROJECTION,
-            Method::Delegated => ASSESSOR,
+        let (input, signer) = match method {
+            Method::DefinedRule => (OUTCOME, Some(OUTCOME)),
+            Method::CertifiedHull => (PROJECTION, Some(PROJECTION)),
+            Method::Delegated => (RECEIPT, Some(ASSESSOR)),
             Method::ReviewedWarrant => {
                 let profile = self.one("warrant-profile").ok();
-                if let Some(policy) = policy
-                    && !policy.links_to("warrant-profile", profile?)
-                {
-                    return None;
+                if let Some(policy) = policy {
+                    policy.links_to("warrant-profile", profile?).then_some(())?;
                 }
-                let role = profile.and_then(|id| docs.get(&id)?.text_field("reviewer_role"));
-                return Some(uses("review", role));
+                (
+                    "review",
+                    profile.and_then(|id| docs.get(&id)?.text_field("reviewer_role")),
+                )
             }
             Method::SignedTests => {
                 let role = match policy {
-                    None => None,
                     Some(p) => Some(
                         p.fields
                             .get("rules")?
@@ -72,26 +56,24 @@ impl Document {
                             .get("role")?
                             .as_str()?,
                     ),
+                    None => None,
                 };
-                return Some(uses("test", role));
+                ("test", role)
             }
             Method::Custom => {
                 let id = self.one(CHECKER_ROLE).ok()?;
-                if policy.is_some_and(|p| {
-                    !p.links_to(CHECKER_ADMISSION, id) || !p.links_to(ADMISSION_ROLE, id)
-                }) {
-                    return None;
+                if let Some(policy) = policy {
+                    (policy.links_to(CHECKER_ADMISSION, id) && policy.links_to(ADMISSION_ROLE, id))
+                        .then_some(())?;
                 }
                 let roles = docs.get(&id)?.fields.get("definition")?.get("witnesses")?;
                 return Some(self.links("witness").any(|edge| {
-                    let role = roles.get(&edge.qualifier).and_then(|r| r.as_str());
-                    signed
-                        .get(&edge.target)
-                        .is_some_and(|keys| role.is_some_and(|r| keys.contains(r)))
+                    let signer = roles.get(&edge.qualifier).and_then(|r| r.as_str());
+                    signer.is_some() && uses(edge.target, signer)
                 }));
             }
         };
-        Some(uses(witness.input, Some(witness.signer)))
+        Some(self.roles(input).any(|id| uses(id, signer)))
     }
 
     fn observation_profile<D: Borrow<Document>>(
@@ -248,7 +230,7 @@ impl<'a, F: Fn(Id) -> Option<&'a Document>> EvidenceUse<'a, F> {
                 let outcomes = MeasurementUse::arguments(owner, &self.lookup)
                     .flatten()
                     .filter(|a| a.argument_method() == Some(Method::DefinedRule))
-                    .flat_map(|a| a.roles(OUTCOME.input))
+                    .flat_map(|a| a.roles(OUTCOME))
                     .collect();
                 Some((statement, outcomes))
             })
@@ -260,7 +242,7 @@ impl<'a, F: Fn(Id) -> Option<&'a Document>> EvidenceUse<'a, F> {
         let lookup = &self.lookup;
         let doc = lookup(target)?;
         let (id, report) =
-            if doc.kind == Kind::Attestation && doc.text_field("role") == Some(OUTCOME.signer) {
+            if doc.kind == Kind::Attestation && doc.text_field("role") == Some(OUTCOME) {
                 let id = doc.one("signed-original").ok()?;
                 (id, lookup(id)?)
             } else {
@@ -398,7 +380,7 @@ impl<'a> MeasurementUse<'a> {
                     continue;
                 }
                 if doc.argument_method() == Some(Method::Delegated) {
-                    pending.push((doc.one(ASSESSOR.input).ok(), Kind::Assessment));
+                    pending.push((doc.one(RECEIPT).ok(), Kind::Assessment));
                 }
                 return Some(Some(item));
             }
@@ -429,7 +411,7 @@ impl<'a> MeasurementUse<'a> {
             arg.same_context(owner).then_some(())?;
             match arg.argument_method()? {
                 Method::Delegated => {}
-                Method::CertifiedHull => inputs.push((arg.one(PROJECTION.input).ok()?, Projection)),
+                Method::CertifiedHull => inputs.push((arg.one(PROJECTION).ok()?, Projection)),
                 Method::DefinedRule => {
                     let statement = lookup(claim)?;
                     let statement = statement.borrow();
@@ -437,7 +419,7 @@ impl<'a> MeasurementUse<'a> {
                         return None;
                     }
                     let mut readings = if statement.report_rule() {
-                        arg.roles(OUTCOME.input).map(|id| (id, Reading)).collect()
+                        arg.roles(OUTCOME).map(|id| (id, Reading)).collect()
                     } else {
                         arg.observation_profile(&lookup)?.1.inputs(arg)
                     };

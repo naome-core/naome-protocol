@@ -1,13 +1,5 @@
 use super::usage::MeasurementUse;
 use crate::prelude::*;
-use anyhow::anyhow;
-
-pub(crate) enum WithdrawalApplicability {
-    Applies,
-    Excluded,
-    Unknown(anyhow::Error),
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Challenge {
     Applies,
@@ -93,13 +85,11 @@ impl<'a> Notice<'a> {
         self.targets().collect()
     }
 
-    pub(crate) fn withdrawal(
-        self,
-        scope: &str,
-        measurement: MeasurementUse<'_>,
-    ) -> WithdrawalApplicability {
+    /// A known disjoint coordinate suffices. Decide both exclusions before
+    /// propagating any missing or malformed coordinate as an open question.
+    pub(super) fn withdrawal(self, scope: &str, usage: MeasurementUse<'_>) -> Result<bool> {
         if !self.in_scope(scope) {
-            return WithdrawalApplicability::Excluded;
+            return Ok(false);
         }
         let mode = self
             .0
@@ -121,31 +111,29 @@ impl<'a> Notice<'a> {
                 );
                 Ok(bounds)
             });
-
-        use WithdrawalApplicability::{Applies, Excluded, Unknown};
-        match (mode, interval) {
-            (Ok(Some(required)), _) if measurement.outside_mode(required) => Excluded,
-            (_, Ok(Some(bounds))) if measurement.outside_interval(bounds) => Excluded,
-            (Err(error), _) | (_, Err(error)) => Unknown(error),
-            (Ok(Some(_)), _) if measurement.mode.is_none() => {
-                Unknown(anyhow!("withdrawal needs a measurement mode"))
-            }
-            (_, Ok(Some(_))) if measurement.event.is_none() => {
-                Unknown(anyhow!("withdrawal needs a measurement event"))
-            }
-            _ => Applies,
+        if matches!(mode, Ok(Some(m)) if usage.outside_mode(m))
+            || matches!(interval, Ok(Some(range)) if usage.outside_interval(range))
+        {
+            return Ok(false);
         }
+        let (mode, interval) = (mode?, interval?);
+        ensure!(
+            mode.is_none() || usage.mode.is_some(),
+            "withdrawal needs a measurement mode"
+        );
+        ensure!(
+            interval.is_none() || usage.event.is_some(),
+            "withdrawal needs a measurement event"
+        );
+        Ok(true)
     }
 
     pub(crate) fn excludes_current_withdrawal(
         self,
         scope: &str,
-        measurement: MeasurementUse<'_>,
+        usage: MeasurementUse<'_>,
     ) -> bool {
-        matches!(
-            self.withdrawal(scope, measurement),
-            WithdrawalApplicability::Excluded
-        )
+        matches!(self.withdrawal(scope, usage), Ok(false))
     }
 
     pub(crate) fn signature_challenge(
@@ -158,9 +146,9 @@ impl<'a> Notice<'a> {
         }
         match self.action() {
             Some("withdraw") => match self.withdrawal(&self.0.scope, measurement) {
-                WithdrawalApplicability::Applies => Some(Challenge::Applies),
-                WithdrawalApplicability::Unknown(_) => Some(Challenge::Unknown(id)),
-                WithdrawalApplicability::Excluded => None,
+                Ok(true) => Some(Challenge::Applies),
+                Err(_) => Some(Challenge::Unknown(id)),
+                Ok(false) => None,
             },
             Some("challenge" | "replace") => Some(Challenge::Applies),
             _ => None,
@@ -192,23 +180,19 @@ impl<'a> Notice<'a> {
         }
     }
 
-    pub(super) fn calibration_use(
+    pub(super) fn calibration_applies(
         self,
         scope: &str,
-        measurement: MeasurementUse<'_>,
-    ) -> WithdrawalApplicability {
-        use WithdrawalApplicability::*;
-        if !self.in_scope(scope) {
-            return Excluded;
-        }
+        usage: MeasurementUse<'_>,
+    ) -> Result<bool> {
         if self.signature_role() == "notice" {
-            return self.withdrawal(scope, measurement);
+            return self.withdrawal(scope, usage);
         }
-        match self.calibration_limits() {
-            Ok(limits) if limits.excludes_measurement(measurement) => Excluded,
-            Ok(_) => self.0.one("calibration").map_or_else(Unknown, |_| Applies),
-            Err(error) => Unknown(error),
+        if !self.in_scope(scope) || self.calibration_limits()?.excludes_measurement(usage) {
+            return Ok(false);
         }
+        self.0.one("calibration")?;
+        Ok(true)
     }
 
     pub(super) fn calibration_evidence<'b, 'm>(
@@ -377,20 +361,11 @@ impl Trace {
         self.include(notice, target, usage);
     }
 
-    pub(super) fn record(
-        &mut self,
-        notice: Id,
-        target: Id,
-        applicability: &WithdrawalApplicability,
-    ) {
-        if matches!(applicability, WithdrawalApplicability::Unknown(_)) {
+    pub(super) fn record(&mut self, notice: Id, target: Id, applies: &Result<bool>) {
+        if applies.is_err() {
             self.coverage.unresolved_notice.insert(notice);
         }
-        self.record_exclusion(
-            notice,
-            target,
-            matches!(applicability, WithdrawalApplicability::Excluded),
-        );
+        self.record_exclusion(notice, target, matches!(applies, Ok(false)));
     }
 
     pub(super) fn excludes_notice(&self, notice: Id) -> bool {

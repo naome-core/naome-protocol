@@ -14,7 +14,7 @@ pub enum WarrantBasis {
     Delegated,
 }
 
-use super::usage::{ASSESSOR, OUTCOME, PROJECTION};
+use super::usage::{OUTCOME, PROJECTION, RECEIPT};
 use WarrantBasis::Delegated;
 
 // One declaration supplies exact dispatch, claim bindings and CLI discovery.
@@ -55,11 +55,11 @@ macro_rules! methods {
 }
 
 methods! {
-    DefinedRule => crate::science::METHOD, Computed, &[crate::science::RULE_ROLE, "input", "reading", OUTCOME.input, crate::science::CLAIM_INPUT_ROLE];
-    CertifiedHull => crate::projection::REGISTERED, Attested, &[PROJECTION.input];
+    DefinedRule => crate::science::METHOD, Computed, &[crate::science::RULE_ROLE, "input", "reading", OUTCOME, crate::science::CLAIM_INPUT_ROLE];
+    CertifiedHull => crate::projection::REGISTERED, Attested, &[PROJECTION];
     SignedTests => "signed-tests", Attested, &["test"];
     ReviewedWarrant => super::reviewed_warrant::METHOD, Reviewed, &["warrant-profile", "review"];
-    Delegated => "delegated", Delegated, &[ASSESSOR.input];
+    Delegated => "delegated", Delegated, &[RECEIPT];
 
 }
 
@@ -675,7 +675,7 @@ impl EvaluationContext<'_, '_> {
             );
         }
         if method == Method::CertifiedHull {
-            let projection = self.doc(argument.one(PROJECTION.input)?, Kind::Projection)?;
+            let projection = self.doc(argument.one(PROJECTION)?, Kind::Projection)?;
             ensure!(
                 MeasurementUse::from_reading(projection).required()?
                     == MeasurementUse::coordinates(claim).required()?,
@@ -717,7 +717,7 @@ impl EvaluationContext<'_, '_> {
                     .iter()
                     .filter_map(|edge| {
                         let source = edge.target;
-                        (projection && edge.role == PROJECTION.input
+                        (projection && edge.role == PROJECTION
                             || computed.contains(&SourceUse { record, source }))
                         .then_some(source)
                     })

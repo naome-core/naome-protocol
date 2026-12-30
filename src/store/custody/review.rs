@@ -223,16 +223,11 @@ impl Federation {
                     step(&mut remaining)?;
                     if corrections {
                         for id in source.links("c", parent, &mut remaining)? {
-                            let route = match routes.entry(id) {
-                                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                                std::collections::btree_map::Entry::Vacant(e) => {
-                                    let doc = source.document(id)?;
-                                    e.insert(
-                                        NoticeRoute::from_document(&doc)
-                                            .map_err(|_| IncompleteCoverage)?,
-                                    )
-                                }
-                            };
+                            let route = check_once(routes.entry(id), || {
+                                let doc = source.document(id)?;
+                                NoticeRoute::from_document(&doc)
+                                    .map_err(|_| IncompleteCoverage.into())
+                            })?;
                             if route
                                 .endpoints
                                 .as_ref()

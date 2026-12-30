@@ -297,7 +297,7 @@ fn attestation_uses(
                 source.kind,
                 Kind::Assessment | Kind::Occurrence | Kind::Projection
             )
-            || (role == super::usage::OUTCOME.signer
+            || (role == super::usage::OUTCOME
                 && notice.action() == Some("withdraw")
                 && notice.excludes_current_withdrawal(
                     &source.scope,

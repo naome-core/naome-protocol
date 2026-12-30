@@ -8,7 +8,7 @@ use super::{
     measurement::CALIBRATION_IDENTITY_CHECK,
     outcomes::DelegatedCases,
     replay::ReportedAssessment,
-    usage::{ASSESSOR, active_inputs},
+    usage::{ASSESSOR, RECEIPT, active_inputs},
 };
 use crate::prelude::*;
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     science::{self, Interpretation, Problem::*, Synthesis},
     store::{Closure, InventoryReader, ReadBudget, Snapshot},
 };
-use std::{collections::btree_map::Entry, rc::Rc};
+use std::rc::Rc;
 
 impl ReportedAssessment {
     fn issuer<'a>(
@@ -126,12 +126,12 @@ impl SignedEvidence {
         if argument.argument_method()? != Method::Delegated {
             return None;
         }
-        let id = argument.one(ASSESSOR.input).ok()?;
+        let id = argument.one(RECEIPT).ok()?;
         let document = view.doc(id, Kind::Assessment).ok()?;
         if !document.has_transcript() || document.one("policy").ok()? != view.query.policy {
             return None;
         }
-        let role = ASSESSOR.signer;
+        let role = ASSESSOR;
         view.evidence
             .signatures(id, &document.scope, role, view.trusted(role).ok()?)
             .next()?;
@@ -169,14 +169,13 @@ impl EvaluationContext<'_, '_> {
         trace: &mut Trace,
     ) -> Result<(Id, &Document, Id)> {
         let (id, receipt) = self.delegated_assessment(argument)?;
-        let signature =
-            self.warrant_signature(id, &self.claim.scope, ASSESSOR.signer, usage, trace)?;
+        let signature = self.warrant_signature(id, &self.claim.scope, ASSESSOR, usage, trace)?;
         Ok((id, receipt, signature))
     }
 
     fn delegated_assessment(&self, argument: &Document) -> Result<(Id, &Document)> {
         let claim = &self.claim;
-        let id = argument.one(ASSESSOR.input)?;
+        let id = argument.one(RECEIPT)?;
         let receipt = self.doc(id, Kind::Assessment)?;
         ensure!(
             self.targets_claim(receipt)?
@@ -263,15 +262,12 @@ impl EvaluationContext<'_, '_> {
                 // arguments share it, verify both attributions.
                 if method == Method::Delegated {
                     let (key, record) = self.delegated_assessment(arg)?;
-                    let (warrant, cases) = match delegated.entry(key) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(slot) => {
-                            let nested = ReportedAssessment::delegated(record)?;
-                            let cases = DelegatedCases::project(claim, record, nested.as_ref())?;
-                            pending.extend(nested);
-                            slot.insert(cases)
-                        }
-                    };
+                    let (warrant, cases) = check_once(delegated.entry(key), || {
+                        let nested = ReportedAssessment::delegated(record)?;
+                        let cases = DelegatedCases::project(claim, record, nested.as_ref())?;
+                        pending.extend(nested);
+                        Ok(cases)
+                    })?;
                     verify(warrant)?;
                     cases.check(view)?;
                     continue;
@@ -280,11 +276,10 @@ impl EvaluationContext<'_, '_> {
                     method != Method::Custom,
                     "unknown recorded warrant; reassess"
                 );
-                if let Entry::Vacant(slot) = computed.entry(id) {
+                let local = check_once(computed.entry(id), || {
                     self.check_claim_bindings(method, arg)?;
                     if method != Method::DefinedRule {
-                        slot.insert(None);
-                        continue;
+                        return Ok(None);
                     }
                     let mut trace = Trace::default();
                     let mut local = ArgumentEvidence::new(id, Some(arg), false, &trace.receipt);
@@ -298,21 +293,20 @@ impl EvaluationContext<'_, '_> {
                             Some(&mut remaining),
                         )
                         .context("reassess the recorded scientific warrant")?;
-                    slot.insert(Some((
+                    Ok(Some((
                         warrant,
                         local.sources,
                         trace.receipt.branches,
                         requirements,
-                    )));
-                }
-                let Some((warrant, expected, reports, requirements)) = &computed[&id] else {
+                    )))
+                })?;
+                let Some((warrant, expected, reports, requirements)) = local.as_ref() else {
                     continue;
                 };
                 verify(warrant)?;
-                let grants = match issuers.entry(signed.scope.policy) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(signed.issuer(self)?.1),
-                };
+                let grants = check_once(issuers.entry(signed.scope.policy), || {
+                    Ok(signed.issuer(self)?.1)
+                })?;
                 ensure!(
                     self.same_computation(
                         id,

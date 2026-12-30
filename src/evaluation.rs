@@ -36,7 +36,7 @@ use argument_evidence::CaseWarrant;
 pub use argument_evidence::{ArgumentEvidence, SourceUse, WarrantBasis};
 pub(crate) use argument_evidence::{ArgumentView, Method, Warrants, check_operand};
 use calibration_identity::CalibrationIdentities;
-use correction::{Notice, Trace, WithdrawalApplicability};
+use correction::{Notice, Trace};
 use dependency_correction::{
     AdmittedCorrection, CorrectionImpact, DependencyCorrection, admitted_corrections,
     correction_keys,
@@ -372,13 +372,9 @@ impl<'db> EvaluationContext<'_, 'db> {
                 let Some(study) = roots.get(source) else {
                     continue;
                 };
-                if !imports.contains_key(source) {
-                    imports.insert(
-                        source,
-                        self.imported_premises(premises, study, &mut remaining)?,
-                    );
-                }
-                let inputs = &imports[source];
+                let inputs = check_once(imports.entry(source), || {
+                    self.imported_premises(premises, study, &mut remaining)
+                })?;
                 targets.retain(|id| inputs.contains(id));
                 if targets.is_empty() {
                     continue;
@@ -412,7 +408,7 @@ impl<'db> EvaluationContext<'_, 'db> {
         let mut authorities = BTreeMap::new();
         let mut selected = None;
         let mut uncertain = false;
-        let mut applicability = WithdrawalApplicability::Excluded;
+        let mut applicability = Ok(false);
         for &target in targets {
             for usage in uses(target) {
                 let authority = authorities.entry(usage).or_insert_with(|| {
@@ -439,18 +435,18 @@ impl<'db> EvaluationContext<'_, 'db> {
                     trace.record(id, target, &effect);
                     effect
                 } else {
-                    WithdrawalApplicability::Applies
+                    Ok(true)
                 };
                 if selected.is_none()
-                    || matches!(applicability, WithdrawalApplicability::Excluded)
-                    || matches!(effect, WithdrawalApplicability::Applies)
+                    || matches!(applicability, Ok(false))
+                    || matches!(effect, Ok(true))
                 {
                     applicability = effect;
                     selected = Some(signature);
                 }
             }
         }
-        if uncertain && !matches!(applicability, WithdrawalApplicability::Applies) {
+        if uncertain && !matches!(applicability, Ok(true)) {
             bail!("required notice applicability unknown");
         }
         let out = &mut trace.receipt;
@@ -470,8 +466,8 @@ impl<'db> EvaluationContext<'_, 'db> {
             let mut inputs = vec![id, signature];
             inputs.extend_from_slice(targets);
             match applicability {
-                WithdrawalApplicability::Applies => {}
-                WithdrawalApplicability::Excluded => {
+                Ok(true) => {}
+                Ok(false) => {
                     out.check(
                         WITHDRAWAL_APPLICABILITY,
                         Status::NotApplicable,
@@ -480,7 +476,7 @@ impl<'db> EvaluationContext<'_, 'db> {
                     );
                     return Ok(false);
                 }
-                WithdrawalApplicability::Unknown(error) => {
+                Err(error) => {
                     out.unknown(WITHDRAWAL_APPLICABILITY, &error.to_string(), &inputs);
                     return Ok(true);
                 }
@@ -878,12 +874,12 @@ impl<'db> EvaluationContext<'_, 'db> {
             Method::SignedTests => self.signed_tests(a, proof, trace),
             Method::ReviewedWarrant => self.reviewed_warrant(a, proof, assessment, &pending_cases),
             Method::CertifiedHull => {
-                let p_id = a.one(PROJECTION.input)?;
+                let p_id = a.one(PROJECTION)?;
                 let p = self.doc(p_id, Kind::Projection)?;
                 let sig = self.warrant_signature(
                     p_id,
                     &p.scope,
-                    PROJECTION.signer,
+                    PROJECTION,
                     MeasurementUse::from_reading(p),
                     trace,
                 )?;

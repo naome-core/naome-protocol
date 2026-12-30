@@ -1,6 +1,7 @@
 use super::{
     Assessment, AssessmentCoverage, Method, OpenTaskKey, ReceiptBranch, Trace, WarrantBasis,
-    argument_evidence::CaseWarrant, usage::OUTCOME,
+    argument_evidence::CaseWarrant,
+    usage::{OUTCOME, RECEIPT},
 };
 use crate::prelude::*;
 use crate::{
@@ -120,8 +121,8 @@ impl super::EvaluationContext<'_, '_> {
                 !claim.has_role(MEASUREMENT_PROFILE) || claim.measures(),
                 Invalid
             );
-            ensure!(argument.roles(OUTCOME.input).count() <= MAX_ITEMS, Limit);
-            for id in argument.roles(OUTCOME.input) {
+            ensure!(argument.roles(OUTCOME).count() <= MAX_ITEMS, Limit);
+            for id in argument.roles(OUTCOME) {
                 let report = self.doc(id, Kind::Occurrence)?;
                 let coordinates = super::MeasurementUse::from_reading(report);
                 ensure!(
@@ -129,7 +130,7 @@ impl super::EvaluationContext<'_, '_> {
                     OutsideScope
                 );
                 let signature =
-                    self.warrant_signature(id, &claim.scope, OUTCOME.signer, coordinates, trace)?;
+                    self.warrant_signature(id, &claim.scope, OUTCOME, coordinates, trace)?;
                 trace.receipt.pass(
                     "report authority",
                     "verified the signed observation",
@@ -249,14 +250,14 @@ impl super::EvaluationContext<'_, '_> {
             let mut chain = Vec::new();
             let mut current = id;
             while let Some(d) = docs.get(&current)
-                && d.has_role("receipt")
+                && d.has_role(RECEIPT)
             {
                 ensure!(
                     d.kind == Kind::Derivation
                         && d.same_context(&self.claim)
                         && d.inputs.len() == 2
                         && d.fields.is_empty()
-                        && d.unqualified("receipt")?.is_some(),
+                        && d.unqualified(RECEIPT)?.is_some(),
                     Invalid
                 );
                 let selected = d.unqualified("interpretation")?.context(Invalid)?;

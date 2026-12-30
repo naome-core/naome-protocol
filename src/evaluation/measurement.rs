@@ -1,6 +1,6 @@
 use super::{
     EvaluationContext, IntervalTest, Receipt, SignedEvidence, Status, Trace,
-    correction::{Notice, WithdrawalApplicability},
+    correction::Notice,
     dependency_correction::{CorrectionImpact, DependencyCorrection},
     usage::MeasurementUse,
 };
@@ -70,11 +70,7 @@ impl EvaluationContext<'_, '_> {
             let mut applicable_uses = Vec::new();
             for calibration in doc.roles("calibration") {
                 for coordinates in uses.get(&calibration).into_iter().flatten() {
-                    let applies = match notice.calibration_use(&self.claim.scope, *coordinates) {
-                        WithdrawalApplicability::Applies => true,
-                        WithdrawalApplicability::Excluded => false,
-                        WithdrawalApplicability::Unknown(error) => return Err(error),
-                    };
+                    let applies = notice.calibration_applies(&self.claim.scope, *coordinates)?;
                     if current.is_some() {
                         trace.record_exclusion(id, calibration, !applies);
                     }
@@ -287,11 +283,11 @@ impl EvaluationContext<'_, '_> {
                     .check("notice authority", Status::Fail, &reason, &[id]);
                 continue;
             }
-            let applies = notice.calibration_use(
+            let applies = notice.calibration_applies(
                 if identity.is_some() { &n.scope } else { scope },
                 measurement,
             );
-            if !matches!(applies, WithdrawalApplicability::Applies) {
+            if !matches!(applies, Ok(true)) {
                 let (reason, inputs): (_, &[Id]) = if let Some(proof) = identity {
                     trace.record(id, target, &applies);
                     trace.receipt.calibration_identity(
@@ -304,14 +300,12 @@ impl EvaluationContext<'_, '_> {
                         &[id, target],
                     )
                 } else {
-                    if first.is_some() && matches!(applies, WithdrawalApplicability::Excluded) {
+                    if first.is_some() && matches!(applies, Ok(false)) {
                         trace.record_exclusion(id, target, true);
                     }
                     ("outside effective scope, mode or event interval", &[id])
                 };
-                if let WithdrawalApplicability::Unknown(error) = applies {
-                    return Err(error);
-                }
+                applies?;
                 trace.receipt.check(
                     "notice applicability",
                     Status::NotApplicable,

@@ -5,7 +5,7 @@ use crate::{
     evaluation::{
         Method, RebuiltReceipt,
         correction::{Challenge, Notice, Survival, survives},
-        usage::MeasurementUse,
+        usage::{MeasurementUse, RECEIPT},
     },
     store::{BacklinkIndex, InventoryBudgetExceeded, ReadBudget},
 };
@@ -69,8 +69,8 @@ pub(super) fn declared_arguments(
         if argument.argument_method() != Some(Method::Delegated) {
             return Ok(());
         }
-        let original = argument.one("receipt")?;
-        if let std::collections::btree_map::Entry::Vacant(slot) = receipts.entry(original) {
+        let original = argument.one(RECEIPT)?;
+        let signed = check_once(receipts.entry(original), || {
             let prior = read(original)?;
             ensure!(
                 prior.kind == Kind::Assessment
@@ -79,12 +79,10 @@ pub(super) fn declared_arguments(
                 "delegated origin belongs to a different claim"
             );
             pending.extend(origin_arguments(&prior, claim)?);
-            slot.insert(prior.optional_field::<String>("origin")?);
-        }
+            prior.optional_field::<String>("origin")
+        })?;
         ensure!(
-            receipts[&original]
-                .as_deref()
-                .is_none_or(|value| value == label),
+            signed.as_deref().is_none_or(|value| value == label),
             "delegation differs from the signed assessment's declared origin"
         );
         Ok(())

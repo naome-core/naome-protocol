@@ -1,10 +1,5 @@
 //! Admission of evidence that two calibration records describe the same physical event.
-use super::{
-    Status,
-    correction::{Notice, WithdrawalApplicability},
-    inventory::EvidenceView,
-    usage::MeasurementUse,
-};
+use super::{Status, correction::Notice, inventory::EvidenceView, usage::MeasurementUse};
 use crate::prelude::*;
 use crate::{
     profile::{CALIBRATION_EVENT_IDENTITY, RoleKeys},
@@ -227,12 +222,13 @@ impl CalibrationIdentities {
                 continue;
             }
             uses.witnesses.insert(proof.recipient, (signature, proof));
-            let targets =
-                match coordinates.map(|_| linked.calibration_use(&notice.scope, measurement)) {
-                    Ok(WithdrawalApplicability::Applies) => &mut uses.affected,
-                    Ok(WithdrawalApplicability::Excluded) => continue,
-                    _ => &mut uses.unknown,
-                };
+            let targets = match coordinates
+                .and_then(|_| linked.calibration_applies(&notice.scope, measurement))
+            {
+                Ok(true) => &mut uses.affected,
+                Ok(false) => continue,
+                _ => &mut uses.unknown,
+            };
             targets.insert(id);
             measurements.push(measurement);
         }
